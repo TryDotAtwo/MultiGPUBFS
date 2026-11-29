@@ -114,11 +114,12 @@ struct Pack4WireIncoming {
     __device__ uint32_t child(uint32_t i) const { return i; }
     __device__ bool valid(uint32_t row, uint32_t* error) const {
         const uint32_t size = *count;
-        if (size > capacity || row >= capacity) {
+        // The receiver already validated an exact span for this wire shard.
+        if (size != capacity || row >= capacity) {
             atomicOr(error, uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));
             return false;
         }
-        return row < size;
+        return true;
     }
     __device__ uint64_t hash(uint32_t row, uint64_t, uint32_t) const { return rows[row].rank; }
     __device__ int64_t value(uint32_t row, uint32_t element) const {
@@ -175,7 +176,8 @@ static int launch_owner(MgbfsPack4OwnerArgs a,void* stream,bool packet,bool wire
     }
 #endif
     if (wire) {
-        if (!packet || a.elements > 16 || a.state_bytes != 1 || !a.packed) return int(cudaErrorInvalidValue);
+        if (!packet || a.elements > 16 || a.state_bytes != 1 || !a.packed ||
+            a.visible != a.q) return int(cudaErrorInvalidValue);
         const Pack4WireIncoming input{reinterpret_cast<const Pack4WireRow*>(a.local_meta),
                                       a.local_counts, a.q};
         return launch_input(a,input,st,symbols,ordinals);
