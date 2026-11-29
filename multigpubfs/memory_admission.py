@@ -14,12 +14,18 @@ def bitmap_pack4_bits(graph):
     return bits if distinct <= 16 and elements * bits <= 64 else None
 
 
+def _pack4_supported(graph, capabilities):
+    return (
+        bitmap_pack4_bits(graph) is not None
+        and capabilities.get("bitmap_pack4_experimental_v1") is True
+        and (graph.state_elements <= 16 or capabilities.get("bitmap_pack4_adaptive_v2") is True)
+    )
+
+
 def _default_pack4(graph, preset, capabilities, env, options):
     return (
         preset == "maxmemory"
-        and bitmap_pack4_bits(graph) is not None
-        and capabilities.get("bitmap_pack4_experimental_v1") is True
-        and (graph.state_elements <= 16 or capabilities.get("bitmap_pack4_adaptive_v2") is True)
+        and _pack4_supported(graph, capabilities)
         and "bitmap_pack4" not in options
         and "MGBFS_SEGMENT_PACK4" not in env
     )
@@ -118,14 +124,21 @@ def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory):
         pack4_preset = "maxmemory" if hash_impossible else preset
         explicit = options.get("bitmap_pack4")
         requested = explicit if explicit is not None else env.get("MGBFS_SEGMENT_PACK4") == "1"
-        packed = options.get("segment_strategy", "atomic") == "atomic" and (
-            requested or _default_pack4(graph, pack4_preset, capabilities, env, options)
+        packed = (
+            options.get("segment_strategy", "atomic") == "atomic"
+            and _pack4_supported(graph, capabilities)
+            and (requested or _default_pack4(graph, pack4_preset, capabilities, env, options))
         )
         state_bytes = 1 if all(0 <= value <= 255 for value in graph.start) else 8
         row_bytes = bitmap_frontier_row_bytes(graph.state_elements, state_bytes, packed)
         banks = bitmap_frontier_banks(env, maxmemory=preset == "maxmemory")
         if bound["maximum_frontier"] * banks * row_bytes > sum(budgets) - sum(bitmap_bytes):
             return None
+        # Independent swaps visit the entire position-orbit domain. Their
+        # packed frontier can be admitted using that exact domain and bound.
+        if (preset == "maxmemory" and packed and not hash_impossible
+                and domain == bound["order"] and domain != full_domain):
+            return "CERTIFIED_PACKED_ORBIT_FITS_CONSERVATIVE_BUDGET"
     if hash_impossible:
         return "HASH_FRONTIER_EXCEEDS_AVAILABLE_VRAM"
     if preset == "maxmemory" and full_domain is not None:

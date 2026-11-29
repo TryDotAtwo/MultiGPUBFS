@@ -266,20 +266,25 @@ def test_balanced_excludes_hash_when_certified_live_rows_cannot_fit(monkeypatch,
         assert (memory.strategy, memory.reason) == ("atomic", "HASH_FRONTIER_EXCEEDS_AVAILABLE_VRAM")
 
 
-@pytest.mark.parametrize("dimensions, orbit_abi, pack4_abi, options, backend", [
-    (24, True, False, {}, "segmented24"),
-    (30, False, True, {}, "segmented24"),
-    (30, True, True, {}, "permutation_bitmap"),
-    (30, True, True, {"bitmap_pack4": False}, "segmented24"),
-    (32, True, False, {}, "segmented24"),
-    (32, True, True, {}, "permutation_bitmap"),
+@pytest.mark.parametrize("preset, dimensions, orbit_abi, pack4_abi, options, backend", [
+    ("maxmemory", 24, True, True, {}, "permutation_bitmap"),
+    ("balanced", 24, True, True, {}, "segmented24"),
+    ("maxmemory", 24, True, False, {}, "segmented24"),
+    ("maxmemory", 24, False, True, {}, "segmented24"),
+    ("maxmemory", 24, True, True, {"bitmap_pack4": False}, "segmented24"),
+    ("maxmemory", 30, False, True, {}, "segmented24"),
+    ("maxmemory", 30, True, True, {}, "permutation_bitmap"),
+    ("maxmemory", 30, True, True, {"bitmap_pack4": False}, "segmented24"),
+    ("maxmemory", 32, True, False, {}, "segmented24"),
+    ("maxmemory", 32, True, True, {}, "permutation_bitmap"),
 ])
-def test_maxmemory_admits_position_orbits_when_hash_cannot_fit(
-    tmp_path, monkeypatch, dimensions, orbit_abi, pack4_abi, options, backend,
+def test_public_preset_admits_certified_position_orbits(
+    tmp_path, monkeypatch, preset, dimensions, orbit_abi, pack4_abi, options, backend,
 ):
     n = 2 * dimensions
     generators = [[p ^ 1 if p // 2 == i else p for p in range(n)] for i in range(dimensions)]
-    graph = GraphDefinition.permutation(generators, [-7 if p & 1 else 511 for p in range(n)])
+    symbols = [0, 1] if dimensions == 24 else [511, -7]
+    graph = GraphDefinition.permutation(generators, symbols * dimensions)
     monkeypatch.setattr(api, "native_runtime", lambda _: ("native", {}))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
         "permutation_bitmap_v1": True,
@@ -300,8 +305,11 @@ def test_maxmemory_admits_position_orbits_when_hash_cannot_fit(
 
     monkeypatch.setattr(api, "run_graph", launch)
     with open_session(devices=[0, 1], output_root=tmp_path, tune="off") as session:
-        result = session.bfs(graph, preset="maxmemory", native_options=options)
-    assert result.report["session_policy"]["memory_backend"] == backend
+        result = session.bfs(graph, preset=preset, native_options=options)
+    policy = result.report["session_policy"]
+    assert policy["memory_backend"] == backend
+    if dimensions == 24 and backend == "permutation_bitmap":
+        assert policy["selection_reason"] == "CERTIFIED_PACKED_ORBIT_FITS_CONSERVATIVE_BUDGET"
 
 
 @pytest.mark.parametrize("preset, batch_abi, series_abi, unbounded, explicit, strategy", [
