@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -174,6 +175,12 @@ def repack_artifact(artifact_dir, source, output):
         write_json(manifest_path, manifest)
 
         original_prefix = manifest_path.parent.relative_to(tree).as_posix() + "/"
+        expected_native = native_records(original, original_prefix)
+        # Older wheel unpack releases extract regular files without their ZIP
+        # permissions. Restore from the checked archive before calculating RECORD.
+        for file, (_, _, mode) in expected_native.items():
+            (manifest_path.parent / file).chmod(stat.S_IMODE(mode))
+
         prefix = original_prefix
         if version is not None:
             update_wheel_version(tree, version)
@@ -182,7 +189,7 @@ def repack_artifact(artifact_dir, source, output):
                 prefix = prefix.replace(f"multigpubfs-{old}.data/", f"multigpubfs-{new}.data/", 1)
         subprocess.run([sys.executable, "-m", "wheel", "pack", "-d", str(packed), str(tree)], check=True)
         wheel, = packed.glob("*.whl")
-        if native_records(original, original_prefix) != native_records(wheel, prefix):
+        if expected_native != native_records(wheel, prefix):
             raise ValueError("Native payload or file modes changed during wheel repack")
         receipt.update(wheel=wheel.name, size=wheel.stat().st_size, sha256=sha256_file(wheel), manifest=manifest)
         write_json(packed / "manifest.json", receipt)
