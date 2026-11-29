@@ -136,10 +136,11 @@ def rebuild_native_cli(repo, native, scratch, manifest, target):
     if dirty:
         raise ValueError("The Rust CLI build requires the checked-out Git sources")
 
-    libraries = native / "lib"
+    libraries = (native / "lib").resolve(strict=True)
+    scratch = scratch.resolve(strict=True)
     linker = scratch / "link"
     linker.mkdir()
-    (linker / "libcudart.so").symlink_to(libraries / "libcudart.so.12")
+    (linker / "libcudart.so").symlink_to((libraries / "libcudart.so.12").resolve(strict=True))
     build = scratch / "cargo-target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(build), MGBFS_CUDA_LIB_DIR=str(libraries),
                MGBFS_CUDART_LIB_DIR=str(linker), LD_LIBRARY_PATH=str(libraries))
