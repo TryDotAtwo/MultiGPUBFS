@@ -250,4 +250,26 @@ int main() {
   assert(mgbfs_nccl_create_with_cancel(0,2,0,&id,&startup,nullptr,0,
       cancellation_probe,&cancel_after) == 7);
   assert(startup == nullptr && init_calls == calls_before);
+
+  // Explicit retirement must see the same failure even if packet cancellation
+  // already attempted the abort and cleared the NCCL handle inside the waiter.
+  for (bool abort_in_waiter : {false, true}) {
+    void* retiring = nullptr;
+    async_state = ncclSuccess;
+    assert(mgbfs_nccl_create(0, 2, 0, &id, &retiring, nullptr, 0) == 0);
+    fail_stage = 7;
+    const int before = abort_calls;
+    if (abort_in_waiter) {
+      assert(mgbfs_nccl_bind_cancel(retiring, cancellation_probe, &cancel_after) == 0);
+      async_state = ncclInProgress;
+      cancel_after = 2;
+      assert(mgbfs_nccl_segment_packet_v1(retiring, &byte, 1, 1, 1, nullptr) == 7);
+      assert(abort_calls == before + 1);
+    }
+    assert(mgbfs_nccl_abort(retiring) == 2);
+    assert(mgbfs_nccl_abort(retiring) == 2);
+    assert(abort_calls == before + 1);
+    mgbfs_nccl_destroy(retiring);
+    fail_stage = 0;
+  }
 }

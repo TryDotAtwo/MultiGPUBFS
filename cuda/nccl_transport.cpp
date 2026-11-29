@@ -27,6 +27,7 @@ struct Comm {
   int (*retirement_probe)(void*,int){};
   void* retirement_context{};
   bool terminal_started{}, retirement_failed{};
+  int terminal_abort_status{13};
   std::atomic<uint32_t>* terminal_host{};
   uint32_t* terminal_device{};
 #ifdef MGBFS_NCCL_LSA
@@ -104,8 +105,9 @@ int await_nccl(Comm* p, ncclResult_t submitted, ncclResult_t* failure) {
   }
 }
 int terminal_abort(Comm* p) {
-  if(!p || !p->value)return p?0:1;
-  if(p->terminal_started)return 13;
+  if(!p)return 1;
+  if(p->terminal_started)return p->terminal_abort_status;
+  if(!p->value)return 0;
   p->terminal_started=true;
   if(p->terminal_host)p->terminal_host->fetch_or(1,std::memory_order_release);
 #ifdef MGBFS_NCCL_LSA
@@ -121,7 +123,8 @@ int terminal_abort(Comm* p) {
       if(ncclCommGetAsyncError(p->value,&status)!=ncclSuccess ||
          std::chrono::steady_clock::now()>=deadline) {
         if(p->retirement_probe)p->retirement_probe(p->retirement_context,-1);
-        p->retirement_failed=true;return 11;
+        p->retirement_failed=true;
+        return p->terminal_abort_status=11;
       }
       std::this_thread::yield();
     }
@@ -130,7 +133,8 @@ int terminal_abort(Comm* p) {
     if(status!=ncclSuccess || cudaDeviceSynchronize()!=cudaSuccess ||
        (!p->retirement_probe && p->world!=1)) {
       if(p->retirement_probe)p->retirement_probe(p->retirement_context,-1);
-      p->retirement_failed=true;return 12;
+      p->retirement_failed=true;
+      return p->terminal_abort_status=12;
     }
     if(trace)std::fprintf(stderr,"MGBFS_FAILURE_TEARDOWN rank=%u stage=external_readers_drain_end\n",p->rank);
     if(p->retirement_probe) {
@@ -141,7 +145,8 @@ int terminal_abort(Comm* p) {
       }
       if(acknowledged!=1) {
         p->retirement_probe(p->retirement_context,-1);
-        p->retirement_failed=true;return 13;
+        p->retirement_failed=true;
+        return p->terminal_abort_status=13;
       }
     }
     // A one-rank communicator has no peer that can retain our window. The
@@ -157,11 +162,12 @@ int terminal_abort(Comm* p) {
   // NCCL abort has no external LSA reader whose window could be unmapped.
   if(p->retirement_probe) {
 #ifdef MGBFS_NCCL_LSA
-    if(p->readers_retired)return status==ncclSuccess?0:2;
+    if(p->readers_retired)return p->terminal_abort_status=(status==ncclSuccess?0:2);
 #endif
     if(status!=ncclSuccess || cudaDeviceSynchronize()!=cudaSuccess) {
       p->retirement_failed=true;
-      p->retirement_probe(p->retirement_context,-1);return 14;
+      p->retirement_probe(p->retirement_context,-1);
+      return p->terminal_abort_status=14;
     }
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(120);
     int ready=p->retirement_probe(p->retirement_context,1);
@@ -169,9 +175,13 @@ int terminal_abort(Comm* p) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       ready=p->retirement_probe(p->retirement_context,0);
     }
-    if(ready!=1) {p->retirement_failed=true;p->retirement_probe(p->retirement_context,-1);return 13;}
+    if(ready!=1) {
+      p->retirement_failed=true;
+      p->retirement_probe(p->retirement_context,-1);
+      return p->terminal_abort_status=13;
+    }
   }
-  return status==ncclSuccess?0:2;
+  return p->terminal_abort_status=(status==ncclSuccess?0:2);
 }
 }
 extern "C" int mgbfs_nccl_unique_id(void* out){if(!out)return 1;static_assert(sizeof(ncclUniqueId)==128);return ncclGetUniqueId(static_cast<ncclUniqueId*>(out))==ncclSuccess?0:2;}
@@ -317,7 +327,8 @@ extern "C" void mgbfs_nccl_destroy(void* raw){delete static_cast<Comm*>(raw);}
 extern "C" int mgbfs_nccl_abort(void* raw){
   auto* p = static_cast<Comm*>(raw);
   if(!p) return 1;
-  if(!p->value) return 0;
+  // The waiter may have already consumed the handle during cancellation.
+  if(!p->value) return terminal_abort(p);
   std::fprintf(stderr,"MGBFS_FAILURE_TEARDOWN rank=%u stage=nccl_abort_begin\n",p->rank);
   const auto status=terminal_abort(p);
   std::fprintf(stderr,"MGBFS_FAILURE_TEARDOWN rank=%u stage=nccl_abort_end code=%d\n",p->rank,int(status));

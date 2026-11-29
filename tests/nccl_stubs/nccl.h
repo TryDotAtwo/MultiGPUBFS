@@ -33,7 +33,7 @@ inline int ncclCommInitRankConfig(ncclComm_t* p, int, ncclUniqueId, int,
 }
 inline int ncclCommDestroy(ncclComm_t) { ++destroy_calls; return 0; }
 inline int ncclCommFinalize(ncclComm_t) { ++finalize_calls; return 0; }
-inline int ncclCommAbort(ncclComm_t) { ++abort_calls; return 0; }
+inline int ncclCommAbort(ncclComm_t) { ++abort_calls; return fail_stage == 7 ? ncclInvalidUsage : ncclSuccess; }
 inline int ncclGroupStart() { if (fail_stage == 1) return 1; ++group_depth; return 0; }
 inline int ncclSend(const void*, std::size_t, int, int peer, ncclComm_t, void*) { ++send_calls; last_send_peer = peer; return fail_stage == 2 || (fail_stage == 5 && send_calls == 2); }
 inline int ncclRecv(void*, std::size_t, int, int peer, ncclComm_t, void*) { ++recv_calls; last_recv_peer = peer; return fail_stage == 3 || (fail_stage == 6 && recv_calls == 2); }

@@ -1797,10 +1797,12 @@ impl Comm {
     fn abort_once(&self) {
         if !self.aborted.get() && !self.ptr.is_null() {
             crate::session_cache::permit_comm(false);
-            let status = unsafe { mgbfs_nccl_abort(self.ptr) };
+            let result = crate::generic_native::checked!(mgbfs_nccl_abort, unsafe {
+                mgbfs_nccl_abort(self.ptr)
+            });
             self.aborted.set(true);
-            if status != 0 {
-                eprintln!("SEGMENTED_COMM_ABORT_ERROR code={status}");
+            if let Err(error) = result {
+                eprintln!("SEGMENTED_COMM_ABORT_ERROR {error}");
             }
         }
     }
@@ -4222,6 +4224,13 @@ impl SegmentedDistributedBfs {
             crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(lane.stream.ptr)
             })?;
+        }
+        if crate::native_fault::failed() {
+            // A previously agreed stop still needs a successful retirement vote.
+            return Err(format!(
+                "SEGMENTED_FINISH_NATIVE_FAULT {}",
+                crate::native_fault::snapshot()["native_error"]
+            ));
         }
         Ok(())
     }
