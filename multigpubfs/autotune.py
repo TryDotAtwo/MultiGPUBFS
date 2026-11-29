@@ -83,7 +83,7 @@ def _dependency_identity_uncached(native,env):
 _dependency_cache={}
 def _stat_identity(path):
  try:
-  s=Path(path).stat();return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+  s=os.stat(path);return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
  except OSError:return None
 
 def _dependency_identity(native,env):

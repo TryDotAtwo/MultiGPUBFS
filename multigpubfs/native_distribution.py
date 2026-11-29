@@ -2,11 +2,13 @@
 import hashlib,json,os,shutil,subprocess,sys,sysconfig
 from pathlib import Path
 
-def _stream_digest(path):
+def _digest_stream(stream):
  digest=hashlib.sha256()
- with Path(path).open('rb') as stream:
-  for chunk in iter(lambda:stream.read(4<<20),b''):digest.update(chunk)
+ for chunk in iter(lambda:stream.read(4<<20),b''):digest.update(chunk)
  return digest.hexdigest()
+
+def _stream_digest(path):
+ with Path(path).open('rb') as stream:return _digest_stream(stream)
 
 def _file_digest(path):
  from .generic_session import _active
@@ -44,6 +46,28 @@ def prepare_for_activation():
  from .native_assets import current_root
  if current_root(index,universal=_external_ranks()) is None:native_runtime()
 
+_BUNDLE_NCCL='lib/libnccl.so.2'
+_PROFILE_NCCL_MAX_BYTES=1<<30
+_nccl_profile_digests={}
+
+def _remember_nccl_digest(key,digest):
+ if len(_nccl_profile_digests)>=8:_nccl_profile_digests.clear()
+ _nccl_profile_digests[key]=digest
+
+def _verify_bundled_nccl(path,expected):
+ from .autotune import _stat_identity
+ resolved=path.resolve()
+ with resolved.open('rb') as library:
+  stamp=_stat_identity(library.fileno())
+  key=(str(resolved),stamp)
+  digest=_nccl_profile_digests.get(key)
+  if digest is None:digest=_digest_stream(library)
+  if (digest!=expected or stamp is None or _stat_identity(library.fileno())!=stamp
+      or _stat_identity(path)!=stamp):
+   raise RuntimeError('NATIVE_BUNDLE_CHECKSUM_'+_BUNDLE_NCCL)
+  if 0<stamp[2]<=_PROFILE_NCCL_MAX_BYTES and key not in _nccl_profile_digests:
+   _remember_nccl_digest(key,digest)
+
 def native_runtime(explicit=None):
  env=dict(os.environ)
  override=explicit or env.get('MGBFS_EXECUTABLE')
@@ -52,8 +76,11 @@ def native_runtime(explicit=None):
  if binary.is_file():
   manifest=json.loads((root/'manifest.json').read_text())
   if manifest.get('schema')!=1:raise RuntimeError('NATIVE_BUNDLE_MANIFEST_SCHEMA')
-  for name in manifest['sha256']:
-   if _file_digest(root/name)!=manifest['sha256'][name]:raise RuntimeError('NATIVE_BUNDLE_CHECKSUM_'+name)
+  for name,expected in manifest['sha256'].items():
+   if name==_BUNDLE_NCCL:
+    _verify_bundled_nccl(root/name,expected)
+   elif _file_digest(root/name)!=expected:
+    raise RuntimeError('NATIVE_BUNDLE_CHECKSUM_'+name)
   libraries=[str(root/'lib')];pure=Path(sysconfig.get_paths()['purelib'])
   toolkit=None if manifest.get('bundled_runtime') else manifest.get('cuda_toolkit')
   if toolkit:
@@ -74,8 +101,6 @@ def native_runtime(explicit=None):
  if binary:return binary,env
  raise RuntimeError('MGBFS_EXECUTABLE_NOT_FOUND: install a Linux CUDA native wheel or build scripts/build_native_wheel.py and install its wheel')
 
-_nccl_profile_digests={}
-
 def _with_profile_nccl(identity,dependency,env):
  # An external config or loader interposition cannot be attested by a library digest.
  if dependency is None or 'NCCL_CONF_FILE' in env or env.get('LD_PRELOAD') or env.get('LD_AUDIT'):
@@ -87,7 +112,7 @@ def _with_profile_nccl(identity,dependency,env):
  from .autotune import _stat_identity
  from .process_control import profile_timeout
  stamp=_stat_identity(path)
- if stamp is None or not 0<stamp[2]<=1<<30 or not Path(path).is_file():return identity
+ if stamp is None or not 0<stamp[2]<=_PROFILE_NCCL_MAX_BYTES or not Path(path).is_file():return identity
  key=(path,stamp)
  digest=_nccl_profile_digests.get(key)
  if digest is None:
@@ -105,8 +130,7 @@ print(digest.hexdigest())
   digest=result.stdout.strip()
   if (result.returncode or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest)
       or _stat_identity(path)!=stamp):return identity
-  if len(_nccl_profile_digests)>=8:_nccl_profile_digests.clear()
-  _nccl_profile_digests[key]=digest
+  _remember_nccl_digest(key,digest)
  return dict(identity,nccl_library_sha256=digest)
 
 def _runtime_identity_uncached(native,env,*,profile_nccl=False):
