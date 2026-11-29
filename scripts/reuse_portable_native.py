@@ -63,6 +63,7 @@ def changed_package(git, source, target):
         if (len(path.parts) > 1 and path.parts[0] in {"docs", "tests"}) or path.as_posix() in {
             ".github/workflows/native-contracts.yml",
             ".github/workflows/package-native.yml",
+            ".github/workflows/upload-existing-native-release.yml",
             ".github/workflows/verify-pip-release.yml",
             "scripts/reuse_portable_native.py",
         }:
