@@ -2412,11 +2412,14 @@ impl SegmentedDistributedBfs {
         let base = prepared?;
         let d = base.device;
         let stream = base.stream.ptr;
-        let comm = if let Some(primary) = primary {
-            Rc::clone(&primary.comm)
+        let (comm, reused_communicator) = if let Some(primary) = primary {
+            (Rc::clone(&primary.comm), false)
         } else {
+            // The rank launcher has agreed on the parked NCCL generation.
+            // Taking the communicator clears the cached pointer used by inventory.
             let mut raw = crate::session_cache::comm_take().unwrap_or(ptr::null_mut());
-            if raw.is_null() {
+            let reused = !raw.is_null();
+            if !reused {
                 let mut error = [0i8; 512];
                 crate::generic_native::checked!(mgbfs_nccl_create, unsafe {
                     mgbfs_nccl_create(
@@ -2430,11 +2433,14 @@ impl SegmentedDistributedBfs {
                     )
                 })?;
             }
-            Rc::new(Comm {
-                ptr: raw,
-                healthy: Cell::new(false),
-                aborted: Cell::new(false),
-            })
+            (
+                Rc::new(Comm {
+                    ptr: raw,
+                    healthy: Cell::new(false),
+                    aborted: Cell::new(false),
+                }),
+                reused,
+            )
         };
         let using_packet = packet_config.is_some();
         let prepared: Result<_> = (|| {
@@ -2824,7 +2830,12 @@ impl SegmentedDistributedBfs {
             }
         }
         let prepared: Result<_> = (|| {
-            let reserve = crate::generic_memory::admission_reserve_bytes()?;
+            let reserve = match primary {
+                Some(primary) => primary.reserve_bytes,
+                None => {
+                    crate::generic_memory::admission_reserve_for_communicator(reused_communicator)?
+                }
+            };
             let storage_banks = if bitmap_mode {
                 bitmap_banks
             } else {

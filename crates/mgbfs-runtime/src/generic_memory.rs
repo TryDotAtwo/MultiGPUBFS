@@ -20,7 +20,24 @@ pub fn reserve_for_communicator(warmed: bool) -> u64 {
     }
 }
 pub(crate) fn admission_reserve_for_communicator(warmed: bool) -> Result<u64> {
-    if let Ok(value) = std::env::var("MGBFS_GENERIC_VRAM_RESERVE_BYTES") {
+    let reserve = std::env::var("MGBFS_GENERIC_VRAM_RESERVE_BYTES").ok();
+    let warm_floor = std::env::var("MGBFS_GENERIC_VRAM_WARM_FLOOR_BYTES").ok();
+    configured_reserve(warmed, reserve.as_deref(), warm_floor.as_deref())
+}
+
+fn configured_reserve(
+    warmed: bool,
+    reserve: Option<&str>,
+    warm_floor: Option<&str>,
+) -> Result<u64> {
+    if let (true, Some(floor)) = (warmed, warm_floor) {
+        // The live inventory has already excluded this communicator's NCCL allocations.
+        let floor = floor
+            .parse::<u64>()
+            .map_err(|_| "GENERIC_VRAM_WARM_FLOOR_BYTES")?;
+        return Ok(reserve_for_communicator(true).max(floor));
+    }
+    if let Some(value) = reserve {
         return value
             .parse::<u64>()
             .map_err(|_| "GENERIC_VRAM_RESERVE_BYTES".into());
@@ -46,6 +63,29 @@ mod reserve_tests {
                 2u64 << 30
             );
         }
+    }
+
+    #[test]
+    fn calibrated_reserve_preserves_cold_allowance_and_warm_operator_floor() {
+        use super::configured_reserve;
+        let cold = (3u64 << 30).to_string();
+        let operator = (512u64 << 20).to_string();
+        assert_eq!(
+            configured_reserve(false, Some(&cold), Some("0")).unwrap(),
+            3 << 30
+        );
+        assert_eq!(
+            configured_reserve(true, Some(&cold), Some("0")).unwrap(),
+            256 << 20
+        );
+        assert_eq!(
+            configured_reserve(true, Some(&cold), Some(&operator)).unwrap(),
+            512 << 20
+        );
+        assert_eq!(
+            configured_reserve(true, Some(&cold), None).unwrap(),
+            3 << 30
+        );
     }
 }
 

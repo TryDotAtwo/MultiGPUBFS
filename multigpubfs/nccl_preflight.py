@@ -156,16 +156,18 @@ def _check_prefix_exit(attempt, code):
     raise RuntimeError('NCCL_PREFLIGHT_BFS_PREFIX_FAILED')
 
 
-def _stop_at_mandatory_reserve(root, env, reserve, failure, reports):
+def _stop_at_mandatory_reserve(root, env, reserve, failure, reports, *, cached=False):
     floor = max(_COLD_RESERVE_FLOOR, int(env.get('MGBFS_GENERIC_VRAM_RESERVE_BYTES', '0')))
     if reserve != floor:
         return
-    # Each alternative would still have to leave this much free memory.
+    # A fresh communicator would still require the cold floor. A cached
+    # rehearsal may have used a lower live reserve on its existing workers.
+    reserve_field = 'cold_reserve_bytes' if cached else 'reserve_bytes'
     detail = dict(failure, stage='BFS_PREFIX_ADMISSION', transport_status='VERIFIED',
-                  reserve_bytes=reserve, native_code=_PREFIX_HEADROOM)
+                  native_code=_PREFIX_HEADROOM, **{reserve_field: reserve})
     _write(root / 'report.json', {'status':'FAILED', 'failure':detail, 'attempts':reports})
     raise NativeGraphAdmissionError(
-        f'NCCL_PREFLIGHT_BFS_PREFIX_HEADROOM: reserve_bytes={reserve}; evidence={root}',
+        f'NCCL_PREFLIGHT_BFS_PREFIX_HEADROOM: {reserve_field}={reserve}; evidence={root}',
         _PREFIX_HEADROOM)
 
 def _cached_prefix(root, native, devices, env, patch, report, graph, memory_backend):
@@ -303,7 +305,8 @@ def prepare(native, devices, env, output, graph=None):
                             'error':str(error),'seconds':time.monotonic()-started})
             _write(root / 'cached-transport-failure.json', reports[-1])
             if isinstance(error, NativeGraphAdmissionError) and error.native_code == _PREFIX_HEADROOM:
-                _stop_at_mandatory_reserve(root, env, old_report.get('reserve_bytes'), reports[-1], reports)
+                _stop_at_mandatory_reserve(root, env, old_report.get('reserve_bytes'), reports[-1], reports,
+                                           cached=memory_backend != 'legacy')
     for name, policy in alternatives(env):
         attempt = root / name
         attempt.mkdir()
@@ -340,8 +343,12 @@ def prepare(native, devices, env, output, graph=None):
             if ([r.get('rank') for r in ranks] != list(range(len(devices)))
                     or [r.get('device') for r in ranks] != list(devices)):
                 raise RuntimeError('NCCL_PREFLIGHT_RANK_IDENTITY')
-            reserve = reserve_bytes(ranks, env.get('MGBFS_GENERIC_VRAM_RESERVE_BYTES'))
+            explicit_reserve = env.get('MGBFS_GENERIC_VRAM_RESERVE_BYTES')
+            reserve = reserve_bytes(ranks, explicit_reserve)
             patch = dict(policy, MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(reserve))
+            if memory_backend != 'legacy':
+                # Older workers ignore the warm floor and keep the calibrated reserve.
+                patch['MGBFS_GENERIC_VRAM_WARM_FLOOR_BYTES'] = explicit_reserve or '0'
             rehearsal = None
             if graph is not None:
                 # Exercise the graph kernels plus the same NCCL exchange sequence

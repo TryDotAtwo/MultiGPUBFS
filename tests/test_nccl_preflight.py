@@ -76,11 +76,13 @@ class CoordinatorTests(unittest.TestCase):
    if not failed:(root/f'rank-{rank}.json').write_text(json.dumps(dict(verified=True,rank=rank,device=rank,nccl_device_bytes=3<<30)))
    return Process(1 if failed else 0)
   with tempfile.TemporaryDirectory() as d,patch('multigpubfs.nccl_preflight._identity',return_value='test'),patch('multigpubfs.nccl_preflight.subprocess.Popen',side_effect=start):
-   env,r=prepare('fake',[0,1],{},Path(d)/'run')
+   env,r=prepare('fake',[0,1],{'MGBFS_EXPERIMENTAL_SEGMENTED24':'1',
+                             'MGBFS_GENERIC_VRAM_RESERVE_BYTES':str(640<<20)},Path(d)/'run')
    self.assertEqual(r['selected'],'host-staged-ib')
    self.assertEqual(len(r['prior_attempts']),1)
    self.assertEqual(env['NCCL_NET_GDR_LEVEL'],'LOC')
    self.assertEqual(int(env['MGBFS_GENERIC_VRAM_RESERVE_BYTES']),(3<<30)+(512<<20))
+   self.assertEqual(int(env['MGBFS_GENERIC_VRAM_WARM_FLOOR_BYTES']),640<<20)
  def test_explicit_transport_failure_does_not_override_operator(self):
   import tempfile,json
   from pathlib import Path
