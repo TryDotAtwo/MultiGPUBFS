@@ -79,6 +79,29 @@ fn dense_queue_bank_count(world: u32) -> usize {
         3
     }
 }
+fn compact_exchange_bytes(
+    shards: u32,
+    rows: u64,
+    row_bytes: u64,
+    tx_slots: u32,
+    rx_slots: u32,
+) -> Option<u64> {
+    // Charge full wire widths and reserve decoded rows for each additional RX
+    // window. Some codecs use the wire payload directly and need less memory.
+    let wire_windows = u64::from(tx_slots) + u64::from(rx_slots);
+    let extra_decode_windows = u64::from(rx_slots.checked_sub(1)?);
+    let wire_headers = 8 * wire_windows * u64::from(shards).min(rows);
+    (wire_windows + extra_decode_windows)
+        .checked_mul(rows)?
+        .checked_mul(row_bytes)?
+        .checked_add(wire_headers)
+}
+fn compact_producer_bytes(world: u32, shards: u32, rows: u64, row_bytes: u64) -> Option<u64> {
+    let counts_and_status = 4 * u64::from(world) * u64::from(shards) + 8;
+    rows.checked_mul(u64::from(compact_producer_factor(world)))?
+        .checked_mul(row_bytes)?
+        .checked_add(counts_and_status)
+}
 fn transport_queue_bytes(
     world: u32,
     shards: u32,
@@ -92,14 +115,9 @@ fn transport_queue_bytes(
     let row_bytes = 32 + payload;
     let rows = u64::from(rows);
     if compact {
-        // Charge full wire widths and reserve decoded rows for each additional RX
-        // window. Some codecs use the wire payload directly and need less memory.
-        let wire_windows = u64::from(tx_slots) + u64::from(rx_slots);
-        let extra_decode_windows = u64::from(rx_slots.checked_sub(1)?);
-        let wire_headers = 8 * wire_windows * u64::from(shards).min(rows);
-        ((wire_windows + extra_decode_windows + u64::from(compact_producer_factor(world))) * rows)
-            .checked_mul(row_bytes)?
-            .checked_add(wire_headers + 4 * boxes + 8 + 4 * u64::from(world))
+        compact_exchange_bytes(shards, rows, row_bytes, tx_slots, rx_slots)?
+            .checked_add(compact_producer_bytes(world, shards, rows, row_bytes)?)?
+            .checked_add(4 * u64::from(world))
     } else {
         let banks = dense_queue_bank_count(world) as u64;
         (banks * boxes).checked_mul(rows.checked_mul(row_bytes)?.checked_add(4)?)
@@ -578,10 +596,13 @@ impl GenericDistributedMemoryPlan {
         if !self.compact_route_lookahead {
             return 0;
         }
-        let rows = u64::from(self.queue_capacity) * u64::from(compact_producer_factor(self.world));
-        rows * (32 + self.queue_payload_bytes() as u64)
-            + 4 * u64::from(self.world) * u64::from(self.shards)
-            + 8
+        compact_producer_bytes(
+            self.world,
+            self.shards,
+            u64::from(self.queue_capacity),
+            32 + self.queue_payload_bytes() as u64,
+        )
+        .unwrap_or(u64::MAX)
     }
     pub fn transport_bytes(&self) -> u64 {
         transport_queue_bytes(
@@ -639,7 +660,16 @@ impl GenericDistributedMemoryPlan {
             return Err("NATIVE_PATH_SHARED_QUEUE_LAYOUT".into());
         }
         if self.compact_transport {
-            return Ok(self.transport_bytes());
+            // Both sides own their route producers and receive counters. Only
+            // the packet exchange windows move when the search switches sides.
+            return compact_exchange_bytes(
+                self.shards,
+                u64::from(self.queue_capacity),
+                32 + self.queue_payload_bytes() as u64,
+                self.compact_packet_slots,
+                self.compact_receive_slots,
+            )
+            .ok_or_else(|| "NATIVE_PATH_DUAL_ARENA_BYTES".into());
         }
         Ok(self.dense_queue_bank_count() as u64
             * self
@@ -1512,6 +1542,33 @@ mod packet_plan_tests {
             )
             .unwrap();
             assert!(duplicate.capacity < plan.capacity);
+        }
+    }
+
+    #[test]
+    fn bidirectional_compact_paths_reserve_producers_for_both_sides() {
+        let plan = Plan::with_storage_layout(64, 2, 16, 16384, 8192, 16, 4096, 8, true)
+            .unwrap()
+            .with_compact_packet_slots(3)
+            .unwrap()
+            .with_compact_receive_slots(3)
+            .unwrap();
+        assert_eq!(plan.queue_capacity, 65536);
+        let memory = HistoryMemory {
+            extra_row_bytes: 8,
+            shared_path_queues: true,
+        };
+        for lookahead in [false, true] {
+            let plan = plan.clone().with_compact_lookahead(lookahead).unwrap();
+            // Each side routes 8192 inputs times 16 generators into its own producer.
+            let producer = 8192 * 16 * (32 + 64 * 8) + 2 * 16 * 4 + 8;
+            let per_side = producer * (1 + u64::from(lookahead)) + 2 * 4;
+            let exchange = plan.transport_bytes() - per_side;
+            assert_eq!(plan.shared_path_queue_bytes().unwrap(), exchange);
+            assert_eq!(
+                memory.required_bytes(&plan).unwrap(),
+                2 * (plan.device_bytes + 8 * u64::from(plan.capacity)) - exchange
+            );
         }
     }
 }
