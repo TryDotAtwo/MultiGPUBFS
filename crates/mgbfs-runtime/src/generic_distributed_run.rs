@@ -1745,7 +1745,7 @@ fn run_segmented(
     }
     vote?;
     published?;
-    bfs.permit_healthy_communicator_reuse();
+    bfs.permit_quiesced_reuse();
     Ok(())
 }
 
@@ -1801,6 +1801,6 @@ fn publish_segmented_path(
     }
     agreement?;
     published?;
-    bfs.permit_healthy_communicator_reuse();
+    bfs.permit_quiesced_reuse();
     Ok(())
 }

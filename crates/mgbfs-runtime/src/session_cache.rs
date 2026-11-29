@@ -22,6 +22,7 @@ struct Cache {
     comm_hits: u64,
     pool_hits: u64,
     permit_comm: bool,
+    permit_drained_buffers: bool,
     segmented_certified: bool,
     nccl_id: Option<[u8; 128]>,
     #[cfg(feature = "library-owner")]
@@ -45,6 +46,7 @@ impl Default for Cache {
             comm_hits: 0,
             pool_hits: 0,
             permit_comm: false,
+            permit_drained_buffers: false,
             segmented_certified: false,
             nccl_id: None,
             #[cfg(feature = "library-owner")]
@@ -180,10 +182,15 @@ pub fn permit_comm(value: bool) {
         let mut c = c.borrow_mut();
         c.permit_comm = value;
         if !value {
+            c.permit_drained_buffers = false;
             c.nccl_id = None;
             c.segmented_certified = false;
         }
     });
+}
+
+pub(crate) fn permit_drained_buffer_reuse() {
+    CACHE.with(|c| c.borrow_mut().permit_drained_buffers = true);
 }
 /// Advertise the exact previously agreed NCCL generation without taking it.
 /// A parked communicator produced by a non-certified path is rejected: mixed
@@ -276,6 +283,7 @@ pub fn begin(shape: String) {
         c.stream_hits = 0;
         c.event_hits = 0;
         c.permit_comm = false;
+        c.permit_drained_buffers = false;
         c.segmented_certified = false;
         if c.enabled && c.shape != shape {
             c.release_storage();
@@ -332,6 +340,7 @@ pub fn begin_generic(shape: String, required: &[usize]) -> mgbfs_core::Result<()
         c.stream_hits = 0;
         c.event_hits = 0;
         c.permit_comm = false;
+        c.permit_drained_buffers = false;
         c.segmented_certified = false;
         Ok(())
     })
@@ -536,7 +545,10 @@ mod bootstrap_tests {
 }
 
 pub fn generic_buffer_put(ptr: *mut c_void, bytes: usize) -> bool {
-    let allowed = CACHE.with(|c| c.borrow().permit_comm);
+    let allowed = CACHE.with(|c| {
+        let c = c.borrow();
+        c.permit_comm || c.permit_drained_buffers
+    });
     allowed && buffer_put(ptr, bytes)
 }
 

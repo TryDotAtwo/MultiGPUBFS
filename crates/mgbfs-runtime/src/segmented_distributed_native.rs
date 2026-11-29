@@ -4225,12 +4225,20 @@ impl SegmentedDistributedBfs {
         }
         Ok(())
     }
-    pub fn permit_healthy_communicator_reuse(&mut self) {
-        if !self.comm.aborted.get() {
-            self.comm.healthy.set(true);
-            crate::session_cache::certify_segmented_comm();
-            crate::session_cache::permit_comm(true);
+    /// Called after all ranks have drained and published their result.
+    pub fn permit_quiesced_reuse(&mut self) {
+        if crate::native_fault::failed() {
+            return;
         }
+        if self.comm.aborted.get() {
+            // A stopped packet epoch requires a fresh NCCL generation. Its
+            // drained, rank-local allocations can still back the next job.
+            crate::session_cache::permit_drained_buffer_reuse();
+            return;
+        }
+        self.comm.healthy.set(true);
+        crate::session_cache::certify_segmented_comm();
+        crate::session_cache::permit_comm(true);
     }
 }
 // Abort before GenericNativeBfs and its stream fields are dropped. Ordinary

@@ -1843,14 +1843,9 @@ impl SegmentedDistributedBfs {
                 terminal = client.terminal_code();
             }
             self.comm.abort_once();
-            // Cancellation and grant errors can interrupt a route in either the
-            // single-slot receive-progress path or the two-slot lookahead path.
-            // Drain route work before publishing a prefix or releasing its buffers.
-            let exchange = if transport.carousel.is_some() {
-                transport.drain_after_abort()
-            } else {
-                Ok(())
-            };
+            // Both single-slot exchanges and carousels can still reference
+            // producer buffers when a stop interrupts packet progress.
+            let exchange = transport.drain_after_abort();
             let route = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(self.route_stream.ptr)
             });
