@@ -67,7 +67,17 @@ jobs:
         run: |
           directory="$RUNNER_TEMP/native-release"
           wheel="$(jq -er '.wheel' "$directory/manifest.json")"
-          gh release view --repo "$GITHUB_REPOSITORY" --json tagName,isDraft -- "$RELEASE_TAG" |
-            jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and .isDraft == true' > /dev/null
+          source="$(jq -er '.manifest.package_source_commit' "$directory/manifest.json")"
+          ref="refs/tags/$RELEASE_TAG"
+          git check-ref-format "$ref"
+          draft_target="$(gh release view --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,targetCommitish -- "$RELEASE_TAG" |
+            jq -er --arg tag "$RELEASE_TAG" 'select(.tagName == $tag and .isDraft == true) | .targetCommitish')"
+          tag_source="$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" |
+            awk -v ref="$ref" '$2 == ref {base=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : base}')"
+          if [[ "${tag_source:-$draft_target}" != "$source" ]]; then
+            echo "The draft release tag and package source commit must match."
+            exit 1
+          fi
           gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" \
             "$directory/$wheel" "$directory/manifest.json" "$directory/SHA256SUMS"
