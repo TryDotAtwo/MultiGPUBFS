@@ -1,12 +1,14 @@
 """Reuse checksummed native artifacts from an immutable Release or Actions build."""
 
 import argparse
+import base64
 import csv
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -54,7 +56,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def changed_package(git, source, target):
+def changed_package(git, source, target, *, rebuild_cli=False):
     changes = git("diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", source, target, "--")
     entries = iter(changes.split(b"\0")[:-1])
     modules = []
@@ -68,6 +70,8 @@ def changed_package(git, source, target):
             ".github/workflows/verify-pip-release.yml",
             "scripts/reuse_portable_native.py",
         }:
+            continue
+        if rebuild_cli and (path.parts[0] == "crates" or path.as_posix() in {"Cargo.toml", "Cargo.lock"}):
             continue
         if status == b"M" and path.as_posix() == "pyproject.toml":
             previous, current = (git("show", f"{commit}:{path}") for commit in (source, target))
@@ -124,7 +128,42 @@ def native_records(path, prefix):
     return native
 
 
-def repack_artifact(artifact_dir, source, output):
+def rebuild_native_cli(repo, native, scratch, manifest, target):
+    dirty = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "Cargo.toml", "Cargo.lock", "crates"],
+        cwd=repo,
+    )
+    if dirty:
+        raise ValueError("The Rust CLI build requires the checked-out Git sources")
+
+    libraries = native / "lib"
+    linker = scratch / "link"
+    linker.mkdir()
+    (linker / "libcudart.so").symlink_to(libraries / "libcudart.so.12")
+    build = scratch / "cargo-target"
+    env = dict(os.environ, CARGO_TARGET_DIR=str(build), MGBFS_CUDA_LIB_DIR=str(libraries),
+               MGBFS_CUDART_LIB_DIR=str(linker), LD_LIBRARY_PATH=str(libraries))
+    subprocess.run(
+        ["cargo", "+1.75.0", "build", "--locked", "--release", "-p", "mgbfs-cli", "--features", "cuda"],
+        check=True, cwd=repo, env=env,
+    )
+    executable = native / "bin/mgbfs"
+    shutil.copyfile(build / "release/mgbfs", executable)
+    subprocess.run(["patchelf", "--set-rpath", "$ORIGIN/../lib", str(executable)], check=True)
+
+    sys.path.insert(0, str(repo))
+    from multigpubfs.artifact_metadata import elf_runtime_requirements
+    manifest["elf_runtime_requirements"] = elf_runtime_requirements(
+        [executable, *sorted(libraries.glob("*.so*")), *sorted(native.glob("diagnostic_variants/*/*.so"))]
+    )
+    digest = sha256_file(executable)
+    manifest["sha256"]["bin/mgbfs"] = digest
+    manifest["native_binary_source_commit"] = target
+    record_digest = base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
+    return f"sha256={record_digest}", str(executable.stat().st_size)
+
+
+def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False):
     repo = Path(__file__).resolve().parents[1]
 
     def git(*args):
@@ -132,7 +171,7 @@ def repack_artifact(artifact_dir, source, output):
 
     source = git("rev-parse", "--verify", "--end-of-options", source + "^{commit}").decode().strip()
     target = git("rev-parse", "HEAD").decode().strip()
-    modules, version = changed_package(git, source, target)
+    modules, version = changed_package(git, source, target, rebuild_cli=rebuild_cli)
 
     receipt = json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8"))
     name = receipt["wheel"]
@@ -163,6 +202,28 @@ def repack_artifact(artifact_dir, source, output):
         if manifest != receipt["manifest"] or metadata.get("source_commit") != source:
             raise ValueError("The embedded package metadata does not match the Actions wheel receipt")
 
+        original_prefix = manifest_path.parent.relative_to(tree).as_posix() + "/"
+        expected_native = native_records(original, original_prefix)
+        # Older wheel unpack releases extract regular files without their ZIP
+        # permissions. Restore from the checked archive before calculating RECORD.
+        for file, (_, _, mode) in expected_native.items():
+            (manifest_path.parent / file).chmod(stat.S_IMODE(mode))
+
+        if rebuild_cli:
+            cuda_source = manifest.get("cuda_library_source_commit", manifest.get("source_commit"))
+            if not isinstance(cuda_source, str) or not re.fullmatch("[0-9a-f]{40}", cuda_source):
+                raise ValueError("The bundled CUDA library needs an immutable source revision")
+            cuda_tree = git("rev-parse", f"{cuda_source}:cuda").decode().strip()
+            if git("rev-parse", f"{target}:cuda").decode().strip() != cuda_tree:
+                raise ValueError("The CUDA build inputs changed since the bundled library was built")
+            if manifest.get("cuda_source_tree", cuda_tree) != cuda_tree:
+                raise ValueError("The bundled CUDA tree differs from its recorded revision")
+            manifest["cuda_library_source_commit"] = cuda_source
+            manifest["cuda_source_tree"] = cuda_tree
+            digest, size = rebuild_native_cli(repo, manifest_path.parent, Path(scratch), manifest, target)
+            expected_native["bin/mgbfs"] = digest, size, expected_native["bin/mgbfs"][2]
+            receipt["status"] = "BUILT_NEEDS_GPU_ACCEPTANCE"
+
         for path in modules:
             destination = package / path.name
             if not destination.is_file() or destination.read_bytes() != git("show", f"{source}:{path}"):
@@ -173,13 +234,6 @@ def repack_artifact(artifact_dir, source, output):
         manifest["package_source_commit"] = target
         write_json(package_info, metadata)
         write_json(manifest_path, manifest)
-
-        original_prefix = manifest_path.parent.relative_to(tree).as_posix() + "/"
-        expected_native = native_records(original, original_prefix)
-        # Older wheel unpack releases extract regular files without their ZIP
-        # permissions. Restore from the checked archive before calculating RECORD.
-        for file, (_, _, mode) in expected_native.items():
-            (manifest_path.parent / file).chmod(stat.S_IMODE(mode))
 
         prefix = original_prefix
         if version is not None:
@@ -206,8 +260,9 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--source", required=True, help="Git commit used to build the Actions wheel.")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--rebuild-cli", action="store_true", help="Rebuild Rust against the unchanged bundled CUDA library.")
     args = parser.parse_args()
-    repack_artifact(args.artifact_dir, args.source, args.output)
+    repack_artifact(args.artifact_dir, args.source, args.output, rebuild_cli=args.rebuild_cli)
 
 
 if __name__ == "__main__":

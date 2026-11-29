@@ -11,9 +11,13 @@ on:
         required: false
         default: ""
       reuse_package_run:
-        description: Optional successful package-native Actions run (Python-only repack)
+        description: Optional successful package-native Actions run to reuse
         required: false
         default: ""
+      rebuild_cli:
+        description: Build a new Rust CLI against the Actions wheel's unchanged CUDA library
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -31,9 +35,14 @@ jobs:
         env:
           REUSE_RELEASE: ${{ inputs.reuse_release }}
           REUSE_RUN: ${{ inputs.reuse_package_run }}
+          REBUILD_CLI: ${{ inputs.rebuild_cli }}
         run: |
           if [[ -n "$REUSE_RELEASE" && -n "$REUSE_RUN" ]]; then
             echo "Choose one packaging input."
+            exit 1
+          fi
+          if [[ "$REBUILD_CLI" == true && -z "$REUSE_RUN" ]]; then
+            echo "Rust-only rebuild requires reuse_package_run."
             exit 1
           fi
           if [[ -z "$REUSE_RUN" ]]; then
@@ -42,6 +51,11 @@ jobs:
             rustup toolchain install 1.75.0 --profile minimal
             python3 -m pip install build wheel
           else
+            if [[ "$REBUILD_CLI" == true ]]; then
+              sudo apt-get update -qq
+              sudo apt-get install -y patchelf binutils
+              rustup toolchain install 1.75.0 --profile minimal
+            fi
             python3 -m pip install wheel
           fi
       - name: Check private runtime contracts
@@ -62,12 +76,13 @@ jobs:
         env:
           REUSE_RELEASE: ${{ inputs.reuse_release }}
         run: python3 scripts/reuse_portable_native.py "$REUSE_RELEASE"
-      - name: Repack a checked Actions wheel with unchanged native parts
+      - name: Repack a checked Actions wheel with its bundled CUDA libraries
         shell: bash
         if: inputs.reuse_package_run != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REUSE_RUN: ${{ inputs.reuse_package_run }}
+          REBUILD_CLI: ${{ inputs.rebuild_cli }}
         run: |
           [[ "$REUSE_RUN" =~ ^[0-9]+$ ]]
           source="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN" |
@@ -79,14 +94,24 @@ jobs:
           if ! git cat-file -e "$source^{commit}"; then
             git fetch --no-tags --depth=1 origin "$source"
           fi
-          if ! git diff --quiet "$source" HEAD -- Cargo.toml Cargo.lock crates cuda; then
+          if [[ "$REBUILD_CLI" != true ]] && ! git diff --quiet "$source" HEAD -- Cargo.toml Cargo.lock crates cuda; then
             echo "Native sources changed since the package run."
             exit 1
           fi
+          artifact="$RUNNER_TEMP/mgbfs-package-source"
           gh run download "$REUSE_RUN" --repo "$GITHUB_REPOSITORY" --name native-pip-wheel \
-            --dir "$RUNNER_TEMP/mgbfs-package-source"
-          python3 scripts/reuse_portable_native.py --artifact-dir "$RUNNER_TEMP/mgbfs-package-source" \
-            --source "$source" --output dist-native
+            --dir "$artifact"
+          flags=()
+          if [[ "$REBUILD_CLI" == true ]]; then
+            cuda_source="$(jq -er '(.manifest.cuda_library_source_commit // .manifest.source_commit)
+                | select(test("^[0-9a-f]{40}$"))' "$artifact/manifest.json")"
+            if ! git cat-file -e "$cuda_source^{commit}"; then
+              git fetch --no-tags --depth=1 origin "$cuda_source"
+            fi
+            flags+=(--rebuild-cli)
+          fi
+          python3 scripts/reuse_portable_native.py --artifact-dir "$artifact" \
+            --source "$source" --output dist-native "${flags[@]}"
       - name: Assemble wheel with private redistributables
         if: inputs.reuse_package_run == ''
         run: |
@@ -97,6 +122,7 @@ jobs:
       - name: Test clean Linux pip install without setup script
         env:
           REQUIRE_SEGMENTED_ABI: ${{ inputs.reuse_release == '' && '1' || '0' }}
+          REBUILD_CLI: ${{ inputs.rebuild_cli }}
         run: |
           python3 -m venv /tmp/pip-native-clean
           /tmp/pip-native-clean/bin/python -m pip install dist-native/*.whl
@@ -118,6 +144,11 @@ jobs:
           missing=[line for line in result.stdout.splitlines() if 'not found' in line and 'libcuda.so.1' not in line]
           assert not missing, missing
           assert '/tmp/pip-native-clean/' in result.stdout
+          if os.environ['REBUILD_CLI'] == 'true':
+              assert manifest['native_binary_source_commit'] == os.environ['GITHUB_SHA']
+              for name in ('libmgbfs_cuda.so', 'libcudart.so.12', 'libnccl.so.2'):
+                  assert any(line.split()[:3] == [name, '=>', str(root/'lib'/name)]
+                             for line in result.stdout.splitlines()), result.stdout
           if os.environ['REQUIRE_SEGMENTED_ABI'] == '1':
               library=root/'lib/libmgbfs_cuda.so'
               assert any(line.split()[:3] == ['libmgbfs_cuda.so', '=>', str(library)]
