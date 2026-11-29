@@ -697,6 +697,9 @@ impl Scheduler {
             return Err("SEGMENT_PACKET_CLOSED_RANK".into());
         }
         match frame {
+            Frame::Offer(_) | Frame::Seal(_) if self.closed_count != 0 => {
+                return Err("SEGMENT_PACKET_ACTIVITY_AFTER_CLOSE".into());
+            }
             Frame::Offer(packet) => {
                 let destination = packet.destination as usize;
                 if packet.depth != self.depth
@@ -739,19 +742,12 @@ impl Scheduler {
                 self.sealed_count += 1;
             }
             Frame::Close => {
-                if self.endpoint[rank].is_some()
-                    || self.pending[rank].is_some()
-                    || self.active.iter().flatten().flatten().any(|credit| {
-                        credit.packet.source as usize == rank
-                            || credit.packet.destination as usize == rank
-                    })
-                    || self
-                        .pending
-                        .iter()
-                        .flatten()
-                        .any(|p| p.destination as usize == rank)
+                // A rank is needed for Commit even if it has no packets. An
+                // accepted Offer marks the layer until Commit resets the sequence.
+                if self.sealed_count != 0
+                    || self.next_sequence.iter().any(|&sequence| sequence != 0)
                 {
-                    return Err("SEGMENT_PACKET_CLOSE_WITH_LIVE_CREDIT".into());
+                    return Err("SEGMENT_PACKET_CLOSE_DURING_LAYER".into());
                 }
                 self.closed[rank] = true;
                 self.closed_count += 1;
@@ -1648,6 +1644,77 @@ mod tests {
         assert_eq!(hub.join().unwrap().unwrap(), Some(PACKET_DEADLINE));
         release.send(()).unwrap();
         writer.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn hub_distinguishes_premature_close_from_clean_retirement() {
+        let run = |frames: &[(u32, Frame)]| {
+            let (sender, inbox) = mpsc::sync_channel(frames.len());
+            for &(rank, frame) in frames {
+                sender.send(HubInput::Frame(rank, Ok(frame))).unwrap();
+            }
+            drop(sender);
+            let (outputs, writes): (Vec<_>, Vec<_>) = (0..2)
+                .map(|_| mpsc::sync_channel(PEER_OUTPUT_CAPACITY))
+                .unzip();
+            let result = schedule_hub(&outputs, inbox, Scheduler::with_receive_slots(2, 2, 8, 3));
+            let frames: Vec<Vec<_>> = writes
+                .iter()
+                .map(|peer| peer.try_iter().collect())
+                .collect();
+            (result, frames)
+        };
+
+        assert_eq!(
+            run(&[(0, Frame::Seal(0)), (1, Frame::Close)]),
+            (
+                Err("SEGMENT_PACKET_CLOSE_DURING_LAYER".into()),
+                vec![vec![], vec![]]
+            )
+        );
+        assert_eq!(
+            run(&[(1, Frame::Close), (0, Frame::Seal(0))]),
+            (
+                Err("SEGMENT_PACKET_ACTIVITY_AFTER_CLOSE".into()),
+                vec![vec![], vec![]]
+            )
+        );
+        assert_eq!(
+            run(&[(1, Frame::Close), (0, Frame::Offer(packet(0, 1, 0)))]).0,
+            Err("SEGMENT_PACKET_ACTIVITY_AFTER_CLOSE".into())
+        );
+        let delivered = packet(0, 1, 0);
+        assert_eq!(
+            run(&[
+                (0, Frame::Offer(delivered)),
+                (0, Frame::Ack(delivered)),
+                (1, Frame::Received(delivered)),
+                (1, Frame::Ack(delivered)),
+                (1, Frame::Close),
+            ])
+            .0,
+            Err("SEGMENT_PACKET_CLOSE_DURING_LAYER".into())
+        );
+        assert_eq!(
+            run(&[
+                (0, Frame::Seal(0)),
+                (1, Frame::Seal(0)),
+                (0, Frame::Close),
+                (1, Frame::Close),
+            ]),
+            (
+                Ok(None),
+                vec![vec![Frame::Commit(0)], vec![Frame::Commit(0)]]
+            )
+        );
+        assert_eq!(
+            run(&[
+                (0, Frame::Seal(0)),
+                (1, Frame::Fail(PACKET_DEADLINE)),
+                (1, Frame::Close),
+            ]),
+            (Ok(Some(PACKET_DEADLINE)), vec![vec![], vec![]])
+        );
     }
 
     #[test]
