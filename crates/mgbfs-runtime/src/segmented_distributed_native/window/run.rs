@@ -5,9 +5,10 @@ use super::{
     write_pair, SegmentedDistributedBfs,
 };
 use crate::generic_distributed_native::DistributedAdvance;
-use crate::path_csr::{io_error, TransitionSpool};
+use crate::path_csr::{io_error, lineage_io_stop_reason, TransitionSpool, LINEAGE_IO_STOP};
 use crate::segmented_packet_transport::{
-    PACKET_CANCELLED, PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_LIMIT,
+    PACKET_CANCELLED, PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO,
+    PACKET_LINEAGE_LIMIT,
 };
 use mgbfs_core::Result;
 use serde_json::{json, Value};
@@ -44,19 +45,20 @@ fn stop_reason(code: u32) -> Option<&'static str> {
         CUDA_MEMORY => Some("CUDA_MEMORY"),
         PACKET_LINEAGE_LIMIT => Some("LINEAGE_LIMIT"),
         PACKET_LINEAGE_DISK_FULL => Some("LINEAGE_DISK_FULL"),
+        PACKET_LINEAGE_IO => Some(LINEAGE_IO_STOP),
         _ => None,
     }
 }
 
-fn artifact_code(error: &str) -> u32 {
-    match error {
+pub(in crate::segmented_distributed_native) fn artifact_stop_code(error: &str) -> Option<u32> {
+    Some(match error {
         "CANCELLED" => PACKET_CANCELLED,
         "TIME_LIMIT" => PACKET_DEADLINE,
         "CUDA_MEMORY" | "SEGMENTED_WINDOW_LOOKUP_RESOURCE" => CUDA_MEMORY,
         "LINEAGE_LIMIT" => PACKET_LINEAGE_LIMIT,
         "LINEAGE_DISK_FULL" => PACKET_LINEAGE_DISK_FULL,
-        _ => ARTIFACT_ERROR,
-    }
+        _ => lineage_io_stop_reason(error).map(|_| PACKET_LINEAGE_IO)?,
+    })
 }
 
 fn unused(path: &Path) -> Result<()> {
@@ -515,13 +517,15 @@ impl SegmentedDistributedBfs {
         &mut self,
         local: &Result<T>,
     ) -> Result<Option<&'static str>> {
-        let code = local.as_ref().err().map_or(0, |error| artifact_code(error));
+        let code = local.as_ref().err().map_or(0, |error| {
+            artifact_stop_code(error).unwrap_or(ARTIFACT_ERROR)
+        });
         match self.vote(code)? {
             0 => Ok(None),
             ARTIFACT_ERROR => Err(local
                 .as_ref()
                 .err()
-                .filter(|error| artifact_code(error) == ARTIFACT_ERROR)
+                .filter(|error| artifact_stop_code(error).is_none())
                 .cloned()
                 .unwrap_or_else(|| "SEGMENTED_WINDOW_REMOTE_LINEAGE".into())),
             code => stop_reason(code)

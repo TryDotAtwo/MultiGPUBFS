@@ -23,6 +23,8 @@ pub(crate) const PACKET_DEADLINE: u32 = 102;
 /// A Window owner cannot stage the rest of the uncommitted layer.
 pub(crate) const PACKET_LINEAGE_LIMIT: u32 = 103;
 pub(crate) const PACKET_LINEAGE_DISK_FULL: u32 = 104;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) const PACKET_LINEAGE_IO: u32 = 105;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) type PacketJobToken = [u8; 16];
 
@@ -1649,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_rendezvous_delivers_grant_then_commit_and_propagates_abort() {
+    fn window_lineage_io_aborts_only_the_uncommitted_packet_layer() {
         let reserve = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reserve.local_addr().unwrap();
         drop(reserve);
@@ -1671,13 +1673,13 @@ mod tests {
         assert_eq!(sender.next_after_seal(), Frame::Commit(0));
         assert_eq!(receiver.next_after_seal(), Frame::Commit(0));
         sender.send(Frame::Seal(1)).unwrap();
-        receiver.send(Frame::Fail(PACKET_DEADLINE)).unwrap();
-        assert_eq!(sender.next_after_seal(), Frame::Abort(PACKET_DEADLINE));
+        receiver.send(Frame::Fail(PACKET_LINEAGE_IO)).unwrap();
+        assert_eq!(sender.next_after_seal(), Frame::Abort(PACKET_LINEAGE_IO));
         assert_eq!(
             receiver.next(Some(DEADLINE)),
-            Some(Frame::Abort(PACKET_DEADLINE))
+            Some(Frame::Abort(PACKET_LINEAGE_IO))
         );
-        assert_eq!(sender.terminal_code(), PACKET_DEADLINE);
+        assert_eq!(sender.terminal_code(), PACKET_LINEAGE_IO);
     }
 
     #[test]

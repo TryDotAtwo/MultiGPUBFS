@@ -449,7 +449,17 @@ fn write_owner_csr(
     result
 }
 
+pub(crate) const LINEAGE_IO_STOP: &str = "LINEAGE_IO";
+const LINEAGE_IO_ERROR_PREFIX: &str = "PATH_LINEAGE_IO: ";
+
+pub(crate) fn lineage_io_stop_reason(error: &str) -> Option<&'static str> {
+    (error == LINEAGE_IO_STOP || error.starts_with(LINEAGE_IO_ERROR_PREFIX))
+        .then_some(LINEAGE_IO_STOP)
+}
+
 pub(crate) fn io_error(error: std::io::Error) -> String {
+    use std::io::ErrorKind;
+
     #[cfg(target_os = "linux")]
     if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
         return "LINEAGE_DISK_FULL".into();
@@ -459,7 +469,18 @@ pub(crate) fn io_error(error: std::io::Error) -> String {
     if matches!(error.raw_os_error(), Some(39 | 112)) {
         return "LINEAGE_DISK_FULL".into();
     }
-    format!("PATH_LINEAGE_IO: {error}")
+    // An expected file that is absent, truncated, invalid, or already occupies
+    // the staging path can indicate lost or inconsistent lineage.
+    if matches!(
+        error.kind(),
+        ErrorKind::AlreadyExists
+            | ErrorKind::InvalidData
+            | ErrorKind::NotFound
+            | ErrorKind::UnexpectedEof
+    ) {
+        return format!("PATH_LINEAGE_ARTIFACT_IO: {error}");
+    }
+    format!("{LINEAGE_IO_ERROR_PREFIX}{error}")
 }
 
 #[cfg(test)]
@@ -467,7 +488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disk_exhaustion_is_distinct_from_the_configured_limit() {
+    fn window_lineage_io_distinguishes_storage_stops_from_integrity_faults() {
         use std::io::{Error, ErrorKind};
         #[cfg(target_os = "linux")]
         for code in [libc::ENOSPC, libc::EDQUOT] {
@@ -483,7 +504,27 @@ mod tests {
                 "LINEAGE_DISK_FULL"
             );
         }
-        assert!(io_error(Error::from(ErrorKind::PermissionDenied)).starts_with("PATH_LINEAGE_IO"));
+        #[cfg(target_os = "linux")]
+        let write_failure = Error::from_raw_os_error(libc::EIO);
+        #[cfg(not(target_os = "linux"))]
+        let write_failure = Error::new(ErrorKind::Other, "injected disk I/O failure");
+        assert_eq!(
+            lineage_io_stop_reason(&io_error(write_failure)),
+            Some(LINEAGE_IO_STOP)
+        );
+        assert_eq!(
+            lineage_io_stop_reason(LINEAGE_IO_STOP),
+            Some(LINEAGE_IO_STOP)
+        );
+        for kind in [
+            ErrorKind::AlreadyExists,
+            ErrorKind::InvalidData,
+            ErrorKind::NotFound,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert_eq!(lineage_io_stop_reason(&io_error(Error::from(kind))), None);
+        }
+        assert_eq!(lineage_io_stop_reason("PATH_LINEAGE_CHILD_ORDER"), None);
     }
 
     #[test]

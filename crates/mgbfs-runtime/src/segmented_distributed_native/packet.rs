@@ -8,8 +8,8 @@ use super::{
 use crate::segmented_packet_transport::{
     decode_runs, encode_runs, packet_wire_kernel, Frame as PacketFrame, Packet, PacketBytes,
     PacketClient, PacketEndpoint, PacketJobToken, PacketWireFn, ShardRun, PACKET_CANCELLED,
-    PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_LIMIT, REMOTE_FAILURE,
-    SHARD_DESCRIPTOR_BYTES,
+    PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
+    REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
@@ -941,7 +941,11 @@ pub(super) struct PacketLayerStats {
 fn packet_prefix_stop(code: u32) -> bool {
     matches!(
         code,
-        10 | PACKET_CANCELLED | PACKET_DEADLINE | PACKET_LINEAGE_LIMIT | PACKET_LINEAGE_DISK_FULL
+        10 | PACKET_CANCELLED
+            | PACKET_DEADLINE
+            | PACKET_LINEAGE_LIMIT
+            | PACKET_LINEAGE_DISK_FULL
+            | PACKET_LINEAGE_IO
     )
 }
 #[derive(Debug)]

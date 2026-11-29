@@ -5,6 +5,7 @@ mod lineage;
 mod run;
 
 use self::lineage::{FinishedSpool, LineageCatalog, LineageSource, LineageTile, Writer};
+pub(super) use self::run::artifact_stop_code;
 use super::nearest::{target_lookup_kernel, FindTargets, TargetLookup, Targets};
 use super::{
     ArenaPurpose, BatchHashShard, PacketOwnerShard, Plan, Range, RootSpec, Segment,

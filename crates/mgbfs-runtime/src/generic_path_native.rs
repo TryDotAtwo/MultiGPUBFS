@@ -1664,7 +1664,7 @@ fn window_stop_reason(error: &str) -> Option<&'static str> {
     match error {
         "LINEAGE_LIMIT" => Some("LINEAGE_LIMIT"),
         "LINEAGE_DISK_FULL" => Some("LINEAGE_DISK_FULL"),
-        _ => query_stop_reason(error),
+        _ => crate::path_csr::lineage_io_stop_reason(error).or_else(|| query_stop_reason(error)),
     }
 }
 
@@ -1683,7 +1683,8 @@ pub(crate) fn agree_path_stop<T>(
         Some("TIME_LIMIT") => 2,
         Some("LINEAGE_LIMIT") => 3,
         Some("LINEAGE_DISK_FULL") => 4,
-        Some(_) => 5,
+        Some(error) if crate::path_csr::lineage_io_stop_reason(error).is_some() => 5,
+        Some(_) => 6,
     };
     match bfs.path_vote(code)? {
         0 => Ok(None),
@@ -1691,6 +1692,7 @@ pub(crate) fn agree_path_stop<T>(
         2 => Ok(Some("TIME_LIMIT")),
         3 => Ok(Some("LINEAGE_LIMIT")),
         4 => Ok(Some("LINEAGE_DISK_FULL")),
+        5 => Ok(Some(crate::path_csr::LINEAGE_IO_STOP)),
         _ => Err(local
             .as_ref()
             .err()

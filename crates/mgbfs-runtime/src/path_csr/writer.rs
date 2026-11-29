@@ -47,7 +47,7 @@ impl<T: Send + 'static> TransitionWriter<T> {
                 }
                 spool
             })
-            .map_err(super::io_error)?;
+            .map_err(|error| format!("PATH_LINEAGE_WRITER_START: {error}"))?;
         Ok(Self {
             input: Some(input),
             output,
