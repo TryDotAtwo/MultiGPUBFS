@@ -186,19 +186,28 @@ class Pool:
   self.close_nearest();self.close_workers();self.temporary.cleanup()
 
 def invalidate_launch_group(selection):
- """Discard a generation if receipt aggregation fails after all rank jobs."""
- if selection is None:return
+ """Retire every worker when a native job or its receipt invalidates the group."""
+ if selection is None:return []
  pool,generation,workers,_,_=selection
- _invalidate_generation(pool,generation,workers)
+ return _invalidate_generation(pool,generation,workers)
 
 def _invalidate_generation(pool,generation,workers):
- if pool is not _active or generation!=pool.generation or tuple(pool.workers)!=workers:return
+ if pool is not _active or generation!=pool.generation or tuple(pool.workers)!=workers:return []
  pool.poisoned=True
  getattr(pool,'communication_profiles',{}).clear()
+ # A native job can write its error response while the worker remains alive.
+ # Tear down OS processes under one group deadline, including responded ranks.
+ from .launch import _stop_rank_jobs
  for worker in workers:
-  if worker.process.poll() is None:worker.process.terminate()
- try:pool.close_workers()
- except Exception as error:print('GENERIC_SESSION_POISON_CLEANUP_FAILED '+str(error),flush=True)
+  try:(worker.root/'shutdown').touch()
+  except OSError:pass
+ try:
+  survivors=_stop_rank_jobs([worker.process for worker in workers])
+  if not survivors:pool.close_workers()
+  return survivors
+ except Exception as error:
+  print('GENERIC_SESSION_POISON_CLEANUP_FAILED '+str(error),flush=True)
+  return [worker.process.pid for worker in workers if worker.process.poll() is None]
 
 @contextlib.contextmanager
 def nearest_receipt_generation(*, distributed):

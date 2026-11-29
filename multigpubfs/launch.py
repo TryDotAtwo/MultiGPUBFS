@@ -614,7 +614,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
    return finish(result)
   launch_config=_with_packet_job_token(admission,native_env)
-  output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;started=time.monotonic()
+  output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   try:
    if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
    from .generic_session import launch_group_selection
@@ -653,7 +653,15 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
    raise
   finally:
-   survivors=_stop_rank_jobs(jobs);cleanup_error=None
+   if failure is not None and selection is not None:
+    from .generic_session import invalidate_launch_group
+    survivors=invalidate_launch_group(selection)
+    for job in jobs:
+     try:job.poll() # Flush the last resident response and log to the failed receipt.
+     except Exception:pass # Keep the reported failure if its response is unreadable.
+   else:
+    survivors=_stop_rank_jobs(jobs)
+   cleanup_error=None
    if survivors:
     note='DISTRIBUTED_TEARDOWN_INCOMPLETE pids='+repr(survivors)
     if failure is not None:failure.args=(str(failure)+'; '+note,)

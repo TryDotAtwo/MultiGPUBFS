@@ -89,7 +89,8 @@ def test_local_path_receipt_failure_retires_resident_generation(tmp_path, monkey
 
     def worker(_native, _env, rank, _device, root, _kind):
         root.mkdir()
-        process = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(rank))
+        process = SimpleNamespace(pid=rank + 1, poll=lambda: -15 if rank in terminated else None,
+                                  terminate=lambda: terminated.append(rank))
         return SimpleNamespace(root=root, job=None, process=process, close=lambda: closed.append(rank))
 
     def launch_rank(command, _env, _log, _devices, *, _selection):
