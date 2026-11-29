@@ -4,6 +4,7 @@ use super::{
     stopped, Buffer, Chain, DistributedAdvance, HashSeriesDirectory, Workspace, FAILED, NO_ITEM,
     RESOURCE,
 };
+use crate::generic_distributed_memory::segmented_path_workspace::{MEETING_BYTES, STATUS_BYTES};
 use crate::generic_path_native::nearest_witness::Receipt;
 use crate::segmented_distributed_native::{
     BatchHashRun, BatchHashSegment, SegmentedDistributedBfs,
@@ -31,6 +32,7 @@ struct Meeting {
     opposite_row: u32,
     found: u32,
 }
+const _: [(); MEETING_BYTES] = [(); size_of::<Meeting>()];
 
 type MeetFrontier = unsafe extern "C" fn(
     u32,
@@ -106,8 +108,8 @@ impl SegmentedDistributedBfs {
                 .iter()
                 .position(|&count| count == 1)
                 .ok_or("SEGMENTED_NEAREST_ROOT")?;
-            let hit = Buffer::new(size_of::<Meeting>(), forward.base.device)?;
-            let error = Buffer::new(size_of::<u32>(), forward.base.device)?;
+            let hit = Buffer::new(MEETING_BYTES, forward.base.device)?;
+            let error = Buffer::new(STATUS_BYTES, forward.base.device)?;
             let workspace = forward
                 .nearest
                 .as_mut()

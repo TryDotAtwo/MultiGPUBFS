@@ -4,6 +4,9 @@ use super::{
     mix, BatchHashRun, BatchHashSegment, Buffer, DistributedAdvance, HashSeriesDirectory,
     OwnerPrepared, Range, Segment, SegmentedDistributedBfs,
 };
+use crate::generic_distributed_memory::segmented_path_workspace::{
+    reply_bytes, Reply, TargetLookupLayout, STATUS_BYTES, TARGET_HIT_BYTES,
+};
 use crate::generic_path_native::nearest_witness::Receipt;
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
@@ -19,11 +22,9 @@ pub(super) use bidirectional::available as bidirectional_abi_ready;
 mod roots;
 pub(crate) use roots::RootSpec;
 
-const QUERY_BYTES: usize = 256 * 1024;
 const NO_ITEM: u64 = u64::MAX;
 const RESOURCE: u64 = 3;
 const FAILED: u64 = 4;
-type Reply = [u64; 4];
 
 extern "C" {
     fn mgbfs_nccl_all_gather_bytes(
@@ -54,6 +55,7 @@ pub(super) struct TargetHit {
     pub(super) row: u32,
     pub(super) found: u32,
 }
+const _: [(); TARGET_HIT_BYTES] = [(); size_of::<TargetHit>()];
 
 pub(super) type AcceptParents = unsafe extern "C" fn(
     u32,
@@ -296,19 +298,15 @@ pub(super) struct TargetLookup {
 
 impl TargetLookup {
     pub(super) fn new(elements: u32, device: i32) -> Result<Self> {
-        let state_bytes = (elements as usize)
-            .checked_mul(size_of::<i64>())
-            .filter(|&bytes| bytes > 0)
-            .ok_or("SEGMENTED_NEAREST_TARGET_BYTES")?;
-        let tile = (QUERY_BYTES / (state_bytes + size_of::<u64>() + size_of::<TargetHit>())).max(1);
+        let layout = TargetLookupLayout::new(elements as usize)?;
         Ok(Self {
-            coordinates: Buffer::new(tile * state_bytes, device)?,
-            hashes: Buffer::new(tile * size_of::<u64>(), device)?,
-            hits: Buffer::new(tile * size_of::<TargetHit>(), device)?,
-            error: Buffer::new(size_of::<u32>(), device)?,
-            coordinates_host: Vec::with_capacity(tile * elements as usize),
-            hashes_host: Vec::with_capacity(tile),
-            hits_host: vec![TargetHit::default(); tile],
+            coordinates: Buffer::new(layout.coordinates, device)?,
+            hashes: Buffer::new(layout.hashes, device)?,
+            hits: Buffer::new(layout.hits, device)?,
+            error: Buffer::new(STATUS_BYTES, device)?,
+            coordinates_host: Vec::with_capacity(layout.rows * elements as usize),
+            hashes_host: Vec::with_capacity(layout.rows),
+            hits_host: vec![TargetHit::default(); layout.rows],
         })
     }
 
@@ -399,10 +397,11 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn new(elements: u32, world: u32, device: i32) -> Result<Self> {
+        let [tx, rx] = reply_bytes(world as usize)?;
         Ok(Self {
             lookup: TargetLookup::new(elements, device)?,
-            tx: Buffer::new(size_of::<Reply>(), device)?,
-            rx: Buffer::new(size_of::<Reply>() * world as usize, device)?,
+            tx: Buffer::new(tx, device)?,
+            rx: Buffer::new(rx, device)?,
             replies: vec![[0; 4]; world as usize],
         })
     }

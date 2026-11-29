@@ -11,6 +11,7 @@ use super::{
     ArenaPurpose, BatchHashShard, PacketOwnerShard, Plan, Range, RootSpec, Segment,
     SegmentedDistributedBfs,
 };
+use crate::generic_distributed_memory::segmented_path_workspace::TargetLookupLayout;
 use crate::generic_distributed_native::DistributedAdvance;
 use crate::path_csr::io_error;
 use crate::segmented_host_ready::HostAgreement;
@@ -75,13 +76,18 @@ impl SegmentedDistributedBfs {
         WindowState::abi_ready() && (!bidirectional || join::JoinTile::abi_ready())
     }
 
-    pub(crate) fn segmented_window_workspace(elements: usize, bidirectional: bool) -> u64 {
-        let side_bytes =
-            lineage::DEVICE_BYTES as u64 + (256u64 << 10).max(elements as u64 * 8 + 28);
+    pub(crate) fn segmented_window_workspace(elements: usize, bidirectional: bool) -> Result<u64> {
+        let lookup = TargetLookupLayout::new(elements)?.device_bytes()?;
+        let side_bytes = lookup
+            .checked_add(lineage::DEVICE_BYTES as u64)
+            .ok_or("NATIVE_PATH_WORKSPACE_HEADROOM")?;
         if bidirectional {
-            2 * side_bytes + join::JoinTile::DEVICE_BYTES as u64
-        } else {
             side_bytes
+                .checked_mul(2)
+                .and_then(|bytes| bytes.checked_add(join::JoinTile::DEVICE_BYTES as u64))
+                .ok_or_else(|| "NATIVE_PATH_WORKSPACE_HEADROOM".into())
+        } else {
+            Ok(side_bytes)
         }
     }
 

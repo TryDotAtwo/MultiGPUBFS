@@ -308,7 +308,13 @@ fn admit(
         crate::segmented_distributed_native::SegmentedDistributedBfs::segmented_window_workspace(
             g.start.len(),
             bidirectional,
-        )
+        )?
+    } else if segmented_nearest {
+        crate::generic_distributed_memory::segmented_path_workspace::nearest_bytes(
+            g.start.len(),
+            devices.len(),
+            bidirectional,
+        )?
     } else if window {
         g.start.len() as u64 * (8 + u64::from(state_bytes))
             + 12

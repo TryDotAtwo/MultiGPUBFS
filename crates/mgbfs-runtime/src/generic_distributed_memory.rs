@@ -130,6 +130,72 @@ fn hash_history_algorithm() -> String {
     "HASH".into()
 }
 
+#[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
+pub(crate) mod segmented_path_workspace {
+    use mgbfs_core::Result;
+    use std::mem::size_of;
+
+    const QUERY_BYTES: usize = 256 << 10;
+    pub(crate) const STATUS_BYTES: usize = size_of::<u32>();
+    pub(crate) const TARGET_HIT_BYTES: usize = 4 * size_of::<u32>();
+    pub(crate) const MEETING_BYTES: usize = 6 * size_of::<u32>();
+    pub(crate) type Reply = [u64; 4];
+
+    pub(crate) struct TargetLookupLayout {
+        pub(crate) rows: usize,
+        pub(crate) coordinates: usize,
+        pub(crate) hashes: usize,
+        pub(crate) hits: usize,
+    }
+
+    impl TargetLookupLayout {
+        pub(crate) fn new(elements: usize) -> Result<Self> {
+            let coordinates = elements
+                .checked_mul(size_of::<i64>())
+                .filter(|&bytes| bytes != 0)
+                .ok_or("SEGMENTED_NEAREST_TARGET_BYTES")?;
+            let row = coordinates
+                .checked_add(size_of::<u64>() + TARGET_HIT_BYTES)
+                .ok_or("SEGMENTED_NEAREST_TARGET_BYTES")?;
+            let rows = (QUERY_BYTES / row).max(1);
+            Ok(Self {
+                rows,
+                coordinates: rows * coordinates,
+                hashes: rows * size_of::<u64>(),
+                hits: rows * TARGET_HIT_BYTES,
+            })
+        }
+
+        pub(crate) fn device_bytes(&self) -> Result<u64> {
+            (self.coordinates as u64)
+                .checked_add(self.hashes as u64 + self.hits as u64 + STATUS_BYTES as u64)
+                .ok_or_else(|| "SEGMENTED_NEAREST_TARGET_BYTES".into())
+        }
+    }
+
+    pub(crate) fn reply_bytes(world: usize) -> Result<[usize; 2]> {
+        let tx = size_of::<Reply>();
+        let rx = tx
+            .checked_mul(world)
+            .ok_or("SEGMENTED_NEAREST_REPLY_BYTES")?;
+        Ok([tx, rx])
+    }
+
+    pub(crate) fn nearest_bytes(elements: usize, world: usize, bidirectional: bool) -> Result<u64> {
+        let [tx, rx] = reply_bytes(world)?;
+        let meeting = if bidirectional {
+            MEETING_BYTES + STATUS_BYTES
+        } else {
+            0
+        };
+        TargetLookupLayout::new(elements)?
+            .device_bytes()?
+            .checked_add(tx as u64 + meeting as u64)
+            .and_then(|bytes| bytes.checked_add(rx as u64))
+            .ok_or_else(|| "SEGMENTED_NEAREST_TARGET_BYTES".into())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct HistoryMemory {
     pub(crate) extra_row_bytes: u64,
@@ -1570,5 +1636,24 @@ mod packet_plan_tests {
                 2 * (plan.device_bytes + 8 * u64::from(plan.capacity)) - exchange
             );
         }
+    }
+
+    #[test]
+    fn segmented_path_workspace_reserves_the_allocated_target_tile_and_replies() {
+        use super::segmented_path_workspace::{nearest_bytes, TargetLookupLayout};
+
+        let s13 = TargetLookupLayout::new(13).unwrap();
+        assert_eq!(s13.rows, 2048);
+        assert_eq!(
+            [s13.coordinates, s13.hashes, s13.hits],
+            [212992, 16384, 32768]
+        );
+        assert_eq!(s13.device_bytes().unwrap(), 262148);
+        assert_eq!(nearest_bytes(13, 2, false).unwrap(), 262244);
+        assert_eq!(nearest_bytes(13, 2, true).unwrap(), 262272);
+
+        let wide = TargetLookupLayout::new(32768).unwrap();
+        assert_eq!(wide.rows, 1);
+        assert_eq!(wide.device_bytes().unwrap(), 262172);
     }
 }
