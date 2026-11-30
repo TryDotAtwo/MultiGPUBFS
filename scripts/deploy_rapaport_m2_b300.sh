@@ -9,7 +9,7 @@ expected_commit=d7fae4741a5729a7162b171abed5c412fad0e5f0
 runner_url=https://raw.githubusercontent.com/TryDotAtwo/MultiGPUBFS/93a08c24587ce8898fc9da653a8fc4f286d6f9b5/scripts/run_rapaport_m2_v100.py
 runner_sha=2b168116888270f7e546d5f2cec480d342cba9d5a2ec1a5531eb3dc4d237a368
 [[ $source_commit == "$expected_commit" && $archive_sha =~ ^[a-f0-9]{64}$ && $deadline =~ ^[0-9]{10}$ ]]
-[[ -s github-download-url && -s run_b300.py && ! -e result && ! -e runner.exit && ! -e phases.log ]]
+[[ -s run_b300.py && ! -e result && ! -e runner.exit && ! -e phases.log ]]
 (( deadline - $(date +%s) > 120 ))
 
 step() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" | tee -a phases.log; }
@@ -48,14 +48,20 @@ step b300-nvlink-preflight
 python3 -B run_b300.py --topology-only
 
 step github-sm103-wheel
-# Keep the authenticated GitHub redirect out of argv and logs. The operator
-# creates the protected URL file and the guest removes it after reading it.
-signed_url=$(cat github-download-url)
-rm -f github-download-url
-[[ $signed_url == https://* && $signed_url != *\"* && $signed_url != *\\* && $signed_url != *$'\n'* ]]
-printf 'url = "%s"\n' "$signed_url" | download --config - --output artifact.zip
-unset signed_url
-sha_check "$archive_sha" artifact.zip
+if [[ -f artifact.zip ]] && sha_check "$archive_sha" artifact.zip 2>/dev/null; then
+    rm -f github-download-url
+else
+    # Keep the authenticated GitHub redirect out of argv and logs. The operator
+    # creates the protected URL file and the guest removes it after reading it.
+    test -s github-download-url
+    signed_url=$(cat github-download-url)
+    rm -f github-download-url
+    [[ $signed_url == https://* && $signed_url != *\"* && $signed_url != *\\* && $signed_url != *$'\n'* ]]
+    printf 'url = "%s"\n' "$signed_url" |
+        download --config - --max-time 330 --continue-at - --output artifact.zip
+    unset signed_url
+    sha_check "$archive_sha" artifact.zip
+fi
 download --output run_auto_v100.py "$runner_url"
 sha_check "$runner_sha" run_auto_v100.py
 
