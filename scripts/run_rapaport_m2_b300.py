@@ -117,6 +117,7 @@ def smi(*args):
 
 
 def verified_matrix(raw, expected, matches):
+    raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
     header, *rows = [line.split() for line in raw.splitlines() if line.strip()]
     labels = [entry for entry in header if re.fullmatch(r"GPU[0-9]+", entry)]
     if len(labels) != len(expected) or set(labels) != expected:
