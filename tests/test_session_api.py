@@ -12,7 +12,7 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     definition = tmp_path / "definition.json"
     definition.write_text(graph.to_json(), encoding="utf-8")
     calls = []
-    monkeypatch.setattr(api, "native_runtime", lambda override: ("fake-mgbfs", {}))
+    monkeypatch.setattr(api, "native_runtime", lambda override, **_options: ("fake-mgbfs", {}))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {"segmented_warp_hash_safe_v1": True})
 
     def launch(actual, output, **kwargs):
@@ -24,7 +24,7 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "run_graph", launch)
     with open_session(devices=[2, 4], output_root=tmp_path, tune="off") as session:
         first = session.traverse(definition, start=[1, 0])
-        second = session.bfs(graph, preset="maxmemory")
+        second = session.bfs(graph, preset="maxmemory", save_all_states=True)
         with pytest.raises(RuntimeError, match="BFS_SESSION_ALREADY_OPEN"):
             with open_session(devices=[2]):
                 pass
@@ -33,11 +33,152 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     assert api.generic_session._active is None
     assert calls[0][1] == [1, 0] and calls[0][2]["devices"] == (2, 4)
     assert calls[0][2]["segment_strategy"] == "warp"
+    assert "save_all_states" not in calls[0][2]
+    assert calls[1][2]["save_all_states"] is True
     assert first.bfs_completed and first.last_layer() == [[0, 1]] and first.num_vertices() == 2
     assert first.output != second.output
     assert json.loads((first.output / "graph.json").read_text())["start"] == [1, 0]
     assert second.report["session_policy"]["capacity_slowdown_status"] == "UNVERIFIED"
     assert json.loads((first.output / "report.json").read_text()) == first.report
+
+
+def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
+    from multigpubfs import _topspin, distributed_launch, profile_selection
+    from multigpubfs.memory_admission import TraversalMemory
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    generic = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    ranked = TraversalMemory("permutation_bitmap", "atomic", "DENSE_CANDIDATE", {"bitmap_frontier": "dense"})
+    inventory = [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
+                  "cold_additional_reserve_bytes": 0, "additional_reserve_bytes": 0}]
+    planned = []
+
+    def graph_plan(_native, env, *_args, **_options):
+        planned.append(env["backend"])
+        if env["backend"] == "segmented24":
+            raise NativeGraphAdmissionError("insufficient VRAM", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+        return {"plan": {"shards": 1}}
+
+    def admit_orbit(*_args, **_options):
+        raise _topspin.FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE")
+
+    def launch(actual, output, *, memory_backend, **options):
+        if options.get("_prepare_execution_env"):
+            return {"backend": memory_backend}
+        assert memory_backend == "permutation_bitmap"
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": [[1, 0]], "previous_small": [[0, 1]]}))
+        return {"status": "COMPLETE", "layer_sizes": [1, 1], "graph_digest": actual.digest()}
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", launch)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, {}))
+    monkeypatch.setattr(api.BfsSession, "_automatic_rotation_frontier", lambda *_: (None, None))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
+    monkeypatch.setattr(_topspin, "admit_frontier", admit_orbit)
+
+    with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
+        result = session.bfs(graph)
+    assert result.bfs_completed and planned == ["permutation_bitmap", "segmented24"]
+    selection = result.report["execution_selection"]
+    assert selection["selected"] == "ranked_dense"
+    assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
+    assert selection["excluded"]["dihedral_dense"]["reason"] == "DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE"
+
+
+def test_optional_atlas_publication_preserves_local_result(tmp_path, monkeypatch):
+    from multigpubfs import atlas
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    calls = []
+    report = {"status": "COMPLETE", "layer_sizes": [1, 1]}
+
+    def traverse(self, graph, start, preset, output, max_seconds, native_options, save_all_states):
+        output.mkdir()
+        (output / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        return api.TraversalResult(output, graph, report, {}, {})
+
+    def publish(result, *, token, author):
+        assert json.loads((result.output / "report.json").read_bytes()) == report
+        calls.append((token, author))
+        return atlas.Publication("case", "revision", "https://example.test/revision")
+
+    monkeypatch.setattr(api.BfsSession, "_traverse", traverse)
+    monkeypatch.setattr(atlas, "publish", publish)
+    monkeypatch.setenv("HF_TOKEN", "ambient-credential")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with open_session(gpus=2) as session:
+        local = session.bfs(graph, output=tmp_path / "local")
+        assert local.atlas_publication is None
+        with pytest.warns(RuntimeWarning, match="when connectivity returns"):
+            offline = session.bfs(graph, output=tmp_path / "offline",
+                                  atlas_token="explicit-token", atlas_author="Ivan")
+        assert calls == []
+        assert offline.atlas_publication == {"status": "PENDING", "reason": "ATLAS_UNREACHABLE"}
+        assert offline.bfs_completed
+        monkeypatch.delenv("HF_HUB_OFFLINE")
+        online = session.bfs(graph, output=tmp_path / "online",
+                             atlas_token="explicit-token", atlas_author="Ivan")
+
+    assert calls == [("explicit-token", "Ivan")]
+    assert online.atlas_publication["status"] == "PUBLISHED"
+    assert "explicit-token" not in (online.output / "atlas-publication.json").read_text()
+    assert json.loads((online.output / "report.json").read_bytes()) == report
+
+
+def test_explicit_topspin_frontiers_use_normal_session_results(tmp_path, monkeypatch):
+    from multigpubfs import _topspin, autotune
+
+    n = 9
+    base = list(range(n))
+    labels = [17, -11, 100, 8, 13, 5, 6, 7, 99]
+    graph = GraphDefinition.permutation([base[:4][::-1] + base[4:], base[-1:] + base[:-1],
+                                         base[1:] + base[:1]], labels, name="unlabeled graph")
+    calls = []
+    sizes = [1, 3, 6, 12, 24, 46, 88, 168, 322, 613, 1137, 2095, 3745, 6385,
+             10697, 17134, 24461, 30412, 32269, 27633, 17101, 5884, 1112, 92]
+
+    def invoke(request, env):
+        calls.append(request)
+        dense = request["mode"] == "dense"
+        layers = sizes[:2] if dense else sizes
+        return {"layers": layers, "status": int(dense), "states": sum(layers), "wall_ns": 14,
+                "frontier_peak_bytes": 420, "allocated_bytes": [52, 53], "sampled_used_bytes": [60, 61],
+                "sent_bytes": 12, "sent_messages": 2, "previous_ids": None,
+                "terminal_ids": None if dense else list(range(92))}
+
+    monkeypatch.setattr(api, "native_runtime", lambda _, **_options: ("fake-mgbfs", {}))
+    monkeypatch.setattr(autotune, "_dependency_identity", lambda *_: {
+        "resolved_dependencies": [["libmgbfs_cuda.so", "lib-for-fake-mgbfs"]], "cuda_library_sha256": "fake-sha",
+    })
+    monkeypatch.setattr(_topspin, "_invoke", invoke)
+    with open_session(devices=(2, 4), output_root=tmp_path) as session:
+        partial = session.bfs(graph, max_seconds=1, native_options={"topspin_frontier": "dense"})
+        full = session.traverse(graph, max_seconds=0, native_options={"topspin_frontier": "ring",
+                                                                       "topspin_ring_capacity": 1024})
+        view = graph.to_dict()
+        view["start"][0] = view["start"][1]
+        with pytest.raises(ValueError, match="TOPSPIN_FRONTIER_UNSUPPORTED_GRAPH"):
+            session.bfs(view, native_options={"topspin_frontier": "dense"})
+
+    assert calls == [dict(n=9, k=4, rank_layout="even_permutations", rank_domain=181440,
+                          mode="dense", coordinates=tuple(base), ring_capacity=0, max_seconds=1, devices=(2, 4),
+                          library="lib-for-fake-mgbfs"),
+                     dict(n=9, k=4, rank_layout="even_permutations", rank_domain=181440,
+                          mode="ring", coordinates=tuple(base), ring_capacity=1024, max_seconds=None, devices=(2, 4),
+                          library="lib-for-fake-mgbfs")]
+    assert not partial.bfs_completed and partial.layer_sizes == [1, 3] and not partial.layer_samples
+    assert partial.report["reason"] == "TIME_LIMIT"
+    assert full.bfs_completed and full.completed_depth == 23 and full.num_vertices() == 181440
+    assert full.report["session_policy"]["memory_backend"] == "topspin_ring_frontier"
+    assert labels in full.last_layer() and labels[-1:] + labels[:-1] in full.last_layer()
+    assert len(full.last_layer()) == 92
+    assert json.loads((full.output / "report.json").read_bytes()) == full.report
 
 
 def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
@@ -117,7 +258,7 @@ def test_local_path_receipt_failure_retires_resident_generation(tmp_path, monkey
 
     config = dict(graph_digest=graph.digest(), devices=[0, 1], plan={"world": 2})
     monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setattr(launch, "native_runtime", lambda _: (str(native), {}))
+    monkeypatch.setattr(launch, "native_runtime", lambda _, **_options: (str(native), {}))
     monkeypatch.setattr(launch, "native_query", lambda *a, **kw: CompletedProcess([], 0, json.dumps(config), ""))
     monkeypatch.setattr(nccl_preflight, "prepare", lambda _native, _devices, env, *_: (env, None))
     monkeypatch.setattr("multigpubfs.autotune._dependency_identity", lambda *_: None)
@@ -155,7 +296,7 @@ def test_external_launcher_leaves_automatic_capacity_to_all_ranks(tmp_path, monk
     output = tmp_path / "result"
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setattr(workload_geometry, "certified_frontier_bound", lambda _: {"maximum_frontier": 9})
-    monkeypatch.setattr(launch, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(launch, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *args: {})
 
     def fake_external(definition, path, *, capacity, **kwargs):
@@ -174,7 +315,7 @@ def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setattr("multigpubfs.cluster.current_cluster", lambda: object())
-    monkeypatch.setattr(launch, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(launch, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *args: {
         "segmented_network_agreement_v1": True,
     })
@@ -204,7 +345,7 @@ def test_explicit_session_geometry_reaches_the_normal_launcher(tmp_path, monkeyp
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     packet_keys = ("MGBFS_SEGMENT_PACKET_RING_SLOTS", "MGBFS_SEGMENT_PACKET_RX_SLOTS")
     inherited = dict.fromkeys(packet_keys, "3" if transport == "exact" else "1") if transport else {}
-    monkeypatch.setattr(api, "native_runtime", lambda _: ("native", inherited))
+    monkeypatch.setattr(api, "native_runtime", lambda _, **_options: ("native", inherited))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
         "bitmap_pack4_experimental_v1": True, "segmented_packet_transport_v1": True,
         "segmented_exact_exchange_v1": True,
@@ -251,6 +392,93 @@ def test_explicit_session_geometry_reaches_the_normal_launcher(tmp_path, monkeyp
     assert result.report["session_policy"]["same_backend_pilot_slowdown_status"] == "MEASURED_FULL_BFS_BOUND"
 
 
+def test_dense_session_forces_ranked_bitmap_with_unpacked_signed_symbols(tmp_path, monkeypatch):
+    graph = GraphDefinition.permutation([[1, 0, 2]], [-7, 3, -7])
+    monkeypatch.setattr(api, "native_runtime", lambda _, **_options: ("native", {}))
+    monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
+        "bitmap_dense_frontier_v1": True,
+        "bitmap_pack4_experimental_v1": True,
+    })
+
+    def run_graph(definition, output, **kwargs):
+        assert definition.digest() == graph.digest()
+        assert kwargs["memory_backend"] == "permutation_bitmap"
+        assert kwargs["segment_strategy"] == "atomic"
+        assert kwargs["bitmap_frontier"] == "dense"
+        assert not kwargs.get("bitmap_pack4")
+        assert not kwargs["autotune"]
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": [[3, -7, -7]], "previous_small": [[-7, 3, -7]]}))
+        return {"status": "COMPLETE", "layer_sizes": [1, 1]}
+
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    with open_session(devices=[0], output_root=tmp_path) as session:
+        result = session.bfs(graph, preset="maxmemory", native_options={"bitmap_frontier": "dense"})
+        with pytest.raises(ValueError, match="DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP"):
+            session.bfs(graph, native_options={
+                "bitmap_frontier": "dense", "memory_backend": "segmented24",
+            })
+    assert result.bfs_completed
+
+
+def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypatch):
+    import os
+
+    from multigpubfs import launch, nccl_preflight
+    from multigpubfs.memory_admission import BITMAP_OWNER_LAYOUT_ENV
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
+    repeated = GraphDefinition.permutation([[1, 0, 2]], [0, 1, 0])
+    capabilities = dict.fromkeys((
+        "bitmap_dense_frontier_v1", "bitmap_pack4_experimental_v1",
+        "bitmap_dense_rank_interval_v1", "segmented_exact_exchange_v1",
+        "segmented_packet_transport_v1", "bitmap_owner_immutable_v1",
+    ), True)
+    for module in (api, launch):
+        monkeypatch.setattr(module, "native_runtime", lambda _, **_options: ("native", os.environ))
+        monkeypatch.setattr(module, "_require_memory_backend", lambda *_: capabilities)
+    monkeypatch.setattr(api.BfsSession, "_local_packet_address", lambda _: "127.0.0.1:10000")
+    page, order, suffix = BITMAP_OWNER_LAYOUT_ENV
+    for key, value in zip((page, order, suffix), ("4", "1", "3")):
+        monkeypatch.setenv(key, value)
+
+    class StopBeforeGpu(RuntimeError):
+        pass
+
+    settings = []
+
+    def preflight(native, devices, env, output, definition):
+        assert native == "native" and tuple(devices) == (0, 1) and definition.digest() == graph.digest()
+        assert env["MGBFS_EXPERIMENTAL_BITMAP"] == "1"
+        assert env["MGBFS_SEGMENT_PACK4"] == "1" and env["MGBFS_BITMAP_FRONTIER"] == "dense"
+        assert env["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] == "127.0.0.1:10000"
+        settings.append(tuple(env.get(key) for key in BITMAP_OWNER_LAYOUT_ENV))
+        raise StopBeforeGpu
+
+    monkeypatch.setattr(nccl_preflight, "prepare", preflight)
+    with open_session(devices=[0, 1], output_root=tmp_path) as session:
+        for layout in ("lex-rank-interval", {"suffix_length": 2}, "cyclic", None):
+            options = {"bitmap_owner_layout": layout}
+            if layout in ("cyclic", None):
+                options.update(bitmap_frontier="dense", bitmap_pack4=True, transport="compact")
+            with pytest.raises(StopBeforeGpu):
+                session.bfs(graph, native_options=options)
+
+        with pytest.raises(ValueError, match="ORDINAL_PERMUTATION"):
+            session.bfs(repeated, native_options={"bitmap_owner_layout": "lex-rank-interval"})
+        with pytest.raises(ValueError, match="INVALID_BITMAP_OWNER_SUFFIX_LENGTH"):
+            session.bfs(graph, native_options={"bitmap_owner_layout": {"suffix_length": True}})
+        with pytest.raises(ValueError, match="CONFLICT: transport"):
+            session.bfs(graph, native_options={"bitmap_owner_layout": "lex-rank-interval", "transport": "exact"})
+
+        capabilities["bitmap_dense_rank_interval_v1"] = False
+        with pytest.raises(RuntimeError, match="BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING"):
+            session.bfs(graph, native_options={"bitmap_owner_layout": "lex-rank-interval"})
+
+    assert settings == [("0", None, "0"), ("0", None, "2"), ("0", None, None), ("4", "1", "3")]
+    assert tuple(os.environ[key] for key in BITMAP_OWNER_LAYOUT_ENV) == ("4", "1", "3")
+
+
 @pytest.mark.parametrize("degree,backend", [(12, "segmented24"), (13, "permutation_bitmap")])
 def test_balanced_excludes_hash_when_certified_live_rows_cannot_fit(monkeypatch, degree, backend):
     generators = [list(range(i)) + [i + 1, i] + list(range(i + 2, degree))
@@ -286,7 +514,7 @@ def test_public_preset_admits_certified_position_orbits(
     generators = [[p ^ 1 if p // 2 == i else p for p in range(n)] for i in range(dimensions)]
     symbols = [0, 1] if dimensions == 24 else [511, -7]
     graph = GraphDefinition.permutation(generators, symbols * dimensions)
-    monkeypatch.setattr(api, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(api, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
         "permutation_bitmap_v1": True,
         "permutation_bitmap_position_orbits_v1": orbit_abi,
@@ -328,7 +556,7 @@ def test_session_hash_strategy_respects_preset_and_capabilities(
     start = list(range(65))
     graph = GraphDefinition.permutation([[1, 0, *start[2:]]], start)
     env = {"MGBFS_SEGMENT_HASH_SERIES": "0"} if unbounded else {}
-    monkeypatch.setattr(api, "native_runtime", lambda _: ("native", env))
+    monkeypatch.setattr(api, "native_runtime", lambda _, **_options: ("native", env))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
         "permutation_bitmap_v1": True,
         "segmented_strategies_v1": {"batch": batch_abi},

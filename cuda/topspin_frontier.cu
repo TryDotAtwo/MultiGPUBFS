@@ -1,0 +1,1196 @@
+#define MGBFS_TOPSPIN_BUILD
+#include "topspin_frontier.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "topspin_frontier_kernels.cuh"
+
+namespace mgbfs::topspin {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr Word seal_block_limit = 2048;
+constexpr uint64_t pinned_payload_limit = 512ull << 20;
+static_assert(sizeof(MgbfsTopspinResultV1) == 96);
+static_assert(sizeof(Counters) == 40);
+
+void check(cudaError_t error, const char* operation) {
+    if (error != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(error));
+}
+
+#define TOPSPIN_CUDA(call) check((call), #call)
+
+uint64_t elapsed(Clock::time_point since) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - since).count();
+}
+
+struct PreviousDevice {
+    int value = 0;
+    PreviousDevice() { TOPSPIN_CUDA(cudaGetDevice(&value)); }
+    ~PreviousDevice() { cudaSetDevice(value); }
+};
+
+struct Request {
+    const Word* devices;
+    Word device_count, warmups, ring_capacity, k;
+    uint64_t rings;
+    uint64_t* penultimate_ids;
+    uint64_t* terminal_ids;
+    Word terminal_capacity;
+    int (*cancel)(void*);
+    void* context;
+    uint64_t* allocated_by_rank = nullptr;
+    uint64_t* sampled_by_rank = nullptr;
+    Word slot_capacity = transport_capacity;
+    const RotationMoves* rotation = nullptr;
+    DihedralMultiset multiset;
+    uint64_t root_id = 0;
+    const uint64_t* owner_ends = nullptr;
+    OwnerIntervals owner_intervals{};
+    uint64_t* committed_ns = nullptr;
+
+    Word edges_per_state() const { return rotation ? std::max(1u, rotation->count) : 1; }
+};
+
+std::pair<uint64_t, uint64_t> rank_bounds(Word rank, const Request& request) {
+    if (request.owner_intervals.ends[request.device_count - 1])
+        return {rank ? request.owner_intervals.ends[rank - 1] : 0, request.owner_intervals.ends[rank]};
+    return {rank * request.rings / request.device_count,
+            (rank + 1) * request.rings / request.device_count};
+}
+
+struct PeerTopology {
+    bool two_direct = false;
+    std::array<std::array<bool, max_devices>, max_devices> direct{};
+    std::array<bool, max_devices> staging{};
+};
+
+template<int N, Layout layout, bool TwoBit>
+struct Rank {
+    static constexpr Word phases = phase_count<N, layout>;
+    using Id = Identity<N, layout>;
+    using Index = Ring<N, layout>;
+    static constexpr bool wide = sizeof(Index) > sizeof(Word);
+    int device = 0;
+    Index begin = 0, end = 0;
+    Word records = 0, capacity = 0;
+    uint64_t states = 0, committed_visited = 0;
+    Word current_bank = 0, send_capacity = 0, receive_capacity = 0;
+    size_t bitmap_words = 0;
+    uint64_t allocated = 0, sampled = 0;
+    cudaStream_t stream = nullptr;
+    Word* visited = nullptr;
+    Word* masks = nullptr;
+    std::array<Word*, 2> bitmaps{};
+    std::array<Record<N, layout>*, 2> queues{};
+    Counters* counters = nullptr;
+    Counters* host = nullptr;
+    Id *send = nullptr, *packed = nullptr, *receive = nullptr, *staging = nullptr;
+    RouteDirectory* routes = nullptr;
+    Word* host_counts = nullptr;
+    std::array<Word, max_devices> host_offsets{};
+    uint64_t* extract_ids = nullptr;
+
+    Rank() = default;
+    Rank(const Rank&) = delete;
+    Rank& operator=(const Rank&) = delete;
+
+    ~Rank() {
+        if (!stream) return;
+        cudaSetDevice(device);
+        cudaStreamSynchronize(stream);
+        for (auto* bits : bitmaps) if (bits) cudaFree(bits);
+        for (auto* queue : queues) if (queue) cudaFree(queue);
+        if (visited) cudaFree(visited);
+        if (masks) cudaFree(masks);
+        if (counters) cudaFree(counters);
+        if (send) cudaFree(send);
+        if (packed) cudaFree(packed);
+        if (receive) cudaFree(receive);
+        if (routes) cudaFree(routes);
+        if (extract_ids) cudaFree(extract_ids);
+        if (staging) cudaFreeHost(staging);
+        if (host_counts) cudaFreeHost(host_counts);
+        if (host) cudaFreeHost(host);
+        cudaStreamDestroy(stream);
+    }
+
+    template<class T>
+    void allocate(T*& address, size_t count) {
+        if (!count) return;
+        TOPSPIN_CUDA(cudaMalloc(&address, count * sizeof(T)));
+        allocated += count * sizeof(T);
+    }
+
+    void select() const { TOPSPIN_CUDA(cudaSetDevice(device)); }
+    void sync() const { TOPSPIN_CUDA(cudaStreamSynchronize(stream)); }
+
+    void sample() {
+        select();
+        size_t free = 0, total = 0;
+        TOPSPIN_CUDA(cudaMemGetInfo(&free, &total));
+        sampled = std::max<uint64_t>(sampled, total - free);
+    }
+
+    template<bool Sparse>
+    void init(Word rank, const Request& request, bool staged) {
+        device = request.devices[rank];
+        select();
+        const auto [first, last] = rank_bounds(rank, request);
+        begin = Index(first);
+        end = Index(last);
+        const size_t local_states = size_t(end - begin) * phases;
+        bitmap_words = (local_states * (TwoBit ? 2 : 1) + word_bits - 1) / word_bits;
+        TOPSPIN_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        allocate(visited, bitmap_words);
+        allocate(counters, 1);
+        TOPSPIN_CUDA(cudaMallocHost(&host, sizeof(*host)));
+        if constexpr (Sparse) {
+            capacity = request.ring_capacity ? std::min(request.ring_capacity, end - begin) : end - begin;
+            allocate(masks, end - begin);
+            for (auto& queue : queues) allocate(queue, capacity);
+        } else if constexpr (!TwoBit) {
+            for (auto& bitmap : bitmaps) allocate(bitmap, bitmap_words);
+        }
+        if (request.device_count > 1) {
+            send_capacity = std::min<uint64_t>(uint64_t(local_states) * request.edges_per_state(),
+                                               request.slot_capacity);
+            const size_t peer_states = local_states ? size_t(request.rings - (end - begin)) * phases : 0;
+            receive_capacity = std::min<uint64_t>(uint64_t(peer_states) * request.edges_per_state(),
+                                                  request.slot_capacity);
+            allocate(send, send_capacity);
+            allocate(receive, receive_capacity);
+            if (request.device_count > 2 && send_capacity) {
+                allocate(packed, send_capacity);
+                allocate(routes, 1);
+                TOPSPIN_CUDA(cudaMallocHost(&host_counts, request.device_count * sizeof(Word)));
+            }
+            if (staged && send_capacity)
+                TOPSPIN_CUDA(cudaHostAlloc(&staging, size_t(send_capacity) * sizeof(Id), cudaHostAllocPortable));
+        }
+        if (request.terminal_capacity)
+            allocate(extract_ids, std::min<size_t>(request.terminal_capacity, local_states));
+        sample();
+    }
+
+    template<bool Sparse>
+    void reset(uint64_t root_id) {
+        select();
+        const uint64_t root_ring = root_id / phases;
+        const bool owns_root = root_ring >= begin && root_ring < end;
+        states = records = owns_root ? 1 : 0;
+        committed_visited = states;
+        current_bank = 0;
+        if (!bitmap_words) return;
+        TOPSPIN_CUDA(cudaMemsetAsync(visited, 0, bitmap_words * sizeof(Word), stream));
+        if constexpr (Sparse) {
+            TOPSPIN_CUDA(cudaMemsetAsync(masks, 0, size_t(end - begin) * sizeof(Word), stream));
+        } else if constexpr (!TwoBit) {
+            TOPSPIN_CUDA(cudaMemsetAsync(bitmaps[0], 0, bitmap_words * sizeof(Word), stream));
+        }
+        if (owns_root) {
+            const uint64_t bit = ((root_ring - begin) * phases + root_id % phases) * (TwoBit ? 2 : 1);
+            Word* mark = &host->overflow;
+            *mark = 1u << (bit % word_bits);
+            const auto word = bit / word_bits;
+            TOPSPIN_CUDA(cudaMemcpyAsync(visited + word, mark, sizeof(*mark), cudaMemcpyHostToDevice, stream));
+            if constexpr (Sparse) {
+                static constexpr Record<N, layout> record = 1;
+                TOPSPIN_CUDA(cudaMemcpyAsync(queues[0], &record, sizeof(record), cudaMemcpyHostToDevice, stream));
+            } else if constexpr (!TwoBit) {
+                TOPSPIN_CUDA(cudaMemcpyAsync(bitmaps[0] + word, mark, sizeof(*mark), cudaMemcpyHostToDevice, stream));
+            }
+        }
+    }
+
+    template<bool Sparse>
+    void begin_layer() {
+        select();
+        TOPSPIN_CUDA(cudaMemsetAsync(counters, 0, sizeof(*counters), stream));
+        if constexpr (!Sparse && !TwoBit) {
+            if (bitmap_words)
+                TOPSPIN_CUDA(cudaMemsetAsync(bitmaps[current_bank ^ 1], 0, bitmap_words * sizeof(Word), stream));
+        }
+    }
+
+    template<bool Sparse>
+    Index work() const {
+        if constexpr (Sparse) return records;
+        return states ? end - begin : 0;
+    }
+
+    Owner<N, layout> owner() const {
+        return {begin, end, capacity, send_capacity, visited, bitmaps[current_bank ^ 1], masks,
+                queues[current_bank ^ 1], counters, send, current_bank + 1};
+    }
+
+    template<bool Sparse>
+    void expand_tile(Index offset, Word tile, const Request& request) {
+        select();
+        const auto world = request.device_count;
+        const bool exchange = world > 1;
+        if (exchange) TOPSPIN_CUDA(cudaMemsetAsync(&counters->outgoing, 0, sizeof(Word), stream));
+        const Word amount = offset < work<Sparse>() ? Word(std::min<Index>(tile, work<Sparse>() - offset)) : 0;
+        if (amount) {
+            if constexpr (layout == Layout::dihedral) {
+                static_assert(!Sparse && !TwoBit, "dihedral traversal uses a Dense frontier");
+                const bool multiset = N % 2 == 1 && request.multiset.suffix_count;
+                if constexpr (N % 2 == 1) {
+                    if (multiset) {
+                        expand_dihedral<N, true><<<grid(amount), block_size, 0, stream>>>(
+                            owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset);
+                    }
+                }
+                if (!multiset) {
+                    expand_dihedral<N><<<grid(amount), block_size, 0, stream>>>(
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {});
+                }
+            } else if (request.rotation) {
+                if constexpr (!Sparse && !TwoBit && N >= 3 && N <= rotation_degree_limit
+                              && !alternating_layout<layout>) {
+                    expand_rotations<N, layout><<<grid(amount), block_size, 0, stream>>>(
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation);
+                } else {
+                    throw std::logic_error("rotation traversal requires a supported Dense rank");
+                }
+            } else {
+                expand<N, Sparse, layout, TwoBit><<<grid(amount), block_size, 0, stream>>>(
+                    owner(), bitmaps[current_bank], queues[current_bank], offset, amount, request.k);
+            }
+            TOPSPIN_CUDA(cudaGetLastError());
+            if (routes && (request.rotation ? request.rotation->count > 0 : request.k != 1)) {
+                const Word blocks = std::min(grid(amount * phases * request.edges_per_state()), seal_block_limit);
+                TOPSPIN_CUDA(cudaMemsetAsync(routes->counts, 0, world * sizeof(Word), stream));
+                count_routes<<<blocks, block_size, 0, stream>>>(
+                    send, send_capacity, counters, routes, phases, request.rings, world, request.owner_intervals);
+                TOPSPIN_CUDA(cudaGetLastError());
+                index_routes<<<1, 1, 0, stream>>>(routes, world);
+                TOPSPIN_CUDA(cudaGetLastError());
+                scatter_routes<<<blocks, block_size, 0, stream>>>(
+                    send, packed, send_capacity, counters, routes, phases, request.rings, world, request.owner_intervals);
+                TOPSPIN_CUDA(cudaGetLastError());
+                TOPSPIN_CUDA(cudaMemcpyAsync(host_counts, routes->counts, world * sizeof(Word),
+                                            cudaMemcpyDeviceToHost, stream));
+            }
+        }
+        if (exchange) {
+            TOPSPIN_CUDA(cudaMemcpyAsync(&host->outgoing, &counters->outgoing, sizeof(Word),
+                                        cudaMemcpyDeviceToHost, stream));
+        }
+    }
+
+    void collect_counts() {
+        select();
+        TOPSPIN_CUDA(cudaMemcpyAsync(host, counters, sizeof(*counters), cudaMemcpyDeviceToHost, stream));
+    }
+
+    template<bool Sparse>
+    void seal_next(Word blocks) {
+        if constexpr (Sparse) {
+            if (begin == end) return;
+            select();
+            seal_records<N, layout><<<blocks, block_size, 0, stream>>>(
+                queues[current_bank ^ 1], masks, end - begin, capacity, counters);
+            TOPSPIN_CUDA(cudaGetLastError());
+        } else if constexpr (!TwoBit) {
+            if (!bitmap_words) return;
+            select();
+            const Word bitmap_blocks = Word(std::min<size_t>(
+                (bitmap_words + block_size - 1) / block_size, seal_block_limit));
+            const Word tail_bits = size_t(end - begin) * phases % word_bits;
+            using Count = std::conditional_t<wide, unsigned long long, Word>;
+            seal_bitmap<Count><<<bitmap_blocks, block_size, 0, stream>>>(
+                bitmaps[current_bank ^ 1], visited, bitmap_words, tail_bits, counters);
+            TOPSPIN_CUDA(cudaGetLastError());
+        }
+    }
+
+    uint64_t verify_physical_visited() {
+        select();
+        if (bitmap_words) {
+            const Word blocks = Word(std::min<size_t>(
+                (bitmap_words + block_size - 1) / block_size, seal_block_limit));
+            audit_visited_population<<<blocks, block_size, 0, stream>>>(visited, bitmap_words, counters);
+            TOPSPIN_CUDA(cudaGetLastError());
+        }
+        collect_counts();
+        sync();
+        return host->visited_population;
+    }
+
+    template<bool Sparse>
+    void commit() {
+        states = TwoBit ? host->states : host->sealed_states;
+        if constexpr (Sparse) records = host->records;
+        committed_visited += states;
+        current_bank ^= 1;
+    }
+
+    template<bool Sparse>
+    void write_ids(uint64_t* output) {
+        if (!states) return;
+        select();
+        TOPSPIN_CUDA(cudaMemsetAsync(&counters->outgoing, 0, sizeof(Word), stream));
+        const auto items = work<Sparse>();
+        const Word blocks = wide ? grid(Word(std::min<Index>(items, seal_block_limit * block_size)))
+                                 : grid(Word(items));
+        extract<N, Sparse, layout, TwoBit><<<blocks, block_size, 0, stream>>>(
+            TwoBit ? visited : bitmaps[current_bank], queues[current_bank], begin, work<Sparse>(), extract_ids,
+            states, &counters->outgoing, current_bank + 1);
+        TOPSPIN_CUDA(cudaGetLastError());
+        TOPSPIN_CUDA(cudaMemcpyAsync(output, extract_ids, size_t(states) * sizeof(uint64_t),
+                                    cudaMemcpyDeviceToHost, stream));
+        TOPSPIN_CUDA(cudaMemcpyAsync(&host->outgoing, &counters->outgoing, sizeof(Word),
+                                    cudaMemcpyDeviceToHost, stream));
+        sync();
+        if (host->outgoing != states) throw std::runtime_error("TopSpin terminal cardinality mismatch");
+        std::sort(output, output + states);
+    }
+};
+
+template<int N, Layout layout, bool TwoBit>
+struct DrainRanks {
+    std::vector<Rank<N, layout, TwoBit>>& ranks;
+
+    ~DrainRanks() {
+        // On failures a peer copy may still read the other rank's slot.
+        for (auto& rank : ranks) {
+            if (rank.stream && cudaSetDevice(rank.device) == cudaSuccess)
+                cudaStreamSynchronize(rank.stream);
+        }
+    }
+};
+
+PeerTopology peer_topology(const Request& request) {
+    PeerTopology topology;
+    for (Word source = 0; source < request.device_count; ++source) {
+        const auto [source_begin, source_end] = rank_bounds(source, request);
+        if (source_begin == source_end) continue;
+        for (Word target = 0; target < request.device_count; ++target) {
+            if (source == target) continue;
+            const auto [target_begin, target_end] = rank_bounds(target, request);
+            if (target_begin == target_end) continue;
+            int access = 0;
+            TOPSPIN_CUDA(cudaDeviceCanAccessPeer(&access, request.devices[target], request.devices[source]));
+            topology.direct[target][source] = access != 0;
+            topology.staging[source] |= access == 0;
+        }
+    }
+    if (request.device_count == 2) {
+        topology.two_direct = topology.direct[0][1] && topology.direct[1][0];
+        if (!topology.two_direct) topology.staging[0] = topology.staging[1] = true;
+    }
+    return topology;
+}
+
+template<int N, bool Sparse, Layout layout, bool TwoBit>
+void exchange_tiles(std::vector<Rank<N, layout, TwoBit>>& ranks, bool peer, MgbfsTopspinResultV1& result) {
+    using Id = Identity<N, layout>;
+    for (auto& rank : ranks) {
+        rank.select();
+        rank.sync();
+        if (rank.host->outgoing > rank.send_capacity)
+            throw std::runtime_error("TopSpin transport capacity invariant violated");
+    }
+    if (!peer) {
+        for (auto& source : ranks) {
+            if (!source.host->outgoing) continue;
+            source.select();
+            TOPSPIN_CUDA(cudaMemcpyAsync(source.staging, source.send,
+                size_t(source.host->outgoing) * sizeof(Id), cudaMemcpyDeviceToHost, source.stream));
+        }
+        for (auto& source : ranks) {
+            source.select();
+            source.sync();
+        }
+    }
+    for (Word r = 0; r < ranks.size(); ++r) {
+        auto& target = ranks[r];
+        const auto& source = ranks[r ^ 1];
+        const Word count = source.host->outgoing;
+        if (!count) continue;
+        const size_t bytes = size_t(count) * sizeof(Id);
+        target.select();
+        if (peer) {
+            TOPSPIN_CUDA(cudaMemcpyPeerAsync(target.receive, target.device, source.send,
+                                             source.device, bytes, target.stream));
+        } else {
+            TOPSPIN_CUDA(cudaMemcpyAsync(target.receive, source.staging, bytes,
+                                        cudaMemcpyHostToDevice, target.stream));
+        }
+        receive<N, Sparse, layout, TwoBit><<<grid(count), block_size, 0, target.stream>>>(
+            target.owner(), target.receive, count);
+        TOPSPIN_CUDA(cudaGetLastError());
+        result.sent_bytes += bytes;
+        ++result.sent_messages;
+    }
+    // Each source owns one reusable slot. Both receivers must release their
+    // reads before either source is allowed to generate into its slot again.
+    for (auto& rank : ranks) {
+        rank.select();
+        rank.sync();
+    }
+}
+
+template<int N, bool Sparse, Layout layout, bool TwoBit>
+void exchange_many(std::vector<Rank<N, layout, TwoBit>>& ranks, const PeerTopology& topology,
+                   MgbfsTopspinResultV1& result) {
+    using Id = Identity<N, layout>;
+    const Word world = Word(ranks.size());
+    for (Word source_id = 0; source_id < world; ++source_id) {
+        auto& source = ranks[source_id];
+        source.select();
+        source.sync();
+        const Word outgoing = source.host->outgoing;
+        if (!outgoing) continue;
+        if (outgoing > source.send_capacity)
+            throw std::runtime_error("TopSpin transport capacity invariant violated");
+        Word offset = 0;
+        for (Word target_id = 0; target_id < world; ++target_id) {
+            const Word count = source.host_counts[target_id];
+            source.host_offsets[target_id] = offset;
+            if (count > outgoing - offset || count > ranks[target_id].receive_capacity ||
+                (count && target_id == source_id))
+                throw std::runtime_error("TopSpin invalid destination span");
+            offset += count;
+        }
+        if (offset != outgoing) throw std::runtime_error("TopSpin incomplete destination spans");
+    }
+
+    std::array<bool, max_devices> pending{};
+    for (Word source_id = 0; source_id < world; ++source_id) {
+        auto& source = ranks[source_id];
+        if (!source.host->outgoing || !source.staging) continue;
+        for (Word target_id = 0; target_id < world; ++target_id) {
+            const Word count = source.host_counts[target_id];
+            if (!count || topology.direct[target_id][source_id]) continue;
+            if (!pending[source_id]) source.select();
+            pending[source_id] = true;
+            const Word offset = source.host_offsets[target_id];
+            TOPSPIN_CUDA(cudaMemcpyAsync(source.staging + offset, source.packed + offset,
+                                        size_t(count) * sizeof(Id), cudaMemcpyDeviceToHost, source.stream));
+        }
+    }
+    for (Word source_id = 0; source_id < world; ++source_id) {
+        if (!pending[source_id]) continue;
+        ranks[source_id].select();
+        ranks[source_id].sync();
+    }
+
+    pending.fill(false);
+    for (Word target_id = 0; target_id < world; ++target_id) {
+        auto& target = ranks[target_id];
+        for (Word source_id = 0; source_id < world; ++source_id) {
+            const auto& source = ranks[source_id];
+            if (!source.host->outgoing) continue;
+            const Word count = source.host_counts[target_id];
+            if (!count) continue;
+            if (!pending[target_id]) target.select();
+            pending[target_id] = true;
+            const Word offset = source.host_offsets[target_id];
+            const size_t bytes = size_t(count) * sizeof(Id);
+            if (topology.direct[target_id][source_id]) {
+                TOPSPIN_CUDA(cudaMemcpyPeerAsync(target.receive, target.device, source.packed + offset,
+                                                 source.device, bytes, target.stream));
+            } else {
+                TOPSPIN_CUDA(cudaMemcpyAsync(target.receive, source.staging + offset, bytes,
+                                            cudaMemcpyHostToDevice, target.stream));
+            }
+            // This stream owns its single RX slot until the consumer completes.
+            receive<N, Sparse, layout, TwoBit><<<grid(count), block_size, 0, target.stream>>>(
+                target.owner(), target.receive, count);
+            TOPSPIN_CUDA(cudaGetLastError());
+            result.sent_bytes += bytes;
+            ++result.sent_messages;
+        }
+    }
+    // A source's packed slot can be read from more than one device.
+    for (Word target_id = 0; target_id < world; ++target_id) {
+        if (!pending[target_id]) continue;
+        ranks[target_id].select();
+        ranks[target_id].sync();
+    }
+}
+
+template<int N, bool Sparse, Layout layout, bool TwoBit>
+void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& request,
+              const PeerTopology& topology,
+              uint64_t* layers, Word layer_capacity, MgbfsTopspinResultV1& result) {
+    constexpr Word phases = phase_count<N, layout>;
+    using Index = Ring<N, layout>;
+    const uint64_t domain = uint64_t(request.rings) * phases;
+    const Word devices = request.device_count;
+    for (Word r = 0; r < devices; ++r) ranks[r].template reset<Sparse>(request.root_id);
+    for (Word r = 0; r < devices; ++r) {
+        ranks[r].select();
+        ranks[r].sync();
+    }
+    const auto start = Clock::now();
+    uint64_t extraction_ns = 0;
+    [[maybe_unused]] Word previous_layer_records = 0;
+    Word candidate_penultimate = UINT32_MAX;
+    Word candidate_depth = UINT32_MAX;
+    auto snapshot = [&](uint64_t* output) {
+        const auto begin = Clock::now();
+        for (Word r = 0; r < devices; ++r) {
+            ranks[r].template write_ids<Sparse>(output);
+            output += ranks[r].states;
+        }
+        extraction_ns += elapsed(begin);
+    };
+
+    result.terminal_count = result.penultimate_count = UINT32_MAX;
+    if constexpr (!Sparse) {
+        for (Word r = 0; r < devices; ++r) result.frontier_peak_bytes +=
+            (TwoBit ? 1 : 2) * ranks[r].bitmap_words * sizeof(Word);
+    }
+    auto cancelled = [&] { return request.cancel && request.cancel(request.context); };
+    auto finish = [&](uint64_t states, Word depth, bool terminal_ready = false) {
+        if (candidate_penultimate != UINT32_MAX && candidate_depth + 1 == depth)
+            result.penultimate_count = candidate_penultimate;
+        if (states <= request.terminal_capacity) {
+            if (!terminal_ready) snapshot(request.terminal_ids);
+            result.terminal_count = Word(states);
+        }
+    };
+
+    while (true) {
+        uint64_t states = 0;
+        Word records = 0;
+        Index work = 0;
+        for (Word r = 0; r < devices; ++r) {
+            states += ranks[r].states;
+            records += ranks[r].records;
+            work = std::max(work, ranks[r].template work<Sparse>());
+        }
+        if (!states || result.states + states > domain)
+            throw std::runtime_error("TopSpin visited cardinality disagrees with the exact rank domain");
+        if constexpr (Sparse) {
+            result.frontier_peak_bytes = std::max<uint64_t>(result.frontier_peak_bytes,
+                (uint64_t(previous_layer_records) + records) * sizeof(Record<N, layout>));
+        }
+        if (result.layer_count == layer_capacity) {
+            result.status = MGBFS_TOPSPIN_LAYER_CAPACITY;
+            break;
+        }
+        const Word depth = result.layer_count++;
+        layers[depth] = states;
+        if (request.committed_ns) request.committed_ns[depth] = elapsed(start) - extraction_ns;
+        result.states += states;
+
+        if (result.states == domain) {
+            finish(states, depth);
+            break;
+        }
+        if constexpr (layout == Layout::dihedral) {
+            if (result.layer_count == layer_capacity) {
+                result.status = MGBFS_TOPSPIN_LAYER_CAPACITY;
+                break;
+            }
+        }
+        if (cancelled()) {
+            result.status = MGBFS_TOPSPIN_CANCELLED;
+            break;
+        }
+        const bool keep_current = states <= request.terminal_capacity &&
+            (domain - result.states <= request.terminal_capacity || (depth && states < layers[depth - 1]));
+        if (keep_current) {
+            // Expansion retires the current color in a two-bit arena.
+            snapshot(request.terminal_ids);
+        }
+        for (Word r = 0; r < devices; ++r) ranks[r].template begin_layer<Sparse>();
+        const Word tile = devices == 1
+            ? Word(std::min<Index>(work, Rank<N, layout, TwoBit>::wide ? transport_capacity : UINT32_MAX))
+            : request.slot_capacity / (phases * request.edges_per_state());
+        for (Index offset = 0; offset < work; offset += tile) {
+            if (offset && cancelled()) {
+                result.status = MGBFS_TOPSPIN_CANCELLED;
+                break;
+            }
+            for (Word r = 0; r < devices; ++r)
+                ranks[r].template expand_tile<Sparse>(offset, tile, request);
+            if (devices == 2) exchange_tiles<N, Sparse, layout, TwoBit>(ranks, topology.two_direct, result);
+            if (devices > 2) exchange_many<N, Sparse, layout, TwoBit>(ranks, topology, result);
+        }
+        if (result.status != MGBFS_TOPSPIN_COMPLETE) break;
+
+        // Seal the stored next frontier before the existing boundary read.
+        const Word seal_blocks = Word(std::min<uint64_t>(
+            (states + block_size - 1) / block_size, seal_block_limit));
+        for (Word r = 0; r < devices; ++r) {
+            ranks[r].template seal_next<Sparse>(seal_blocks);
+            ranks[r].collect_counts();
+        }
+        for (Word r = 0; r < devices; ++r) {
+            auto& rank = ranks[r];
+            rank.select();
+            rank.sync();
+            if (rank.host->overflow & 2)
+                throw std::runtime_error("TopSpin candidate outside its transport or owner bounds");
+            if (rank.host->overflow & 1) result.status = MGBFS_TOPSPIN_RING_CAPACITY;
+            if (rank.host->overflow & 4) {
+                if constexpr (Sparse)
+                    throw std::runtime_error("TopSpin sparse frontier has an invalid or repeated ring record");
+                else
+                    throw std::runtime_error("TopSpin bitmap frontier has nonzero padding or overlaps visited");
+            }
+        }
+        if (result.status != MGBFS_TOPSPIN_COMPLETE) break;
+        uint64_t next_states = 0;
+        for (Word r = 0; r < devices; ++r) {
+            auto& rank = ranks[r];
+            if constexpr (!TwoBit) {
+                const auto sealed = rank.host->sealed_states;
+                const auto counted = rank.host->states;
+                if (sealed != counted) {
+                    const uint64_t physical = rank.verify_physical_visited();
+                    const bool proved = physical == rank.committed_visited + sealed;
+                    std::fprintf(stderr,
+                        "TOPSPIN_SEAL_AUDIT depth=%u rank=%u counted=%llu sealed=%llu "
+                        "visited=%llu previously_visited=%llu accounting_only=%u\n",
+                        depth, r, counted, sealed, static_cast<unsigned long long>(physical),
+                        static_cast<unsigned long long>(rank.committed_visited), Word(proved));
+                    if (!proved)
+                        throw std::runtime_error("TopSpin stored frontier differs from admitted visited states");
+                }
+                next_states += sealed;
+            } else {
+                next_states += rank.host->states;
+            }
+        }
+        if (!next_states) {
+            if constexpr (layout == Layout::alternating_even) {
+                throw std::runtime_error("TopSpin arena exhausted before certified orbit size");
+            }
+            // L and R reach every phase of each visited distinct-token ring.
+            if (result.states % phases)
+                throw std::runtime_error("TopSpin exhausted with an incomplete rotation orbit");
+            finish(states, depth, keep_current);
+            break;
+        }
+
+        if (keep_current) {
+            std::copy_n(request.terminal_ids, states, request.penultimate_ids);
+            candidate_penultimate = Word(states);
+            candidate_depth = depth;
+        }
+
+        previous_layer_records = records;
+        for (Word r = 0; r < devices; ++r) {
+            ranks[r].select();
+            ranks[r].template commit<Sparse>();
+        }
+    }
+    for (Word r = 0; r < devices; ++r) {
+        ranks[r].select();
+        ranks[r].sync();
+    }
+    result.wall_ns = elapsed(start) - extraction_ns;
+}
+
+template<int N, bool Sparse, Layout layout, bool TwoBit = false>
+void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinResultV1& result) {
+    constexpr Word phases = phase_count<N, layout>;
+    const auto original = PreviousDevice{};
+    if constexpr (!Sparse) {
+        // V2 retains its original (18,9) admission floor. V3 admits the
+        // actual layout and can shrink the bounded slots for every Dense mode.
+        if (request.allocated_by_rank || N == 18) {
+            constexpr uint64_t guard = 64ull << 20;
+            const Word edges = request.edges_per_state();
+            const Word minimum = request.allocated_by_rank ? phases * edges : 1u << 20;
+            for (Word rank = 0; rank < request.device_count; ++rank) {
+                const auto [begin, end] = rank_bounds(rank, request);
+                const uint64_t local = uint64_t(end - begin) * phases;
+                const uint64_t remote = uint64_t(request.rings - (end - begin)) * phases;
+                const uint64_t words = (local * (TwoBit ? 2 : 1) + word_bits - 1) / word_bits;
+                const uint64_t fixed = (TwoBit ? 1 : 3) * words * sizeof(Word) + sizeof(Counters)
+                    + std::min<uint64_t>(request.terminal_capacity, local) * sizeof(uint64_t)
+                    + ((local && request.device_count > 2) ? sizeof(RouteDirectory) : 0);
+                const auto need = [&](Word slot) {
+                    const uint64_t send = request.device_count > 1 ? std::min<uint64_t>(local * edges, slot) : 0;
+                    const uint64_t recv = request.device_count > 1 && local ? std::min<uint64_t>(remote * edges, slot) : 0;
+                    return fixed + guard + (send * (request.device_count > 2 ? 2 : 1) + recv)
+                        * sizeof(Identity<N, layout>);
+                };
+                TOPSPIN_CUDA(cudaSetDevice(request.devices[rank]));
+                TOPSPIN_CUDA(cudaFree(nullptr));
+                size_t free = 0, total = 0;
+                TOPSPIN_CUDA(cudaMemGetInfo(&free, &total));
+                const uint64_t minimum_free = need(minimum);
+                if (free < minimum_free)
+                    throw std::runtime_error("TOPSPIN_DENSE_RANK_ADMISSION: device "
+                        + std::to_string(request.devices[rank]) + " has " + std::to_string(free)
+                        + " bytes free after context initialization; requires at least "
+                        + std::to_string(minimum_free) + " bytes including storage, exchange and guard");
+                while (need(request.slot_capacity) > free)
+                    request.slot_capacity = std::max(minimum, request.slot_capacity / 2);
+            }
+        }
+    }
+    const auto topology = peer_topology(request);
+    const auto staged_slots = std::count(topology.staging.begin(), topology.staging.end(), true);
+    if (staged_slots) {
+        // A staged source owns one reusable payload slot regardless of its
+        // peer count. Cap aggregate page-locked payload before allocating it.
+        const auto per_source = pinned_payload_limit / (staged_slots * sizeof(Identity<N, layout>));
+        if (per_source < phases * request.edges_per_state())
+            throw std::runtime_error("TOPSPIN_PINNED_TRANSPORT_ADMISSION: insufficient staging for one ring");
+        request.slot_capacity = Word(std::min<uint64_t>(request.slot_capacity, per_source));
+    }
+    std::vector<Rank<N, layout, TwoBit>> ranks(request.device_count);
+    const DrainRanks<N, layout, TwoBit> drain{ranks};
+    for (Word r = 0; r < request.device_count; ++r)
+        ranks[r].template init<Sparse>(r, request, topology.staging[r]);
+    if (request.warmups) {
+        Request warm = request;
+        warm.cancel = nullptr;
+        warm.committed_ns = nullptr;
+        warm.terminal_capacity = 0;
+        const auto start = Clock::now();
+        for (Word iteration = 0; iteration < request.warmups; ++iteration) {
+            MgbfsTopspinResultV1 ignored{};
+            std::array<uint64_t, 256> warm_layers{};
+            traverse<N, Sparse, layout, TwoBit>(
+                ranks, warm, topology, warm_layers.data(), warm_layers.size(), ignored);
+        }
+        result.warmup_ns = elapsed(start);
+    }
+    traverse<N, Sparse, layout, TwoBit>(ranks, request, topology, layers, layer_capacity, result);
+    for (Word r = 0; r < request.device_count; ++r) {
+        ranks[r].sample();
+        if (r < 2) {
+            result.allocated_bytes[r] = ranks[r].allocated;
+            result.sampled_used_bytes[r] = ranks[r].sampled;
+        }
+        if (request.allocated_by_rank) {
+            request.allocated_by_rank[r] = ranks[r].allocated;
+            request.sampled_by_rank[r] = ranks[r].sampled;
+        }
+    }
+}
+
+template<int N, Layout layout>
+void dispatch_mode(Word mode, Request request, uint64_t* layers, Word capacity,
+                   MgbfsTopspinResultV1& result) {
+    static_assert(ring_count<N, layout> <= UINT32_MAX);
+    request.rings = ring_count<N, layout>;
+    if constexpr (layout == Layout::orientation) {
+        if (N <= 2 || request.k == 1) request.rings = 1;
+    }
+    if (mode == MGBFS_TOPSPIN_DENSE) run<N, false, layout>(request, layers, capacity, result);
+    else run<N, true, layout>(request, layers, capacity, result);
+}
+
+template<int N>
+void dispatch(Word mode, const Request& request, uint64_t* layers, Word capacity,
+              MgbfsTopspinResultV1& result) {
+    if (request.k == 1 || request.k + 1 >= N)
+        return dispatch_mode<N, Layout::orientation>(mode, request, layers, capacity, result);
+    if constexpr (N >= 4 && N % 2 == 0) {
+        if (request.k % 2 == 1)
+            return dispatch_mode<N, Layout::alternating>(mode, request, layers, capacity, result);
+    } else if constexpr (N >= 5 && N <= 13) {
+        if ((request.k / 2) % 2 == 0)
+            return dispatch_mode<N, Layout::even>(mode, request, layers, capacity, result);
+    }
+    if constexpr (N >= 4 && N <= 13) {
+        return dispatch_mode<N, Layout::permutations>(mode, request, layers, capacity, result);
+    }
+    throw std::invalid_argument("TopSpin factorial rank domain is unsupported beyond n=13");
+}
+
+template<int N, bool TwoBit>
+void dispatch_parity_dense(Request request, uint64_t* layers, Word capacity,
+                           MgbfsTopspinResultV1& result) {
+    constexpr auto layout = Layout::alternating_even;
+    static_assert(ring_count<N, layout> <= UINT32_MAX);
+    request.rings = ring_count<N, layout>;
+    run<N, false, layout, TwoBit>(request, layers, capacity, result);
+}
+
+template<int N>
+void dispatch_dihedral(Request request, uint64_t* layers, Word capacity,
+                       MgbfsTopspinResultV1& result) {
+    constexpr uint64_t rings = ring_count<N, Layout::dihedral>;
+    static_assert(rings <= UINT64_MAX / max_devices);
+    static_assert(factorial(N) <= UINT64_MAX / rotation_off_ring_limit);
+    const auto multiset = request.multiset.suffix_count;
+    const auto ambient_rings = multiset ? (N / 2) * multiset : rings;
+    request.rings = request.rotation->count ? ambient_rings : 1;
+    if (request.owner_ends) {
+        bool uniform = true;
+        uint64_t previous = 0;
+        for (Word rank = 0; rank < request.device_count; ++rank) {
+            const uint64_t end = request.owner_ends[rank];
+            if (end < previous || end > request.rings)
+                throw std::invalid_argument("TOPSPIN_OWNER_INTERVALS: invalid orbit boundary");
+            uniform &= end == (rank + 1) * request.rings / request.device_count;
+            previous = end;
+        }
+        if (previous != request.rings)
+            throw std::invalid_argument("TOPSPIN_OWNER_INTERVALS: owner intervals do not cover the domain");
+        if (!uniform) std::copy_n(request.owner_ends, request.device_count, request.owner_intervals.ends);
+    }
+    const uint64_t terminal_base = request.rotation->count ? 0 : request.root_id / (2 * N) * (2 * N);
+    request.root_id -= terminal_base;
+    run<N, false, Layout::dihedral>(request, layers, capacity, result);
+    // A graph with no off-orbit edge allocates only the root ring. Report its
+    // IDs in the same canonical coordinates as in the ambient domain.
+    if (terminal_base) {
+        if (result.penultimate_count != UINT32_MAX) {
+            for (Word i = 0; i < result.penultimate_count; ++i) request.penultimate_ids[i] += terminal_base;
+        }
+        if (result.terminal_count != UINT32_MAX) {
+            for (Word i = 0; i < result.terminal_count; ++i) request.terminal_ids[i] += terminal_base;
+        }
+    }
+}
+
+template<int N>
+void dispatch_rotations(Request request, bool even, bool dihedral, uint64_t* layers, Word capacity,
+                        MgbfsTopspinResultV1& result) {
+    if (dihedral) return dispatch_dihedral<N>(request, layers, capacity, result);
+    if (!request.rotation->count) {
+        return dispatch_mode<N, Layout::orientation>(MGBFS_TOPSPIN_DENSE, request, layers, capacity, result);
+    }
+    if constexpr (N % 2 == 1) {
+        if (even)
+            return dispatch_mode<N, Layout::even>(MGBFS_TOPSPIN_DENSE, request, layers, capacity, result);
+    }
+    dispatch_mode<N, Layout::permutations>(MGBFS_TOPSPIN_DENSE, request, layers, capacity, result);
+}
+
+bool parse_rotations(Word n, const Word* permutations, Word move_count, RotationMoves& moves,
+                     bool dihedral) {
+    if (n < 3 || n > (dihedral ? dihedral_degree_limit : rotation_degree_limit) || !move_count ||
+        move_count > (dihedral ? 2 * n : n) + rotation_off_ring_limit)
+        throw std::invalid_argument("invalid rotation traversal action dimensions");
+    bool even = true;
+    for (Word move = 0; move < move_count; ++move) {
+        const Word* row = permutations + move * n;
+        Word used = 0, parity = 0;
+        bool shift = true, reflection = dihedral;
+        for (Word i = 0; i < n; ++i) {
+            const Word source = row[i];
+            if (source >= n || (used & (1u << source)))
+                throw std::invalid_argument("rotation action is not a permutation");
+            for (Word j = 0; j < i; ++j) parity ^= Word(row[j] > source);
+            used |= 1u << source;
+            shift &= source == (i + row[0]) % n;
+            reflection &= source == (n + row[0] - i) % n;
+        }
+        even &= !parity;
+        if (shift) {
+            if (row[0]) moves.shifts |= 1u << row[0];
+            continue;
+        }
+        if (reflection) {
+            moves.reflections |= 1u << row[0];
+            continue;
+        }
+        if (moves.count == rotation_off_ring_limit)
+            throw std::invalid_argument("rotation off-ring action limit exceeded");
+        for (Word i = 0; i < n; ++i) {
+            moves.move[moves.count][i] = uint8_t(row[i]);
+            moves.inverse[moves.count][row[i]] = uint8_t(i);
+        }
+        ++moves.count;
+    }
+    if (dihedral) {
+        Word step = n, first_reflection = n;
+        for (Word offset = 0; offset < n; ++offset) {
+            if (moves.shifts & (1u << offset)) step = std::gcd(step, offset);
+            if (!(moves.reflections & (1u << offset))) continue;
+            if (first_reflection == n) first_reflection = offset;
+            else step = std::gcd(step, offset - first_reflection);
+        }
+        if (first_reflection == n || step != 1)
+            throw std::invalid_argument("local actions do not generate the dihedral orbit");
+    } else if (!(moves.shifts & 2)) {
+        throw std::invalid_argument("rotation traversal requires an explicit unit cycle");
+    }
+    return even;
+}
+
+void parse_dihedral_multiset(Word n, const Word* start, Request& request) {
+    if (n < 5 || n > dihedral_degree_limit || n % 2 == 0)
+        throw std::invalid_argument("dihedral multiset traversal requires odd n within codec bounds");
+    std::array<Word, dihedral_degree_limit> counts{};
+    Word anchor = 0, second = 0, labels = 0;
+    for (Word i = 0; i < n; ++i) {
+        const Word token = start[i];
+        if (token >= n) throw std::invalid_argument("dihedral multiset start has an invalid token");
+        ++counts[token];
+        labels = std::max(labels, token + 1);
+        if (token == 0) anchor = i;
+        if (token == 1) second = i;
+    }
+    if (counts[0] != 1 || counts[1] != 1 || labels == n ||
+        std::find(counts.begin(), counts.begin() + labels, 0u) != counts.begin() + labels)
+        throw std::invalid_argument("dihedral multiset labels require two singleton anchors and contiguous ordinals");
+    auto& multiset = request.multiset;
+    multiset.suffix_count = factorial(n - 2);
+    for (Word token = 2; token < labels; ++token) {
+        multiset.counts |= uint64_t{counts[token]} << dihedral_label_shift(token);
+        multiset.suffix_count /= factorial(counts[token]);
+    }
+    const Word separation = (n + second - anchor) % n;
+    const bool reversed = separation > n / 2;
+    const Word distance = reversed ? n - separation : separation;
+    auto remaining_counts = multiset.counts;
+    auto completions = multiset.suffix_count;
+    uint64_t rank = 0;
+    Word remaining = n - 2;
+    for (Word i = 1; i < n; ++i) {
+        if (i == distance) continue;
+        const Word position = (anchor + (reversed ? n - i : i)) % n;
+        dihedral_rank_digit(start[position], remaining--, remaining_counts, completions, rank);
+    }
+    request.root_id = ((distance - 1) * multiset.suffix_count + rank) * (2 * n)
+                    + anchor + (reversed ? n : 0);
+}
+
+} // namespace
+} // namespace mgbfs::topspin
+
+extern "C" uint32_t mgbfs_topspin_arena_modes_v1(void) {
+    return MGBFS_TOPSPIN_PARITY_COMPRESSED | MGBFS_TOPSPIN_PARITY_TWO_BIT;
+}
+
+extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
+    return mgbfs::topspin::max_devices;
+}
+
+extern "C" uint32_t mgbfs_dihedral_max_degree_v1(void) {
+    return mgbfs::topspin::dihedral_degree_limit;
+}
+
+static int traverse_native(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity, bool modern,
+    const uint32_t* permutations = nullptr, uint32_t move_count = 0, bool dihedral = false,
+    const uint32_t* multiset_start = nullptr, const uint64_t* owner_ends = nullptr,
+    uint64_t* committed_ns = nullptr) {
+    using namespace mgbfs::topspin;
+    if (error && error_capacity) error[0] = '\0';
+    try {
+        if (result) *result = {};
+        const bool two_bit = mode == MGBFS_TOPSPIN_PARITY_TWO_BIT;
+        const bool compressed = mode == MGBFS_TOPSPIN_PARITY_COMPRESSED || two_bit;
+        if (!result || !devices || !layers || !layer_capacity || !k || k > n ||
+            (!compressed && mode > MGBFS_TOPSPIN_RING) || device_count < 1 ||
+            (mode != MGBFS_TOPSPIN_RING && ring_capacity) ||
+            (terminal_capacity && (!penultimate_ids || !terminal_ids)))
+            throw std::invalid_argument("invalid TopSpin traversal parameters");
+        if (device_count > (modern ? max_devices : 2))
+            throw std::invalid_argument("TOPSPIN_DEVICE_CAPACITY: rank count exceeds ABI limit");
+        if (modern && (!allocated_by_rank || !sampled_by_rank || metric_capacity < device_count))
+            throw std::invalid_argument("invalid TopSpin per-rank telemetry buffers");
+        if (compressed && (k != 9 || (n != 14 && n != 18)))
+            throw std::invalid_argument("TopSpin parity-compressed dense requires (n,k)=(14,9) or (18,9)");
+        if (n == 18 && !compressed)
+            throw std::invalid_argument("TopSpin(18,9) requires parity-compressed dense");
+        if (n == 18 && !modern && device_count != 2)
+            throw std::invalid_argument("TOPSPIN_DEVICE_CAPACITY: TopSpin(18,9) v2 requires two CUDA devices");
+        int available = 0;
+        TOPSPIN_CUDA(cudaGetDeviceCount(&available));
+        for (Word r = 0; r < device_count; ++r) {
+            if (devices[r] >= Word(available))
+                throw std::invalid_argument("TOPSPIN_DEVICE_CAPACITY: unavailable TopSpin CUDA device");
+            if (std::find(devices, devices + r, devices[r]) != devices + r)
+                throw std::invalid_argument("TopSpin CUDA ordinals must be distinct");
+        }
+        Request request{devices, device_count, warmups, ring_capacity, k, 0,
+                        penultimate_ids, terminal_ids, terminal_capacity, cancel, context,
+                        allocated_by_rank, sampled_by_rank};
+        request.owner_ends = owner_ends;
+        request.committed_ns = committed_ns;
+        if (permutations) {
+            RotationMoves rotation;
+            const bool even = parse_rotations(n, permutations, move_count, rotation, dihedral);
+            request.rotation = &rotation;
+            if (multiset_start) parse_dihedral_multiset(n, multiset_start, request);
+            switch (n) {
+                case 3: dispatch_rotations<3>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 4: dispatch_rotations<4>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 5: dispatch_rotations<5>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 6: dispatch_rotations<6>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 7: dispatch_rotations<7>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 8: dispatch_rotations<8>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 9: dispatch_rotations<9>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 10: dispatch_rotations<10>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 11: dispatch_rotations<11>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 12: dispatch_rotations<12>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 13: dispatch_rotations<13>(request, even, dihedral, layers, layer_capacity, *result); break;
+                case 14: dispatch_dihedral<14>(request, layers, layer_capacity, *result); break;
+                case 15: dispatch_dihedral<15>(request, layers, layer_capacity, *result); break;
+                case 16: dispatch_dihedral<16>(request, layers, layer_capacity, *result); break;
+                case 17: dispatch_dihedral<17>(request, layers, layer_capacity, *result); break;
+            }
+            return 0;
+        }
+        if (compressed) {
+            if (n == 14) {
+                if (two_bit) dispatch_parity_dense<14, true>(request, layers, layer_capacity, *result);
+                else dispatch_parity_dense<14, false>(request, layers, layer_capacity, *result);
+            } else {
+                if (two_bit) dispatch_parity_dense<18, true>(request, layers, layer_capacity, *result);
+                else dispatch_parity_dense<18, false>(request, layers, layer_capacity, *result);
+            }
+            return 0;
+        }
+        switch (n) {
+            case 1: dispatch<1>(mode, request, layers, layer_capacity, *result); break;
+            case 2: dispatch<2>(mode, request, layers, layer_capacity, *result); break;
+            case 3: dispatch<3>(mode, request, layers, layer_capacity, *result); break;
+            case 4: dispatch<4>(mode, request, layers, layer_capacity, *result); break;
+            case 5: dispatch<5>(mode, request, layers, layer_capacity, *result); break;
+            case 6: dispatch<6>(mode, request, layers, layer_capacity, *result); break;
+            case 7: dispatch<7>(mode, request, layers, layer_capacity, *result); break;
+            case 8: dispatch<8>(mode, request, layers, layer_capacity, *result); break;
+            case 9: dispatch<9>(mode, request, layers, layer_capacity, *result); break;
+            case 10: dispatch<10>(mode, request, layers, layer_capacity, *result); break;
+            case 11: dispatch<11>(mode, request, layers, layer_capacity, *result); break;
+            case 12: dispatch<12>(mode, request, layers, layer_capacity, *result); break;
+            case 13: dispatch<13>(mode, request, layers, layer_capacity, *result); break;
+            case 14: dispatch<14>(mode, request, layers, layer_capacity, *result); break;
+            case 15: dispatch<15>(mode, request, layers, layer_capacity, *result); break;
+            case 16: dispatch<16>(mode, request, layers, layer_capacity, *result); break;
+            default: throw std::invalid_argument("TopSpin native frontier supports 1 <= n <= 16");
+        }
+        return 0;
+    } catch (const std::exception& issue) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "%s", issue.what());
+        return 1;
+    }
+}
+
+extern "C" int mgbfs_topspin_traverse_v2(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity) {
+    return traverse_native(n, k, mode, devices, device_count, warmups, ring_capacity, layers,
+        layer_capacity, penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context,
+        error, error_capacity, nullptr, nullptr, 0, false);
+}
+
+extern "C" int mgbfs_topspin_traverse_v3(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity) {
+    return traverse_native(n, k, mode, devices, device_count, warmups, ring_capacity, layers,
+        layer_capacity, penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context,
+        error, error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true);
+}
+
+extern "C" int mgbfs_rotation_traverse_v1(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count) {
+    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid rotation traversal parameters");
+        return 1;
+    }
+    return traverse_native(n, 1, mode, devices, device_count, warmups, ring_capacity, layers, layer_capacity,
+                           penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
+                           error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count);
+}
+
+extern "C" int mgbfs_dihedral_traverse_v1(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count) {
+    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid dihedral traversal parameters");
+        return 1;
+    }
+    return traverse_native(n, 1, mode, devices, device_count, warmups, ring_capacity, layers, layer_capacity,
+                           penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
+                           error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count, true);
+}
+
+extern "C" int mgbfs_dihedral_multiset_traverse_v1(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count, const uint32_t* start_tokens) {
+    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count || !start_tokens) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid dihedral multiset traversal parameters");
+        return 1;
+    }
+    return traverse_native(n, 1, mode, devices, device_count, warmups, ring_capacity, layers, layer_capacity,
+                           penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
+                           error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count, true, start_tokens);
+}
+
+extern "C" int mgbfs_dihedral_traverse_v2(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count, const uint32_t* start_tokens,
+    const uint64_t* owner_ends, uint64_t* committed_ns) {
+    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid dihedral traversal parameters");
+        return 1;
+    }
+    return traverse_native(n, 1, mode, devices, device_count, warmups, ring_capacity, layers, layer_capacity,
+                           penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
+                           error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count, true, start_tokens, owner_ends, committed_ns);
+}
+
+extern "C" int mgbfs_topspin_traverse_v1(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint32_t* penultimate_ids, uint32_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity) {
+    try {
+        if (k != 4 || (n != 9 && n != 12 && n != 13) ||
+            (terminal_capacity && (!penultimate_ids || !terminal_ids)))
+            throw std::invalid_argument("TopSpin v1 supports n=9,12,13 with k=4");
+        std::vector<uint64_t> previous(terminal_capacity), terminal(terminal_capacity);
+        const auto status = mgbfs_topspin_traverse_v2(n, k, mode, devices, device_count, warmups,
+            ring_capacity, layers, layer_capacity, previous.data(), terminal.data(), terminal_capacity,
+            result, cancel, context, error, error_capacity);
+        if (status == 0 && result->penultimate_count != UINT32_MAX)
+            for (uint32_t i = 0; i < result->penultimate_count; ++i) penultimate_ids[i] = uint32_t(previous[i]);
+        if (status == 0 && result->terminal_count != UINT32_MAX)
+            for (uint32_t i = 0; i < result->terminal_count; ++i) terminal_ids[i] = uint32_t(terminal[i]);
+        return status;
+    } catch (const std::exception& issue) {
+        if (result) *result = {};
+        if (error && error_capacity) std::snprintf(error, error_capacity, "%s", issue.what());
+        return 1;
+    }
+}

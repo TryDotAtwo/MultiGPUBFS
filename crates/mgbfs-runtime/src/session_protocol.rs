@@ -37,6 +37,8 @@ pub fn expected_plan_rejection(command: Option<&str>, error: &str, native_failed
             error,
             "REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION"
                 | "REQUESTED_CAPACITY_EXCEEDS_ADMISSION"
+                | "REQUESTED_BATCH_EXCEEDS_ADMISSION"
+                | "REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION"
                 | "GEMM_BATCH_EXCEEDS_ADMISSION"
                 | "GENERIC_DISTRIBUTED_HEADROOM"
                 | "GENERIC_DISTRIBUTED_NO_CAPACITY"
@@ -63,6 +65,8 @@ mod tests {
             for error in [
                 "REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION",
                 "REQUESTED_CAPACITY_EXCEEDS_ADMISSION",
+                "REQUESTED_BATCH_EXCEEDS_ADMISSION",
+                "REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION",
                 "GEMM_BATCH_EXCEEDS_ADMISSION",
                 "GENERIC_DISTRIBUTED_HEADROOM",
                 "GENERIC_DISTRIBUTED_NO_CAPACITY",

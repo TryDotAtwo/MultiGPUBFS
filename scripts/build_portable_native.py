@@ -74,15 +74,18 @@ if variant:
 inventory = verify_bundled_inventory(sass, ptx, native_architectures, ptx_architectures)
 env.update(MGBFS_CUDA_LIB_DIR=str(native),MGBFS_CUDART_LIB_DIR=str(sdk/'lib'),CARGO_TARGET_DIR=str(work/'target'))
 run(['cargo','+1.75.0','build','--manifest-path',root/'Cargo.toml','--locked','--release','-p','mgbfs-cli','--features','cuda'],env)
+binary = work / 'target/release/mgbfs'
 manifest = {
     'schema': 1,
     'cuda_toolkit': '12.9.86',
     'architectures': native_architectures,
     'ptx_architectures': ptx_architectures,
     'cuda_runtime_linkage': runtime,
-    'production_build': 'shared-sm120' if target_arch is None else f'validation-sm{target_arch}',
+    'production_build': 'shared-sm120' if target_arch is None else 'validation-sm' + '-'.join(map(str,native_architectures)),
     'platform': 'linux_x86_64',
     'source_commit': source,
+    'input_sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in
+                     (('bin/mgbfs', binary), ('lib/libmgbfs_cuda.so', library))},
     'fatbinary_inventory': inventory,
     'hardware_acceptance': 'Build targets; see separate GPU acceptance receipt',
 }

@@ -17,6 +17,7 @@ from urllib.request import urlopen
 
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition
+from .preset_policy import maxmemory_slowdown_limit
 from .workload_geometry import coxeter_frontier_bound
 
 SCHEMA = 2
@@ -279,12 +280,17 @@ def _validate_profile(value, nranks, schema):
         raise ValueError("PROFILE_REGISTRY_RANK_GEOMETRY")
 
 
-def _capacity_verification(profiles):
+def _comparable_capacity_peaks(profiles):
     pressure = profiles["balanced"]["pressure_namespace"]
     if pressure is None or pressure != profiles["max_capacity"]["pressure_namespace"]:
-        return "UNVERIFIED"
+        return None, None
     balanced, capacity = (profiles[preset]["peak_vram_bytes_by_rank"] for preset in _PRESETS)
-    return "LOWER_PHYSICAL_PEAK" if balanced and capacity and max(capacity) < max(balanced) else "UNVERIFIED"
+    return (max(balanced), max(capacity)) if balanced and capacity else (None, None)
+
+
+def _capacity_verification(profiles):
+    balanced, capacity = _comparable_capacity_peaks(profiles)
+    return "LOWER_PHYSICAL_PEAK" if balanced is not None and capacity < balanced else "UNVERIFIED"
 
 
 def _runtime_projection(runtime):
@@ -333,7 +339,9 @@ def validate_registry(value):
             raise ValueError("PROFILE_REGISTRY_PRESETS")
         for preset in _PRESETS:
             _validate_profile(profiles[preset], len(hardware["ranks"]), schema)
-        if profiles["max_capacity"]["bfs_seconds"] > 4 * profiles["balanced"]["bfs_seconds"]:
+        peaks = _comparable_capacity_peaks(profiles) if schema == 2 else (None, None)
+        limit = maxmemory_slowdown_limit(*peaks)
+        if profiles["max_capacity"]["bfs_seconds"] > limit * profiles["balanced"]["bfs_seconds"]:
             raise ValueError("PROFILE_REGISTRY_CAPACITY_TOO_SLOW")
         if schema == 2 and entry["capacity_verification"] != _capacity_verification(profiles):
             raise ValueError("PROFILE_REGISTRY_CAPACITY_VERIFICATION")
@@ -592,6 +600,28 @@ def _packet_wire(packet):
     return {key: packet.get(key) for key in _WIRE}
 
 
+def _rank_free_floor(plan, rank, admission):
+    explicit = admission.get("free_bytes_at_admission")
+    if "observed_free_bytes_at_admission" not in admission:
+        return explicit
+    observed = admission["observed_free_bytes_at_admission"]
+    planned = plan.get("device_bytes")
+    storage = rank.get("storage_peak_requested_bytes")
+    reserve = admission.get("additional_reserve_bytes")
+    runtime_reserve = rank.get("reserve_bytes")
+    peak = admission.get("observed_peak_increment_bytes")
+    if ((explicit is not None and not _int(explicit, 0))
+            or not _int(observed) or not _int(planned) or not _int(storage)
+            or not _int(reserve, 0) or not _int(runtime_reserve, 0) or not _int(peak)):
+        raise ValueError("PROFILE_EVIDENCE_REQUIRED_FREE_BYTES")
+    # A sampled peak may miss an allocation. Keep the full admitted native
+    # plan as a floor and retain the greater of launch and worker reserves.
+    required = max(planned, storage, peak) + max(reserve, runtime_reserve)
+    if required > observed:
+        raise ValueError("PROFILE_EVIDENCE_REQUIRED_FREE_BYTES")
+    return required if explicit is None else max(required, explicit)
+
+
 def _case_profile(report, devices, schema):
     ranks = report.get("segment_memory_by_rank", [])
     if (not isinstance(ranks, list) or len(ranks) != len(devices)
@@ -630,7 +660,8 @@ def _case_profile(report, devices, schema):
             {"capacity": p.get("capacity"),
              **{key: rank.get(key) for key in ("admitted_batch", "rows_per_bank",
                                               "capacity_limit_per_rank", "reserve_bytes")},
-             **{key: admission.get(key) for key in ("free_bytes_at_admission", "additional_reserve_bytes")}}
+             "free_bytes_at_admission": _rank_free_floor(p, rank, admission),
+             "additional_reserve_bytes": admission.get("additional_reserve_bytes")}
             for p, rank, admission in zip(plans, ranks, admitted)
         ]
         profile["owner_cuts"] = report.get("owner_cuts") if profile["memory_backend"] == "segmented24" else None
@@ -718,13 +749,19 @@ def _case(directory, *, cluster=False):
     projected = {key: report[key] for key in fields if key in report}
     projected["runtime_identity"] = _runtime_projection(report.get("runtime_identity"))
     plan_fields = _PLAN + ("capacity", "queue_capacity")
+    admission_fields = ("free_bytes_at_admission", "additional_reserve_bytes",
+                        "observed_free_bytes_at_admission", "observed_peak_increment_bytes")
+    has_byte_evidence = any("observed_free_bytes_at_admission" in rank
+                            for rank in report.get("profile_admission_by_rank", ()))
+    if has_byte_evidence:
+        plan_fields += ("device_bytes",)
     projected["plan"] = {key: report["plan"][key] for key in plan_fields if key in report["plan"]}
     projected["rank_plans"] = [
         {key: plan[key] for key in plan_fields if key in plan} for plan in report["rank_plans"]
     ]
     if "profile_admission_by_rank" in report:
         projected["profile_admission_by_rank"] = [
-            {key: rank[key] for key in ("free_bytes_at_admission", "additional_reserve_bytes") if key in rank}
+            {key: rank[key] for key in admission_fields if key in rank}
             for rank in report["profile_admission_by_rank"]
         ]
     rank_fields = ("rank", "device", "segment_strategy", "owner_lanes", "actual_queue_capacity",
@@ -732,6 +769,8 @@ def _case(directory, *, cluster=False):
                    "bitmap_owner_page", "compact_positions", "hash_lookup_series_limit", "batch_owner_tile",
                    "batch_hash_merge_rows", "batch_hash_prefix_probe", "admitted_batch", "rows_per_bank",
                    "capacity_limit_per_rank", "reserve_bytes", "peak_live_rows")
+    if has_byte_evidence:
+        rank_fields += ("storage_peak_requested_bytes",)
     projected["segment_memory_by_rank"] = [
         {**{key: rank[key] for key in rank_fields if key in rank},
          "packet_transport": None if rank.get("packet_transport") is None else

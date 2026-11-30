@@ -89,6 +89,9 @@ pub mod generic_distributed_run;
 #[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
 mod terminal_evidence;
 
+#[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
+mod state_archive;
+
 #[cfg(feature = "cuda")]
 mod generic_sorted_native;
 

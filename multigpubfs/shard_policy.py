@@ -108,6 +108,7 @@ def choose_segmented_shards(graph, admission, *, bitmap=False, target_rows=LOCAL
     plan=admission['plan']
     world=len(admission.get('devices') or admission.get('inventory') or [0])
     env = env or {}
+    dense = bitmap and env.get("MGBFS_BITMAP_FRONTIER") == "dense"
     if bitmap:
         banks = bitmap_frontier_banks(env, maxmemory=env.get('MGBFS_MEMORY_PRESET') == 'max_capacity')
     else:
@@ -157,17 +158,26 @@ def choose_segmented_shards(graph, admission, *, bitmap=False, target_rows=LOCAL
     if budgets:
         bitmap_bytes=0
         if bitmap:
-            domain=bitmap_domain(graph,position_orbits=env.get('_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE')=='1')
-            bitmap_bytes=max(bitmap_bytes_by_rank(domain if domain is not None else 1<<64,world))
-        available=[max(0,budget-bitmap_bytes)//segment_bytes for budget in budgets]
-        memory_limit=min(available)*count
+            position_orbits=(env.get('_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE')=='1'
+                             and 'MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX' not in env)
+            domain=bitmap_domain(graph,position_orbits=position_orbits)
+            domain=domain if domain is not None else 1<<64
+            bitmap_bytes=max(bitmap_bytes_by_rank(domain,world))
+        if dense:
+            owner_rows=_ceil_div(domain,world)
+            # The native admission also checks scratch and actual rank budgets.
+            bitmap_bytes=3*bitmap_bytes+8*(1+_ceil_div(owner_rows,512))
+            memory_limit=owner_rows*banks if min(budgets)>=bitmap_bytes+24 else 0
+        else:
+            available=[max(0,budget-bitmap_bytes)//segment_bytes for budget in budgets]
+            memory_limit=min(available)*count
         # Every active shard owns at least one whole segment. This is a
         # necessary bound, not a complete workspace or production admission.
         # Segment size shrinks when there are more shards. Bound their count
         # by minimum allocation, not the single-shard allocation above.
         minimum_rows=min(32,target_rows,segment_rows or target_rows)
         minimum_slots=0 if bitmap else 1<<(2*minimum_rows*banks-1).bit_length()
-        minimum_bytes=minimum_rows*banks*(row_bytes+(0 if bitmap or banks==1 else 8))+minimum_slots*8+24
+        minimum_bytes=24 if dense else minimum_rows*banks*(row_bytes+(0 if bitmap or banks==1 else 8))+minimum_slots*8+24
         shard_budget=min(MAX_LOGICAL_SHARDS,max(1,min(max(0,budget-bitmap_bytes)//minimum_bytes for budget in budgets)))
 
     memory_limited=memory_limit is not None and (estimated is None or estimated>memory_limit)

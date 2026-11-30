@@ -81,7 +81,7 @@ def test_capacity_selects_segmented_before_legacy_limits(
 
     graph = GraphDefinition.permutation([generator], [0, 1, 2])
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    monkeypatch.setattr(launch, "native_runtime", lambda *_: ("mgbfs", {}))
+    monkeypatch.setattr(launch, "native_runtime", lambda *_, **_options: ("mgbfs", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {})
     monkeypatch.setattr("multigpubfs.host_memory.admit", lambda *_, **__: {})
 
@@ -100,6 +100,43 @@ def test_capacity_selects_segmented_before_legacy_limits(
     if capacity > 2**31 - 2:
         with pytest.raises(ValueError, match="INVALID_CAPACITY"):
             launch.run_graph(graph, tmp_path / "legacy", memory_backend="legacy", **options)
+
+
+@pytest.mark.parametrize("memory_backend,capable,promoted", [
+    (None, True, True), (None, False, False), ("legacy", True, False),
+])
+def test_implicit_rolling_index_ceiling_uses_segmented_before_production(
+    tmp_path, monkeypatch, memory_backend, capable, promoted,
+):
+    from multigpubfs import GraphDefinition
+
+    start = list(range(13))
+    graph = GraphDefinition.permutation([start[1:] + [0], [12] + start[:-1], [1, 0, *start[2:]]], start)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(launch, "native_runtime", lambda *_, **__: ("mgbfs", {}))
+    monkeypatch.setattr(launch, "_native_key_info", lambda *_: dict.fromkeys((
+        "segmented24_v1", "segmented32_v2", "segmented_memory_presets_v1"), capable))
+    monkeypatch.setattr("multigpubfs.host_memory.admit", lambda *_, **__: {})
+    monkeypatch.setattr(launch, "native_query", lambda *_args, **_options: query_response({
+        "plan": {"history_layers": 3, "capacity": launch._LEGACY_ROLLING_CAPACITY}, "devices": [0],
+    }))
+
+    class PlanningReached(Exception):
+        pass
+
+    def prepare(_native, _devices, env, _output, _graph):
+        if env.get("MGBFS_EXPERIMENTAL_SEGMENTED24") == "1":
+            raise PlanningReached("segmented")
+        return env, None
+
+    def legacy_production(*_args, **_options):
+        raise PlanningReached("legacy")
+
+    monkeypatch.setattr("multigpubfs.nccl_preflight.prepare", prepare)
+    monkeypatch.setattr(launch, "_rank_launch_config", legacy_production)
+    with pytest.raises(PlanningReached, match="segmented" if promoted else "legacy"):
+        launch.run_graph(graph, tmp_path / "result", devices=[0], autotune=False,
+                         memory_backend=memory_backend, _native_env={})
 
 
 def test_capability_cache_retains_exact_exchange_feature(tmp_path, monkeypatch):

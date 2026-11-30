@@ -164,6 +164,62 @@ pub fn bitmap_pack4_abi_ready() -> bool {
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+pub fn bitmap_dense_frontier_abi_ready() -> bool {
+    crate::segmented_distributed_native::dense_bitmap_capability()
+}
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub fn bitmap_dense_frontier_abi_ready() -> bool {
+    false
+}
+
+pub fn bitmap_dense_wide_index_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_dense_bitmap_wide_index_abi_v1\0".as_ptr().cast(),
+            )
+        };
+        bitmap_dense_frontier_abi_ready() && !marker.is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+pub fn dihedral_frontier_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let traverse = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_dihedral_traverse_v2\0".as_ptr().cast(),
+            )
+        };
+        !traverse.is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub fn bitmap_dense_rank_interval_abi_ready() -> bool {
+    let symbols: &[&[u8]] = &[
+        b"mgbfs_pack4_compact_rank_interval_abi_v1\0",
+        b"mgbfs_dense_bitmap_rank_interval_abi_v1\0",
+    ];
+    bitmap_pack4_abi_ready()
+        && bitmap_dense_frontier_abi_ready()
+        && symbols.iter().all(|symbol| unsafe {
+            !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+        })
+}
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub fn bitmap_dense_rank_interval_abi_ready() -> bool {
+    false
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 pub fn packet_transport_abi_ready() -> bool {
     let symbols: &[&[u8]] = &[
         b"mgbfs_nccl_segment_packet_v1\0",

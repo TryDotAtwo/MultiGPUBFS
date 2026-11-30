@@ -29,7 +29,7 @@ def _external_ranks():
  world=os.environ.get('WORLD_SIZE','1')
  return world.isdecimal() and int(world)>1
 
-def native_root(*,prepare=False):
+def native_root(*,prepare=False,devices=None):
  """Resolve a full installed bundle or this package's verified user cache."""
  root=Path(__file__).resolve().parent/'_native'
  if (root/'bin/mgbfs').is_file():return root
@@ -37,14 +37,16 @@ def native_root(*,prepare=False):
  if not index.is_file():return root
  from .native_assets import ensure_runtime,current_root
  universal=_external_ranks()
- return ensure_runtime(index,universal=universal) if prepare else current_root(index,universal=universal) or root
+ if prepare:return ensure_runtime(index,universal=universal,devices=devices)
+ return current_root(index,universal=universal,devices=devices) or root
 
-def prepare_for_activation():
+def prepare_for_activation(devices=None):
  """Prefetch outside the first BFS budget, when a GPU node is present."""
  package=Path(__file__).resolve().parent;index=package/"native_assets.json"
  if os.environ.get("MGBFS_EXECUTABLE") or (package/"_native/bin/mgbfs").is_file() or not index.is_file() or not os.path.exists("/dev/nvidiactl"):return
  from .native_assets import current_root
- if current_root(index,universal=_external_ranks()) is None:native_runtime()
+ requested=tuple(devices) if devices is not None else None
+ if current_root(index,universal=_external_ranks(),devices=requested) is None:native_runtime(devices=requested)
 
 _BUNDLE_NCCL='lib/libnccl.so.2'
 _PROFILE_NCCL_MAX_BYTES=1<<30
@@ -68,11 +70,40 @@ def _verify_bundled_nccl(path,expected):
   if 0<stamp[2]<=_PROFILE_NCCL_MAX_BYTES and key not in _nccl_profile_digests:
    _remember_nccl_digest(key,digest)
 
-def native_runtime(explicit=None):
+_packaged_driver_choices={}
+
+def _configure_packaged_driver(root,manifest,env,devices):
+ from .native_assets import (DRIVER_ENV_KEYS,_device_architectures,_driver_api,
+                             check_cuda_images,compatible_driver,driver_library_stamp,loader_with_driver,
+                             prepared_driver_directory,toolkit_driver_api)
+ toolkit=manifest.get('cuda_toolkit')
+ api=toolkit_driver_api(toolkit)
+ if api is None or not os.path.exists('/dev/nvidiactl'):return env
+ lib=root/'lib'
+ index=Path(__file__).resolve().with_name('native_assets.json')
+ preferred=prepared_driver_directory(root,index,universal=_external_ranks(),devices=devices) if 'native_delivery' in manifest else None
+ env=loader_with_driver(env,preferred,after=lib)
+ key=(root,devices,tuple(sorted(manifest['sha256'].items())),toolkit,tuple(manifest.get('architectures',[])),
+      tuple(manifest.get('ptx_architectures',[])),tuple(env.get(name) for name in DRIVER_ENV_KEYS))
+ choice=_packaged_driver_choices.get(key)
+ if choice is None or choice[1]!=driver_library_stamp(choice[0] or preferred):
+  def validate(hardware):
+   driver=_driver_api(hardware,api//1000*1000)
+   caps=_device_architectures(hardware,devices)
+   if manifest.get('architectures'):check_cuda_images(manifest,caps,driver,toolkit,env)
+  runtime=lib/f"libcudart.so.{api//1000}"
+  _,directory=compatible_driver(validate,env,toolkit,runtime=runtime if runtime.is_file() else None,after=lib)
+  if len(_packaged_driver_choices)>=32:_packaged_driver_choices.clear()
+  choice=directory,driver_library_stamp(directory or preferred)
+  _packaged_driver_choices[key]=choice
+ return loader_with_driver(env,choice[0],after=lib)
+
+def native_runtime(explicit=None,*,devices=None):
  env=dict(os.environ)
  override=explicit or env.get('MGBFS_EXECUTABLE')
  if override:return str(override),env
- root=native_root(prepare=True);binary=root/'bin/mgbfs'
+ requested=tuple(devices) if devices is not None and not isinstance(devices,range) else devices
+ root=native_root(prepare=True,devices=requested);binary=root/'bin/mgbfs'
  if binary.is_file():
   manifest=json.loads((root/'manifest.json').read_text())
   if manifest.get('schema')!=1:raise RuntimeError('NATIVE_BUNDLE_MANIFEST_SCHEMA')
@@ -96,7 +127,7 @@ def native_runtime(explicit=None):
   inherited=env.get('LD_LIBRARY_PATH','')
   if inherited:libraries.append(inherited)
   env['LD_LIBRARY_PATH']=':'.join(libraries)
-  return str(binary),env
+  return str(binary),_configure_packaged_driver(root,manifest,env,requested)
  binary=shutil.which('mgbfs')
  if binary:return binary,env
  raise RuntimeError('MGBFS_EXECUTABLE_NOT_FOUND: install a Linux CUDA native wheel or build scripts/build_native_wheel.py and install its wheel')

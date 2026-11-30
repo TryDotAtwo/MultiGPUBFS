@@ -3,6 +3,63 @@
 from collections import Counter
 from dataclasses import dataclass
 from math import comb
+from typing import Literal, TypeAlias, TypedDict
+
+
+class BitmapSuffixInterval(TypedDict):
+    suffix_length: int
+
+
+BitmapOwnerLayout: TypeAlias = Literal["auto", "cyclic", "lex-rank-interval"] | BitmapSuffixInterval
+BITMAP_OWNER_LAYOUT_ENV = (
+    "MGBFS_SEGMENT_BITMAP_OWNER_PAGE",
+    "MGBFS_SEGMENT_BITMAP_OWNER_ORDER",
+    "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX",
+)
+
+
+def bitmap_owner_interval_suffix(graph, layout: BitmapOwnerLayout | None) -> int | None:
+    if layout is None or isinstance(layout, str) and layout in ("auto", "cyclic"):
+        return None
+    if isinstance(layout, str) and layout == "lex-rank-interval":
+        suffix = 0
+    elif isinstance(layout, dict) and layout.keys() == {"suffix_length"}:
+        suffix = layout["suffix_length"]
+        if type(suffix) is not int or not 1 <= suffix <= graph.state_elements:
+            raise ValueError("INVALID_BITMAP_OWNER_SUFFIX_LENGTH")
+    else:
+        raise ValueError("INVALID_BITMAP_OWNER_LAYOUT")
+    degree = graph.state_elements
+    if (graph.action["kind"] != "permutation" or not 2 <= degree <= 16
+            or sorted(graph.start) != list(range(degree))):
+        raise ValueError("BITMAP_OWNER_INTERVAL_REQUIRES_ORDINAL_PERMUTATION")
+    return suffix
+
+
+def configure_bitmap_owner_layout(graph, options):
+    layout = options.get("bitmap_owner_layout")
+    if layout is None:
+        options.pop("bitmap_owner_layout", None)
+        return
+    if layout == "auto":
+        return
+    suffix = bitmap_owner_interval_suffix(graph, layout)
+    if options.get("bitmap_owner_page", 0) != 0:
+        raise ValueError("BITMAP_OWNER_LAYOUT_CONFLICT: bitmap_owner_page")
+    if suffix is None:
+        return
+    if options.get("segment_rows") is not None:
+        raise ValueError("BITMAP_OWNER_LAYOUT_CONFLICT: segment_rows")
+    for key, value in (
+        ("memory_backend", "permutation_bitmap"),
+        ("segment_strategy", "atomic"),
+        ("bitmap_frontier", "dense"),
+        ("bitmap_pack4", True),
+        ("transport", "compact"),
+    ):
+        selected = options.setdefault(key, value)
+        if type(selected) is not type(value) or selected != value:
+            raise ValueError("BITMAP_OWNER_LAYOUT_CONFLICT: " + key)
 
 
 def bitmap_pack4_bits(graph):
@@ -26,6 +83,7 @@ def _default_pack4(graph, preset, capabilities, env, options):
     return (
         preset == "maxmemory"
         and _pack4_supported(graph, capabilities)
+        and options.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) != "dense"
         and "bitmap_pack4" not in options
         and "MGBFS_SEGMENT_PACK4" not in env
     )
@@ -38,6 +96,8 @@ def bitmap_frontier_row_bytes(elements, state_bytes, pack4):
 
 
 def bitmap_frontier_banks(env, *, maxmemory=False):
+    if env.get("MGBFS_BITMAP_FRONTIER") == "dense":
+        return 2
     banks = env.get("MGBFS_BITMAP_BANKS", "2" if maxmemory else "3")
     if banks not in ("2", "3"):
         raise ValueError("BITMAP_BANK_COUNT")
@@ -94,6 +154,70 @@ def _bitmap_fits(bitmap_bytes, budgets):
     # The seed owner can be moved to physical rank 0, so check the weakest GPU
     # against the largest logical allocation.
     return max(bitmap_bytes) <= min(budgets) // 4
+
+
+def explicit_frontier_environment(env):
+    infrastructure = {"MGBFS_GENERIC_SESSION_LOG_ROOT", "MGBFS_SEGMENT_PACKET_BIND_ADDR"}
+    return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
+               or key == "MGBFS_MEMORY_PRESET" for key in env if key not in infrastructure)
+
+
+def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
+                    certified_only=False, diagnostics=None):
+    """Propose ranked Dense when its three mandatory planes could fit."""
+    def reject(reason, **details):
+        if diagnostics is not None:
+            diagnostics.update(status="EXCLUDED", reason=reason, **details)
+        return None, None
+
+    if options or explicit_frontier_environment(env):
+        return reject("EXPLICIT_CONFIGURATION")
+    if (capabilities.get("permutation_bitmap_v1") is not True
+            or capabilities.get("bitmap_dense_frontier_v1") is not True):
+        return reject("NATIVE_ABI_UNAVAILABLE")
+    if graph.action["kind"] != "permutation" or not 2 <= graph.state_elements <= 64:
+        return reject("RANK_CODEC_UNAVAILABLE")
+    position_orbits = capabilities.get("permutation_bitmap_position_orbits_v1") is True
+    domain = bitmap_domain(graph, position_orbits=position_orbits)
+    if domain is None:
+        return reject("RANK_DOMAIN_UNAVAILABLE")
+    from .workload_geometry import transposition_geometry
+
+    geometry = transposition_geometry(graph)
+    if certified_only and (geometry is None or geometry["rank_domain"] != domain):
+        return reject("NO_CERTIFIED_DENSE_WORKLOAD")
+    inventory = load_inventory()
+    if not inventory:
+        return reject("LIVE_INVENTORY_UNAVAILABLE")
+    budgets = [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
+    bitmap = bitmap_bytes_by_rank(domain, len(budgets))
+    # This is only a necessary capacity test. The native plan applies per-rank
+    # arenas, counters, routes, scratch and the current runtime's reserves.
+    if min(budgets) < 3 * min(bitmap):
+        return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
+                      minimum_plane_bytes=3 * min(bitmap), available_bytes_by_rank=budgets)
+    packed = (_pack4_supported(graph, capabilities) and graph.state_elements <= 16
+              and sorted(set(graph.start)) == list(range(len(set(graph.start)))))
+    launch_options = {"bitmap_frontier": "dense", "bitmap_pack4": packed}
+    if (compact_allowed and len(budgets) > 1 and packed
+            and capabilities.get("bitmap_dense_rank_interval_v1") is True
+            and capabilities.get("segmented_packet_transport_v1") is True):
+        launch_options["transport"] = "compact"
+    certified = False
+    if geometry is not None and geometry["rank_domain"] == domain:
+        row_bytes = bitmap_frontier_row_bytes(
+            graph.state_elements, 1 if all(0 <= value < 256 for value in graph.start) else 8, packed)
+        # A provably reached layer alone would occupy at least as much
+        # payload as all three Dense planes. This favors dense storage even
+        # before queue scratch and the hash-table index are accounted for.
+        certified = geometry["minimum_peak_frontier"] * row_bytes >= 3 * sum(bitmap)
+    if certified_only and not certified:
+        return reject("NO_CERTIFIED_DENSE_WORKLOAD")
+    reason = "CERTIFIED_DENSE_LAYER" if certified else "MEASURED_DENSE_PREFIX"
+    if diagnostics is not None:
+        diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,
+                           plane_bytes_by_rank=[3 * size for size in bitmap])
+    return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options), (domain, certified)
 
 
 def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory):
@@ -169,7 +293,17 @@ def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inv
                              default_backend="segmented24"):
     """Select storage and pass the same representation options to native admission."""
     options = dict(options)
+    if bitmap_owner_interval_suffix(graph, options.get("bitmap_owner_layout")) is not None:
+        if capabilities.get("bitmap_dense_rank_interval_v1") is not True:
+            raise RuntimeError("BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING")
     backend = options.pop("memory_backend", None)
+    frontier = options.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER", "queue"))
+    if frontier not in ("queue", "dense"):
+        raise ValueError("BITMAP_FRONTIER_INVALID")
+    if frontier == "dense":
+        if backend not in (None, "permutation_bitmap") or options.get("segment_strategy", "atomic") != "atomic":
+            raise ValueError("DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP")
+        backend = "permutation_bitmap"
     reason = "EXPLICIT_NATIVE_OPTIONS"
     if backend is None:
         bitmap_reason = _bitmap_reason(graph, preset, capabilities, env, options, load_inventory)

@@ -4,12 +4,15 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
+import socket
 import sqlite3
 import struct
 import tempfile
+import warnings
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
 
@@ -780,6 +783,53 @@ def _publication(hub, case_id, revision, query_id=None):
     return Publication(case_id, revision, f"{endpoint}/datasets/{hub.repo}/commit/{revision}", query_id)
 
 
+def _explicit_token(token):
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("Atlas requires an explicitly supplied token")
+    return token.strip()
+
+
+def _network_unavailable(error):
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    for cls in type(error).__mro__:
+        package = cls.__module__.partition(".")[0]
+        if package == "huggingface_hub" and cls.__name__ == "OfflineModeIsEnabled":
+            return True
+        if package in {"httpx", "requests"} and cls.__name__ in {
+            "ConnectionError", "NetworkError", "Timeout", "TimeoutException",
+        }:
+            return True
+    return False
+
+
+def _publish_saved_traversal(result, token, author):
+    """Record publication separately so connectivity cannot invalidate a local traversal."""
+    notice = None
+    if not result.bfs_completed:
+        receipt = {"status": "SKIPPED", "reason": "BFS_INCOMPLETE"}
+    else:
+        try:
+            if os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}:
+                raise ConnectionError("Atlas offline mode")
+            receipt = {"status": "PUBLISHED", **asdict(publish(result, token=token, author=author))}
+        except Exception as error:
+            if _network_unavailable(error):
+                receipt = {"status": "PENDING", "reason": "ATLAS_UNREACHABLE"}
+                notice = "Publish the saved result to Graph BFS Atlas when connectivity returns."
+            elif isinstance(error, ModuleNotFoundError) and error.name in {"huggingface_hub", "pyarrow"}:
+                receipt = {"status": "PENDING", "reason": "ATLAS_OPTIONAL_DEPENDENCIES_MISSING"}
+                notice = "Install multigpubfs[atlas] and publish the saved result to Graph BFS Atlas."
+            else:
+                receipt = {"status": "FAILED", "reason": type(error).__name__}
+                notice = "Graph BFS Atlas could not publish the saved result. Retry with multigpubfs.publish."
+    temporary = result.output / "atlas-publication.json.tmp"
+    temporary.write_bytes(_json(receipt))
+    temporary.replace(result.output / "atlas-publication.json")
+    if notice is not None:
+        warnings.warn(f"{notice} Saved at {result.output}", RuntimeWarning, stacklevel=3)
+
+
 def publish(result, *, token, author, repo_id=DEFAULT_REPO, include_incomplete=False,
             manifest=None, graph_family=None, n=None, r=None, start_state=None, case_id=None,
             max_attempts=5, api=None):
@@ -794,8 +844,7 @@ def publish(result, *, token, author, repo_id=DEFAULT_REPO, include_incomplete=F
     The default case ID includes the exact graph digest for custom actions or
     starts. Canonical Atlas LRX and Rapaport M2 cases retain their historical IDs.
     """
-    from huggingface_hub import HfApi
-
+    token = _explicit_token(token)
     if not isinstance(author, str) or not author.strip():
         raise ValueError("author must be nonempty")
     if _natural(max_attempts) == 0:
@@ -814,6 +863,8 @@ def publish(result, *, token, author, repo_id=DEFAULT_REPO, include_incomplete=F
         raise ValueError("remote manifests apply to path results only")
     definition = _definition(result, output)
     graph = _graph_fields(definition, report, graph_family, n, r, start_state, case_id)
+    from huggingface_hub import HfApi
+
     hub = _Hub(api if api is not None else HfApi(token=token), repo_id, max_attempts)
     if paths:
         return _publish_paths(hub, output, raw, report, graph, definition, author.strip(), manifest)

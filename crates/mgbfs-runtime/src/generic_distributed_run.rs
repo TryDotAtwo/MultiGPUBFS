@@ -544,6 +544,9 @@ fn admit(
         }
     });
     if let Some(batch) = batch.filter(|_| !sorted) {
+        if batch == 0 || rank_plans.iter().any(|plan| batch > plan.capacity) {
+            return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
+        }
         for (p, item) in rank_plans.iter_mut().zip(&inventory) {
             let candidate = Plan::with_storage_history(
                 p.elements,
@@ -714,6 +717,8 @@ struct Launch {
     #[serde(default)]
     online_size_tuning: bool,
     #[serde(default)]
+    save_all_states: bool,
+    #[serde(default)]
     size_profiles: Vec<SizeProfile>,
     graph_digest: String,
     devices: Vec<u32>,
@@ -798,6 +803,14 @@ pub fn run(args: &[String]) -> Result<()> {
             || launch.plan.generator_bytes < graph_bytes(&g)
         {
             return Err("GRAPH_LAUNCH_IDENTITY_OR_GEOMETRY".into());
+        }
+        if launch.save_all_states
+            && (!segmented
+                || launch.path_targets.is_some()
+                || segmented_path
+                || launch.profile_max_layers.is_some())
+        {
+            return Err("STATE_ARCHIVE_REQUIRES_SEGMENTED_TRAVERSAL".into());
         }
         let target_digest = if segmented_path {
             validate_segmented_path_options(
@@ -980,6 +993,9 @@ pub fn run(args: &[String]) -> Result<()> {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
    if let Some(depth) = terminal_depth {
     descriptor["terminal_evidence_depth"] = serde_json::json!(depth);
+   }
+   if launch.save_all_states {
+    descriptor["save_all_states"] = serde_json::json!(true);
    }
    if let Some(digest) = target_digest {
     descriptor["segmented_path"] = serde_json::json!({
@@ -1549,6 +1565,20 @@ fn run_segmented(
         publish_segmented_path(&mut bfs, reverse.as_ref(), receipt?, output, ready, rank)?;
         return Ok(());
     }
+    let mut archive = if launch.save_all_states {
+        let opened = crate::state_archive::StateArchive::create(
+            output,
+            &launch.graph_digest,
+            rank,
+            rank_plan.world,
+            rank_plan.elements,
+        );
+        ready.agree("archive-open", &opened, None)?;
+        Some(opened?)
+    } else {
+        None
+    };
+    let mut archive_retirement = Ok(());
     let start = Instant::now();
     let mut sizes = vec![1u64];
     let mut times = vec![];
@@ -1574,7 +1604,30 @@ fn run_segmented(
         crate::native_fault::layer(sizes.len() as u64, sizes.len() as u64 - 1);
         // The root needs an initial vote. Each subsequent packet layer carries
         // its stop vote alongside the committed rank counts.
-        let stop = if packet && sizes.len() > 1 {
+        let stop = if let Some(writer) = archive.as_mut() {
+            // Export only the committed frontier before an advance can reuse its bank.
+            // Export is opt-in and uses one additional vote at the layer boundary.
+            let depth = sizes.len() as u64 - 1;
+            let staged =
+                writer.stage(depth, bfs.archive_local_count(), alphabet.as_deref(), |emit| {
+                    bfs.visit_archive_states(emit)
+                });
+            if let Err(error) = &staged {
+                eprintln!("STATE_ARCHIVE_LAYER rank={rank} depth={depth} {error}");
+            }
+            let local = if staged.is_err() {
+                4
+            } else {
+                stop_reason(sizes.len()).max(next_stop)
+            };
+            let stop = bfs.collective_stop(local)?;
+            if stop == 4 {
+                archive_retirement = writer.discard();
+                break ("INCOMPLETE", "STATE_ARCHIVE_LAYER".to_owned());
+            }
+            writer.accept(staged?);
+            stop
+        } else if packet && sizes.len() > 1 {
             next_stop
         } else {
             bfs.collective_stop(stop_reason(sizes.len()))?
@@ -1671,6 +1724,7 @@ fn run_segmented(
     let prepared: Result<_> = (|| {
         crate::job_phase::set("retiring")?;
         crate::segmented_host_ready::injected("finish-prepare")?;
+        archive_retirement?;
         if crate::segmented_host_ready::injected("finish-write").is_err() {
             std::fs::write(output.join(".missing-test-parent").join("states"), b"x")
                 .map_err(|e| format!("SEGMENTED_TEST_FINISH_WRITE rank={rank} {e}"))?;
@@ -1695,6 +1749,9 @@ fn run_segmented(
             memory["resident_alphabet_size"] = symbols.len().into();
         }
         let mut report = serde_json::json!({"schema":2,"rank":rank,"world":launch.plan.world,"device":launch.devices[rank as usize],"status":status,"reason":reason,"graph_digest":launch.graph_digest,"states_sha256":sha,"layer_sizes":sizes,"layer_seconds":times,"layer_committed_seconds":committed,"bfs_seconds":bfs_seconds,"source_retries":bfs.source_retries(),"peak_owner_lanes":bfs.peak_owner_lanes(),"segment_strategy":bfs.strategy_name(),"segment_memory":memory,"size_profile_count":launch.size_profiles.len(),"online_size_profile_events":bfs.size_profile_events(),"setup_seconds":setup_seconds,"plan":rank_plan,"backend":backend,"profile_status":"NOT_THROUGHPUT_TUNED"});
+        if let Some(writer) = &archive {
+            report["state_archive"] = writer.finish(status)?;
+        }
         if let Some(status) = terminal_status {
             report["terminal_evidence_status"] = serde_json::json!(status);
         }

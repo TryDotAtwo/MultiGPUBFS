@@ -9,6 +9,7 @@
 #include "bitmap_pack4_route.cuh"
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <limits>
@@ -17,7 +18,7 @@
 namespace {
 constexpr size_t kAlignment=256;
 struct BatchWorkspace {
- size_t keys_in,keys_out,origins_in,origins_out,identity,bounds,temp,total,temp_bytes;
+ size_t keys_in,keys_out,origins_in,origins_out,identity,bounds,active_origins,temp,total,temp_bytes;
 };
 bool advance(size_t &cursor,size_t bytes,size_t *offset){
  if(cursor>std::numeric_limits<size_t>::max()-(kAlignment-1))return false;
@@ -26,14 +27,14 @@ bool advance(size_t &cursor,size_t bytes,size_t *offset){
  cursor+=bytes;return true;
 }
 int bits_needed(uint32_t n){int b=0;uint32_t v=n-1;while(v){v>>=1;++b;}return b?b:1;}
-cudaError_t layout(uint32_t children,uint32_t buckets,BatchWorkspace *w){
+cudaError_t layout(uint32_t children,uint32_t buckets,BatchWorkspace *w,bool sparse=false,bool skip_loops=false){
  if(!w||!buckets||buckets>128u*4096u||children>=0x7fffffffU)return cudaErrorInvalidValue;
  *w={};if(!children)return cudaSuccess;
  size_t temp=0;
  cudaError_t rc=cub::DeviceRadixSort::SortPairs(nullptr,temp,
   static_cast<const uint32_t*>(nullptr),static_cast<uint32_t*>(nullptr),
   static_cast<const uint32_t*>(nullptr),static_cast<uint32_t*>(nullptr),
-  int(children),0,bits_needed(buckets));
+  int(children),0,bits_needed(buckets+uint32_t(skip_loops)));
  if(rc!=cudaSuccess)return rc;
  size_t cursor=0;
  if(!advance(cursor,size_t(children)*4,&w->keys_in)||
@@ -42,6 +43,7 @@ cudaError_t layout(uint32_t children,uint32_t buckets,BatchWorkspace *w){
     !advance(cursor,size_t(children)*4,&w->origins_out)||
     !advance(cursor,size_t(children)*8,&w->identity)||
     !advance(cursor,size_t(buckets)*2*sizeof(uint32_t),&w->bounds)||
+    (sparse&&!advance(cursor,size_t(children)*sizeof(uint32_t),&w->active_origins))||
     !advance(cursor,temp,&w->temp))return cudaErrorInvalidValue;
  w->temp_bytes=temp;w->total=cursor;return cudaSuccess;
 }
@@ -77,23 +79,83 @@ __global__ void rank_tile_parents(const T* states,uint64_t stride,uint32_t count
  }
 }
 
-template<class Action,bool Bitmap,bool Immutable>
+// On the certified line, each nonloop swap touches a minority symbol and a
+// position can touch at most two edges. Scan each parent once and leave the
+// unused bounded slots behind a sentinel sort key. Child IDs retain the
+// original generator order, including for relabeled generator lists.
+template<class T>
+__global__ void adjacent_boundaries(ActionT<T> action,const uint32_t* edge_to_generator,
+ uint32_t moves,uint32_t* origins,uint32_t* error){
+ for(uint32_t parent=blockIdx.x*blockDim.x+threadIdx.x;parent<action.count;parent+=blockDim.x*gridDim.x){
+  uint32_t used=0;
+  const uint32_t first=parent*moves;
+  T previous=action.parents[parent];
+  for(uint32_t element=1;element<action.elements;element++){
+   const T current=action.parents[uint64_t(element)*action.stride+parent];
+   if(previous!=current){
+    const uint32_t generator=edge_to_generator[element-1];
+    if(used==moves||generator>=action.generators){atomicOr(error,8u);break;}
+    origins[first+used++]=parent*action.generators+generator;
+   }
+   previous=current;
+  }
+  for(;used<moves;used++)origins[first+used]=UINT32_MAX;
+ }
+}
+
+template<class T>
+__device__ bool permutation_self_loop(ActionT<T> action,uint32_t child){
+ const uint32_t parent=child/action.generators;
+ const uint32_t* permutation=action.permutations+uint64_t(child%action.generators)*action.elements;
+ for(uint32_t e=0;e<action.elements;e++){
+  const uint32_t source=permutation[e];
+  if(source!=e&&action.parents[uint64_t(source)*action.stride+parent]!=
+                action.parents[uint64_t(e)*action.stride+parent])return false;
+ }
+ return true;
+}
+
+template<class Action,bool Bitmap,bool Immutable,bool Interval,bool Sparse,bool SkipLoops>
 __global__ void prepare(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t shards,const uint32_t* map,
- const uint64_t* cuts,uint32_t* keys,uint32_t* origins,uint64_t* identity,uint32_t* error,uint32_t layout_page,uint64_t layout_boundary,const uint32_t* parent_ranks,const uint64_t* xor_masks){
- uint32_t count=action.count*action.generators;
- for(uint32_t child=blockIdx.x*blockDim.x+threadIdx.x;child<count;child+=blockDim.x*gridDim.x){
+ const uint64_t* cuts,uint32_t* keys,uint32_t* origins,uint64_t* identity,uint32_t* error,uint32_t layout_page,uint64_t layout_boundary,const uint32_t* parent_ranks,const uint64_t* xor_masks,const uint32_t* active,uint32_t count){
+ for(uint32_t slot=blockIdx.x*blockDim.x+threadIdx.x;slot<count;slot+=blockDim.x*gridDim.x){
+  uint32_t child=slot;
+  if constexpr(SkipLoops){
+   if constexpr(Sparse)child=active[slot];
+   const bool omitted=Sparse?child==UINT32_MAX:permutation_self_loop(action,child);
+   if(omitted){keys[slot]=world*shards;origins[slot]=slot;continue;}
+  }
   uint64_t id=0;uint32_t owner=0,shard=0,valid=1;
   if constexpr(Bitmap){
    if constexpr(std::is_same_v<Action,BitmapPack4Action>){
-    if(!action.rank_candidate(domain,child,&id)){atomicOr(error,8u);valid=0;}
+    bool ranked;
+    if constexpr(Interval){
+     ranked=action.template rank_candidate<true>(domain,child,&id,
+#ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
+         error,
+#endif
+         layout_page&mgbfs_bitmap_suffix_mask);
+    }else if(layout_page==mgbfs_bitmap_relative_order){
+     ranked=action.rank_relative_order(child,&id);
+    }else{
+#ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
+     ranked=action.rank_candidate(domain,child,&id,error);
+#else
+     ranked=action.rank_candidate(domain,child,&id);
+#endif
+    }
+    if(!ranked){atomicOr(error,8u);valid=0;}
    }else if(parent_ranks){
     id=uint64_t(parent_ranks[child/action.generators])^xor_masks[child%action.generators];
     if(id>=domain.total){atomicOr(error,8u);valid=0;}
    }else if(!bitmap_rank(domain,action,child,&id)){atomicOr(error,8u);valid=0;}
    if(valid){
-    if constexpr(Immutable)id=mgbfs_bitmap_permute_owner_id(id,world,layout_page,layout_boundary);
-    else id=mgbfs_bitmap_permute_owner_id(id,world,batch_bitmap_owner_page,batch_bitmap_owner_boundary);
+    if constexpr(Interval){
+     id=mgbfs_interval_owner_id(id,world,domain.total);
+    }else if constexpr(Immutable){
+     if(layout_page!=mgbfs_bitmap_relative_order)id=mgbfs_bitmap_permute_owner_id(id,world,layout_page,layout_boundary);
+    }else id=mgbfs_bitmap_permute_owner_id(id,world,batch_bitmap_owner_page,batch_bitmap_owner_boundary);
     owner=uint32_t(id%world);
     uint64_t key=word_shard?((id/world)>>6):id;
     shard=uint32_t((uint64_t(uint32_t(mix64(key)))*shards)>>32);
@@ -113,7 +175,7 @@ __global__ void prepare(Action action,BitmapDeviceDomain domain,uint32_t word_sh
   }
   uint32_t rank=valid?(map?map[owner]:owner):0;
   if(rank>=world){atomicOr(error,2u);valid=0;rank=0;}
-  keys[child]=valid?rank*shards+shard:0;origins[child]=child;identity[child]=id;
+  keys[slot]=valid?rank*shards+shard:0;origins[slot]=slot;identity[slot]=id;
  }
 }
 __global__ void mark_bounds(const uint32_t* sorted,uint32_t n,uint32_t buckets,
@@ -133,18 +195,23 @@ __global__ void finish_counts(const uint32_t* begins,const uint32_t* ends,
  }
 }
 // Origin records carry shard rather than queue; avoid relying on launch geometry.
-template<class T,bool Packed,bool Compact,class Action>
+template<class T,bool Packed,bool Compact,bool Sparse,bool SkipLoops,class Action>
 __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint32_t capacity,uint64_t begin,
  const uint32_t* sorted_keys,const uint32_t* sorted_origins,const uint64_t* identity,
- const uint32_t* begins,const uint32_t* ends,uint32_t n,GenericRouteRecord* output,T* states,const uint32_t* error){
+ const uint32_t* begins,const uint32_t* ends,uint32_t n,GenericRouteRecord* output,T* states,const uint32_t* error,
+ const uint32_t* active,uint32_t buckets){
  if(*error)return;
  for(uint32_t i=blockIdx.x*blockDim.x+threadIdx.x;i<n;i+=blockDim.x*gridDim.x){
-  uint32_t queue=sorted_keys[i],child=sorted_origins[i],row=i-begins[queue];
+  const uint32_t queue=sorted_keys[i],slot=sorted_origins[i];
+  uint32_t child=slot;
+  if constexpr(SkipLoops){if(queue>=buckets)continue;}
+  if constexpr(Sparse)child=active[slot];
+  const uint32_t row=i-begins[queue];
   const uint64_t output_row=Compact?i:uint64_t(queue)*capacity+row;
   if constexpr(Packed){
-   output[output_row]=pack_route_state(action,child,identity[child]);
+   output[output_row]=pack_route_state(action,child,identity[slot]);
   }else{
-   output[output_row]={identity[child],begin+child/action.generators,source,child%action.generators,queue%shards,0};
+   output[output_row]={identity[slot],begin+child/action.generators,source,child%action.generators,queue%shards,0};
    for(uint32_t e=0;e<action.elements;e++){
     const uint64_t state_row=Compact?uint64_t(begins[queue])*action.elements+uint64_t(e)*(ends[queue]-begins[queue])+row:
      (uint64_t(queue)*action.elements+e)*capacity+row;
@@ -153,12 +220,12 @@ __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint
   }
  }
 }
-template<class T,bool Bitmap,bool Packed,bool Immutable,bool Compact,class Action>
+template<class T,bool Bitmap,bool Packed,bool Immutable,bool Compact,bool Interval=false,bool Sparse=false,bool SkipLoops=Sparse,class Action>
 int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
  uint64_t begin,const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,
- uint32_t* counts,uint32_t* error,void* states,void* scratch,const BatchWorkspace& w,cudaStream_t stream,uint32_t layout_page,uint64_t layout_boundary,const uint64_t* xor_masks=nullptr){
- uint32_t n=action.count*action.generators,buckets=world*shards;
+ uint32_t* counts,uint32_t* error,void* states,void* scratch,const BatchWorkspace& w,cudaStream_t stream,uint32_t layout_page,uint64_t layout_boundary,const uint64_t* xor_masks=nullptr,const uint32_t* edge_to_generator=nullptr,uint32_t moves=0){
+ uint32_t n=action.count*(Sparse?moves:action.generators),buckets=world*shards;
  cudaError_t rc=cudaMemsetAsync(counts,0,size_t(buckets)*4,stream);if(rc!=cudaSuccess)return int(rc);
  if(!n)return int(cudaSuccess);
  char* base=static_cast<char*>(scratch);
@@ -168,6 +235,13 @@ int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  auto* last=first+buckets;
  rc=cudaMemsetAsync(first,0,size_t(buckets)*2*sizeof(uint32_t),stream);if(rc!=cudaSuccess)return int(rc);
  uint32_t blocks=(n+255)/256;if(blocks>65535)blocks=65535;
+ uint32_t* active=nullptr;
+ if constexpr(Sparse){
+  active=reinterpret_cast<uint32_t*>(base+w.active_origins);
+  const uint32_t parent_blocks=(action.count+255)/256;
+  adjacent_boundaries<<<parent_blocks<65535?parent_blocks:65535,256,0,stream>>>(action,edge_to_generator,moves,active,error);
+  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
+ }
  const uint32_t* parent_ranks=nullptr;
  if constexpr(Bitmap&&std::is_same_v<Action,ActionT<T>>){
   if(xor_masks){
@@ -177,23 +251,68 @@ int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
    parent_ranks=oo;
   }
  }
- prepare<Action,Bitmap,Immutable><<<blocks,256,0,stream>>>(action,domain,word_shard,seed,bits,world,shards,map,cuts,ki,oi,ids,error,layout_page,layout_boundary,parent_ranks,xor_masks);
+ prepare<Action,Bitmap,Immutable,Interval,Sparse,SkipLoops><<<blocks,256,0,stream>>>(action,domain,word_shard,seed,bits,world,shards,map,cuts,ki,oi,ids,error,layout_page,layout_boundary,parent_ranks,xor_masks,active,n);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  size_t temp_bytes=w.temp_bytes;
- rc=cub::DeviceRadixSort::SortPairs(base+w.temp,temp_bytes,ki,ko,oi,oo,int(n),0,bits_needed(buckets),stream);
+ rc=cub::DeviceRadixSort::SortPairs(base+w.temp,temp_bytes,ki,ko,oi,oo,int(n),0,bits_needed(buckets+uint32_t(SkipLoops)),stream);
  if(rc!=cudaSuccess)return int(rc);
  mark_bounds<<<blocks,256,0,stream>>>(ko,n,buckets,first,last,error);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  uint32_t qblocks=(buckets+255)/256;if(qblocks>65535)qblocks=65535;
  finish_counts<<<qblocks,256,0,stream>>>(first,last,buckets,capacity,counts,error);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
- scatter_exact<T,Packed,Compact><<<blocks,256,0,stream>>>(action,source,shards,capacity,begin,ko,oo,ids,first,last,n,queues,static_cast<T*>(states),error);
+ scatter_exact<T,Packed,Compact,Sparse,SkipLoops><<<blocks,256,0,stream>>>(action,source,shards,capacity,begin,ko,oo,ids,first,last,n,queues,static_cast<T*>(states),error,active,buckets);
  return int(cudaGetLastError());
 }
 }
 extern "C" int mgbfs_segmented_batch_route_scratch_bytes(uint32_t children,uint32_t buckets,size_t* bytes){
  if(!bytes)return int(cudaErrorInvalidValue);BatchWorkspace w{};cudaError_t rc=layout(children,buckets,&w);
  if(rc==cudaSuccess)*bytes=w.total;return int(rc);
+}
+
+extern "C" int mgbfs_segmented_loop_free_scratch_v1(uint32_t children,uint32_t buckets,uint32_t sparse,size_t* bytes){
+ if(!bytes||sparse>1)return int(cudaErrorInvalidValue);
+ BatchWorkspace workspace{};
+ const cudaError_t status=layout(children,buckets,&workspace,sparse!=0,true);
+ if(status==cudaSuccess)*bytes=workspace.total;
+ return int(status);
+}
+
+template<class T,bool Packed>
+int launch_loop_free(ActionT<T> action,uint32_t moves,const uint32_t* edge_to_generator,
+ uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
+ const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,
+ void* states,void* scratch,const BatchWorkspace& workspace,cudaStream_t stream){
+ if(moves)return launch<T,false,Packed,false,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0,nullptr,edge_to_generator,moves);
+ return launch<T,false,Packed,false,false,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0);
+}
+
+extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
+ const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
+ const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
+ uint32_t source,uint32_t shards,uint32_t capacity,const uint32_t* map,const uint64_t* cuts,
+ GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,void* states,
+ void* scratch,size_t scratch_bytes,void* opaque_stream){
+ const uint32_t route_bound=moves?moves:generators;
+ if((state_bytes!=1&&state_bytes!=8)||!elements||!generators||count>stride||
+    (moves&&(!edge_to_generator||generators!=elements-1||moves>=generators))||
+    uint64_t(count)*route_bound>=0x7fffffffULL||uint64_t(count)*generators>UINT32_MAX||
+    bits>64||!world||world>128||source>=world||!shards||shards>4096||!capacity||
+    !parents||!permutations||!queues||!counts||!error||
+    ((state_bytes!=1||elements>packed_route_max_elements)&&!states)||
+    uint64_t(world)*shards>SIZE_MAX/sizeof(GenericRouteRecord)/capacity)return int(cudaErrorInvalidValue);
+ BatchWorkspace workspace{};
+ const cudaError_t status=layout(count*route_bound,world*shards,&workspace,moves!=0,true);
+ if(status!=cudaSuccess)return int(status);
+ if(count&&(!scratch||uintptr_t(scratch)%kAlignment||scratch_bytes<workspace.total))return int(cudaErrorInvalidValue);
+ const auto stream=static_cast<cudaStream_t>(opaque_stream);
+ if(state_bytes==1){
+  ActionT<uint8_t> action{0,elements,elements,1,generators,count,stride,static_cast<const uint8_t*>(parents),permutations,nullptr,nullptr};
+  if(elements<=packed_route_max_elements)return launch_loop_free<uint8_t,true>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+  return launch_loop_free<uint8_t,false>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+ }
+ ActionT<int64_t> action{0,elements,elements,1,generators,count,stride,static_cast<const int64_t*>(parents),permutations,nullptr,nullptr};
+ return launch_loop_free<int64_t,false>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
 }
 template<bool Immutable,bool Compact=false>
 static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,BitmapDeviceDomain domain,
@@ -273,15 +392,31 @@ extern "C" int mgbfs_segmented_compact_route_xor_v1(uint32_t bitmap,uint32_t wor
   counts,error,states,scratch,scratch_bytes,opaque_stream,layout_page,layout_boundary,xor_masks);
 }
 
+// The Pack4 producer in this translation unit accepts exact rank-interval tags.
+extern "C" int mgbfs_pack4_compact_rank_interval_abi_v1() { return 1; }
+
 extern "C" int mgbfs_pack4_compact_route_v1(MgbfsPack4RouteArgs a,void* scratch,size_t scratch_bytes,
  uint32_t max_output_rows,void* stream){
  const uint64_t children=uint64_t(a.count)*a.generators;
  const uint64_t page_span=uint64_t(a.owner_page)*a.world;
+ const bool relative_order = a.owner_page == mgbfs_bitmap_relative_order;
+ const bool interval = mgbfs_bitmap_has_rank_interval(a.owner_page);
  if(!mgbfs_pack4_valid(a.dictionary)||a.domain.elements!=a.dictionary.elements||!a.domain.symbols||!a.domain.counts||
   !a.domain.total||!a.parents||!a.permutations||!a.generators||children>=0x7fffffffULL||children>max_output_rows||
   !a.world||a.world>128||a.source>=a.world||!a.shards||a.shards>4096||!a.capacity||
-  (a.state_bytes!=1&&a.state_bytes!=8)||!a.records||!a.counts||!a.error||((a.state_bytes==8||a.dictionary.elements>packed_route_max_elements)&&!a.payload)||
-  (!a.owner_page&&a.owner_boundary)||(a.owner_page&&((a.owner_page&(a.owner_page-1))||a.owner_page>(1u<<20)||
+  (a.state_bytes!=1&&a.state_bytes!=8)||!a.records||!a.counts||!a.error||((a.state_bytes==8||a.dictionary.elements>packed_route_max_elements)&&!a.payload))return int(cudaErrorInvalidValue);
+ if(relative_order){
+  if(a.world!=2||a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>16||
+     a.dictionary.distinct!=a.dictionary.elements||a.domain.distinct!=a.dictionary.distinct||
+     a.domain.total!=mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
+  for(uint32_t symbol=0;symbol<a.dictionary.distinct;++symbol)
+   if(a.dictionary.symbols[symbol]!=symbol)return int(cudaErrorInvalidValue);
+ }else if(interval){
+  if(a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>16||a.state_bytes!=1||
+     (a.owner_page&mgbfs_bitmap_suffix_mask)>a.dictionary.elements||a.dictionary.distinct!=a.dictionary.elements||
+     a.domain.distinct!=a.dictionary.distinct||
+     a.domain.total!=mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
+ }else if((!a.owner_page&&a.owner_boundary)||(a.owner_page&&((a.owner_page&(a.owner_page-1))||a.owner_page>(1u<<20)||
   !page_span||a.owner_boundary!=a.domain.total-a.domain.total%page_span)))return int(cudaErrorInvalidValue);
  if(a.state_bytes==1)for(uint32_t i=0;i<a.dictionary.distinct;i++)
   if(a.dictionary.symbols[i]<0||a.dictionary.symbols[i]>255)return int(cudaErrorInvalidValue);
@@ -290,7 +425,14 @@ extern "C" int mgbfs_pack4_compact_route_v1(MgbfsPack4RouteArgs a,void* scratch,
  if(status!=cudaSuccess)return int(status);
  if(children&&(!scratch||uintptr_t(scratch)%kAlignment||scratch_bytes<w.total))return int(cudaErrorInvalidValue);
  BitmapPack4Action action{a.dictionary.elements,a.generators,a.count,a.parents,a.permutations,a.dictionary};
+#ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
+ action.rank_id=a.source;
+#endif
  const auto st=static_cast<cudaStream_t>(stream);
+ if(interval){
+  return launch<uint8_t,true,true,true,true,true>(action,a.domain,0,0,64,a.world,a.source,a.shards,
+      a.capacity,0,a.map,nullptr,a.records,a.counts,a.error,a.payload,scratch,w,st,a.owner_page,a.owner_boundary);
+ }
  if(a.state_bytes==1&&a.dictionary.elements>packed_route_max_elements)return launch<uint8_t,true,false,true,true>(action,a.domain,0,0,64,a.world,a.source,a.shards,
   a.capacity,0,a.map,nullptr,a.records,a.counts,a.error,a.payload,scratch,w,st,a.owner_page,a.owner_boundary);
  if(a.state_bytes==1)return launch<uint8_t,true,true,true,true>(action,a.domain,0,0,64,a.world,a.source,a.shards,
@@ -327,4 +469,125 @@ extern "C" int mgbfs_segmented_dense_origins(const uint32_t* offsets,uint32_t wo
  uint32_t blocks=(selected+255)/256;if(blocks>65535)blocks=65535;
  dense_origins<<<blocks,256,0,static_cast<cudaStream_t>(opaque_stream)>>>(offsets,world,q,begin,selected,out);
  return int(cudaGetLastError());
+}
+
+#include "dense_adjacent_rank.cuh"
+
+namespace {
+
+__global__ void scatter_dense_rank_records(
+    const uint32_t* ordered, const uint64_t* identities, uint32_t rows,
+    GenericRouteRecord* records, const uint32_t* error) {
+    if (*error) return;
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += blockDim.x * gridDim.x)
+        records[row] = {identities[ordered[row]], 0, 0, 0, 0, 0};
+}
+
+template<uint32_t Degree>
+void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
+                             uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    if (args.degree == Degree) {
+        dense_prepare_adjacent_ranks<Degree><<<blocks, 256, 0, stream>>>(args, keys, origins, identities);
+    } else if constexpr (Degree < 16) {
+        launch_adjacent_prepare<Degree + 1>(args, blocks, stream, keys, origins, identities);
+    }
+}
+
+}  // namespace
+
+extern "C" int mgbfs_segmented_compact_adjacent_rank_v1(
+    const DenseAdjacentRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* opaque_stream) {
+    if (!input) return int(cudaErrorInvalidValue);
+    const auto args = *input;
+    if (args.degree < 2 || args.degree > 16 || !args.world || args.world > 128 ||
+        args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
+        args.domain != mgbfs_bitmap_order_domain(args.degree) ||
+        (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval) ||
+        !args.counts || !args.error)
+        return int(cudaErrorInvalidValue);
+    const uint64_t owner_rows = args.owner < args.domain
+        ? 1 + (args.domain - 1 - args.owner) / args.world : 0;
+    const uint64_t children = uint64_t(args.parents) * (args.degree - 1);
+    if (args.owner_rows != owner_rows || (!owner_rows && args.parents) ||
+        children > max_output_rows || children >= 0x7fffffffULL ||
+        (children && (!args.parent_locals || !args.output)))
+        return int(cudaErrorInvalidValue);
+    const uint32_t buckets = args.world * args.shards;
+    const auto stream = static_cast<cudaStream_t>(opaque_stream);
+    BatchWorkspace workspace{};
+    auto status = layout(uint32_t(children), buckets, &workspace);
+    if (status != cudaSuccess) return int(status);
+    if (children && (!scratch || uintptr_t(scratch) % kAlignment || scratch_bytes < workspace.total))
+        return int(cudaErrorInvalidValue);
+    status = cudaMemsetAsync(args.counts, 0, buckets * sizeof(uint32_t), stream);
+    if (status != cudaSuccess || !children) return int(status);
+    auto* base = static_cast<char*>(scratch);
+    auto* keys = reinterpret_cast<uint32_t*>(base + workspace.keys_in);
+    auto* sorted_keys = reinterpret_cast<uint32_t*>(base + workspace.keys_out);
+    auto* origins = reinterpret_cast<uint32_t*>(base + workspace.origins_in);
+    auto* sorted_origins = reinterpret_cast<uint32_t*>(base + workspace.origins_out);
+    auto* identities = reinterpret_cast<uint64_t*>(base + workspace.identity);
+    auto* first = reinterpret_cast<uint32_t*>(base + workspace.bounds);
+    auto* last = first + buckets;
+    status = cudaMemsetAsync(first, 0, 2 * buckets * sizeof(uint32_t), stream);
+    if (status != cudaSuccess) return int(status);
+    launch_adjacent_prepare<2>(args, std::min((args.parents + 255) / 256, 65535u),
+                               stream, keys, origins, identities);
+    if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
+    status = cub::DeviceRadixSort::SortPairs(base + workspace.temp, workspace.temp_bytes,
+        keys, sorted_keys, origins, sorted_origins, int(children), 0, bits_needed(buckets), stream);
+    if (status != cudaSuccess) return int(status);
+    const uint32_t blocks = std::min((uint32_t(children) + 255) / 256, 65535u);
+    mark_bounds<<<blocks, 256, 0, stream>>>(sorted_keys, uint32_t(children), buckets, first, last, args.error);
+    if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
+    finish_counts<<<(buckets + 255) / 256, 256, 0, stream>>>(
+        first, last, buckets, args.queue_capacity, args.counts, args.error);
+    if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
+    scatter_dense_rank_records<<<blocks, 256, 0, stream>>>(
+        sorted_origins, identities, uint32_t(children), args.output, args.error);
+    return int(cudaGetLastError());
+}
+
+namespace {
+
+template<class Wire, bool Decode>
+__global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
+                                  uint64_t owner_rows, GenericRouteRecord* records, Wire* wire) {
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += blockDim.x * gridDim.x) {
+        if constexpr (Decode) {
+            const uint64_t local = wire[row];
+            const uint64_t id = local < owner_rows ? local * world + owner : UINT64_MAX;
+            records[row] = {id, 0, 0, 0, 0, 0};
+        } else {
+            wire[row] = Wire(records[row].hash / world);
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int mgbfs_segmented_dense_rank_packet_v1(
+    uint64_t domain, uint32_t world, uint32_t owner, uint32_t id_bytes, uint32_t rows,
+    GenericRouteRecord* records, void* payload, uint32_t decode, void* opaque_stream) {
+    if (!domain || !world || world > 128 || owner >= world || !records || !payload ||
+        rows >= 0x7fffffffU || decode > 1 || (id_bytes != 4 && id_bytes != 8) ||
+        (id_bytes == 4 && (domain - 1) / world > UINT32_MAX))
+        return int(cudaErrorInvalidValue);
+    if (!rows) return 0;
+    const uint64_t owner_rows = owner < domain ? 1 + (domain - 1 - owner) / world : 0;
+    const auto stream = static_cast<cudaStream_t>(opaque_stream);
+    const auto blocks = std::min((rows + 255) / 256, 65535u);
+    if (id_bytes == 4) {
+        auto* wire = static_cast<uint32_t*>(payload);
+        if (decode) dense_rank_packet<uint32_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
+        else dense_rank_packet<uint32_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
+    } else {
+        auto* wire = static_cast<uint64_t*>(payload);
+        if (decode) dense_rank_packet<uint64_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
+        else dense_rank_packet<uint64_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
+    }
+    return int(cudaGetLastError());
 }

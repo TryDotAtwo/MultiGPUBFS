@@ -1,6 +1,55 @@
 #pragma once
 #include <stdint.h>
 
+// Internal layout tag reserved above the maximum ordinary owner page.
+constexpr uint32_t mgbfs_bitmap_rank_interval = 1u << 30;
+constexpr uint32_t mgbfs_bitmap_suffix_mask = 31;
+
+__host__ __device__ constexpr bool mgbfs_bitmap_has_rank_interval(uint32_t layout) {
+    return (layout & ~mgbfs_bitmap_suffix_mask) == mgbfs_bitmap_rank_interval;
+}
+
+__device__ __forceinline__ uint64_t mgbfs_interval_owner_begin(uint32_t owner,
+                                                              uint32_t world, uint64_t total) {
+    const uint64_t remainder = total % world;
+    return uint64_t(owner) * (total / world) + (owner < remainder ? owner : remainder);
+}
+
+__device__ __forceinline__ uint64_t mgbfs_interval_owner_id(uint64_t rank,
+                                                           uint32_t world, uint64_t total) {
+    if (world == 2) {
+        const uint64_t half = (total + 1) / 2;
+        const uint32_t owner = rank >= half;
+        return (rank - half * owner) * 2 + owner;
+    }
+    const uint64_t rows = total / world;
+    const uint64_t remainder = total % world;
+    const uint64_t wide_prefix = remainder * (rows + 1);
+    uint64_t owner, local;
+    if (rank < wide_prefix) {
+        owner = rank / (rows + 1);
+        local = rank % (rows + 1);
+    } else {
+        owner = remainder + (rank - wide_prefix) / rows;
+        local = (rank - wide_prefix) % rows;
+    }
+    return local * world + owner;
+}
+
+__device__ __forceinline__ uint32_t mgbfs_suffix_coordinate(uint32_t i, uint32_t elements,
+                                                           uint32_t suffix) {
+    return i < suffix ? elements - 1 - i : i - suffix;
+}
+
+constexpr uint32_t mgbfs_bitmap_relative_order = 1u << 31;
+constexpr uint64_t mgbfs_bitmap_order_domain(uint32_t n) {
+    return n < 2 ? 1 : n * mgbfs_bitmap_order_domain(n - 1);
+}
+static __device__ __constant__ uint64_t mgbfs_bitmap_factorials[17] = {
+    1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800,
+    479001600, 6227020800ull, 87178291200ull, 1307674368000ull, 20922789888000ull
+};
+
 // A permutation of [0,total): full stripes are rotated among owners; the
 // final incomplete stripe keeps its original cyclic ordering. Each bit and
 // stored state still has one exact ID, and per-owner bitmap lengths stay put.

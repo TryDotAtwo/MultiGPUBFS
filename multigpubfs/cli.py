@@ -26,6 +26,7 @@ def _session_main(argv):
  parser.add_argument('--profile-registry-sha256',help='Required SHA-256 for a remote catalog')
  parser.add_argument('--native-options',type=json.loads,help='JSON graph traversal settings for reproducible runs')
  parser.add_argument('--seconds',type=int)
+ parser.add_argument('--save-all-states',action='store_true',help='Stream every completed traversal layer to disk')
  parser.add_argument('--max-paths',type=int)
  parser.add_argument('--max-output-bytes',type=int)
  parser.add_argument('--lineage-dir',type=Path,help='Scratch directory on the coordinator for window queries')
@@ -44,8 +45,10 @@ def _session_main(argv):
  path_options={name:value for name,value in path_options.items() if value is not None}
  if args.targets is None and path_options:parser.error('path options require --targets')
  if args.targets is not None and args.native_options is not None:parser.error('--native-options requires a traversal')
+ if args.targets is not None and args.save_all_states:parser.error('--save-all-states requires a traversal')
  options={'start':args.start,'preset':args.preset,'output':args.output,'max_seconds':args.seconds}
  if args.native_options is not None:options['native_options']=args.native_options
+ if args.save_all_states:options['save_all_states']=True
  try:
   profiles={}
   if args.profile_registry is not None:profiles['profile_registry']=args.profile_registry

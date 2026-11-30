@@ -2,6 +2,259 @@
 
 import hashlib
 import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+
+
+_ARCHIVE = "state-archive.json"
+_RANK_MANIFEST = "states-all/manifest.json"
+_STATE_ENCODING = "signed_int64_le_vectors"
+_RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
+_STATUSES = ("COMPLETE", "INCOMPLETE")
+_CHUNK_BYTES = 128 * 1024
+_JSON_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+
+
+def _digest(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value))
+
+
+def _count(value):
+    return type(value) is int and 0 <= value < 1 << 64
+
+
+def _rank_manifest_fields(descriptor):
+    return {key: value for key, value in descriptor.items()
+            if key not in ("manifest", "manifest_sha256", "path", "hostname")}
+
+
+def _validate_rank_archive(rank):
+    if (not isinstance(rank, dict) or type(rank.get("schema")) is not int or rank["schema"] != 1
+            or rank.get("manifest") != _RANK_MANIFEST or not _digest(rank.get("manifest_sha256"))
+            or not isinstance(rank.get("path"), str) or not rank["path"]
+            or ("hostname" in rank and (not isinstance(rank["hostname"], str) or not rank["hostname"]))
+            or rank.get("state_encoding") != _STATE_ENCODING
+            or not isinstance(rank.get("graph_digest"), str) or not rank["graph_digest"]
+            or not _count(rank.get("rank")) or not _count(rank.get("world"))
+            or not 0 <= rank["rank"] < rank["world"] <= 128
+            or not _count(rank.get("state_width")) or not 1 <= rank["state_width"] < 1 << 32
+            or rank.get("archive_status") not in _STATUSES
+            or not _count(rank.get("rows"))
+            or "completed_through_depth" not in rank
+            or (rank["completed_through_depth"] is not None and not _count(rank["completed_through_depth"]))):
+        raise RuntimeError("STATE_ARCHIVE_RANK_MANIFEST_IDENTITY")
+    for key, filename in _RANK_FILES.items():
+        part = rank.get(key)
+        if (not isinstance(part, dict) or part.get("file") != filename
+                or not _count(part.get("bytes")) or not _digest(part.get("sha256"))):
+            raise RuntimeError("STATE_ARCHIVE_RANK_PAYLOAD_METADATA")
+    if rank["states"]["bytes"] != rank["rows"] * rank["state_width"] * 8:
+        raise RuntimeError("STATE_ARCHIVE_RANK_BYTE_COUNT")
+    if rank["completed_through_depth"] is None and (rank["rows"] or rank["layers"]["bytes"]):
+        raise RuntimeError("STATE_ARCHIVE_EMPTY_PREFIX_PAYLOAD")
+
+
+def _verify_rank_manifest(path, rank):
+    if path.name != "manifest.json":
+        raise RuntimeError("STATE_ARCHIVE_RANK_MANIFEST_NAME")
+    with path.open("rb") as stream:
+        raw = stream.read(16_385)
+    if len(raw) > 16_384 or hashlib.sha256(raw).hexdigest() != rank["manifest_sha256"]:
+        raise RuntimeError("STATE_ARCHIVE_RANK_MANIFEST_DIGEST")
+    if json.loads(raw) != _rank_manifest_fields(rank):
+        raise RuntimeError("STATE_ARCHIVE_RANK_MANIFEST_CONTENT")
+
+
+def read_rank_state_archive(rank_output, native_report):
+    """Bind a native rank archive to the fixed manifest before exchanging receipts."""
+    path = Path(rank_output).resolve() / _RANK_MANIFEST
+    native = native_report.get("state_archive")
+    if not isinstance(native, dict):
+        raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_MISSING")
+    rank = dict(native, path=str(path))
+    _validate_rank_archive(rank)
+    for field in ("rank", "world", "graph_digest"):
+        if rank[field] != native_report[field]:
+            raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_SCOPE")
+    if native_report.get("plan", {}).get("elements", rank["state_width"]) != rank["state_width"]:
+        raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
+    if rank["archive_status"] != native_report["status"]:
+        raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_STATUS")
+    _verify_rank_manifest(path, rank)
+    return rank
+
+
+def _archive_prefix(report, archived_depth):
+    sizes = report.get("layer_sizes")
+    if (not isinstance(sizes, list) or not sizes or any(not _count(size) for size in sizes)
+            or report.get("status") not in _STATUSES):
+        raise RuntimeError("STATE_ARCHIVE_TRAVERSAL_SCOPE")
+    end = len(sizes)
+    if report["status"] == "INCOMPLETE" and report.get("reason") == "STATE_ARCHIVE_LAYER":
+        end -= 1
+    if archived_depth != (end - 1 if end else None):
+        raise RuntimeError("STATE_ARCHIVE_TRAVERSAL_PREFIX")
+    return sizes[:end]
+
+
+def write_state_archive(output, aggregate_report, rank_archives):
+    """Publish a compact global locator for already verified rank manifests."""
+    output = Path(output).resolve()
+    world = aggregate_report.get("world")
+    if not _count(world) or not 1 <= world <= 128 or len(rank_archives) != world:
+        raise RuntimeError("STATE_ARCHIVE_WORLD_MISMATCH")
+    for rank in rank_archives:
+        _validate_rank_archive(rank)
+    first = rank_archives[0]
+    fields = ("state_width", "state_encoding", "completed_through_depth", "archive_status")
+    ranks = []
+    for rank, item in enumerate(rank_archives):
+        if (item["rank"] != rank or item["world"] != world
+                or item["graph_digest"] != aggregate_report.get("graph_digest")
+                or item["archive_status"] != aggregate_report.get("status")
+                or any(item[key] != first[key] for key in fields)):
+            raise RuntimeError("STATE_ARCHIVE_RANK_CONSENSUS")
+        location = Path(item["path"])
+        if not location.is_absolute():
+            raise RuntimeError("STATE_ARCHIVE_RANK_LOCATION")
+        relative = location.relative_to(output).as_posix() if location.is_relative_to(output) else str(location)
+        ranks.append(dict(item, path=relative))
+    sizes = _archive_prefix(aggregate_report, first["completed_through_depth"])
+    rows = sum(sizes)
+    if sum(item["rows"] for item in ranks) != rows:
+        raise RuntimeError("STATE_ARCHIVE_TOTAL_ROW_COUNT")
+    manifest = {"schema": 1, "world": world, "graph_digest": first["graph_digest"],
+                **{field: first[field] for field in fields},
+                "layer_sizes": sizes, "rows": rows, "ranks": ranks}
+    digest = hashlib.sha256()
+    stream = tempfile.NamedTemporaryFile(dir=output, prefix=f".{_ARCHIVE}.", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            for piece in _JSON_ENCODER.iterencode(manifest):
+                block = piece.encode("utf-8")
+                stream.write(block)
+                digest.update(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(output / _ARCHIVE)
+    finally:
+        temporary.unlink(missing_ok=True)
+    aggregate_report["state_archive"] = dict(
+        manifest, manifest=_ARCHIVE, manifest_sha256=digest.hexdigest())
+    return aggregate_report["state_archive"]
+
+
+def _read_rank_layer(path, rank, depth):
+    """Scan each small JSONL record once, retaining only the requested layer."""
+    index_meta = rank["layers"]
+    stride = rank["state_width"] * 8
+    digest = hashlib.sha256()
+    index_bytes = row_offset = 0
+    selected = None
+    with (path.parent / index_meta["file"]).open("rb") as stream:
+        for expected in range(rank["completed_through_depth"] + 1):
+            line = stream.readline(1025)
+            index_bytes += len(line)
+            if len(line) > 1024 or not line.endswith(b"\n") or index_bytes > index_meta["bytes"]:
+                raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_SIZE")
+            entry = json.loads(line)
+            if (not isinstance(entry, dict) or not _count(entry.get("depth")) or entry["depth"] != expected
+                    or not _count(entry.get("rows")) or not _count(entry.get("byte_offset"))
+                    or entry["byte_offset"] != row_offset * stride or not _count(entry.get("bytes"))
+                    or entry["bytes"] != entry["rows"] * stride or not _digest(entry.get("sha256"))):
+                raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_METADATA")
+            row_offset += entry["rows"]
+            if row_offset > rank["rows"]:
+                raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_ROW_COUNT")
+            if depth == expected:
+                selected = entry
+            digest.update(line)
+        if stream.read(1) or row_offset != rank["rows"] or index_bytes != index_meta["bytes"]:
+            raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_COVERAGE")
+    if digest.hexdigest() != index_meta["sha256"]:
+        raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_DIGEST")
+    if selected is None:
+        raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_MISSING_DEPTH")
+    return selected
+
+
+def _rank_location(output, location):
+    path = Path(location)
+    if path.is_absolute():
+        return path
+    if ".." in path.parts or path.drive or path.root:
+        raise FileNotFoundError(location)
+    return output / path
+
+
+def _unavailable(rank):
+    return FileNotFoundError(
+        f"STATE_ARCHIVE_RANK_UNAVAILABLE rank={rank['rank']} "
+        f"host={rank.get('hostname', 'local')} manifest={rank['path']}")
+
+
+def iter_archived_states(output, state_archive, depth):
+    """Stream exact signed tuples. Each rank's selected payload digest is checked on exhaustion."""
+    if state_archive is None:
+        raise RuntimeError("STATE_ARCHIVE_NOT_SAVED")
+    if not _count(depth):
+        raise ValueError("STATE_ARCHIVE_INVALID_DEPTH")
+    if not isinstance(state_archive, dict) or state_archive.get("manifest") != _ARCHIVE:
+        raise RuntimeError("STATE_ARCHIVE_MANIFEST_IDENTITY")
+    output = Path(output).resolve()
+    manifest = {key: value for key, value in state_archive.items() if key not in ("manifest", "manifest_sha256")}
+    manifest_hash = hashlib.sha256()
+    with (output / _ARCHIVE).open("rb") as stream:
+        for piece in _JSON_ENCODER.iterencode(manifest):
+            block = piece.encode("utf-8")
+            if stream.read(len(block)) != block:
+                raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+            manifest_hash.update(block)
+        if stream.read(1) or manifest_hash.hexdigest() != state_archive.get("manifest_sha256"):
+            raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+    last = manifest["completed_through_depth"]
+    if last is None or depth > last:
+        raise IndexError(f"STATE_ARCHIVE_DEPTH_UNAVAILABLE depth={depth} completed_through_depth={last}")
+
+    layers = []
+    for rank in manifest["ranks"]:
+        try:
+            path = _rank_location(output, rank["path"])
+            _verify_rank_manifest(path, rank)
+            layer = _read_rank_layer(path, rank, depth)
+            binary = path.parent / rank["states"]["file"]
+            if binary.stat().st_size != rank["states"]["bytes"]:
+                raise RuntimeError("STATE_ARCHIVE_STATE_PAYLOAD_SIZE")
+        except FileNotFoundError as error:
+            raise _unavailable(rank) from error
+        layers.append((rank, binary, layer))
+    if sum(item["rows"] for _, _, item in layers) != manifest["layer_sizes"][depth]:
+        raise RuntimeError("STATE_ARCHIVE_GLOBAL_LAYER_ROW_COUNT")
+
+    record = struct.Struct(f"<{manifest['state_width']}q")
+    chunk_bytes = max(1, _CHUNK_BYTES // record.size) * record.size
+    for rank, binary, layer in layers:
+        digest = hashlib.sha256()
+        try:
+            with binary.open("rb") as stream:
+                stream.seek(layer["byte_offset"])
+                remaining = layer["bytes"]
+                while remaining:
+                    amount = min(remaining, chunk_bytes)
+                    block = stream.read(amount)
+                    if len(block) != amount:
+                        raise RuntimeError("STATE_ARCHIVE_LAYER_PAYLOAD_TRUNCATED")
+                    digest.update(block)
+                    yield from record.iter_unpack(block)
+                    remaining -= amount
+        except FileNotFoundError as error:
+            raise _unavailable(rank) from error
+        if digest.hexdigest() != layer["sha256"]:
+            raise RuntimeError("STATE_ARCHIVE_LAYER_PAYLOAD_DIGEST")
 
 
 def read_terminal_evidence(directory, report):

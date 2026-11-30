@@ -154,12 +154,57 @@ type PacketRangeFn = unsafe extern "C" fn(
     u32,
     *mut c_void,
 ) -> i32;
+type PacketRankFn = unsafe extern "C" fn(
+    u64,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut c_void,
+) -> i32;
+
+#[repr(C)]
+struct DenseAdjacentRankArgs {
+    parent_locals: *const u64,
+    owner_map: *const u32,
+    domain: u64,
+    owner_rows: u64,
+    parents: u32,
+    degree: u32,
+    world: u32,
+    owner: u32,
+    shards: u32,
+    queue_capacity: u32,
+    rank_layout: u32,
+    counts: *mut u32,
+    error: *mut u32,
+    output: *mut GenericRouteRecord,
+}
+const _: [(); 88] = [(); std::mem::size_of::<DenseAdjacentRankArgs>()];
+
+type DenseAdjacentRouteFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
 
 #[derive(Clone, Copy)]
 pub(super) enum PacketCodec {
     Binary(u32, PacketBinaryFn),
     Range16(i64, PacketRangeFn),
     Pack4(PacketBinaryFn),
+    RankLocal {
+        domain: u64,
+        world: u32,
+        owner: u32,
+        id_bytes: u32,
+        codec: PacketRankFn,
+    },
 }
 
 impl PacketCodec {
@@ -186,6 +231,9 @@ impl PacketCodec {
                     header, runs, rows, elements, base, states, records, packet, decode, stream,
                 )
             },
+            Self::RankLocal { domain, world, owner, id_bytes, codec } => unsafe {
+                codec(domain, world, owner, id_bytes, rows, records, packet, decode, stream)
+            },
         }
     }
 }
@@ -201,6 +249,7 @@ pub(super) struct PacketConfig {
     pub(super) byte_wire_owner: Option<(u32, ByteWireOwnerFn)>,
     compact_route: Option<CompactRouteFn>,
     pack4_route: Option<Pack4PacketRouteFn>,
+    adjacent_rank_route: Option<DenseAdjacentRouteFn>,
     pub(super) codec: Option<PacketCodec>,
 }
 
@@ -229,8 +278,40 @@ impl PacketConfig {
             byte_wire_owner: None,
             compact_route: None,
             pack4_route: None,
+            adjacent_rank_route: None,
             codec: None,
         })
+    }
+
+    pub(super) fn enable_adjacent_ranks(mut self, domain: u64, world: u32, owner: u32) -> Option<Self> {
+        let get = |name: &'static [u8]| unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast())
+        };
+        let route = get(b"mgbfs_segmented_compact_adjacent_rank_v1\0");
+        let codec = get(b"mgbfs_segmented_dense_rank_packet_v1\0");
+        let bitmap_owner = get(b"mgbfs_bitmap_accept_packet_v1\0");
+        let select = get(b"mgbfs_dense_bitmap_select_local_v1\0");
+        if [route, codec, bitmap_owner, select].iter().any(|symbol| symbol.is_null()) {
+            return None;
+        }
+        self.adjacent_rank_route = Some(unsafe { std::mem::transmute::<*mut c_void, DenseAdjacentRouteFn>(route) });
+        self.pack4_wire_owner = None;
+        self.bitmap_owner = Some(unsafe { std::mem::transmute::<*mut c_void, BitmapPacketOwnerFn>(bitmap_owner) });
+        self.codec = Some(PacketCodec::RankLocal {
+            domain,
+            world,
+            owner,
+            id_bytes: if (domain - 1) / u64::from(world) <= u64::from(u32::MAX) { 4 } else { 8 },
+            codec: unsafe { std::mem::transmute::<*mut c_void, PacketRankFn>(codec) },
+        });
+        Some(self)
+    }
+
+    pub(super) fn rank_id_bytes(self) -> Option<u32> {
+        match self.codec {
+            Some(PacketCodec::RankLocal { id_bytes, .. }) => Some(id_bytes),
+            _ => None,
+        }
     }
 
     pub(super) fn load(
@@ -392,6 +473,7 @@ impl PacketConfig {
             byte_wire_owner,
             compact_route,
             pack4_route,
+            adjacent_rank_route: None,
             codec,
         }))
     }
@@ -602,10 +684,12 @@ impl PacketRuntime {
             Some(PacketCodec::Binary(..)) => 8,
             Some(PacketCodec::Range16(..)) => state_bytes / 4,
             Some(PacketCodec::Pack4(_)) => 0,
+            Some(PacketCodec::RankLocal { .. }) => 0,
             None => state_bytes,
         };
         let wire_record_bytes = match config.codec {
             Some(PacketCodec::Pack4(_)) => 16,
+            Some(PacketCodec::RankLocal { id_bytes, .. }) => id_bytes as usize,
             Some(_) => 8,
             None => std::mem::size_of::<GenericRouteRecord>(),
         };
@@ -836,6 +920,8 @@ impl PacketRuntime {
    "decoded_rows_allocated_bytes":self.decoded_bytes(),
    "pack4_direct_owner":self.config.pack4_wire_owner.is_some(),
    "byte_direct_owner":self.config.byte_wire_owner.is_some(),
+   "adjacent_rank_action":self.config.adjacent_rank_route.is_some(),
+   "destination_local_rank_bytes":self.config.rank_id_bytes(),
    "wire_record_bytes_per_row":self.wire_record_bytes,
    "wire_state_bytes_per_row":self.wire_payload_bytes,
    "rx_count_allocated_bytes":0,"max_concurrent_gpu_transfers_per_rank":1,
@@ -1077,29 +1163,37 @@ impl SegmentedDistributedBfs {
         crate::generic_native::checked!(cudaMemsetAsync, unsafe {
             cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
         })?;
-        let segment = self.packet_parent_segment(range);
-        let stride = segment
-            .desc
-            .capacity
-            .checked_mul(u64::from(segment.desc.banks))
-            .ok_or("SEGMENT_PACKET_PARENT_OFFSET")?;
-        let row = u64::from(range.bank)
-            .checked_mul(segment.desc.capacity)
-            .and_then(|v| v.checked_add(cursor))
-            .ok_or("SEGMENT_PACKET_PARENT_OFFSET")?;
-        let word_bytes = if self.pack4.is_some() {
-            8
-        } else {
-            u64::from(p.state_bytes)
-        };
-        let offset = usize::try_from(
-            row.checked_mul(word_bytes)
-                .ok_or("SEGMENT_PACKET_PARENT_OFFSET")?,
-        )
-        .map_err(|_| "SEGMENT_PACKET_PARENT_OFFSET")?;
-        let parent = unsafe { segment.desc.states.cast::<u8>().add(offset) };
         let count = u32::try_from(u64::from(batch).min(range.end - cursor))
             .map_err(|_| "SEGMENT_PACKET_PARENT_RANGE")?;
+        let scratch = self
+            .route_scratch
+            .as_ref()
+            .ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
+        if let Some(route) = transport.config.adjacent_rank_route {
+            let bitmap = self.bitmap.as_ref().ok_or("BITMAP_ADJACENT_RANK_REQUIRES_BITMAP")?;
+            let dense = bitmap.dense.as_ref().ok_or("BITMAP_ADJACENT_RANK_REQUIRES_DENSE")?;
+            let parents = dense.select_locals(bitmap, range.bank, cursor, count, error, stream)?;
+            let args = DenseAdjacentRankArgs {
+                parent_locals: parents,
+                owner_map: self.map.ptr.cast(),
+                domain: bitmap.domain.total,
+                owner_rows: bitmap.owner_len,
+                parents: count,
+                degree: p.elements,
+                world: p.world,
+                owner: bitmap.owner,
+                shards: p.shards,
+                queue_capacity: p.queue_capacity,
+                rank_layout: bitmap.owner_page,
+                counts: output.counts.ptr.cast(),
+                error,
+                output: output.records.ptr.cast(),
+            };
+            return crate::generic_native::checked!(mgbfs_segmented_compact_adjacent_rank_v1, unsafe {
+                route(&args, scratch.ptr, scratch.bytes, transport.producer_rows, stream)
+            });
+        }
+        let (parent, stride) = self.route_parents(range, cursor, count, error, stream)?;
         let parent_base = if self.ownership.is_some() {
             range
                 .logical_start
@@ -1108,10 +1202,6 @@ impl SegmentedDistributedBfs {
         } else {
             0
         };
-        let scratch = self
-            .route_scratch
-            .as_ref()
-            .ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
         if let Some(packed) = self.pack4 {
             let bitmap = self.bitmap.as_ref().ok_or("BITMAP_PACK4_REQUIRES_BITMAP")?;
             let route = transport

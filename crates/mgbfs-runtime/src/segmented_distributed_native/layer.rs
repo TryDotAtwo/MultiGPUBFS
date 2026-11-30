@@ -56,6 +56,22 @@ impl SegmentedDistributedBfs {
                 }
             }
         }
+        if local != 0
+            && self
+                .bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.dense.is_some())
+        {
+            current.clear();
+            current.push(Range {
+                shard: 0,
+                segment: 0,
+                bank,
+                begin: 0,
+                end: local,
+                logical_start: 0,
+            });
+        }
         if let Some(nearest) = &self.nearest {
             nearest.check_layer_size(local)?;
         }
@@ -153,6 +169,7 @@ impl SegmentedDistributedBfs {
         self.current = layer.current;
         self.number_window_roots()?;
         self.previous_snapshot_valid = false;
+        self.dense_previous_snapshot = None;
         self.counts = layer.counts;
         self.depth += 1;
         Ok(DistributedAdvance::Layer {

@@ -20,8 +20,10 @@ use std::{
     ptr,
     rc::Rc,
 };
+mod dense;
 mod hash_index;
 mod layer;
+mod loop_free_route;
 mod nearest;
 pub(crate) mod packet;
 mod storage;
@@ -29,12 +31,21 @@ mod window;
 use crate::segmented_packet_transport::{
     OwnerWaveWatchdog, PacketJobToken, PACKET_CANCELLED, PACKET_DEADLINE,
 };
+use dense::{
+    adjacent_transpositions, interval_owner_id, ordinal_permutation, relative_order_id,
+    DenseBitmap, DenseFns, RANK_INTERVAL_LAYOUT, RELATIVE_ORDER_LAYOUT,
+};
+use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
 use nearest::{state_hash, NearestFns, NearestState, ParentLink, PathOwnership};
 pub(crate) use nearest::{RootSpec, PATH_PARENT_BYTES};
 use packet::{
     PacketCodec, PacketConfig, PacketOwnerShard, PacketRuntime, PACKET_ROUTE_STATUS_BYTES,
 };
 use window::WindowState;
+
+pub(crate) fn dense_bitmap_capability() -> bool {
+    DenseFns::load().is_some()
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1588,6 +1599,7 @@ impl BitmapRouteFns {
     }
 }
 struct BitmapState {
+    dense: Option<DenseBitmap>,
     domain: BitmapDeviceDomain,
     _symbols: Buffer,
     _counts: Buffer,
@@ -1860,6 +1872,7 @@ pub struct SegmentedDistributedBfs {
     pack4: Option<Pack4State>,
     previous_snapshot: Option<Buffer>,
     previous_snapshot_rows: usize,
+    dense_previous_snapshot: Option<Vec<Vec<i64>>>,
     previous_snapshot_valid: bool,
     previous_global: u64,
     base: GenericNativeBfs,
@@ -1915,6 +1928,8 @@ pub struct SegmentedDistributedBfs {
     recv: Queue,
     route_stream: Stream,
     route_scratch: Option<RawBuffer>,
+    loop_free_route: Option<LoopFreeRoute>,
+    exact_batch_routed_candidates: u64,
     batch_offsets: Option<Buffer>,
     batch_offsets_host: Vec<u32>,
     batch_dense_origins: Option<crate::segmented_strategy::DenseOriginsFn>,
@@ -1931,6 +1946,8 @@ pub struct SegmentedDistributedBfs {
     hash_snapshot_timed_lookups: u64,
     hash_snapshot_installations: u64,
     hash_snapshot_mapped_host_installations: u64,
+    hash_snapshot_device_migrations: u64,
+    hash_snapshot_migrated_device_bytes: u64,
     hash_snapshot_rebuild_peak_bytes: u64,
     hash_snapshot_storage_evictions: u64,
     input_stats_bounds: Option<(u64, u64)>,
@@ -2244,7 +2261,23 @@ impl SegmentedDistributedBfs {
                 | (u64::from(immutable_routes.is_some()) << 21);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
-            let bitmap_banks = if bitmap_mode {
+            let dense_fns = match std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("queue") => None,
+                Ok("dense") if bitmap_mode && strategy_code == SegmentStrategy::Atomic.code() => {
+                    if let Some(codec) = pack4 {
+                        let symbols = &codec.dictionary.symbols[..codec.dictionary.distinct as usize];
+                        if p.elements > 16 || !symbols.iter().copied().eq(0..symbols.len() as i64) {
+                            return Err("DENSE_BITMAP_PACK4_REQUIRES_NIBBLE_ORDINALS".into());
+                        }
+                    }
+                    Some(DenseFns::load().ok_or("DENSE_BITMAP_NATIVE_ABI_MISSING")?)
+                }
+                Ok("dense") => return Err("DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP".into()),
+                _ => return Err("BITMAP_FRONTIER_INVALID".into()),
+            };
+            let bitmap_banks = if dense_fns.is_some() {
+                2
+            } else if bitmap_mode {
                 match std::env::var("MGBFS_BITMAP_BANKS").as_deref() {
                     Ok("2") => 2,
                     Ok("3") | Err(_) => 3,
@@ -2279,8 +2312,6 @@ impl SegmentedDistributedBfs {
                 }
                 p.queue_capacity = n;
             }
-            let strategy_advertisement =
-                strategy_advertisement | (u64::from(p.queue_capacity) << 32);
             if p.history_algorithm != "HASH"
                 || p.sort_candidates
                 || p.parent_transport
@@ -2364,12 +2395,89 @@ impl SegmentedDistributedBfs {
             if p.compact_transport && packet_config.is_none() {
                 return Err("SEGMENT_PACKET_PLAN_REQUIRES_COMPACT_TRANSPORT".into());
             }
+            let loop_free = if !route_provenance
+                && !bitmap_mode
+                && strategy_code == SegmentStrategy::Batch.code()
+                && packet_config.is_none()
+                && std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1")
+            {
+                match std::env::var("MGBFS_SEGMENT_LOOP_FREE_ROUTE").as_deref() {
+                    Ok("0") => None,
+                    Ok("1") => LoopFreeRouteSpec::for_repeated_permutation(g, true)?,
+                    Ok("auto") | Err(std::env::VarError::NotPresent) => LoopFreeRouteSpec::for_repeated_permutation(g, false)?,
+                    _ => return Err("SEGMENTED_LOOP_FREE_ROUTE_OPTION".into()),
+                }
+            } else {
+                None
+            };
+            if let Some(moves) = loop_free.as_ref().and_then(LoopFreeRouteSpec::moves) {
+                // No receiver or shard can get more rows than one source tile emits.
+                p.queue_capacity = p.queue_capacity.min(p.batch.saturating_mul(moves));
+            }
+            let strategy_advertisement = strategy_advertisement | (u64::from(p.queue_capacity) << 32);
+            let relative_order = match std::env::var("MGBFS_SEGMENT_BITMAP_OWNER_ORDER").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Ok("1") => {
+                    if !bitmap_mode || strategy_code != SegmentStrategy::Atomic.code()
+                        || pack4.is_none() || !p.compact_transport || p.world != 2
+                        || page_code != 0 || !adjacent_transpositions(g)
+                    {
+                        return Err("BITMAP_OWNER_ORDER_REQUIRES_TWO_RANK_COMPACT_PACK4_ADJACENT_TRANSPOSITIONS".into());
+                    }
+                    true
+                }
+                _ => return Err("BITMAP_OWNER_ORDER_INVALID".into()),
+            };
+            let owner_suffix = match std::env::var("MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX") {
+                Err(std::env::VarError::NotPresent) => None,
+                Ok(value) => {
+                    let suffix = value.parse::<u32>().map_err(|_| "BITMAP_OWNER_SUFFIX_INVALID")?;
+                    if !crate::segmented_strategy::bitmap_dense_rank_interval_abi_ready() {
+                        return Err("BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING".into());
+                    }
+                    if !bitmap_mode || dense_fns.is_none() || strategy_code != SegmentStrategy::Atomic.code()
+                        || pack4.is_none() || !p.compact_transport || p.world < 2
+                        || page_code != 0 || relative_order || !ordinal_permutation(g)
+                        || suffix > p.elements
+                    {
+                        return Err("BITMAP_OWNER_SUFFIX_REQUIRES_COMPACT_PACK4_ORDINAL_PERMUTATION".into());
+                    }
+                    Some(suffix)
+                }
+                Err(_) => return Err("BITMAP_OWNER_SUFFIX_INVALID".into()),
+            };
+            let rank_route_requested = match std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("auto") => None,
+                Ok("0") => Some(false),
+                Ok("1") => Some(true),
+                _ => return Err("BITMAP_ADJACENT_RANK_INVALID".into()),
+            };
+            let mut rank_packet = None;
+            if rank_route_requested != Some(false) && !route_provenance && dense_fns.is_some()
+                && p.compact_transport && p.packed_candidates() && page_code == 0
+                && !relative_order && owner_suffix.map_or(true, |suffix| suffix == 0)
+                && adjacent_transpositions(g) && g.generator_count() == (p.elements - 1) as usize
+            {
+                let domain: u64 = (2..=p.elements).map(u64::from).product();
+                let world = p.world;
+                let root_id = interval_owner_id(&g.start, 0, if owner_suffix.is_some() { world } else { 1 }, domain)?;
+                let root_owner = (root_id % u64::from(world)) as u32;
+                // Bitmap setup swaps the root's logical owner with physical rank 0.
+                let logical_owner = if rank == 0 { root_owner } else if rank == root_owner { 0 } else { rank };
+                rank_packet = packet_config.and_then(|config| config.enable_adjacent_ranks(domain, world, logical_owner));
+            }
+            if rank_route_requested == Some(true) && rank_packet.is_none() {
+                return Err("BITMAP_ADJACENT_RANK_REQUIRES_DENSE_COMPACT_ORDINAL_SWAPS_AND_NATIVE_ABI".into());
+            }
+            let packet_config = rank_packet.or(packet_config);
             let nearest_fns = if path {
                 Some(NearestFns::load().ok_or("SEGMENTED_NEAREST_CUDA_ABI_UNAVAILABLE")?)
             } else {
                 None
             };
-            let descriptor = serde_json::json!({"path_parent_abi":nearest_fns.is_some(),"window_abi":window,"target_roots":target_roots,"world":p.world,"shards":p.shards,"elements":p.elements,"state_bytes":p.state_bytes,"batch":p.batch,"queue_capacity":p.queue_capacity,"bitmap":bitmap_mode,"bitmap_banks":bitmap_banks,"bitmap_pack4_symbols":pack4.map(|v|v.dictionary.symbols[..v.dictionary.distinct as usize].to_vec()),"strategy":strategy_advertisement,"compact_positions":compact_positions,"hash_bits":bits,"owner_cuts":cuts,"packet_route_lookahead":p.compact_route_lookahead,"packet_ring_slots":p.compact_packet_slots,"packet_receive_slots":p.compact_receive_slots,"packet_control":packet_config.map(|config|config.endpoint.advertised.to_string()),"packet_pack4":packet_config.is_some_and(|config|matches!(config.codec,Some(PacketCodec::Pack4(_)))),"packet_pack4_direct":packet_config.is_some_and(|config|config.pack4_wire_owner.is_some()),"packet_binary":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Binary(bits,_))=>Some(bits+1),_=>None}),"packet_range16_base":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Range16(base,_))=>Some(base),_=>None})});
+            let descriptor = serde_json::json!({"path_parent_abi":nearest_fns.is_some(),"window_abi":window,"target_roots":target_roots,"world":p.world,"shards":p.shards,"elements":p.elements,"state_bytes":p.state_bytes,"batch":p.batch,"queue_capacity":p.queue_capacity,"bitmap":bitmap_mode,"bitmap_banks":bitmap_banks,"bitmap_dense":dense_fns.is_some(),"bitmap_relative_order":relative_order,"bitmap_owner_suffix":owner_suffix,"bitmap_pack4_symbols":pack4.map(|v|v.dictionary.symbols[..v.dictionary.distinct as usize].to_vec()),"strategy":strategy_advertisement,"compact_positions":compact_positions,"hash_bits":bits,"owner_cuts":cuts,"packet_route_lookahead":p.compact_route_lookahead,"packet_ring_slots":p.compact_packet_slots,"packet_receive_slots":p.compact_receive_slots,"packet_control":packet_config.map(|config|config.endpoint.advertised.to_string()),"packet_pack4":packet_config.is_some_and(|config|matches!(config.codec,Some(PacketCodec::Pack4(_)))),"packet_pack4_direct":packet_config.is_some_and(|config|config.pack4_wire_owner.is_some()),"packet_binary":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Binary(bits,_))=>Some(bits+1),_=>None}),"packet_range16_base":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Range16(base,_))=>Some(base),_=>None}),"loop_free_route":loop_free.as_ref().map(LoopFreeRouteSpec::kind),"boundary_moves":loop_free.as_ref().and_then(LoopFreeRouteSpec::moves)});
+            let mut descriptor = descriptor;
+            descriptor["packet_rank_id_bytes"] = serde_json::json!(packet_config.and_then(PacketConfig::rank_id_bytes));
             Ok((
                 p,
                 strategy_advertisement,
@@ -2385,6 +2493,10 @@ impl SegmentedDistributedBfs {
                 packet_config,
                 descriptor,
                 nearest_fns,
+                dense_fns,
+                relative_order,
+                owner_suffix,
+                loop_free,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -2404,6 +2516,10 @@ impl SegmentedDistributedBfs {
             packet_config,
             _,
             nearest_fns,
+            dense_fns,
+            relative_order,
+            owner_suffix,
+            loop_free,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -2478,6 +2594,7 @@ impl SegmentedDistributedBfs {
             let route_errors = [Buffer::new(12, d)?, Buffer::new(12, d)?];
             let control = Buffer::new(128 + p.world as usize * 16, d)?;
             let producer_rows = transport.map(|transport| transport.producer_rows);
+            let loop_free_route = loop_free.as_ref().map(|spec| spec.upload(d)).transpose()?;
             Ok((
                 send,
                 recv,
@@ -2486,10 +2603,11 @@ impl SegmentedDistributedBfs {
                 control,
                 packet,
                 producer_rows,
+                loop_free_route,
             ))
         })();
         ready.agree("queues", &prepared, None)?;
-        let (send, recv, route_stream, route_errors, control, packet, producer_rows) = prepared?;
+        let (send, recv, route_stream, route_errors, control, packet, producer_rows, loop_free_route) = prepared?;
         // Agree before seed materialization or the first graph-data exchange.
         let copied: Result<_> = (|| {
             crate::segmented_host_ready::injected("strategy-copy")?;
@@ -2540,7 +2658,7 @@ impl SegmentedDistributedBfs {
                     return Err("BITMAP_REQUIRES_PERMUTATION_ACTION".into());
                 };
                 Some(
-                    if bitmap_orbit_abi {
+                    if bitmap_orbit_abi && owner_suffix.is_none() {
                         crate::permutation_bitmap::PositionOrbitDomain::new(&g.start, generators)
                     } else {
                         crate::permutation_bitmap::PositionOrbitDomain::full(&g.start)
@@ -2674,10 +2792,16 @@ impl SegmentedDistributedBfs {
             }
             let mut h = state_hash(&g.start, seed, bits);
             if let Some(domain) = &bitmap_domain {
-                h = page_map
-                    .ok_or("BITMAP_PAGE_MAP_MISSING")?
-                    .map(domain.rank(&g.start).map_err(str::to_owned)?)
-                    .map_err(str::to_owned)?;
+                h = if let Some(suffix) = owner_suffix {
+                    interval_owner_id(&g.start, suffix, p.world, domain.size())?
+                } else {
+                    let ordinal = domain.rank(&g.start).map_err(str::to_owned)?;
+                    if relative_order {
+                        relative_order_id(ordinal, &g.start)?
+                    } else {
+                        page_map.ok_or("BITMAP_PAGE_MAP_MISSING")?.map(ordinal).map_err(str::to_owned)?
+                    }
+                };
             }
             // A graph plan with an explicit legacy capacity need not have hash cuts.
             // Stage a cuts buffer anyway so external admission can replace its contents
@@ -2866,9 +2990,11 @@ impl SegmentedDistributedBfs {
                     )
                 }
             };
-            let min_layout = fit_layout(1, u64::MAX)
-                .map_err(str::to_owned)?
-                .ok_or("SEGMENTED_NO_CAPACITY")?;
+            let min_layout = if dense_fns.is_some() {
+                DenseBitmap::counter_layout(1)
+            } else {
+                fit_layout(1, u64::MAX).map_err(str::to_owned)?.ok_or("SEGMENTED_NO_CAPACITY")?
+            };
             let hash_timing_bounds = if sorted_hash
                 && std::env::var("MGBFS_SEGMENT_HASH_TIMING").as_deref() == Ok("1")
             {
@@ -2938,7 +3064,7 @@ impl SegmentedDistributedBfs {
                 .and_then(|v| v.checked_add(lane_fixed_bytes))
                 .and_then(|v| v.checked_add(min_owner_scratch as u64))
                 .ok_or("SEGMENTED_SPILL_SIZE")?;
-            let bitmap = if let Some(domain) = &bitmap_domain {
+            let mut bitmap = if let Some(domain) = &bitmap_domain {
                 let logical = owner_map
                     .iter()
                     .position(|&physical| physical == rank)
@@ -2951,15 +3077,33 @@ impl SegmentedDistributedBfs {
                     .owner_bytes(logical)
                     .map_err(str::to_owned)?
                     .max(8);
+                let bank_bytes = usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?;
                 let (free, _) = segment_sizing_memory_info()?;
-                if bytes
-                    > (free as u64)
-                        .saturating_sub(reserve)
-                        .saturating_sub(min_layout.device_bytes)
-                        .saturating_sub(lane_bytes)
+                let available = u128::from((free as u64)
+                    .saturating_sub(reserve)
+                    .saturating_sub(min_layout.device_bytes)
+                    .saturating_sub(lane_bytes));
+                let active_index = std::env::var("MGBFS_BITMAP_DENSE_ACTIVE_INDEX").as_deref() != Ok("0");
+                let dense_workspace = dense_fns
+                    .map(|fns| fns.workspace(owner_len, active_index))
+                    .transpose()?
+                    .map(|workspace| {
+                        if workspace.required(bytes) > available {
+                            workspace.sequential()
+                        } else {
+                            workspace
+                        }
+                    });
+                if dense_workspace.map_or(u128::from(bytes), |workspace| workspace.required(bytes))
+                    > available
                 {
                     return Err("BITMAP_DOMAIN_NO_VRAM".into());
                 }
+                let dense = if let (Some(fns), Some(workspace)) = (dense_fns, dense_workspace) {
+                    Some(DenseBitmap::new(fns, bank_bytes, workspace, d, stream)?)
+                } else {
+                    None
+                };
                 let bit_storage = RawBuffer::try_new(
                     usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?,
                     d,
@@ -3012,6 +3156,7 @@ impl SegmentedDistributedBfs {
                     cudaStreamSynchronize(stream)
                 })?;
                 Some(BitmapState {
+                    dense,
                     domain: BitmapDeviceDomain {
                         symbols: symbols.ptr.cast(),
                         counts: counts.ptr.cast(),
@@ -3024,7 +3169,13 @@ impl SegmentedDistributedBfs {
                     bits: bit_storage,
                     owner: logical,
                     owner_len,
-                    owner_page,
+                    owner_page: if let Some(suffix) = owner_suffix {
+                        RANK_INTERVAL_LAYOUT | suffix
+                    } else if relative_order {
+                        RELATIVE_ORDER_LAYOUT
+                    } else {
+                        owner_page
+                    },
                     owner_boundary: page_map.ok_or("BITMAP_PAGE_MAP_MISSING")?.boundary(),
                     immutable_routes,
                     xor,
@@ -3035,7 +3186,7 @@ impl SegmentedDistributedBfs {
             // Preserve only the previous layer when its global size is <1000; the
             // next bank would otherwise overwrite it before a resource stop. This
             // bounded device snapshot is admitted before segment sizing.
-            let previous_snapshot = if bitmap_mode && bitmap_banks == 2 {
+            let previous_snapshot = if bitmap_mode && bitmap_banks == 2 && dense_fns.is_none() {
                 let row_bytes = if pack4.is_some() {
                     8
                 } else {
@@ -3052,27 +3203,31 @@ impl SegmentedDistributedBfs {
             };
             // One serial route workspace is separate from owner scratch, allowing the
             // next send slot to route while the previous slot is accepted.
-            let mut admitted_batch = producer_rows.map_or(p.batch, |rows| rows / base.generators);
+            let route_moves = loop_free.as_ref().and_then(LoopFreeRouteSpec::moves).unwrap_or(base.generators);
+            let mut admitted_batch = producer_rows.map_or(p.batch, |rows| rows / route_moves);
             let mut route_scratch = None;
             if strategy == SegmentStrategy::Batch || using_packet {
                 admitted_batch = admitted_batch
-                    .min((0x7fff_fffeu32) / base.generators)
+                    .min((0x7fff_fffeu32) / route_moves)
+                    .min(u32::MAX / base.generators)
                     .max(1);
                 loop {
                     let children = admitted_batch
-                        .checked_mul(base.generators)
+                        .checked_mul(route_moves)
                         .ok_or("SEGMENTED_BATCH_ROUTE_RANGE")?;
                     let buckets = p
                         .world
                         .checked_mul(p.shards)
                         .ok_or("SEGMENTED_QUEUE_EXTENT")?;
-                    let mut bytes = 0usize;
-                    crate::generic_native::checked!(
-                        mgbfs_segmented_batch_route_scratch_bytes,
-                        unsafe {
+                    let bytes = if let Some(spec) = &loop_free {
+                        spec.scratch_bytes(children, buckets)?
+                    } else {
+                        let mut bytes = 0usize;
+                        crate::generic_native::checked!(mgbfs_segmented_batch_route_scratch_bytes, unsafe {
                             mgbfs_segmented_batch_route_scratch_bytes(children, buckets, &mut bytes)
-                        }
-                    )?;
+                        })?;
+                        bytes
+                    };
                     let (free, _) = segment_sizing_memory_info()?;
                     let available = (free as u64)
                         .saturating_sub(reserve)
@@ -3239,6 +3394,21 @@ impl SegmentedDistributedBfs {
                     exact_hash_misses,
                 )?);
             }
+            if let Some(dense) = bitmap.as_mut().and_then(|state| state.dense.as_mut()) {
+                let rank_parents = packet_config.and_then(PacketConfig::rank_id_bytes).is_some();
+                let row_bytes = if rank_parents || pack4.is_some() {
+                    8
+                } else {
+                    p.elements * p.state_bytes
+                };
+                let bytes = (admitted_batch as usize).checked_mul(row_bytes as usize)
+                    .ok_or("DENSE_BITMAP_PARENT_SIZE")?;
+                let (free, _) = segment_sizing_memory_info()?;
+                if bytes as u64 > (free as u64).saturating_sub(reserve) {
+                    return Err("DENSE_BITMAP_PARENT_NO_VRAM".into());
+                }
+                dense.allocate_parents(bytes, d)?;
+            }
             eprintln!("SEGMENTED_OWNER_LANES rank={rank} lanes={lane_count} tile={batch_tile} owner_scratch={owner_scratch} route_scratch={}",route_scratch.as_ref().map_or(0,|x|x.bytes));
             Ok((
                 reserve,
@@ -3382,7 +3552,9 @@ impl SegmentedDistributedBfs {
                     SegmentLayout::new(p.elements, p.state_bytes, rows, p.history_layers)
                 }
             };
-            let layout = if let Some(exact) = explicit_rows {
+            let layout = if let Some(state) = bitmap.as_ref().filter(|state| state.dense.is_some()) {
+                DenseBitmap::counter_layout(state.owner_len)
+            } else if let Some(exact) = explicit_rows {
                 make_layout(exact).map_err(str::to_owned)?
             } else {
                 // The preferred segment is one allocation quantum. A skewed shard can
@@ -3544,6 +3716,7 @@ impl SegmentedDistributedBfs {
             pack4,
             previous_snapshot,
             previous_snapshot_rows: 0,
+            dense_previous_snapshot: None,
             previous_snapshot_valid: false,
             previous_global: 0,
             base,
@@ -3591,6 +3764,8 @@ impl SegmentedDistributedBfs {
             recv,
             route_stream,
             route_scratch,
+            loop_free_route,
+            exact_batch_routed_candidates: 0,
             batch_offsets,
             batch_offsets_host,
             batch_dense_origins,
@@ -3607,6 +3782,8 @@ impl SegmentedDistributedBfs {
             hash_snapshot_timed_lookups: 0,
             hash_snapshot_installations: 0,
             hash_snapshot_mapped_host_installations: 0,
+            hash_snapshot_device_migrations: 0,
+            hash_snapshot_migrated_device_bytes: 0,
             hash_snapshot_rebuild_peak_bytes: 0,
             hash_snapshot_storage_evictions: 0,
             input_stats_bounds,
@@ -3679,7 +3856,11 @@ impl SegmentedDistributedBfs {
                     })?;
                     let status = unsafe {
                         if let Some(b) = &result.bitmap {
-                            if let Some(packed) = result.pack4 {
+                            if let Some(dense) = &b.dense {
+                                dense.seed(b.bits.ptr.cast(), b.owner_len, h / u64::from(p.world),
+                                    seg.counts.ptr.cast(), stream)?;
+                                0
+                            } else if let Some(packed) = result.pack4 {
                                 (packed.fns.seed)(
                                     Pack4SeedArgs {
                                         dictionary: packed.dictionary,
@@ -4047,6 +4228,27 @@ impl SegmentedDistributedBfs {
             .map(|bucket| bucket.iter().map(|s| s.desc.capacity).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
+        if let Some(bitmap) = &self.bitmap {
+            if bitmap.owner_page == RELATIVE_ORDER_LAYOUT {
+                out["bitmap_owner_layout"] = "relative-order-high-pair".into();
+                out["bitmap_owner_page"] = 0.into();
+            } else if bitmap.owner_page & !31 == RANK_INTERVAL_LAYOUT {
+                let suffix = bitmap.owner_page & 31;
+                out["bitmap_owner_layout"] = if suffix == 0 { "lex-rank-interval" } else { "suffix-interval" }.into();
+                out["bitmap_owner_suffix"] = suffix.into();
+                out["bitmap_owner_page"] = 0.into();
+            }
+        }
+        if let Some(dense) = self.bitmap.as_ref().and_then(|bitmap| bitmap.dense.as_ref()) {
+            let (banks, workspace) = dense.bytes();
+            out["bitmap_frontier"] = "dense".into();
+            out["resident_codec"] = "dense-ranked-v1".into();
+            out["frontier_bitmap_bytes"] = banks.into();
+            out["frontier_workspace_bytes"] = workspace.into();
+            out["frontier_tile_index"] = dense.index_stats();
+        } else if self.bitmap.is_some() {
+            out["bitmap_frontier"] = "queue".into();
+        }
         let extra = serde_json::json!({"admitted_batch":self.admitted_batch,"batch_recovery":self.batch_recovery,"batch_recoveries":self.batch_recoveries,"storage_peak_requested_bytes":self.storage_peak_requested,
  "storage_peak_scope":"segment states, index, counters, run directory and descriptors; excludes queue, scratch, CUDA/NCCL internals",
  "segment_state_allocated_bytes":self.segments.iter().flatten().map(|v|v.state_bytes).sum::<u64>(),
@@ -4067,6 +4269,13 @@ impl SegmentedDistributedBfs {
         out.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
+        if self.strategy == SegmentStrategy::Batch && self.exact_exchange && self.bitmap.is_none()
+            && self.packet.is_none()
+        {
+            out["candidate_route"] = self.loop_free_route.as_ref().map_or("all-generators", |route| route.kind).into();
+            out["boundary_moves_per_parent_bound"] = serde_json::json!(self.loop_free_route.as_ref().and_then(|route| (route.moves != 0).then_some(route.moves)));
+            out["exact_batch_routed_candidates"] = self.exact_batch_routed_candidates.into();
+        }
         if let Some(cuts) = &self.admitted_owner_cuts {
             out["admitted_owner_cuts"] = serde_json::json!(cuts);
         }
@@ -4127,6 +4336,8 @@ impl SegmentedDistributedBfs {
         out["hash_snapshot_rebuild_peak_bytes"] = self.hash_snapshot_rebuild_peak_bytes.into();
         out["hash_snapshot_mapped_host_installations"] =
             self.hash_snapshot_mapped_host_installations.into();
+        out["hash_snapshot_device_to_host_migrations"] = self.hash_snapshot_device_migrations.into();
+        out["hash_snapshot_device_to_host_bytes"] = self.hash_snapshot_migrated_device_bytes.into();
         out["hash_snapshot_mapped_host_bytes"] = self
             .hash_shards
             .iter()
@@ -4295,7 +4506,10 @@ impl SegmentedDistributedBfs {
     fn maintain(&mut self, bank: u32) -> Result<u32> {
         let st = self.base.stream.ptr;
         let error = self.control.at::<u32>(8);
-        if self.bitmap.is_some() {
+        if let Some(bitmap) = &self.bitmap {
+            if let Some(dense) = &bitmap.dense {
+                dense.clear(bank, bitmap.owner_len, st)?;
+            }
             for bucket in &mut self.segments {
                 for seg in bucket {
                     if seg.banks[bank as usize] != 0 {
@@ -4305,6 +4519,9 @@ impl SegmentedDistributedBfs {
                         })?;
                     }
                 }
+            }
+            if let (Some(dense), Some(current)) = (&bitmap.dense, self.current.first()) {
+                dense.stage_count(current.bank, st)?;
             }
             crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(st)
@@ -4941,7 +5158,16 @@ impl SegmentedDistributedBfs {
                                     st,
                                 )
                             } else if let Some(b) = &self.bitmap {
-                                if let Some(packed) = self.pack4 {
+                                let mut destination = active.desc;
+                                if let Some(dense) = &b.dense {
+                                    // Zero and u32::MAX are bitmap kinds. Only the
+                                    // indexed kind has a header before its words.
+                                    destination.banks = dense.destination_kind();
+                                    destination.states = dense.bank(bank).cast();
+                                }
+                                if let Some(packed) = self.pack4.filter(|_| {
+                                    packet_config.and_then(PacketConfig::rank_id_bytes).is_none()
+                                }) {
                                     let owner = if let Some(config) = packet_config {
                                         config
                                             .pack4_owner
@@ -4973,10 +5199,10 @@ impl SegmentedDistributedBfs {
                                             visible,
                                             selection,
                                             selected: v.selected,
-                                            capacity: active.desc.capacity,
-                                            banks: active.desc.banks,
+                                            capacity: destination.capacity,
+                                            banks: destination.banks,
                                             bank,
-                                            rows: active.desc.states.cast(),
+                                            rows: destination.states.cast(),
                                             accepted: active.counts.at(bank as usize * 8),
                                             global_count: if self.capacity_limit.is_some() {
                                                 self.control.at(24)
@@ -5016,7 +5242,7 @@ impl SegmentedDistributedBfs {
                                         selection,
                                         selected: v.selected,
                                         raw_begin,
-                                        active: active.desc,
+                                        active: destination,
                                         bank,
                                         accepted: active.counts.at(bank as usize * 8),
                                         spill: lane.spill[v.round % 2].ptr.cast(),
@@ -5074,7 +5300,7 @@ impl SegmentedDistributedBfs {
                                         selection,
                                         v.selected,
                                         raw_begin,
-                                        active.desc,
+                                        destination,
                                         bank,
                                         active.counts.at(bank as usize * 8),
                                         lane.spill[v.round % 2].ptr.cast(),
@@ -5113,7 +5339,7 @@ impl SegmentedDistributedBfs {
                                         visible,
                                         selection,
                                         v.selected,
-                                        active.desc,
+                                        destination,
                                         bank,
                                         active.counts.at(bank as usize * 8),
                                         lane.spill[v.round % 2].ptr.cast(),
@@ -5150,7 +5376,7 @@ impl SegmentedDistributedBfs {
                                         visible,
                                         selection,
                                         v.selected,
-                                        active.desc,
+                                        destination,
                                         bank,
                                         active.counts.at(bank as usize * 8),
                                         lane.spill[v.round % 2].ptr.cast(),
@@ -5791,31 +6017,9 @@ impl SegmentedDistributedBfs {
         })?;
         if wi < work.len() {
             let r = work[wi];
-            let seg = &self.segments[r.shard][r.segment];
             let count = u32::try_from(u64::from(batch).min(r.end - cursor))
                 .map_err(|_| "SEGMENTED_BATCH_RANGE")?;
-            let stride = seg
-                .desc
-                .capacity
-                .checked_mul(u64::from(seg.desc.banks))
-                .ok_or("SEGMENTED_PARENT_OFFSET")?;
-            let row = u64::from(r.bank)
-                .checked_mul(seg.desc.capacity)
-                .and_then(|v| v.checked_add(cursor))
-                .ok_or("SEGMENTED_PARENT_OFFSET")?;
-            let off = row
-                .checked_mul(if self.pack4.is_some() {
-                    8
-                } else {
-                    u64::from(p.state_bytes)
-                })
-                .ok_or("SEGMENTED_PARENT_OFFSET")?;
-            let parent = unsafe {
-                seg.desc
-                    .states
-                    .cast::<u8>()
-                    .add(usize::try_from(off).map_err(|_| "SEGMENTED_PARENT_OFFSET")?)
-            };
+            let (parent, stride) = self.route_parents(r, cursor, count, errors.at(0), st)?;
             if let Some(packed) = self.pack4 {
                 let b = self.bitmap.as_ref().ok_or("BITMAP_PACK4_REQUIRES_BITMAP")?;
                 crate::generic_native::checked!(mgbfs_pack4_route, unsafe {
@@ -5841,6 +6045,36 @@ impl SegmentedDistributedBfs {
                             owner_page: b.owner_page,
                             owner_boundary: b.owner_boundary,
                         },
+                        st,
+                    )
+                })?;
+            } else if let Some(route) = &self.loop_free_route {
+                let scratch = self.route_scratch.as_ref().ok_or("SEGMENTED_BATCH_ROUTE_SCRATCH_MISSING")?;
+                crate::generic_native::checked!(mgbfs_segmented_loop_free_route_v1, unsafe {
+                    (route.route)(
+                        p.state_bytes,
+                        p.elements,
+                        self.base.generators,
+                        parent.cast(),
+                        count,
+                        stride,
+                        self.base.perms.ptr.cast(),
+                        route.generator_by_edge(),
+                        route.moves,
+                        self.seed,
+                        self.bits,
+                        p.world,
+                        self.rank,
+                        p.shards,
+                        p.queue_capacity,
+                        self.map.ptr.cast(),
+                        self.cuts.as_ref().map_or(ptr::null(), |v| v.ptr.cast()),
+                        send.records.ptr.cast(),
+                        send.counts.ptr.cast(),
+                        errors.at(0),
+                        send.states.ptr,
+                        scratch.ptr,
+                        scratch.bytes,
                         st,
                     )
                 })?;
@@ -6215,6 +6449,11 @@ impl SegmentedDistributedBfs {
             self.snapshot_previous_before_reuse()?;
             let code = self.maintain(future)?;
             if code == 0 {
+                if let (Some(bitmap), Some(current)) = (&self.bitmap, self.current.first()) {
+                    if let Some(dense) = &bitmap.dense {
+                        dense.index(*current, bitmap.owner_len, true, self.route_stream.ptr)?;
+                    }
+                }
                 if let Some(eager_tail) = self.hash_eager_tail {
                     // The launch-time check independently enforces the hard series limit.
                     self.refresh_hash_series_snapshots(eager_tail, None)?;
@@ -6405,7 +6644,10 @@ impl SegmentedDistributedBfs {
                             return Err(format!("SEGMENTED_ROUTE_{e}"))
                         }
                     }
-                    let upper = (u64::from(batch) * u64::from(self.base.generators))
+                    let moves = self.loop_free_route.as_ref().map_or(self.base.generators, |route| {
+                        if route.moves == 0 { self.base.generators } else { route.moves }
+                    });
+                    let upper = (u64::from(batch) * u64::from(moves))
                         .min(u64::from(p.queue_capacity)) as u32;
                     if global_max > upper {
                         return Err("SEGMENTED_ROUTE_COUNT_BOUND".into());
@@ -6512,6 +6754,10 @@ impl SegmentedDistributedBfs {
                                 )
                             }
                         )?;
+                    }
+                    if self.strategy == SegmentStrategy::Batch && self.exact_exchange && self.bitmap.is_none() {
+                        let routed = lc.iter().map(|&count| u64::from(count)).sum::<u64>();
+                        self.exact_batch_routed_candidates = self.exact_batch_routed_candidates.saturating_add(routed);
                     }
                     if stats {
                         stat_waves = stat_waves.saturating_add(1);
@@ -6765,6 +7011,14 @@ impl SegmentedDistributedBfs {
         result
     }
     fn snapshot_previous_before_reuse(&mut self) -> Result<()> {
+        if self.bitmap.as_ref().is_some_and(|bitmap| bitmap.dense.is_some()) {
+            self.dense_previous_snapshot = if self.previous_global < 1000 {
+                Some(self.sample_ranges(&self.previous, 1000)?)
+            } else {
+                None
+            };
+            return Ok(());
+        }
         if self.previous_snapshot.is_none() || self.previous_global >= 1000 {
             self.previous_snapshot_valid = false;
             return Ok(());
@@ -6872,6 +7126,12 @@ impl SegmentedDistributedBfs {
         Ok(rows)
     }
     fn sample_ranges(&self, ranges: &[Range], limit: u32) -> Result<Vec<Vec<i64>>> {
+        if let Some(bitmap) = &self.bitmap {
+            if let Some(dense) = &bitmap.dense {
+                return dense.sample(bitmap, self.plan.world, ranges, limit, self.base.device,
+                    self.base.stream.ptr);
+            }
+        }
         let width = self.plan.elements as usize;
         let bytes = self.plan.state_bytes as usize;
         let mut result = Vec::new();
@@ -6944,9 +7204,51 @@ impl SegmentedDistributedBfs {
             .min(self.counts[self.rank as usize]) as u32;
         self.sample_ranges(&self.current, quota)
     }
+
+    pub(crate) fn visit_archive_states(
+        &self,
+        emit: &mut dyn FnMut(&[Vec<i64>]) -> Result<()>,
+    ) -> Result<()> {
+        let chunk_rows = (crate::state_archive::CHUNK_BYTES
+            / (self.plan.elements as usize * size_of::<i64>()))
+        .max(1) as u32;
+        if let Some(bitmap) = &self.bitmap {
+            if let Some(dense) = &bitmap.dense {
+                if let Some(range) = self.current.first() {
+                    return dense.visit_archive_states(
+                        bitmap,
+                        self.plan.world,
+                        *range,
+                        chunk_rows,
+                        self.base.device,
+                        self.base.stream.ptr,
+                        emit,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        for range in &self.current {
+            let mut cursor = *range;
+            while cursor.begin < cursor.end {
+                let count = (cursor.end - cursor.begin).min(u64::from(chunk_rows)) as u32;
+                let states = self.sample_ranges(std::slice::from_ref(&cursor), count)?;
+                emit(&states)?;
+                cursor.begin += u64::from(count);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn archive_local_count(&self) -> u64 {
+        self.counts[self.rank as usize]
+    }
+
     pub fn previous_small_sample(&self, previous: u64) -> Result<Vec<Vec<i64>>> {
         if previous >= 1000 {
             Ok(vec![])
+        } else if let Some(snapshot) = &self.dense_previous_snapshot {
+            Ok(snapshot.clone())
         } else if self.previous_snapshot_valid {
             self.sample_previous_snapshot()
         } else {

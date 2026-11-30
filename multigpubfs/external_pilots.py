@@ -10,11 +10,13 @@ from .segmented_profile import select_batch_pilot
 
 _PREFIX = "segmented-profile"
 _CLEANUP_SECONDS = 0.75
+_EXECUTION_CONTROL_DRAIN_SECONDS = 2.5
 _MIN_TRIAL_SECONDS = 0.25
 _PEER_WATCHDOG_SECONDS = 6.5
 
 
-def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device):
+def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
+                 native_seconds=1):
     from .launch import _job_phase, _receipt
 
     stop_key = f"{label}/stop"
@@ -31,7 +33,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
     relay = AgreementRelay(store, label, bootstrap, rank, world)
     output = folder / f"rank-{rank}"
     command = [str(native), "graph-rank", str(definition), str(configuration), str(rank), str(bootstrap),
-               str(output), "1"]
+               str(output), str(native_seconds)]
     child_env = dict(env, RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(device),
                      MGBFS_JOB_PHASE_PATH=str(folder / f"rank-{rank}.phase.json"),
                      MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(config["additional_reserve_bytes"]))
@@ -76,16 +78,18 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                         raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
 
 
-def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold, admit_resident, launch,
-                     *, reuse=None):
-    """Choose at rank zero, after all ranks have reaped each trial process."""
-    selection_key = f"{_PREFIX}/selection"
+def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
+                           *, prefix, max_trials, selector_deadlines=False, rank_context=True):
+    """Broadcast one coordinator decision after all trial children are reaped."""
+    selection_key = f"{prefix}/selection"
     if rank != 0:
         watchdog = time.perf_counter() + _PEER_WATCHDOG_SECONDS
-        for index in range(3):
-            label = f"{_PREFIX}/trial-{index}"
+        if selector_deadlines:
+            watchdog += _EXECUTION_CONTROL_DRAIN_SECONDS
+        for index in range(max_trials):
+            label = f"{prefix}/trial-{index}"
             ready_at = time.perf_counter()
-            store.put(f"{label}/ready/{rank}", True, deadline=watchdog)
+            store.put(f"{label}/ready/{rank}", rank_context, deadline=watchdog)
             trial = store.await_value(f"{label}/launch", stop_key=selection_key, deadline=watchdog)
             if trial is None:
                 break
@@ -94,43 +98,63 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
             # Our conservative child cutoff can precede the coordinator's by
             # a round trip or more. Retry the immutable ACK while it can be read.
             store.put(f"{label}/reaped/{rank}", report, deadline=watchdog)
-        selection = store.get(selection_key, deadline=watchdog)
-        return selection["admission"], selection["profile"]
+        return store.get(selection_key, deadline=watchdog)
 
     remaining = 5.0 if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
     end = time.perf_counter() + min(5.0, remaining)
     index = 0
 
-    def probe(batch):
+    def probe(variant, phase_deadline=None):
         nonlocal index
-        planning_end = end - _CLEANUP_SECONDS - _MIN_TRIAL_SECONDS
-        if time.perf_counter() >= planning_end:
+        available_end = end if phase_deadline is None else min(end, phase_deadline)
+        planning_end = min(end - _CLEANUP_SECONDS, available_end) - _MIN_TRIAL_SECONDS
+        if index >= max_trials or time.perf_counter() >= planning_end:
             return None
-        label = f"{_PREFIX}/trial-{index}"
+        label = f"{prefix}/trial-{index}"
         ready = f"{label}/ready/"
         try:
-            store.put(ready + "0", True, deadline=planning_end)
-            while store.try_get(ready, ranks=world, deadline=planning_end) is None:
+            store.put(ready + "0", rank_context, deadline=planning_end)
+            contexts = store.try_get(ready, ranks=world, deadline=planning_end)
+            while contexts is None:
                 time.sleep(min(0.01, max(0.0, planning_end - time.perf_counter())))
+                contexts = store.try_get(ready, ranks=world, deadline=planning_end)
         except TimeoutError:
             return None
+        if any(context != rank_context for context in contexts):
+            raise RuntimeError("EXTERNAL_EXECUTION_RECIPE_ENV_MISMATCH")
         # Each peer sampled its local clock before making its Ready visible.
         # The same interval from that earlier sample expires no later than ours.
         lease_reference = time.perf_counter()
-        candidate = admit_cold(batch, planning_end)
+        candidate = admit_cold(variant, planning_end)
         if candidate is None:
             return None
         admission, config = candidate
         now = time.perf_counter()
         # Leave time for another candidate, rank acknowledgements and readmission.
-        seconds = min(1.75, (end - now - _CLEANUP_SECONDS) / 2)
+        if selector_deadlines:
+            seconds = min(available_end, end - _CLEANUP_SECONDS) - now
+        else:
+            seconds = min(1.75, (end - now - _CLEANUP_SECONDS) / 2)
         if seconds < _MIN_TRIAL_SECONDS:
             return None
         index += 1
         trial_end = now + seconds
-        cleanup_end = min(end, trial_end + _CLEANUP_SECONDS)
+        # Native execution still stops at trial_end. The distributed control
+        # drain lets a delayed ACK prove that every child has exited before
+        # the normal ranks reuse their GPUs and packet endpoint.
+        cleanup_end = (trial_end + _EXECUTION_CONTROL_DRAIN_SECONDS if selector_deadlines
+                       else min(end, trial_end + _CLEANUP_SECONDS))
         launch_key = f"{label}/launch"
         request = {"config": config, "lease_seconds": trial_end - lease_reference}
+        reaped = f"{label}/reaped/"
+
+        def collect(cutoff):
+            while True:
+                values = store.try_get(reaped, ranks=world, deadline=cutoff)
+                if values is not None:
+                    return values
+                time.sleep(max(0.0, min(0.02, cutoff - time.perf_counter())))
+
         stop_sent = False
         try:
             try:
@@ -144,27 +168,37 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
                 local = None
             else:
                 local = launch(label, config, trial_end)
-            reports = [local]
-            if local is not None:
+            store.put(reaped + "0", local, deadline=cleanup_end)
+            reports = None
+            if local is not None and time.perf_counter() < trial_end:
                 try:
-                    for peer in range(1, world):
-                        reports.append(store.get(f"{label}/reaped/{peer}", deadline=trial_end))
+                    reports = collect(trial_end)
                 except TimeoutError:
                     pass
-            if len(reports) != world and not stop_sent:
-                store.put(f"{label}/stop", True, deadline=cleanup_end)
-            for peer in range(len(reports), world):
-                reports.append(store.get(f"{label}/reaped/{peer}", deadline=cleanup_end))
+            if reports is None:
+                if not stop_sent:
+                    store.put(f"{label}/stop", True, deadline=cleanup_end)
+                reports = collect(cleanup_end)
         except TimeoutError as error:
             raise RuntimeError("EXTERNAL_PROFILE_RANK_CLEANUP_UNCONFIRMED_NO_RESTART") from error
         if any(report is None for report in reports):
             return None
         return admission, reports
 
-    cached = reuse(end) if reuse is not None and time.perf_counter() < end else None
-    if cached is not None:
-        selected, profile = cached
-    else:
+    result = choose(end, probe)
+    # This mandatory decision releases ranks that are waiting for production.
+    store.put(selection_key, result, deadline=time.perf_counter() + _CLEANUP_SECONDS)
+    return result
+
+
+def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold, admit_resident, launch,
+                     *, reuse=None):
+    """Choose a batch at rank zero, after all ranks have reaped each trial process."""
+    def choose(end, probe):
+        cached = reuse(end) if reuse is not None and time.perf_counter() < end else None
+        if cached is not None:
+            selected, profile = cached
+            return {"admission": selected, "profile": profile}
         selected, profile = select_batch_pilot(baseline, probe)
         if selected is not baseline:
             candidate = admit_resident(selected["plan"]["batch"], end - 0.125)
@@ -174,7 +208,21 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
                 selected = baseline
             else:
                 selected = candidate
-    result = {"admission": selected, "profile": profile}
-    # This mandatory decision releases ranks that are waiting for production.
-    store.put(selection_key, result, deadline=time.perf_counter() + _CLEANUP_SECONDS)
-    return selected, profile
+        return {"admission": selected, "profile": profile}
+
+    result = _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
+                                    prefix=_PREFIX, max_trials=3)
+    return result["admission"], result["profile"]
+
+
+def run_owner_trials(store, rank, world, startup_deadline, launch, choose):
+    """Run at most one matched owner pair with independently configured arms."""
+    return _run_collective_trials(store, rank, world, startup_deadline, lambda arm, _deadline: arm,
+                                  launch, choose, prefix="owner-layout-profile", max_trials=2)
+
+
+def run_execution_trials(store, rank, world, startup_deadline, admit_cold, launch, choose, *, prefix, max_trials,
+                         rank_context):
+    """Use the shared selector's per-arm deadline inside the five-second rank protocol."""
+    return _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
+                                  prefix=prefix, max_trials=max_trials, selector_deadlines=True, rank_context=rank_context)

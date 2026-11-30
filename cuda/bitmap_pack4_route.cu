@@ -11,7 +11,11 @@ __global__ void route_pack4(MgbfsPack4RouteArgs a,BitmapPack4Action action){
     const uint32_t children=a.count*a.generators;
     for(uint32_t child=blockIdx.x*blockDim.x+threadIdx.x;child<children;child+=blockDim.x*gridDim.x){
         uint64_t id=0;
+#ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
+        if(!action.rank_candidate(a.domain,child,&id,a.error))continue;
+#else
         if(!action.rank_candidate(a.domain,child,&id)){atomicOr(a.error,8u);continue;}
+#endif
         id=mgbfs_bitmap_permute_owner_id(id,a.world,a.owner_page,a.owner_boundary);
         uint32_t owner=uint32_t(id%a.world),target=a.map?a.map[owner]:owner;
         if(target>=a.world){atomicOr(a.error,2u);continue;}
@@ -33,6 +37,9 @@ template<class T,bool ByteWire,bool Grouped>
 static int launch(MgbfsPack4RouteArgs a,cudaStream_t stream){
     if(!a.count)return int(cudaSuccess);
     BitmapPack4Action action{a.dictionary.elements,a.generators,a.count,a.parents,a.permutations,a.dictionary};
+#ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
+    action.rank_id=a.source;
+#endif
     uint64_t blocks=(uint64_t(a.count)*a.generators+255)/256;
     route_pack4<T,ByteWire,Grouped><<<uint32_t(blocks>65535?65535:blocks),256,0,stream>>>(a,action);
     return int(cudaGetLastError());

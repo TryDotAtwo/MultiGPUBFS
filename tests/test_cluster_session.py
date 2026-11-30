@@ -33,12 +33,168 @@ def test_torchrun_and_slurm_rank_mapping(monkeypatch):
     assert (slurm.rank, slurm.local_rank, slurm.host) == (1, 0, "node01")
 
 
+def test_dihedral_same_host_requires_unique_gpu_assignment_visible_to_coordinator():
+    from multigpubfs.cluster import _same_host_orbit_devices
+
+    rank_zero = {"boot": "boot-a", "pci": "pci-2", "visible": {"2": "pci-2", "5": "pci-5"}}
+    peer = {"boot": "boot-a", "pci": "pci-5", "visible": {"0": "pci-5"}}
+    assert _same_host_orbit_devices([rank_zero, peer]) == ((2, 5), None)
+    assert _same_host_orbit_devices([rank_zero, dict(peer, boot="boot-b")]) == (
+        None, "ORBIT_MULTI_NODE_TRANSPORT_UNAVAILABLE",
+    )
+    assert _same_host_orbit_devices([dict(rank_zero, visible={"0": "pci-2"}), peer]) == (
+        None, "ORBIT_COORDINATOR_CANNOT_ADDRESS_EACH_ASSIGNED_GPU",
+    )
+    assert _same_host_orbit_devices([rank_zero, dict(peer, pci="pci-2")]) == (
+        None, "ORBIT_COORDINATOR_CANNOT_ADDRESS_EACH_ASSIGNED_GPU",
+    )
+
+
+def test_same_host_orbit_runs_once_when_generic_plan_does_not_fit(tmp_path, monkeypatch):
+    from multigpubfs import _topspin, cluster, distributed_launch, launch, memory_admission, native_distribution
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    visits = []
+    memory = memory_admission.TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+
+    def identity(device, *_):
+        return {"boot": "local-kernel", "pci": f"gpu{device}", "visible": {0: "gpu0", 1: "gpu1"}}
+
+    def runtime(graph, output, native, env, devices, request):
+        visits.append(devices)
+        return {"status": "COMPLETE", "layer_sizes": [1, 1], "backend": "dihedral_dense_frontier"}
+
+    def graph_plan(*_args, **_kwargs):
+        raise NativeGraphAdmissionError("insufficient VRAM", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+
+    def run_graph(_graph, output, **settings):
+        assert output is None and settings.get("_prepare_external_env")
+        return {}
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(cluster, "_orbit_rank_devices", identity)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
+    monkeypatch.setattr(_topspin, "admit_frontier", lambda _g, _n, _e, _d, request, *_a, **_k: request)
+    monkeypatch.setattr(_topspin, "traverse", runtime)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"segmented_network_agreement_v1": True})
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: memory)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
+        "device": device, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
+        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
+    })
+
+    port = _port()
+    stores = [ControlStore("127.0.0.1", port, rank, "orbit-handoff", 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "orbit-handoff"),
+                     stores[rank], tmp_path) for rank in range(2)]
+    worker = Thread(target=peers[1].serve, daemon=True)
+    worker.start()
+    try:
+        graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+        report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "bfs", "balanced", 1)
+        peers[0].stop()
+        worker.join(5)
+        assert visits == [(0, 1)] and not worker.is_alive()
+        assert report["cluster_memory_backend"] == "dihedral_dense_frontier"
+        assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
     from multigpubfs import cluster, generic_session
 
     monkeypatch.setattr(cluster, "current_cluster", lambda: object())
     with open_session(gpus=2):
         assert generic_session._active is None
+
+
+@pytest.mark.parametrize("mode,expected_preset", [
+    ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
+    ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
+])
+def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(tmp_path, monkeypatch,
+                                                                            mode, expected_preset):
+    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution, shard_policy
+
+    options = {"bitmap_frontier": "dense", "bitmap_pack4": True}
+    dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_DENSE_LAYER", options)
+    hash_memory = memory_admission.TraversalMemory("segmented24", "batch", "BOUNDED_HASH", {})
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+        "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+    })
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda _graph, preset, *_a, **_k:
+                        hash_memory if mode == "different-codec" and preset == "maxmemory" else dense)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k:
+                        (None, None) if mode == "different-codec" else (dense, (1000, True)))
+    monkeypatch.setattr(distributed_launch, "profile_external_execution",
+                        lambda _g, _n, _e, _p, fallback, *_a, **_k: {
+                            "selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback},
+                        })
+    monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_a, **_k: {"target_shards": 2})
+    inventory_calls = [0, 0]
+    admitted = []
+    production = []
+
+    def inventory(self, _native, _env, rank):
+        inventory_calls[rank] += 1
+        live_free = 4 << 30 if mode == "weak-rank" and rank == 1 else 8 << 30
+        return {"device": rank, "free_bytes": live_free if inventory_calls[rank] > 1 else 10 << 30,
+                "physical_free_bytes": 9 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
+
+    def plan(_native, env, _definition, _folder, rows, shards):
+        assert env["MGBFS_MEMORY_PRESET"] == "balanced"
+        assert [row["free_bytes"] for row in rows] == [8 << 30, (4 if mode == "weak-rank" else 8) << 30]
+        admitted.append(shards)
+        return {"plan": {"shards": shards, "batch": 64}} if min(row["free_bytes"] for row in rows) >= 6 << 30 else None
+
+    def run_graph(_graph, output, *, device, memory_preset, **options):
+        if output is None:
+            prepared = {"MGBFS_MEMORY_PRESET": memory_preset, "MGBFS_SEGMENT_MAX_ROWS": "4294967296"}
+            if mode == "different-transport" and memory_preset == "maxmemory":
+                prepared["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] = "127.0.0.1:1234"
+            return prepared
+        production.append((device, memory_preset, options.get("_external_admission")))
+        return {"status": "COMPLETE", "layer_sizes": [1, 1]}
+
+    monkeypatch.setattr(Cluster, "inventory", inventory)
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    port = _port()
+    stores = [ControlStore("127.0.0.1", port, i, "dense-fallback", 5) for i in range(2)]
+    peers = [Cluster(Placement(i, i, 2, "127.0.0.1", port, port + 1, port + 2, "dense-fallback"),
+                     stores[i], tmp_path) for i in range(2)]
+    worker = Thread(target=peers[1].serve, daemon=True)
+    worker.start()
+    try:
+        graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+        report = peers[0].traverse(open_session(gpus=2, tune="off" if mode == "tune-off" else "auto"),
+                                   graph, tmp_path / "bfs", "maxmemory", None)
+        peers[0].stop()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert len(production) == 2 and all(preset == expected_preset for _, preset, _ in production)
+        if mode == "fits":
+            assert admitted == [1, 2]
+            assert all(binding["plan"]["plan"] == {"shards": 2, "batch": 64} for _, _, binding in production)
+            assert report["execution_selection"]["fallback_reason"] == "CERTIFIED_DENSE_BALANCED_LIVE_ADMITTED"
+        else:
+            assert admitted == ([1] if mode == "weak-rank" else [])
+            assert all(binding is None for _, _, binding in production)
+            if mode == "weak-rank":
+                assert report["execution_selection"]["fallback_reason"] == "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
+    finally:
+        for store in stores:
+            store.close()
 
 
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):
@@ -69,7 +225,7 @@ def test_cluster_segmented_window_uses_its_assigned_packet_port(tmp_path, monkey
     monkeypatch.delenv("MGBFS_SEGMENT_WINDOW_V1", raising=False)
     monkeypatch.delenv("MGBFS_GENERIC_PATH_COMPACT", raising=False)
     monkeypatch.setenv("MGBFS_NATIVE_DISTRIBUTED_NEAREST", "1")
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda _: ("mgbfs", override))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("mgbfs", override))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
         "graph_path_segmented_nearest_v1": True,
         "graph_path_segmented_window_v1": True,
@@ -149,7 +305,7 @@ def test_caught_dispatch_error_closes_generation(tmp_path, monkeypatch):
                      ControlStore("127.0.0.1", port, rank, "failure", 2), tmp_path) for rank in range(2)]
 
     coordinator = current_thread()
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda _: ("mgbfs", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("mgbfs", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
         "segmented_network_agreement_v1": True, "permutation_bitmap_v1": True,
     })
@@ -208,7 +364,7 @@ def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_p
                         segmented_strategies_v1={"batch": not weak_batch_abi})
         return capabilities
 
-    def runtime(_):
+    def runtime(_, **_options):
         if explicit_transport is None:
             return "native", {}
         return "native", dict.fromkeys(packet_keys, "1" if current_thread() is worker else "3")
@@ -322,7 +478,7 @@ def test_external_native_nearest_publishes_only_on_coordinator(tmp_path, monkeyp
     from multigpubfs import launch, native_distribution
 
     pytest.importorskip("pyarrow")
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda value: (value, {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda value, **_options: (value, {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"graph_path_nearest_distributed_v1": True, "graph_path_nearest_bidirectional_v1": True})
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     launched = []
@@ -426,7 +582,7 @@ def test_owner_csr_output(tmp_path, monkeypatch, direction):
         tmp_path = Path(f"\\\\?\\{tmp_path}")
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend",
                         lambda *args: {f"graph_path_window_{direction}_v1": True})
 
@@ -581,7 +737,7 @@ def test_native_window_rejects_invalid_lineage_directory_before_dispatch(tmp_pat
     from multigpubfs.cluster import Cluster
 
     monkeypatch.delenv("MGBFS_NATIVE_DISTRIBUTED_NEAREST", raising=False)
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend",
                         lambda *args: {"graph_path_window_forward_v1": True})
     invalid = tmp_path / "not-a-directory"

@@ -1,6 +1,7 @@
 //! Rank-local segment allocation, owner descriptors and empty extent reclamation.
 
 use super::{
+    dense::DenseBitmap,
     hash_index::{hash_directory_bytes, initial_hash_run_capacity},
     mgbfs_hash_extent_remap_v1, BatchHashRun, BatchHashSegment, DescriptorCache, OwnerPrepared,
     RawBuffer, Segment, SegmentDescriptor, SegmentedDistributedBfs, PATH_PARENT_BYTES,
@@ -186,11 +187,18 @@ impl SegmentedDistributedBfs {
             .min((free as u64).saturating_sub(self.reserve_bytes));
         let budget = available.saturating_sub(descriptor_peak);
         let mut upper = self.layout.rows_per_bank.min(max_rows);
+        let dense = self
+            .bitmap
+            .as_ref()
+            .is_some_and(|state| state.dense.is_some());
         let mut allocation_failed = false;
         loop {
             let sorted = self.strategy == SegmentStrategy::Batch && self.bitmap.is_none();
             let fit = |rows, budget| {
-                if sorted {
+                if dense {
+                    let layout = DenseBitmap::counter_layout(rows);
+                    Ok((layout.device_bytes <= budget).then_some(layout))
+                } else if sorted {
                     fit_sorted_segment_layout_with_row_metadata(
                         self.plan.elements,
                         self.plan.state_bytes,
@@ -246,7 +254,7 @@ impl SegmentedDistributedBfs {
                 }
                 None => {
                     allocation_failed = true;
-                    if layout.rows_per_bank == 1 {
+                    if dense || layout.rows_per_bank == 1 {
                         let minimum = layout.device_bytes.saturating_add(descriptor_peak);
                         self.last_resource = Some(
                             serde_json::json!({"reason":"cuda_allocation","rank":self.rank,"completed_depth":self.depth,"target_depth":self.depth.saturating_add(1),"shard":shard,"requested_bytes":minimum,"remaining_budget_bytes":self.remaining_bytes,"device_free_bytes":free,"device_total_bytes":total,"reserve_bytes":self.reserve_bytes}),

@@ -1,0 +1,36 @@
+name: Build Rapaport SM70 validation wheel
+on:
+  push:
+    branches: ['acceptance/rapaport-m2-17-6-sm70-v2']
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare pinned compiler host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils cmake g++ ninja-build patchelf python3-venv
+          rustup toolchain install 1.75.0 --profile minimal
+          python3 -m pip install build wheel
+      - name: Build and verify exact SM70 wheel on Linux
+        run: |
+          bash scripts/build_rapaport_sm70.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/mgbfs-sm70" "$GITHUB_SHA"
+      - name: Keep verified wheel and receipts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rapaport-sm70-wheel
+          path: |
+            ${{ runner.temp }}/mgbfs-sm70/*.whl
+            ${{ runner.temp }}/mgbfs-sm70/SHA256SUMS
+            ${{ runner.temp }}/mgbfs-sm70/*.json
+          if-no-files-found: 'error'
+          retention-days: 3
+          compression-level: 0

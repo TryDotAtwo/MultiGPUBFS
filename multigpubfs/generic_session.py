@@ -14,6 +14,8 @@ def _expected_plan_rejection(job):
          and response.get('ok') is False
          and response.get('error') in ('REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION',
                                       'REQUESTED_CAPACITY_EXCEEDS_ADMISSION',
+                                      'REQUESTED_BATCH_EXCEEDS_ADMISSION',
+                                      'REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION',
                                       'GEMM_BATCH_EXCEEDS_ADMISSION',
                                       'GENERIC_DISTRIBUTED_HEADROOM',
                                       'GENERIC_DISTRIBUTED_NO_CAPACITY',
@@ -122,10 +124,10 @@ class Pool:
   self.release_traversal_memory()
  def select_nearest(self,native,env,device):
   from .autotune import _dependency_identity,_stat_identity
+  from .native_assets import DRIVER_ENV_KEYS
   dependency=_dependency_identity(str(native),env)
   stamps=tuple((entry[0],entry[1],_stat_identity(entry[1])) for entry in (dependency or {}).get('resolved_dependencies',[]))
-  startup_keys=('LD_LIBRARY_PATH','LD_PRELOAD','LD_AUDIT','CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER',
-                'CUDA_MODULE_LOADING','CUDA_MODULE_DATA_LOADING','CUDA_DISABLE_PTX_JIT',
+  startup_keys=(*DRIVER_ENV_KEYS,'CUDA_MODULE_LOADING','CUDA_MODULE_DATA_LOADING',
                 'MGBFS_CUDART_LIBRARY','MGBFS_CUDA_LIB_DIR')
   identity=(_stat_identity(native),stamps,str(native),device,tuple((key,env.get(key)) for key in startup_keys))
   if identity!=self.nearest_identity:self.close_nearest()
@@ -153,18 +155,23 @@ class Pool:
  def prepare_family(self,env):
   family='segmented' if env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')=='1' else 'legacy'
   if self.identity is not None and self.identity[4]!=family:self.close_workers()
- def select(self,native,devices,env):
-  if self.poisoned:raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')
-  self.activate()
-  self.release_nearest_memory()
+ @staticmethod
+ def worker_identity(native,devices,env):
   from .autotune import _dependency_identity,_stat_identity
+  from .native_assets import DRIVER_ENV_KEYS
   dependency=_dependency_identity(str(native),env)
   stamps=tuple((x[0],x[1],_stat_identity(x[1])) for x in (dependency or {}).get('resolved_dependencies',[]))
   # A legacy communicator lacks segmented all-rank commit certification.
   # Retire that worker generation on family changes; both segmented memory
   # backends share a family and continue reusing a healthy group.
   comm_family='segmented' if env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')=='1' else 'legacy'
-  key=(_stat_identity(native),stamps,str(native),tuple(devices),comm_family,tuple((k,env.get(k)) for k in ('LD_LIBRARY_PATH','CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER','CUDA_MODULE_LOADING','CUDA_DISABLE_PTX_JIT')),tuple(sorted((k,v) for k,v in env.items() if k.startswith('NCCL_'))))
+  startup=tuple((key,env.get(key)) for key in (*DRIVER_ENV_KEYS,'CUDA_MODULE_LOADING','CUDA_MODULE_DATA_LOADING'))
+  return (_stat_identity(native),stamps,str(native),tuple(devices),comm_family,startup,tuple(sorted((k,v) for k,v in env.items() if k.startswith('NCCL_'))))
+ def select(self,native,devices,env):
+  if self.poisoned:raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')
+  self.activate()
+  self.release_nearest_memory()
+  key=self.worker_identity(native,devices,env)
   if key==self.identity and any(w.process.poll() is not None or _job_failed(w.job) for w in self.workers):raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')
   if key!=self.identity:
    self.close_workers();root=self.root/str(self.generation);root.mkdir();self.generation+=1
@@ -185,13 +192,13 @@ class Pool:
   if self.special is not None:self.special.close()
   self.close_nearest();self.close_workers();self.temporary.cleanup()
 
-def invalidate_launch_group(selection):
+def invalidate_launch_group(selection,deadline=None):
  """Retire every worker when a native job or its receipt invalidates the group."""
  if selection is None:return []
  pool,generation,workers,_,_=selection
- return _invalidate_generation(pool,generation,workers)
+ return _invalidate_generation(pool,generation,workers,deadline=deadline)
 
-def _invalidate_generation(pool,generation,workers):
+def _invalidate_generation(pool,generation,workers,*,deadline=None):
  if pool is not _active or generation!=pool.generation or tuple(pool.workers)!=workers:return []
  pool.poisoned=True
  getattr(pool,'communication_profiles',{}).clear()
@@ -202,7 +209,12 @@ def _invalidate_generation(pool,generation,workers):
   try:(worker.root/'shutdown').touch()
   except OSError:pass
  try:
-  survivors=_stop_rank_jobs([worker.process for worker in workers])
+  processes=[worker.process for worker in workers]
+  if deadline is None:
+   survivors=_stop_rank_jobs(processes)
+  else:
+   grace=min(.10,max(0,deadline-time.monotonic())/2)
+   survivors=_stop_rank_jobs(processes,grace=grace,kill_grace=max(0,deadline-time.monotonic()-grace))
   if not survivors:pool.close_workers()
   return survivors
  except Exception as error:
@@ -311,8 +323,44 @@ def launch_group_selection(native,devices,env):
  _active.select(native,devices,env)
  return (_active,_active.generation,tuple(_active.workers),str(native),tuple(devices))
 
+def warm_owner_pilot_selection(native, devices, env, inventory):
+ """Pin an already idle, all-rank warm group without activating or replacing it."""
+ pool=_active
+ if (pool is None or pool.poisoned or pool.active_kind!='generic' or pool.nearest_active
+     or len(inventory)!=len(devices) or not devices
+     or any(row.get('device')!=device or row.get('nccl_warmed') is not True
+            for row,device in zip(inventory,devices))
+     or pool.identity!=pool.worker_identity(native,devices,env)):
+  return None
+ workers=tuple(pool.workers)
+ if len(workers)!=len(devices) or any(worker.process.poll() is not None
+     or (worker.job is not None and (worker.job.poll() is None or _job_failed(worker.job))) for worker in workers):
+  return None
+ return (pool,pool.generation,workers,str(native),tuple(devices))
+
+def read_owner_pilot_inventory(selection, env, deadline):
+ """Read current memory after both safe pilot retirement acknowledgments."""
+ pool,generation,workers,_,_=selection
+ if _active is not pool or generation!=pool.generation or workers!=tuple(pool.workers):
+  raise RuntimeError('OWNER_LAYOUT_RESIDENT_GENERATION_CHANGED')
+ if deadline-time.monotonic()<.25:
+  from .process_control import ProfileBudgetExpired
+  raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
+ try:
+  jobs=[worker.submit('inventory',[],env) for worker in workers]
+  for job in jobs:
+   if job.wait(max(0.,deadline-.15-time.monotonic())):
+    raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED '+repr(job.response))
+ except BaseException as error:
+  survivors=invalidate_launch_group(selection,deadline)
+  if not isinstance(error,Exception):raise
+  raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_UNHEALTHY pids='+repr(survivors)) from error
+ return [job.response['result'] for job in jobs]
+
 def launch(command,env,log,devices,*,_selection=None):
- if _active is None:return subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT)
+ if _active is None:
+  if _selection is not None:raise RuntimeError('GENERIC_LAUNCH_GROUP_SELECTION_CHANGED')
+  return subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT)
  if _selection is None:_active.select(command[0],devices,env)
  elif _selection!=(_active,_active.generation,tuple(_active.workers),str(command[0]),tuple(devices)):raise RuntimeError('GENERIC_LAUNCH_GROUP_SELECTION_CHANGED')
  elif any(w.process.poll() is not None for w in _active.workers):raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')

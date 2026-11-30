@@ -124,7 +124,7 @@ def _preflight_cache_key(native, devices, env, graph):
     # these settings separate from the transport identity so a changed mode
     # can rerun just its prefix without recalibrating NCCL.
     execution_settings = tuple(sorted((k, v) for k, v in env.items()
-        if k.startswith(('MGBFS_SEGMENT_', 'MGBFS_GENERIC_', 'MGBFS_EXPERIMENTAL_'))))
+        if k.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', 'MGBFS_GENERIC_', 'MGBFS_EXPERIMENTAL_'))))
     return (_identity(native, devices, env), _requested_memory_backend(env),
             None if graph is None else graph.digest(), execution_settings)
 

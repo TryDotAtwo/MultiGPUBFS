@@ -7,6 +7,7 @@
 #include "segmented_incoming.cuh"
 #include "permutation_bitmap.cuh"
 #include "bitmap_owner_page.cuh"
+#include "dense_bitmap_active.cuh"
 #include "segmented_history.cuh"
 #include "segmented_warp_route.cuh"
 #include "segmented_packet_owner.cuh"
@@ -119,6 +120,13 @@ __global__ void bitmap_accept(Input in,uint32_t world,uint32_t owner,uint64_t to
    while(v<global_limit)if(n.compare_exchange_weak(v,v+1,cuda::memory_order_acq_rel,cuda::memory_order_relaxed)){reserved=true;break;}
    if(!reserved){atomicAnd(word,~mask);atomicOr(error,uint32_t(MGBFS_SEGMENTED_CAPACITY_LIMIT));continue;}
   }
+  if(mgbfs_dense_banks(active.banks)){
+   mgbfs_dense_mark(static_cast<uint64_t*>(active.states),active.banks,local);
+   const unsigned claimed=__activemask();
+   if((threadIdx.x&31u)==unsigned(__ffs(int(claimed))-1))
+    atomicAdd(reinterpret_cast<unsigned long long*>(accepted),__popc(claimed));
+   continue;
+  }
   cuda::atomic_ref<uint64_t,cuda::thread_scope_device> accepted_counter(*accepted);
   uint64_t row=accepted_counter.load(cuda::memory_order_relaxed);
   while(row<active.capacity&&!accepted_counter.compare_exchange_weak(row,row+1,cuda::memory_order_relaxed,cuda::memory_order_relaxed)){}
@@ -154,6 +162,33 @@ __global__ void bitmap_accept_grouped(Input in,uint32_t world,uint32_t owner,uin
   if(cuda::atomic_ref<uint32_t,cuda::thread_scope_device>(*error).load(cuda::memory_order_relaxed)&~uint32_t(MGBFS_SEGMENTED_CAP_RETRY))return;
   uint64_t id=in.hash(child,0,64),local=id/world;
   if(id>=total||id%world!=owner||local>=owner_len){atomicOr(error,uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));continue;}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  // Pascal lacks match_any. Claim one exact ID, then reserve its bounded
+  // rank and frontier slots using the same retry semantics as the warp path.
+  auto* word=reinterpret_cast<unsigned long long*>(&bits[local>>6]);
+  const unsigned long long mask=1ull<<(local&63u);
+  if(atomicOr(word,mask)&mask)continue;
+  uint32_t rank_grant=1;
+  if(global_count){
+   uint64_t ignored=0;
+   rank_grant=mgbfs_bitmap_group_reserve(global_count,global_limit,1,&ignored);
+   if(!rank_grant)atomicOr(error,uint32_t(MGBFS_SEGMENTED_CAP_RETRY));
+  }
+  uint64_t row=0;
+  const uint32_t grant=mgbfs_bitmap_group_reserve(accepted,active.capacity,rank_grant,&row);
+  if(!grant){
+   if(global_count&&rank_grant){
+    cuda::atomic_ref<uint64_t,cuda::thread_scope_device> rank_count(*global_count);
+    rank_count.fetch_sub(1,cuda::memory_order_acq_rel);
+   }
+   spill[atomicAdd(spill_count,1u)]=child;
+   atomicAnd(word,~mask);
+   continue;
+  }
+  const uint64_t stride=uint64_t(active.capacity)*active.banks,offset=uint64_t(bank)*active.capacity+row;
+  auto* out=static_cast<T*>(active.states);
+  for(uint32_t e=0;e<in.elements;e++)out[uint64_t(e)*stride+offset]=static_cast<T>(in.value(child,e));
+#else
   const unsigned live=__activemask(),lane=threadIdx.x&31u;
   const unsigned same_word=__match_any_sync(live,local>>6);
   const unsigned same_id=__match_any_sync(live,local);
@@ -201,6 +236,7 @@ __global__ void bitmap_accept_grouped(Input in,uint32_t world,uint32_t owner,uin
    auto* out=static_cast<T*>(active.states);
    for(uint32_t e=0;e<in.elements;e++)out[uint64_t(e)*stride+offset]=static_cast<T>(in.value(child,e));
   }
+#endif
  }
 }
 
@@ -214,7 +250,12 @@ int launch_accept(uint32_t elements,const T* local,const T* remote,const Generic
  uint64_t bound=uint64_t(world)*q;
  if(!elements||(Packed&&elements>packed_route_max_elements)||!world||world>128||rank>=world||logical_world>128||owner>=logical_world||!total||!bits||!shards||shard>=shards||!q||
   bound>=0x80000000ULL||visible>q||selected>bound||(!selection&&selected!=uint64_t(world)*visible)||!lm||!rm||!lc||!rc||(!Packed&&(!local||!remote))||
-  !active.states||!(active.banks==2||active.banks==3)||!active.capacity||active.capacity>(uint64_t(1)<<32)||bank>=active.banks||!accepted||!spill||!spill_count||!error)return int(cudaErrorInvalidValue);
+  !active.states||!active.capacity||!accepted||!spill||!spill_count||!error)return int(cudaErrorInvalidValue);
+ if(mgbfs_dense_banks(active.banks)){
+  if(Grouped||bank>1)return int(cudaErrorInvalidValue);
+ }else if(!(active.banks==2||active.banks==3)||active.capacity>(uint64_t(1)<<32)||bank>=active.banks){
+  return int(cudaErrorInvalidValue);
+ }
  if(!selected)return 0;
  MgbfsBoundedIncomingAction<T,Packed> in{{elements,uint32_t(bound),q,1,rank,world,shard,shards,local,remote,lm,rm,lc,rc,nullptr},visible};
  uint32_t blocks=(selected+255)/256;if(blocks>65535)blocks=65535;

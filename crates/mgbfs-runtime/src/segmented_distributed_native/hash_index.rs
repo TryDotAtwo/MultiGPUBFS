@@ -214,8 +214,10 @@ impl SegmentedDistributedBfs {
         }
         let moved = replacements.len() as u64;
         for (index, replacement) in replacements {
+            self.hash_snapshot_migrated_device_bytes += replacement.storage.bytes as u64;
             item.snapshots[index] = replacement;
         }
+        self.hash_snapshot_device_migrations += moved;
         Ok(Some(moved))
     }
 

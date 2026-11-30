@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .memory_admission import TraversalMemory, bounded_hash_available
+from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
 
 
@@ -21,6 +22,10 @@ class RegistryRecipe:
     evidence: dict
     preset: str
     admission: dict
+
+
+class RegistryAdmissionRefused(RuntimeError):
+    pass
 
 
 def registry_source(source, sha256, env):
@@ -204,14 +209,62 @@ def _compatible_recipe(profile, env, capabilities, packet_address):
     return TraversalMemory(backend, strategy, "LIVE_ADMITTED_REGISTRY_PROFILE", options), settings
 
 
-def _live_admit(graph, preset, native, env, capabilities, inventory, memory, settings, profile):
+def _registry_pressure(inventory, profile):
+    ranks = profile["rank_geometry"]
+    return len(inventory) != len(ranks) or any(
+        rank["free_bytes_at_admission"] is not None
+        and current["free_bytes"] < rank["free_bytes_at_admission"]
+        for current, rank in zip(inventory, ranks)
+    )
+
+
+def _validate_live_recipe(admission, profile, *, freeze_owner_cuts):
+    plan = admission["plan"]
+    defaults = {"compact_transport": False, "compact_route_lookahead": False,
+                "compact_packet_slots": 1, "compact_receive_slots": 1}
+    if (any(plan.get(key, defaults.get(key)) != profile[key] for key in
+            ("shards", "batch", "history_layers", "state_bytes", *defaults))
+            or plan["queue_capacity"] < profile["queue_capacity"]):
+        return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+    cuts = profile["owner_cuts"]
+    if cuts is None or admission.get("owner_cuts") == cuts:
+        return admission, None
+    ranks = profile["rank_geometry"]
+    live = admission.get("rank_plans", [])
+    if (not freeze_owner_cuts or len(live) != len(ranks)
+            or any(rank["free_bytes_at_admission"] is None or rank["additional_reserve_bytes"] is None
+                   or rank["capacity"] < peak or current.get("capacity", 0) < rank["capacity"]
+                   for rank, current, peak in zip(ranks, live, profile["peak_resident_rows_by_rank"]))):
+        return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+    # The native planner weights hash owners by admitted rank capacity.
+    # Accept the historical weights only within every rank's live capacity.
+    total = sum(rank["capacity"] for rank in ranks)
+    cumulative, qualified_cuts = 0, [0]
+    for rank in ranks:
+        cumulative += rank["capacity"]
+        qualified_cuts.append(((cumulative << 32) + total - 1) // total)
+    if cuts != qualified_cuts:
+        return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+    return dict(admission, owner_cuts=cuts), None
+
+
+def registry_launch_admission(admission, recipe):
+    if _registry_pressure(admission["inventory"], recipe.evidence):
+        raise RegistryAdmissionRefused("RECIPE_VRAM_PRESSURE")
+    accepted, refusal = _validate_live_recipe(admission, recipe.evidence, freeze_owner_cuts=True)
+    if refusal is not None:
+        raise RegistryAdmissionRefused(refusal)
+    return accepted
+
+
+def _live_admit(graph, preset, native, env, capabilities, inventory, memory, settings, profile, *,
+                freeze_owner_cuts=True):
     from .distributed_launch import _match_resident_reserve
     from .launch import _apply_memory_preset
 
     if any(rank.get("capacity_limit_per_rank") is not None for rank in profile["rank_geometry"]):
         return None, "EXPLICIT_CAPACITY_RECIPE"
-    minimum = [rank.get("free_bytes_at_admission") for rank in profile["rank_geometry"]]
-    if any(floor is not None and now["free_bytes"] < floor for now, floor in zip(inventory, minimum)):
+    if _registry_pressure(inventory, profile):
         return None, "RECIPE_VRAM_PRESSURE"
     planning = _apply_memory_preset(dict(env, **settings), memory.backend,
                                     "max_capacity" if preset == "maxmemory" else "balanced")
@@ -237,16 +290,7 @@ def _live_admit(graph, preset, native, env, capabilities, inventory, memory, set
                        env=planning, resident=False, capture_output=True, text=True)
     if result.returncode:
         return None, "RECIPE_REJECTED_BY_LIVE_ADMISSION"
-    admission = json.loads(result.stdout)
-    plan = admission["plan"]
-    defaults = {"compact_transport": False, "compact_route_lookahead": False,
-                "compact_packet_slots": 1, "compact_receive_slots": 1}
-    if (any(plan.get(key, defaults.get(key)) != profile[key] for key in
-            ("shards", "batch", "history_layers", "state_bytes", *defaults))
-            or plan["queue_capacity"] < profile["queue_capacity"]
-            or profile["owner_cuts"] is not None and admission.get("owner_cuts") != profile["owner_cuts"]):
-        return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
-    return admission, None
+    return _validate_live_recipe(json.loads(result.stdout), profile, freeze_owner_cuts=freeze_owner_cuts)
 
 
 def registry_run_receipt(status, expected, report):
@@ -397,14 +441,15 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     return None
                 memory, settings = candidate
                 admission, refusal = _live_admit(graph, recipe_preset, native, env, capabilities, inventory(),
-                                                 memory, settings, profile)
+                                                 memory, settings, profile,
+                                                 freeze_owner_cuts=rank_metadata is None)
                 if refusal is not None:
                     status = {"status": refusal}
                     return None
                 return RegistryRecipe(memory, settings, profile, recipe_preset, admission)
 
             # This is also the recipe a balanced request would launch for the
-            # same matching context. Rejected arms cannot anchor the 4x bound.
+            # same matching context. Rejected arms cannot anchor the slowdown bound.
             for index, item in enumerate(candidates[:remaining_probes]):
                 recipe = admit(item)
                 if recipe is not None:
@@ -426,7 +471,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                      and candidate[0]["capacity_verification"] == "LOWER_PHYSICAL_PEAK"
                      and candidate[2]["pressure_namespace"] == baseline_pressure
                      and (candidate is baseline or max(candidate[2]["peak_vram_bytes_by_rank"]) < peak)
-                     and candidate[2]["bfs_seconds"] <= 4 * fastest),
+                     and candidate[2]["bfs_seconds"] <= fastest * maxmemory_slowdown_limit(
+                         peak, max(candidate[2]["peak_vram_bytes_by_rank"]),
+                     )),
                     key=lambda candidate: (max(candidate[2]["peak_vram_bytes_by_rank"]), candidate[2]["bfs_seconds"]),
                 )
                 status = {"status": "NO_COMPATIBLE_PROFILE"}
@@ -457,6 +504,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     nccl = identity.get(_NCCL_RUNTIME)
                     if not nccl or any(source["runtime"].get(_NCCL_RUNTIME) != nccl for source in (baseline[0], entry)):
                         historical_network = None
+                selected_peak = max(recipe.evidence["peak_vram_bytes_by_rank"])
                 status["capacity_comparison"] = {
                     "baseline_evidence_sha256": baseline[0]["evidence_sha256"],
                     "baseline_arm": baseline[1],
@@ -465,6 +513,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "selected_memory_backend": recipe.evidence["memory_backend"],
                     "selected_bfs_seconds": recipe.evidence["bfs_seconds"],
                     "pressure_namespace": baseline_pressure,
+                    "baseline_peak_vram_bytes": peak,
+                    "selected_peak_vram_bytes": selected_peak,
+                    "slowdown_limit": maxmemory_slowdown_limit(peak, selected_peak),
                 }
                 status["historical_network_by_rank"] = historical_network
             profile_timeout(5)

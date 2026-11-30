@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import runpy
+import secrets
 import socket
 import subprocess
 import sys
@@ -28,11 +29,106 @@ def _local_cuda_device(local_rank, env):
     return 0 if visible is not None and len(visible.split(",")) == 1 else local_rank
 
 
-def _path_native_runtime(job):
+def _same_dense_storage(balanced, capacity):
+    # The Dense ABI fixes two frontier banks. These preset defaults can affect
+    # sizing but leave the rank domain, representation, owner and transport intact.
+    sizing = {"MGBFS_MEMORY_PRESET", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_OWNER_LANES",
+              "MGBFS_SEGMENT_QUEUE_CAP", "_MGBFS_PRESET_IMPLICIT_LANES",
+              "_MGBFS_PRESET_IMPLICIT_QUEUE", "_MGBFS_PRESET_IMPLICIT_LAYOUT"}
+    return all(balanced.get(key) == capacity.get(key) for key in balanced.keys() | capacity.keys() if key not in sizing)
+
+
+def _admit_balanced_dense(graph, native, env, inventory, scratch):
+    from .distributed_launch import _execution_graph_plan
+    from .process_control import ProfileBudgetExpired, profile_budget
+    from .shard_policy import choose_segmented_shards
+
+    with tempfile.TemporaryDirectory(prefix="execution-dense-admit-", dir=scratch) as temp:
+        directory = Path(temp)
+        definition = directory / "graph.json"
+        definition.write_text(graph.to_json(), encoding="utf-8")
+        try:
+            with profile_budget(time.monotonic() + 1):
+                baseline = _execution_graph_plan(native, env, definition, directory, inventory, 1)
+                if baseline is None:
+                    return None
+                shards = choose_segmented_shards(graph, baseline, bitmap=True, env=env,
+                                                 target_rows=int(env["MGBFS_SEGMENT_MAX_ROWS"]))["target_shards"]
+                while shards > 1:
+                    plan = _execution_graph_plan(native, env, definition, directory, inventory, shards)
+                    if plan is not None:
+                        return plan
+                    shards //= 2
+                return baseline
+        except ProfileBudgetExpired:
+            return None
+
+
+def _orbit_rank_devices(local_device, env, deadline):
+    from .native_assets import AssetError, run_hardware_probe
+    from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
+
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        with profile_budget(deadline):
+            hardware = run_hardware_probe(timeout=profile_timeout(1.25), env=env)
+        devices = {}
+        for row in hardware["devices"]:
+            pci = row["pci_bus_id"]
+            if pci is not None:
+                domain, address = pci.lower().split(":", 1)
+                devices[row["logical_id"]] = f"{int(domain, 16):08x}:{address}"
+        return {"boot": boot, "pci": devices[local_device], "visible": devices} if boot else None
+    except (AssetError, ProfileBudgetExpired, KeyError, OSError, TypeError, ValueError):
+        return None
+
+
+def _same_host_orbit_devices(peers):
+    if any(peer is None for peer in peers):
+        return None, "ORBIT_PHYSICAL_GPU_IDENTITY_UNAVAILABLE"
+    if len({peer["boot"] for peer in peers}) != 1:
+        return None, "ORBIT_MULTI_NODE_TRANSPORT_UNAVAILABLE"
+    visible = peers[0]["visible"]
+    local = {pci: int(device) for device, pci in visible.items()}
+    assigned = [peer["pci"] for peer in peers]
+    if len(local) != len(visible) or len(set(assigned)) != len(assigned) or not set(assigned) <= local.keys():
+        return None, "ORBIT_COORDINATOR_CANNOT_ADDRESS_EACH_ASSIGNED_GPU"
+    return tuple(local[pci] for pci in assigned), None
+
+
+def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orbit, devices, scratch, deadline,
+                                    *, dihedral_v2=False):
+    from ._topspin import FrontierUnavailable, admit_frontier
+    from .distributed_launch import preflight_execution_candidates
+    from .process_control import ProfileBudgetExpired
+
+    excluded = {}
+    if orbit is not None and devices:
+        try:
+            orbit = admit_frontier(graph, native, env, devices, orbit, inventory, deadline=deadline,
+                                   v2_available=dihedral_v2)
+        except (FrontierUnavailable, ProfileBudgetExpired, subprocess.TimeoutExpired) as error:
+            excluded["dihedral_dense"] = {
+                "status": "NATIVE_ADMISSION_REFUSED" if isinstance(error, FrontierUnavailable)
+                else "ADMISSION_UNVERIFIED",
+                "reason": str(error),
+            }
+            orbit = None
+    else:
+        orbit = None
+    prepare = {name: (lambda arm_env=arm_env: arm_env) for name, arm_env in arm_envs.items()}
+    admitted, generic_exclusions = preflight_execution_candidates(
+        graph, native, prepare, inventory, deadline, scratch=scratch,
+    )
+    excluded.update(generic_exclusions)
+    return {"generic": admitted, "orbit": orbit, "excluded": excluded}
+
+
+def _path_native_runtime(job, device):
     from .launch import _PACKET_ADDR, _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
     from .native_distribution import native_runtime
 
-    native, env = native_runtime(job["executable"])
+    native, env = native_runtime(job["executable"], devices=(device,))
     address = job.get("compact_path_packet_address")
     modes = (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW)
     if address is not None or any(mode in env for mode in modes):
@@ -105,11 +201,11 @@ class Cluster:
     def _worker(self, native, env, device):
         from .autotune import _stat_identity
         from .generic_session import Worker
+        from .native_assets import DRIVER_ENV_KEYS
 
         family = env.get("MGBFS_EXPERIMENTAL_SEGMENTED24") == "1"
         startup = tuple(env.get(key) for key in (
-            "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "CUDA_MODULE_LOADING", "CUDA_DISABLE_PTX_JIT",
-            "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "MGBFS_CUDART_LIBRARY", "MGBFS_CUDA_LIB_DIR",
+            *DRIVER_ENV_KEYS, "CUDA_MODULE_LOADING", "CUDA_MODULE_DATA_LOADING", "MGBFS_CUDART_LIBRARY", "MGBFS_CUDA_LIB_DIR",
         ))
         transport = tuple(sorted((key, value) for key, value in env.items() if key.startswith("NCCL_")))
         settings = native, _stat_identity(native), device, startup, transport, family
@@ -178,10 +274,11 @@ class Cluster:
             _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
             _require_memory_backend, run_graph,
         )
-        from .memory_admission import resolve_traversal_memory
+        from .memory_admission import (BITMAP_OWNER_LAYOUT_ENV, automatic_dense, explicit_frontier_environment,
+                                       resolve_traversal_memory)
         from .native_distribution import native_runtime
 
-        native, env = native_runtime(job["executable"])
+        native, env = native_runtime(job["executable"], devices=(self._local_device(),))
         if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
             env = dict(env)
             env.pop(_PATH_SEGMENTED_NEAREST, None)
@@ -199,7 +296,8 @@ class Cluster:
         packet_slots = manual.pop("packet_slots", None)
         policy_keys = (
             "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
-            "MGBFS_SEGMENT_EXACT_EXCHANGE",
+            "MGBFS_BITMAP_FRONTIER",
+            "MGBFS_SEGMENT_EXACT_EXCHANGE", *BITMAP_OWNER_LAYOUT_ENV,
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
         if transport != "exact":
@@ -208,8 +306,16 @@ class Cluster:
             if packet_slots is None:
                 policy_env.update((key, env[key]) for key in (_PACKET_RING, _PACKET_RX) if key in env)
         policy_env["bounded_hash"] = env.get("MGBFS_SEGMENT_HASH_SERIES") != "0"
+        policy_env["explicit_frontier_policy"] = explicit_frontier_environment(env)
         if manual.get("bitmap_pack4") is not None:
             policy_env.pop("MGBFS_SEGMENT_PACK4", None)
+        if manual.get("bitmap_frontier") is not None:
+            policy_env.pop("MGBFS_BITMAP_FRONTIER", None)
+        if manual.get("bitmap_owner_layout") not in (None, "auto"):
+            for key in BITMAP_OWNER_LAYOUT_ENV:
+                policy_env.pop(key, None)
+        elif manual.get("bitmap_owner_page") is not None:
+            policy_env.pop(BITMAP_OWNER_LAYOUT_ENV[0], None)
         if manual.get("resident_alphabet8") is not None:
             policy_env.pop("MGBFS_SEGMENT_RESIDENT_ALPHABET8", None)
         if transport is not None:
@@ -218,12 +324,22 @@ class Cluster:
             policy_env["packet_bind_configured"] = _PACKET_BIND in env
         strategies = capabilities.get("segmented_strategies_v1")
         artifacts = _native_artifact_hashes(native, env) if world > 1 else None
+        from ._topspin import dihedral_request
+
+        automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
+                               and not policy_env["explicit_frontier_policy"])
+        orbit = dihedral_request(graph, job["max_seconds"]) if automatic_execution else None
+        selection_deadline = time.monotonic() + 5 if orbit is not None else None
+        orbit_identity = None
+        if orbit is not None and job.get("state_archive_id") is None:
+            orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
         self.store.put(prefix + f"preflight/{rank}", {
             "features": [key for key, value in capabilities.items() if value is True],
             "strategies": [key for key, value in strategies.items() if value is True]
             if isinstance(strategies, dict) else [],
             "env": policy_env,
             "artifacts": artifacts,
+            "orbit_identity": orbit_identity,
         })
         registry = job.get("profile_registry")
         active_catalog = None
@@ -238,6 +354,15 @@ class Cluster:
                 "strategies": sorted(set.intersection(*(set(peer["strategies"]) for peer in peers))),
                 "features": features, "env_agrees": all(peer["env"] == policy_env for peer in peers),
             }
+            if orbit is not None:
+                if job.get("state_archive_id") is not None:
+                    agreement["orbit_excluded"] = "UNSUPPORTED_ARCHIVE"
+                else:
+                    orbit_devices, orbit_reason = _same_host_orbit_devices([peer["orbit_identity"] for peer in peers])
+                    if orbit_devices is not None:
+                        agreement["orbit_devices"] = orbit_devices
+                    else:
+                        agreement["orbit_excluded"] = orbit_reason
             if (registry is not None and registry["source"] is None and agreement["env_agrees"]
                     and "segmented_network_agreement_v1" in features):
                 from .profile_selection import load_activated_catalog
@@ -251,6 +376,9 @@ class Cluster:
         capabilities = dict.fromkeys(preflight["features"], True)
         capabilities["segmented_strategies_v1"] = dict.fromkeys(preflight["strategies"], True)
         network = capabilities.get("segmented_network_agreement_v1") is True
+        save_all_states = job.get("state_archive_id") is not None
+        if save_all_states and (capabilities.get("graph_save_all_states_v1") is not True or not network):
+            raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")
         preset = job["preset"]
         autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
         if transport is not None and not network:
@@ -260,18 +388,17 @@ class Cluster:
 
         inventory = None
 
-        def load_inventory():
+        def load_inventory(refresh=False):
             nonlocal inventory
-            if inventory is not None:
+            if inventory is not None and not refresh:
                 return inventory
+            label = prefix + ("post-pilot-inventory" if refresh else "inventory")
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = self.inventory(native, inventory_env, self._local_device())
-            self.store.put(prefix + f"inventory/{rank}", local)
+            self.store.put(label + f"/{rank}", local)
             if rank == 0:
-                self.store.put(prefix + "inventory", [
-                    self.store.get(prefix + f"inventory/{peer}") for peer in range(world)
-                ])
-            inventory = self.store.get(prefix + "inventory")
+                self.store.put(label, [self.store.get(label + f"/{peer}") for peer in range(world)])
+            inventory = self.store.get(label)
             return inventory
 
         recipe = profile_status = expected = profile_deadline = None
@@ -327,21 +454,189 @@ class Cluster:
                     recipe = RegistryRecipe(TraversalMemory(**payload["memory"]), payload["settings"],
                                             payload["geometry"], payload["preset"], payload["admission"])
         launch_preset = preset
-        if recipe is None:
-            memory = resolve_traversal_memory(
-                graph, preset, capabilities if network else {}, env, manual, load_inventory,
+        execution = execution_admission = None
+
+        def resolve(arm_preset):
+            return resolve_traversal_memory(
+                graph, arm_preset, capabilities if network else {}, env, manual, load_inventory,
                 default_backend="segmented24" if network else "legacy",
             )
+
+        packet_address = self._packet_address if self.placement.packet_port is not None else None
+
+        def launch_settings(memory, arm_preset, tuning, launch_env):
+            options = dict(memory.launch_options)
+            arm_transport = options.pop("transport", transport)
+            if network:
+                launch_env = _traversal_exchange_env(
+                    launch_env, capabilities, world, arm_transport, arm_preset, tuning, packet_address,
+                    packet_slots=packet_slots, external=True,
+                )
+            return dict(device=self._local_device(), executable=native, backend="generic", memory_backend=memory.backend,
+                        memory_preset=arm_preset, segment_strategy=memory.strategy, _native_env=launch_env,
+                        autotune=tuning, max_seconds=job["max_seconds"], **options)
+
+        excluded = {}
+        if preflight.get("orbit_excluded"):
+            excluded["dihedral_dense"] = {"status": preflight["orbit_excluded"]}
+        orbit_devices = tuple(preflight.get("orbit_devices", ()))
+
+        if recipe is None:
+            baseline = memory = resolve(preset)
+            dispatch_auto = (autotune and network and not manual and transport is None and packet_slots is None
+                             and not policy_env["explicit_frontier_policy"])
+            if dispatch_auto:
+                dense_status = {}
+                candidate, geometry = automatic_dense(
+                    graph, capabilities, policy_env, manual, load_inventory,
+                    compact_allowed=packet_address is not None, certified_only=job["tune"] != "auto",
+                    diagnostics=dense_status,
+                )
+                if candidate is None and dense_status:
+                    excluded["ranked_dense"] = dense_status
+                if geometry is not None and geometry[1]:
+                    memory = candidate
+                enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
+                portfolio = world > 1 and job["tune"] == "auto" and (
+                    enough_time or candidate is not None or bool(orbit_devices)
+                )
+                if portfolio:
+                    from .distributed_launch import _cold_profile_inventory, profile_external_execution, readmit_external_execution
+                    from .execution_selection import prefer_admitted_orbit
+
+                    cold_inventory = _cold_profile_inventory(load_inventory())
+                    portfolio = cold_inventory is not None or candidate is not None or bool(orbit_devices)
+                if portfolio:
+
+                    # The preset arms use the same graph, ranks and full assignment.
+                    # Dense may also challenge the baseline on a bounded sampled prefix.
+                    deadline = min(bound for bound in (profile_deadline, selection_deadline, time.monotonic() + 5)
+                                   if bound is not None)
+                    ordinary = {arm: baseline if arm == preset else resolve(arm) for arm in ("balanced", "maxmemory")}
+                    certified = candidate if geometry is not None and geometry[1] else None
+                    configs = {
+                        "balanced_default": (certified or ordinary["balanced"], "balanced"),
+                        "capacity_default": (certified or ordinary["maxmemory"], "maxmemory"),
+                    }
+                    fallback = "balanced_default" if preset == "balanced" else "capacity_default"
+                    dense_domains = {}
+                    if candidate is not None and not geometry[1]:
+                        configs["ranked_dense"] = (candidate, "balanced")
+                        dense_domains["ranked_dense"] = geometry[0]
+                    elif certified is not None and ordinary["maxmemory"].launch_options.get("bitmap_pack4"):
+                        configs["ranked_pack4_queue"] = (ordinary["maxmemory"], "maxmemory")
+                    arm_envs = {
+                        key: run_graph(graph, None, _prepare_external_env=True,
+                                       **launch_settings(storage, arm_preset, False, env))
+                        for key, (storage, arm_preset) in configs.items()
+                    }
+                    if orbit_devices or "ranked_dense" in configs:
+                        if rank == 0:
+                            self.store.put(prefix + "execution-admission", _preflight_execution_candidates(
+                                graph, native, env, arm_envs, inventory, orbit, orbit_devices,
+                                self.scratch, deadline, dihedral_v2=capabilities.get("dihedral_frontier_v2") is True,
+                            ))
+                        admission = self.store.get(prefix + "execution-admission")
+                        excluded.update(admission["excluded"])
+                        orbit = admission["orbit"]
+                        admitted = admission["generic"]
+                    else:
+                        orbit = None
+                        admitted = dict.fromkeys(arm_envs, True)
+
+                    candidates = [key for key in configs if admitted.get(key)]
+                    if orbit is not None:
+                        candidates.append("dihedral_dense")
+                    safe_fallback = admitted.get(fallback) is False and bool(candidates)
+                    if safe_fallback:
+                        fallback = candidates[0]
+                    if len(candidates) > 3:
+                        # Keep the balanced timing reference and both alternate representations.
+                        unmeasured = "ranked_pack4_queue" if "ranked_pack4_queue" in candidates else "capacity_default"
+                        candidates.remove(unmeasured)
+                        excluded[unmeasured] = {"status": "ADMITTED_OUTSIDE_PILOT_LIMIT"}
+                    if orbit is not None:
+                        from ._topspin import traverse as orbit_traverse
+                        from .gpu_memory import sample_local_peak
+
+                        def local_probe(key, target, depth, end):
+                            with sample_local_peak(orbit_devices, env) as measured:
+                                report = orbit_traverse(
+                                    graph, target, native, env, orbit_devices,
+                                    dict(orbit, max_seconds=None, pilot_layers=depth + 1), pilot_deadline=end,
+                                )
+                            if measured.get("samples", 0) >= 3 and not measured.get("error"):
+                                report.update(
+                                    physical_devices_by_rank=[f"{socket.gethostname()}:{pci}"
+                                                              for pci in measured["pci_bus_ids_by_rank"]],
+                                    physical_peak_scope=measured["scope"],
+                                    physical_peak_bytes_by_rank=measured["peak_bytes_by_rank"],
+                                    physical_baseline_bytes_by_rank=measured["baseline_bytes_by_rank"],
+                                )
+                            return report
+                    else:
+                        local_probe = None
+                    if len(candidates) > 1 and enough_time and cold_inventory is not None:
+                        choice = profile_external_execution(
+                            graph, native, arm_envs, preset, fallback, inventory, self, deadline,
+                            dense_domains=dense_domains, candidates=candidates, excluded=excluded,
+                            admitted_fallback=safe_fallback, local_probe=local_probe,
+                        )
+                    else:
+                        choice = {"selected": fallback, "evidence": {
+                            "status": "ADMISSION_ONLY_UNVERIFIED" if safe_fallback else "INCONCLUSIVE",
+                            "selected": fallback, "candidates": candidates, "excluded": excluded, "attempts": [],
+                        }}
+                        if safe_fallback:
+                            choice["evidence"]["speed_status"] = "UNVERIFIED"
+                        if len(candidates) > 1 and cold_inventory is None:
+                            choice["evidence"]["pilot_skip_reason"] = "COLD_INVENTORY_UNAVAILABLE"
+                    execution = choice["evidence"]
+                    selected = prefer_admitted_orbit(preset, execution, orbit, world)
+                    if selected == "dihedral_dense":
+                        report = self._dispatch_same_host_orbit(
+                            graph, output, native, env, orbit_devices, orbit, prefix, execution,
+                        )
+                        if report is not None:
+                            return report
+                        selected = "ranked_dense" if admitted.get("ranked_dense") else (
+                            "balanced_default" if preset == "balanced" else "capacity_default")
+                        execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
+                    geometry = choice.get("geometry") if selected == choice["selected"] else None
+                    dense_fallback = (enough_time and preset == "maxmemory" and selected == fallback and geometry is None
+                                      and certified is not None and _same_dense_storage(
+                                          arm_envs["balanced_default"], arm_envs["capacity_default"]))
+                    if geometry is not None or dense_fallback:
+                        # Candidate children have all retired before production admission.
+                        live = load_inventory(refresh=True)
+                        if rank == 0:
+                            if dense_fallback:
+                                selected_plan = _admit_balanced_dense(graph, native, arm_envs["balanced_default"],
+                                                                      live, self.scratch)
+                            else:
+                                selected_plan = readmit_external_execution(
+                                    graph, native, arm_envs[selected], live, self, geometry)
+                            self.store.put(prefix + "post-pilot-admission", selected_plan)
+                        execution_admission = self.store.get(prefix + "post-pilot-admission")
+                        if dense_fallback:
+                            if execution_admission is not None:
+                                selected = "balanced_default"
+                                execution.update(selected=selected, fallback_reason="CERTIFIED_DENSE_BALANCED_LIVE_ADMITTED")
+                            else:
+                                execution["fallback_reason"] = "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
+                        elif execution_admission is None:
+                            selected = fallback
+                            execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
+                    memory, launch_preset = configs[selected]
+                    # The execution portfolio owns this job's optional startup budget.
+                    autotune = False
+                    execution["launch_memory_preset"] = launch_preset
+                    execution["launch_memory_backend"] = memory.backend
+                    execution["launch_segment_strategy"] = memory.strategy
         else:
             memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
             env = dict(env, **recipe.settings)
             autotune = False
-        if network:
-            env = _traversal_exchange_env(
-                env, capabilities, world, transport, launch_preset, autotune,
-                self._packet_address if self.placement.packet_port is not None else None,
-                packet_slots=packet_slots, external=True,
-            )
         prepared = {}
         if world > 1 and network:
             if rank == 0 and profile_deadline is None and discovery is not None and job["tune"] == "auto":
@@ -350,16 +645,63 @@ class Cluster:
                 prepared["_external_inventory"] = inventory
             if recipe is not None:
                 prepared["_external_admission"] = {"plan": recipe.admission, "artifacts": artifacts}
+            elif execution_admission is not None:
+                prepared.update(_external_admission={"plan": execution_admission, "artifacts": artifacts},
+                                shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
             elif profile_deadline is not None and autotune:
                 prepared["_external_profile_deadline"] = profile_deadline
-        report = run_graph(graph, output, device=self._local_device(),
-                           executable=native, backend="generic", memory_backend=memory.backend,
-                           memory_preset=launch_preset, segment_strategy=memory.strategy, _native_env=env,
-                           autotune=autotune, max_seconds=job["max_seconds"], **memory.launch_options, **prepared)
+        settings = launch_settings(memory, launch_preset, autotune, env)
+        if save_all_states:
+            settings["save_all_states"] = True
+        if (job["tune"] == "auto" and recipe is None and execution is None
+                and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
+            settings.setdefault("bitmap_owner_layout", "auto")
+        report = run_graph(graph, output, **settings, **prepared)
+        if execution is None and excluded:
+            report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "excluded": excluded}
+        if execution is not None:
+            from .execution_selection import confirms_execution
+
+            execution["production_prefix_confirmed"] = confirms_execution(execution, report)
+            report["execution_selection"] = execution
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:
             report["cluster_profile_registry"] = registry_run_receipt(profile_status, expected, report)
+        return report
+
+    def _release_traversal_memory(self):
+        if self.worker is not None:
+            release = self.worker.submit("release-memory", [], {})
+            if release.wait(30):
+                raise RuntimeError("CLUSTER_RESIDENT_MEMORY_HANDOFF_FAILED")
+
+    def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution):
+        from ._topspin import FrontierUnavailable, traverse
+        from .execution_selection import confirms_execution
+
+        rank, world = self.placement.rank, self.placement.world
+        self._release_traversal_memory()
+        self.store.put(prefix + f"orbit-ready/{rank}", True)
+        label = prefix + "orbit-done"
+        if rank != 0:
+            state = self.store.await_value(label, stop_key="error")
+            if not state["complete"]:
+                execution["admission"] = state["reason"]
+                return None
+            return {}
+        for peer in range(world):
+            self.store.get(prefix + f"orbit-ready/{peer}")
+        try:
+            report = traverse(graph, output, native, env, devices, orbit)
+        except FrontierUnavailable as error:
+            self.store.put(label, {"complete": False, "reason": str(error)})
+            execution["admission"] = str(error)
+            return None
+        execution["production_prefix_confirmed"] = confirms_execution(execution, report)
+        report.update(execution_selection=execution, cluster_memory_backend=report["backend"],
+                      cluster_memory_selection_reason="EXACT_SAME_HOST_EXECUTION_SELECTION")
+        self.store.put(label, {"complete": True})
         return report
 
     def _run_external_nearest(self, job, graph, output):
@@ -372,7 +714,7 @@ class Cluster:
 
         started = perf_counter()
         self.close_path()
-        native, env = _path_native_runtime(job)
+        native, env = _path_native_runtime(job, self._local_device())
         capabilities = _require_memory_backend(native, env, "segmented24")
         options = job["options"]
         direction = options.get("direction", "forward")
@@ -422,7 +764,7 @@ class Cluster:
 
         started = perf_counter()
         self.close_path()
-        native, env = _path_native_runtime(job)
+        native, env = _path_native_runtime(job, self._local_device())
         options = job["options"]
         direction = options.get("direction", "forward")
         capabilities = _require_memory_backend(native, env, "segmented24")
@@ -512,11 +854,13 @@ class Cluster:
         if session._gpus not in (None, self.placement.world):
             raise ValueError(f"CLUSTER_GPU_COUNT_MISMATCH: allocated {self.placement.world}")
 
-    def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None):
+    def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
                "tune": "off" if native_options else session._tune, "max_seconds": max_seconds,
                "preset": preset, "native_options": native_options}
+        if save_all_states:
+            job["state_archive_id"] = secrets.token_hex(16)
         if not native_options:
             from .profile_selection import registry_source
 
@@ -565,7 +909,7 @@ class Cluster:
                 and graph.generator_count < 0x7fff_ffff and self.placement.world > 1
                 and self.placement.packet_port is not None):
             try:
-                native, env = native_runtime(executable)
+                native, env = native_runtime(executable, devices=(self._local_device(),))
                 capabilities = _require_memory_backend(native, env, "segmented24")
             except (OSError, RuntimeError):
                 pass
@@ -581,7 +925,7 @@ class Cluster:
                 mode_name = "SEGMENTED_WINDOW" if segmented_window else "SEGMENTED_NEAREST" if segmented_nearest else "COMPACT"
                 raise RuntimeError(f"NATIVE_PATH_{mode_name}_UNAVAILABLE_FOR_QUERY")
             if capabilities is None:
-                native, env = native_runtime(executable)
+                native, env = native_runtime(executable, devices=(self._local_device(),))
                 capabilities = _require_memory_backend(native, env, "segmented24")
             compact_address = env.get(_PACKET_ADDR)
             if compact_address is None and self.placement.packet_port is not None:
@@ -608,7 +952,7 @@ class Cluster:
                     capability = "graph_path_nearest_distributed_v1"
                 try:
                     if capabilities is None:
-                        native, env = native_runtime(executable)
+                        native, env = native_runtime(executable, devices=(self._local_device(),))
                         capabilities = _require_memory_backend(native, env, "segmented24")
                     use_native = capabilities.get(capability) is True
                 except (OSError, RuntimeError):
@@ -684,8 +1028,18 @@ class Cluster:
             if job is None:
                 self._acknowledge(key)
                 return
-            with tempfile.TemporaryDirectory(prefix="job-", dir=self.scratch) as temporary:
-                self._run(job, Path(temporary) / "result")
+            archive_id = job.get("state_archive_id")
+            if archive_id is not None:
+                from .artifact_paths import artifact_path
+
+                if (not isinstance(archive_id, str) or len(archive_id) != 32 or not archive_id.isascii()
+                        or any(character not in "0123456789abcdef" for character in archive_id)):
+                    raise RuntimeError("CLUSTER_STATE_ARCHIVE_IDENTITY_INVALID")
+                folder = artifact_path("state-archives") / archive_id / f"worker-{self.placement.rank}"
+                self._run(job, folder)
+            else:
+                with tempfile.TemporaryDirectory(prefix="job-", dir=self.scratch) as temporary:
+                    self._run(job, Path(temporary) / "result")
             self._acknowledge(key)
 
     def stop(self):

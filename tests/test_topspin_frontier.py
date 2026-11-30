@@ -1,0 +1,253 @@
+from itertools import permutations
+from types import SimpleNamespace
+
+import pytest
+
+from multigpubfs import GraphDefinition, _topspin
+
+
+def definition(n, k):
+    labels = list(range(n))
+    return GraphDefinition.permutation(
+        [labels[-1:] + labels[:-1], labels[:k][::-1] + labels[k:], labels[1:] + labels[:1]], labels)
+
+
+@pytest.mark.parametrize("n,k,layout,domain", [
+    (1, 1, "cyclic", 1), (2, 2, "cyclic", 2), (5, 5, "dihedral", 10),
+    (6, 3, "alternating_parity", 72), (7, 3, "permutations", 5040),
+    (9, 4, "even_permutations", 181440), (13, 2, "permutations", 6227020800),
+    (16, 5, "alternating_parity", 3251404800),
+])
+def test_exact_rank_domain(n, k, layout, domain):
+    request = _topspin.prepare(definition(n, k), None, {"topspin_frontier": "dense"})
+    assert (request["k"], request["rank_layout"], request["rank_domain"]) == (k, layout, domain)
+    state = _topspin._decode_ids([domain - 1], 1, list(range(n)), layout, domain)[0]
+    assert sorted(state) == list(range(n))
+    assert state[-1] == 0
+
+
+def test_parity_partition_is_injective_and_closed_under_each_move():
+    n, k = 8, 5
+    request = _topspin.prepare(definition(n, k), None, {"topspin_frontier": "ring"})
+    size = request["rank_domain"]
+    actual = set(map(tuple, _topspin._decode_ids(list(range(size)), size, list(range(n)),
+                                                request["rank_layout"], size)))
+    assert len(actual) == size
+    expected = {perm for perm in permutations(range(n))
+                if all((pos + token) % 2 == perm[0] % 2 for pos, token in enumerate(perm))}
+    assert actual == expected
+    for state in actual:
+        assert state[1:] + state[:1] in actual
+        assert state[-1:] + state[:-1] in actual
+        assert state[:k][::-1] + state[k:] in actual
+
+
+def test_oversized_factorial_bitmap_rejected_explicitly():
+    with pytest.raises(ValueError, match="TOPSPIN_FRONTIER_RANK_DOMAIN_TOO_LARGE"):
+        _topspin.prepare(definition(14, 4), None, {"topspin_frontier": "dense"})
+
+
+@pytest.mark.parametrize("n,domain", [(14, 12_700_800), (18, 65_840_947_200)])
+@pytest.mark.parametrize("arena", ("three-plane", "two-bit"))
+def test_explicit_parity_arena_rank_domain(n, domain, arena):
+    request = _topspin.prepare(definition(n, 9), None, {
+        "topspin_frontier": "dense", "topspin_arena": arena})
+    assert request["rank_layout"] == "alternating_even"
+    assert request["rank_domain"] == domain
+    assert request["arena"] == arena
+    assert _topspin._decode_ids([0], 1, list(range(n)), "alternating_even", domain) == [list(range(n))]
+    state = _topspin._decode_ids([domain - 1], 1, list(range(n)), "alternating_even", domain)[0]
+    assert sorted(state) == list(range(n))
+    assert state[-1] == 0
+
+
+def test_arena_remains_explicit():
+    old = _topspin.prepare(definition(14, 9), None, {"topspin_frontier": "dense"})
+    assert old["rank_layout"] == "alternating_parity"
+    assert "arena" not in old
+    with pytest.raises(ValueError, match="TOPSPIN_FRONTIER_UNSUPPORTED_GRAPH"):
+        _topspin.prepare(definition(18, 9), None, {"topspin_frontier": "dense"})
+
+
+@pytest.mark.parametrize("mode,arena,n,k,error", [
+    ("dense", True, 14, 9, "INVALID_TOPSPIN_ARENA"),
+    ("dense", "compact", 18, 9, "INVALID_TOPSPIN_ARENA"),
+    ("ring", "two-bit", 18, 9, "TOPSPIN_ARENA_REQUIRES_DENSE_FRONTIER"),
+    ("dense", "two-bit", 14, 5, "TOPSPIN_ARENA_UNSUPPORTED_GRAPH"),
+])
+def test_invalid_arena_requests(mode, arena, n, k, error):
+    with pytest.raises(ValueError, match=error):
+        _topspin.prepare(definition(n, k), None, {"topspin_frontier": mode, "topspin_arena": arena})
+
+
+@pytest.mark.parametrize("older_library", [
+    SimpleNamespace(mgbfs_topspin_traverse_v1=lambda *args: pytest.fail("v1 called")),
+    SimpleNamespace(mgbfs_topspin_traverse_v2=lambda *args: pytest.fail("older v2 called")),
+    SimpleNamespace(mgbfs_topspin_traverse_v2=lambda *args: pytest.fail("unsupported arena dispatched"),
+                    mgbfs_topspin_arena_modes_v1=lambda: 4),
+])
+def test_explicit_arena_refuses_older_cuda_library(monkeypatch, older_library):
+    monkeypatch.setattr(_topspin.ct, "CDLL", lambda _: older_library)
+    request = _topspin.prepare(definition(14, 9), None, {
+        "topspin_frontier": "dense", "topspin_arena": "two-bit"})
+    with pytest.raises(RuntimeError, match="TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE"):
+        _topspin._native_call(dict(request, library="old-cuda"))
+
+
+def test_session_forwards_explicit_arena(monkeypatch, tmp_path):
+    from multigpubfs.api import BfsSession
+
+    def select(self, graph, preset, output, seconds, options):
+        return _topspin.prepare(graph, seconds, options)
+
+    monkeypatch.setattr(BfsSession, "_traverse_topspin", select)
+    session = BfsSession(devices=(0, 1), tune="off", output_root=tmp_path)
+    request = session.bfs(definition(18, 9), native_options={
+        "topspin_frontier": "dense", "topspin_arena": "two-bit"})
+    assert request["arena"] == "two-bit"
+    assert request["rank_domain"] == 65_840_947_200
+
+
+@pytest.mark.parametrize("n,k,options,layers", [
+    (13, 11, {"topspin_frontier": "ring"}, [1, 3]),
+    (14, 9, {"topspin_frontier": "dense", "topspin_arena": "two-bit"}, [1, 3, 10]),
+])
+def test_rejects_invalid_complete_orbit(monkeypatch, tmp_path, n, k, options, layers):
+    from multigpubfs import autotune
+
+    monkeypatch.setattr(autotune, "_dependency_identity", lambda *_: {
+        "resolved_dependencies": [("libmgbfs_cuda.so", "old-cuda")],
+    })
+    monkeypatch.setattr(_topspin, "_invoke", lambda *_: {
+        "status": 0, "layers": layers, "states": sum(layers),
+    })
+    graph = definition(n, k)
+    output = tmp_path / "traversal"
+    with pytest.raises(RuntimeError, match="TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT"):
+        _topspin.traverse(graph, output, None, {}, (0, 1), _topspin.prepare(graph, None, options))
+    assert not output.exists()
+
+
+def test_automatic_rotation_recognizes_relabeling_and_fixed_coordinates():
+    n = 9
+    placement = (8, 3, 11, 0, 4, 7, 5, 9, 1)
+    reference = definition(n, 4)
+    start = [-111] * 12
+    for label, coordinate in enumerate(placement):
+        start[coordinate] = -(3 * label + 2)
+    generators = []
+    for move in reference.action["generators"]:
+        lifted = list(range(len(start)))
+        for index, coordinate in enumerate(placement):
+            lifted[coordinate] = placement[move[index]]
+        generators.append(lifted)
+    graph = GraphDefinition.permutation([generators[2], generators[1], generators[0], generators[2]], start)
+    request, = _topspin.automatic_requests(graph, None, {})
+    assert (request["n"], request["k"], request["rank_domain"]) == (9, 4, 181440)
+    assert set(request["coordinates"]) == set(placement)
+    missing_inverse = GraphDefinition.permutation(generators[1:], start)
+    assert not _topspin.automatic_requests(missing_inverse, None, {})
+    assert not _topspin.automatic_requests(graph, None, {"MGBFS_BITMAP_FRONTIER": "queue"})
+
+
+def test_general_rotation_certificate_requires_exact_supported_actions():
+    n = 10
+    cycle = [*range(1, n), 0]
+    jump = [*range(3, n), *range(3)]
+    change = list(range(n))
+    change[1], change[4] = change[4], change[1]
+    graph = GraphDefinition.permutation([change, jump, cycle, change], list(range(n)))
+    assert not _topspin.automatic_requests(graph, None, {})
+    request = _topspin.prepare(graph, None, {"topspin_frontier": "dense"})
+    assert (request["rotation_shifts"], request["rank_domain"], request["rotation_full_domain"]) == (
+        2, 3_628_800, True,
+    )
+    for original in (cycle, jump, change):
+        positions = request["coordinates"]
+        assert tuple(positions.index(original[position]) for position in positions) in request["rotation_moves"]
+    change[1], change[4] = change[4], change[1]
+    change[1], change[5] = change[5], change[1]
+    uncaught_orbit = GraphDefinition.permutation([cycle, jump, change], list(range(n)))
+    assert not _topspin.automatic_requests(uncaught_orbit, None, {})
+    assert not _topspin.prepare(uncaught_orbit, None, {"topspin_frontier": "dense"})["rotation_full_domain"]
+    repeated = GraphDefinition.permutation([cycle, jump], [0] * n)
+    assert not _topspin.automatic_requests(repeated, None, {})
+
+    n = 12
+    seed = list(range(n))
+    cycle, jump = seed[1:] + seed[:1], seed[3:] + seed[:3]
+    first, second = seed.copy(), seed.copy()
+    first[1], first[4] = first[4], first[1]
+    second[0], second[4] = second[4], second[0]
+    connected = GraphDefinition.permutation([cycle, jump, first, second], seed)
+    request, = _topspin.automatic_requests(connected, None, {})
+    assert request["rotation_full_domain"] and request["rank_domain"] == 479_001_600
+    for move in (first, second):
+        disconnected = GraphDefinition.permutation([cycle, jump, move], seed)
+        assert not _topspin.automatic_requests(disconnected, None, {})
+
+    seed = list(range(7))
+    order = [0, 2, 1, 3, 4, 5, 6]
+
+    def shift(offset):
+        return [order[(order.index(position) + offset) % len(order)] for position in seed]
+
+    competing_cycles = GraphDefinition.permutation([
+        seed[1:] + seed[:1], shift(1), shift(2), shift(3), [1, 0, *seed[2:]],
+    ], seed)
+    request = _topspin.prepare(competing_cycles, None, {"topspin_frontier": "dense"})
+    assert request["rotation_shifts"] == 3
+
+
+def test_dihedral_rank_decodes_every_phase_without_collisions():
+    labels = [-8, 1, 4, 7, 9, 19]
+    moves = [[1, 0, 2, 3, 4, 5], [1, 0, 3, 2, 5, 4], [0, 2, 1, 4, 3, 5]]
+    graph = GraphDefinition.permutation(moves, labels)
+    request = _topspin.prepare(graph, None, {"topspin_frontier": "dense"})
+    assert request["orbit_local_generators"] == 2
+    assert request["rotation_full_domain"]
+    layout, domain = request["rank_layout"], request["rank_domain"]
+    labels = [labels[coordinate] for coordinate in request["coordinates"]]
+    assert _topspin._decode_ids([0], 1, labels, layout, domain) == [labels]
+    states = _topspin._decode_ids(list(range(domain)), domain, labels, layout, domain)
+    assert states == list(map(list, permutations(sorted(labels))))
+
+
+def test_dihedral_owner_admission_uses_spare_vram_on_the_stronger_rank(monkeypatch):
+    start = list(range(11))
+    cycle = start[1:] + [0]
+    reflection = [(-index) % len(start) for index in start]
+    graph = GraphDefinition.permutation([cycle, reflection, [1, 0, *start[2:]]], start)
+    request = _topspin.dihedral_request(graph, None)
+    inventory = [{"free_bytes": 65 << 20}, {"free_bytes": 96 << 20}]
+    monkeypatch.setattr(_topspin, "_frontier_dependency", lambda *_: (None, "cuda"))
+    monkeypatch.setattr(_topspin, "_invoke", lambda *args: {"dihedral_abi": 1})
+    with pytest.raises(_topspin.FrontierUnavailable, match="equal owner intervals"):
+        _topspin.admit_frontier(graph, "native", {}, (0, 1), request, inventory)
+    monkeypatch.setattr(_topspin, "_invoke", lambda *args: {"dihedral_abi": 2})
+    admitted = _topspin.admit_frontier(graph, "native", {}, (0, 1), request, inventory)
+    first, total = admitted["owner_ends"]
+    assert 0 < first < total // 2
+    assert total == request["allocated_rank_domain"] // 22
+    assert all(need <= budget["free_bytes"] for need, budget in
+               zip(admitted["guarded_minimum_bytes_by_rank"], inventory))
+
+
+def test_native_v3_receives_and_returns_each_rank_metric(monkeypatch):
+    def traverse(*arguments):
+        assert list(arguments[3]) == list(range(8))
+        allocated, sampled, capacity = arguments[-3:]
+        assert capacity == 8
+        for rank in range(capacity):
+            allocated[rank] = rank + 10
+            sampled[rank] = rank + 20
+        arguments[7][0] = 1
+        result = _topspin.ct.cast(arguments[12], _topspin.ct.POINTER(_topspin._Result)).contents
+        result.layer_count = result.states = 1
+        return 0
+
+    monkeypatch.setattr(_topspin.ct, "CDLL", lambda _: SimpleNamespace(mgbfs_topspin_traverse_v3=traverse))
+    request = _topspin.prepare(definition(9, 4), None, {"topspin_frontier": "dense"})
+    result = _topspin._native_call(dict(request, library="cuda", devices=list(range(8))))
+    assert result["allocated_bytes"] == list(range(10, 18))
+    assert result["sampled_used_bytes"] == list(range(20, 28))

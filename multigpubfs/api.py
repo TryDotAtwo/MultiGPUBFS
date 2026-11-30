@@ -1,6 +1,7 @@
 """Small public interface for repeated exact BFS and path searches."""
 
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 import os
@@ -20,7 +21,9 @@ from .launch import (
     _compact_path_capability, _require_memory_backend, _require_segmented_path_capabilities,
     _supports_segmented_path, run_graph,
 )
-from .memory_admission import resolve_traversal_memory
+from .memory_admission import (
+    automatic_dense, configure_bitmap_owner_layout, explicit_frontier_environment, resolve_traversal_memory,
+)
 from .native_distribution import native_runtime
 from .process_control import query as native_query
 from .process_control import startup_timeout, startup_timeout_error
@@ -29,7 +32,8 @@ from .process_control import startup_timeout, startup_timeout_error
 _session_lock = threading.RLock()
 _active_session = None
 
-
+# These native planner statuses establish that the requested launch did not
+# fit. A missing/broken planner response and an elapsed deadline do not.
 def _preset(value):
     if value == "max_capacity":
         return "maxmemory"
@@ -73,6 +77,9 @@ def _record_capacity_policy(policy, report):
     slowdown = report.get("autotune", {}).get("capacity_slowdown", {})
     if slowdown:
         policy["same_backend_pilot_slowdown_status"] = slowdown.get("status", "UNVERIFIED")
+    execution = report.get("execution_selection", {})
+    if execution.get("scope"):
+        policy["execution_comparison_scope"] = execution["scope"]
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,21 @@ class TraversalResult:
 
     def num_vertices(self):
         return sum(self.layer_sizes)
+
+    @property
+    def state_archive(self):
+        return self.report.get("state_archive")
+
+    @property
+    def atlas_publication(self):
+        receipt = self.output / "atlas-publication.json"
+        return json.loads(receipt.read_bytes()) if receipt.is_file() else None
+
+    def iter_states(self, depth):
+        """Yield the archived states at one committed depth as tuples of integers."""
+        from .traversal_receipt import iter_archived_states
+
+        return iter_archived_states(self.output, self.state_archive, depth)
 
     def get_layer(self, depth):
         return self.layers[depth]
@@ -193,6 +215,7 @@ class BfsSession:
         self._scope = None
         self._pool = None
         self._path_ran = False
+        self._execution_profiles = {}
 
     def __enter__(self):
         global _active_session
@@ -217,6 +240,7 @@ class BfsSession:
             self._pool = None
             self._local_devices = None
             self._packet_address = None
+            self._execution_profiles.clear()
             try:
                 return scope.__exit__(*exc)
             finally:
@@ -239,6 +263,10 @@ class BfsSession:
             return path
         self._output_root.mkdir(parents=True, exist_ok=True)
         return Path(tempfile.mkdtemp(prefix="run-", dir=self._output_root)).absolute() / "result"
+
+    def _native_runtime(self):
+        requested = self._devices if self._gpus is None else range(self._gpus)
+        return native_runtime(self._executable, devices=requested)
 
     def _native_devices(self, native, env):
         if self._devices is not None:
@@ -269,11 +297,11 @@ class BfsSession:
         except subprocess.TimeoutExpired as error:
             raise startup_timeout_error(error) from error
 
-    def _memory_policy(self, graph, devices, native, env, preset, options, *, inventory=None):
+    def _memory_policy(self, graph, devices, native, env, preset, options, *, load_inventory=None):
         capabilities = _require_memory_backend(native, env, options.get("memory_backend", "segmented24"))
         memory = resolve_traversal_memory(
             graph, preset, capabilities, env, options,
-            lambda: inventory if inventory is not None else self._live_inventory(native, devices, env),
+            load_inventory if load_inventory is not None else lambda: self._live_inventory(native, devices, env),
         )
         return memory, capabilities
 
@@ -294,7 +322,7 @@ class BfsSession:
         ):
             return None
         try:
-            native, env = native_runtime(self._executable)
+            native, env = self._native_runtime()
             env = dict(env)
             env.pop(_PATH_SEGMENTED_NEAREST, None)
             env.pop(_PATH_SEGMENTED_WINDOW, None)
@@ -344,17 +372,38 @@ class BfsSession:
         return None
 
     def traverse(self, graph, *, start=None, preset="balanced", output=None, max_seconds=None,
-                 native_options=None):
+                 native_options=None, save_all_states=False, atlas_token=None, atlas_author=None):
+        """Run an exact BFS and optionally archive all states or publish its local result."""
+        if type(save_all_states) is not bool:
+            raise TypeError("save_all_states must be a bool")
+        if atlas_token is not None:
+            from .atlas import _explicit_token, _publish_saved_traversal
+
+            atlas_token = _explicit_token(atlas_token)
+            if not isinstance(atlas_author, str) or not atlas_author.strip():
+                raise ValueError("atlas_author must be nonempty when atlas_token is supplied")
+        result = self._traverse(graph, start, preset, output, max_seconds, native_options, save_all_states)
+        if atlas_token is not None:
+            _publish_saved_traversal(result, atlas_token, atlas_author)
+        return result
+
+    def _traverse(self, graph, start, preset, output, max_seconds, native_options, save_all_states):
         with self._lock:
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
-            allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "shards",
-                       "capacity", "batch", "segment_rows", "bitmap_owner_page",
-                       "queue_capacity", "owner_lanes", "resident_alphabet8", "transport", "packet_slots"}
+            allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "bitmap_frontier", "shards",
+                       "capacity", "batch", "segment_rows", "bitmap_owner_page", "bitmap_owner_layout",
+                       "queue_capacity", "owner_lanes", "resident_alphabet8", "transport", "packet_slots",
+                       "topspin_frontier", "topspin_ring_capacity", "topspin_arena"}
             if native_options is not None and (not isinstance(native_options, dict)
                                               or native_options.keys() - allowed):
                 raise ValueError("INVALID_TRAVERSAL_NATIVE_OPTIONS")
             manual = dict(native_options or {})
+            if {"topspin_frontier", "topspin_ring_capacity", "topspin_arena"} & manual.keys():
+                if save_all_states:
+                    raise ValueError("STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND")
+                return self._traverse_topspin(graph, preset, output, max_seconds, manual)
+            configure_bitmap_owner_layout(graph, manual)
             if "transport" in manual and manual["transport"] not in ("exact", "compact"):
                 raise ValueError("INVALID_TRAVERSAL_TRANSPORT")
             if "packet_slots" in manual and (
@@ -372,8 +421,10 @@ class BfsSession:
 
             cluster = current_cluster()
             if cluster is not None:
-                report = (cluster.traverse(self, graph, output, preset, max_seconds, native_options=manual)
-                          if manual else cluster.traverse(self, graph, output, preset, max_seconds))
+                settings = {"native_options": manual} if manual else {}
+                if save_all_states:
+                    settings["save_all_states"] = True
+                report = cluster.traverse(self, graph, output, preset, max_seconds, **settings)
                 policy = {"preset": preset, "memory_backend": report["cluster_memory_backend"], "placement": "external_ranks"}
                 if "cluster_memory_selection_reason" in report:
                     policy["selection_reason"] = report["cluster_memory_selection_reason"]
@@ -386,14 +437,14 @@ class BfsSession:
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
             self._release_path_memory()
             self._pool.release_nearest_memory()
-            native, env = native_runtime(self._executable)
+            native, env = self._native_runtime()
             if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
                 env = dict(env)
                 env.pop(_PATH_SEGMENTED_NEAREST, None)
                 env.pop(_PATH_SEGMENTED_WINDOW, None)
             devices = self._native_devices(native, env)
-            from .profile_selection import (load_activated_catalog, local_profile_hardware, registry_run_receipt,
-                                            registry_source, select_registry_recipe)
+            from .profile_selection import (RegistryAdmissionRefused, load_activated_catalog, local_profile_hardware,
+                                            registry_run_receipt, registry_source, select_registry_recipe)
 
             registry = registry_source(self._profile_registry, self._profile_registry_sha256, env) if not manual else None
             catalog = discovery_budget = None
@@ -419,22 +470,15 @@ class BfsSession:
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
                     catalog=catalog,
                 )
-            launch_preset = preset
-            if recipe is None:
-                memory, capabilities = self._memory_policy(graph, devices, native, env, preset, manual,
-                                                           inventory=inventory)
-            else:
-                memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
-                env = dict(env, **recipe.settings)
-            backend = memory.backend
-            manual = memory.launch_options
-            transport = manual.pop("transport", None)
-            packet_slots = manual.pop("packet_slots", None)
-            autotune = self._tune != "off" and not native_options and recipe is None
-            env = _traversal_exchange_env(
-                env, capabilities, len(devices), transport, launch_preset, autotune, self._local_packet_address,
-                packet_slots=packet_slots,
-            )
+
+            specialization = None
+            if self._tune != "off" and not manual and recipe is None and not save_all_states:
+                report, specialization = self._automatic_rotation_frontier(
+                    graph, output, max_seconds, native, env, devices)
+                if report is not None:
+                    reason = ("CERTIFIED_POSITIONAL_ROTATION_CODEC" if report["backend"] == "rotation_dense_frontier"
+                              else "CERTIFIED_ROTATION_REVERSAL_CODEC")
+                    return self._topspin_result(graph, output, preset, report, reason)
             tuning = {"capacity_slowdown_limit": 4.0}
             if self._tune == "auto":
                 tuning.update(pilot_limit=3, pilot_wall_seconds=5, preserve_implicit_bitmap_banks=True)
@@ -442,13 +486,243 @@ class BfsSession:
                     deadline = time.monotonic() + discovery_budget
                 if deadline is not None:
                     tuning["startup_deadline"] = deadline
-            report = run_graph(
-                graph, output, devices=devices, executable=native, backend="generic",
-                autotune=autotune, max_seconds=max_seconds,
-                memory_backend=backend, segment_strategy=memory.strategy, memory_preset=launch_preset,
-                _native_env=env, _profile_options=tuning, **manual,
-            )
-            policy = {"preset": preset, "memory_backend": backend, "selection_reason": memory.reason}
+
+            execution_selection = None
+            frontier_selection = None
+            execution_cache_key = None
+            pilot_attempted = False
+
+            def record_execution(report):
+                from .execution_selection import confirms_execution
+
+                report["execution_selection"] = execution_selection
+                confirmed = confirms_execution(execution_selection, report)
+                if execution_cache_key is None:
+                    return
+                if confirmed:
+                    if len(self._execution_profiles) >= 32:
+                        self._execution_profiles.pop(next(iter(self._execution_profiles)))
+                    self._execution_profiles[execution_cache_key] = deepcopy(execution_selection)
+                elif execution_selection["status"] == "LIVE_ADMISSION_FALLBACK":
+                    self._execution_profiles.pop(execution_cache_key, None)
+
+            def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
+                       probe_inventory=None, preset_override=None, prepare_execution=False):
+                chosen = (preset_override or preset) if recipe is None else recipe.preset
+                options = dict(memory.launch_options)
+                probing = phase_end is not None
+                autotune = (self._tune != "off" and not manual and recipe is None and not probing
+                            and not pilot_attempted and not prepare_execution)
+                launch_env = env if recipe is None else dict(env, **recipe.settings)
+                if (self._tune == "auto" and recipe is None
+                        and not probing and not pilot_attempted
+                        and options.get("bitmap_frontier", launch_env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
+                    options.setdefault("bitmap_owner_layout", "auto")
+                kwargs = {} if not probing else {"_profile_layers": probe_depth,
+                                                  "_profile_deadline": phase_end,
+                                                  "_profile_isolated": True}
+                if prepare_execution:
+                    kwargs["_prepare_execution_env"] = True
+                if save_all_states and not probing and not prepare_execution:
+                    kwargs["save_all_states"] = True
+                if probing and probe_inventory is not None:
+                    from .distributed_launch import _match_resident_reserve
+
+                    launch_env = _match_resident_reserve(launch_env, probe_inventory)
+                    launch_env["_MGBFS_PROFILE_INVENTORY"] = json.dumps(probe_inventory)
+                launch_env = _traversal_exchange_env(
+                    launch_env, capabilities, len(devices), options.pop("transport", None), chosen,
+                    autotune, self._local_packet_address, packet_slots=options.pop("packet_slots", None),
+                )
+                return run_graph(
+                    graph, target, devices=devices, executable=native, backend="generic",
+                    autotune=autotune, max_seconds=None if probing else max_seconds,
+                    memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
+                    _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
+                )
+
+            if recipe is not None:
+                try:
+                    memory = recipe.memory
+                    report = launch(memory, capabilities, recipe)
+                    expected = recipe.evidence
+                except RegistryAdmissionRefused as error:
+                    profile_status = {"status": str(error)}
+                    recipe = inventory = None
+            if recipe is None:
+                def load_inventory():
+                    nonlocal inventory
+                    if inventory is None:
+                        inventory = self._live_inventory(native, devices, env)
+                    return inventory
+
+                baseline, capabilities = self._memory_policy(
+                    graph, devices, native, env, preset, manual, load_inventory=load_inventory)
+                memory = baseline
+                execution_preset = preset
+                if self._tune != "off" and not manual:
+                    from ._topspin import FrontierUnavailable, admit_frontier, dihedral_request, traverse as orbit_traverse
+                    from .autotune import _configuration_digest
+                    from .distributed_launch import _cold_profile_inventory, preflight_execution_candidates
+                    from .execution_selection import choose_execution, prefer_admitted_orbit
+                    from .gpu_memory import sample_local_peak
+                    from .process_control import ProfileBudgetExpired
+
+                    dense_status = {}
+                    candidate, geometry = automatic_dense(
+                        graph, capabilities, env, manual, load_inventory, compact_allowed=True,
+                        certified_only=self._tune == "full", diagnostics=dense_status,
+                    )
+                    orbit = (dihedral_request(graph, max_seconds) if self._tune == "auto"
+                             and not explicit_frontier_environment(env) else None)
+                    excluded = {}
+                    if candidate is None and dense_status:
+                        excluded["ranked_dense"] = dense_status
+                    if orbit is not None and save_all_states:
+                        excluded["dihedral_dense"] = {"status": "UNSUPPORTED_ARCHIVE"}
+                        orbit = None
+                    domain, certified = geometry or (None, False)
+                    if candidate is not None or orbit is not None:
+                        phase_limit = min(time.monotonic() + 5, deadline or float("inf"))
+                        probe_inventory = _cold_profile_inventory(load_inventory())
+                        configurations = {"current": (baseline, preset)}
+                        if preset == "maxmemory":
+                            balanced, _ = self._memory_policy(graph, devices, native, env, "balanced", manual,
+                                                              load_inventory=load_inventory)
+                            configurations = {"current": (balanced, "balanced"), "capacity_default": (baseline, preset)}
+                        default = "current" if preset == "balanced" else "capacity_default"
+                        if candidate is not None:
+                            configurations["ranked_dense"] = (candidate, preset if certified else "balanced")
+
+                        prepare = {}
+                        for key in ("ranked_dense", "current", "capacity_default"):
+                            if key not in configurations:
+                                continue
+                            config, arm_preset = configurations[key]
+                            if config.backend == "legacy":
+                                excluded[key] = {"status": "LEGACY_EXECUTION_PREFLIGHT_UNAVAILABLE"}
+                                continue
+                            prepare[key] = lambda config=config, arm_preset=arm_preset: launch(
+                                config, capabilities, target=None, prepare_execution=True, preset_override=arm_preset,
+                            )
+                        if orbit is not None:
+                            try:
+                                orbit = admit_frontier(graph, native, env, devices, orbit,
+                                                       load_inventory(), deadline=phase_limit,
+                                                       v2_available=capabilities.get("dihedral_frontier_v2") is True)
+                            except (FrontierUnavailable, ProfileBudgetExpired, subprocess.TimeoutExpired) as error:
+                                excluded["dihedral_dense"] = {
+                                    "status": "NATIVE_ADMISSION_REFUSED" if isinstance(error, FrontierUnavailable)
+                                    else "ADMISSION_UNVERIFIED", "reason": str(error),
+                                }
+                                orbit = None
+                        admitted, generic_exclusions = preflight_execution_candidates(
+                            graph, native, prepare, load_inventory(), phase_limit,
+                        )
+                        excluded.update(generic_exclusions)
+
+                        candidates = [key for key in configurations if admitted.get(key)]
+                        if orbit is not None:
+                            candidates.append("dihedral_dense")
+                        fallback = ("ranked_dense" if certified and admitted.get("ranked_dense") else default)
+                        if admitted.get(fallback) is False and candidates:
+                            fallback = candidates[0]
+                        # Prefer distinct storage schemes when only three candidates can run.
+                        if len(candidates) > 3:
+                            candidates.remove("capacity_default")
+                            excluded["capacity_default"] = {"status": "ADMITTED_OUTSIDE_PILOT_LIMIT"}
+                        safe_fallback = fallback != default and admitted.get(default) is False
+                        selected = fallback
+                        time_for_probe = self._tune == "auto" and (max_seconds in (None, 0) or max_seconds >= 6)
+                        if len(candidates) > 1 and time_for_probe and time.monotonic() < phase_limit:
+                            self._pool.release_memory()
+                            if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
+                                   for row in load_inventory()):
+                                probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
+                            pilot_attempted = True
+
+                            def probe(key, target, depth, end):
+                                sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
+                                with sampler as measured:
+                                    if key == "dihedral_dense":
+                                        actual = orbit_traverse(graph, target, native, env, devices,
+                                                                dict(orbit, max_seconds=None, pilot_layers=depth + 1),
+                                                                pilot_deadline=end)
+                                    else:
+                                        config, arm_preset = configurations[key]
+                                        actual = launch(config, capabilities, target=target, phase_end=end,
+                                                        probe_depth=depth, probe_inventory=probe_inventory,
+                                                        preset_override=arm_preset)
+                                if measured.get("samples", 0) >= 3 and not measured.get("error"):
+                                    actual["physical_peak_bytes_by_rank"] = measured["peak_bytes_by_rank"]
+                                    actual["physical_baseline_bytes_by_rank"] = measured["baseline_bytes_by_rank"]
+                                    actual["physical_peak_scope"] = measured["scope"]
+                                    actual["physical_devices_by_rank"] = measured["pci_bus_ids_by_rank"]
+                                return actual
+
+                            if probe_inventory is not None:
+                                pressure = tuple(row["free_bytes"] // (128 << 20) for row in probe_inventory)
+                                orbit_identity = None if orbit is None else (
+                                    tuple(orbit.get("owner_ends", ())), orbit.get("dihedral_abi"))
+                                execution_cache_key = (graph.digest(), preset, tuple(candidates), pressure, orbit_identity,
+                                                       self._pool.worker_identity(native, devices, env),
+                                                       _configuration_digest(env))
+                            saved = self._execution_profiles.get(execution_cache_key)
+                            if saved is None:
+                                selected, execution_selection = choose_execution(
+                                    graph, candidates, preset, phase_limit, probe, fallback=fallback,
+                                    first_probe="dihedral_dense" if preset == "balanced" else None,
+                                    dense_domains={"ranked_dense": domain}, excluded=excluded,
+                                    admitted_fallback=safe_fallback,
+                                )
+                            else:
+                                execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
+                                selected = execution_selection["selected"]
+                        else:
+                            execution_selection = {
+                                "status": "ADMISSION_ONLY_UNVERIFIED" if safe_fallback else "INCONCLUSIVE",
+                                "selected": selected, "candidates": candidates, "excluded": excluded, "attempts": [],
+                            }
+                            if safe_fallback:
+                                pilot_attempted = True
+                                execution_selection["speed_status"] = "UNVERIFIED"
+                        selected = prefer_admitted_orbit(preset, execution_selection, orbit, len(devices))
+                        if selected == "dihedral_dense":
+                            try:
+                                self._pool.release_memory()
+                                report = orbit_traverse(graph, output, native, env, devices, orbit)
+                            except FrontierUnavailable as error:
+                                selected = fallback if fallback != "dihedral_dense" else default
+                                execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=selected,
+                                                           admission=str(error))
+                            else:
+                                record_execution(report)
+                                return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
+                        memory, execution_preset = configurations[selected]
+                        fallback = default
+                    elif excluded:
+                        frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
+                from .process_control import NativeGraphAdmissionError
+
+                try:
+                    report = launch(memory, capabilities, preset_override=execution_preset)
+                except NativeGraphAdmissionError as error:
+                    if memory is baseline or output.exists():
+                        raise
+                    memory = baseline
+                    if execution_selection is not None:
+                        execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=fallback,
+                                                   admission=str(error))
+                    elif frontier_selection is not None:
+                        frontier_selection.update(status="DENSE_LIVE_ADMISSION_FALLBACK", admission=str(error))
+                    report = launch(memory, capabilities)
+            if specialization is not None:
+                report["rotation_frontier_selection"] = specialization
+            if execution_selection is not None:
+                record_execution(report)
+            if frontier_selection is not None:
+                report["frontier_selection"] = frontier_selection
+            policy = {"preset": preset, "memory_backend": memory.backend, "selection_reason": memory.reason}
             if profile_status is not None:
                 policy["profile_registry"] = registry_run_receipt(profile_status, expected, report)
             if preset == "maxmemory":
@@ -456,6 +730,52 @@ class BfsSession:
             return _traversal_result(graph, output, report, policy)
 
     bfs = traverse
+
+    def _automatic_rotation_frontier(self, graph, output, max_seconds, native, env, devices):
+        from ._topspin import _MAX_DEVICES, FrontierUnavailable, automatic_requests, traverse
+
+        if len(devices) > _MAX_DEVICES:
+            return None, None
+        requests = automatic_requests(graph, max_seconds, env)
+        if not requests:
+            return None, None
+        self._pool.release_memory()
+        refusal = []
+        for request in requests:
+            try:
+                report = traverse(graph, output, native, env, devices, request)
+            except FrontierUnavailable as error:
+                refusal.append(str(error))
+                if str(error).startswith("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE"):
+                    break
+                continue
+            report["rotation_frontier_selection"] = {"status": "CERTIFIED_EXACT_CODEC",
+                                                      "admission_refusals": refusal}
+            return report, None
+        return None, {"status": "EXACT_GENERIC_FALLBACK", "admission_refusals": refusal}
+
+    def _traverse_topspin(self, graph, preset, output, max_seconds, options):
+        from ._topspin import prepare, traverse
+        from .cluster import current_cluster
+
+        request = prepare(graph, max_seconds, options)
+        if current_cluster() is not None or os.environ.get("WORLD_SIZE", "1") != "1":
+            raise ValueError("TOPSPIN_FRONTIER_REQUIRES_LOCAL_GPUS")
+        output = self._output(output)
+        native, env = self._native_runtime()
+        devices = self._native_devices(native, env)
+        self._release_path_memory()
+        self._pool.release_memory()
+        report = traverse(graph, output, native, env, devices, request)
+        return self._topspin_result(graph, output, preset, report, "EXPLICIT_TOPSPIN_FRONTIER")
+
+    @staticmethod
+    def _topspin_result(graph, output, preset, report, reason):
+        policy = {"preset": preset, "memory_backend": report["backend"],
+                  "selection_reason": reason}
+        if preset == "maxmemory":
+            _record_capacity_policy(policy, report)
+        return _traversal_result(graph, output, report, policy)
 
     def solve(self, graph, *, start=None, targets, direction="forward", goal_mode="nearest",
               extra_steps=0, preset="balanced", output=None, max_seconds=None,

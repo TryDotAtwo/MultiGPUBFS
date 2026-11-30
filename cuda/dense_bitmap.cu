@@ -1,0 +1,574 @@
+#include <cuda_runtime.h>
+#include <cub/block/block_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
+#include <climits>
+#include <cstdint>
+#include "bitmap_owner_page.cuh"
+#include "dense_bitmap_active.cuh"
+#include "permutation_bitmap.cuh"
+
+namespace {
+
+constexpr uint32_t words_per_tile = mgbfs_dense_words_per_tile;
+constexpr uint32_t bits_per_tile = mgbfs_dense_bits_per_tile;
+constexpr uint32_t block_size = 256;
+constexpr uint32_t wide_group_tiles = 128;
+constexpr uint32_t wide_scan_chunk = 1u << 20;
+static_assert((wide_group_tiles - 1) * bits_per_tile <= UINT16_MAX);
+
+uint64_t tiles_for(uint64_t bits) {
+    return bits / bits_per_tile + (bits % bits_per_tile != 0);
+}
+
+uint32_t blocks_for(uint64_t items) {
+    const uint64_t blocks = items / block_size + (items % block_size != 0);
+    return static_cast<uint32_t>(blocks < 65535 ? blocks : 65535);
+}
+
+__host__ __device__ constexpr uint64_t groups_for(uint64_t tiles) {
+    return tiles / wide_group_tiles + (tiles % wide_group_tiles != 0);
+}
+
+bool uses_wide_prefix(uint64_t tiles) { return tiles > INT_MAX; }
+
+__device__ uint64_t bitmap_word(const uint64_t* bits, uint64_t index, uint64_t owner_len) {
+    const uint64_t first = index * 64;
+    if (first >= owner_len) return 0;
+    const uint64_t remain = owner_len - first;
+    const uint64_t word = bits[index];
+    return remain >= 64 ? word : word & ((uint64_t{1} << remain) - 1);
+}
+
+__device__ uint32_t tile_population(const uint64_t* bits, uint64_t tile, uint64_t owner_len) {
+    uint32_t count = 0;
+    #pragma unroll
+    for (uint32_t word = 0; word < words_per_tile; ++word)
+        count += __popcll(bitmap_word(bits, tile * words_per_tile + word, owner_len));
+    return count;
+}
+
+__global__ void count_tiles(const uint64_t* bits, uint64_t owner_len, const uint32_t* active_tiles,
+                            uint64_t count_tiles, uint64_t* prefix) {
+    for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < count_tiles;
+         index += uint64_t(blockDim.x) * gridDim.x) {
+        const uint64_t tile = active_tiles ? active_tiles[index] : index;
+        prefix[index + 1] = tile_population(bits, tile, owner_len);
+    }
+}
+
+__global__ void count_wide_groups(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
+                                  uint64_t groups, uint64_t* prefix) {
+    using Scan = cub::BlockScan<uint32_t, wide_group_tiles>;
+    __shared__ Scan::TempStorage temporary;
+    // Store exact global group sums followed by a u16 exclusive offset for each tile.
+    auto* offsets = reinterpret_cast<uint16_t*>(prefix + groups + 1);
+    for (uint64_t group = blockIdx.x; group < groups; group += gridDim.x) {
+        const uint64_t tile = group * wide_group_tiles + threadIdx.x;
+        const uint32_t count = tile < tiles ? tile_population(bits, tile, owner_len) : 0u;
+        uint32_t offset, total;
+        Scan(temporary).ExclusiveSum(count, offset, total);
+        if (tile < tiles) offsets[tile] = static_cast<uint16_t>(offset);
+        if (threadIdx.x == 0) prefix[group + 1] = total;
+        __syncthreads();
+    }
+}
+
+__global__ void offset_wide_group_prefix(uint64_t* previous, uint32_t count) {
+    const uint64_t total = previous[0];
+    for (uint32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
+         index += blockDim.x * gridDim.x) {
+        previous[index + 1] += total;
+    }
+}
+
+cudaError_t build_wide_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
+                              uint64_t* prefix, void* scratch, size_t scratch_bytes,
+                              cudaStream_t stream, uint32_t chunk_size = wide_scan_chunk) {
+    const uint64_t groups = groups_for(tiles);
+    const uint32_t blocks = static_cast<uint32_t>(groups < 65535 ? groups : 65535);
+    count_wide_groups<<<blocks, wide_group_tiles, 0, stream>>>(bits, owner_len, tiles, groups, prefix);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+
+    for (uint64_t begin = 0; begin < groups; begin += chunk_size) {
+        const uint64_t remaining = groups - begin;
+        const uint32_t count = static_cast<uint32_t>(remaining < chunk_size ? remaining : chunk_size);
+        size_t bytes = scratch_bytes;
+        status = cub::DeviceScan::InclusiveSum(scratch, bytes, prefix + begin + 1,
+                                               prefix + begin + 1, int(count), stream);
+        if (status != cudaSuccess) return status;
+        if (begin) {
+            // Each already-corrected chunk supplies its full terminal count to the next.
+            offset_wide_group_prefix<<<blocks_for(count), block_size, 0, stream>>>(prefix + begin, count);
+            status = cudaGetLastError();
+            if (status != cudaSuccess) return status;
+        }
+    }
+    return cudaSuccess;
+}
+
+__global__ void initialize_active(uint64_t* bits, uint64_t* occupied, uint32_t* tiles,
+                                  uint32_t capacity) {
+    *mgbfs_dense_active(bits) = {0, capacity, occupied, tiles};
+}
+
+__global__ void mark_seed(uint64_t* bits, uint64_t local) {
+    mgbfs_dense_mark(bits, mgbfs_dense_active_banks, local);
+}
+
+__global__ void clear_active(uint64_t* bits, uint64_t words, uint64_t occupied_words) {
+    const auto* active = mgbfs_dense_active(bits);
+    const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    if (active->count < active->capacity) {
+        for (uint64_t slot = thread; slot < active->count; slot += stride) {
+            const uint32_t tile = active->tiles[slot];
+            const uint64_t start = uint64_t(tile) * words_per_tile;
+            #pragma unroll
+            for (uint32_t word = 0; word < words_per_tile; ++word)
+                if (start + word < words) bits[start + word] = 0;
+            auto* occupied = reinterpret_cast<unsigned long long*>(active->occupied);
+            atomicAnd(occupied + tile / 64, ~(1ull << (tile % 64)));
+        }
+    } else {
+        // Registration stops at the cap. The frontier remains authoritative,
+        // so retire every word if the list may omit any tiles.
+        for (uint64_t word = thread; word < words; word += stride) bits[word] = 0;
+        for (uint64_t word = thread; word < occupied_words; word += stride)
+            active->occupied[word] = 0;
+    }
+}
+
+__device__ __forceinline__ uint32_t select_bit(uint64_t word, uint32_t ordinal) {
+    uint32_t bit = 0;
+    #pragma unroll
+    for (int width = 32; width > 0; width /= 2) {
+        const uint32_t below = __popcll(word & ((uint64_t{1} << width) - 1));
+        if (ordinal >= below) {
+            ordinal -= below;
+            word >>= width;
+            bit += width;
+        } else {
+            word &= (uint64_t{1} << width) - 1;
+        }
+    }
+    return bit;
+}
+
+template<typename Offset>
+__device__ uint64_t find_prefix(const Offset* prefix, uint64_t count, uint64_t ordinal) {
+    uint64_t low = 0, high = count;
+    while (high - low > 1) {
+        const uint64_t middle = low + (high - low) / 2;
+        if (prefix[middle] <= ordinal) low = middle;
+        else high = middle;
+    }
+    return low;
+}
+
+__device__ uint64_t select_local(const uint64_t* bits, uint64_t owner_len,
+                                 const uint64_t* prefix, const uint32_t* active_tiles,
+                                 uint64_t tiles, uint64_t ordinal, bool wide) {
+    uint64_t tile;
+    if (wide) {
+        const uint64_t groups = groups_for(tiles);
+        if (ordinal >= prefix[groups]) return owner_len;
+        const uint64_t group = find_prefix(prefix, groups, ordinal);
+        const uint64_t first_tile = group * wide_group_tiles;
+        const uint64_t remaining = tiles - first_tile;
+        const uint64_t group_tiles = remaining < wide_group_tiles ? remaining : wide_group_tiles;
+        const auto* offsets = reinterpret_cast<const uint16_t*>(prefix + groups + 1) + first_tile;
+        ordinal -= prefix[group];
+        const uint64_t within = find_prefix(offsets, group_tiles, ordinal);
+        ordinal -= offsets[within];
+        tile = first_tile + within;
+    } else {
+        if (ordinal >= prefix[tiles]) return owner_len;
+        const uint64_t slot = find_prefix(prefix, tiles, ordinal);
+        ordinal -= prefix[slot];
+        tile = active_tiles ? active_tiles[slot] : slot;
+    }
+    const uint64_t word_start = tile * words_per_tile;
+    #pragma unroll
+    for (uint32_t within = 0; within < words_per_tile; ++within) {
+        const uint64_t index = word_start + within;
+        const uint64_t word = bitmap_word(bits, index, owner_len);
+        const uint32_t count = __popcll(word);
+        if (ordinal < count) return index * 64 + select_bit(word, uint32_t(ordinal));
+        ordinal -= count;
+    }
+    return owner_len;
+}
+
+__global__ void materialize_locals(const uint64_t* bits, uint64_t owner_len,
+                                   const uint64_t* prefix, const uint32_t* active_tiles,
+                                   uint64_t tiles, uint64_t start, uint32_t rows, bool wide,
+                                   uint64_t* locals, uint32_t* error) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
+        const auto local = select_local(bits, owner_len, prefix, active_tiles, tiles, start + row, wide);
+        if (local == owner_len) atomicOr(error, 8u);
+        locals[row] = local;
+    }
+}
+
+__device__ uint64_t restore_rank(uint64_t local, uint32_t world, uint32_t owner,
+                                  uint32_t page, uint64_t boundary) {
+    const uint64_t mapped = local * world + owner;
+    if (!page || mapped >= boundary) return mapped;
+    const uint64_t stripe = local / page;
+    const uint32_t shift = uint32_t(mgbfs_bitmap_page_mix(stripe) % world);
+    const uint32_t slot = (owner + world - shift) % world;
+    return (stripe * world + slot) * page + local % page;
+}
+
+template<uint32_t StateBytes> struct Output {
+    void* data;
+    uint32_t rows, row;
+    uint64_t packed = 0;
+
+    __device__ void write(uint32_t column, int64_t symbol) {
+        if constexpr (StateBytes == 0) packed |= uint64_t(symbol) << (4 * column);
+        if constexpr (StateBytes == 1) static_cast<uint8_t*>(data)[uint64_t(column) * rows + row] = uint8_t(symbol);
+        if constexpr (StateBytes == 8) static_cast<int64_t*>(data)[uint64_t(column) * rows + row] = symbol;
+    }
+
+    __device__ void finish() {
+        if constexpr (StateBytes == 0) static_cast<uint64_t*>(data)[row] = packed;
+    }
+};
+
+constexpr uint64_t factorial(uint32_t n) {
+    return n < 2 ? 1 : n * factorial(n - 1);
+}
+
+template<uint32_t Position, uint32_t StateBytes>
+__device__ __forceinline__ void unrank_13(uint64_t rank, uint32_t remaining,
+                                         const int64_t* symbols, Output<StateBytes>& output) {
+    constexpr uint64_t ways = factorial(12 - Position);
+    const uint32_t symbol = select_bit(remaining, uint32_t(rank / ways));
+    output.write(Position, symbols[symbol]);
+    if constexpr (Position < 12) unrank_13<Position + 1>(rank % ways, remaining ^ (1u << symbol), symbols, output);
+}
+
+template<uint32_t StateBytes>
+__device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
+                                  const uint32_t* positions, Output<StateBytes>& output,
+                                  uint32_t suffix = 0) {
+    if (rank >= domain.total || !domain.distinct || domain.distinct > domain.elements || domain.elements > 64)
+        return false;
+    uint64_t ways = domain.total;
+    if (domain.distinct == domain.elements) {
+        if (domain.elements > 20) return false;
+        uint32_t remaining = (1u << domain.elements) - 1;
+        for (uint32_t position = 0; position < domain.elements; ++position) {
+            ways /= domain.elements - position;
+            const uint32_t symbol = select_bit(remaining, uint32_t(rank / ways));
+            rank %= ways;
+            remaining ^= 1u << symbol;
+            const uint32_t column = positions ? positions[position] :
+                mgbfs_suffix_coordinate(position, domain.elements, suffix);
+            output.write(column, domain.symbols[symbol]);
+        }
+        return true;
+    }
+    uint8_t counts[64];
+    for (uint32_t symbol = 0; symbol < domain.distinct; ++symbol) counts[symbol] = uint8_t(domain.counts[symbol]);
+    for (uint32_t position = 0; position < domain.elements; ++position) {
+        uint32_t symbol = 0;
+        for (; symbol < domain.distinct; ++symbol) {
+            if (!counts[symbol]) continue;
+            const uint64_t choices = bitmap_scale(ways, counts[symbol], domain.elements - position);
+            if (rank < choices) {
+                ways = choices;
+                --counts[symbol];
+                break;
+            }
+            rank -= choices;
+        }
+        if (symbol == domain.distinct) return false;
+        output.write(positions ? positions[position] : position, domain.symbols[symbol]);
+    }
+    return rank == 0;
+}
+
+template<uint32_t StateBytes>
+__device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
+    if (rank >= domain.total) return false;
+    if (domain.distinct == 13 && domain.elements == 13 && domain.total == factorial(13)) {
+        unrank_13<0>(rank, (1u << 13) - 1, domain.symbols, output);
+        return true;
+    }
+    if (!(domain.distinct & 0x80000000u)) return unrank_component(domain, rank, nullptr, output);
+    const uint32_t components = domain.distinct & 0x7fffffffu;
+    if (!components || components > domain.elements) return false;
+    for (uint32_t index = components; index > 0; --index) {
+        const uint32_t* meta = domain.counts + uint64_t(index - 1) * 7;
+        const uint64_t radix = uint64_t(meta[5]) | (uint64_t(meta[6]) << 32);
+        if (!radix) return false;
+        const BitmapDeviceDomain component{domain.symbols + meta[3], domain.counts + meta[4], meta[1], meta[0], radix};
+        const uint64_t digit = rank % radix;
+        rank /= radix;
+        if (!unrank_component(component, digit, domain.counts + meta[2], output)) return false;
+    }
+    return rank == 0;
+}
+
+__device__ __forceinline__ uint32_t relative_order_digit(
+    uint32_t elements, uint32_t places, uint64_t choices, uint32_t remaining,
+    uint32_t owner, uint64_t& rank) {
+    const uint32_t pair = 3u << (elements - 2);
+    if ((remaining & pair) == pair) {
+        const uint64_t half = choices / 2;
+        const uint64_t smaller = (places - 2) * half;
+        if (rank >= smaller) {
+            rank -= smaller;
+            return elements - 2 + owner;
+        }
+        const uint32_t symbol = select_bit(remaining, uint32_t(rank / half));
+        rank %= half;
+        return symbol;
+    }
+    const uint32_t symbol = select_bit(remaining, uint32_t(rank / choices));
+    rank %= choices;
+    return symbol;
+}
+
+template<uint32_t Position, uint32_t StateBytes>
+__device__ __forceinline__ void unrank_relative_order_13(
+    uint64_t rank, uint32_t remaining, uint32_t owner,
+    const int64_t* symbols, Output<StateBytes>& output) {
+    constexpr uint32_t places = 13 - Position;
+    const uint32_t symbol = relative_order_digit(13, places, factorial(places - 1), remaining, owner, rank);
+    output.write(Position, symbols[symbol]);
+    if constexpr (Position < 12) {
+        unrank_relative_order_13<Position + 1>(rank, remaining ^ (1u << symbol), owner, symbols, output);
+    }
+}
+
+template<uint32_t StateBytes>
+__device__ bool unrank_relative_order(BitmapDeviceDomain domain, uint64_t rank,
+                                      uint32_t owner, Output<StateBytes>& output) {
+    if (rank >= domain.total / 2) return false;
+    uint32_t remaining = (1u << domain.elements) - 1;
+    if (domain.elements == 13) {
+        unrank_relative_order_13<0>(rank, remaining, owner, domain.symbols, output);
+        return true;
+    }
+    for (uint32_t position = 0; position < domain.elements; ++position) {
+        const uint32_t places = domain.elements - position;
+        const uint32_t symbol = relative_order_digit(domain.elements, places,
+            mgbfs_bitmap_factorials[places - 1], remaining, owner, rank);
+        remaining ^= 1u << symbol;
+        output.write(position, domain.symbols[symbol]);
+    }
+    return rank == 0;
+}
+
+template<uint32_t StateBytes>
+__global__ void materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
+                            const uint32_t* active_tiles, uint64_t tiles,
+                            uint64_t start, uint32_t rows, BitmapDeviceDomain domain, uint32_t world,
+                            uint32_t owner, uint32_t page, uint64_t boundary,
+                            bool wide, void* soa, uint32_t* error) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
+        const uint64_t ordinal = start + row;
+        const uint64_t local = select_local(bits, owner_len, prefix, active_tiles, tiles, ordinal, wide);
+        Output<StateBytes> output{soa, rows, uint32_t(row)};
+        bool valid = false;
+        if (local != owner_len) {
+            if (mgbfs_bitmap_has_rank_interval(page)) {
+                const uint64_t ordinal = mgbfs_interval_owner_begin(owner, world, domain.total) + local;
+                valid = unrank_component(domain, ordinal, nullptr, output, page & mgbfs_bitmap_suffix_mask);
+            } else if (page == mgbfs_bitmap_relative_order) {
+                valid = unrank_relative_order(domain, local, owner, output);
+            } else {
+                valid = unrank(domain, restore_rank(local, world, owner, page, boundary), output);
+            }
+        }
+        if (!valid) {
+            atomicOr(error, 8u);
+            continue;
+        }
+        output.finish();
+    }
+}
+
+}  // namespace
+
+extern "C" int mgbfs_dense_bitmap_prefix_scratch_v1(uint64_t owner_len, size_t* prefix_bytes, size_t* scratch_bytes) {
+    const uint64_t tiles = tiles_for(owner_len);
+    if (!prefix_bytes || !scratch_bytes) return int(cudaErrorInvalidValue);
+    const bool wide = uses_wide_prefix(tiles);
+    const uint64_t groups = wide ? groups_for(tiles) : tiles;
+    if (groups + 1 > SIZE_MAX / sizeof(uint64_t)) return int(cudaErrorInvalidValue);
+    *prefix_bytes = size_t(groups + 1) * sizeof(uint64_t);
+    if (wide) {
+        if (tiles > (SIZE_MAX - *prefix_bytes) / sizeof(uint16_t)) return int(cudaErrorInvalidValue);
+        *prefix_bytes += size_t(tiles) * sizeof(uint16_t);
+    }
+    *scratch_bytes = 0;
+    if (!tiles) return 0;
+    const int scan_items = wide && groups > wide_scan_chunk ? int(wide_scan_chunk) : int(groups);
+    return int(cub::DeviceScan::InclusiveSum(nullptr, *scratch_bytes, static_cast<const uint64_t*>(nullptr),
+                                           static_cast<uint64_t*>(nullptr), scan_items));
+}
+
+extern "C" int mgbfs_dense_bitmap_prefix_v1(const uint64_t* bits, uint64_t owner_len, uint64_t* prefix,
+                                            void* scratch, size_t scratch_bytes, void* stream) {
+    const uint64_t tiles = tiles_for(owner_len);
+    if (!prefix || (tiles && (!bits || !scratch))) return int(cudaErrorInvalidValue);
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    const cudaError_t initialized = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
+    if (initialized != cudaSuccess || !tiles) return int(initialized);
+    if (uses_wide_prefix(tiles))
+        return int(build_wide_prefix(bits, owner_len, tiles, prefix, scratch, scratch_bytes, cuda_stream));
+    count_tiles<<<blocks_for(tiles), block_size, 0, cuda_stream>>>(bits, owner_len, nullptr, tiles, prefix);
+    const cudaError_t counted = cudaGetLastError();
+    if (counted != cudaSuccess) return int(counted);
+    return int(cub::DeviceScan::InclusiveSum(scratch, scratch_bytes, prefix + 1, prefix + 1, int(tiles), cuda_stream));
+}
+
+// The materializer in this translation unit decodes exact rank-interval tags.
+extern "C" int mgbfs_dense_bitmap_rank_interval_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_wide_index_abi_v1() { return 1; }
+
+static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
+                              const uint32_t* active_tiles, uint64_t tiles, uint64_t start,
+                              uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
+                              uint32_t page, uint64_t boundary, uint32_t state_bytes,
+                              void* soa, uint32_t* error, void* stream) {
+    if (!rows) return 0;
+    if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
+        || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64 || domain.total <= owner
+        || owner_len != 1 + (domain.total - 1 - owner) / world || start > UINT64_MAX - (rows - 1)
+        || !tiles || tiles > tiles_for(owner_len)
+        ) return int(cudaErrorInvalidValue);
+    if (page == mgbfs_bitmap_relative_order) {
+        if (world != 2 || boundary || domain.elements < 2 || domain.elements > 16 ||
+            domain.elements != domain.distinct ||
+            domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
+    } else if (mgbfs_bitmap_has_rank_interval(page)) {
+        if (boundary || domain.elements < 2 || domain.elements > 16 ||
+            domain.elements != domain.distinct || (page & mgbfs_bitmap_suffix_mask) > domain.elements ||
+            domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
+    } else if ((!page && boundary) || (page && ((page & (page - 1)) || page > (1u << 20)
+               || boundary != domain.total - domain.total % (uint64_t(page) * world)))) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint32_t blocks = blocks_for(rows);
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    const bool wide = !active_tiles && uses_wide_prefix(tiles);
+    if (state_bytes == 0 && domain.elements <= 16) {
+        materialize<0><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+    } else if (state_bytes == 1) {
+        materialize<1><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+    } else if (state_bytes == 8) {
+        materialize<8><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+    } else {
+        return int(cudaErrorInvalidValue);
+    }
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_materialize_v1(const uint64_t* bits, uint64_t owner_len,
+                                                 const uint64_t* prefix, uint64_t start, uint32_t rows,
+                                                 BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
+                                                 uint32_t page, uint64_t boundary, uint32_t state_bytes,
+                                                 void* soa, uint32_t* error, void* stream) {
+    return launch_materialize(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows, domain,
+                             world, owner, page, boundary, state_bytes, soa, error, stream);
+}
+
+extern "C" int mgbfs_dense_bitmap_active_scratch_v2(uint32_t capacity, size_t* header, size_t* scratch) {
+    if (!header || !scratch || capacity < 2 || capacity > INT_MAX) return int(cudaErrorInvalidValue);
+    *header = sizeof(MgbfsDenseActive);
+    *scratch = 0;
+    return int(cub::DeviceRadixSort::SortKeys(nullptr, *scratch, static_cast<const uint32_t*>(nullptr),
+                                             static_cast<uint32_t*>(nullptr), int(capacity)));
+}
+
+extern "C" int mgbfs_dense_bitmap_active_init_v2(uint64_t* bits, uint64_t* occupied, uint32_t* tiles,
+                                                uint32_t capacity, void* stream) {
+    if (!bits || !occupied || !tiles || capacity < 2) return int(cudaErrorInvalidValue);
+    initialize_active<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(bits, occupied, tiles, capacity);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_active_seed_v2(uint64_t* bits, uint64_t local, void* stream) {
+    if (!bits) return int(cudaErrorInvalidValue);
+    mark_seed<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(bits, local);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_active_clear_v2(uint64_t* bits, uint64_t owner_len,
+                                                 uint32_t capacity, void* stream) {
+    if (!bits || !owner_len || !capacity) return int(cudaErrorInvalidValue);
+    const uint64_t tile_count = tiles_for(owner_len);
+    const uint64_t words = owner_len / 64 + (owner_len % 64 != 0);
+    const uint64_t occupied_words = tile_count / 64 + (tile_count % 64 != 0);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    clear_active<<<blocks_for(capacity), block_size, 0, cuda_stream>>>(bits, words, occupied_words);
+    const auto cleared = cudaGetLastError();
+    if (cleared != cudaSuccess) return int(cleared);
+    // The count is the first field in the aligned device header.
+    return int(cudaMemsetAsync(reinterpret_cast<MgbfsDenseActive*>(bits) - 1, 0, sizeof(uint32_t), cuda_stream));
+}
+
+extern "C" int mgbfs_dense_bitmap_active_prefix_v2(const uint64_t* bits, uint64_t owner_len,
+                                                  const uint32_t* active_tiles, uint32_t* sorted_tiles,
+                                                  uint32_t count, uint64_t* prefix, void* scratch,
+                                                  size_t scratch_bytes, void* stream) {
+    if (!bits || !active_tiles || !sorted_tiles || !count || count > INT_MAX ||
+        !prefix || !scratch || count > tiles_for(owner_len)) return int(cudaErrorInvalidValue);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    size_t sort_bytes = scratch_bytes;
+    auto status = cub::DeviceRadixSort::SortKeys(scratch, sort_bytes, active_tiles, sorted_tiles,
+                                                 int(count), 0, 32, cuda_stream);
+    if (status != cudaSuccess) return int(status);
+    status = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
+    if (status != cudaSuccess) return int(status);
+    count_tiles<<<blocks_for(count), block_size, 0, cuda_stream>>>(bits, owner_len, sorted_tiles, count, prefix);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return int(status);
+    return int(cub::DeviceScan::InclusiveSum(scratch, scratch_bytes, prefix + 1, prefix + 1,
+                                             int(count), cuda_stream));
+}
+
+extern "C" int mgbfs_dense_bitmap_active_materialize_v2(
+    const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, const uint32_t* active_tiles,
+    uint32_t count, uint64_t start, uint32_t rows, BitmapDeviceDomain domain, uint32_t world,
+    uint32_t owner, uint32_t page, uint64_t boundary, uint32_t state_bytes, void* soa, uint32_t* error,
+    void* stream) {
+    if (!active_tiles) return int(cudaErrorInvalidValue);
+    return launch_materialize(bits, owner_len, prefix, active_tiles, count, start, rows, domain, world,
+                             owner, page, boundary, state_bytes, soa, error, stream);
+}
+
+static int launch_locals(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
+                         const uint32_t* active_tiles, uint64_t count, uint64_t start, uint32_t rows,
+                         uint64_t* locals, uint32_t* error, void* stream) {
+    if (!rows) return 0;
+    if (!bits || !prefix || !locals || !error || !count || count > tiles_for(owner_len) ||
+        start > UINT64_MAX - (rows - 1)) return int(cudaErrorInvalidValue);
+    const bool wide = !active_tiles && uses_wide_prefix(count);
+    materialize_locals<<<blocks_for(rows), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        bits, owner_len, prefix, active_tiles, count, start, rows, wide, locals, error);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_select_local_v1(
+    const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, uint64_t start, uint32_t rows,
+    uint64_t* locals, uint32_t* error, void* stream) {
+    return launch_locals(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                         locals, error, stream);
+}
+
+extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
+    const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, const uint32_t* active_tiles,
+    uint32_t count, uint64_t start, uint32_t rows, uint64_t* locals, uint32_t* error, void* stream) {
+    if (!active_tiles) return int(cudaErrorInvalidValue);
+    return launch_locals(bits, owner_len, prefix, active_tiles, count, start, rows, locals, error, stream);
+}

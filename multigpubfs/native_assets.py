@@ -8,6 +8,113 @@ from pathlib import Path,PurePosixPath
 
 LAYOUT_SCHEMA=1
 class AssetError(RuntimeError):pass
+class DriverCompatibilityError(AssetError):pass
+
+DRIVER_ENV_KEYS=('CUDA_VISIBLE_DEVICES','NVIDIA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER',
+                 'CUDA_FORCE_PTX_JIT','CUDA_DISABLE_PTX_JIT','CUDA_FORCE_JIT','CUDA_DISABLE_JIT',
+                 'LD_LIBRARY_PATH','LD_PRELOAD','LD_AUDIT')
+_SYSTEM_DRIVER_DIR=Path('/usr/lib/x86_64-linux-gnu')
+
+def toolkit_driver_api(version):
+ match=re.match(r'^(\d+)\.(\d+)(?:\.|$)', version or '')
+ return 1000*int(match[1])+10*int(match[2]) if match else None
+
+def _driver_api(hardware,minimum):
+ version=hardware.get('driver_api')
+ if type(version) is not int:raise AssetError('NATIVE_ASSET_HARDWARE_RESPONSE')
+ if version<minimum:
+  raise DriverCompatibilityError(f'NATIVE_ASSET_DRIVER_UNSUPPORTED: CUDA driver API {version} is older than the required {minimum}')
+ return version
+
+def _device_architectures(hardware,selected=None):
+ devices=hardware.get('devices',[])
+ if not devices or len(devices)>128 or {d.get('logical_id') for d in devices}!=set(range(len(devices))):
+  raise AssetError('NATIVE_ASSET_NO_VISIBLE_GPU: run inside the allocated CUDA GPU job')
+ if selected is not None:
+  if not selected or any(device not in range(len(devices)) for device in selected):
+   raise AssetError(f'NATIVE_ASSET_DEVICE_NOT_VISIBLE: requested {selected!r}, {len(devices)} CUDA GPUs visible')
+  devices=[d for d in devices if d['logical_id'] in selected]
+ caps=[]
+ for d in devices:
+  cc=d.get('compute_capability')
+  if not isinstance(cc,list) or len(cc)!=2 or any(type(v) is not int or v<0 for v in cc):
+   raise AssetError('NATIVE_ASSET_COMPUTE_CAPABILITY')
+  caps.append(10*cc[0]+cc[1])
+ return sorted(set(caps))
+
+def _jit_policy(env):
+ force=env.get('CUDA_FORCE_PTX_JIT',env.get('CUDA_FORCE_JIT'))=='1'
+ disable=env.get('CUDA_DISABLE_PTX_JIT',env.get('CUDA_DISABLE_JIT'))=='1'
+ if force and disable:raise AssetError('NATIVE_ASSET_JIT_FLAGS_CONFLICT: enable or disable CUDA PTX JIT, or unset both settings')
+ return force,disable
+
+def check_cuda_images(build,caps,driver,toolkit,env):
+ force,disable=_jit_policy(env)
+ cubins=build.get('architectures',[])
+ ptx=build.get('ptx_architectures',[])
+ jit_api=toolkit_driver_api(build.get('cuda_toolkit') or toolkit)
+ missing=[];requires_jit=[]
+ for cc in caps:
+  if not force and any(a//10==cc//10 and a<=cc for a in cubins):continue
+  if not disable and any(a<=cc for a in ptx):requires_jit.append(cc)
+  else:missing.append(cc)
+ if missing:
+  raise AssetError('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: no compatible CUDA image under the current JIT settings for '+','.join(f'SM{cc}' for cc in missing))
+ if requires_jit and jit_api is not None and driver<jit_api:
+  raise DriverCompatibilityError(f'NATIVE_ASSET_PTX_DRIVER_UNSUPPORTED: CUDA driver API {driver}, PTX requires {jit_api} for '+','.join(f'SM{cc}' for cc in requires_jit))
+
+def loader_with_driver(env,directory=None,*,after=None):
+ result=dict(env)
+ if directory is not None:
+  inherited=result.get('LD_LIBRARY_PATH');paths=inherited.split(os.pathsep) if inherited else []
+  if str(directory) in paths:paths.remove(str(directory))
+  position=1 if paths and paths[0]==str(after) else 0
+  paths.insert(position,str(directory))
+  result['LD_LIBRARY_PATH']=os.pathsep.join(paths)
+ return result
+
+def driver_library_stamp(directory):
+ if directory is None:return None
+ try:
+  path=(directory/'libcuda.so.1').resolve(strict=True)
+  stamp=path.stat()
+  return (path,stamp.st_dev,stamp.st_ino,stamp.st_size,stamp.st_mtime_ns)
+ except OSError:return None
+
+def _compat_directories(toolkit):
+ candidates=[];seen=set()
+ for root in Path('/usr/local').glob('cuda-*'):
+  version=toolkit_driver_api(root.name.removeprefix('cuda-'))
+  library=root/'compat/libcuda.so.1'
+  if version is not None and library.is_file():
+   candidates.append((version==toolkit_driver_api(toolkit),version,library.parent))
+ for _,_,directory in sorted(candidates,reverse=True):
+  identity=(directory/'libcuda.so.1').resolve()
+  if identity not in seen:
+   seen.add(identity)
+   yield directory
+ directory=Path('/usr/local/cuda/compat');library=directory/'libcuda.so.1'
+ if library.is_file() and library.resolve() not in seen:yield directory
+
+def compatible_driver(validate,env,toolkit,*,runtime=None,after=None):
+ """Use the working host driver, or a preinstalled NVIDIA driver compatibility package."""
+ deadline=time.monotonic()+20
+ def probe(candidate):
+  remaining=deadline-time.monotonic()
+  if remaining<=0:raise AssetError('NATIVE_ASSET_PROBE_TIMEOUT: CUDA driver selection exceeded its deadline')
+  command=None if runtime is None else [sys.executable,'-m','multigpubfs._native_hardware',str(runtime)]
+  hardware=run_hardware_probe(command,timeout=remaining,env=candidate)
+  validate(hardware)
+  return hardware
+ try:return probe(env),None
+ except DriverCompatibilityError as error:
+  failure=error
+ for _,directory in zip(range(3),_compat_directories(toolkit)):
+  if str(directory) in env.get('LD_LIBRARY_PATH','').split(os.pathsep):continue
+  try:return probe(loader_with_driver(env,directory,after=after)),directory
+  except DriverCompatibilityError as error:failure=error
+ raise DriverCompatibilityError(f'{failure}; update the host NVIDIA driver to one that supports the GPU and CUDA {toolkit}, or expose an NVIDIA-supported cuda-compat package on a compatible system') from failure
+
 def digest(path):
  h=hashlib.sha256()
  with Path(path).open('rb') as f:
@@ -52,7 +159,12 @@ def run_hardware_probe(command=None,timeout=20,*,env=None):
    if not _stop_hardware_probe(p,owned_group):
     _probe_blocked=True;raise AssetError('NATIVE_ASSET_PROBE_TIMEOUT OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED') from error
    raise AssetError('NATIVE_ASSET_PROBE_TIMEOUT: CUDA hardware discovery exceeded its separate deadline') from error
-  if p.returncode:raise AssetError('NATIVE_ASSET_HARDWARE_UNAVAILABLE: '+(err or out)[-4000:])
+  if p.returncode:
+   try:failure=json.loads(out)
+   except ValueError:failure=None
+   if isinstance(failure,dict) and isinstance(failure.get('driver_error'),str):
+    raise DriverCompatibilityError('NATIVE_ASSET_DRIVER_UNAVAILABLE: '+failure['driver_error'][-4000:])
+   raise AssetError('NATIVE_ASSET_HARDWARE_UNAVAILABLE: '+(err or out)[-4000:])
   try:value=json.loads(out)
   except ValueError as error:raise AssetError('NATIVE_ASSET_HARDWARE_RESPONSE') from error
   if not isinstance(value,dict):raise AssetError('NATIVE_ASSET_HARDWARE_RESPONSE')
@@ -109,16 +221,11 @@ class AssetManager:
     except BlockingIOError:self._remaining(deadline);time.sleep(.05)
    try:yield
    finally:fcntl.flock(f,fcntl.LOCK_UN)
- def select(self,hardware,*,universal=False):
-  if type(hardware.get('driver_api')) is not int or hardware['driver_api']<self.index.get('driver_minimum',12000):raise AssetError('NATIVE_ASSET_DRIVER_UNSUPPORTED: compatible CUDA driver is required')
-  devices=hardware.get('devices',[])
-  if not devices or len(devices)>128 or {d.get('logical_id') for d in devices}!=set(range(len(devices))):raise AssetError('NATIVE_ASSET_NO_VISIBLE_GPU: run inside the allocated CUDA GPU job')
-  caps=[]
-  for d in devices:
-   cc=d.get('compute_capability')
-   if not isinstance(cc,list) or len(cc)!=2 or any(type(v) is not int or v<0 for v in cc):raise AssetError('NATIVE_ASSET_COMPUTE_CAPABILITY')
-   caps.append(10*cc[0]+cc[1])
-  if not universal:
+ def select(self,hardware,*,universal=False,devices=None):
+  driver=_driver_api(hardware,self.index.get('driver_minimum',12000))
+  caps=_device_architectures(hardware,devices)
+  force,_=_jit_policy(os.environ)
+  if not universal and not force:
    candidates=[]
    for key,name in self.index['production'].items():
     if key=='universal':continue
@@ -126,12 +233,15 @@ class AssetManager:
     if all(target//10==cc//10 and target%10<=cc%10 for cc in caps):candidates.append((target,name))
    if candidates:return max(candidates)[1]
   name=self.index['production'].get('universal');build=self.index['components'].get(name,{}).get('build',{})
-  def supported(cc):return any(a//10==cc//10 and a%10<=cc%10 for a in build.get('architectures',[])) or any(a<=cc for a in build.get('ptx_architectures',[]))
-  if name and all(supported(cc) for cc in caps):return name
+  if name:
+   try:check_cuda_images(build,caps,driver,self.index['native_metadata'].get('cuda_toolkit'),os.environ)
+   except DriverCompatibilityError:raise
+   except AssetError as error:
+    if not universal:raise
+    raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNSUPPORTED: '+str(error)) from error
+   return name
   if universal:
-   if not name:raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNAVAILABLE: the package has no pinned universal component')
-   unsupported=','.join('SM'+str(cc) for cc in sorted(set(caps)) if not supported(cc))
-   raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNSUPPORTED: '+unsupported)
+   raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNAVAILABLE: the package has no pinned universal component')
   raise AssetError('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: no compatible published cubin/PTX component')
  def _component(self,name,deadline):
   c=self.index['components'][name];folder=self.cache/'components'/c['sha256']
@@ -238,8 +348,8 @@ class AssetManager:
   destination.parent.mkdir(parents=True,exist_ok=True)
   try:os.link(source,destination)
   except OSError:shutil.copyfile(source,destination);destination.chmod(source.stat().st_mode&0o777)
- def prepare(self,hardware,*,universal=False):
-  selected=self.select(hardware,universal=universal);deadline=time.monotonic()+self.timeout;root=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
+ def prepare(self,hardware,*,universal=False,devices=None):
+  selected=self.select(hardware,universal=universal,devices=devices);deadline=time.monotonic()+self.timeout;root=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
   with self._lock('bundle-'+root.name,deadline):
    if root.exists():return self._verify(root,selected)
    common=self._component(self.index['common'],deadline);cli=self._component(self.index['executable'],deadline) if 'executable' in self.index else None;cuda=self._component(selected,deadline)
@@ -273,35 +383,52 @@ class AssetManager:
 _roots={}
 def index_path():return Path(__file__).with_name('native_assets.json')
 def cache_path():return Path(os.environ.get('MGBFS_NATIVE_CACHE') or Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'multigpubfs/native')
-def _key(path,universal):
+def _key(path,universal,devices):
  path=Path(path)
  try:st=path.stat();revision=(st.st_size,st.st_mtime_ns)
  except OSError:revision=None
- return (str(path.resolve()),revision,str(cache_path().expanduser().resolve()),os.environ.get('CUDA_VISIBLE_DEVICES'),os.environ.get('NVIDIA_VISIBLE_DEVICES'),os.environ.get('LD_LIBRARY_PATH'),os.environ.get('LD_PRELOAD'),universal)
-def current_root(path=None,*,universal=False):
- value=_roots.get(_key(path or index_path(),universal));return value[0] if value and (value[0]/'bin/mgbfs').is_file() else None
-def ensure_runtime(path=None,*,universal=False):
+ return (str(path.resolve()),revision,str(cache_path().expanduser().resolve()),
+         tuple(os.environ.get(k) for k in DRIVER_ENV_KEYS),universal,devices)
+def current_root(path=None,*,universal=False,devices=None):
+ key=_key(path or index_path(),universal,devices)
+ if value:=_prepared(key):return value[0]
+ if devices is None:
+  for candidate in reversed(_roots):
+   if candidate[:-1]==key[:-1] and (value:=_prepared(candidate)):return value[0]
+ return None
+def _prepared(key):
+ value=_roots.get(key)
+ if value and (value[0]/'bin/mgbfs').is_file() and value[4]==driver_library_stamp(value[3]):return value
+ return None
+def prepared_driver_directory(root,path=None,*,universal=False,devices=None):
+ value=_prepared(_key(path or index_path(),universal,devices))
+ return value[3] if value and value[0]==root else None
+def ensure_runtime(path=None,*,universal=False,devices=None):
  if _probe_blocked:raise AssetError('OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED: native launch is blocked')
- path=Path(path or index_path());key=_key(path,universal)
- if key in _roots and (_roots[key][0]/'bin/mgbfs').is_file():return _roots[key][0]
+ path=Path(path or index_path());key=_key(path,universal,devices)
+ if value:=_prepared(key):return value[0]
  if platform.system()!='Linux' or platform.machine() not in ('x86_64','AMD64'):raise AssetError('NATIVE_ASSET_PLATFORM_UNSUPPORTED: Linux x86_64 NVIDIA execution is required')
  if not path.is_file():raise AssetError('NATIVE_ASSET_INDEX_NOT_INSTALLED')
- index=json.loads(path.read_text());manager=AssetManager(index,cache_path());hardware=run_hardware_probe();root=manager.prepare(hardware,universal=universal);_roots[key]=(root,manager,hardware);return root
+ index=json.loads(path.read_text());manager=AssetManager(index,cache_path())
+ toolkit=index['native_metadata'].get('cuda_toolkit')
+ driver_env=loader_with_driver(os.environ,_SYSTEM_DRIVER_DIR if _SYSTEM_DRIVER_DIR.is_dir() else None)
+ hardware,driver=compatible_driver(lambda data:manager.select(data,universal=universal,devices=devices),driver_env,toolkit)
+ root=manager.prepare(hardware,universal=universal,devices=devices);_roots[key]=(root,manager,hardware,driver,driver_library_stamp(driver));return root
 def ensure_variant(root,identifier,*,deadline=None):
  root=Path(root).resolve()
- for prepared,manager,hardware in _roots.values():
+ for prepared,manager,_,_,_ in _roots.values():
   if prepared==root:return manager.ensure_variant(root,identifier,timeout=None if deadline is None else deadline-time.monotonic())
  ensure_runtime()
- for prepared,manager,hardware in _roots.values():
+ for prepared,manager,_,_,_ in _roots.values():
   if prepared==root:return manager.ensure_variant(root,identifier,timeout=None if deadline is None else deadline-time.monotonic())
  raise AssetError('NATIVE_ASSET_ROOT_IDENTITY')
 def status(root=None):
- for prepared,manager,hardware in _roots.values():
+ for prepared,manager,hardware,driver,_ in _roots.values():
   if root is None or Path(root).resolve()==prepared:
    manifest=json.loads((prepared/'manifest.json').read_text())
    declared={k:manifest.get(k) for k in ('architectures','ptx_architectures','cuda_toolkit','cuda_runtime_linkage','production_build','native_binary_source_commit','cuda_library_source_commit','cuda_source_tree','cuda_kernel_source_sha256','elf_runtime_requirements')}
    info=Path(__file__).with_name('_package_info.json')
    if info.is_file():declared['package_source_commit']=json.loads(info.read_text()).get('source_commit')
    declared['declared_artifact_sha256']={k:manifest['sha256'].get(k) for k in ('bin/mgbfs','lib/libmgbfs_cuda.so','lib/libcudart.so.12','lib/libnccl.so.2')}
-   return {'status':'READY','native_build_declaration':declared,'root':str(prepared),'index_id':manager.index['id'],'index_sha256':manager.identity,'hardware':hardware,'selected_component':json.loads((prepared/'manifest.json').read_text())['native_delivery']['selected_component'],'transfers':list(manager.events),'downloaded_bytes':sum(x['downloaded_bytes'] for x in manager.events),'scope':'Verified files only; transfers are cumulative in this Python process; actual GPU/BFS acceptance is separate'}
+   return {'status':'READY','native_build_declaration':declared,'root':str(prepared),'index_id':manager.index['id'],'index_sha256':manager.identity,'hardware':hardware,'driver_compatibility_directory':str(driver) if driver is not None else None,'selected_component':manifest['native_delivery']['selected_component'],'transfers':list(manager.events),'downloaded_bytes':sum(x['downloaded_bytes'] for x in manager.events),'scope':'Verified files only; transfers are cumulative in this Python process; actual GPU/BFS acceptance is separate'}
  return {'status':'NOT_PREPARED','scope':'Import is offline; explicit GPU activation or a native request can prepare the runtime'}

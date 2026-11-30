@@ -1,0 +1,687 @@
+"""Local CUDA traversal for the TopSpin frontier codecs."""
+
+import ctypes as ct
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+_MODES = {"dense": 0, "ring": 1}
+_LEGACY_DEGREES = (9, 12, 13)
+_ARENA_MODES = {"three-plane": 4, "two-bit": 8}
+_ARENA_FAMILIES = {(14, 9), (18, 9)}
+_MAX_DEGREE = 16
+_MAX_ROTATION_DEGREE = 13
+_MAX_OFF_RING_MOVES = 16
+_MIN_AUTOMATIC_ROTATION_DOMAIN = 1 << 28
+_MAX_DEVICES = 128
+_LAYER_CAPACITY = 4096
+_TERMINAL_CAPACITY = 4096
+_SAMPLE_CAPACITY = 1000
+_ABSENT = (1 << 32) - 1
+_DENSE_CONTEXT_GUARD = 64 << 20
+
+
+class FrontierUnavailable(RuntimeError):
+    """The native rank codec could not be admitted before expansion."""
+
+
+def _rotation_reversal(graph):
+    if graph.action["kind"] != "permutation":
+        return None
+    degree = graph.state_elements
+    identity = tuple(range(degree))
+    generators = set(map(tuple, graph.action["generators"]))
+    moves = generators - {identity}
+    if len(moves) > 3:
+        return None
+    active = tuple(index for index in identity if any(move[index] != index for move in moves))
+    n = len(active)
+    if not n:
+        return (0,), 1
+    if n > max(_MAX_DEGREE, *(degree for degree, _ in _ARENA_FAMILIES)):
+        return None
+    if len({graph.start[index] for index in active}) != n:
+        return None
+    for rotation in sorted(moves):
+        order = [active[0]]
+        for _ in range(1, n):
+            order.append(rotation[order[-1]])
+        if set(order) != set(active) or rotation[order[-1]] != order[0]:
+            continue
+        inverse = list(identity)
+        for source, target in zip(order, order[-1:] + order[:-1]):
+            inverse[source] = target
+        inverse = tuple(inverse)
+        if inverse not in moves:
+            continue
+        other = moves - {rotation, inverse}
+        if not other:
+            # On two coordinates a reversal may be the same move as both rotations.
+            return tuple(order), 2 if n == 2 and identity not in generators else 1
+        if len(other) != 1:
+            continue
+        reversal = next(iter(other))
+        for anchor in range(n):
+            positions = order[anchor:] + order[:anchor]
+            k = positions.index(reversal[positions[0]]) + 1
+            if all(reversal[source] == target for source, target in
+                   zip(positions, positions[:k][::-1] + positions[k:])):
+                return tuple(positions), k
+    return None
+
+
+def _rank_layout(n, k, arena=None):
+    if arena is not None:
+        half = n // 2
+        return "alternating_even", (math.factorial(half - 1) // 2) * (math.factorial(half) // 2)
+    if n <= 2 or k == 1:
+        return "cyclic", 1
+    if k >= n - 1:
+        return "dihedral", 2
+    if n % 2 == 0 and k % 2 == 1:
+        half = n // 2
+        return "alternating_parity", math.factorial(half - 1) * math.factorial(half)
+    if n % 2 == 1 and (k // 2) % 2 == 0:
+        return "even_permutations", math.factorial(n - 1) // 2
+    return "permutations", math.factorial(n - 1)
+
+
+def _rotation_actions(graph, max_seconds):
+    """Translate an explicit positional cycle and other exact permutation moves."""
+    if graph.action["kind"] != "permutation":
+        return None
+    identity = tuple(range(graph.state_elements))
+    moves = sorted(set(map(tuple, graph.action["generators"])) - {identity})
+    active = tuple(index for index in identity if any(move[index] != index for move in moves))
+    n = len(active)
+    if (not 3 <= n <= _MAX_ROTATION_DEGREE or len(moves) > n - 1 + _MAX_OFF_RING_MOVES
+            or len({graph.start[i] for i in active}) != n):
+        return None
+    best = None
+    full = False
+    for cycle in moves:
+        coordinates = [active[0]]
+        for _ in range(n - 1):
+            coordinates.append(cycle[coordinates[-1]])
+        if set(coordinates) != set(active) or cycle[coordinates[-1]] != coordinates[0]:
+            continue
+        position = {key: index for index, key in enumerate(coordinates)}
+        rows = [tuple(position[move[key]] for key in coordinates) for move in moves]
+        shifts = sum(all(source == (i + row[0]) % n for i, source in enumerate(row)) for row in rows)
+        if len(rows) - shifts > _MAX_OFF_RING_MOVES:
+            continue
+        even = n % 2 and not any(
+            sum(a > b for i, a in enumerate(row) for b in row[i + 1:]) % 2 for row in rows
+        )
+        rings = math.factorial(n - 1)
+        layout = "permutations"
+        if shifts == len(rows):
+            rings, layout = 1, "cyclic"
+        elif even:
+            rings, layout = rings // 2, "even_permutations"
+        # Conjugating all transpositions by the cycle gives a circulant
+        # graph of positions. Its edges generate S_n when it is connected.
+        supports = [tuple(i for i, source in enumerate(row) if i != source) for row in rows]
+        separation_gcd = n
+        for support in supports:
+            if len(support) == 2:
+                separation_gcd = math.gcd(separation_gcd, support[1] - support[0])
+        full |= separation_gcd == 1
+        if best is None or shifts > best["rotation_shifts"]:
+            best = {"n": n, "rank_layout": layout, "rank_domain": rings * n, "mode": "dense",
+                    "coordinates": coordinates, "rotation_moves": rows, "rotation_shifts": shifts,
+                    "ring_capacity": 0, "max_seconds": max_seconds}
+    if best is not None:
+        best["rotation_full_domain"] = full
+    return best
+
+
+def dihedral_request(graph, max_seconds):
+    from .orbit_actions import discover_dihedral_orbit
+    from .work_limits import normalize
+
+    orbit = discover_dihedral_orbit(graph)
+    if orbit is None:
+        return None
+    request = {"n": len(orbit.coordinates), "rank_layout": "dihedral_permutations",
+               "rank_domain": orbit.rank_domain, "allocated_rank_domain": orbit.allocated_rank_domain,
+               "mode": "dense", "coordinates": orbit.coordinates,
+               "rotation_moves": orbit.moves, "orbit_kind": "dihedral",
+               "orbit_local_generators": orbit.local_generators, "rotation_full_domain": orbit.full_domain,
+               "ring_capacity": 0, "max_seconds": normalize(max_seconds)}
+    if orbit.start_tokens is not None:
+        request.update(rank_layout="dihedral_multiset", start_tokens=orbit.start_tokens, token_labels=orbit.labels)
+    return request
+
+
+def prepare(graph, max_seconds, options):
+    from .work_limits import normalize
+
+    mode = options.get("topspin_frontier")
+    if not isinstance(mode, str) or mode not in _MODES:
+        raise ValueError("INVALID_TOPSPIN_FRONTIER: expected dense or ring")
+    if options.keys() - {"topspin_frontier", "topspin_ring_capacity", "topspin_arena"}:
+        raise ValueError("TOPSPIN_FRONTIER_INCOMPATIBLE_NATIVE_OPTIONS")
+    arena = options.get("topspin_arena")
+    if "topspin_arena" in options:
+        if not isinstance(arena, str) or arena not in _ARENA_MODES:
+            raise ValueError("INVALID_TOPSPIN_ARENA: expected three-plane or two-bit")
+        if mode != "dense":
+            raise ValueError("TOPSPIN_ARENA_REQUIRES_DENSE_FRONTIER")
+    ring_capacity = options.get("topspin_ring_capacity", 0)
+    if "topspin_ring_capacity" in options and (
+            mode != "ring" or type(ring_capacity) is not int or not 1 <= ring_capacity <= _ABSENT):
+        raise ValueError("TOPSPIN_RING_CAPACITY_REQUIRES_RING_AND_UINT32")
+
+    unsupported = ("TOPSPIN_FRONTIER_UNSUPPORTED_GRAPH: expected a supported rotation, reversal "
+                   "or dihedral permutation action")
+    relation = _rotation_reversal(graph)
+    if relation is None:
+        if mode == "dense" and arena is None:
+            rotation = _rotation_actions(graph, normalize(max_seconds))
+            dihedral = dihedral_request(graph, max_seconds)
+            if dihedral is not None and (rotation is None or
+                    dihedral["orbit_local_generators"] > rotation["rotation_shifts"]):
+                return dihedral
+            if rotation is not None:
+                return rotation
+        raise ValueError(unsupported)
+    coordinates, k = relation
+    n = len(coordinates)
+    if not (n <= _MAX_DEGREE or (n, k) in _ARENA_FAMILIES and arena is not None):
+        raise ValueError(unsupported)
+    if arena is not None and (n, k) not in _ARENA_FAMILIES:
+        raise ValueError("TOPSPIN_ARENA_UNSUPPORTED_GRAPH: expected TopSpin(14,9) or TopSpin(18,9)")
+    layout, rings = _rank_layout(n, k, arena)
+    if n > 13 and layout in {"permutations", "even_permutations"}:
+        raise ValueError("TOPSPIN_FRONTIER_RANK_DOMAIN_TOO_LARGE: factorial layouts require n <= 13")
+    request = {"n": n, "k": k, "rank_layout": layout, "rank_domain": rings * n, "mode": mode,
+               "coordinates": coordinates,
+               "ring_capacity": ring_capacity, "max_seconds": normalize(max_seconds)}
+    if arena is not None:
+        request["arena"] = arena
+    return request
+
+
+def automatic_requests(graph, max_seconds, env):
+    from .memory_admission import explicit_frontier_environment
+    from .work_limits import normalize
+
+    # Explicit backend, transport, placement and capacity choices must survive tuning.
+    if explicit_frontier_environment(env):
+        return ()
+    relation = _rotation_reversal(graph)
+    if relation is None:
+        general = _rotation_actions(graph, normalize(max_seconds))
+        if general is not None and general["rank_domain"] >= _MIN_AUTOMATIC_ROTATION_DOMAIN and general["rotation_full_domain"] and (
+            2 * general["rotation_shifts"] >= len(general["rotation_moves"])
+        ):
+            return (general,)
+        return ()
+    coordinates, k = relation
+    n = len(coordinates)
+    if not 8 <= n <= _MAX_DEGREE and (n, k) not in _ARENA_FAMILIES:
+        return ()
+    automatic_arenas = ("three-plane", "two-bit") if (n, k) in _ARENA_FAMILIES else (None,)
+    result = []
+    for arena in automatic_arenas:
+        layout, rings = _rank_layout(n, k, arena)
+        if rings * n < 1 << 16 or n > 13 and layout in {"permutations", "even_permutations"}:
+            continue
+        options = {"topspin_frontier": "dense"}
+        if arena is not None:
+            options["topspin_arena"] = arena
+        result.append(prepare(graph, max_seconds, options))
+    return result
+
+
+class _Result(ct.Structure):
+    _fields_ = [
+        ("states", ct.c_uint64), ("wall_ns", ct.c_uint64), ("warmup_ns", ct.c_uint64),
+        ("frontier_peak_bytes", ct.c_uint64), ("allocated_bytes", ct.c_uint64 * 2),
+        ("sampled_used_bytes", ct.c_uint64 * 2), ("sent_bytes", ct.c_uint64),
+        ("sent_messages", ct.c_uint64), ("layer_count", ct.c_uint32),
+        ("penultimate_count", ct.c_uint32), ("terminal_count", ct.c_uint32),
+        ("status", ct.c_uint32),
+    ]
+
+
+_Cancel = ct.CFUNCTYPE(ct.c_int, ct.c_void_p)
+
+
+def _dihedral_function(library, request):
+    function = getattr(library, "mgbfs_dihedral_traverse_v2", None)
+    if function is not None:
+        return function, 2
+    multiset = request.get("start_tokens") is not None
+    name = "mgbfs_dihedral_multiset_traverse_v1" if multiset else "mgbfs_dihedral_traverse_v1"
+    function = getattr(library, name, None)
+    maximum = getattr(library, "mgbfs_dihedral_max_degree_v1", None)
+    limit = 13
+    if maximum is not None:
+        maximum.argtypes = []
+        maximum.restype = ct.c_uint32
+        limit = maximum()
+    if function is None or request["n"] > limit:
+        raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library")
+    return function, 1
+
+
+def _frontier_dependency(native, env):
+    from .autotune import _dependency_identity
+
+    dependency = _dependency_identity(native, env)
+    library = next((item[1] for item in (dependency or {}).get("resolved_dependencies", [])
+                    if item[0] == "libmgbfs_cuda.so"), None)
+    if library is None:
+        raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: failed to resolve libmgbfs_cuda.so")
+    return dependency, library
+
+
+def _dihedral_owner_plan(request, inventory, *, weighted):
+    phases = 2 * request["n"]
+    rings = request["allocated_rank_domain"] // phases
+    world = len(inventory)
+    edges = max(1, len(request["rotation_moves"]) - request["orbit_local_generators"])
+    slot = phases * edges
+    payload_bytes = 8 if math.factorial(request["n"]) > _ABSENT else 4
+    budgets = tuple(max(0, item["free_bytes"] - item.get("additional_reserve_bytes", 0)) for item in inventory)
+
+    def guarded_bytes(count):
+        states = count * phases
+        # Native allocates three u32 planes, one counter record and the bounded
+        # evidence buffer. Reserve the minimum usable exchange tile for each
+        # live rank; native admission may choose a larger tile from remaining VRAM.
+        gpu = 12 * ((states + 31) // 32) + 40 + 8 * min(states, _TERMINAL_CAPACITY)
+        if count and world > 1:
+            send = min(states * edges, slot)
+            receive = min((rings - count) * phases * edges, slot)
+            gpu += (send * (2 if world > 2 else 1) + receive) * payload_bytes
+            if world > 2:
+                gpu += 3 * _MAX_DEVICES * 4
+        return gpu + _DENSE_CONTEXT_GUARD
+
+    boundaries = tuple(index * rings // world for index in range(world + 1))
+    counts = tuple(end - begin for begin, end in zip(boundaries, boundaries[1:]))
+    if any(guarded_bytes(count) > budget for count, budget in zip(counts, budgets)):
+        if not weighted:
+            raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: equal owner intervals exceed a rank's usable VRAM")
+        capacities = []
+        for budget in budgets:
+            if budget < guarded_bytes(0):
+                raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: a rank cannot reserve the CUDA context guard")
+            low, high = 0, rings
+            while low < high:
+                middle = (low + high + 1) // 2
+                if guarded_bytes(middle) <= budget:
+                    low = middle
+                else:
+                    high = middle - 1
+            capacities.append(low)
+        if sum(capacities) < rings:
+            raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: insufficient aggregate capacity for all exact orbit intervals")
+        low, high = 0, max(capacities)
+        while low < high:
+            middle = (low + high) // 2
+            if sum(min(capacity, middle) for capacity in capacities) >= rings:
+                high = middle
+            else:
+                low = middle + 1
+        ends = [0]
+        for capacity in capacities:
+            ends.append(min(rings, ends[-1] + min(capacity, low)))
+        counts = tuple(end - begin for begin, end in zip(ends, ends[1:]))
+        boundaries = tuple(ends)
+    return boundaries[1:], tuple(guarded_bytes(count) for count in counts)
+
+
+def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=None, v2_available=False):
+    """Admit an exact local orbit ABI and its full per-rank memory geometry."""
+    if (not 1 <= len(devices) <= _MAX_DEVICES or len(set(devices)) != len(devices)
+            or any(type(device) is not int or not 0 <= device < _ABSENT for device in devices)):
+        raise FrontierUnavailable("DIHEDRAL_FRONTIER_TOPOLOGY: expected distinct CUDA devices visible in one process")
+    if not inventory or len(inventory) != len(devices) or any(type(row.get("free_bytes")) is not int for row in inventory):
+        raise FrontierUnavailable("DIHEDRAL_FRONTIER_INVENTORY_UNAVAILABLE: missing live per-device VRAM")
+    if v2_available:
+        # key-info already loaded and queried this CUDA library. The actual
+        # traversal verifies the selected ABI again before it allocates.
+        abi = 2
+    else:
+        _, library = _frontier_dependency(native, env)
+        abi = _invoke(dict(request, library=library, devices=devices, probe_abi=True), env, deadline)["dihedral_abi"]
+    ends, required = _dihedral_owner_plan(request, inventory, weighted=abi >= 2)
+    return dict(request, owner_ends=ends, guarded_minimum_bytes_by_rank=required, dihedral_abi=abi)
+
+
+def _native_call(request):
+    try:
+        library = ct.CDLL(request["library"])
+    except OSError as error:
+        raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library") from error
+    u32, u64 = ct.c_uint32, ct.c_uint64
+    moves = request.get("rotation_moves")
+    action_types = [u32]
+    action = [request["n"]]
+    rotation_types, rotation_args = [], []
+    committed = None
+    if moves is None:
+        function = getattr(library, "mgbfs_topspin_traverse_v3", None)
+        action_types.append(u32)
+        action.append(request["k"])
+    else:
+        orbit = request.get("orbit_kind", "rotation")
+        if orbit == "dihedral":
+            function, abi = _dihedral_function(library, request)
+            if request.get("probe_abi"):
+                return {"dihedral_abi": abi}
+            if abi < request.get("dihedral_abi", 1):
+                raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: live library changed after planning")
+        else:
+            function = getattr(library, "mgbfs_rotation_traverse_v1", None)
+        if function is None:
+            raise FrontierUnavailable(f"{orbit.upper()}_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library")
+        permutations = (u32 * (len(moves) * request["n"]))(*(source for row in moves for source in row))
+        rotation_types = [ct.POINTER(u32), u32]
+        rotation_args = [permutations, len(moves)]
+        if orbit == "dihedral":
+            tokens = request.get("start_tokens")
+            if tokens is not None or abi >= 2:
+                rotation_types.append(ct.POINTER(u32))
+                rotation_args.append(None if tokens is None else (u32 * len(tokens))(*tokens))
+            if abi >= 2:
+                ends = request.get("owner_ends")
+                owner_ends = None if ends is None else (u64 * len(ends))(*ends)
+                committed = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
+                rotation_types.extend((ct.POINTER(u64), ct.POINTER(u64)))
+                rotation_args.extend((owner_ends, committed))
+    v3 = function is not None
+    if not v3:
+        function = getattr(library, "mgbfs_topspin_traverse_v2", None)
+    arena = request.get("arena")
+    mode = _MODES[request["mode"]] if arena is None else _ARENA_MODES[arena]
+    if arena is not None:
+        supported_modes = getattr(library, "mgbfs_topspin_arena_modes_v1", None)
+        if supported_modes is not None:
+            supported_modes.argtypes = []
+            supported_modes.restype = u32
+        if function is None or supported_modes is None or not (supported_modes() & mode):
+            raise FrontierUnavailable(f"TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild CUDA library for {arena}")
+    terminal_id = u64
+    if function is None:
+        if request["n"] in _LEGACY_DEGREES and request["k"] == 4:
+            function = getattr(library, "mgbfs_topspin_traverse_v1", None)
+        if function is None:
+            raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library")
+        terminal_id = u32
+    devices = (u32 * len(request["devices"]))(*request["devices"])
+    metrics = ()
+    metric_types = []
+    if v3:
+        # V3 appends full per-device metrics to the V2 signature.
+        allocated, used = (u64 * len(devices))(), (u64 * len(devices))()
+        metrics = (allocated, used, len(devices))
+        metric_types = [ct.POINTER(u64), ct.POINTER(u64), u32]
+    elif len(devices) > 2 or request["n"] == 18 and len(devices) != 2:
+        raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rank count requires CUDA V3")
+    function.argtypes = [*action_types, u32, ct.POINTER(u32), u32, u32, u32,
+                         ct.POINTER(u64), u32, ct.POINTER(terminal_id), ct.POINTER(terminal_id), u32,
+                         ct.POINTER(_Result), _Cancel, ct.c_void_p, ct.c_char_p, ct.c_size_t, *metric_types,
+                         *rotation_types]
+    function.restype = ct.c_int
+
+    layers = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
+    previous = (terminal_id * _TERMINAL_CAPACITY)()
+    terminal = (terminal_id * _TERMINAL_CAPACITY)()
+    result = _Result()
+    error = ct.create_string_buffer(4096)
+    seconds = request["max_seconds"]
+    deadline = None
+    pilot_end = request.get("pilot_soft_deadline")
+
+    @_Cancel
+    def cancel(_):
+        nonlocal deadline
+        now = time.monotonic()
+        if pilot_end is not None and now >= pilot_end:
+            return 1
+        if seconds is None:
+            return 0
+        if deadline is None:
+            deadline = now + seconds
+        return int(now >= deadline)
+
+    code = function(*action, mode, devices, len(devices), 0,
+                    request["ring_capacity"], layers, len(layers), previous, terminal, len(terminal),
+                    ct.byref(result), cancel, None, error, len(error), *metrics, *rotation_args)
+    if code:
+        message = error.value.decode(errors="replace")
+        if message.startswith(("TOPSPIN_DENSE_RANK_ADMISSION", "TOPSPIN_DEVICE_CAPACITY",
+                               "TOPSPIN_PINNED_TRANSPORT_ADMISSION", "unavailable TopSpin CUDA device")) or (
+                "out of memory" in message.lower() and message.startswith(
+                    ("cudaMalloc", "cudaHostAlloc", "cudaFree(nullptr)", "cudaStreamCreateWithFlags"))):
+            raise FrontierUnavailable(message)
+        raise RuntimeError(f"TOPSPIN_FRONTIER_NATIVE_FAILURE {code}: {message}")
+    if result.layer_count > len(layers):
+        raise RuntimeError("TOPSPIN_FRONTIER_INVALID_LAYER_COUNT")
+
+    def ids(values, count):
+        if count == _ABSENT:
+            return None
+        if count > len(values):
+            raise RuntimeError("TOPSPIN_FRONTIER_INVALID_EVIDENCE_COUNT")
+        return values[:count]
+
+    return {"layers": layers[:result.layer_count], "status": result.status, "states": result.states,
+            "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
+            "wall_ns": result.wall_ns, "frontier_peak_bytes": result.frontier_peak_bytes,
+            "allocated_bytes": allocated[:] if metrics else result.allocated_bytes[:len(devices)],
+            "sampled_used_bytes": used[:] if metrics else result.sampled_used_bytes[:len(devices)],
+            "sent_bytes": result.sent_bytes, "sent_messages": result.sent_messages,
+            "previous_ids": ids(previous, result.penultimate_count),
+            "terminal_ids": ids(terminal, result.terminal_count)}
+
+
+def _invoke(request, env, pilot_deadline=None):
+    from .process_control import ProfileBudgetExpired, run
+
+    # An isolated process uses the same loader environment as the native CLI.
+    # A native failure or hard timeout leaves the session's other workers intact.
+    seconds = request["max_seconds"]
+    with tempfile.TemporaryDirectory(prefix="mgbfs-topspin-") as directory:
+        receipt = Path(directory) / "native.json"
+        command = [sys.executable, os.fspath(Path(__file__).resolve()), os.fspath(receipt)]
+        if pilot_deadline is not None and not request.get("probe_abi"):
+            request = dict(request, pilot_soft_deadline=pilot_deadline - 0.25)
+        kwargs = {"env": env, "input": json.dumps(request), "text": True, "capture_output": True}
+        if pilot_deadline is None:
+            process = run(command, timeout=None if seconds is None else seconds + 180, **kwargs)
+        else:
+            remaining = pilot_deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+            try:
+                process = subprocess.run(command, timeout=remaining, **kwargs)
+            except subprocess.TimeoutExpired as error:
+                raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE") from error
+        if process.returncode:
+            raise RuntimeError((process.stderr or process.stdout)[-4000:].strip()
+                               or f"TOPSPIN_FRONTIER_WORKER_FAILED: exit {process.returncode}")
+        payload = json.loads(receipt.read_bytes())
+        if "unavailable" in payload:
+            raise FrontierUnavailable(payload["unavailable"])
+        return payload
+
+
+def _unrank(rank, alphabet):
+    remaining = list(alphabet)
+    digits = []
+    parity = 0
+    for places in range(len(remaining) - 1, -1, -1):
+        index, rank = divmod(rank, math.factorial(places))
+        parity ^= index & 1
+        digits.append(remaining.pop(index))
+    return digits, parity
+
+
+def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
+    if ids is None:
+        return []
+    n = len(labels)
+    if (len(ids) != count or len(set(ids)) != count
+            or any(type(value) is not int or not 0 <= value < rank_domain for value in ids)):
+        raise RuntimeError("TOPSPIN_FRONTIER_INVALID_TERMINAL_IDS")
+    states = []
+    for identifier in ids:
+        if rank_layout == "dihedral_multiset":
+            from .orbit_actions import decode_dihedral_multiset_id
+
+            states.append(list(decode_dihedral_multiset_id(identifier, request["token_labels"], request["start_tokens"])))
+            continue
+        elif rank_layout == "dihedral_permutations":
+            rank, phase = divmod(identifier, 2 * n)
+            pair, rank = divmod(rank, math.factorial(n - 3))
+            first = 1
+            while pair >= n - 1 - first:
+                pair -= n - 1 - first
+                first += 1
+            last = n - 1 - pair
+            middle, _ = _unrank(rank, [label for label in range(1, n) if label not in (first, last)])
+            ring = [0, first, *middle, last]
+            sign = -1 if phase >= n else 1
+            states.append([labels[ring[(sign * (i - phase)) % n]] for i in range(n)])
+            continue
+        rank, phase = divmod(identifier, n)
+        if rank_layout in {"cyclic", "dihedral"}:
+            ring = list(range(n)) if rank == 0 else [0, *range(n - 1, 0, -1)]
+        elif rank_layout in {"alternating_parity", "alternating_even"}:
+            stride = 2 if rank_layout == "alternating_even" else 1
+            even_rank, odd_rank = divmod(rank, math.factorial(n // 2) // stride)
+            even_tokens, even_sign = _unrank(stride * even_rank, range(2, n, 2))
+            odd_tokens, odd_sign = _unrank(stride * odd_rank, range(1, n, 2))
+            if stride == 2:
+                if even_sign:
+                    even_tokens[-2], even_tokens[-1] = even_tokens[-1], even_tokens[-2]
+                if odd_sign:
+                    odd_tokens[-2], odd_tokens[-1] = odd_tokens[-1], odd_tokens[-2]
+            ring = [token for pair in zip([0, *even_tokens], odd_tokens) for token in pair]
+        else:
+            even_domain = rank_layout == "even_permutations"
+            suffix, parity = _unrank(2 * rank if even_domain else rank, range(1, n))
+            if even_domain and parity:
+                suffix[-2], suffix[-1] = suffix[-1], suffix[-2]
+            ring = [0, *suffix]
+        state = ring[-phase:] + ring[:-phase] if phase else ring
+        states.append([labels[index] for index in state])
+    return sorted(states)
+
+
+def traverse(graph, output, native, env, devices, request, *, pilot_deadline=None):
+    from .traversal_receipt import write_terminal_evidence
+
+    if not 1 <= len(devices) <= _MAX_DEVICES or any(device >= _ABSENT for device in devices):
+        raise ValueError("TOPSPIN_FRONTIER_CUDA_DEVICE_RANGE")
+    dependency, library = _frontier_dependency(native, env)
+    started = time.monotonic()
+    arguments = dict(request, devices=devices, library=library)
+    native_result = (_invoke(arguments, env) if pilot_deadline is None
+                     else _invoke(arguments, env, pilot_deadline))
+    sizes = native_result["layers"]
+    rank_layout = request["rank_layout"]
+    rank_domain = request["rank_domain"]
+    stops = {0: ("COMPLETE", "FRONTIER_EXHAUSTED"), 1: ("INCOMPLETE", "TIME_LIMIT"),
+             2: ("INCOMPLETE", "RING_CAPACITY_LIMIT"), 3: ("INCOMPLETE", "LAYER_CAPACITY_LIMIT")}
+    if native_result["status"] not in stops:
+        raise RuntimeError("TOPSPIN_FRONTIER_UNKNOWN_STATUS")
+    status, reason = stops[native_result["status"]]
+    total = sum(sizes)
+    if (not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes)
+            or total != native_result["states"] or total > rank_domain):
+        raise RuntimeError("TOPSPIN_FRONTIER_INVALID_LAYER_RECEIPT")
+    full_domain = "arena" in request or request.get("rotation_full_domain", False)
+    dihedral = request.get("orbit_kind") == "dihedral"
+    period = request["n"] * (2 if dihedral else 1)
+    if status == "COMPLETE" and (total % period or (full_domain and total != rank_domain)):
+        raise RuntimeError("TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT")
+
+    coordinates = request["coordinates"]
+    labels = [graph.start[index] for index in coordinates]
+    previous_size = sizes[-2] if len(sizes) > 1 else 0
+    current = _decode_ids(native_result["terminal_ids"], sizes[-1], labels, rank_layout, rank_domain, request)
+    previous = _decode_ids(native_result["previous_ids"], previous_size, labels, rank_layout, rank_domain, request)
+
+    def original_states(states):
+        restored = []
+        for state in states:
+            original = list(graph.start)
+            for coordinate, value in zip(coordinates, state):
+                original[coordinate] = value
+            restored.append(original)
+        return sorted(restored)
+
+    current, previous = original_states(current), original_states(previous)
+    if len(sizes) == 1:
+        current = [graph.start]
+    states = {"schema": 2, "state_encoding": "signed_int64_vectors", "current_sample_limit": _SAMPLE_CAPACITY,
+              "current": current[:_SAMPLE_CAPACITY],
+              "previous_small": previous if previous_size < _SAMPLE_CAPACITY else []}
+    states_text = json.dumps(states)
+    mode = request["mode"]
+    generalized = "rotation_moves" in request
+    family = request.get("orbit_kind", "rotation" if generalized else "topspin")
+    report = {
+        "schema": 2, "backend": f"{family}_{mode}_frontier",
+        "graph_digest": graph.digest(),
+        "frontier_mode": mode, "status": status, "reason": reason, "layer_sizes": sizes,
+        "topspin_n": request["n"],
+        "topspin_coordinates": list(coordinates),
+        "topspin_rank_layout": rank_layout, "topspin_rank_domain": rank_domain,
+        "bfs_seconds": native_result["wall_ns"] / 1e9, "wall_seconds": time.monotonic() - started,
+        "topspin_ring_capacity_per_device": request["ring_capacity"] if mode == "ring" else None,
+        "states_sha256": hashlib.sha256(states_text.encode("utf-8")).hexdigest(),
+        "devices": list(devices), "cuda_library_sha256": dependency["cuda_library_sha256"],
+        "frontier_peak_bytes": native_result["frontier_peak_bytes"],
+        "allocated_bytes_by_device": native_result["allocated_bytes"],
+        "sampled_used_bytes_by_device": native_result["sampled_used_bytes"],
+        "sent_bytes": native_result["sent_bytes"], "sent_messages": native_result["sent_messages"],
+    }
+    if dihedral:
+        report["orbit_local_generators"] = request["orbit_local_generators"]
+        report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
+        report["orbit_full_domain_certified"] = full_domain
+        if "owner_ends" in request:
+            report["orbit_owner_ends"] = list(request["owner_ends"])
+            report["orbit_guarded_minimum_bytes_by_rank"] = list(request["guarded_minimum_bytes_by_rank"])
+        if native_result.get("layer_committed_seconds") is not None:
+            report["layer_committed_seconds"] = native_result["layer_committed_seconds"]
+    elif generalized:
+        report["rotation_shifts"] = request["rotation_shifts"]
+        report["rotation_off_ring_generators"] = len(request["rotation_moves"]) - request["rotation_shifts"]
+        report["rotation_full_domain_certified"] = request["rotation_full_domain"]
+    else:
+        report["topspin_k"] = request["k"]
+    if "arena" in request:
+        report["topspin_arena"] = request["arena"]
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "states.json").write_text(states_text, encoding="utf-8")
+    if status == "COMPLETE" and len(current) == sizes[-1] and len(previous) == previous_size:
+        evidence = json.dumps({"schema": 1, "graph_digest": graph.digest(), "depth": len(sizes) - 1,
+                               "current": current, "previous_small": previous}, separators=(",", ":"))
+        if len(evidence.encode("utf-8")) <= 1 << 20:
+            report["terminal_states_sha256"] = hashlib.sha256(evidence.encode("utf-8")).hexdigest()
+            write_terminal_evidence(output, evidence)
+    return report
+
+
+if __name__ == "__main__":
+    try:
+        payload = _native_call(json.load(sys.stdin))
+    except FrontierUnavailable as error:
+        payload = {"unavailable": str(error)}
+    Path(sys.argv[1]).write_text(json.dumps(payload), encoding="utf-8")

@@ -3,7 +3,10 @@ import hashlib,json,os,secrets,shutil,socket,subprocess,tempfile,time,signal
 from pathlib import Path
 from .process_control import check_graph_admission, query as native_query, run as native_run
 from .graph_definition import _normalize_graph
-from .memory_admission import bitmap_pack4_bits, bounded_hash_available
+from .memory_admission import (
+ BITMAP_OWNER_LAYOUT_ENV, BitmapOwnerLayout, bitmap_owner_interval_suffix,
+ bitmap_pack4_bits, bounded_hash_available,
+)
 from .native_distribution import native_runtime
 
 _LEGACY_ARENA_CAPACITY = 0x7fff_fffe
@@ -19,7 +22,7 @@ _PACKET_RX = 'MGBFS_SEGMENT_PACKET_RX_SLOTS'
 _PACKET_ENV = (_PACKET_ADDR,_PACKET_BIND,_PACKET_RING,_PACKET_RX)
 
 def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_targets=None,
-                        path_bidirectional=False, path_window=None, path_max_depth=None):
+                        path_bidirectional=False, path_window=None, path_max_depth=None, save_all_states=False):
  if admission['graph_digest']!=digest:raise RuntimeError('GRAPH_ADMISSION_IDENTITY')
  config=dict(admission)
  if bitmap:
@@ -30,6 +33,7 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if path_targets is not None:config.update(path_targets=path_targets,path_bidirectional=path_bidirectional)
  if path_window is not None:config['path_window']=path_window
  if path_max_depth is not None:config['path_max_depth']=path_max_depth
+ if save_all_states:config['save_all_states']=True
  return config
 
 def _with_packet_job_token(config,env):
@@ -248,7 +252,7 @@ def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0):
 
 from .work_limits import normalize, wire, remaining as remaining_work, phase_expired
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -256,13 +260,16 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  With WORLD_SIZE/RANK/LOCAL_RANK and MASTER_ADDR/MASTER_PORT it uses
  the external-rank network launcher; one process owns one local GPU.
  With storage unspecified, a requested capacity beyond the legacy index
- range selects segmented storage for generic traversal.
+ range selects segmented storage for generic traversal. A local automatic
+ plan that reaches the legacy rolling index ceiling uses segmented storage
+ when the native runtime supports it.
  bitmap_pack4 opts into the four-bit frontier for atomic permutation bitmap
  with a 64-bit word per state. Wider small-alphabet graphs use 1–3 bits
  per coordinate. None honors MGBFS_SEGMENT_PACK4.
  resident_alphabet8 selects exact byte labels for wide segmented permutations.
  """
  graph=_normalize_graph(graph)
+ owner_suffix=bitmap_owner_interval_suffix(graph,bitmap_owner_layout)
  if device is not None and devices is not None:raise ValueError('DEVICE_SELECTION_CONFLICT')
  if device is not None:
   if type(device) is not int or device<0:raise ValueError('INVALID_DEVICE')
@@ -271,12 +278,27 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  max_seconds=normalize(max_seconds)
  if shards is not None and (type(shards) is not int or not 1<=shards<=4096):raise ValueError('INVALID_SHARDS')
  if type(autotune) is not bool:raise ValueError('INVALID_AUTOTUNE')
+ if type(save_all_states) is not bool:raise TypeError('save_all_states must be a bool')
+ if save_all_states and (_path_targets is not None or _profile_layers is not None or _prepare_external_env or _prepare_execution_env):
+  raise ValueError('STATE_ARCHIVE_REQUIRES_PRODUCTION_TRAVERSAL')
  if bitmap_pack4 is not None and type(bitmap_pack4) is not bool:raise ValueError('BITMAP_PACK4_INVALID')
  if segment_rows is not None and (type(segment_rows) is not int or not 1<=segment_rows<=1<<32):raise ValueError('INVALID_SEGMENT_ROWS')
  if bitmap_owner_page is not None and (type(bitmap_owner_page) is not int or bitmap_owner_page<0 or bitmap_owner_page>1<<20 or (bitmap_owner_page and bitmap_owner_page&(bitmap_owner_page-1))):raise ValueError('INVALID_BITMAP_OWNER_PAGE')
  if backend not in ('auto','generic','shard_ab_hash','shard_ab_sort_merge'):raise ValueError('INVALID_BACKEND')
  external=os.environ.get('WORLD_SIZE','1')!='1'
+ if _prepare_execution_env and (autotune or _path_targets is not None or _registry_recipe is not None):
+  raise ValueError('INVALID_EXECUTION_PLAN_ENVIRONMENT')
+ if _prepare_external_env and (not external or autotune or _path_targets is not None):
+  raise ValueError('INVALID_EXTERNAL_TRIAL_ENVIRONMENT')
  strategy_source=_native_env if _native_env is not None else os.environ
+ implicit_legacy=memory_backend is None and capacity is None
+ requested_shards=shards
+ frontier_format=strategy_source.get('MGBFS_BITMAP_FRONTIER','queue') if bitmap_frontier is None else bitmap_frontier
+ if frontier_format not in ('queue','dense'):raise ValueError('BITMAP_FRONTIER_INVALID')
+ if frontier_format=='dense':
+  if memory_backend not in (None,'permutation_bitmap') or _path_targets is not None:
+   raise ValueError('DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP')
+  memory_backend='permutation_bitmap'
  native_selection=None
  segmented_nearest=segmented_window=False
  requested_window=_path_window is not None and strategy_source.get(_PATH_SEGMENTED_WINDOW)=='1'
@@ -311,12 +333,15 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      not segmented_nearest or type(_path_max_depth) is not int or not 0<=_path_max_depth<=0xffff_ffff):
   raise ValueError('INVALID_NATIVE_PATH_MAX_DEPTH')
  if memory_backend is None:
-  memory_backend='legacy'
+  memory_backend='segmented24' if save_all_states else 'legacy'
   if (_path_targets is None and backend in ('auto','generic') and type(capacity) is int
       and capacity>_LEGACY_ROLLING_CAPACITY
       and (capacity>_LEGACY_ARENA_CAPACITY or graph.inverse_closed())):
    memory_backend='segmented24'
  memory_backend=_normalize_memory_backend(memory_backend)
+ if save_all_states and (memory_backend=='legacy' or backend not in ('auto','generic')):
+  raise ValueError('STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND')
+ if save_all_states:backend='generic'
  if resident_alphabet8 is not None and type(resident_alphabet8) is not bool:
   raise ValueError('INVALID_RESIDENT_ALPHABET8')
  if resident_alphabet8 and (memory_backend!='segmented24' or graph.action['kind']!='permutation'
@@ -333,6 +358,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  implicit_strategy=segment_strategy is None and 'MGBFS_SEGMENT_STRATEGY' not in strategy_source
  if segment_strategy is None:segment_strategy=strategy_source.get('MGBFS_SEGMENT_STRATEGY','atomic')
  segment_strategy=_normalize_segment_strategy(segment_strategy)
+ if frontier_format=='dense' and (segment_strategy!='atomic' or segment_rows is not None):
+  raise ValueError('DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP_WITHOUT_SEGMENT_ROWS')
  packed=strategy_source.get('MGBFS_SEGMENT_PACK4','0')
  if bitmap_pack4 is not None:packed='1' if bitmap_pack4 else '0'
  if packed not in ('0','1'):raise ValueError('BITMAP_PACK4_INVALID')
@@ -340,6 +367,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if memory_backend!='permutation_bitmap':raise ValueError('BITMAP_PACK4_REQUIRES_BITMAP')
   if segment_strategy!='atomic':raise ValueError('BITMAP_PACK4_STRATEGY_UNSUPPORTED')
   if bitmap_pack4_bits(graph) is None:raise ValueError('BITMAP_PACK4_UNSUPPORTED_DEGREE')
+  if frontier_format=='dense' and (graph.state_elements>16 or sorted(set(graph.start))!=list(range(len(set(graph.start))))):
+   raise ValueError('DENSE_BITMAP_PACK4_REQUIRES_NIBBLE_ORDINALS')
  if memory_backend=='legacy' and segment_strategy!='atomic':raise ValueError('SEGMENT_STRATEGY_REQUIRES_SEGMENTED_BACKEND')
  if memory_preset=='maxmemory':memory_preset='max_capacity'
  if memory_preset not in ('balanced','max_capacity'):raise ValueError('INVALID_MEMORY_PRESET')
@@ -352,8 +381,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if candidate_order not in ('auto','none','radix'):raise ValueError('INVALID_CANDIDATE_ORDER')
  if capacity is not None and (type(capacity) is not int or not 1<=capacity<=(0xffffffffffffffff if memory_backend in ('segmented24','permutation_bitmap') else _LEGACY_ARENA_CAPACITY)):raise ValueError('INVALID_CAPACITY')
  from .host_memory import admit
- host_memory=admit(graph,output=output) if not external else None
- native,native_env=native_selection or native_runtime(executable)
+ host_memory=admit(graph,output=output) if not (external or _prepare_execution_env) else None
+ native,native_env=native_selection or native_runtime(executable,devices=devices)
  if _native_env is not None:native_env=dict(_native_env)
  if _PATH_SEGMENTED_NEAREST in native_env or _PATH_SEGMENTED_WINDOW in native_env:
   native_env=dict(native_env)
@@ -386,9 +415,20 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   native_env.update(MGBFS_GENERIC_PATH_APPEND_ONLY='1',MGBFS_GENERIC_HISTORY='hash',MGBFS_GENERIC_GENERATOR='cuda',MGBFS_GENERIC_TRANSPORT='full',MGBFS_GENERIC_SORT='none')
  else:native_env.pop(_PATH_COMPACT,None)
  if bitmap_pack4 is not None:native_env['MGBFS_SEGMENT_PACK4']=packed
+ if bitmap_frontier is not None:native_env['MGBFS_BITMAP_FRONTIER']=frontier_format
  native_env=_apply_memory_preset(native_env,memory_backend,'balanced' if _path_targets is not None else memory_preset)
  if resident_alphabet8 is not None:native_env['MGBFS_SEGMENT_RESIDENT_ALPHABET8']='1' if resident_alphabet8 else '0'
  if bitmap_owner_page is not None:native_env['MGBFS_SEGMENT_BITMAP_OWNER_PAGE']=str(bitmap_owner_page)
+ if bitmap_owner_layout not in (None,'auto'):
+  if bitmap_owner_page:
+   raise ValueError('BITMAP_OWNER_LAYOUT_CONFLICT: bitmap_owner_page')
+  if owner_suffix is not None and (frontier_format!='dense' or packed!='1' or _PACKET_ADDR not in native_env):
+   raise ValueError('BITMAP_OWNER_INTERVAL_REQUIRES_COMPACT_DENSE_PACK4')
+  page_key,order_key,suffix_key=BITMAP_OWNER_LAYOUT_ENV
+  native_env[page_key]='0'
+  native_env.pop(order_key,None)
+  native_env.pop(suffix_key,None)
+  if owner_suffix is not None:native_env[suffix_key]=str(owner_suffix)
  segmented=(memory_backend in ('segmented24','permutation_bitmap'))
  if not segmented:
   # An inherited private experiment flag must not override an explicit API choice.
@@ -401,12 +441,18 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   else:native_env.setdefault('MGBFS_SEGMENT_MAX_ROWS',str(1<<32))
   if backend not in ('auto','generic') or peer_transport=='lsa' or transport not in ('auto','full') or candidate_order not in ('auto','none'):raise ValueError('SEGMENTED_BACKEND_OPTION_CONFLICT')
   capabilities=_require_memory_backend(native,native_env,memory_backend)
+  if save_all_states and capabilities.get('graph_save_all_states_v1') is not True:
+   raise RuntimeError('NATIVE_STATE_ARCHIVE_UNAVAILABLE: update the native runtime')
   if implicit_strategy and memory_backend=='segmented24' and bounded_hash_available(capabilities,native_env):
    segment_strategy='batch'
   if dictionary_requested and capabilities.get('segmented_resident_alphabet8_v1') is not True:
    raise RuntimeError('SEGMENTED_RESIDENT_ALPHABET8_NATIVE_UNAVAILABLE')
   if 'MGBFS_SEGMENT_PACKET_CONTROL_ADDR' in native_env and capabilities.get('segmented_packet_transport_v1') is not True:
    raise RuntimeError('SEGMENT_PACKET_CUDA_ABI_UNAVAILABLE: rebuild the native executable and CUDA library')
+  if owner_suffix is not None and capabilities.get('bitmap_dense_rank_interval_v1') is not True:
+   raise RuntimeError('BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING')
+  if frontier_format=='dense' and capabilities.get('bitmap_dense_frontier_v1') is not True:
+   raise RuntimeError('DENSE_BITMAP_NATIVE_ABI_MISSING: rebuild the native executable and CUDA library')
   if packed=='1' and (capabilities.get('bitmap_pack4_experimental_v1') is not True or
       (graph.state_elements>16 and capabilities.get('bitmap_pack4_adaptive_v2') is not True)):
    raise RuntimeError('BITMAP_PACK4_NATIVE_ABI_MISSING: experimental executable and CUDA library must match')
@@ -438,7 +484,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    # Legacy graph-info capacity is only used to size bounded transport; it
    # must not become an implicit rank-wide segment capacity.
    capacity=None
- communication=None;selected=None
+ if _prepare_execution_env:
+  if not segmented:raise ValueError('INVALID_EXECUTION_PLAN_ENVIRONMENT')
+  return dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
+ communication=None;selected=None;owner_layout_selection=None
  if _profile_layers is None and not external and not backend.startswith('shard_ab_'):
   if Path(output).exists():raise FileExistsError(output)
   selected=devices
@@ -446,6 +495,21 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    count=native_query([native,'graph-count'],env=native_env,capture_output=True,text=True)
    if count.returncode:raise RuntimeError('NATIVE_GPU_DISCOVERY_FAILED: '+count.stderr[-4000:])
    selected=list(range(int(count.stdout.strip())))
+ owner_auto_requested=bitmap_owner_layout=='auto' or (
+     bitmap_owner_layout is None and autotune and frontier_format=='dense' and _registry_recipe is None)
+ owner_world=int(os.environ['WORLD_SIZE']) if external else len(selected or devices or ())
+ owner_auto=(owner_auto_requested and _profile_layers is None and _path_targets is None
+             and _registry_recipe is None and _external_admission is None
+             and segmented and owner_world>1 and frontier_format=='dense' and packed=='1'
+             and _PACKET_ADDR in native_env and capabilities.get('bitmap_dense_rank_interval_v1') is True
+             and bitmap_owner_page is None and not any(key in strategy_source for key in BITMAP_OWNER_LAYOUT_ENV)
+             and 2<=graph.state_elements<=16 and sorted(graph.start)==list(range(graph.state_elements)))
+ if owner_auto:
+  # The owner comparison uses up to two trials from the same startup budget.
+  autotune=False
+ elif owner_auto_requested and _profile_layers is None and _path_targets is None:
+  owner_layout_selection={'schema':1,'status':'OWNER_LAYOUT_NATIVE_OR_OVERRIDE_FALLBACK',
+                          'chosen':None,'measured':False}
  cold_geometry=None
  if (not external and segmented and _path_targets is None and _profile_layers is None and exchange_capable
      and shards is None and _batch is None and segment_rows is None
@@ -478,7 +542,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     if (key.startswith('MGBFS_GENERIC_PATH_') or key in (_PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW)
         or (path_compact and key in _PACKET_ENV)):
      search_limits[key]=preflight_env.pop(key)
-  native_env,communication=prepare(native,selected,preflight_env,output,graph)
+  preflight_output=output if _registry_recipe is None else str(output)+'-registry-recipe'
+  native_env,communication=prepare(native,selected,preflight_env,preflight_output,graph)
   native_env.update(search_limits)
  geometry_bound=None;shard_geometry=None
  if _path_targets is None and capacity is None and _profile_layers is None and not segmented and not backend.startswith('shard_ab_'):
@@ -493,14 +558,30 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  native_env=dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
  def finish(report):
   _check_memory_backend_receipt(report,memory_backend)
+  ranks=report.get('segment_memory_by_rank')
   if dictionary_requested:
-   ranks=report.get('segment_memory_by_rank')
    if not isinstance(ranks,list) or not ranks or any(not isinstance(rank,dict) or rank.get('resident_codec')!='alphabet8-v1' for rank in ranks):
     raise RuntimeError('RESIDENT_ALPHABET8_RECEIPT_MISMATCH')
-  if packed=='1':
-   ranks=report.get('segment_memory_by_rank')
-   if not isinstance(ranks,list) or not ranks or any(not isinstance(rank,dict) or rank.get('resident_codec')!='pack4-v1' for rank in ranks):
-    raise RuntimeError('BITMAP_PACK4_RECEIPT_MISMATCH')
+  if frontier_format=='dense' or packed=='1':
+   codec='dense-ranked-v1' if frontier_format=='dense' else 'pack4-v1'
+   if not isinstance(ranks,list) or not ranks or any(not isinstance(rank,dict) or rank.get('resident_codec')!=codec for rank in ranks):
+    raise RuntimeError('BITMAP_FRONTIER_RECEIPT_MISMATCH' if frontier_format=='dense' else 'BITMAP_PACK4_RECEIPT_MISMATCH')
+  if owner_suffix is not None:
+   expected='lex-rank-interval' if owner_suffix==0 else 'suffix-interval'
+   if len(ranks)<2 or any(rank.get('bitmap_owner_layout')!=expected
+                         or rank.get('bitmap_owner_suffix')!=owner_suffix for rank in ranks):
+    raise RuntimeError('BITMAP_OWNER_INTERVAL_RECEIPT_MISMATCH')
+  elif owner_layout_selection is not None and bitmap_owner_layout=='relative-order-high-pair':
+   from .owner_layout import check_relative_owner_receipts
+   check_relative_owner_receipts(ranks)
+  elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
+   if not isinstance(ranks,list) or not ranks or any(
+    not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')
+    for rank in ranks
+   ):
+    raise RuntimeError('BITMAP_OWNER_CYCLIC_RECEIPT_MISMATCH')
+  if owner_layout_selection is not None:
+   report['owner_layout_selection']=owner_layout_selection
   if communication is not None:
    report['communication_preflight']=communication
    if communication.get('status')=='VERIFIED':
@@ -524,10 +605,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if candidate_order!='auto':native_env=dict(native_env,MGBFS_GENERIC_SORT=candidate_order)
  if external:
   if backend not in ('auto','generic') or peer_transport=='lsa':raise ValueError('SPECIALIZED_EXTERNAL_RANK_UNSUPPORTED')
+  if _prepare_external_env:
+   if not segmented:raise ValueError('INVALID_EXTERNAL_TRIAL_ENVIRONMENT')
+   return native_env
   from .distributed_launch import run_external
   if _path_targets is not None:
    return run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,path_max_depth=_path_max_depth)
-  return finish(run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,inventory_snapshot=_external_inventory,admitted_plan=_external_admission,profile_deadline=_external_profile_deadline))
+  return finish(run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,inventory_snapshot=_external_inventory,admitted_plan=_external_admission,profile_deadline=_external_profile_deadline,**({'owner_auto':True} if owner_auto else {}),**({'save_all_states':True} if save_all_states else {})))
  output=Path(output).absolute()
  if output.exists():raise FileExistsError(output)
  profile=None
@@ -585,13 +669,54 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    command.append(str(_batch))
   from .generic_session import take_launch_admission
   accepted=take_launch_admission(graph,native,native_env,devices,capacity,shards,_batch) if profile is not None and _profile_layers is None else None
-  probe=subprocess.CompletedProcess(command,0,json.dumps(accepted),'') if accepted is not None else native_query(command,capture_output=True,text=True,env=native_env)
+  if _resident_owner_pilot is not None:
+   if (_profile_isolated or _profile_layers is None or _path_targets is not None
+       or _profile_deadline is None or memory_backend!='permutation_bitmap'):
+    raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
+   accepted=_resident_owner_pilot.admission
+  from .process_control import NativeGraphAdmissionError
+  try:
+   probe=subprocess.CompletedProcess(command,0,json.dumps(accepted),'') if accepted is not None else native_query(command,capture_output=True,text=True,env=native_env,**({'resident':False} if _profile_isolated else {}))
+   check_graph_admission(probe)
+  except NativeGraphAdmissionError as error:
+   if _registry_recipe is None:raise
+   from .profile_selection import RegistryAdmissionRefused
+   raise RegistryAdmissionRefused('RECIPE_REJECTED_BY_LIVE_ADMISSION') from error
   if profile is not None:profile['launch_admission_reused']=accepted is not None
-  check_graph_admission(probe)
+  raw_admission=json.loads(probe.stdout)
+  if (implicit_legacy and not segmented and _path_targets is None and _profile_layers is None
+      and _registry_recipe is None and peer_transport!='lsa' and transport in ('auto','full')
+      and candidate_order in ('auto','none') and (max_seconds is None or max_seconds>0)
+      and raw_admission['plan'].get('history_layers')==3
+      and raw_admission['plan']['capacity']==_LEGACY_ROLLING_CAPACITY):
+   info=_native_key_info(native,native_env)
+   if all(info.get(key) is True for key in ('segmented24_v1','segmented32_v2','segmented_memory_presets_v1')):
+    from .execution_selection import EXECUTION_MEMORY_REFUSALS
+    try:
+     return run_graph(graph,output,devices=raw_admission['devices'],max_seconds=max_seconds,executable=native,
+                      shards=requested_shards,autotune=False,backend='generic',memory_backend='segmented24',
+                      segment_rows=segment_rows,memory_preset=memory_preset,
+                      segment_strategy=None if implicit_strategy else segment_strategy,peer_transport=peer_transport,
+                      transport=transport,candidate_order=candidate_order,_native_env=_native_env)
+    except NativeGraphAdmissionError as error:
+     if error.native_code not in EXECUTION_MEMORY_REFUSALS or output.exists():raise
+  if owner_auto:
+   from .owner_layout import RELATIVE_ORDER, select_local_owner
+   owner_started=time.monotonic()
+   owner_deadline=min(owner_started+5,(_profile_options or {}).get('startup_deadline',float('inf')))
+   native_env,owner_layout_selection,raw_admission=select_local_owner(
+    graph,native,native_env,raw_admission,command,temporary,memory_preset,owner_deadline,
+    relative_order=not external)
+   owner_layout_selection['seconds']=time.monotonic()-owner_started
+   bitmap_owner_layout=owner_layout_selection['chosen']
+   owner_suffix=None if bitmap_owner_layout==RELATIVE_ORDER else bitmap_owner_interval_suffix(graph,bitmap_owner_layout)
+  if _registry_recipe is not None:
+   from .profile_selection import registry_launch_admission
+   raw_admission=registry_launch_admission(raw_admission,_registry_recipe)
   admission=_rank_launch_config(
-   json.loads(probe.stdout),digest,bitmap=memory_backend=='permutation_bitmap',depth=_profile_layers,
+   raw_admission,digest,bitmap=memory_backend=='permutation_bitmap',depth=_profile_layers,
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
-   path_max_depth=_path_max_depth)
+   path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
   if segmented:
    # Scale a known maximum frontier per bank to the admitted GPU and shard
@@ -614,22 +739,34 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
    return finish(result)
   launch_config=_with_packet_job_token(admission,native_env)
+  if owner_layout_selection is not None and owner_layout_selection.get('plan_sha256'):
+   launch_config['owner_layout_selection']=owner_layout_selection
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   try:
    if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
    from .generic_session import launch_group_selection
-   selection=launch_group_selection(str(native),devices,native_env)
+   if _resident_owner_pilot is not None:selection=_resident_owner_pilot.selection
+   elif not _profile_isolated:selection=launch_group_selection(str(native),devices,native_env)
    for rank in range(len(devices)):
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
     env=dict(native_env,RANK=str(rank),WORLD_SIZE=str(len(devices)),LOCAL_RANK=str(devices[rank]),MGBFS_JOB_PHASE_PATH=str(output/f'rank-{rank}.phase.json'))
     from .generic_session import launch as launch_rank
-    jobs.append(launch_rank([str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))],env,log,devices,_selection=selection))
-   next_phase_check=0.;log_cursors={}
+    argv=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))]
+    if _profile_isolated:
+     jobs.append(subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT))
+    else:
+     jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
+   next_phase_check=0.;log_cursors={};cancel_requested=False
    while any(p.poll() is None for p in jobs):
     failed=[(rank,p.returncode) for rank,p in enumerate(jobs) if p.poll() not in (None,0)]
     if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
     now=time.monotonic()
     if _profile_deadline is not None and now>=_profile_deadline:raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
+    if (_resident_owner_pilot is not None and not cancel_requested
+        and now>=_resident_owner_pilot.cancel_at):
+     for job in jobs:
+      if job.poll() is None:job.request_cancel()
+     cancel_requested=True
     if now>=next_phase_check:
      log_faults=_native_log_faults(jobs,output,log_cursors)
      if log_faults:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr([(rank,1) for rank,_ in log_faults])+'; native_fault='+repr(log_faults))
@@ -653,14 +790,20 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
    raise
   finally:
-   if failure is not None and selection is not None:
+   if failure is not None and selection is not None and jobs:
     from .generic_session import invalidate_launch_group
-    survivors=invalidate_launch_group(selection)
+    if _resident_owner_pilot is not None:
+     survivors=invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
+     if isinstance(failure,RuntimeError) and str(failure)=='AUTOTUNE_PILOT_WALL_DEADLINE':
+      # A resident pilot that did not acknowledge cancellation invalidated
+      # the production group; the selector must not continue with cyclic.
+      failure.args=('OWNER_LAYOUT_RESIDENT_PILOT_DRAIN_FAILED',)
+    else:survivors=invalidate_launch_group(selection)
     for job in jobs:
      try:job.poll() # Flush the last resident response and log to the failed receipt.
      except Exception:pass # Keep the reported failure if its response is unreadable.
    else:
-    survivors=_stop_rank_jobs(jobs)
+    survivors=_stop_rank_jobs(jobs,grace=.10,kill_grace=.35) if _profile_isolated else _stop_rank_jobs(jobs)
    cleanup_error=None
    if survivors:
     note='DISTRIBUTED_TEARDOWN_INCOMPLETE pids='+repr(survivors)
@@ -705,16 +848,24 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if any(part.get('terminal_states_sha256') is not None for part in parts):
     evidence=[read_terminal_evidence(output/f'rank-{rank}',part) for rank,part in enumerate(parts)]
     write_terminal_evidence(output,merge_terminal_evidence(report,evidence))
+   if save_all_states:
+    from .traversal_receipt import read_rank_state_archive, write_state_archive
+    rank_archives=[read_rank_state_archive(output/f'rank-{rank}',part) for rank,part in enumerate(parts)]
+    write_state_archive(output,report,rank_archives)
    (output/'states.json').write_bytes(json.dumps(states).encode())
    report.update(rank_receipts=[f'rank-{r}/report.json' for r in range(len(devices))],
                  launch_wall_seconds=time.monotonic()-started,rank_worker_pids=[p.pid for p in jobs],
                  scope='single host general exact retained-history path; bounded profile evidence in autotune receipt when enabled; larger hardware not verified')
+   if _resident_owner_pilot is not None:
+    report['pilot_communicator_reused_by_rank']=[
+     (job.response or {}).get('cache',{}).get('comm_hits')==1 for job in jobs]
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
    return finish(_receipt(output,digest))
   except BaseException:
    from .generic_session import invalidate_launch_group
-   invalidate_launch_group(selection)
+   if _resident_owner_pilot is not None:invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
+   else:invalidate_launch_group(selection)
    raise
 
 
