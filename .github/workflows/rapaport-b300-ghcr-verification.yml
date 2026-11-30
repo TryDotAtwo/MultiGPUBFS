@@ -1,0 +1,141 @@
+name: Verify Rapaport OCI launch readiness from GHCR
+on:
+  push:
+    branches: ['acceptance/rapaport-b300-ghcr-verification']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  ready:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: stock
+            build_run: '46490425618'
+            build_commit: bdc448787a08af77a1c5f96d6d88df47f92f5c25
+            source: d7fae4741a5729a7162b171abed5c412fad0e5f0
+            tag: sm103-d7fae474
+          - variant: active
+            build_run: '46491321541'
+            build_commit: df8ee32efd3bd5550de774a476970dc32c4658c1
+            source: 69f3efd7fe53aaa478d3aa43f1c2b5562274319d
+            tag: sm103-active-69f3efd7
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      BUILD_RUN: ${{ matrix.build_run }}
+      BUILD_COMMIT: ${{ matrix.build_commit }}
+      SOURCE: ${{ matrix.source }}
+      IMAGE_TAG: ${{ matrix.tag }}
+      IMAGE_REPOSITORY: trydotatwo/multigpubfs-rapaport-b300
+    steps:
+      - name: Wait for the pinned OCI publication and readiness jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          complete=0
+          for attempt in $(seq 1 200); do
+            if state=$(gh api "repos/TryDotAtwo/MultiGPUBFS/actions/runs/$BUILD_RUN"); then
+              jq -e --arg commit "$BUILD_COMMIT" '.head_sha == $commit and .run_attempt == 1' <<<"$state" >/dev/null
+              if [[ $(jq -r .status <<<"$state") == completed ]]; then
+                jq -e '.conclusion == "success"' <<<"$state" >/dev/null
+                complete=1
+                break
+              fi
+            fi
+            sleep 15
+          done
+          (( complete == 1 ))
+      - name: Anonymous GHCR digest, full pull and offline startup probe
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/no-registry-login"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          mkdir "$RUNNER_TEMP/receipt" "$RUNNER_TEMP/start-probe"
+          export RECEIPT_DIR="$RUNNER_TEMP/receipt"
+          image=$(python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import urllib.parse
+          import urllib.request
+          repo = os.environ["IMAGE_REPOSITORY"]
+          tag = os.environ["IMAGE_TAG"]
+          args = urllib.parse.urlencode({"service":"ghcr.io", "scope":f"repository:{repo}:pull"})
+          with urllib.request.urlopen(f"https://ghcr.io/token?{args}", timeout=15) as response:
+              token = json.load(response)["token"]
+          url = f"https://ghcr.io/v2/{repo}/manifests/{tag}"
+          headers = {"Accept":"application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json",
+                     "Authorization":f"Bearer {token}"}
+          with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as response:
+              payload = response.read()
+              digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+              assert digest == response.headers["Docker-Content-Digest"]
+          manifest = json.loads(payload)
+          root = Path(os.environ["RECEIPT_DIR"])
+          (root / "registry.json").write_text(json.dumps({
+              "reference": f"ghcr.io/{repo}@{digest}", "tag": tag,
+              "build_run": int(os.environ["BUILD_RUN"]),
+              "source": os.environ["SOURCE"],
+              "compressed_layers_bytes": sum(layer["size"] for layer in manifest["layers"]),
+              "manifest_digest": digest, "config_digest": manifest["config"]["digest"]
+          }))
+          print(f"ghcr.io/{repo}@{digest}")
+          PY
+          )
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$SOURCE"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$image")" = https://github.com/TryDotAtwo/MultiGPUBFS
+          docker run --rm --network none --entrypoint /opt/rapaport/verify-image "$image" | tee "$RECEIPT_DIR/runtime.json"
+          docker run --rm --network none --entrypoint bash "$image" -ec '
+              for executable in flock setsid python3 bash curl tar gzip timeout; do command -v "$executable"; done
+              test "$NVIDIA_DRIVER_CAPABILITIES" = compute,utility
+              test -x /usr/sbin/sshd
+              shopt -s nullglob
+              for hostkey in /etc/ssh/ssh_host_*key*; do echo "Unexpected baked host key: $hostkey" >&2; exit 1; done
+              mkdir -p /run/sshd
+              ssh-keygen -A
+              /usr/sbin/sshd -t
+              bash -n /opt/rapaport/start-bfs
+              python3 -c "import json,sys,torch; from importlib import metadata; print(json.dumps(dict(python=sys.version.split()[0],torch=torch.__version__,cayleypy=metadata.version(\"cayleypy\"),multigpubfs=metadata.version(\"multigpubfs\"))))"
+          ' | tail -1 | tee "$RECEIPT_DIR/versions.json"
+          if docker run --rm --network none --user "$(id -u):$(id -g)" --volume "$RUNNER_TEMP/start-probe:/probe" --workdir /probe \
+               --entrypoint /opt/rapaport/start-bfs "$image" "$(( $(date +%s) + 180 ))" \
+               > "$RECEIPT_DIR/cpu-start.log" 2>&1; then
+            echo 'CPU-only launch unexpectedly bypassed the GPU preflight' >&2
+            exit 1
+          fi
+          probe="$RUNNER_TEMP/start-probe"
+          test "$(cat "$probe/runner.exit")" != 0
+          (cd "$probe" && sha256sum -c final.sha256)
+          tar -tzf "$probe/final.tgz" | grep -qx runner.exit
+          grep -Fq nvidia-smi "$RECEIPT_DIR/cpu-start.log"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          target = Path(os.environ["RECEIPT_DIR"])
+          rows = {name: json.loads((target / f"{name}.json").read_bytes())
+                  for name in ("registry", "runtime", "versions")}
+          rows["checks"] = {"anonymous_ghcr_cold_pull": True, "offline_import_abi": True,
+                            "offline_gpu_preflight_reached": True, "failure_archive_verified": True,
+                            "startup_commands": ["flock", "setsid", "python3", "bash"],
+                            "ssh_config_with_fresh_keys": True, "no_baked_ssh_host_keys": True,
+                            "gpu_runtime_injection": "compute,utility required on physical Vast host"}
+          (target / "image-receipt.json").write_text(json.dumps(rows, indent=2) + "\n")
+          print(json.dumps(rows))
+          PY
+          printf 'Verified anonymous GHCR image: `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish launch receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rapaport-ghcr-${{ matrix.variant }}-launch-receipt
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
+          retention-days: 7
