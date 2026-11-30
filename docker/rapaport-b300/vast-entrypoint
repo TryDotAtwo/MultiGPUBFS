@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+mode=${1:?specify bfs, smoke or ssh-smoke}
+deadline=${2:?specify the absolute Unix deadline}
+public_key=${3:?specify the base64-encoded SSH public key}
+[[ $mode == bfs || $mode == smoke || $mode == ssh-smoke ]]
+[[ $deadline =~ ^[0-9]{10}$ ]]
+(( $(date +%s) < deadline ))
+[[ $public_key =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+printf 'Rapaport boot: mode=%s deadline=%s\n' "$mode" "$deadline"
+trap 'exit 143' TERM INT
+instance=${CONTAINER_ID:?Vast must supply the container contract ID}
+[[ $instance =~ ^[0-9]+$ ]]
+install -d -m 0700 /workspace/rapaport
+cd /workspace/rapaport
+printf '%s\n' "$$" > runner.pid
+setsid bash -c 'sleep "$1"; kill -TERM "$2"' _ "$((deadline - $(date +%s)))" "$$" &
+guard_pid=$!
+printf '%s\n' "$deadline" > /root/.mgbfs-pool6h-deadline
+printf '%s %s\n' "$guard_pid" "$instance" > /root/.mgbfs-pool6h-pid
+
+install -d /run/sshd
+install -d -m 0700 /root/.ssh
+key_temp=$(mktemp /root/.ssh/.authorized-XXXXXX)
+printf '%s' "$public_key" | base64 -d > "$key_temp"
+ssh-keygen -l -f "$key_temp" >/dev/null
+mv -f "$key_temp" /root/.ssh/authorized_keys
+ssh-keygen -A
+ssh_options=(-p 2222 -o PermitRootLogin=prohibit-password -o PubkeyAuthentication=yes
+    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o UsePAM=yes)
+/usr/sbin/sshd -t "${ssh_options[@]}"
+/usr/sbin/sshd "${ssh_options[@]}"
+printf 'Rapaport boot: SSH listening on 2222\n'
+
+publish_probe() {
+    local rc=$1
+    local files=(driver.log runner.exit.tmp)
+    local file
+    for file in phases.log result gpu-inventory.csv gpu-topology.txt; do
+        if [[ -e $file ]]; then files+=("$file"); fi
+    done
+    printf '%s\n' "$rc" > runner.exit.tmp
+    if tar --transform='s/^runner.exit.tmp$/runner.exit/' -cf - "${files[@]}" | gzip -1 > final.tgz.tmp; then
+        mv -f final.tgz.tmp final.tgz
+        sha256sum final.tgz > final.sha256.tmp
+        mv -f final.sha256.tmp final.sha256
+    else
+        printf '1\n' > runner.exit.tmp
+    fi
+    mv -f runner.exit.tmp runner.exit
+}
+
+gpu_smoke() {
+    nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv > gpu-inventory.csv
+    nvidia-smi topo -m > gpu-topology.txt
+    /opt/rapaport/venv/bin/python3 - <<'PY'
+import ctypes as c
+import json
+import os
+
+driver = c.CDLL("libcuda.so.1")
+
+
+def call(name, *args):
+    result = getattr(driver, name)(*args)
+    if result:
+        raise RuntimeError(f"{name} failed with CUDA status {result}")
+
+
+call("cuInit", 0)
+count = c.c_int()
+call("cuDeviceGetCount", c.byref(count))
+assert count.value == 2, f"expected two CUDA devices, got {count.value}"
+devices = []
+for ordinal in range(count.value):
+    gpu = c.c_int()
+    name = c.create_string_buffer(128)
+    uuid = c.create_string_buffer(16)
+    major, minor = c.c_int(), c.c_int()
+    call("cuDeviceGet", c.byref(gpu), ordinal)
+    call("cuDeviceGetName", name, len(name), gpu)
+    call("cuDeviceGetUuid", uuid, gpu)
+    call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), gpu)
+    assert (major.value, minor.value) == (8, 6) and b"3060" in name.value, name.value
+    ctx, mem = c.c_void_p(), c.c_uint64()
+    call("cuDevicePrimaryCtxRetain", c.byref(ctx), gpu)
+    call("cuCtxSetCurrent", ctx)
+    call("cuMemAlloc_v2", c.byref(mem), c.c_size_t(4096))
+    pattern = 0x39A4 + ordinal
+    call("cuMemsetD32_v2", mem, c.c_uint32(pattern), c.c_size_t(1024))
+    readback = (c.c_uint32 * 1024)()
+    call("cuMemcpyDtoH_v2", c.byref(readback), mem, c.c_size_t(4096))
+    assert all(word == pattern for word in readback), f"CUDA readback failed on {ordinal}"
+    call("cuMemFree_v2", mem)
+    call("cuCtxSetCurrent", c.c_void_p())
+    call("cuDevicePrimaryCtxRelease", gpu)
+    devices.append({"device": ordinal, "name": name.value.decode(), "uuid": uuid.raw.hex(), "sm": 86})
+assert devices[0]["uuid"] != devices[1]["uuid"], "CUDA ordinals identify the same physical GPU"
+receipt = {"scope": "raw entrypoint, SSH and CUDA driver memory smoke on 2xSM86", "devices": devices}
+with open("smoke.json.tmp", "w") as output:
+    json.dump(receipt, output)
+    output.write("\n")
+os.replace("smoke.json.tmp", "smoke.json")
+print(json.dumps(receipt))
+PY
+}
+
+if [[ ! -e runner.exit && ! -e driver.log ]]; then
+    if [[ $mode == bfs ]]; then
+        /opt/rapaport/start-bfs "$deadline" > driver.log 2>&1 &
+        worker=$!
+        trap 'kill -TERM "$worker" 2>/dev/null || true; wait "$worker" || true; exit 143' TERM INT
+        tail --pid="$worker" -n +1 -F driver.log &
+        tail_pid=$!
+        worker_rc=0
+        wait "$worker" || worker_rc=$?
+        wait "$tail_pid" || true
+        if [[ ! -e runner.exit ]]; then
+            publish_probe "$((worker_rc == 0 ? 1 : worker_rc))"
+        fi
+        trap 'exit 143' TERM INT
+    elif [[ $mode == smoke ]]; then
+        printf '%s cuda-driver-smoke\n' "$(date -u +%FT%TZ)" > phases.log
+        smoke_rc=0
+        ( set -e; gpu_smoke ) > driver.log 2>&1 &
+        smoke_pid=$!
+        wait "$smoke_pid" || smoke_rc=$?
+        cat driver.log
+        if (( smoke_rc == 0 )); then
+            install -d -m 0700 result
+            sed 's/^{/{"status": "COMPLETE", /' smoke.json > result/acceptance.json
+        fi
+        publish_probe "$smoke_rc"
+    else
+        printf 'Rapaport raw SSH boot succeeded\n' > driver.log
+        publish_probe 0
+    fi
+fi
+
+if [[ -f runner.exit ]]; then
+    printf 'Rapaport finished with rc=%s; archive in %s\n' "$(cat runner.exit)" "$PWD"
+else
+    printf 'Rapaport exited before writing runner.exit; inspect %s/driver.log\n' "$PWD"
+fi
+remaining=$((deadline - $(date +%s)))
+if (( remaining > 0 )); then
+    sleep "$remaining" &
+    wait "$!"
+fi
