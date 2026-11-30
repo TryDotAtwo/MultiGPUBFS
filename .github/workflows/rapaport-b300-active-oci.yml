@@ -1,0 +1,88 @@
+name: Build preinstalled Rapaport B300 active-tile OCI runtime
+on:
+  push:
+    branches: ['acceptance/rapaport-m2-17-5-b300-active-oci']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PUBLIC_IMAGE: ttl.sh/mgbfs-rapaport-sm103-active-69f3efd7-46490952067-8c1f5d12
+  GHCR_IMAGE: ghcr.io/trydotatwo/multigpubfs-rapaport-b300:sm103-active-69f3efd7
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Warm pinned CPU runtime while native wheel builds
+        run: docker build --platform linux/amd64 --target dependencies docker/rapaport-b300
+      - name: Wait for and verify fixed active-tile runtime inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: docker/rapaport-b300
+        run: bash prepare-inputs.sh
+      - name: Build and test the image without network access
+        run: |
+          docker build --platform linux/amd64 --tag "$PUBLIC_IMAGE:24h" docker/rapaport-b300
+          docker run --rm --network none --entrypoint /opt/rapaport/verify-image "$PUBLIC_IMAGE:24h"
+      - name: Publish public OCI image
+        id: publish
+        run: |
+          set -euo pipefail
+          docker push "$PUBLIC_IMAGE:24h" | tee "$RUNNER_TEMP/oci-push.log"
+          digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/oci-push.log" | tail -1)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published %s@%s\n' "$PUBLIC_IMAGE" "$digest"
+
+  verify-public:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Cold anonymous manifest, pull and offline runtime check
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          image="$PUBLIC_IMAGE@$IMAGE_DIGEST"
+          docker manifest inspect "$image" > "$RUNNER_TEMP/manifest.json"
+          jq -e '.layers | length > 0' "$RUNNER_TEMP/manifest.json"
+          jq '[.layers[].size] | add' "$RUNNER_TEMP/manifest.json"
+          docker pull --platform linux/amd64 "$image"
+          [[ $(docker inspect --format '{{.Architecture}}' "$image") == amd64 ]]
+          docker run --rm --network none --entrypoint /opt/rapaport/verify-image "$image"
+          docker run --rm --network none --entrypoint bash "$image" -lc 'test -x /usr/sbin/sshd && test -x /opt/rapaport/start-bfs && bash -n /opt/rapaport/start-bfs'
+          printf 'Ready image: `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-ghcr:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Keep a GHCR copy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-ghcr"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker pull --platform linux/amd64 "$PUBLIC_IMAGE@$IMAGE_DIGEST"
+          docker tag "$PUBLIC_IMAGE@$IMAGE_DIGEST" "$GHCR_IMAGE"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$GHCR_IMAGE"
