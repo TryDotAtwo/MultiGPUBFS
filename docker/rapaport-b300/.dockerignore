@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!start-bfs
+!verify-image
+!inputs/
+!inputs/**

@@ -1,0 +1,52 @@
+#!/opt/rapaport/venv/bin/python3
+import hashlib
+from importlib import metadata
+import json
+import pathlib
+import subprocess
+
+import cayleypy
+import multigpubfs
+import torch
+from multigpubfs import _topspin
+from multigpubfs.native_distribution import native_runtime
+import run_b300
+import run_auto_v100
+
+root = pathlib.Path("/opt/rapaport")
+package = pathlib.Path(multigpubfs.__file__).resolve().parent
+binary, environment = native_runtime()
+native = package / "_native"
+manifest = json.loads((native / "manifest.json").read_text())
+assert manifest["source_commit"] == manifest["package_source_commit"] == "d7fae4741a5729a7162b171abed5c412fad0e5f0"
+assert manifest["architectures"] == [103] and manifest["ptx_architectures"] == []
+assert pathlib.Path(binary).resolve() == native / "bin/mgbfs"
+capabilities = json.loads(subprocess.check_output([binary, "key-info"], env=environment, text=True))
+assert capabilities["dihedral_frontier_v2"] is True
+assert capabilities["bitmap_dense_wide_index_v1"] is True
+assert capabilities["segmented_memory_presets_v1"] is True
+checksums = {}
+for relative in ("bin/mgbfs", "lib/libmgbfs_cuda.so", "lib/libnccl.so.2", "lib/libcudart.so.12"):
+    with (native / relative).open("rb") as file:
+        checksums[relative] = hashlib.file_digest(file, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else None
+        if checksums[relative] is None:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+            checksums[relative] = digest.hexdigest()
+    assert checksums[relative] == manifest["sha256"][relative], relative
+receipt = json.loads((root / "terminal-overlay.json").read_text())
+assert receipt["terminal_ids_per_layer"] == _topspin._TERMINAL_CAPACITY == run_b300.TERMINAL_ID_CAPACITY
+for filename, checks in receipt["files"].items():
+    assert hashlib.sha256((package / filename).read_bytes()).hexdigest() == checks["after_sha256"], filename
+assert callable(cayleypy.CayleyGraph.bfs)
+assert metadata.version("cayleypy") == "0.2.0" and torch.__version__ == "2.6.0+cpu"
+run_auto_v100.ATLAS_SHA256 = run_b300.ATLAS_SHA256
+layers = run_auto_v100.atlas_layers(
+    root / "rapaport-m2-layers.csv", run_b300.CASE, "INCOMPLETE",
+    run_b300.ATLAS_LAYERS, run_b300.ATLAS_STATES)
+assert len(layers) == 81 and sum(layers) == 80_261_021_270
+print(json.dumps({"source": manifest["source_commit"], "arch": manifest["architectures"],
+                  "atlas_layers": len(layers), "terminal_capacity": _topspin._TERMINAL_CAPACITY,
+                  "cuda_library_sha256": checksums["lib/libmgbfs_cuda.so"],
+                  "installed": True, "scope": "offline runtime import and native ABI"}))

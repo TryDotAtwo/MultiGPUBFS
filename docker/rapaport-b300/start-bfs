@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export PATH="/opt/rapaport/venv/bin:$PATH"
+unset PYTHONPATH LD_PRELOAD MGBFS_EXECUTABLE MGBFS_CUDA_LIB_DIR MGBFS_CUDART_LIB_DIR
+deadline=$1
+[[ $deadline =~ ^[0-9]{10}$ ]]
+seconds=$((deadline - $(date +%s) - 30))
+(( seconds > 90 ))
+[[ ! -e result && ! -e runner.exit && ! -e phases.log ]]
+export MGBFS_ARTIFACT_ROOT="$PWD/autotune"
+
+finish() {
+    local rc=$?
+    trap - EXIT
+    printf '%s\n' "$rc" > runner.exit.tmp
+    local files=(phases.log terminal-overlay.json clean-install.json wheel.sha256)
+    local path
+    for path in driver.log gpu-topology.txt gpu-nvlink-p2p.txt gpu-inventory.csv progress.jsonl result; do
+        if [[ -e $path ]]; then files+=("$path"); fi
+    done
+    if tar --transform='s/^runner.exit.tmp$/runner.exit/' -cf - runner.exit.tmp "${files[@]}" |
+            gzip -1 > final.tgz.tmp; then
+        mv -f final.tgz.tmp final.tgz
+        sha256sum final.tgz > final.sha256.tmp
+        mv -f final.sha256.tmp final.sha256
+    else
+        rc=1
+        printf '%s\n' "$rc" > runner.exit.tmp
+    fi
+    mv -f runner.exit.tmp runner.exit
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 124' TERM INT
+stage() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" | tee -a phases.log; }
+
+cp /opt/rapaport/{terminal-overlay.json,clean-install.json,wheel.sha256} .
+stage prebuilt-runtime-cayleypy-balanced
+timeout --kill-after=8 "$seconds" python3 -Bu /opt/rapaport/run_b300.py \
+    --deadline "$deadline" --atlas-csv /opt/rapaport/rapaport-m2-layers.csv --output result
+stage verified-complete
