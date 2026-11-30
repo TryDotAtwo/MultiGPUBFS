@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -24,14 +25,55 @@ ATLAS_LAYERS = 81
 ATLAS_STATES = 80_261_021_270
 TERMINAL_ID_CAPACITY = 262_144
 TERMINAL_JSON_LIMIT = 64 << 20
-# These two Python-only changes enlarge extraction/output bounds of the native
-# ABI. The same rank codec, traversal, transport, and kernel binary are used.
+# Python-only changes enlarge extraction bounds and read the already committed
+# native counters at the existing cancellation boundary. The native binary is unchanged.
+PROGRESS_ENV = "MGBFS_RAPAPORT_PROGRESS_PATH"
+PROGRESS_SETUP = b'''    pilot_end = request.get("pilot_soft_deadline")
+    progress_path = None
+    start_tokens = request.get("start_tokens") or ()
+    if (pilot_end is None and "pilot_layers" not in request and committed is not None
+            and len(devices) == 8 and request["n"] == 17 and request["mode"] == "dense"
+            and request["rank_layout"] == "dihedral_multiset" and request["rank_domain"] == 2964061900800
+            and len(start_tokens) == 17 and len(set(start_tokens)) == 13
+            and max(start_tokens.count(token) for token in set(start_tokens)) == 5):
+        progress_path = os.environ.get("MGBFS_RAPAPORT_PROGRESS_PATH")
+    reported_depth = -1
+
+    def publish_progress():
+        nonlocal progress_path, reported_depth
+        depth = result.layer_count - 1
+        if not progress_path or not reported_depth < depth < len(layers):
+            return
+        reported_depth = depth
+        try:
+            with open(progress_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"depth": depth, "size": layers[depth], "reached_states": result.states,
+                                         "native_seconds": committed[depth] / 1e9}, separators=(",", ":")) + "\\n")
+        except (OSError, ValueError):
+            progress_path = None
+
+    @_Cancel
+    def cancel(_):
+        nonlocal deadline
+        if progress_path:
+            publish_progress()
+        now = time.monotonic()
+'''
 OVERLAY = {
     "_topspin.py": (
         "4ee1c610022df23c0beb1ec972e86ff054ba0f6f989422194408444f156f8e0c",
         ((b"_TERMINAL_CAPACITY = 4096", b"_TERMINAL_CAPACITY = 262144"),
          (b'if len(evidence.encode("utf-8")) <= 1 << 20:',
-          b'if len(evidence.encode("utf-8")) <= 64 << 20:')),
+          b'if len(evidence.encode("utf-8")) <= 64 << 20:'),
+         (b'''    pilot_end = request.get("pilot_soft_deadline")
+
+    @_Cancel
+    def cancel(_):
+        nonlocal deadline
+        now = time.monotonic()
+''', PROGRESS_SETUP),
+         (b'    if result.layer_count > len(layers):\n',
+          b'    if progress_path:\n        publish_progress()\n    if result.layer_count > len(layers):\n')),
     ),
     "traversal_receipt.py": (
         "edaa982c6c62ed693700eaf82cc8c5eed7fc892a3b6e816e15d989577707130c",
@@ -245,8 +287,12 @@ def run(args):
                 raise RuntimeError("The lease has too little time remaining to start a full BFS")
             started = monotonic()
             print(f"BFS_START max_seconds={seconds}", flush=True)
-            result = graph.bfs(gpus=8, preset="balanced", save_all_states=False, output=output / "bfs",
-                               native_options=NativeOptions(max_seconds=seconds))
+            os.environ[PROGRESS_ENV] = str(Path("progress.jsonl").resolve())
+            try:
+                result = graph.bfs(gpus=8, preset="balanced", save_all_states=False, output=output / "bfs",
+                                   native_options=NativeOptions(max_seconds=seconds))
+            finally:
+                os.environ.pop(PROGRESS_ENV, None)
             wall_seconds = monotonic() - started
         result_record = base.result_evidence(result, atlas, "INCOMPLETE", STATE_COUNT, GRAPH_DIGEST)
         if measured.get("samples", 0) < 3 or measured.get("error"):

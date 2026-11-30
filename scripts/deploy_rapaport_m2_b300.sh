@@ -19,7 +19,7 @@ finalize() {
     printf '%s\n' "$rc" > runner.exit.tmp
     local files=(phases.log run_b300.py deploy_b300.sh)
     local path
-    for path in driver.log gpu-topology.txt gpu-nvlink-p2p.txt gpu-inventory.csv clean-install.json wheel.sha256 terminal-overlay.json result; do
+    for path in driver.log gpu-topology.txt gpu-nvlink-p2p.txt gpu-inventory.csv clean-install.json wheel.sha256 terminal-overlay.json progress.jsonl result; do
         if [[ -e $path ]]; then files+=("$path"); fi
     done
     if tar -C "$PWD" --transform='s/^runner.exit.tmp$/runner.exit/' -cf - runner.exit.tmp "${files[@]}" |
