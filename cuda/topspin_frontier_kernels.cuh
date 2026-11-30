@@ -454,6 +454,36 @@ __device__ __forceinline__ void add_layer_count(Count count, unsigned long long*
     }
 }
 
+__global__ void count_active_tiles(const Word* bitmap, uint64_t states, Word tile_states,
+                                   Word* counts) {
+    // Each CTA owns the exact phase interval of one original transport tile.
+    // Adjacent intervals can share a word but never count the same bit.
+    const uint64_t first_bit = uint64_t(blockIdx.x) * tile_states;
+    const uint64_t end_bit = first_bit + tile_states < states ? first_bit + tile_states : states;
+    const uint64_t first_word = first_bit / word_bits;
+    const uint64_t end_word = end_bit / word_bits + (end_bit % word_bits != 0);
+    const Word first_phase = first_bit % word_bits;
+    const Word end_phase = end_bit % word_bits;
+    Word count = 0;
+    for (uint64_t index = first_word + threadIdx.x; index < end_word; index += block_size) {
+        Word bits = bitmap[index];
+        if (index == first_word) bits &= UINT32_MAX << first_phase;
+        if (end_phase && index + 1 == end_word) bits &= (1u << end_phase) - 1;
+        count += __popc(bits);
+    }
+
+    __shared__ Word warp_sums[block_size / word_bits];
+    for (int stride = word_bits / 2; stride; stride /= 2)
+        count += __shfl_down_sync(0xffffffffu, count, stride);
+    if (threadIdx.x % word_bits == 0) warp_sums[threadIdx.x / word_bits] = count;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Word total = 0;
+        for (Word sum : warp_sums) total += sum;
+        counts[blockIdx.x] = total;
+    }
+}
+
 template<int N, Layout layout>
 __global__ void expand_rotations(Owner<N, layout> owner, const Word* current_bits,
                                 Word offset, Word count, RotationMoves moves) {

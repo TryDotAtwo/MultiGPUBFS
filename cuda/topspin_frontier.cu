@@ -22,6 +22,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr Word seal_block_limit = 2048;
 constexpr uint64_t pinned_payload_limit = 512ull << 20;
+constexpr Word active_tile_limit = 1u << 18;
+constexpr Word active_tile_group_limit = 32;
 static_assert(sizeof(MgbfsTopspinResultV1) == 96);
 static_assert(sizeof(Counters) == 40);
 
@@ -59,9 +61,14 @@ struct Request {
     const uint64_t* owner_ends = nullptr;
     OwnerIntervals owner_intervals{};
     uint64_t* committed_ns = nullptr;
+    Word active_tile_width = 0;
 
     Word edges_per_state() const { return rotation ? std::max(1u, rotation->count) : 1; }
 };
+
+uint64_t tiles_for(uint64_t rings, Word tile) {
+    return rings / tile + (rings % tile != 0);
+}
 
 std::pair<uint64_t, uint64_t> rank_bounds(Word rank, const Request& request) {
     if (request.owner_intervals.ends[request.device_count - 1])
@@ -100,6 +107,9 @@ struct Rank {
     RouteDirectory* routes = nullptr;
     Word* host_counts = nullptr;
     std::array<Word, max_devices> host_offsets{};
+    Word active_tiles = 0;
+    Word* active_counts = nullptr;
+    Word* host_active_counts = nullptr;
     uint64_t* extract_ids = nullptr;
 
     Rank() = default;
@@ -119,9 +129,11 @@ struct Rank {
         if (packed) cudaFree(packed);
         if (receive) cudaFree(receive);
         if (routes) cudaFree(routes);
+        if (active_counts) cudaFree(active_counts);
         if (extract_ids) cudaFree(extract_ids);
         if (staging) cudaFreeHost(staging);
         if (host_counts) cudaFreeHost(host_counts);
+        if (host_active_counts) cudaFreeHost(host_active_counts);
         if (host) cudaFreeHost(host);
         cudaStreamDestroy(stream);
     }
@@ -179,6 +191,13 @@ struct Rank {
             if (staged && send_capacity)
                 TOPSPIN_CUDA(cudaHostAlloc(&staging, size_t(send_capacity) * sizeof(Id), cudaHostAllocPortable));
         }
+        if constexpr (layout == Layout::dihedral) {
+            if (request.active_tile_width && local_states) {
+                active_tiles = Word(tiles_for(end - begin, request.active_tile_width));
+                allocate(active_counts, active_tiles);
+                TOPSPIN_CUDA(cudaMallocHost(&host_active_counts, size_t(active_tiles) * sizeof(Word)));
+            }
+        }
         if (request.terminal_capacity)
             allocate(extract_ids, std::min<size_t>(request.terminal_capacity, local_states));
         sample();
@@ -228,6 +247,20 @@ struct Rank {
     Index work() const {
         if constexpr (Sparse) return records;
         return states ? end - begin : 0;
+    }
+
+    void count_current_tiles(Word tile) {
+        if (!states || !active_tiles) return;
+        select();
+        count_active_tiles<<<active_tiles, block_size, 0, stream>>>(
+            bitmaps[current_bank], uint64_t(end - begin) * phases, tile * phases, active_counts);
+        TOPSPIN_CUDA(cudaGetLastError());
+        TOPSPIN_CUDA(cudaMemcpyAsync(host_active_counts, active_counts, size_t(active_tiles) * sizeof(Word),
+                                    cudaMemcpyDeviceToHost, stream));
+    }
+
+    Word active_at(Word tile) const {
+        return states && tile < active_tiles ? host_active_counts[tile] : 0;
     }
 
     Owner<N, layout> owner() const {
@@ -613,15 +646,61 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
         const Word tile = devices == 1
             ? Word(std::min<Index>(work, Rank<N, layout, TwoBit>::wide ? transport_capacity : UINT32_MAX))
             : request.slot_capacity / (phases * request.edges_per_state());
-        for (Index offset = 0; offset < work; offset += tile) {
-            if (offset && cancelled()) {
-                result.status = MGBFS_TOPSPIN_CANCELLED;
-                break;
-            }
+        auto expand_range = [&](Index offset, Word width, const Word* counts = nullptr) {
             for (Word r = 0; r < devices; ++r)
-                ranks[r].template expand_tile<Sparse>(offset, tile, request);
+                ranks[r].template expand_tile<Sparse>(offset, !counts || counts[r] ? width : 0, request);
             if (devices == 2) exchange_tiles<N, Sparse, layout, TwoBit>(ranks, topology.two_direct, result);
             if (devices > 2) exchange_many<N, Sparse, layout, TwoBit>(ranks, topology, result);
+        };
+        if (request.active_tile_width) {
+            // The device count pass replaces per-window discovery of empty
+            // work. A counted phase can emit at most one ID per external move.
+            for (auto& rank : ranks) rank.count_current_tiles(tile);
+            for (auto& rank : ranks) {
+                if (!rank.states) continue;
+                rank.select();
+                rank.sync();
+            }
+            const Word edges = request.edges_per_state();
+            const Word state_limit = request.slot_capacity / edges;
+            const Word group_limit = std::min(active_tile_group_limit, UINT32_MAX / (tile * phases * edges));
+            const Word tiles = Word(tiles_for(work, tile));
+            auto read_tile = [&](Word index, std::array<Word, max_devices>& counts) {
+                bool active = false;
+                for (Word r = 0; r < devices; ++r) {
+                    counts[r] = ranks[r].active_at(index);
+                    active |= counts[r] != 0;
+                }
+                return active;
+            };
+            auto fits = [&](const auto& current, const auto& addition) {
+                for (Word r = 0; r < devices; ++r)
+                    if (addition[r] > state_limit - current[r]) return false;
+                return true;
+            };
+            std::array<Word, max_devices> counts{}, addition{};
+            for (Word first = 0, next = 0; first < tiles; first = next) {
+                next = first + 1;
+                if (!read_tile(first, counts)) continue;
+                if (cancelled()) {
+                    result.status = MGBFS_TOPSPIN_CANCELLED;
+                    break;
+                }
+                while (next < tiles && next - first < group_limit &&
+                       read_tile(next, addition) && fits(counts, addition)) {
+                    for (Word r = 0; r < devices; ++r) counts[r] += addition[r];
+                    ++next;
+                }
+                expand_range(Index(uint64_t(first) * tile), (next - first) * tile, counts.data());
+            }
+        } else {
+            for (Index offset = 0; offset < work; offset += tile) {
+                if (offset && cancelled()) {
+                    result.status = MGBFS_TOPSPIN_CANCELLED;
+                    break;
+                }
+                expand_range(offset, tile);
+            }
         }
         if (result.status != MGBFS_TOPSPIN_COMPLETE) break;
 
@@ -748,6 +827,19 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
         if (per_source < phases * request.edges_per_state())
             throw std::runtime_error("TOPSPIN_PINNED_TRANSPORT_ADMISSION: insufficient staging for one ring");
         request.slot_capacity = Word(std::min<uint64_t>(request.slot_capacity, per_source));
+    }
+    if constexpr (layout == Layout::dihedral) {
+        if (request.device_count > 1) {
+            const Word tile = request.slot_capacity / (phases * request.edges_per_state());
+            bool fits = tile != 0;
+            for (Word r = 0; fits && r < request.device_count; ++r) {
+                const auto [begin, end] = rank_bounds(r, request);
+                fits = tiles_for(end - begin, tile) <= active_tile_limit;
+            }
+            // Device counters use at most 1 MiB of the existing 64 MiB guard.
+            // If small slots would exceed it, retain the original traversal.
+            if (fits) request.active_tile_width = tile;
+        }
     }
     std::vector<Rank<N, layout, TwoBit>> ranks(request.device_count);
     const DrainRanks<N, layout, TwoBit> drain{ranks};
