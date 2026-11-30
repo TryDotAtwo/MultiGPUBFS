@@ -1,0 +1,114 @@
+name: Publish Rapaport image with direct Vast startup
+on:
+  push:
+    branches: ['acceptance/rapaport-m2-17-5-b300-raw']
+
+env:
+  BASE: ghcr.io/trydotatwo/multigpubfs-rapaport-b300@sha256:7754a6ec54d900b4213519f0b8c4518c04b66ccec573d9953b770fd9cb9f4486
+  IMAGE: ghcr.io/trydotatwo/multigpubfs-rapaport-b300
+  TAG: sm103-active-69f3efd7-raw
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Add wrapper to exact preinstalled image
+        run: |
+          set -euo pipefail
+          bash -n docker/rapaport-b300/vast-entrypoint
+          docker pull --platform linux/amd64 "$BASE"
+          context="$RUNNER_TEMP/rapaport-raw"
+          mkdir "$context"
+          cp docker/rapaport-b300/vast-entrypoint "$context/"
+          cat > "$context/Dockerfile" <<'DOCKERFILE'
+          # syntax=docker/dockerfile:1
+          ARG BASE
+          FROM $BASE
+          COPY --chmod=0755 vast-entrypoint /opt/rapaport/vast-entrypoint
+          ENTRYPOINT ["/opt/rapaport/vast-entrypoint"]
+          CMD []
+          DOCKERFILE
+          docker build --platform linux/amd64 --build-arg BASE="$BASE" -t "$IMAGE:$TAG" "$context"
+      - name: Publish
+        id: publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-auth"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG" | tee "$RUNNER_TEMP/docker-push.log"
+          digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/docker-push.log" | tail -1)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Cold anonymous pull, offline runtime and live SSH
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          image="$IMAGE@$DIGEST"
+          receipt="$RUNNER_TEMP/receipt"
+          mkdir "$receipt"
+          docker manifest inspect "$image" > "$receipt/manifest.json"
+          docker pull --platform linux/amd64 "$image"
+          docker inspect --format '{{json .Config.Entrypoint}}' "$image" | grep -Fx '["/opt/rapaport/vast-entrypoint"]'
+          docker run --rm --network none --entrypoint /opt/rapaport/verify-image "$image" > "$receipt/runtime.json"
+          docker run --rm --network none --entrypoint bash "$image" -ec '! compgen -G "/etc/ssh/ssh_host_*key*"'
+          key="$RUNNER_TEMP/key"
+          ssh-keygen -q -t rsa -b 3072 -N '' -f "$key"
+          deadline=$(($(date +%s) + 25))
+          docker run -d --name direct-smoke -e CONTAINER_ID=1234 -p 127.0.0.1::2222 "$image" \
+            ssh-smoke "$deadline" "$(base64 -w0 "$key.pub")"
+          trap 'docker logs direct-smoke || true; docker rm -f direct-smoke || true' EXIT
+          port=$(docker port direct-smoke 2222/tcp | cut -d: -f2)
+          ssh_guest() {
+            ssh -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=1 -o IdentitiesOnly=yes -i "$key" -p "$port" root@127.0.0.1 "$@"
+          }
+          for attempt in $(seq 1 12); do
+            if ssh_guest true; then break; fi
+            sleep 1
+          done
+          ssh_guest "set -eu; test \"\$(cat /root/.mgbfs-pool6h-deadline)\" = $deadline; \
+            read -r pid instance < /root/.mgbfs-pool6h-pid; test \"\$instance\" = 1234; kill -0 \"\$pid\"; \
+            test -s /etc/ssh/ssh_host_ed25519_key; cd /workspace/rapaport; test \"\$(cat runner.exit)\" = 0; \
+            sha256sum -c final.sha256; tar -tzf final.tgz" | tee "$receipt/ssh.log"
+          grep -Fx 'final.tgz: OK' "$receipt/ssh.log"
+          timeout 30 docker wait direct-smoke > "$receipt/deadline-exit.txt"
+          now=$(date +%s)
+          [[ $now -ge $deadline && $now -le $((deadline + 8)) ]]
+          docker logs direct-smoke > "$receipt/container.log" 2>&1
+          jq -n --arg image "$image" --arg base "$BASE" --arg config "$(jq -r .config.digest "$receipt/manifest.json")" \
+            --slurpfile runtime "$receipt/runtime.json" \
+            '{registry:{reference:$image,base:$base,source:$runtime[0].source,config_digest:$config},
+              runtime:$runtime[0],checks:{anonymous_ghcr_cold_pull:true,offline_import_abi:true,
+              ssh_actual_key_auth:true,no_baked_ssh_host_keys:true,guest_deadline_terminated:true,archive_checksum:true}}' \
+            | tee "$receipt/image-receipt.json"
+          printf 'Ready image: %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rapaport-ghcr-raw-entrypoint-receipt
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
+          retention-days: 7
