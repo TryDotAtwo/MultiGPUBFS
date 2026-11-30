@@ -1,0 +1,47 @@
+name: Build Rapaport SM103 validation wheel
+on:
+  push:
+    branches: ['acceptance/rapaport-m2-17-5-sm103']
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d7fae4741a5729a7162b171abed5c412fad0e5f0
+          persist-credentials: false
+      - name: Prepare pinned compiler host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils cmake g++ ninja-build patchelf python3-venv
+          rustup toolchain install 1.75.0 --profile minimal
+          python3 -m pip install build wheel
+      - name: Build and verify exact-source SM103 wheel on Linux
+        run: |
+          set -euo pipefail
+          revision=d7fae4741a5729a7162b171abed5c412fad0e5f0
+          [[ "$(git rev-parse HEAD)" = "$revision" ]]
+          sed -e 's/MGBFS_TARGET_ARCH=70/MGBFS_TARGET_ARCH=103/' \
+              -e 's/\[70\]/[103]/g' -e 's/SM70/SM103/g' \
+              -e 's/sm70/sm103/g' -e 's/sm_70/sm_103/g' \
+              -e 's/sm_103(?:\[._ \]/sm_(?:100|103)(?:[._ ]/' \
+              -e 's/bundled_nccl_sm103_images/bundled_nccl_blackwell_images/' \
+              -e 's/Volta SM103/compatible Blackwell/' \
+              scripts/build_rapaport_sm70.sh > "$RUNNER_TEMP/build-rapaport-sm103.sh"
+          bash "$RUNNER_TEMP/build-rapaport-sm103.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/mgbfs-sm103" "$revision"
+      - name: Keep verified wheel and receipts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rapaport-sm103-wheel
+          path: |
+            ${{ runner.temp }}/mgbfs-sm103/*.whl
+            ${{ runner.temp }}/mgbfs-sm103/SHA256SUMS
+            ${{ runner.temp }}/mgbfs-sm103/*.json
+          if-no-files-found: 'error'
+          retention-days: 3
+          compression-level: 0
