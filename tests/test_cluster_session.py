@@ -224,6 +224,112 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             store.close()
 
 
+@pytest.mark.parametrize("live_accepts", [True, False])
+def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
+    from dataclasses import replace
+    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+
+    coordinator = current_thread()
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
+    baseline = memory_admission.TraversalMemory("segmented24", "warp", "DEFAULT_HASH", {})
+    variants = {f"geometry_{shards}": (shards, batch)
+                for shards, batch in [(2, 1024), (4, 512), (8, 256), (16, 128)]}
+    winner = "geometry_16"
+    admitted_plan = {"plan": {"shards": 16, "batch": 128}}
+    observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
+
+    def derive(definition, _native, arm, env, inventory, deadline, *, scratch):
+        assert current_thread() is coordinator and definition.digest() == graph.digest()
+        assert arm.memory == baseline and env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        assert [row["free_bytes"] for row in inventory] == [9 << 30] * 2
+        assert scratch == tmp_path
+        observed["derive"].append(deadline)
+        return {
+            key: replace(arm, memory=replace(arm.memory, launch_options={
+                "shards": shards, "_batch": batch, **({"owner_lanes": 4} if key == winner else {}),
+            }))
+            for key, (shards, batch) in variants.items()
+        }
+
+    def preflight(_graph, _native, prepare, _inventory, deadline, *, scratch, geometry_by_arm):
+        assert current_thread() is coordinator
+        assert geometry_by_arm == variants and prepare[winner]()["MGBFS_SEGMENT_OWNER_LANES"] == "4"
+        observed["preflight"].append(deadline)
+        return dict.fromkeys(prepare, True), {}
+
+    def profile(_graph, _native, envs, _preset, fallback, _inventory, cluster, deadline,
+                *, candidates, geometry_by_arm, **_):
+        assert fallback == "balanced_default" and candidates[-4:] == list(variants)
+        assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
+        observed["pilot"].append((cluster.placement.rank, deadline))
+        return {"selected": winner, "geometry": dict(admitted_plan["plan"], admission=None),
+                "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
+                             "matched_layer_sizes": [1, 2, 3]}}
+
+    def readmit(_graph, _native, env, _inventory, cluster, geometry):
+        assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
+        assert geometry == dict(admitted_plan["plan"], admission=None)
+        observed["live"].append(geometry)
+        return admitted_plan if live_accepts else None
+
+    def run_graph(_graph, output, *, device, _native_env, **options):
+        if output is None:
+            env = _native_env.copy()
+            if options.get("owner_lanes") is not None:
+                env["MGBFS_SEGMENT_OWNER_LANES"] = str(options["owner_lanes"])
+            return env
+        observed["production"][device] = tuple(options.get(name) for name in (
+            "shards", "_batch", "owner_lanes", "_external_admission", "autotune",
+        ))
+        return {"status": "COMPLETE", "layer_sizes": [1, 2, 3]}
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+        "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+    })
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(distributed_launch, "execution_geometry_arms", derive)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
+    monkeypatch.setattr(distributed_launch, "readmit_external_execution", readmit)
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: baseline)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
+        "device": device, "free_bytes": 10 << 30, "physical_free_bytes": 9 << 30,
+        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
+    })
+
+    port = _port()
+    session_id = "geometry-challenger"
+    stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
+                     stores[rank], tmp_path) for rank in range(2)]
+    worker = Thread(target=peers[1].serve, daemon=True)
+    worker.start()
+    try:
+        report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "balanced", None)
+        peers[0].stop()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert len(observed["derive"]) == 1 and observed["derive"] == observed["preflight"]
+        assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
+        assert dict(observed["pilot"])[0] == observed["derive"][0]
+        assert len(observed["live"]) == 1
+        if live_accepts:
+            binding = {"plan": admitted_plan, "artifacts": {"native": "bin", "cuda": "lib"}}
+            assert report["execution_selection"]["selected"] == winner
+            assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False))
+        else:
+            assert report["execution_selection"]["selected"] == "balanced_default"
+            assert report["execution_selection"]["status"] == "LIVE_ADMISSION_FALLBACK"
+            assert observed["production"] == dict.fromkeys(range(2), (None, None, None, None, False))
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):
     from types import SimpleNamespace
 

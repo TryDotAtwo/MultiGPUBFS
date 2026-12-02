@@ -770,7 +770,8 @@ class BfsSession:
                                            dihedral_request, dihedral_storage_candidates,
                                            traverse as orbit_traverse)
                     from .autotune import _configuration_digest
-                    from .distributed_launch import _cold_profile_inventory, preflight_execution_candidates
+                    from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
+                                                     execution_geometry_arms, preflight_execution_candidates)
                     from .execution_selection import (check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
@@ -829,11 +830,27 @@ class BfsSession:
                         dense=candidate, dense_geometry=geometry, host_budget=host_budget,
                         cold_budget=cold_budget,
                     )
-                    if (candidate is not None or orbit is not None or rotations
-                            or automatic and len(configurations) > 1 or "hash_index_mapped" in configurations):
-                        phase_limit = deadline or (time.monotonic() + 5)
+                    phase_limit = deadline or (time.monotonic() + 5)
+                    default = "current" if preset == "balanced" else "capacity_default"
+                    time_for_probe = automatic and (max_seconds in (None, 0) or max_seconds >= 6)
+                    geometry_arms = {}
+                    probe_inventory = None
+                    if (time_for_probe and len(devices) > 1 and candidate is None and orbit is None and not rotations
+                            and configurations[default].memory.backend == "segmented24"
+                            and phase_limit - time.monotonic() >= 10):
                         probe_inventory = _cold_profile_inventory(load_inventory())
-                        default = "current" if preset == "balanced" else "capacity_default"
+                        if probe_inventory is not None:
+                            base = configurations[default]
+                            base_env = launch(base.memory, capabilities, target=None, prepare_execution=True,
+                                              preset_override=base.preset)
+                            geometry_arms = execution_geometry_arms(
+                                graph, native, base, base_env, probe_inventory, phase_limit,
+                            )
+                    if (candidate is not None or orbit is not None or rotations
+                            or automatic and (len(configurations) > 1 or geometry_arms)
+                            or "hash_index_mapped" in configurations):
+                        if probe_inventory is None:
+                            probe_inventory = _cold_profile_inventory(load_inventory())
                         owner_evidence = None
                         if candidate is not None and automatic and len(devices) > 1:
                             dense_preset = preset if certified else "balanced"
@@ -843,6 +860,11 @@ class BfsSession:
                             )
                             configurations.update((key, TraversalArm(arm.memory, dense_preset, arm.domain))
                                                   for key, arm in owner_arms.items())
+                        configurations.update(geometry_arms)
+                        geometry_by_arm = {
+                            key: (arm.memory.launch_options["shards"], arm.memory.launch_options["_batch"])
+                            for key, arm in geometry_arms.items()
+                        }
                         dense_domains = {key: arm.rank_domain for key, arm in configurations.items()
                                          if arm.rank_domain is not None}
 
@@ -873,6 +895,7 @@ class BfsSession:
                                 orbit = None
                         admitted, generic_exclusions = preflight_execution_candidates(
                             graph, native, prepare, load_inventory(), phase_limit,
+                            **({"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}),
                         )
                         excluded.update(generic_exclusions)
 
@@ -892,7 +915,6 @@ class BfsSession:
                         )
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback
-                        time_for_probe = self._tune == "auto" and (max_seconds in (None, 0) or max_seconds >= 6)
                         if len(candidates) > 1 and time_for_probe and time.monotonic() < phase_limit:
                             pilot_attempted = True
 
@@ -909,6 +931,13 @@ class BfsSession:
                                         actual = launch(arm.memory, capabilities, target=target, phase_end=end,
                                                         probe_depth=depth, probe_inventory=probe_inventory,
                                                         preset_override=arm.preset)
+                                        requested = geometry_by_arm.get(key)
+                                        if requested is not None and not _execution_geometry_matches(
+                                            actual, requested, len(devices),
+                                        ):
+                                            from .process_control import NativeGraphAdmissionError
+
+                                            raise NativeGraphAdmissionError("EXECUTION_REQUESTED_GEOMETRY_MISMATCH")
                                         if key == "hash_dedup_alternate":
                                             check_hash_dedup_receipt(actual, arm.memory.strategy)
                                         if save_all_states and capabilities.get("graph_profile_state_archive_v1") is True:

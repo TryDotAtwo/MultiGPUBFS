@@ -143,6 +143,62 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     assert selection["speed_status"] == "UNVERIFIED"
 
 
+def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from multigpubfs import _topspin, distributed_launch, gpu_memory, profile_selection
+    from multigpubfs.memory_admission import TraversalMemory
+
+    modulus = 1 << 13
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1])
+    sizes = [1, *(1 << index for index in range(13))]
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    inventory = [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for device in range(2)]
+    planned, pilots, launched = [], [], []
+    alternatives = {(1, 512), (2, 512), (1, 256), (2, 256)}
+    winner = (2, 256)
+
+    def graph_plan(_native, _env, _definition, _directory, _inventory, shards, batch=None, **_options):
+        planned.append((shards, batch))
+        plan = {"world": 2, "shards": shards, "batch": batch or 1024,
+                "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8, "elements": 2}
+        return {"devices": [0, 1], "inventory": inventory, "plan": plan, "rank_plans": [plan, plan]}
+
+    def run_graph(actual, output, *, autotune, **options):
+        assert not autotune
+        if options.get("_prepare_execution_env"):
+            return {"MGBFS_EXPERIMENTAL_SEGMENTED24": "1"}
+        geometry = (options.get("shards", 1), options.get("_batch", 1024))
+        (pilots if "_profile_layers" in options else launched).append(geometry)
+        plan = {"world": 2, "shards": geometry[0], "batch": geometry[1],
+                "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8}
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": [[modulus // 2, 1]]}))
+        return {"status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": sizes,
+                "bfs_seconds": 0.1 if geometry == winner else 1.0,
+                "rank_plans": [plan, plan], "graph_digest": actual.digest()}
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, {}))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+
+    with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
+        result = session.bfs(graph)
+    assert alternatives <= set(planned) and alternatives <= set(pilots)
+    assert launched == [winner]
+    selection = result.report["execution_selection"]
+    assert selection["selected"] == "hash_geometry_2_256"
+    assert selection["production_geometry_confirmed"] and selection["production_prefix_confirmed"]
+
+
 def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, host_memory, profile_selection

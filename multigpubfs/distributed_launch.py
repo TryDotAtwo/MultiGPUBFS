@@ -128,7 +128,72 @@ def _execution_graph_plan(native, env, graph_path, directory, inventory, shards,
     return json.loads(query.stdout) if query.returncode == 0 else None
 
 
-def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None):
+def execution_geometry_arms(graph, native, baseline, env, inventory, deadline, *, scratch=None):
+    """Expand a segmented hash recipe around its hardware-admitted geometry."""
+    from dataclasses import replace
+
+    from .hardware_profiles import small_permutation_workload
+    from .process_control import ProfileBudgetExpired, profile_budget
+    from .shard_policy import LOCAL_SHARD_TARGET, choose_segmented_shards
+
+    started = time.monotonic()
+    options = baseline.memory.launch_options
+    if (not inventory or deadline - started < 10 or baseline.memory.backend != 'segmented24'
+            or env.get('MGBFS_EXPERIMENTAL_SEGMENTED24') != '1'
+            or any(key in options for key in ('shards', '_batch'))
+            or small_permutation_workload(graph, inventory)):
+        return {}
+
+    # Leave almost all of the same startup deadline for real comparisons.
+    end = min(deadline, started + min(4, (deadline - started) / 10))
+    default_rows = str(LOCAL_SHARD_TARGET)
+    target = int(env.get('MGBFS_SEGMENT_SHARD_TARGET_ROWS', default_rows))
+    segment_rows = int(env.get('MGBFS_SEGMENT_ROWS', env.get('MGBFS_SEGMENT_MAX_ROWS', default_rows)))
+    rank_limit = env.get('MGBFS_SEGMENT_MAX_RANK_STATES')
+    with tempfile.TemporaryDirectory(prefix='mgbfs-execution-geometry-', dir=scratch) as temporary:
+        directory = Path(temporary)
+        definition = directory / 'graph.json'
+        definition.write_text(graph.to_json(), encoding='utf-8')
+        try:
+            with profile_budget(end):
+                admission = _execution_graph_plan(native, env, definition, directory, inventory, 1)
+                if admission is None:
+                    return {}
+                sizing = choose_segmented_shards(
+                    graph, admission, target_rows=min(target, segment_rows),
+                    rank_limit=None if rank_limit is None else int(rank_limit), env=env,
+                )
+                shards = sizing['target_shards']
+                if shards != 1:
+                    admission = _execution_graph_plan(native, env, definition, directory, inventory, shards)
+                    if admission is None:
+                        return {}
+        except (ProfileBudgetExpired, subprocess.TimeoutExpired):
+            return {}
+
+    batch = min(row['batch'] for row in admission['rank_plans'])
+    shard_ceiling = 1 << (sizing['minimum_shard_segment_budget'].bit_length() - 1)
+    wider = min(2 * shards, shard_ceiling)
+    geometries = dict.fromkeys((count, rows) for rows in (max(1, batch // 2), max(1, batch // 4))
+                                for count in (shards, wider))
+    return {
+        f'hash_geometry_{count}_{rows}': replace(baseline, memory=replace(
+            baseline.memory, launch_options=dict(options, shards=count, _batch=rows),
+        ))
+        for count, rows in geometries if (count, rows) != (shards, batch)
+    }
+
+
+def _execution_geometry_matches(report, geometry, world):
+    shards, batch = geometry
+    plans = report.get('rank_plans') or ()
+    return len(plans) == world and all(
+        isinstance(plan, dict) and plan.get('shards') == shards and plan.get('batch') == batch for plan in plans
+    )
+
+
+def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
+                                   geometry_by_arm=None):
     """Validate each arm's complete GPU allocations before spending a pilot slot."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
@@ -139,18 +204,25 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
         definition = directory / "graph.json"
         definition.write_text(graph.to_json(), encoding="utf-8")
         for name, prepare in candidates.items():
+            geometry = (geometry_by_arm or {}).get(name)
             try:
                 with profile_budget(deadline):
                     plan = _execution_graph_plan(
-                        native, prepare(), definition, directory, inventory, 1, raise_refusal=True,
+                        native, prepare(), definition, directory, inventory,
+                        *(geometry if geometry is not None else (1,)), raise_refusal=True,
                     )
                     if plan is None:
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "MISSING_GRAPH_PLAN"}
+                    elif geometry is not None and not _execution_geometry_matches(plan, geometry, len(inventory)):
+                        admitted[name] = None
+                        excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "REQUESTED_GEOMETRY_MISMATCH"}
                     else:
                         admitted[name] = True
             except NativeGraphAdmissionError as error:
-                rejected = error.native_code in EXECUTION_MEMORY_REFUSALS
+                rejected = error.native_code in EXECUTION_MEMORY_REFUSALS or (
+                    geometry is not None and error.native_code == 'REQUESTED_BATCH_EXCEEDS_ADMISSION'
+                )
                 admitted[name] = False if rejected else None
                 excluded[name] = {"status": "NATIVE_ADMISSION_REFUSED" if rejected else "ADMISSION_UNVERIFIED",
                                   "reason": str(error)}
@@ -177,7 +249,8 @@ def _execution_pilot_bound(graph):
 
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, candidates=None, excluded=None,
-                               admitted_fallback=False, local_probe=None, archive_directory=None):
+                               admitted_fallback=False, local_probe=None, archive_directory=None,
+                               geometry_by_arm=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
@@ -194,6 +267,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     if cold is None:
         return {'selected': fallback, 'evidence': {'status': 'COLD_INVENTORY_UNAVAILABLE', 'selected': fallback}}
     candidates = tuple(environments) if candidates is None else tuple(candidates)
+    geometry_by_arm = geometry_by_arm or {}
     save_all_states = archive_directory is not None
     if save_all_states:
         archive_directory.mkdir(parents=True, exist_ok=True)
@@ -208,15 +282,21 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             key, depth = variant
             env = environments[key]
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
+            geometry = geometry_by_arm.get(key)
             try:
                 with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
-                    single = _execution_graph_plan(native, env, definition, directory, cold, 1)
-                    if single is None:
-                        return None
-                    shards = choose_segmented_shards(graph, single, bitmap=bitmap, env=env,
-                                                     target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']))['target_shards']
-                    plan = single if shards == 1 else _execution_graph_plan(
-                        native, env, definition, directory, cold, shards)
+                    if geometry is None:
+                        single = _execution_graph_plan(native, env, definition, directory, cold, 1)
+                        if single is None:
+                            return None
+                        shards = choose_segmented_shards(graph, single, bitmap=bitmap, env=env,
+                                                         target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']))['target_shards']
+                        plan = single if shards == 1 else _execution_graph_plan(
+                            native, env, definition, directory, cold, shards)
+                    else:
+                        plan = _execution_graph_plan(native, env, definition, directory, cold, *geometry)
+                        if plan is not None and not _execution_geometry_matches(plan, geometry, world):
+                            return None
             except ProfileBudgetExpired:
                 return None
             if plan is None:
@@ -300,7 +380,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
-                    if key in environments else None)
+                    if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
         signature = hashlib.sha256(json.dumps([save_all_states, context], sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments)

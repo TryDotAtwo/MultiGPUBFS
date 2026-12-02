@@ -97,7 +97,8 @@ def _same_host_orbit_devices(peers):
 
 
 def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orbit, devices, scratch, deadline,
-                                    *, dihedral_v2=False, memory_preset="balanced", dihedral_modes=0):
+                                    *, dihedral_v2=False, memory_preset="balanced", dihedral_modes=0,
+                                    geometry_by_arm=None):
     from ._topspin import FrontierUnavailable, admit_frontier
     from .distributed_launch import preflight_execution_candidates
     from .process_control import ProfileBudgetExpired
@@ -118,8 +119,9 @@ def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orb
     else:
         orbit = None
     prepare = {name: (lambda arm_env=arm_env: arm_env) for name, arm_env in arm_envs.items()}
+    geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
     admitted, generic_exclusions = preflight_execution_candidates(
-        graph, native, prepare, inventory, deadline, scratch=scratch,
+        graph, native, prepare, inventory, deadline, scratch=scratch, **geometry_options,
     )
     excluded.update(generic_exclusions)
     return {"generic": admitted, "orbit": orbit, "excluded": excluded}
@@ -640,10 +642,41 @@ class Cluster:
                             workers = replace(candidate.workers, adjacent_rank=arm["adjacent_rank"])
                             memory_option = replace(candidate, launch_options=arm["options"], workers=workers)
                             configs[key] = TraversalArm(memory_option, dense_preset, arm["domain"])
+
+                    def prepare_arm(arm):
+                        return run_graph(graph, None, _prepare_external_env=True,
+                                         **launch_settings(arm.memory, arm.preset, False, env))
+
+                    prepared_baseline = None
+                    geometry_by_arm = {}
+                    if (world > 1 and enough_time and cold_inventory is not None and candidate is None
+                            and orbit is None and not rotations and configs[default].memory.backend == "segmented24"):
+                        from .distributed_launch import execution_geometry_arms
+
+                        base = configs[default]
+                        label = prefix + "execution-geometry-arms"
+                        if rank == 0:
+                            challengers = {}
+                            if deadline - time.monotonic() >= 10:
+                                prepared_baseline = prepare_arm(base)
+                                challengers = execution_geometry_arms(
+                                    graph, native, base, prepared_baseline, cold_inventory, deadline,
+                                    scratch=self.scratch,
+                                )
+                            self.store.put(label, {
+                                key: {option: arm.memory.launch_options[option]
+                                      for option in ("shards", "_batch", "owner_lanes")
+                                      if option in arm.memory.launch_options}
+                                for key, arm in challengers.items()
+                            })
+                        for key, options in self.store.get(label).items():
+                            memory_option = replace(base.memory, launch_options=dict(base.memory.launch_options, **options))
+                            configs[key] = replace(base, memory=memory_option)
+                            geometry_by_arm[key] = (options["shards"], options["_batch"])
+                    geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
                     dense_domains = {key: arm.rank_domain for key, arm in configs.items() if arm.rank_domain is not None}
                     arm_envs = {
-                        key: run_graph(graph, None, _prepare_external_env=True,
-                                       **launch_settings(arm.memory, arm.preset, False, env))
+                        key: prepared_baseline if key == default and prepared_baseline is not None else prepare_arm(arm)
                         for key, arm in configs.items()
                     }
                     if rank == 0:
@@ -651,6 +684,7 @@ class Cluster:
                             graph, native, env, arm_envs, inventory, orbit, orbit_devices,
                             self.scratch, deadline, dihedral_v2=capabilities.get("dihedral_frontier_v2") is True,
                             memory_preset=preset, dihedral_modes=capabilities.get("dihedral_frontier_arena_modes", 0),
+                            **geometry_options,
                         ))
                     admission = self.store.get(prefix + "execution-admission")
                     excluded.update(admission["excluded"])
@@ -700,6 +734,7 @@ class Cluster:
                             dense_domains=dense_domains, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
                             archive_directory=output.parent if archive_pilots else None,
+                            **geometry_options,
                         )
                     else:
                         choice = {"selected": fallback, "evidence": {
@@ -725,6 +760,9 @@ class Cluster:
                                          and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
+                    if geometry is None and selected in geometry_by_arm:
+                        shards, batch = geometry_by_arm[selected]
+                        geometry = {"shards": shards, "batch": batch, "admission": None}
                     balanced_dense_env = None
                     if (enough_time and preset == "maxmemory" and geometry is None and certified is not None
                             and selected == fallback == dense_default):
@@ -752,7 +790,9 @@ class Cluster:
                             else:
                                 execution["fallback_reason"] = "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
                         elif execution_admission is None:
-                            if fallback in configs and (selected != fallback or admitted.get(default) is False):
+                            if selected in geometry_by_arm:
+                                selected = fallback if fallback not in geometry_by_arm else default
+                            elif fallback in configs and (selected != fallback or admitted.get(default) is False):
                                 selected = fallback
                             else:
                                 selected = default
