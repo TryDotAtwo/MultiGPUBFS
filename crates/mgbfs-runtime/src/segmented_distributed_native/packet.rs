@@ -12,6 +12,7 @@ use crate::segmented_packet_transport::{
     PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
     REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
+use crate::segmented_strategy::{dense_owner_wire_slope, WireTimingSample};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
     cudaEventCreateWithFlags, cudaEventDestroy, cudaEventRecord, cudaStreamWaitEvent,
@@ -1564,14 +1565,7 @@ const PREFILTER_RETRY_LOG2_GAP: u32 = 2;
 const PREFILTER_UNMEASURED_LINK_NS_PER_KIB: u64 = 4;
 const PREFILTER_MAX_LINK_SAMPLES: usize = 12;
 
-#[derive(Clone, Copy)]
-struct PrefilterWireSample {
-    peer: u32,
-    bytes: u64,
-    ns: u64,
-}
-
-fn prefilter_link_cost(samples: &[PrefilterWireSample], peer: u32) -> Option<u64> {
+fn prefilter_link_cost(samples: &[WireTimingSample], peer: u32) -> Option<u64> {
     let bucket = |bytes: u64| bytes.ilog2();
     let mut best = None;
     for small in samples.iter().filter(|sample| sample.peer == peer) {
@@ -1618,26 +1612,26 @@ fn prefilter_link_cost(samples: &[PrefilterWireSample], peer: u32) -> Option<u64
 #[cfg(test)]
 #[test]
 fn prefilter_link_cost_requires_repeated_same_peer_size_evidence() {
-    let small = PrefilterWireSample {
+    let small = WireTimingSample {
         peer: 3,
         bytes: 16 * 1024,
         ns: 8_000,
     };
-    let large = PrefilterWireSample {
+    let large = WireTimingSample {
         peer: 3,
         bytes: 64 * 1024,
         ns: 15_800,
     };
     let mut samples = [
         small,
-        PrefilterWireSample { ns: 9_000, ..small },
+        WireTimingSample { ns: 9_000, ..small },
         large,
-        PrefilterWireSample {
+        WireTimingSample {
             ns: 17_000,
             ..large
         },
-        PrefilterWireSample { peer: 4, ..small },
-        PrefilterWireSample { peer: 4, ..large },
+        WireTimingSample { peer: 4, ..small },
+        WireTimingSample { peer: 4, ..large },
     ];
     assert_eq!(prefilter_link_cost(&samples, 3), Some(100));
     assert_eq!(prefilter_link_cost(&samples, 4), None);
@@ -1649,7 +1643,7 @@ fn prefilter_link_cost_requires_repeated_same_peer_size_evidence() {
 struct PrefilterLinkSampler {
     timing: RouteTiming,
     pending: Option<(Packet, u64)>,
-    samples: Vec<PrefilterWireSample>,
+    samples: Vec<WireTimingSample>,
     attempts: usize,
 }
 
@@ -1699,7 +1693,7 @@ impl PrefilterLinkSampler {
         self.pending = None;
         if let Ok(ns) = self.timing.elapsed_ns() {
             if ns != 0 {
-                self.samples.push(PrefilterWireSample {
+                self.samples.push(WireTimingSample {
                     peer: packet.destination,
                     bytes,
                     ns,
@@ -1707,80 +1701,6 @@ impl PrefilterLinkSampler {
             }
         }
     }
-}
-
-/// Conservative empirical slope for the owner-copy model. Require repeated
-/// observations in two separated size bins on the same outgoing link.
-fn owner_wire_slope(samples: &[PrefilterWireSample], startup_ns: u64) -> u16 {
-    let mut slope = 0u128;
-    for small in samples {
-        let small_bin = small.bytes.ilog2();
-        let small_rows = samples
-            .iter()
-            .filter(|sample| sample.peer == small.peer && sample.bytes.ilog2() == small_bin);
-        if small_rows.clone().count() < 2 {
-            continue;
-        }
-        let small_max = small_rows.clone().map(|row| row.bytes).max().unwrap();
-        let small_fast = small_rows.map(|row| row.ns).min().unwrap();
-        for large in samples.iter().filter(|row| row.peer == small.peer) {
-            let large_bin = large.bytes.ilog2();
-            let large_rows = samples
-                .iter()
-                .filter(|sample| sample.peer == large.peer && sample.bytes.ilog2() == large_bin);
-            if large_rows.clone().count() < 2 {
-                continue;
-            }
-            let large_min = large_rows.clone().map(|row| row.bytes).min().unwrap();
-            if large_min / 2 < small_max {
-                continue;
-            }
-            let large_slow = large_rows.map(|row| row.ns).max().unwrap();
-            let ns = u128::from(large_slow.saturating_sub(small_fast)) * 1024;
-            slope = slope.max(ns.div_ceil(u128::from(large_min - small_max)));
-        }
-    }
-    if slope == 0 {
-        return 0;
-    }
-    // The unchanged startup allowance must also cover the actual samples at
-    // their observed sizes before using this slope for larger transfers.
-    for sample in samples {
-        let ns = u128::from(sample.ns.saturating_sub(startup_ns)) * 1024;
-        slope = slope.max(ns.div_ceil(u128::from(sample.bytes)));
-    }
-    u16::try_from(slope).unwrap_or(u16::MAX)
-}
-
-#[cfg(test)]
-#[test]
-fn owner_wire_slope_uses_the_slower_repeated_same_peer_transfers() {
-    let small = PrefilterWireSample {
-        peer: 1,
-        bytes: 16 << 10,
-        ns: 9_000,
-    };
-    let large = PrefilterWireSample {
-        peer: 1,
-        bytes: 64 << 10,
-        ns: 15_000,
-    };
-    let mut samples = [
-        small,
-        PrefilterWireSample {
-            ns: 10_000,
-            ..small
-        },
-        large,
-        PrefilterWireSample {
-            ns: 18_000,
-            ..large
-        },
-    ];
-    assert_eq!(owner_wire_slope(&samples, 100_000), 188);
-    assert_eq!(owner_wire_slope(&samples[..3], 100_000), 0);
-    samples[3].peer = 0;
-    assert_eq!(owner_wire_slope(&samples, 100_000), 0);
 }
 
 #[derive(Clone, Copy)]
@@ -2609,9 +2529,9 @@ impl PacketRuntime {
     }
 
     pub(super) fn owner_link_sample(&self, startup_ns: u64) -> u16 {
-        self.owner_link_sampler
-            .as_ref()
-            .map_or(0, |sampler| owner_wire_slope(&sampler.samples, startup_ns))
+        self.owner_link_sampler.as_ref().map_or(0, |sampler| {
+            dense_owner_wire_slope(&sampler.samples, startup_ns)
+        })
     }
 
     pub(super) fn finish_owner_link_sampling(&mut self) -> (usize, usize) {

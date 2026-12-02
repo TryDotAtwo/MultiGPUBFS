@@ -122,6 +122,140 @@ fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
     );
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WireTimingSample {
+    pub(crate) peer: u32,
+    pub(crate) bytes: u64,
+    pub(crate) ns: u64,
+}
+
+/// Conservative empirical slope for the owner-copy model. Require repeated
+/// observations in two separated size bins on the same outgoing link.
+pub(crate) fn dense_owner_wire_slope(samples: &[WireTimingSample], startup_ns: u64) -> u16 {
+    let mut slope = 0u128;
+    for small in samples {
+        let small_bin = small.bytes.ilog2();
+        let small_rows = samples
+            .iter()
+            .filter(|sample| sample.peer == small.peer && sample.bytes.ilog2() == small_bin);
+        if small_rows.clone().count() < 2 {
+            continue;
+        }
+        let small_max = small_rows.clone().map(|row| row.bytes).max().unwrap();
+        let small_fast = small_rows.map(|row| row.ns).min().unwrap();
+        for large in samples.iter().filter(|row| row.peer == small.peer) {
+            let large_bin = large.bytes.ilog2();
+            let large_rows = samples
+                .iter()
+                .filter(|sample| sample.peer == large.peer && sample.bytes.ilog2() == large_bin);
+            if large_rows.clone().count() < 2 {
+                continue;
+            }
+            let large_min = large_rows.clone().map(|row| row.bytes).min().unwrap();
+            if large_min / 2 < small_max {
+                continue;
+            }
+            let large_slow = large_rows.map(|row| row.ns).max().unwrap();
+            let ns = u128::from(large_slow.saturating_sub(small_fast)) * 1024;
+            slope = slope.max(ns.div_ceil(u128::from(large_min - small_max)));
+        }
+    }
+    if slope == 0 {
+        return 0;
+    }
+    // The unchanged startup allowance must also cover the actual samples at
+    // their observed sizes before using this slope for larger transfers.
+    for sample in samples {
+        let ns = u128::from(sample.ns.saturating_sub(startup_ns)) * 1024;
+        slope = slope.max(ns.div_ceil(u128::from(sample.bytes)));
+    }
+    u16::try_from(slope).unwrap_or(u16::MAX)
+}
+
+#[test]
+fn owner_wire_slope_uses_the_slower_repeated_same_peer_transfers() {
+    let small = WireTimingSample {
+        peer: 1,
+        bytes: 16 << 10,
+        ns: 9_000,
+    };
+    let large = WireTimingSample {
+        peer: 1,
+        bytes: 64 << 10,
+        ns: 15_000,
+    };
+    let mut samples = [
+        small,
+        WireTimingSample {
+            ns: 10_000,
+            ..small
+        },
+        large,
+        WireTimingSample {
+            ns: 18_000,
+            ..large
+        },
+    ];
+    assert_eq!(dense_owner_wire_slope(&samples, 100_000), 188);
+    assert_eq!(dense_owner_wire_slope(&samples[..3], 100_000), 0);
+    samples[3].peer = 0;
+    assert_eq!(dense_owner_wire_slope(&samples, 100_000), 0);
+}
+
+/// Price three bitmap planes per direction using a recent bidirectional quote.
+pub(crate) fn dense_owner_wire_cost(
+    depth: u64,
+    quote_depth: Option<u64>,
+    slopes_ns_per_kib: Option<[u16; 2]>,
+    words: &[u64],
+) -> Option<u128> {
+    const OWNER_LINK_QUOTE_LAYERS: u64 = 16;
+    if depth.saturating_sub(quote_depth?) > OWNER_LINK_QUOTE_LAYERS {
+        return None;
+    }
+    let slopes = slopes_ns_per_kib?;
+    if slopes.contains(&u16::MAX) {
+        return Some(u128::MAX);
+    }
+    Some(
+        words
+            .iter()
+            .zip(slopes)
+            .map(|(&words, ns)| (24 * u128::from(words) * u128::from(ns)).div_ceil(1024))
+            .sum(),
+    )
+}
+
+pub(crate) fn substantial_owner_skew(counts: &[u64]) -> bool {
+    let [left, right] = counts else {
+        return false;
+    };
+    u128::from(*left.max(right)) * 8 > u128::from(*left.min(right)) * 9
+}
+
+#[test]
+fn owner_link_quotes_price_directions_and_expire() {
+    let words = [128, 256];
+    let slopes = Some([200, 400]);
+    assert_eq!(
+        dense_owner_wire_cost(6, Some(6), slopes, &words),
+        Some(3000)
+    );
+    assert_eq!(
+        dense_owner_wire_cost(22, Some(6), slopes, &words),
+        Some(3000)
+    );
+    assert_eq!(dense_owner_wire_cost(23, Some(6), slopes, &words), None);
+    assert_eq!(dense_owner_wire_cost(6, None, slopes, &words), None);
+    assert_eq!(dense_owner_wire_cost(6, Some(6), None, &words), None);
+    assert_eq!(
+        dense_owner_wire_cost(6, Some(6), Some([u16::MAX, 400]), &words),
+        Some(u128::MAX),
+    );
+    assert!(!substantial_owner_skew(&[80, 90]));
+    assert!(substantial_owner_skew(&[80, 91]));
+}
+
 /// Build migration against separate destination planes so local compaction
 /// can never overwrite a source still needed by a peer.
 pub fn bitmap_owner_copies(

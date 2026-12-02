@@ -6,7 +6,7 @@ use super::{
 };
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, PositionOrbitDomain};
-use crate::segmented_strategy::BitmapOwnerCopy;
+use crate::segmented_strategy::{dense_owner_wire_cost, substantial_owner_skew, BitmapOwnerCopy};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
 use std::cell::Cell;
@@ -65,7 +65,6 @@ pub(super) fn owner_link_calibration_requested(world: u32) -> bool {
 }
 
 const OWNER_LINK_PROBE_LAYERS: u64 = 4;
-const OWNER_LINK_QUOTE_LAYERS: u64 = 16;
 const OWNER_LINK_STARTUP_NS: u64 = 100_000;
 
 #[derive(Default, serde::Serialize)]
@@ -77,25 +76,6 @@ struct OwnerLinkCalibration {
     slope_ns_per_kib_by_rank: Option<[u16; 2]>,
     attempted_packets: usize,
     timed_packets: usize,
-}
-
-impl OwnerLinkCalibration {
-    fn variable_cost(&self, depth: u64, words: &[u64]) -> Option<u128> {
-        if depth.saturating_sub(self.quote_depth?) > OWNER_LINK_QUOTE_LAYERS {
-            return None;
-        }
-        let slopes = self.slope_ns_per_kib_by_rank?;
-        if slopes.contains(&u16::MAX) {
-            return Some(u128::MAX);
-        }
-        Some(
-            words
-                .iter()
-                .zip(slopes)
-                .map(|(&words, ns)| (24 * u128::from(words) * u128::from(ns)).div_ceil(1024))
-                .sum(),
-        )
-    }
 }
 
 #[derive(Default)]
@@ -179,29 +159,6 @@ impl OwnerMigrations {
             }
         }
     }
-}
-
-fn substantial_owner_skew(counts: &[u64]) -> bool {
-    let [left, right] = counts else {
-        return false;
-    };
-    u128::from(*left.max(right)) * 8 > u128::from(*left.min(right)) * 9
-}
-
-#[cfg(test)]
-#[test]
-fn owner_link_quotes_price_directions_and_expire() {
-    let mut link = OwnerLinkCalibration {
-        quote_depth: Some(6),
-        slope_ns_per_kib_by_rank: Some([200, 400]),
-        ..Default::default()
-    };
-    assert_eq!(link.variable_cost(6, &[128, 256]), Some(3000));
-    assert_eq!(link.variable_cost(23, &[128, 256]), None);
-    link.slope_ns_per_kib_by_rank = Some([u16::MAX, 400]);
-    assert_eq!(link.variable_cost(6, &[128, 256]), Some(u128::MAX));
-    assert!(!substantial_owner_skew(&[80, 90]));
-    assert!(substantial_owner_skew(&[80, 91]));
 }
 
 fn next_owner_decision(depth: u64, cost: u128, saving_per_layer: u128) -> u64 {
@@ -2180,9 +2137,13 @@ impl SegmentedDistributedBfs {
                 }
             }
             let migrations = &self.dense_owner_migrations;
-            let measured_wire_cost = migrations
-                .link_calibration
-                .variable_cost(self.depth, &words_by_rank);
+            let link = &migrations.link_calibration;
+            let measured_wire_cost = dense_owner_wire_cost(
+                self.depth,
+                link.quote_depth,
+                link.slope_ns_per_kib_by_rank,
+                &words_by_rank,
+            );
             let best = (0..world)
                 .filter(|&rank| rank != critical)
                 .filter_map(|rank| {
