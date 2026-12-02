@@ -167,14 +167,14 @@ class Assets(unittest.TestCase):
         patch.object(self.module.platform, "machine", return_value="x86_64"),
         patch.object(self.module, "AssetManager", side_effect=lambda index, cache:
                      manager(index, cache, opener=self.opener, timeout=15)),
-         patch.object(self.module, "run_hardware_probe", return_value=hardware(70)) as discovery,
+        patch.object(self.module, "run_hardware_probe", return_value=hardware(70)) as discovery,
         patch.dict(self.module._roots, {}, clear=True),
         patch.dict(os.environ, {"MGBFS_NATIVE_CACHE": str(directory / "a"),
                                "LD_LIBRARY_PATH": "system-test-lib"}, clear=True)):
    local_binary, local_env = distribution.native_runtime()
    local = Path(local_binary).parent.parent / "lib/libmgbfs_cuda.so"
    self.assertTrue(local_env["LD_LIBRARY_PATH"].startswith(str(local.parent) + ":"))
-    self.assertEqual(local.read_bytes(), b"cuda 70")
+   self.assertEqual(local.read_bytes(), b"cuda 70")
    with patch.dict(os.environ, {"WORLD_SIZE": "2", "RANK": "0"}):
     first_binary, first_env = distribution.native_runtime()
     first = Path(first_binary).parent.parent / "lib/libmgbfs_cuda.so"
@@ -183,7 +183,7 @@ class Assets(unittest.TestCase):
     self.assertEqual(first.read_bytes(), b"universal")
    with patch.dict(os.environ, {"WORLD_SIZE": "2", "RANK": "1",
                                "MGBFS_NATIVE_CACHE": str(directory / "b")}):
-     discovery.return_value = hardware(103)
+    discovery.return_value = hardware(103)
     second_binary, second_env = distribution.native_runtime()
     second = Path(second_binary).parent.parent / "lib/libmgbfs_cuda.so"
     self.assertTrue(second_env["LD_LIBRARY_PATH"].startswith(str(second.parent) + ":"))
@@ -193,7 +193,7 @@ class Assets(unittest.TestCase):
     self.assertEqual(discovery.call_count, 3)
    self.assertEqual(distribution.native_root(), Path(local_binary).parent.parent)
    self.assertEqual([name for name, _ in self.calls].count("cuda-universal.tar.gz"), 2)
-    self.assertNotIn("cuda-sm103.tar.gz", {name for name, _ in self.calls})
+   self.assertNotIn("cuda-sm103.tar.gz", {name for name, _ in self.calls})
 
  def test_external_selection_requires_a_published_compatible_universal_component(self):
   index = copy.deepcopy(self.index)
