@@ -307,6 +307,8 @@ class Cluster:
         transport = manual.pop("transport", None)
         packet_slots = manual.pop("packet_slots", None)
         policy_keys = (
+            "MGBFS_GENERIC_VRAM_RESERVE_BYTES", "MGBFS_SEGMENT_LAYER_STATS",
+            "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH", "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
             "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
             "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV,
             "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL",

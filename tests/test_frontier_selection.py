@@ -262,13 +262,18 @@ def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
     assert candidate.reason == "CERTIFIED_DENSE_LAYER"
     assert candidate.launch_options == {"bitmap_frontier": "dense", "bitmap_pack4": True, "transport": "compact"}
     infrastructure = {"MGBFS_GENERIC_SESSION_LOG_ROOT": "logs",
-                      "MGBFS_SEGMENT_PACKET_BIND_ADDR": "127.0.0.1:30784"}
+                      "MGBFS_SEGMENT_PACKET_BIND_ADDR": "127.0.0.1:30784",
+                      "MGBFS_GENERIC_VRAM_RESERVE_BYTES": str(256 << 20),
+                      "MGBFS_SEGMENT_LAYER_STATS": "1",
+                      "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH": "8",
+                      "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH": "40"}
     assert automatic_dense(graph, capabilities, infrastructure, {}, lambda: inventory, compact_allowed=True) == (
         candidate, evidence,
     )
     inventory[-1]["additional_reserve_bytes"] = (3 << 30) - 1
-    assert automatic_dense(graph, capabilities, {}, {}, lambda: inventory) == (None, None)
-    assert automatic_dense(graph, capabilities, {"MGBFS_BITMAP_FRONTIER": "queue"}, {},
+    assert automatic_dense(graph, capabilities, infrastructure, {}, lambda: inventory) == (None, None)
+    explicit = dict(infrastructure, MGBFS_BITMAP_FRONTIER="queue")
+    assert automatic_dense(graph, capabilities, explicit, {},
                            lambda: pytest.fail("explicit queue must win")) == (None, None)
 
 

@@ -187,7 +187,13 @@ def _bitmap_fits(bitmap_bytes, budgets):
 
 
 def explicit_frontier_environment(env):
-    infrastructure = {"MGBFS_GENERIC_SESSION_LOG_ROOT", "MGBFS_SEGMENT_PACKET_BIND_ADDR"}
+    infrastructure = {
+        "MGBFS_GENERIC_SESSION_LOG_ROOT", "MGBFS_SEGMENT_PACKET_BIND_ADDR",
+        # A global memory allowance applies to every admitted candidate.
+        "MGBFS_GENERIC_VRAM_RESERVE_BYTES",
+        "MGBFS_SEGMENT_LAYER_STATS", "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH",
+        "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
+    }
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
                or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV)
                for key in env if key not in infrastructure)
