@@ -301,7 +301,8 @@ impl GenerationStaging {
         out["generation_staging_bytes"] = self.bytes().into();
         if matches!(self.format, GenerationParentFormat::DenseLocalRanks) {
             out["generation_transfer_depth_limit"] = DENSE_GENERATION_RECEIPT_SOURCE_LAYERS.into();
-            out["generation_committed_transfers"] = serde_json::json!(&self.committed.dense_transfers);
+            out["generation_committed_transfers"] =
+                serde_json::json!(&self.committed.dense_transfers);
         }
         if let Some(depth) = self.committed.first_received_depth {
             out["generation_first_delegated_depth"] = depth.into();

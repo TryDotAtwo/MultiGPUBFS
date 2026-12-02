@@ -1583,14 +1583,14 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     if preset == "maxmemory":
         # Generation delegation varies the expansion schedule. Try the plans
         # that actually change hash storage or the owner index first.
-        generation_pair = (DENSE_GENERATION_ARM, "hash_generation_control", "hash_generation_adaptive")
-        priority = [key for key in priority if key not in generation_pair]
+        generation_arms = ("hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM)
+        priority = [key for key in priority if key not in generation_arms]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
         return list(dict.fromkeys([
             *candidates[:1], *(key for key in priority if key in candidates), *action_variants,
-            *(key for key in candidates if key not in generation_pair),
-            *(key for key in generation_pair if key in candidates),
+            *(key for key in candidates if key not in generation_arms),
+            *(key for key in generation_arms if key in candidates),
         ]))
     return list(dict.fromkeys([
         *candidates[:1], *(key for key in priority if key in candidates), *action_variants, *candidates,
