@@ -239,15 +239,15 @@ def test_session_analytic_xor_multipartite_pairs_archive_and_labelled_paths(tmp_
     monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
     for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
         monkeypatch.delenv(setting, raising=False)
-    # The first block is K(2,2) with unit moves on one part. The second
-    # is even-only K(2,2) and needs a relay for a same-part target.
-    masks = [0, 5, 9, 6, 10, 1, 2, 80, 144, 96, 160, 5]
+    # The first component has K(2,2) through the virtual unit-move
+    # vertex and a bridge at one of its axes. The second is even-only
+    # K(2,2) and needs a relay for a same-part target.
+    masks = [0, 5, 9, 6, 0, 1, 2, 80, 144, 96, 160, 5]
     start = [1, 0] + [0, 1] * 7
     moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks]
     graph = GraphDefinition.permutation(moves, start)
     orbit = graph.xor_orbit()
-    assert orbit.domain == 128 and len(orbit.pair_blocks) == 2
-    assert not GraphDefinition.permutation(moves[:4] + moves[5:], start).xor_orbit().pair_blocks
+    assert orbit.domain == 128 and len(orbit.pair_blocks) == 3
     exact = graph.exact_layers(128)
     assert graph.exact_layer_sizes(1) == tuple(map(len, exact))
     unreachable = start.copy()
@@ -267,7 +267,8 @@ def test_session_analytic_xor_multipartite_pairs_archive_and_labelled_paths(tmp_
     assert traversal.bfs_completed and traversal.report["backend"] == "analytic_xor"
     assert traversal.layer_sizes == list(map(len, exact))
     for depth, layer in enumerate(exact):
-        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+        archived = list(traversal.iter_states(depth))
+        assert len(archived) == len(layer) and set(archived) == set(map(tuple, layer))
         for state in layer:
             rank = orbit.encode(state)
             word = orbit.shortest_word(rank)

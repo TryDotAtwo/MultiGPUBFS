@@ -329,6 +329,7 @@ class _XorPairBlock:
     parts: tuple[tuple[int, ...], ...]
     part_masks: tuple[int, ...]
     axes: int
+    rank_axes: int
     anchor: int | None
     sizes: tuple[int, ...]
 
@@ -393,40 +394,48 @@ class _XorPairBlock:
                 yield from choose(0, total, needs_max, 0)
 
 
-def _multipartite_pair_blocks(masks, dimensions):
-    nonzero = set(masks) - {0}
-    if not nonzero or any(mask.bit_count() > 2 for mask in nonzero):
+def _xor_support_groups(dimensions, masks):
+    groups = [1 << bit for bit in range(dimensions)]
+    for mask in masks:
+        touched = [group for group in groups if group & mask]
+        if len(touched) > 1:
+            groups = [group for group in groups if not group & mask] + [sum(touched)]
+    return sorted(groups)
+
+
+def _multipartite_pair_blocks(original_masks, rank_masks, dimensions):
+    moves = {rank: mask for rank, mask in zip(rank_masks, original_masks) if rank}
+    ambient_axes = 0
+    for mask in moves.values():
+        if mask.bit_count() > 2:
+            return ()
+        ambient_axes |= mask
+    # Bound analysis and the depth of each layer enumerator.
+    if not moves or ambient_axes.bit_count() > 128:
         return ()
-    neighbors = {}
-    anchors = set()
-    for mask in nonzero:
-        left = mask & -mask
-        right = mask ^ left
-        adjacent = neighbors.setdefault(left, set())
-        if right == 0:
-            anchors.add(left)
-        else:
-            adjacent.add(right)
-            neighbors.setdefault(right, set()).add(left)
-    # Bounds analysis and the depth of the per-block enumeration stack.
-    if len(neighbors) > 128:
-        return ()
-    unseen = set(neighbors)
+
+    # A retained pair basis is a forest of original edges, with unit moves
+    # attached to vertex 0. Nonbasis edges tie together the basis edges on
+    # their fundamental cycles. The resulting disjoint rank supports make
+    # distances additive even when the ambient graphs share a cut vertex.
+    groups = _xor_support_groups(dimensions, moves)
+    owner = {1 << axis: group for group in groups for axis in range(dimensions)
+             if group & (1 << axis)}
+    edges = {group: [] for group in groups}
+    for rank, mask in moves.items():
+        edges[owner[rank & -rank]].append(mask)
+
     blocks = []
     work = 250_000
-    while unseen:
-        first = min(unseen)
-        component = [first]
-        unseen.remove(first)
-        for vertex in component:
-            found = neighbors[vertex] & unseen
-            unseen.difference_update(found)
-            component.extend(found)
-        units = anchors.intersection(component)
-        adjacent = {vertex: neighbors[vertex] | ({0} if vertex in units else set())
-                    for vertex in component}
-        if units:
-            adjacent[0] = units
+    for rank_axes, component in edges.items():
+        adjacent = {}
+        for mask in component:
+            left = mask & -mask
+            right = mask ^ left
+            adjacent.setdefault(left, set()).add(right)
+            adjacent.setdefault(right, set()).add(left)
+        if len(adjacent) - 1 != rank_axes.bit_count():
+            return ()
         every = set(adjacent)
         unplaced = every.copy()
         parts = []
@@ -457,10 +466,8 @@ def _multipartite_pair_blocks(masks, dimensions):
             if total % 2 == 0:
                 sizes[max(total // 2, maximum)] += ways
         part_masks = tuple(map(sum, parts))
-        anchor = 0 if units else None  # The least vertex, 0, makes this the first part.
-        blocks.append(_XorPairBlock(tuple(parts), part_masks, sum(part_masks), anchor, tuple(sizes)))
-    if sum(sum(map(len, block.parts)) - 1 for block in blocks) != dimensions:
-        return ()
+        anchor = 0 if 0 in adjacent else None  # The least vertex makes this the first part.
+        blocks.append(_XorPairBlock(tuple(parts), part_masks, sum(part_masks), rank_axes, anchor, tuple(sizes)))
     return tuple(blocks)
 
 
@@ -473,7 +480,8 @@ def _xor_layer_masks(depth, diameters, local_masks):
         lower = max(0, remaining - suffix[index + 1])
         for distance in range(lower, min(remaining, diameters[index]) + 1):
             for mask in local_masks(index, distance):
-                yield remaining - distance, prefix | mask
+                # Ambient factors may both toggle their shared cut vertex.
+                yield remaining - distance, prefix ^ mask
 
     if not 0 <= depth <= suffix[0]:
         return
@@ -551,7 +559,7 @@ class XorOrbit:
             if blocks:
                 return cls(coordinates, coordinates.encode(graph.start), candidate_basis, candidate_masks,
                            complete_weights(candidate_masks), candidate_elimination, blocks)
-        pair_blocks = _multipartite_pair_blocks(original_masks, dimensions)
+        pair_blocks = _multipartite_pair_blocks(original_masks, masks, dimensions)
         return cls(coordinates, coordinates.encode(graph.start), tuple(basis), masks, None, elimination,
                    pair_blocks=pair_blocks)
 
@@ -559,14 +567,9 @@ class XorOrbit:
     def _distance_blocks(dimensions, masks):
         # Supports in distinct components never share a move. Within a
         # component certify that every mask of weight 1 through k exists.
-        groups = [1 << bit for bit in range(dimensions)]
         nonzero = set(masks) - {0}
-        for mask in nonzero:
-            touched = [group for group in groups if group & mask]
-            if len(touched) > 1:
-                groups = [group for group in groups if not group & mask] + [sum(touched)]
         blocks = []
-        for group in sorted(groups):
+        for group in _xor_support_groups(dimensions, nonzero):
             moves = [mask for mask in nonzero if mask & group]
             maximum = max((mask.bit_count() for mask in moves), default=0)
             width = group.bit_count()
@@ -634,8 +637,7 @@ class XorOrbit:
         if not 0 <= rank < self.domain:
             raise ValueError("RANK_OUTSIDE_XOR_ORBIT")
         if self.pair_blocks:
-            ambient = self._ambient_mask(rank)
-            return sum(block.distance(ambient) for block in self.pair_blocks)
+            return sum(block.distance(self._ambient_mask(rank & block.rank_axes)) for block in self.pair_blocks)
         return sum(((rank & group).bit_count() + k - 1) // k for group, k in self._blocks())
 
     def shortest_word(self, rank):
@@ -645,9 +647,9 @@ class XorOrbit:
         for index, mask in enumerate(self.masks):
             generator_by_mask.setdefault(mask, index)
         if self.pair_blocks:
-            ambient = self._ambient_mask(rank)
             return tuple(generator_by_mask[self._reduce(mask, self.elimination)]
-                         for block in self.pair_blocks for mask in block.word_masks(ambient))
+                         for block in self.pair_blocks
+                         for mask in block.word_masks(self._ambient_mask(rank & block.rank_axes)))
         word = []
         for group, k in self._blocks():
             remaining = rank & group

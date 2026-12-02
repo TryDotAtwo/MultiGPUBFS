@@ -88,6 +88,41 @@ def test_even_orbit_uses_half_the_rank_domain():
         orbit.encode([1, 0] + [0, 1] * 11)
 
 
+def test_xor_multipartite_blocks_at_64_state_coordinates():
+    masks = []
+    for first in range(0, 30, 6):
+        axes = [1 << i for i in range(first, first + 7)]
+        # A path-first basis does not turn the original clique moves into
+        # a complete family of weight-one and weight-two rank moves.
+        path = list(zip(axes, axes[1:]))
+        chords = sorted(set(combinations(axes, 2)) - set(path))
+        masks.extend(a ^ b for a, b in (*path, *chords))
+    masks.append((1 << 30) ^ (1 << 31))
+    graph = swap_graph(32, masks, start=0x9E3779B9)
+    orbit = graph.xor_orbit()
+    assert graph.state_elements == 64 and orbit.domain == 2 ** 31
+    assert len(orbit.pair_blocks) == 6 and len(masks) - len(orbit.basis) == 75
+
+    expected = [1, 1]  # The bridge is independent of every clique.
+    for _ in range(5):
+        following = [0] * (len(expected) + 3)
+        # A K7 offset with 2d toggled axes needs d moves.
+        for i, count in enumerate(expected):
+            for j, local in enumerate((1, 21, 35, 7)):
+                following[i + j] += count * local
+        expected = following
+    assert graph.exact_layer_sizes(1) == tuple(expected)
+    assert sum(expected) == orbit.domain
+
+
+def test_nonmultipartite_xor_cycle_uses_exact_fallback():
+    axes = [1 << i for i in range(5)]
+    graph = swap_graph(5, [a ^ b for a, b in zip(axes, axes[1:] + axes[:1])])
+    orbit = graph.xor_orbit()
+    assert not orbit.has_analytic_distance
+    assert graph.exact_layer_sizes(16) == tuple(map(len, graph.exact_layers(16)))
+
+
 def test_analytic_layers_and_original_generator_words():
     moves = [mask for mask in range(1, 64) if mask.bit_count() <= 2]
     graph = swap_graph(6, [0, *moves, moves[0]], start=9)
