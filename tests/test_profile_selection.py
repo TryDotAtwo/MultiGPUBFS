@@ -585,6 +585,40 @@ def test_external_rank_uses_prepared_admission_for_the_native_command(tmp_path, 
         _active.reset(context)
 
 
+def test_registry_skips_incompatible_profiles_without_spending_live_probes(monkeypatch, registry_case):
+    case = registry_case
+    catalog = json.loads(case["catalog"].read_bytes())
+    compatible = catalog["entries"][0]
+    for digest, balanced_seconds, capacity_seconds in (("d", 0.5, 0.6), ("e", 0.7, 2.5)):
+        profile = dict(case["profile"], segment_rows=4096)
+        profile["rank_geometry"] = [dict(rank, rows_per_bank=4096) for rank in profile["rank_geometry"]]
+        catalog["entries"].append(dict(
+            compatible, evidence_sha256=digest * 64,
+            profiles={"balanced": dict(profile, bfs_seconds=balanced_seconds),
+                      "max_capacity": dict(profile, bfs_seconds=capacity_seconds)},
+        ))
+    case["catalog"].write_text(json.dumps(catalog), encoding="utf-8")
+    queried_segment_rows = []
+
+    def graph_plan(command, *, env, **_):
+        assert command[1] == "graph-plan"
+        queried_segment_rows.append(env["MGBFS_SEGMENT_MAX_ROWS"])
+        return CompletedProcess(command, 0, stdout=json.dumps({"plan": case["plan"], "owner_cuts": case["cuts"]}))
+
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "query", graph_plan)
+    recipe, status = profile_selection.select_registry_recipe(
+        {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
+        {"MGBFS_SEGMENT_MAX_ROWS": "2048"}, case["capabilities"], time.monotonic() + 5,
+        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        inventory=lambda: case["inventory"], packet_address=None,
+    )
+    assert queried_segment_rows == ["2048"]
+    assert recipe is not None and recipe.evidence["bfs_seconds"] == 2.0
+    assert status["status"] == "LIVE_ADMITTED_REGISTRY_PROFILE"
+    assert status["evidence_sha256"] == case["evidence"]
+
+
 @pytest.mark.parametrize("reject_fastest, unknown_pressure", [(False, False), (True, False), (False, True)])
 def test_registry_capacity_compares_against_fastest_live_recipe(
     monkeypatch, registry_case, reject_fastest, unknown_pressure,

@@ -336,8 +336,7 @@ def registry_launch_admission(admission, recipe):
     return accepted
 
 
-def _live_admit(graph, preset, native, env, capabilities, inventory, memory, settings, profile, *,
-                freeze_owner_cuts=True):
+def _live_admission_environment(preset, env, capabilities, inventory, memory, settings, profile):
     from .distributed_launch import _match_resident_reserve
     from .launch import _apply_memory_preset
 
@@ -360,6 +359,10 @@ def _live_admit(graph, preset, native, env, capabilities, inventory, memory, set
         planning["_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE"] = "1" if orbital else "0"
     else:
         planning.pop("MGBFS_EXPERIMENTAL_BITMAP", None)
+    return planning, None
+
+
+def _live_admit(graph, native, planning, inventory, profile, *, freeze_owner_cuts=True, full_history=False):
     with tempfile.TemporaryDirectory(prefix="mgbfs-registry-admission-") as folder:
         graph_path, inventory_path = Path(folder) / "graph.json", Path(folder) / "inventory.json"
         graph_path.write_text(graph.to_json(), encoding="utf-8")
@@ -371,7 +374,7 @@ def _live_admit(graph, preset, native, env, capabilities, inventory, memory, set
         return None, "RECIPE_REJECTED_BY_LIVE_ADMISSION"
     return _validate_live_recipe(
         json.loads(result.stdout), profile, freeze_owner_cuts=freeze_owner_cuts,
-        full_history=settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1",
+        full_history=full_history,
     )
 
 
@@ -523,7 +526,6 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
 
             def admit(item):
                 nonlocal remaining_probes, status, certified_full_history
-                remaining_probes -= 1
                 _, arm, profile = item
                 profile_timeout(5)
                 recipe_preset = "maxmemory" if arm == "max_capacity" else "balanced"
@@ -546,9 +548,18 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     status = {"status": "RECIPE_UNAVAILABLE"}
                     return None
                 memory, settings = candidate
-                admission, refusal = _live_admit(graph, recipe_preset, native, env, capabilities, inventory(),
-                                                 memory, settings, profile,
-                                                 freeze_owner_cuts=rank_metadata is None)
+                live_inventory = inventory()
+                planning, refusal = _live_admission_environment(
+                    recipe_preset, env, capabilities, live_inventory, memory, settings, profile,
+                )
+                if refusal is not None:
+                    status = {"status": refusal}
+                    return None
+                remaining_probes -= 1
+                admission, refusal = _live_admit(
+                    graph, native, planning, live_inventory, profile,
+                    freeze_owner_cuts=rank_metadata is None, full_history=full_history,
+                )
                 if refusal is not None:
                     status = {"status": refusal}
                     return None
@@ -556,10 +567,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
 
             # This is also the recipe a balanced request would launch for the
             # same matching context. Rejected arms cannot anchor the slowdown bound.
-            for index, item in enumerate(candidates[:remaining_probes]):
+            for index, item in enumerate(candidates):
                 recipe = admit(item)
                 if recipe is not None:
                     break
+                if not remaining_probes:
+                    return None, status
             else:
                 return None, status
 
