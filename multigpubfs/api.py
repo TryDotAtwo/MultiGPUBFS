@@ -808,9 +808,11 @@ class BfsSession:
 
                     cold_budget = None
                     if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
-                        from .host_memory import cold_history_budgets, cold_history_inventory
+                        from .host_memory import STATE_ARCHIVE_DISK_ENV, cold_history_budgets, cold_history_inventory
 
                         scratch = cold_history_inventory(output.parent)
+                        if scratch is not None and save_all_states and STATE_ARCHIVE_DISK_ENV in env:
+                            scratch = dict(scratch, archive_disk_limit=env[STATE_ARCHIVE_DISK_ENV])
                         budgets = cold_history_budgets(
                             [scratch] * len(devices),
                             archive_state_elements=graph.state_elements if save_all_states else None,

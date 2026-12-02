@@ -749,12 +749,9 @@ def _loop_free_hash_arm(graph, memory, capabilities, env, *, world, save_all_sta
 
 def cold_history_available(capabilities, env, *, save_all_states):
     strategies = capabilities.get("segmented_strategies_v1")
-    archive_admitted = not save_all_states or (
-        STATE_ARCHIVE_DISK_ENV not in env
-        and all(capabilities.get(feature) is True for feature in (
-            "graph_save_all_states_v1", "graph_profile_state_archive_v1", "graph_state_archive_rank_budget_v1",
-        ))
-    )
+    archive_admitted = not save_all_states or all(capabilities.get(feature) is True for feature in (
+        "graph_save_all_states_v1", "graph_profile_state_archive_v1", "graph_state_archive_rank_budget_v1",
+    ))
     return (archive_admitted and not explicit_frontier_environment(env)
             and capabilities.get("segmented_exact_cold_history_v1") is True
             and capabilities.get("segmented_exact_exchange_v1") is True

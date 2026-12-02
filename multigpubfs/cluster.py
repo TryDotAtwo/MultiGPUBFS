@@ -273,6 +273,7 @@ class Cluster:
         self.close_path()
         from .api import _traversal_exchange_env
         from .distributed_launch import _native_artifact_hashes
+        from .host_memory import STATE_ARCHIVE_DISK_ENV
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
@@ -346,6 +347,9 @@ class Cluster:
         automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
                                and not policy_env["explicit_frontier_policy"])
         save_all_states = job.get("state_archive_id") is not None
+        if save_all_states:
+            # The launch identity agrees on presence. Numeric limits are rank-local.
+            policy_env[STATE_ARCHIVE_DISK_ENV] = STATE_ARCHIVE_DISK_ENV in env
         orbit = dihedral_request(graph, job["max_seconds"]) if automatic_execution else None
         rotations = (rotation_execution_candidates(graph, job["max_seconds"], job["preset"], env)
                      if automatic_execution and not save_all_states else {})
@@ -367,6 +371,8 @@ class Cluster:
             from .host_memory import cold_history_inventory
 
             cold_history_storage = cold_history_inventory(output.parent if save_all_states else self.scratch)
+            if cold_history_storage is not None and save_all_states and STATE_ARCHIVE_DISK_ENV in env:
+                cold_history_storage = dict(cold_history_storage, archive_disk_limit=env[STATE_ARCHIVE_DISK_ENV])
         self.store.put(prefix + f"preflight/{rank}", {
             "features": [key for key, value in capabilities.items() if value is True],
             "strategies": [key for key, value in strategies.items() if value is True]

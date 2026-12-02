@@ -80,6 +80,20 @@ class ColdHistoryBudgetTests(unittest.TestCase):
         ))
         self.assertEqual(cold_history_budgets([dict(first, disk_bytes=disk - 1)], archive_state_elements=25), ())
 
+    def test_explicit_archive_disk_quota_reserves_space_before_history(self):
+        archive = 3 << 20
+        history = 1 << 20
+        observation = {"node": "node-a", "directory": "/scratch", "ram_bytes": 32 << 20,
+                       "disk_bytes": 2 * (archive + history), "archive_disk_limit": f"+00{archive}"}
+        self.assertEqual(cold_history_budgets([observation], archive_state_elements=25), (
+            ColdHistoryBudget("/scratch", 8 << 20, history, archive),
+        ))
+        for limit in (str(archive + 1), str(1 << 20), "-1", "", str(1 << 64)):
+            with self.subTest(limit=limit):
+                self.assertEqual(cold_history_budgets(
+                    [dict(observation, archive_disk_limit=limit)], archive_state_elements=25,
+                ), ())
+
     @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
     def test_escaped_mount_and_rank_quotas(self):
         with tempfile.TemporaryDirectory() as temporary:

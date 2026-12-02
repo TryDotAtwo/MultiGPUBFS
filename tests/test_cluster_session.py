@@ -428,7 +428,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("case", [
-    "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-old",
+    "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-explicit", "archive-old",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
@@ -441,8 +441,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
     for path in paths:
         path.mkdir()
-    archive = case in {"archive", "archive-old"}
-    measured = case in {"pilot", "archive"}
+    archive = case in {"archive", "archive-explicit", "archive-old"}
+    explicit_archive = case == "archive-explicit"
+    measured = case in {"pilot", "archive", "archive-explicit"}
     mapped = case.startswith("mapped-")
     mapped_quota = {"mapped-shared-kernel": 256 << 20, "mapped-separate-kernels": 512 << 20}.get(case)
     history_paths = [tmp_path, tmp_path / "state-archives" / ("b" * 32)] if archive else paths
@@ -451,6 +452,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     budgets = [host_memory.ColdHistoryBudget(
         str(path), (rank + 1) << 20, (rank + 1) << 24, (rank + 1) << 26 if archive else None,
     ) for rank, path in enumerate(history_paths)]
+    if explicit_archive:
+        budgets = [host_memory.ColdHistoryBudget(str(path), 32 << 20, 24 << 20, cap << 20)
+                   for path, cap in zip(history_paths, (72, 8))]
     enabled = case == "fallback" or measured
     archive_env = host_memory.STATE_ARCHIVE_DISK_ENV
     keys = (*launch._COLD_HISTORY_ENV, archive_env)
@@ -471,6 +475,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         }
 
     def observe(path):
+        if explicit_archive:
+            return {"node": "shared-kernel", "directory": str(path), "ram_bytes": 256 << 20,
+                    "disk_bytes": (256 if current_thread() is coordinator else 384) << 20}
         return None if mapped or (case == "missing-disk" and path == paths[1]) else {"directory": str(path)}
 
     def boot_id(_proc):
@@ -555,12 +562,19 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         assert tuple(env.get(key) for key in keys) == expected_budget(0)
         return rank_plan
 
+    def runtime(*_args, **_kwargs):
+        if explicit_archive:
+            rank = 0 if current_thread() is coordinator else 1
+            return "native", {archive_env: str(budgets[rank].archive_disk_bytes)}
+        return "native", {}
+
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", runtime)
     monkeypatch.setattr(launch, "_require_memory_backend", capability)
     monkeypatch.setattr(launch, "run_graph", run_graph)
     monkeypatch.setattr(host_memory, "cold_history_inventory", observe)
-    monkeypatch.setattr(host_memory, "cold_history_budgets", plan_budgets)
+    if not explicit_archive:
+        monkeypatch.setattr(host_memory, "cold_history_budgets", plan_budgets)
     if mapped:
         monkeypatch.setattr(host_memory, "kernel_boot_id", boot_id)
         monkeypatch.setattr(host_memory, "inventory", lambda _proc=None: {"available_bytes": 2 << 30})

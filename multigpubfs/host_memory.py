@@ -124,7 +124,7 @@ def cold_history_inventory(scratch, proc=Path("/proc")):
 
 
 def cold_history_budgets(rank_observations, *, archive_state_elements=None, history_coordinate_bytes=8):
-    """Give every rank a quota without counting shared node resources twice."""
+    """Reserve each rank's optional archive_disk_limit within its share of the node."""
     minimum_history = 1 << 20
     minimum_archive = 0
     if archive_state_elements is not None:
@@ -134,34 +134,59 @@ def cold_history_budgets(rank_observations, *, archive_state_elements=None, hist
         history_row = 2 * (8 + history_coordinate_bytes * archive_state_elements)
     minimum_disk = minimum_history + minimum_archive
 
-    observations = tuple(rank_observations)
+    observations = []
     nodes = {}
-    for row in observations:
+    for row in rank_observations:
         if (not isinstance(row, dict)
                 or not all(isinstance(row.get(key), str) and row[key] for key in ("node", "directory"))
                 or not all(type(row.get(key)) is int and row[key] > 0 for key in ("ram_bytes", "disk_bytes"))):
             return ()
-        nodes.setdefault(row["node"], []).append(row)
+        explicit = row.get("archive_disk_limit") if minimum_archive else None
+        archive_disk = None
+        if explicit is not None:
+            # Match the native positive decimal u64 setting, including + and leading zeros.
+            if not isinstance(explicit, str) or not re.fullmatch(r"\+?[0-9]+", explicit):
+                return ()
+            digits = explicit.removeprefix("+").lstrip("0")
+            if not digits or len(digits) > 20:
+                return ()
+            archive_disk = int(digits)
+            if not minimum_archive <= archive_disk < 1 << 64:
+                return ()
+        observation = row, archive_disk
+        observations.append(observation)
+        nodes.setdefault(row["node"], []).append(observation)
+
     limits = {}
     for node, rows in nodes.items():
         # Independent overlay mount IDs can share a backing volume. Budget
         # the smallest visible free space once for all ranks on this node.
-        ram = min(64 << 20, min(row["ram_bytes"] for row in rows) // (4 * len(rows)))
-        disk = min(row["disk_bytes"] for row in rows) // (2 * len(rows))
+        ram = min(64 << 20, min(row["ram_bytes"] for row, _ in rows) // (4 * len(rows)))
+        disk_pool = min(row["disk_bytes"] for row, _ in rows) // 2
+        archive_caps = [cap for _, cap in rows if cap is not None]
+        if archive_caps and len(archive_caps) != len(rows):
+            return ()
+        disk = (disk_pool - sum(archive_caps)) // len(rows)
+        required = minimum_history if archive_caps else minimum_disk
         # The native planner checks its final width-dependent RAM footprint.
-        if ram < minimum_history or disk < minimum_disk:
+        if ram < minimum_history or disk < required:
             return ()
         # Small changes in free space should keep the actual recipe and its
         # session cache key stable. Preserve admission at the exact minimum.
         disk_step = 1 << min(25, max(0, disk.bit_length() - 9))
-        disk = max(minimum_disk, disk // disk_step * disk_step)
-        archive_disk = None
-        if minimum_archive:
+        disk = max(required, disk // disk_step * disk_step)
+        implicit_archive = None
+        if minimum_archive and not archive_caps:
             remaining = disk - minimum_disk
-            archive_disk = minimum_archive + remaining * archive_row // (archive_row + history_row)
-            disk -= archive_disk
-        limits[node] = ram, disk, archive_disk
-    return tuple(ColdHistoryBudget(row["directory"], *limits[row["node"]]) for row in observations)
+            implicit_archive = minimum_archive + remaining * archive_row // (archive_row + history_row)
+            disk -= implicit_archive
+        limits[node] = ram, disk, implicit_archive
+
+    budgets = []
+    for row, cap in observations:
+        ram, disk, implicit_archive = limits[row["node"]]
+        budgets.append(ColdHistoryBudget(row["directory"], ram, disk, cap or implicit_archive))
+    return tuple(budgets)
 
 
 def admit(graph,world=1,external=False,output=None):
