@@ -35,6 +35,7 @@ const GENERATION_LINK_SAMPLE_LAYERS: u64 = 32;
 const GENERATION_LINK_SAMPLE_BIT: u16 = 1 << 15;
 const GENERATION_SAMPLE_MAX: u16 = GENERATION_LINK_SAMPLE_BIT - 1;
 const GENERATION_ROWS_SCALE: u64 = 64;
+const DENSE_LOCAL_RANK_BYTES: usize = std::mem::size_of::<u64>();
 pub(super) fn generation_transfer_cap() -> u32 {
     std::env::var("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS")
         .ok()
@@ -62,6 +63,77 @@ struct GenerationTransfer {
     source: usize,
     helper: usize,
     rows: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GenerationParentFormat {
+    StateRows,
+    DenseLocalRanks,
+}
+
+impl GenerationParentFormat {
+    fn row_bytes(self, plan: &Plan) -> u64 {
+        match self {
+            Self::StateRows => u64::from(plan.elements) * u64::from(plan.state_bytes),
+            Self::DenseLocalRanks => DENSE_LOCAL_RANK_BYTES as u64,
+        }
+    }
+
+    fn status_bytes(self) -> usize {
+        match self {
+            Self::StateRows => 0,
+            Self::DenseLocalRanks => DENSE_LOCAL_RANK_BYTES,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::StateRows => "state-soa",
+            Self::DenseLocalRanks => "dense-local-rank-u64",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BorrowedRange {
+    range: Range,
+    rank_owner: Option<(u32, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct ReceivedGeneration<'a> {
+    buffer: &'a RawBuffer,
+    rank_owner: Option<(u32, u64)>,
+}
+
+fn borrowed_dense_rank_owner(
+    domain: u64,
+    world: u32,
+    owner_map: &[u32],
+    source: usize,
+) -> Result<(u32, u64)> {
+    let logical = owner_map
+        .iter()
+        .position(|&physical| physical as usize == source)
+        .ok_or("SEGMENT_PACKET_BORROWED_PARENT_OWNER")? as u32;
+    let partition = crate::permutation_bitmap::BitmapPartition::new(domain, world)?;
+    Ok((logical, partition.owner_len(logical)?))
+}
+
+#[derive(Default)]
+struct CommittedGeneration {
+    last: Option<(u64, GenerationTransfer)>,
+    sent: u64,
+    received: u64,
+    first_received_depth: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct LayerGenerationTraffic {
+    sent_parents: u64,
+    received_parents: u64,
+    sent_payload_bytes: u64,
+    received_payload_bytes: u64,
 }
 
 struct GenerationLinkObservation {
@@ -109,6 +181,7 @@ impl GenerationRouteSample {
 
 pub(super) struct GenerationStaging {
     buffer: Option<RawBuffer>,
+    format: GenerationParentFormat,
     local: GenerationPeer,
     peers: Vec<GenerationPeer>,
     pending_transfers: Vec<GenerationTransfer>,
@@ -116,25 +189,35 @@ pub(super) struct GenerationStaging {
     route_samples: Vec<Option<(u64, u16)>>,
     local_route_sample: u16,
     max_pairs_per_layer: usize,
+    committed: CommittedGeneration,
 }
 
 impl GenerationStaging {
-    pub(super) fn admit(plan: &Plan, batch: u32, device: i32, headroom: u64) -> Result<Self> {
+    pub(super) fn admit(
+        plan: &Plan,
+        format: GenerationParentFormat,
+        batch: u32,
+        device: i32,
+        headroom: u64,
+    ) -> Result<Self> {
         extern "C" {
             fn mgbfs_generic_hardware_info(device: i32, values: *mut u64) -> i32;
         }
-        let row_bytes = u64::from(plan.elements) * u64::from(plan.state_bytes);
+        let row_bytes = format.row_bytes(plan);
+        let status_bytes = format.status_bytes() as u64;
         let requested = match generation_transfer_cap() {
             u32::MAX => ((256 * 1024) / row_bytes.max(1)) as u32,
             rows => rows,
         };
-        let mut rows = requested
-            .min(batch)
-            .min((headroom / row_bytes.max(1)).min(u64::from(u32::MAX)) as u32);
+        let mut rows = requested.min(batch).min(
+            (headroom.saturating_sub(status_bytes) / row_bytes.max(1)).min(u64::from(u32::MAX))
+                as u32,
+        );
         let mut buffer = None;
         while rows != 0 {
             let bytes = u64::from(rows)
                 .checked_mul(row_bytes)
+                .and_then(|bytes| bytes.checked_add(status_bytes))
                 .and_then(|bytes| usize::try_from(bytes).ok())
                 .ok_or("SEGMENT_PACKET_BORROWED_PARENT_SIZE")?;
             buffer = RawBuffer::try_new(bytes, device)?;
@@ -153,6 +236,7 @@ impl GenerationStaging {
             .min(u64::from(u32::MAX)) as u32;
         Ok(Self {
             buffer,
+            format,
             local: GenerationPeer { rows, lanes },
             peers: Vec::new(),
             pending_transfers: Vec::new(),
@@ -160,6 +244,7 @@ impl GenerationStaging {
             route_samples: Vec::new(),
             local_route_sample: 0,
             max_pairs_per_layer: 0,
+            committed: CommittedGeneration::default(),
         })
     }
 
@@ -198,6 +283,51 @@ impl GenerationStaging {
         self.max_pairs_per_layer
     }
 
+    pub(super) fn report(&self, plan: &Plan, out: &mut serde_json::Value) {
+        let row_bytes = self.format.row_bytes(plan);
+        out["generation_parent_format"] = self.format.name().into();
+        out["generation_parent_row_bytes"] = row_bytes.into();
+        out["generation_delegated_parents_sent"] = self.committed.sent.into();
+        out["generation_delegated_parents_received"] = self.committed.received.into();
+        out["generation_parent_payload_bytes_sent"] =
+            self.committed.sent.saturating_mul(row_bytes).into();
+        out["generation_parent_payload_bytes_received"] =
+            self.committed.received.saturating_mul(row_bytes).into();
+        out["generation_staging_rows"] = self.rows().into();
+        out["generation_max_pairs_per_layer"] = self.max_pairs_per_layer().into();
+        out["generation_staging_bytes"] = self.bytes().into();
+        if let Some(depth) = self.committed.first_received_depth {
+            out["generation_first_delegated_depth"] = depth.into();
+        }
+    }
+
+    pub(super) fn layer_traffic(
+        &self,
+        plan: &Plan,
+        rank: u32,
+        depth: u64,
+    ) -> LayerGenerationTraffic {
+        let rank = rank as usize;
+        let (sent, received) = self
+            .committed
+            .last
+            .filter(|(completed, _)| *completed == depth)
+            .map_or((0, 0), |(_, transfer)| {
+                let rows = u64::from(transfer.rows);
+                (
+                    if transfer.source == rank { rows } else { 0 },
+                    if transfer.helper == rank { rows } else { 0 },
+                )
+            });
+        let row_bytes = self.format.row_bytes(plan);
+        LayerGenerationTraffic {
+            sent_parents: sent,
+            received_parents: received,
+            sent_payload_bytes: sent * row_bytes,
+            received_payload_bytes: received * row_bytes,
+        }
+    }
+
     fn has_previous_route_sample(&self, rank: usize, depth: u64) -> bool {
         self.route_samples[rank]
             .is_some_and(|(sample_depth, _)| depth.checked_sub(sample_depth) == Some(1))
@@ -214,7 +344,12 @@ impl GenerationStaging {
         }
     }
 
-    pub(super) fn record_committed_observations(&mut self, depth: u64, boundary: &[u64]) {
+    pub(super) fn record_committed_observations(
+        &mut self,
+        rank: u32,
+        depth: u64,
+        boundary: &[u64],
+    ) {
         for (rank, words) in boundary.chunks_exact(2).enumerate() {
             let sample = (words[1] >> 48) as u16;
             if sample != 0 && sample & GENERATION_LINK_SAMPLE_BIT == 0 {
@@ -229,12 +364,20 @@ impl GenerationStaging {
             .retain(|_, sample| depth.saturating_sub(sample.depth) < GENERATION_LINK_SAMPLE_LAYERS);
         // On an active donor the boundary alternates between refreshing
         // route locality and observing the same directed transfer.
-        for GenerationTransfer {
-            source,
-            helper,
-            rows,
-        } in self.pending_transfers.drain(..)
-        {
+        for transfer in self.pending_transfers.drain(..) {
+            let GenerationTransfer {
+                source,
+                helper,
+                rows,
+            } = transfer;
+            if source == rank as usize {
+                self.committed.sent = self.committed.sent.saturating_add(u64::from(rows));
+                self.committed.last = Some((depth, transfer));
+            } else if helper == rank as usize {
+                self.committed.received = self.committed.received.saturating_add(u64::from(rows));
+                self.committed.first_received_depth.get_or_insert(depth);
+                self.committed.last = Some((depth, transfer));
+            }
             let sample = (boundary[source * 2 + 1] >> 48) as u16;
             if sample & GENERATION_LINK_SAMPLE_BIT != 0 {
                 let micros = sample & GENERATION_SAMPLE_MAX;
@@ -418,6 +561,21 @@ fn generation_transfer_plan(
 
 #[cfg(test)]
 #[test]
+fn borrowed_dense_rank_uses_the_donor_logical_owner_and_capacity() {
+    let logical_to_physical = [1, 0];
+    assert_eq!(
+        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 0).unwrap(),
+        (1, 4)
+    );
+    assert_eq!(
+        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 1).unwrap(),
+        (0, 5)
+    );
+    assert!(borrowed_dense_rank_owner(9, 2, &logical_to_physical, 2).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn generation_transfer_uses_allocated_capacity_and_conservative_idle_rate() {
     let donor = GenerationPeer {
         rows: 64,
@@ -494,6 +652,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     };
     let mut staging = GenerationStaging {
         buffer: None,
+        format: GenerationParentFormat::DenseLocalRanks,
         local: peer,
         peers: vec![peer; 3],
         pending_transfers: Vec::new(),
@@ -501,6 +660,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         route_samples: vec![None; 3],
         local_route_sample: 0,
         max_pairs_per_layer: 0,
+        committed: CommittedGeneration::default(),
     };
     let defaults = (100_000, 8);
     let counts = [100, 0, 0];
@@ -513,14 +673,18 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         .map(|transfer| transfer.helper)
     };
     assert_eq!(choose(4, &staging), Some(1));
-    staging.record_committed_observations(3, &[100, 1 << 48, 0, 0, 0, 0]);
+    staging.record_committed_observations(1, 3, &[100, 1 << 48, 0, 0, 0, 0]);
     staging.pending_transfers.push(GenerationTransfer {
         source: 0,
         helper: 1,
         rows: 10,
     });
     let timing = staging.boundary_sample(0, 4, 300_000);
-    staging.record_committed_observations(4, &[100, u64::from(timing) << 48, 0, 0, 0, 0]);
+    assert_eq!(staging.committed.received, 0);
+    staging.record_committed_observations(1, 4, &[100, u64::from(timing) << 48, 0, 0, 0, 0]);
+    assert_eq!(staging.committed.received, 10);
+    assert_eq!(staging.committed.sent, 0);
+    assert_eq!(staging.committed.first_received_depth, Some(4));
     assert_eq!(staging.max_pairs_per_layer(), 1);
     assert_eq!(staging.link_cost(5, 0, 1, defaults), (100_000, 20_000));
     assert_eq!(staging.link_cost(5, 1, 0, defaults), defaults);
@@ -537,6 +701,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
     };
     let mut staging = GenerationStaging {
         buffer: None,
+        format: GenerationParentFormat::StateRows,
         local: peer,
         peers: vec![peer; 2],
         pending_transfers: Vec::new(),
@@ -544,6 +709,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         route_samples: vec![None; 2],
         local_route_sample: 0,
         max_pairs_per_layer: 0,
+        committed: CommittedGeneration::default(),
     };
     let choose = |depth, staging: &GenerationStaging| {
         generation_transfer_plan(
@@ -559,7 +725,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local: 760,
         remote: 140,
     };
-    staging.record_committed_observations(1, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
+    staging.record_committed_observations(0, 1, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
     assert_eq!(
         staging.automatic_link_cost(2, 0, 1, 40, 48),
         Some((100_000, 338))
@@ -583,7 +749,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         remote: 760,
         ..traffic
     };
-    staging.record_committed_observations(2, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
+    staging.record_committed_observations(0, 2, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
     assert_eq!(
         staging.automatic_link_cost(3, 0, 1, 40, 48),
         Some((100_000, 40))
@@ -2423,10 +2589,46 @@ impl SegmentedDistributedBfs {
         ranges: &[Range],
         rows: u32,
         destination: &RawBuffer,
+        format: GenerationParentFormat,
         stream: &Stream,
     ) -> Result<()> {
         use mgbfs_cuda::native_owner::cudaMemcpy2DAsync;
 
+        if matches!(format, GenerationParentFormat::DenseLocalRanks) {
+            let bitmap = self
+                .bitmap
+                .as_ref()
+                .ok_or("SEGMENT_PACKET_BORROWED_PARENT_MODE")?;
+            let dense = bitmap
+                .dense
+                .as_ref()
+                .ok_or("SEGMENT_PACKET_BORROWED_PARENT_MODE")?;
+            let [range] = ranges else {
+                return Err("SEGMENT_PACKET_BORROWED_PARENT_RANGE".into());
+            };
+            let status_offset = destination.bytes.saturating_sub(format.status_bytes());
+            if range.end.checked_sub(range.begin) != Some(u64::from(rows))
+                || u64::from(rows) * DENSE_LOCAL_RANK_BYTES as u64 > status_offset as u64
+            {
+                return Err("SEGMENT_PACKET_BORROWED_PARENT_BOUNDS".into());
+            }
+            let status = destination.at::<u32>(status_offset);
+            crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+                cudaMemsetAsync(status.cast(), 0, std::mem::size_of::<u32>(), stream.ptr)
+            })?;
+            // The select kernel writes owner_len for every invalid ordinal.
+            // Both direct routes reject that sentinel on the receiving stream
+            // using the donor's owner length, before offering candidate packets.
+            return dense.select_locals_into(
+                bitmap,
+                range.bank,
+                range.begin,
+                rows,
+                destination.ptr.cast(),
+                status,
+                stream.ptr,
+            );
+        }
         if self.bitmap.is_some() || self.ownership.is_some() {
             return Err("SEGMENT_PACKET_BORROWED_PARENT_MODE".into());
         }
@@ -2476,7 +2678,7 @@ impl SegmentedDistributedBfs {
         Ok(())
     }
 
-    /// Both peers use the same row count and coordinate-major wire format.
+    /// Both peers use the same row count and agreed parent format.
     /// The receiver can enqueue route kernels on this stream immediately after
     /// the exchange. Keep the buffer alive until the stream drains on error too.
     fn submit_generation_parents(
@@ -2485,6 +2687,7 @@ impl SegmentedDistributedBfs {
         worker: u32,
         rows: u32,
         parents: &RawBuffer,
+        format: GenerationParentFormat,
     ) -> Result<()> {
         use mgbfs_cuda::ffi::mgbfs_nccl_send_recv;
 
@@ -2497,10 +2700,9 @@ impl SegmentedDistributedBfs {
             return Err("SEGMENT_PACKET_BORROWED_PARENT_PEER".into());
         }
         let bytes = u64::from(rows)
-            .checked_mul(u64::from(self.plan.elements))
-            .and_then(|n| n.checked_mul(u64::from(self.plan.state_bytes)))
+            .checked_mul(format.row_bytes(&self.plan))
             .ok_or("SEGMENT_PACKET_BORROWED_PARENT_SIZE")?;
-        if bytes as u128 > parents.bytes as u128 {
+        if bytes > parents.bytes.saturating_sub(format.status_bytes()) as u64 {
             return Err("SEGMENT_PACKET_BORROWED_PARENT_BOUNDS".into());
         }
         let (send, send_bytes, peer, receive, receive_bytes) = if self.rank == source {
@@ -2527,12 +2729,13 @@ impl SegmentedDistributedBfs {
         work: &[Range],
         staging: Option<&mut GenerationStaging>,
         link_timing: &mut Option<RouteTiming>,
-    ) -> Result<Option<(Vec<Range>, Option<Range>)>> {
+    ) -> Result<Option<(Vec<Range>, Option<BorrowedRange>)>> {
         let Some(staging) = staging else {
             return Ok(None);
         };
         staging.pending_transfers.clear();
-        let row_bytes = u64::from(self.plan.elements) * u64::from(self.plan.state_bytes);
+        let format = staging.format;
+        let row_bytes = format.row_bytes(&self.plan);
         let packet = self
             .packet
             .as_ref()
@@ -2585,16 +2788,33 @@ impl SegmentedDistributedBfs {
                     timing.begin.record(&self.route_stream)?;
                 }
                 let suffix = Range::split_suffix(&mut retained, u64::from(rows))?;
-                self.stage_generation_parents(&suffix, rows, buffer, &self.route_stream)?;
+                self.stage_generation_parents(&suffix, rows, buffer, format, &self.route_stream)?;
                 None
             } else {
-                Some(Range {
-                    shard: 0,
-                    segment: 0,
-                    bank: 0,
-                    begin: 0,
-                    end: u64::from(rows),
-                    logical_start: 0,
+                let rank_owner = if matches!(format, GenerationParentFormat::DenseLocalRanks) {
+                    let bitmap = self
+                        .bitmap
+                        .as_ref()
+                        .ok_or("SEGMENT_PACKET_BORROWED_PARENT_MODE")?;
+                    Some(borrowed_dense_rank_owner(
+                        bitmap.domain.total,
+                        self.plan.world,
+                        &self.host_owner_map,
+                        source,
+                    )?)
+                } else {
+                    None
+                };
+                Some(BorrowedRange {
+                    range: Range {
+                        shard: 0,
+                        segment: 0,
+                        bank: 0,
+                        begin: 0,
+                        end: u64::from(rows),
+                        logical_start: 0,
+                    },
+                    rank_owner,
                 })
             };
             Ok(Some((
@@ -2613,7 +2833,7 @@ impl SegmentedDistributedBfs {
         let local = if let Some((source, helper, rows, buffer, retained, incoming)) = prepared? {
             // The deterministic plan uses each rank at most once. Each
             // participant submits its end of the same two-sided operation.
-            self.submit_generation_parents(source, helper, rows, buffer)?;
+            self.submit_generation_parents(source, helper, rows, buffer, format)?;
             if let Some(timing) = link_timing {
                 timing.end.record(&self.route_stream)?;
             }
@@ -2632,7 +2852,7 @@ impl SegmentedDistributedBfs {
         range: Range,
         cursor: u64,
         batch: u32,
-        received: Option<&RawBuffer>,
+        received: Option<ReceivedGeneration<'_>>,
         timing: Option<&RouteTiming>,
         use_rank_prefilter: bool,
     ) -> Result<()> {
@@ -2655,9 +2875,6 @@ impl SegmentedDistributedBfs {
         })?;
         let count = u32::try_from(u64::from(batch).min(range.end - cursor))
             .map_err(|_| "SEGMENT_PACKET_PARENT_RANGE")?;
-        if received.is_some() && (self.bitmap.is_some() || self.ownership.is_some()) {
-            return Err("SEGMENT_PACKET_BORROWED_PARENT_MODE".into());
-        }
         let scratch = self
             .route_scratch
             .as_ref()
@@ -2673,16 +2890,39 @@ impl SegmentedDistributedBfs {
                 .dense
                 .as_ref()
                 .ok_or("BITMAP_ADJACENT_RANK_REQUIRES_DENSE")?;
-            let parents = dense.select_locals(bitmap, range.bank, cursor, count, error, stream)?;
+            let (parents, owner, owner_rows) = if let Some(received) = received {
+                let (owner, owner_rows) = received
+                    .rank_owner
+                    .ok_or("SEGMENT_PACKET_BORROWED_PARENT_OWNER")?;
+                let width = DENSE_LOCAL_RANK_BYTES as u64;
+                let available = received
+                    .buffer
+                    .bytes
+                    .saturating_sub(GenerationParentFormat::DenseLocalRanks.status_bytes());
+                if range.begin != 0 || range.end > available as u64 / width {
+                    return Err("SEGMENT_PACKET_BORROWED_PARENT_BOUNDS".into());
+                }
+                let parents = received
+                    .buffer
+                    .at::<u64>((cursor * width) as usize)
+                    .cast_const();
+                (parents, owner, owner_rows)
+            } else {
+                (
+                    dense.select_locals(bitmap, range.bank, cursor, count, error, stream)?,
+                    bitmap.owner,
+                    bitmap.owner_len,
+                )
+            };
             let args = DenseAdjacentRankArgs {
                 parent_locals: parents,
                 owner_map: self.map.ptr.cast(),
                 domain: bitmap.domain.total,
-                owner_rows: bitmap.owner_len,
+                owner_rows,
                 parents: count,
                 degree: p.elements,
                 world: p.world,
-                owner: bitmap.owner,
+                owner,
                 shards: p.shards,
                 queue_capacity: p.queue_capacity,
                 rank_layout: bitmap.owner_page,
@@ -2768,7 +3008,11 @@ impl SegmentedDistributedBfs {
             }
             return Ok(());
         }
-        let (parent, stride) = if let Some(buffer) = received {
+        let (parent, stride) = if let Some(received) = received {
+            if self.bitmap.is_some() || self.ownership.is_some() || received.rank_owner.is_some() {
+                return Err("SEGMENT_PACKET_BORROWED_PARENT_MODE".into());
+            }
+            let buffer = received.buffer;
             let rows =
                 usize::try_from(range.end).map_err(|_| "SEGMENT_PACKET_BORROWED_PARENT_SIZE")?;
             let bytes = rows
@@ -3195,7 +3439,7 @@ impl SegmentedDistributedBfs {
         stats_on: bool,
         scratch: &mut PacketSourceScratch,
         borrowed: Option<&RawBuffer>,
-        incoming: Option<Range>,
+        incoming: Option<BorrowedRange>,
         stop: &impl Fn() -> u32,
     ) -> PacketResult<PacketLayerStats> {
         let p = self.plan.clone();
@@ -3239,7 +3483,7 @@ impl SegmentedDistributedBfs {
             work.iter()
                 .map(|range| range.end - range.begin)
                 .max()
-                .or_else(|| incoming.map(|range| range.end - range.begin))
+                .or_else(|| incoming.map(|incoming| incoming.range.end - incoming.range.begin))
                 .unwrap_or(0)
         } else {
             0
@@ -3284,9 +3528,21 @@ impl SegmentedDistributedBfs {
             };
             (filtered, leg)
         };
-        let imported = incoming.iter().map(|range| (range, borrowed));
+        let imported = if let Some(incoming) = incoming.as_ref() {
+            let buffer = borrowed.ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
+            Some((
+                &incoming.range,
+                Some(ReceivedGeneration {
+                    buffer,
+                    rank_owner: incoming.rank_owner,
+                }),
+            ))
+        } else {
+            None
+        };
         let mut sequence = 0u64;
         for (range_index, (range, received)) in imported
+            .into_iter()
             .chain(work.iter().map(|range| (range, None)))
             .enumerate()
         {
@@ -3300,10 +3556,12 @@ impl SegmentedDistributedBfs {
                     while self.service_source_grant(transport, future, &mut stats, stop)? {}
                 }
                 let previous_prefetch = prefetched.take();
-                // Prefer a local range. An idle helper can learn its rate from
-                // the borrowed tile after the preceding same-stream receive.
+                // A borrowed hash row has the same route cost. A borrowed
+                // Dense ID omits selection and cannot calibrate resident work.
                 let timer = if stats.route_sample_parents == 0
-                    && (received.is_none() || !has_local_work)
+                    && (received.is_none()
+                        || (!has_local_work
+                            && received.is_some_and(|parents| parents.rank_owner.is_none())))
                     && previous_prefetch.is_none()
                     && range.end - cursor >= longest_range.min(u64::from(*batch))
                 {
@@ -3709,13 +3967,6 @@ impl SegmentedDistributedBfs {
             }
             if let Some(staging) = &mut staging {
                 staging.local_route_sample = layer.generation_route.encode(self.plan.world);
-            }
-            if let Some(range) = incoming.filter(|range| range.end > range.begin) {
-                self.generation_first_delegated_depth
-                    .get_or_insert(self.depth);
-                self.generation_delegated_parents_received = self
-                    .generation_delegated_parents_received
-                    .saturating_add(range.end - range.begin);
             }
             Ok(layer)
         });

@@ -1088,6 +1088,20 @@ impl DenseBitmap {
             return Err("DENSE_BITMAP_PARENT_BOUND".into());
         }
         let locals = parents.ptr.cast();
+        self.select_locals_into(bitmap, bank, start, rows, locals, error, stream)?;
+        Ok(locals.cast_const())
+    }
+
+    pub(super) fn select_locals_into(
+        &self,
+        bitmap: &BitmapState,
+        bank: u32,
+        start: u64,
+        rows: u32,
+        locals: *mut u64,
+        error: *mut u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         match self.indexed_tiles(bank)? {
             Some((active, count)) => {
                 crate::generic_native::checked!(
@@ -1127,7 +1141,7 @@ impl DenseBitmap {
                 })?;
             }
         }
-        Ok(locals.cast_const())
+        Ok(())
     }
 
     pub(super) fn parents(

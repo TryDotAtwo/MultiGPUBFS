@@ -1816,6 +1816,7 @@ fn run_segmented(
             launch.owner_cuts.as_deref(),
             ready,
             nearest,
+            launch.save_all_states,
         )?;
         (bfs, None)
     };

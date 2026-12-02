@@ -166,7 +166,7 @@ impl SegmentedDistributedBfs {
         self.wait_boundary_stream()?;
         if packet {
             if let Some(staging) = &mut self.generation_staging {
-                staging.record_committed_observations(self.depth, &counts);
+                staging.record_committed_observations(self.rank, self.depth, &counts);
             }
             for rank in 0..world {
                 let status_and_rate = counts[2 * rank + 1];
@@ -194,7 +194,7 @@ impl SegmentedDistributedBfs {
         self.number_window_roots()?;
         self.previous_snapshot_valid = false;
         self.dense_previous_snapshot = None;
-        if self.bitmap.is_some() && !self.generation_rates.is_empty() {
+        if self.dense_owner_adaptation_enabled {
             self.dense_owner_previous_counts = std::mem::replace(&mut self.counts, layer.counts);
         } else {
             self.counts = layer.counts;

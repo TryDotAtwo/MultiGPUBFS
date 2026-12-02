@@ -1905,8 +1905,6 @@ pub struct SegmentedDistributedBfs {
     counts: Vec<u64>,
     generation_rates: Vec<u32>,
     generation_staging: Option<packet::GenerationStaging>,
-    generation_delegated_parents_received: u64,
-    generation_first_delegated_depth: Option<u64>,
     depth: u64,
     source_retries: u64,
     active_batch: u32,
@@ -2009,6 +2007,7 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         path: bool,
+        save_all_states: bool,
     ) -> Result<Self> {
         Self::new_with_roots(
             g,
@@ -2022,6 +2021,7 @@ impl SegmentedDistributedBfs {
             cuts,
             ready,
             path,
+            save_all_states,
             RootSpec::Single,
         )
     }
@@ -2037,6 +2037,7 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         path: bool,
+        save_all_states: bool,
         roots: RootSpec<'_>,
     ) -> Result<Self> {
         let purpose = if path {
@@ -2056,6 +2057,7 @@ impl SegmentedDistributedBfs {
             cuts,
             ready,
             purpose,
+            save_all_states,
             roots,
             false,
             None,
@@ -2128,6 +2130,7 @@ impl SegmentedDistributedBfs {
             Some(cuts),
             ready,
             purpose,
+            false,
             RootSpec::Single,
             true,
             None,
@@ -2145,6 +2148,7 @@ impl SegmentedDistributedBfs {
             Some(cuts),
             &ready.reverse(),
             purpose,
+            false,
             RootSpec::Targets(targets),
             true,
             Some(&forward),
@@ -2163,6 +2167,7 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         purpose: ArenaPurpose,
+        save_all_states: bool,
         roots: RootSpec<'_>,
         paired: bool,
         primary: Option<&Self>,
@@ -2707,7 +2712,28 @@ impl SegmentedDistributedBfs {
             let descriptor = serde_json::json!({"path_parent_abi":nearest_fns.is_some(),"window_abi":window,"target_roots":target_roots,"world":p.world,"shards":p.shards,"elements":p.elements,"state_bytes":p.state_bytes,"batch":p.batch,"queue_capacity":p.queue_capacity,"bitmap":bitmap_mode,"bitmap_banks":bitmap_banks,"bitmap_dense":dense_fns.is_some(),"bitmap_relative_order":relative_order,"bitmap_owner_suffix":owner_suffix,"bitmap_pack4_symbols":pack4.map(|v|v.dictionary.symbols[..v.dictionary.distinct as usize].to_vec()),"strategy":strategy_advertisement,"compact_positions":compact_positions,"hash_bits":bits,"owner_cuts":cuts,"packet_route_lookahead":p.compact_route_lookahead,"packet_ring_slots":p.compact_packet_slots,"packet_receive_slots":p.compact_receive_slots,"packet_control":packet_config.map(|config|config.endpoint.advertised.to_string()),"packet_pack4":packet_config.is_some_and(|config|matches!(config.codec,Some(PacketCodec::Pack4(_)))),"packet_pack4_direct":packet_config.is_some_and(|config|config.pack4_wire_owner.is_some()),"packet_binary":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Binary(bits,_))=>Some(bits+1),_=>None}),"packet_range16_base":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Range16(base,_))=>Some(base),_=>None}),"loop_free_route":loop_free.as_ref().map(LoopFreeRouteSpec::kind),"boundary_moves":loop_free.as_ref().and_then(LoopFreeRouteSpec::moves)});
             let mut descriptor = descriptor;
             let generation_transfer_rows = packet::generation_transfer_cap();
+            let generation_parent_format = packet_config
+                .filter(|_| p.world > 1 && !route_provenance && generation_transfer_rows != 0)
+                .and_then(|config| {
+                    if !bitmap_mode {
+                        Some(packet::GenerationParentFormat::StateRows)
+                    } else if dense_fns.is_some()
+                        && config.rank_id_bytes().is_some()
+                        && !config.rank_prefilter_enabled()
+                        && dense_pull.is_none()
+                        && !save_all_states
+                        && !dense::adaptive_owner_swap()
+                        && dense::owner_swap_depths().is_empty()
+                    {
+                        Some(packet::GenerationParentFormat::DenseLocalRanks)
+                    } else {
+                        None
+                    }
+                });
             descriptor["generation_transfer_rows"] = serde_json::json!(generation_transfer_rows);
+            descriptor["generation_parent_format"] = generation_parent_format
+                .map(packet::GenerationParentFormat::name)
+                .into();
             descriptor["generation_link_ns"] = serde_json::json!(packet::generation_link_cost());
             if generation_transfer_rows != 0 {
                 descriptor["generation_cost_model"] = "route-locality-v1".into();
@@ -2759,6 +2785,7 @@ impl SegmentedDistributedBfs {
                 xor_span_layout,
                 dense_pull,
                 cold,
+                generation_parent_format,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -2786,6 +2813,7 @@ impl SegmentedDistributedBfs {
             xor_span_layout,
             dense_pull,
             cold,
+            generation_parent_format,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3913,14 +3941,10 @@ impl SegmentedDistributedBfs {
                         .ok_or("SEGMENTED_NO_CAPACITY")?,
                 }
             };
-            let generation_staging = if packet_config.is_some()
-                && p.world > 1
-                && !route_provenance
-                && !bitmap_mode
-                && packet::generation_transfer_cap() != 0
-            {
+            let generation_staging = if let Some(format) = generation_parent_format {
                 let staging = packet::GenerationStaging::admit(
                     &p,
+                    format,
                     admitted_batch,
                     d,
                     remaining_bytes.saturating_sub(layout.device_bytes),
@@ -4170,8 +4194,6 @@ impl SegmentedDistributedBfs {
                 Vec::new()
             },
             generation_staging,
-            generation_delegated_parents_received: 0,
-            generation_first_delegated_depth: None,
             depth: 0,
             source_retries: 0,
             active_batch: admitted_batch,
@@ -4678,14 +4700,7 @@ impl SegmentedDistributedBfs {
             .collect::<Vec<_>>();
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
         if let Some(staging) = &self.generation_staging {
-            out["generation_delegated_parents_received"] =
-                self.generation_delegated_parents_received.into();
-            out["generation_staging_rows"] = staging.rows().into();
-            out["generation_max_pairs_per_layer"] = staging.max_pairs_per_layer().into();
-            out["generation_staging_bytes"] = staging.bytes().into();
-            if let Some(depth) = self.generation_first_delegated_depth {
-                out["generation_first_delegated_depth"] = depth.into();
-            }
+            staging.report(&self.plan, &mut out);
         }
         if self.dense_pull_layers != 0 {
             out["dense_pull_layers"] = self.dense_pull_layers.into();
@@ -7617,35 +7632,37 @@ impl SegmentedDistributedBfs {
                 transport_start
             {
                 let (candidate_bytes, data_bytes, metadata_bytes, sends) = self.transport_totals();
-                eprintln!(
-                    "SEGMENT_LAYER_STATS {}",
-                    serde_json::json!({
-                     "rank":self.rank,"depth":self.depth.saturating_add(1),"world":p.world,"shards":p.shards,
-                     "source_parents":parents,"generated_edges":packet_candidates.unwrap_or_else(
-                         || parents.saturating_mul(u64::from(self.base.generators))),
-                     "source_frontier":self.counts[self.rank as usize],"accepted":local,"global_accepted":global,
-                     "generation_ns_per_parent":generation_rate,
-                     "generation_sample_parents":generation_sample_parents,
-                     "generation_transfer_ns":generation_transfer_ns,
-                     "waves":stat_waves,"source_retries":self.source_retries-layer_retries_start,
-                     "packet_peak_parents_per_wave":packet_peak_parents,
-                     "send_by_peer_shard":sent_counts,"receive_by_peer_shard":received_counts,
-                     "peak_send_bucket":peak_send,"peak_receive_bucket":peak_receive,"global_peak_queue":layer_peak_queue,
-                     "queue_capacity":p.queue_capacity,"effective_batch":batch,"admitted_batch":self.admitted_batch,
-                     "spill_records_including_replays":self.profile_spill-spill_start,
-                     "owner_passes":self.profile_owner_passes-passes_start,"live_rows_by_bank":self.bank_totals,
-                     "storage_allocated_bytes":self.storage_budget-self.remaining_bytes,
-                     "hash_segment_reuses":self.hash_segment_reuses,
-                     "storage_peak_requested_bytes":self.storage_peak_requested,
-                     "bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),
-                     "reserve_bytes":self.reserve_bytes,
-                     "remote_candidate_payload_bytes":candidate_bytes-candidate_start,
-                     "remote_submitted_nccl_bytes":data_bytes-bytes_start,
-                     "remote_submitted_nccl_metadata_bytes":metadata_bytes-metadata_start,
-                     "remote_nccl_send_calls":sends-sends_start,
-                     "global_sync":layer_sync
-                    })
-                );
+                let mut layer = serde_json::json!({
+                 "rank":self.rank,"depth":self.depth.saturating_add(1),"world":p.world,"shards":p.shards,
+                 "source_parents":parents,"generated_edges":packet_candidates.unwrap_or_else(
+                     || parents.saturating_mul(u64::from(self.base.generators))),
+                 "source_frontier":self.counts[self.rank as usize],"accepted":local,"global_accepted":global,
+                 "generation_ns_per_parent":generation_rate,
+                 "generation_sample_parents":generation_sample_parents,
+                 "generation_transfer_ns":generation_transfer_ns,
+                 "waves":stat_waves,"source_retries":self.source_retries-layer_retries_start,
+                 "packet_peak_parents_per_wave":packet_peak_parents,
+                 "send_by_peer_shard":sent_counts,"receive_by_peer_shard":received_counts,
+                 "peak_send_bucket":peak_send,"peak_receive_bucket":peak_receive,"global_peak_queue":layer_peak_queue,
+                 "queue_capacity":p.queue_capacity,"effective_batch":batch,"admitted_batch":self.admitted_batch,
+                 "spill_records_including_replays":self.profile_spill-spill_start,
+                 "owner_passes":self.profile_owner_passes-passes_start,"live_rows_by_bank":self.bank_totals,
+                 "storage_allocated_bytes":self.storage_budget-self.remaining_bytes,
+                 "hash_segment_reuses":self.hash_segment_reuses,
+                 "storage_peak_requested_bytes":self.storage_peak_requested,
+                 "bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),
+                 "reserve_bytes":self.reserve_bytes,
+                 "remote_candidate_payload_bytes":candidate_bytes-candidate_start,
+                 "remote_submitted_nccl_bytes":data_bytes-bytes_start,
+                 "remote_submitted_nccl_metadata_bytes":metadata_bytes-metadata_start,
+                 "remote_nccl_send_calls":sends-sends_start,
+                 "global_sync":layer_sync
+                });
+                if let Some(staging) = &self.generation_staging {
+                    layer["generation_transfer"] =
+                        serde_json::json!(staging.layer_traffic(&p, self.rank, self.depth));
+                }
+                eprintln!("SEGMENT_LAYER_STATS {layer}");
             }
             if global == 0 {
                 // This detached extent holds no live states and the exhausted search
