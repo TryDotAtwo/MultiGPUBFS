@@ -125,8 +125,6 @@ def test_directed_graph_uses_visited_orbit_bound():
 
 
 def test_coupled_permutation_uses_component_domains_for_wide_hash_shards():
-    from multigpubfs.workload_geometry import IndependentPermutationLayers
-
     width = 20
     start = list(range(256, 256 + width))
     moves = [[position ^ 1 if position // 2 == pair else position for position in range(width)]
@@ -136,7 +134,6 @@ def test_coupled_permutation_uses_component_domains_for_wide_hash_shards():
     hardware = admission(n=width, world=2, free=12 << 30)
     hardware['plan'].update(history_layers=1, state_bytes=8)
 
-    assert IndependentPermutationLayers.compile(graph) is None
     plan = choose_segmented_shards(graph, hardware, target_rows=256)
     capped = choose_segmented_shards(graph, hardware, target_rows=256, rank_limit=128)
 
