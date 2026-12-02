@@ -1930,13 +1930,15 @@ impl SegmentedDistributedBfs {
         }
         let (planes, staged_bytes) = allocation?;
 
-        // Validate both bank cardinalities before sending any bitmap payload.
-        let counters_staged = crate::generic_native::checked!(cudaMemcpy, unsafe {
-            cudaMemcpy(
+        // The preparation vote drains this stream before the gather. A
+        // pageable copy on the default stream would not order either operation.
+        let counters_staged = crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+            cudaMemcpyAsync(
                 self.control.at(32),
                 self.bank_totals.as_ptr().cast(),
                 2 * size_of::<u64>(),
                 1,
+                stream,
             )
         });
         if self.vote(u32::from(counters_staged.is_err()))? != 0 {
@@ -1944,25 +1946,35 @@ impl SegmentedDistributedBfs {
             return Err("BITMAP_MIGRATION_COUNTER_STAGE".into());
         }
         counters_staged?;
-        crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
-            mgbfs_nccl_all_gather_pair_u64(
-                self.comm.ptr,
-                self.control.at(32),
-                self.control.at(64),
-                stream,
-            )
-        })?;
         let mut bank_counts = vec![0u64; 2 * world];
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                bank_counts.as_mut_ptr().cast(),
-                self.control.at(64),
-                bank_counts.len() * size_of::<u64>(),
-                2,
-                stream,
-            )
-        })?;
-        self.wait_boundary_stream()?;
+        let submitted = (|| -> Result<()> {
+            crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
+                mgbfs_nccl_all_gather_pair_u64(
+                    self.comm.ptr,
+                    self.control.at(32),
+                    self.control.at(64),
+                    stream,
+                )
+            })?;
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    bank_counts.as_mut_ptr().cast(),
+                    self.control.at(64),
+                    bank_counts.len() * size_of::<u64>(),
+                    2,
+                    stream,
+                )
+            })
+        })();
+        if let Err(error) = submitted.and_then(|()| self.wait_boundary_stream()) {
+            if !self.comm.aborted.get() {
+                self.signal_packet_failure();
+            }
+            // Keep the readback buffer live even if submission fails before
+            // the boundary wait can take responsibility for draining it.
+            self.comm.abort_and_drain(stream);
+            return Err(error);
+        }
         let banks = [bank_counts[donor * 2], bank_counts[donor * 2 + 1], 0];
         let current_bank = (self.depth % 2) as usize;
         if bank_counts
