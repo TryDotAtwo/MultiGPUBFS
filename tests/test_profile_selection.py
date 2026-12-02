@@ -174,8 +174,8 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
 @pytest.mark.parametrize("catalog_schema", [2, 3])
 def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_paths(
         tmp_path, monkeypatch, registry_case, catalog_schema):
-    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
-    layers = graph.exact_layers(6)
+    graph = GraphDefinition.permutation([[1, 2, 0, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
+    layers = graph.exact_layers(24)
     case = dict(registry_case, graph=graph)
     catalog = json.loads(case["catalog"].read_bytes())
     catalog["schema"] = catalog_schema
@@ -184,7 +184,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
     case["catalog"].write_bytes(data)
     case["pin"] = hashlib.sha256(data).hexdigest()
     devices, inventory = case["devices"], case["inventory"]
-    topology_calls, inventory_calls, plans, native_runs = [], [], [], []
+    topology_calls, inventory_calls, plans, native_runs, preflights = [], [], [], [], []
 
     def smi(command):
         topology_calls.append(command)
@@ -225,8 +225,12 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
 
     def unavailable_preflight(definition, native, candidates, rows, deadline):
         assert definition.digest() == graph.digest() and native == "test-native"
-        assert rows == inventory and "current" in candidates
-        return {key: None for key in candidates}, {}
+        assert rows == inventory and {"current", "capacity_default"} <= candidates.keys()
+        assert deadline > time.monotonic()
+        preflights.append(tuple(candidates))
+        return {key: None for key in candidates}, {
+            key: {"status": "ADMISSION_UNVERIFIED", "reason": "MISSING_GRAPH_PLAN"} for key in candidates
+        }
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.setattr(api, "native_runtime", native_runtime)
@@ -274,6 +278,12 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
     )
     assert fallback.report["session_policy"]["profile_registry"]["status"] == "NO_COMPATIBLE_PROFILE"
     assert fallback.report["session_policy"]["selection_reason"] == "SEGMENTED_BOUNDED_HASH"
+    assert len(preflights) == 2
+    for outcome in (fallback, invalid_cache):
+        assert outcome.bfs_completed and outcome.layer_sizes == list(map(len, layers))
+        selection = outcome.report["execution_selection"]
+        assert (selection["selected"], selection["status"], selection["attempts"]) == ("current", "INCONCLUSIVE", [])
+        assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
     assert default["autotune"] and default["segment_strategy"] == "batch"
     assert "shards" not in default and "_batch" not in default
     assert default["_profile_options"]["pilot_limit"] == 3 and "startup_deadline" in default["_profile_options"]

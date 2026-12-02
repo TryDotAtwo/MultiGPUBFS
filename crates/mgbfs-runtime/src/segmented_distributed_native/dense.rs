@@ -1823,7 +1823,6 @@ impl SegmentedDistributedBfs {
         let stream = self.base.stream.ptr;
         let allocation = (|| -> Result<_> {
             let device = bitmap.bits.device;
-            let map_bytes = world * size_of::<u32>();
             if moving && self.segments[0].len() != 1 {
                 return Err("BITMAP_MIGRATION_COUNTER_LAYOUT".into());
             }
@@ -1836,14 +1835,13 @@ impl SegmentedDistributedBfs {
                 .transpose()?;
             // Free memory already excludes the entire old arena. Parent
             // staging belongs to the physical worker and moves at publication.
-            let needed = map_bytes as u128
-                + workspace.map_or(0, |layout| layout.required(new_bank_bytes as u64));
+            let needed = workspace.map_or(0, |layout| layout.required(new_bank_bytes as u64));
             let staged_bytes = u64::try_from(needed).map_err(|_| "BITMAP_MIGRATION_OFFSET")?;
-            let (free, _) = super::segment_sizing_memory_info()?;
-            if needed > u128::from((free as u64).saturating_sub(self.reserve_bytes)) {
-                return Err("BITMAP_MIGRATION_NO_VRAM".into());
-            }
             let planes = if let Some(workspace) = workspace {
+                let (free, _) = super::segment_sizing_memory_info()?;
+                if needed > u128::from((free as u64).saturating_sub(self.reserve_bytes)) {
+                    return Err("BITMAP_MIGRATION_NO_VRAM".into());
+                }
                 let bits = RawBuffer::try_new(new_bank_bytes, device)?
                     .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
                 let next =
@@ -1853,9 +1851,7 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
-            let map = Buffer::new(map_bytes, device)?;
-            map.upload(&after.iter().map(|&rank| rank as u32).collect::<Vec<_>>())?;
-            Ok((planes, map, staged_bytes))
+            Ok((planes, staged_bytes))
         })();
         let local_status = match allocation.as_ref() {
             Ok(_) => 0,
@@ -1888,7 +1884,7 @@ impl SegmentedDistributedBfs {
                 return Err("BITMAP_MIGRATION_PEER_PREPARE".into());
             }
         }
-        let (planes, map, staged_bytes) = allocation?;
+        let (planes, staged_bytes) = allocation?;
 
         // Validate both bank cardinalities before sending any bitmap payload.
         let counters_staged = crate::generic_native::checked!(cudaMemcpy, unsafe {
@@ -1941,34 +1937,62 @@ impl SegmentedDistributedBfs {
             new_owner_len,
             [banks[0], banks[1]],
         )?;
-        let uploaded = if moving {
-            let segment = &self.segments[0][0];
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(
-                    segment.counts.ptr,
-                    banks.as_ptr().cast(),
-                    2 * size_of::<u64>(),
+        let updated_map: Vec<_> = after.into_iter().map(|rank| rank as u32).collect();
+        let uploaded = (|| -> Result<()> {
+            let map_bytes = std::mem::size_of_val(updated_map.as_slice());
+            if map_bytes != self.map.bytes {
+                return Err("BITMAP_MIGRATION_OWNER_MAP".into());
+            }
+            if moving {
+                let segment = &self.segments[0][0];
+                crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                    cudaMemcpyAsync(
+                        segment.counts.ptr,
+                        banks.as_ptr().cast(),
+                        2 * size_of::<u64>(),
+                        1,
+                        stream,
+                    )
+                })?;
+            }
+            // The layer, migration transfers, and index rebuild are drained.
+            // The publication vote waits on the same stream before routing resumes.
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    self.map.ptr,
+                    updated_map.as_ptr().cast(),
+                    map_bytes,
                     1,
+                    stream,
                 )
             })
-        } else {
-            Ok(())
-        };
-        // The counter publication vote already synchronizes this boundary.
-        // Use the max vote to agree on the observed critical transfer time.
+        })();
+        // A failure can leave some devices with the updated map or counters.
+        // Abort the job on any upload error, without publishing host ownership.
+        // On success the same vote reports the critical transfer time.
         let elapsed_micros = migration_started
             .elapsed()
             .as_nanos()
             .div_ceil(1_000)
             .min(u128::from(u32::MAX - 1)) as u32;
-        let observed_micros = self.vote(if uploaded.is_err() {
+        let publication = self.vote(if uploaded.is_err() {
             u32::MAX
         } else {
             elapsed_micros
-        })?;
+        });
+        let observed_micros = match publication {
+            Ok(value) => value,
+            Err(error) => {
+                // The queued copies may still reference the map and counts on host.
+                self.signal_packet_failure();
+                self.comm.abort_once();
+                let _ = unsafe { cudaStreamSynchronize(stream) };
+                return Err(error);
+            }
+        };
         if observed_micros == u32::MAX {
             uploaded?;
-            return Err("BITMAP_MIGRATION_COUNTER_UPLOAD".into());
+            return Err("BITMAP_MIGRATION_PUBLICATION".into());
         }
         uploaded?;
 
@@ -1985,8 +2009,7 @@ impl SegmentedDistributedBfs {
                 .into_iter()
                 .collect()
         };
-        self.map = map;
-        self.host_owner_map = after.into_iter().map(|rank| rank as u32).collect();
+        self.host_owner_map = updated_map;
         self.counts.swap(left, right);
         if self.dense_owner_previous_counts.len() == world {
             self.dense_owner_previous_counts.swap(left, right);

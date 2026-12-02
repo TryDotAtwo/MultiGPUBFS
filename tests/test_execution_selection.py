@@ -1346,7 +1346,10 @@ def test_maxmemory_prioritizes_storage_before_generation_delegation():
                   "capacity_default", "hash_dedup_alternate")
     memory_order = order_execution_candidates(candidates, {}, preset="maxmemory")
     assert memory_order == [candidates[0], *candidates[3:], *candidates[1:3]]
-    assert order_execution_candidates(candidates, {}, preset="balanced") == list(candidates)
+    assert order_execution_candidates(candidates, {}, preset="balanced") == [
+        "balanced_default", "hash_generation_control", "hash_generation_adaptive",
+        "capacity_default", "hash_dedup_alternate",
+    ]
 
 
 def test_external_trial_bound_includes_finalist_controls_only_on_external_ranks():
