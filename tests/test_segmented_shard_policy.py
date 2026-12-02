@@ -62,6 +62,10 @@ def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch):
     hardware['plan']['batch'] = 87_381
     probed = []
 
+    def native_runtime(executable=None, *, devices):
+        assert devices == [0, 1]
+        return 'mgbfs', {}
+
     def admit_shards(graph, devices, capacity, shards, native, env, directory):
         probed.append(shards)
         assert env['MGBFS_SEGMENT_EXACT_EXCHANGE'] == '1'
@@ -72,7 +76,7 @@ def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch):
         assert env['MGBFS_SEGMENT_EXACT_EXCHANGE'] == '1'
         return subprocess.CompletedProcess(command, 1, '', 'CPU_FIXTURE_PRODUCTION_REACHED')
 
-    monkeypatch.setattr(launch, 'native_runtime', lambda _: ('mgbfs', {}))
+    monkeypatch.setattr(launch, 'native_runtime', native_runtime)
     monkeypatch.setattr(launch, '_require_memory_backend', lambda *_: {
         'segmented_exact_exchange_v1': True, 'bitmap_pack4_experimental_v1': True,
     })

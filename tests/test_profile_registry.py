@@ -49,7 +49,7 @@ def _case(path, graph, layers, *, seconds, pack4=False, full=False, compact=None
     digest = graph.digest()
     terminal = {"current": layers[-1], "previous_small": layers[-2]}
     plan = {"capacity": 8192, "batch": 128, "shards": 2, "state_bytes": 8 * graph.state_elements,
-            "queue_capacity": 4096, "compact_transport": pack4}
+            "queue_capacity": 4096, "compact_transport": pack4, "history_layers": 1}
     packet = None
     if pack4:
         plan.update(compact_route_lookahead=True, compact_packet_slots=3, compact_receive_slots=3)
@@ -312,6 +312,7 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
         time.monotonic() + 5, hardware=lambda: (rows, INVENTORY["devices"], TOPOLOGY, "535.14"),
         inventory=lambda: rows, packet_address=lambda: "127.0.0.1:10100",
     )
+    assert recipe is not None, receipt
     assert recipe.evidence == preferred["profiles"]["balanced"]
     layout = {"suffix": {"suffix_length": 1}, "adjacent": "lex-rank-interval", "mixed": "cyclic"}[mode]
     assert recipe.memory.launch_options["bitmap_owner_layout"] == layout

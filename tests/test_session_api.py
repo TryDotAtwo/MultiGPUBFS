@@ -325,7 +325,7 @@ def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
     assert calls[0][0] == [1, 0]
     assert calls[0][1] == {"targets": [[0, 1]], "devices": (0, 1), "direction": "bidirectional",
                            "goal_mode": "window", "extra_steps": 3, "preset": "maxmemory", "max_seconds": None,
-                           "max_paths": 2, "max_output_bytes": None}
+                           "max_paths": 2, "max_output_bytes": None, "_started": None}
     assert (result / "graph.json").is_file()
 
 

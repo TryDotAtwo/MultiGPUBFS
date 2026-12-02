@@ -54,7 +54,7 @@ def test_window_lineage_preflight_keeps_failed_cli_output_available(tmp_path, mo
 
     def run(out, scratch):
         return main(["run", str(graph), str(out), "--gpus", "2", "--targets", "[[1,0]]",
-                     "--goal-mode", "window", "--lineage-dir", str(scratch)])
+                     "--goal-mode", "window", "--tune", "off", "--lineage-dir", str(scratch)])
 
     assert run(output, lineage) == 1
     assert not output.exists()

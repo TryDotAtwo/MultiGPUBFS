@@ -15,6 +15,9 @@ from multigpubfs import publish
 from multigpubfs.graph_definition import GraphDefinition
 
 
+ATLAS_TEST_TOKEN = "atlas-fixture-token"
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
@@ -177,11 +180,22 @@ def paths(output, mode="window", status="COMPLETE", *, targets=((1, 0), (7, 8)),
     return report
 
 
+@pytest.mark.parametrize("token", [None, False, "  "])
+def test_publish_requires_an_explicit_token(tmp_path, token):
+    hub = LocalHub(tmp_path / "cache")
+    result = traversal(tmp_path / "traversal")
+
+    with pytest.raises(ValueError, match="requires an explicitly supplied token"):
+        publish(result, token=token, author="Ivan", api=hub)
+
+    assert not hub.commits
+
+
 def test_publish_traversal_preserves_existing_schema_and_recovers_conflict(tmp_path):
     hub = LocalHub(tmp_path / "cache")
     result = traversal(tmp_path / "traversal", sample_limit=None)
     hub.conflict = "Index MultiGPUBFS traversal"
-    answer = publish(result, token=False, author="Ivan", api=hub)
+    answer = publish(result, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     files = hub.snapshots[answer.revision]
     assert files["concurrent-edit.txt"] == b"retain this"
     table = from_bytes(files["atlas.parquet"])
@@ -199,7 +213,7 @@ def test_publish_traversal_preserves_existing_schema_and_recovers_conflict(tmp_p
     assert files["lrx-layers.csv"].startswith(hub.original_csv)
     assert answer.case_id.encode() in files["lrx-layers.csv"]
     assert {item["path"] for item in json.loads(files["sources.json"])} >= {occurrences[0]["source_file"]}
-    assert publish(result.output, token=False, author="Ivan", api=hub) == answer
+    assert publish(result.output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub) == answer
     assert len(hub.commits) == 2
 
 
@@ -216,10 +230,10 @@ def test_canonical_family_ids_require_matching_generators_and_start(tmp_path):
         (different, f"rapaport_m2:n4:graph-{different.digest()}"),
     ]):
         result = traversal(tmp_path / f"run{i}", graph)
-        assert publish(result, token=False, author="Ivan", api=hub).case_id == case
+        assert publish(result, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub).case_id == case
     lrx = GraphDefinition.permutation([[1, 0]], [0, 1], name="lrx-2")
     result = traversal(tmp_path / "custom-lrx", lrx)
-    assert publish(result, token=False, author="Ivan", api=hub).case_id == f"lrx:n2:r1:graph-{lrx.digest()}"
+    assert publish(result, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub).case_id == f"lrx:n2:r1:graph-{lrx.digest()}"
 
 
 def test_same_named_custom_graph_centres_are_separate_and_case_can_be_overridden(tmp_path):
@@ -230,9 +244,9 @@ def test_same_named_custom_graph_centres_are_separate_and_case_can_be_overridden
     for i, graph in enumerate((first, second, third)):
         output = tmp_path / f"graph{i}"
         traversal(output, graph)
-        assert publish(output, token=False, author="Ivan", api=hub).case_id == f"family:n3:graph-{graph.digest()}"
+        assert publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub).case_id == f"family:n3:graph-{graph.digest()}"
     override = traversal(tmp_path / "override", second)
-    assert publish(override, token=False, author="Ivan", case_id="custom", api=hub).case_id == "custom"
+    assert publish(override, token=ATLAS_TEST_TOKEN, author="Ivan", case_id="custom", api=hub).case_id == "custom"
 
 
 def test_path_queries_have_pinned_artifacts_and_preserve_traversal(tmp_path):
@@ -244,8 +258,8 @@ def test_path_queries_have_pinned_artifacts_and_preserve_traversal(tmp_path):
     paths(window)
     paths(nearest, "nearest")
     hub.lost_response = "Index MultiGPUBFS path query"
-    answer = publish(window, token=False, author="Ivan", api=hub, max_attempts=1)
-    other = publish(nearest, token=False, author="Ivan", api=hub)
+    answer = publish(window, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, max_attempts=1)
+    other = publish(nearest, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert answer.query_id != other.query_id
     files = hub.snapshots[hub.head]
     assert files["atlas.parquet"] == hub.atlas
@@ -266,8 +280,8 @@ def test_path_queries_have_pinned_artifacts_and_preserve_traversal(tmp_path):
     assert from_bytes(artifacts[part["path"]])["generator_ids"].to_pylist() == [[0], [1]]
     pointer = {key: row[f"manifest_{key}"] for key in ("revision", "path", "sha256")}
     pointer["repo_id"] = row["manifest_repo"]
-    assert publish(window, token=False, author="Ivan", api=hub, manifest=pointer).revision == hub.head
-    assert publish(window, token=False, author="Ivan", api=hub).revision == hub.head
+    assert publish(window, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, manifest=pointer).revision == hub.head
+    assert publish(window, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub).revision == hub.head
     assert len(hub.commits) == 4
 
 
@@ -280,7 +294,7 @@ def test_external_manifest_must_have_matching_parquet_evidence(tmp_path, fault, 
     output = tmp_path / "nearest"
     paths(output, "nearest")
     source = LocalHub(tmp_path / "external-cache")
-    publish(output, token=False, author="Ivan", api=source)
+    publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=source)
     row = from_bytes(source.snapshots[source.head]["path-queries.parquet"]).to_pylist()[0]
     files = source.snapshots[row["manifest_revision"]]
     manifest = json.loads(files[row["manifest_path"]])
@@ -304,7 +318,7 @@ def test_external_manifest_must_have_matching_parquet_evidence(tmp_path, fault, 
     pointer = {"repo_id": "another/path-fixture", "path": row["manifest_path"],
                "revision": atlas.head, "sha256": sha(body)}
     with pytest.raises(ValueError, match=error):
-        publish(output, token=False, author="Ivan", api=atlas, manifest=pointer)
+        publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=atlas, manifest=pointer)
     assert not atlas.commits
 
 
@@ -314,15 +328,15 @@ def test_bad_generator_ids_are_rejected_before_staging_even_beyond_old_coverage(
     wrong_nearest = tmp_path / "wrong-nearest"
     paths(wrong_nearest, mode="nearest", sequences=[[8]])
     with pytest.raises(ValueError, match="path rows are inconsistent"):
-        publish(wrong_nearest, token=False, author="Ivan", api=hub)
+        publish(wrong_nearest, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert hub.head == initial and not hub.commits
 
     prior, candidate = (tmp_path / name for name in ("prior", "candidate"))
     paths(prior, status="INCOMPLETE", extra=2, completed=1, sequences=[[0], [1]])
-    published = publish(prior, token=False, author="Ivan", api=hub, include_incomplete=True)
+    published = publish(prior, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True)
     paths(candidate, extra=2, sequences=[[0], [1], [0, 0, 8]])
     with pytest.raises(ValueError, match="path rows are inconsistent"):
-        publish(candidate, token=False, author="Ivan", api=hub)
+        publish(candidate, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert hub.head == published.revision and len(hub.commits) == 2
 
 
@@ -333,18 +347,18 @@ def test_invalid_and_incomplete_path_results(tmp_path):
     paths(incomplete, status="INCOMPLETE")
     paths(complete)
     with pytest.raises(ValueError, match="not eligible"):
-        publish(incomplete, token=False, author="Ivan", api=hub)
+        publish(incomplete, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert not hub.commits
-    first = publish(incomplete, token=False, author="Ivan", api=hub, include_incomplete=True)
-    second = publish(complete, token=False, author="Ivan", api=hub)
+    first = publish(incomplete, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True)
+    second = publish(complete, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert first.query_id == second.query_id
     rows = from_bytes(hub.snapshots[hub.head]["path-queries.parquet"]).to_pylist()
     assert len(rows) == 1 and rows[0]["status"] == "COMPLETE"
     with pytest.raises(ValueError, match="different terminal"):
-        publish(incomplete, token=False, author="Ivan", api=hub, include_incomplete=True)
+        publish(incomplete, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True)
     (complete / "paths.parquet").write_bytes(b"invalid")
     with pytest.raises(ValueError, match="checksum or size"):
-        publish(complete, token=False, author="Ivan", api=hub)
+        publish(complete, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert len(hub.commits) == 4
 
     bogus = tmp_path / "bogus"
@@ -352,7 +366,7 @@ def test_invalid_and_incomplete_path_results(tmp_path):
     report["path_sha256"] = "0" * 64
     (bogus / "report.json").write_bytes(encoded(report))
     with pytest.raises(ValueError, match="checksum or size"):
-        publish(bogus, token=False, author="Ivan", api=hub)
+        publish(bogus, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert len(hub.commits) == 4
 
 
@@ -362,8 +376,8 @@ def test_concurrent_path_writers_preserve_ordered_target_identity(tmp_path):
     paths(direct)
     paths(reordered, targets=((7, 8), (1, 0)))
     concurrent = []
-    hub.before_path_index = lambda: concurrent.append(publish(reordered, token=False, author="Ivan", api=hub))
-    first = publish(direct, token=False, author="Ivan", api=hub)
+    hub.before_path_index = lambda: concurrent.append(publish(reordered, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub))
+    first = publish(direct, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     second, = concurrent
     assert first.query_id != second.query_id
     assert first.revision == hub.head
@@ -374,7 +388,7 @@ def test_concurrent_path_writers_preserve_ordered_target_identity(tmp_path):
         manifest = json.loads(staged[row["manifest_path"]])
         artifact = from_bytes(staged[manifest["parts"][0]["path"]]).to_pylist()
         assert {tuple(row["targets"][record["target_index"]]) for record in artifact} == {(1, 0)}
-    assert publish(direct, token=False, author="Ivan", api=hub) == first
+    assert publish(direct, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub) == first
     assert len(hub.commits) == 4
 
 
@@ -397,17 +411,17 @@ def test_publish_multipart_paths_in_order_with_a_bound_receipt(tmp_path):
     saved = output / "report.json"
     saved.write_bytes(encoded(report))
 
-    result = publish(output, token=False, author="Ivan", api=hub)
+    result = publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     row, = from_bytes(hub.snapshots[result.revision]["path-queries.parquet"]).to_pylist()
     staged = hub.snapshots[row["manifest_revision"]]
     manifest = json.loads(staged[row["manifest_path"]])
     assert [staged[part["path"]] for part in manifest["parts"]] == parts
-    assert publish(output, token=False, author="Ivan", api=hub) == result
+    assert publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub) == result
 
     report["path_sha256"] = "0" * 64
     saved.write_bytes(encoded(report))
     with pytest.raises(ValueError, match="checksum or size"):
-        publish(output, token=False, author="Ivan", api=hub)
+        publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     assert hub.head == result.revision
 
 
@@ -426,7 +440,7 @@ def test_incomplete_path_replacement_requires_a_longer_consistent_prefix(tmp_pat
     paths(better, status="INCOMPLETE", extra=4, completed=3, sequences=two + deeper)
 
     def publish_partial(output, **kwargs):
-        return publish(output, token=False, author="Ivan", api=hub, include_incomplete=True, **kwargs)
+        return publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True, **kwargs)
 
     initial = publish_partial(before, case_id="keep-case-id")
     for rejected in (shallower, conflicting, duplicate, missing):
@@ -456,7 +470,7 @@ def test_path_replacement_rechecks_newly_published_prefix_after_a_conflict(tmp_p
     paths(candidate, extra=4, sequences=shorter + last[1:])
 
     def publish_partial(output):
-        return publish(output, token=False, author="Ivan", api=hub, include_incomplete=True)
+        return publish(output, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True)
 
     initial = publish_partial(before)
     winners = []
@@ -483,18 +497,18 @@ def test_concurrent_terminal_proposal_rejects_duplicates_at_a_new_length(tmp_pat
     paths(competing, status="INCOMPLETE", extra=2, completed=2, sequences=first_words + all_words[:1])
     paths(duplicate, extra=2, sequences=first_words + all_words[:1] * len(all_words))
     paths(exact, extra=2, sequences=first_words + all_words)
-    first = publish(initial, token=False, author="Ivan", api=hub, include_incomplete=True)
+    first = publish(initial, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True)
     competitors = []
 
     def publish_competitors():
         before = hub.head
         with pytest.raises(ValueError, match="duplicate routes"):
-            publish(duplicate, token=False, author="Ivan", api=hub)
+            publish(duplicate, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
         assert hub.head == before
-        competitors.append(publish(competing, token=False, author="Ivan", api=hub, include_incomplete=True))
+        competitors.append(publish(competing, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub, include_incomplete=True))
 
     hub.before_path_index = publish_competitors
-    terminal = publish(exact, token=False, author="Ivan", api=hub)
+    terminal = publish(exact, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     intermediate, = competitors
     assert first.query_id == intermediate.query_id == terminal.query_id
     assert intermediate.revision != terminal.revision == hub.head
@@ -524,7 +538,7 @@ def test_publish_reads_the_path_producer_receipt(tmp_path, monkeypatch):
         direction="bidirectional", goal_mode="window", extra_steps=1,
     )
     hub = LocalHub(tmp_path / "cache")
-    publication = publish(result, token=False, author="Ivan", api=hub)
+    publication = publish(result, token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
     row = from_bytes(hub.snapshots[publication.revision]["path-queries.parquet"]).to_pylist()[0]
     staged = hub.snapshots[row["manifest_revision"]]
     manifest = json.loads(staged[row["manifest_path"]])

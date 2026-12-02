@@ -1790,44 +1790,64 @@ impl PacketRuntime {
             "first_committed_policy_depth": auto.first_committed_policy_depth,
             "last_comparable_trial": auto.last_decision.as_ref(),
         }));
-        serde_json::json!({"protocol":if self.receive.is_some(){"nccl_compact_credit_v2"}else{"nccl_compact_credit_v1"},"packet_scope":"peer",
-   "submitted_packets":self.sent_packets,"submitted_bytes":self.sent_bytes,
-   "submitted_payload_bytes":self.sent_bytes-self.sent_header_bytes,"submitted_descriptor_bytes":self.sent_header_bytes,
-   "tx_allocated_bytes":self.tx_bytes(),"rx_allocated_bytes":self.rx_bytes(),
-   "tx_exchange_slots":self.tx.len(),
-   "rx_exchange_slots":self.rx.len(),
-   "rx_peak_live_slots":self.receive.as_ref().map_or(usize::from(self.received_packets != 0),|ring|ring.peak_live),
-   "rx_unpack_stream_separate":self.receive.is_some(),
-   "owner_ab_peak_shards":self.receive.as_ref().map_or(0,|ring|ring.peak_double),
-   "owner_ab_fill_while_consuming":self.receive.as_ref().map_or(0,|ring|ring.overlap_fills),
-   "owner_ab_wire_complete_while_consuming":self.receive.as_ref().map_or(0,|ring|ring.overlap_wire),
-   "tx_peak_live_slots":self.carousel.as_ref().map_or(usize::from(self.sent_packets!=0),|ring| ring.peak_live),
-   "tx_pack_stream_separate":self.carousel.is_some(),
-   "decoded_rows_allocated_bytes":self.decoded_bytes(),
-   "pack4_direct_owner":self.config.pack4_wire_owner.is_some(),
-   "byte_direct_owner":self.config.byte_wire_owner.is_some(),
-   "adjacent_rank_action":self.config.adjacent_rank_route.is_some(),
-   "product_rank_action":self.config.product_rank_route.is_some(),
-   "mixed_rank_action":self.config.mixed_rank_action,
-   "rank_prefilter_enabled":self.config.rank_prefilter_enabled(),
-   "rank_prefilter_policy":self.config.rank_prefilter_policy().0,
-   "rank_prefilter_auto":rank_prefilter_auto,
-   "rank_route_candidates":self.rank_route_candidates,
-   "rank_prefilter_removed_remote_rows":self.rank_prefilter_removed,
-   "destination_local_rank_bytes":self.config.rank_id_bytes(),
-   "wire_record_bytes_per_row":self.wire_record_bytes,
-   "wire_state_bytes_per_row":self.wire_payload_bytes,
-   "rx_count_allocated_bytes":0,"max_concurrent_gpu_transfers_per_rank":1,
-   "hub_peak_active_receive_credits":self.client.as_ref().and_then(PacketClient::hub_peak_active_credits),
-   "producer_layout":"compact_tile","producer_rows":self.producer_rows,
-   "producer_slots":if self.route_lookahead{2}else{1},
-   "split_destination_windows":self.split_destination_windows,
-   "pinned_route_metadata":self.route_metadata.is_some(),
-    "route_metadata_lookahead":self.route_prefetch.is_some(),
-   "route_receive_progress":self.route_receive_progress,
-   "pinned_tx_header":self.tx.iter().all(|slot| slot.header.is_some()),
-   "producer_queue_allocated_bytes":producer_queue_bytes,
-   "chunk_collectives":0})
+        let transport = serde_json::json!({
+            "protocol": if self.receive.is_some() { "nccl_compact_credit_v2" } else { "nccl_compact_credit_v1" },
+            "packet_scope": "peer",
+            "submitted_packets": self.sent_packets,
+            "submitted_bytes": self.sent_bytes,
+            "submitted_payload_bytes": self.sent_bytes - self.sent_header_bytes,
+            "submitted_descriptor_bytes": self.sent_header_bytes,
+            "tx_allocated_bytes": self.tx_bytes(),
+            "rx_allocated_bytes": self.rx_bytes(),
+            "tx_exchange_slots": self.tx.len(),
+            "rx_exchange_slots": self.rx.len(),
+            "rx_peak_live_slots": self.receive.as_ref().map_or(usize::from(self.received_packets != 0), |ring| ring.peak_live),
+            "rx_unpack_stream_separate": self.receive.is_some(),
+            "owner_ab_peak_shards": self.receive.as_ref().map_or(0, |ring| ring.peak_double),
+            "owner_ab_fill_while_consuming": self.receive.as_ref().map_or(0, |ring| ring.overlap_fills),
+            "owner_ab_wire_complete_while_consuming": self.receive.as_ref().map_or(0, |ring| ring.overlap_wire),
+            "tx_peak_live_slots": self.carousel.as_ref().map_or(usize::from(self.sent_packets != 0), |ring| ring.peak_live),
+            "tx_pack_stream_separate": self.carousel.is_some(),
+            "decoded_rows_allocated_bytes": self.decoded_bytes(),
+        });
+        let routing = serde_json::json!({
+            "pack4_direct_owner": self.config.pack4_wire_owner.is_some(),
+            "byte_direct_owner": self.config.byte_wire_owner.is_some(),
+            "adjacent_rank_action": self.config.adjacent_rank_route.is_some(),
+            "product_rank_action": self.config.product_rank_route.is_some(),
+            "mixed_rank_action": self.config.mixed_rank_action,
+            "rank_prefilter_enabled": self.config.rank_prefilter_enabled(),
+            "rank_prefilter_policy": self.config.rank_prefilter_policy().0,
+            "rank_prefilter_auto": rank_prefilter_auto,
+            "rank_route_candidates": self.rank_route_candidates,
+            "rank_prefilter_removed_remote_rows": self.rank_prefilter_removed,
+            "destination_local_rank_bytes": self.config.rank_id_bytes(),
+            "wire_record_bytes_per_row": self.wire_record_bytes,
+            "wire_state_bytes_per_row": self.wire_payload_bytes,
+        });
+        let producer = serde_json::json!({
+            "rx_count_allocated_bytes": 0,
+            "max_concurrent_gpu_transfers_per_rank": 1,
+            "hub_peak_active_receive_credits": self.client.as_ref().and_then(PacketClient::hub_peak_active_credits),
+            "producer_layout": "compact_tile",
+            "producer_rows": self.producer_rows,
+            "producer_slots": if self.route_lookahead { 2 } else { 1 },
+            "split_destination_windows": self.split_destination_windows,
+            "pinned_route_metadata": self.route_metadata.is_some(),
+            "route_metadata_lookahead": self.route_prefetch.is_some(),
+            "route_receive_progress": self.route_receive_progress,
+            "pinned_tx_header": self.tx.iter().all(|slot| slot.header.is_some()),
+            "producer_queue_allocated_bytes": producer_queue_bytes,
+            "chunk_collectives": 0,
+        });
+        let mut receipt = serde_json::Map::new();
+        for group in [transport, routing, producer] {
+            let serde_json::Value::Object(fields) = group else {
+                unreachable!("packet diagnostic group is a JSON object");
+            };
+            receipt.extend(fields);
+        }
+        serde_json::Value::Object(receipt)
     }
     fn enqueue_transmit(&mut self, staged: StagedSend) -> Result<()> {
         let slots = self.tx.len();

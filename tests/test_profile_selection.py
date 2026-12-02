@@ -214,8 +214,12 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
         )
         return _native_receipt(case)
 
+    def native_runtime(executable=None, *, devices=None):
+        assert devices == case["devices"]
+        return "test-native", {}
+
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    monkeypatch.setattr(api, "native_runtime", lambda executable: ("test-native", {}))
+    monkeypatch.setattr(api, "native_runtime", native_runtime)
     monkeypatch.setattr(api, "_require_memory_backend", lambda native, env, backend: case["capabilities"])
     monkeypatch.setattr(autotune, "_system_info", smi)
     monkeypatch.setattr(generic_session.Pool, "inventory", live_inventory)
@@ -347,7 +351,7 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
         return report
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    monkeypatch.setattr(api, "native_runtime", lambda _: ("test-native", {}))
+    monkeypatch.setattr(api, "native_runtime", lambda executable=None, *, devices=None: ("test-native", {}))
     monkeypatch.setattr(api, "_require_memory_backend", lambda *_: capabilities)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: case["inventory"])
     monkeypatch.setattr(api.BfsSession, "_local_packet_address", lambda _: address)
@@ -453,7 +457,8 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         return report
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda _: ("test-native", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime",
+                        lambda executable=None, *, devices=None: ("test-native", {}))
     monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "so"})
     monkeypatch.setattr(profile_selection, "local_hardware", lambda: (case["topology"], case["driver"]))
@@ -539,7 +544,8 @@ def test_external_rank_uses_prepared_admission_for_the_native_command(tmp_path, 
     monkeypatch.setattr(distributed_launch, "ControlStore", Store)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "so"})
     monkeypatch.setattr(host_memory, "admit", lambda *args: {})
-    monkeypatch.setattr(launch, "native_runtime", lambda executable: ("test-native", {}))
+    monkeypatch.setattr(launch, "native_runtime",
+                        lambda executable=None, *, devices=None: ("test-native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend",
                         lambda *args: dict(case["capabilities"], segmented_network_agreement_v1=True))
     for key, value in {"RANK": "0", "LOCAL_RANK": str(device), "WORLD_SIZE": "2",

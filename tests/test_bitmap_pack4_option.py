@@ -3,6 +3,11 @@ import pytest
 from multigpubfs import GraphDefinition, launch, nccl_preflight
 
 
+def _single_device_native_runtime(executable=None, *, devices):
+    assert devices == [0]
+    return "native", {}
+
+
 @pytest.mark.parametrize(
     ("setting", "inherited", "expected"),
     [(True, "0", "1"), (False, "1", "0"), (None, "1", "1")],
@@ -11,7 +16,7 @@ def test_pack4_reaches_native_preflight(tmp_path, monkeypatch, setting, inherite
     graph = GraphDefinition.permutation([[1, 0]], [-1, 511])
     env = {"MGBFS_SEGMENT_PACK4": inherited}
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    monkeypatch.setattr(launch, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(launch, "native_runtime", _single_device_native_runtime)
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"bitmap_pack4_experimental_v1": True})
 
     class ReachedPreflight(Exception):
@@ -47,10 +52,11 @@ def test_pack4_rejects_unsupported_configuration(tmp_path, backend, strategy, de
 def test_pack4_requires_native_abi(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    monkeypatch.setattr(launch, "native_runtime", lambda _: ("native", {}))
+    monkeypatch.setattr(launch, "native_runtime", _single_device_native_runtime)
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"permutation_bitmap_v1": True})
     with pytest.raises(RuntimeError, match="BITMAP_PACK4_NATIVE_ABI_MISSING"):
-        launch.run_graph(graph, tmp_path / "result", memory_backend="permutation_bitmap", bitmap_pack4=True)
+        launch.run_graph(graph, tmp_path / "result", device=0, memory_backend="permutation_bitmap",
+                         bitmap_pack4=True)
 
 
 def test_advanced_cli_forwards_pack4(tmp_path, monkeypatch):
