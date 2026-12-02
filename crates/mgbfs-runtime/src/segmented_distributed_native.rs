@@ -1983,6 +1983,9 @@ pub struct SegmentedDistributedBfs {
     dense_owner_migrations: dense::OwnerMigrations,
     dense_pull_layers: u64,
     dense_first_pull_depth: Option<u64>,
+    dense_pull_visited_by_rank: Option<Vec<u64>>,
+    dense_tail_pull_layers: u64,
+    dense_first_tail_pull_depth: Option<u64>,
     dense_owner_adaptation_enabled: bool,
     dense_owner_previous_counts: Vec<u64>,
     cuts: Option<Buffer>,
@@ -2791,6 +2794,9 @@ impl SegmentedDistributedBfs {
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
                 .as_ref()
                 .map(|plan| (plan.mixed(), plan.exchange_name(), &plan.peer_deltas)));
+            descriptor["dense_pull_capacity_limited"] = serde_json::json!(dense_pull
+                .as_ref()
+                .map(|_| std::env::var("MGBFS_SEGMENT_MAX_RANK_STATES").is_ok()));
             descriptor["xor_span_storage_domain"] =
                 serde_json::json!(xor_span_layout.as_ref().map(|(size, _)| size));
             descriptor["certified_xor_domain"] = serde_json::json!(certified_xor_domain);
@@ -4177,6 +4183,14 @@ impl SegmentedDistributedBfs {
                     && bitmap.dense_pull.is_none()
             })
             && packet_config.is_some_and(PacketConfig::supports_dense_owner_swap);
+        let counts = (0..p.world)
+            .map(|rank| u64::from(rank == root))
+            .collect::<Vec<_>>();
+        let dense_pull_visited_by_rank = bitmap
+            .as_ref()
+            .and_then(|bitmap| bitmap.dense_pull.as_ref())
+            .filter(|pull| pull.uses_tail_policy() && capacity_limit.is_none())
+            .map(|_| counts.clone());
         let mut result = Self {
             nearest,
             ownership,
@@ -4222,7 +4236,7 @@ impl SegmentedDistributedBfs {
             capacity_limit,
             current: vec![],
             previous: vec![],
-            counts: (0..p.world).map(|r| u64::from(r == root)).collect(),
+            counts,
             generation_rates: if packet_config.is_some()
                 && p.world > 1
                 && !path
@@ -4296,6 +4310,9 @@ impl SegmentedDistributedBfs {
             dense_owner_migrations: dense::OwnerMigrations::new(),
             dense_pull_layers: 0,
             dense_first_pull_depth: None,
+            dense_pull_visited_by_rank,
+            dense_tail_pull_layers: 0,
+            dense_first_tail_pull_depth: None,
             dense_owner_adaptation_enabled: measure_dense_owner && packet_config.is_some(),
             dense_owner_previous_counts: Vec::new(),
             cuts,
@@ -4749,6 +4766,10 @@ impl SegmentedDistributedBfs {
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
+        }
+        if self.dense_tail_pull_layers != 0 {
+            out["dense_tail_pull_layers"] = self.dense_tail_pull_layers.into();
+            out["dense_first_tail_pull_depth"] = self.dense_first_tail_pull_depth.into();
         }
         if self.dense_pull_layers != 0 {
             out["dense_pull_layers"] = self.dense_pull_layers.into();

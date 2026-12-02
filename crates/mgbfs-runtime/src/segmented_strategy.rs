@@ -11,6 +11,35 @@ pub struct BitmapOwnerCopy {
     pub words: u64,
 }
 
+/// Compare the hottest ranks using operation counts as a heuristic. Mixed
+/// pull reads every bitmap word and can try every move at each unseen bit.
+/// This is a compute gate only; the runtime checks exchange and scratch too.
+pub(crate) fn dense_mixed_tail_worth_trying(
+    owner_words: u64,
+    max_unseen: u64,
+    max_frontier: u64,
+    moves: u32,
+) -> bool {
+    let moves = u128::from(moves);
+    let pull_work = u128::from(owner_words) + u128::from(max_unseen) * moves;
+    let push_work = u128::from(max_frontier) * moves;
+    max_unseen != 0 && 2 * pull_work <= push_work
+}
+
+#[test]
+fn mixed_pull_tail_charges_full_scan_and_the_hottest_ranks() {
+    assert!(dense_mixed_tail_worth_trying(1, 1, 3, 4));
+    assert!(!dense_mixed_tail_worth_trying(1, 2, 3, 4));
+    assert!(!dense_mixed_tail_worth_trying(10, 1, 3, 4));
+    assert!(!dense_mixed_tail_worth_trying(1, 0, 3, 4));
+    assert!(!dense_mixed_tail_worth_trying(
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u32::MAX
+    ));
+}
+
 /// Count the current expansion and at most one more per unseen rank, subject
 /// to the pilot cutoff and the forecast horizon of eight layers.
 pub(crate) fn dense_owner_swap_horizon(

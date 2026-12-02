@@ -1359,10 +1359,17 @@ impl PullFrontiers {
 pub(super) struct DensePullPlan {
     exchange: PullFrontiers,
     pull: PullWords,
-    forced: bool,
+    policy: PullPolicy,
     program_offset: usize,
     pub(super) remote_generators: u32,
     pub(super) peer_deltas: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullPolicy {
+    Force,
+    Density,
+    DensityAndMixedTail,
 }
 
 fn xor_pull_peers(masks: &[u64], world: u32) -> (u32, Vec<u32>) {
@@ -1392,9 +1399,9 @@ fn pull_peer(owner: u32, delta: u32, owner_map: &[u32], mixed: bool) -> (usize, 
 
 impl DensePullPlan {
     pub(super) fn load_xor(masks: &[u64], world: u32) -> Result<Option<Self>> {
-        let forced = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
-            Ok("1") => true,
-            Ok("auto") => false,
+        let policy = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
+            Ok("1") => PullPolicy::Force,
+            Ok("auto") => PullPolicy::Density,
             _ => return Ok(None),
         };
         if world > 128 || !world.is_power_of_two() {
@@ -1411,7 +1418,7 @@ impl DensePullPlan {
         Ok(Some(Self {
             exchange,
             pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
-            forced,
+            policy,
             program_offset: 0,
             remote_generators,
             peer_deltas,
@@ -1424,9 +1431,10 @@ impl DensePullPlan {
         domain: &PositionOrbitDomain,
         generators: &[Vec<u32>],
     ) -> Result<Option<Self>> {
-        let forced = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
-            Ok("mixed") => true,
-            Ok("mixed-auto") => false,
+        let policy = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
+            Ok("mixed") => PullPolicy::Force,
+            Ok("mixed-density") => PullPolicy::Density,
+            Ok("mixed-auto") => PullPolicy::DensityAndMixedTail,
             _ => return Ok(None),
         };
         if !(1..=128).contains(&world) {
@@ -1456,7 +1464,7 @@ impl DensePullPlan {
         Ok(Some(Self {
             exchange,
             pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
-            forced,
+            policy,
             program_offset,
             remote_generators,
             peer_deltas,
@@ -1465,6 +1473,10 @@ impl DensePullPlan {
 
     pub(super) fn mixed(&self) -> bool {
         self.program_offset != 0
+    }
+
+    pub(super) fn uses_tail_policy(&self) -> bool {
+        self.policy == PullPolicy::DensityAndMixedTail
     }
 
     pub(super) fn exchange_name(&self) -> &'static str {
@@ -1512,13 +1524,31 @@ impl SegmentedDistributedBfs {
         let Some(row_bytes) = self.product_packet_rank_bytes(plan.mixed()) else {
             return Ok(false);
         };
-        let global = self.counts.iter().copied().sum::<u64>();
-        let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
-        if !plan.forced && global < bitmap.domain.total.div_ceil(minimum_density_divisor) {
-            return Ok(false);
-        }
         let world = self.plan.world as usize;
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
+        let global = self.counts.iter().copied().sum::<u64>();
+        let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
+        let forced = plan.policy == PullPolicy::Force;
+        let below_density = global < bitmap.domain.total.div_ceil(minimum_density_divisor);
+        let mut tail_pull = false;
+        if !forced && below_density {
+            if let Some(visited) = &self.dense_pull_visited_by_rank {
+                let max_unseen = bitmap
+                    .owner_len
+                    .checked_sub(visited.iter().copied().min().unwrap_or(0))
+                    .ok_or("DENSE_PULL_VISITED_COUNT")?;
+                let max_frontier = self.counts.iter().copied().max().unwrap_or(0);
+                tail_pull = crate::segmented_strategy::dense_mixed_tail_worth_trying(
+                    words as u64,
+                    max_unseen,
+                    max_frontier,
+                    self.base.generators,
+                );
+            }
+            if !tail_pull {
+                return Ok(false);
+            }
+        }
         let bytes = words
             .checked_mul(8 * plan.workspace_slices(world))
             .ok_or("XOR_PULL_SIZE")?;
@@ -1528,7 +1558,7 @@ impl SegmentedDistributedBfs {
         {
             return Ok(false);
         }
-        if !plan.forced && !matches!(plan.exchange, PullFrontiers::Local) {
+        if !forced && !matches!(plan.exchange, PullFrontiers::Local) {
             // Compare logical payload delivered across ranks. Push is an
             // upper bound before dedup; pull receives just the selected slices.
             // A low cut alone must not trigger an all-gather on dense layers.
@@ -1695,6 +1725,10 @@ impl SegmentedDistributedBfs {
         self.peak_live_rows = self.peak_live_rows.max(self.bank_totals.iter().sum());
         self.dense_pull_layers += 1;
         self.dense_first_pull_depth.get_or_insert(self.depth);
+        if tail_pull {
+            self.dense_tail_pull_layers += 1;
+            self.dense_first_tail_pull_depth.get_or_insert(self.depth);
+        }
         Ok(true)
     }
 

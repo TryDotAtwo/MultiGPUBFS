@@ -187,6 +187,17 @@ impl SegmentedDistributedBfs {
         mut layer: CompletedLayer,
     ) -> Result<DistributedAdvance> {
         self.previous_global = total(&self.counts)?;
+        // Pull and owner migration are mutually exclusive. The committed
+        // physical rank counts therefore track the same visited planes.
+        if let Some(visited) = &mut self.dense_pull_visited_by_rank {
+            let owner_len = self.bitmap.as_ref().ok_or("DENSE_PULL_BITMAP")?.owner_len;
+            for (seen, &fresh) in visited.iter_mut().zip(&layer.counts) {
+                *seen = seen
+                    .checked_add(fresh)
+                    .filter(|&seen| seen <= owner_len)
+                    .ok_or("DENSE_PULL_VISITED_COUNT")?;
+            }
+        }
         if let Some(nearest) = &mut self.nearest {
             nearest.publish(&mut layer.current, &self.segments, self.depth + 1);
         }
