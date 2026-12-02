@@ -860,13 +860,94 @@ class _CompleteTranspositionFactor:
             yield self.labels[left, right]
 
 
+@dataclass
+class _CyclicCompileBudget:
+    states: int
+    expansions: int
+    coefficients: int
+
+
+@dataclass(frozen=True)
+class _CyclicPermutationDistances:
+    layers: "CyclicTranslationLayers"
+    target: tuple | None
+    check: Callable[[], None]
+
+    def get(self, state):
+        self.check()
+        phases = self.layers._coefficients(state)
+        if phases is None:
+            return None
+        factors = self.layers.factors
+        if self.target is None:
+            return sum(factor.distances[phase] for factor, phase in zip(factors, phases))
+        return sum(
+            factor.distances[(target - phase) % len(factor.distances)]
+            for factor, phase, target in zip(factors, phases, self.target)
+        )
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _CyclicPermutationFactor:
+    positions: tuple
+    seed: tuple
+    layers: "CyclicTranslationLayers"
+    labels: tuple
+    loops: frozenset
+
+    @classmethod
+    def compile(cls, positions, seed, moves, budget, check):
+        from .graph_definition import GraphDefinition
+
+        graph = GraphDefinition.permutation([list(move) for move, _ in moves], list(seed))
+        layers = CyclicTranslationLayers.compile(graph, check=check, _budget=budget)
+        if layers is None:
+            return None
+        loops = frozenset(move for (move, _), action in zip(moves, layers.moves_by_label) if action is None)
+        return cls(positions, seed, layers, tuple(label for _, label in moves), loops)
+
+    def layer_sizes(self):
+        return self.layers.layer_sizes()
+
+    def iter_layer_states(self, depth):
+        return self.layers.iter_layer_states(depth)
+
+    def start_distances(self, check):
+        return _CyclicPermutationDistances(self.layers, None, check)
+
+    def target_distances(self, target, check):
+        check()
+        phases = self.layers._coefficients(target)
+        if phases is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        period = 1 if self.loops else gcd(*(factor.period for factor in self.layers.factors))
+        return _CyclicPermutationDistances(self.layers, tuple(phases), check), period
+
+    def shortest_word(self, state, _lookup, check):
+        check()
+        phases = self.layers._coefficients(state)
+        if phases is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_PREDECESSOR_MISMATCH")
+        for label in self.layers._shortest_word(phases, check):
+            yield self.labels[label]
+
+
 @dataclass(frozen=True)
 class IndependentPermutationLayers:
     """Cartesian sums of enumerated and certified local distance layers."""
 
     backend = "analytic_independent_permutation"
     start: tuple
-    components: tuple[_EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor, ...]
+    components: tuple[
+        _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
+        | _CyclicPermutationFactor, ...
+    ]
     sizes: tuple
     domain: int
     moves_by_label: tuple
@@ -893,7 +974,7 @@ class IndependentPermutationLayers:
         components = []
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
-        for positions, labels_by_move in projected:
+        for positions, labels_by_move, coupled in projected:
             if check is not None:
                 check()
             if not labels_by_move:
@@ -909,8 +990,20 @@ class IndependentPermutationLayers:
             # local BFS on an arbitrary connected graph is still only a probe.
             if factor is None and (complete_transpositions_only or len(projected) == 1):
                 return None
-            if factor is None and multiset_domain(Counter(seed).values()) > state_limit:
-                factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
+            if factor is None:
+                exceeds_enumeration = multiset_domain(Counter(seed).values()) > state_limit
+                if exceeds_enumeration and not coupled:
+                    factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
+                if factor is None and (coupled or exceeds_enumeration):
+                    budget = _CyclicCompileBudget(remaining_states, remaining_work, remaining_coefficients)
+                    candidate = _CyclicPermutationFactor.compile(positions, seed, moves, budget, check)
+                    if candidate is not None:
+                        elements = sum(len(axes) * len(rotations) for axes, rotations in candidate.layers.cycles)
+                        if elements <= remaining_elements:
+                            factor = candidate
+                            remaining_states, remaining_work = budget.states, budget.expansions
+                            remaining_elements -= elements
+                            remaining_coefficients = budget.coefficients
             if factor is None:
                 layers = _local_permutation_layers(seed, moves, state_limit, check)
                 if layers is None:
@@ -928,12 +1021,16 @@ class IndependentPermutationLayers:
                 return None
             sizes = _convolve_layers(sizes, counts, check)
             for move, labels in labels_by_move.items():
+                if isinstance(factor, _CyclicPermutationFactor) and move in factor.loops:
+                    continue
                 for label in labels:
                     moves_by_label[label] = len(components), move
             components.append(factor)
 
         if not components or len(components) == 1 and not isinstance(components[0], _CompleteTranspositionFactor):
             return None
+        if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
+            return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
         # Projecting a path gives the sum lower bound. Concatenating local
         # words attains it because each original move affects only one factor.
         return cls(start, tuple(components), tuple(sizes), sum(sizes), tuple(moves_by_label))
@@ -1021,24 +1118,29 @@ def _independent_permutation_components(start, generators, check):
     if not blocks:
         return None
     owner = [-1] * len(start)
-    local_index = [0] * len(start)
     for component, block in enumerate(blocks):
-        for index, position in enumerate(block):
+        for position in block:
             owner[position] = component
-            local_index[position] = index
-    projected = [{} for _ in blocks]
-    for label, generator in enumerate(generators if check is None else checked_generators()):
-        component = -1
-        for position, source in enumerate(generator):
-            if source == position or owner[position] < 0:
-                continue
-            if component >= 0 and component != owner[position]:
-                return None
-            component = owner[position]
-        if component >= 0:
-            move = tuple(local_index[generator[position]] for position in blocks[component])
-            projected[component].setdefault(move, []).append(label)
-    return tuple(zip(blocks, projected))
+    # A label is one unit step. Join every active orbit it can change so
+    # projecting onto factors never counts one step twice.
+    supports = (
+        sorted({owner[position] for position, source in enumerate(generator)
+                if source != position and owner[position] >= 0})
+        for generator in generators
+    )
+    projected = []
+    for orbits, labels in _move_support_groups(len(blocks), supports, check):
+        positions = tuple(sorted(position for orbit in orbits for position in blocks[orbit]))
+        local_index = {position: index for index, position in enumerate(positions)}
+        labels_by_move = {}
+        for label in labels:
+            if check is not None:
+                check()
+            generator = generators[label]
+            move = tuple(local_index[generator[position]] for position in positions)
+            labels_by_move.setdefault(move, []).append(label)
+        projected.append((positions, labels_by_move, len(orbits) > 1))
+    return tuple(projected)
 
 
 def _local_permutation_layers(start, moves, state_limit, check):
@@ -1332,7 +1434,7 @@ class CyclicTranslationLayers:
     moves_by_label: tuple
 
     @classmethod
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, _budget=None):
         width = graph.state_elements
         if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
             return None
@@ -1361,15 +1463,16 @@ class CyclicTranslationLayers:
 
         coordinates, factors, sizes = [], [], [1]
         moves_by_label = [None] * graph.generator_count
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
-        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        budget = _budget if _budget is not None else _CyclicCompileBudget(
+            _INDEPENDENT_LOCAL_STATES, _INDEPENDENT_EXPANSION_WORK, _INDEPENDENT_COEFFICIENT_WORK
+        )
         domain = 1
-        for indices, labels in _cyclic_support_groups(len(cycles), vectors, check):
+        supports = ([axis for axis, shift in enumerate(vector) if shift] for vector in vectors)
+        for indices, labels in _move_support_groups(len(cycles), supports, check):
             if check is not None:
                 check()
             radix = lcm(*(periods[index] for index in indices))
-            if radix > remaining_states:
+            if radix > budget.states:
                 return None
             spacing = tuple(radix // periods[index] for index in indices)
             # Each distinguishable local phase embeds in its cyclic group.
@@ -1380,9 +1483,9 @@ class CyclicTranslationLayers:
             lines = _cyclic_directions(projected, len(indices), radix, moduli, check)
             if lines is None:
                 return None
-            remaining_states -= radix * len(lines)
-            remaining_work -= radix * sum(map(len, lines.values()))
-            if remaining_states < 0 or remaining_work < 0:
+            budget.states -= radix * len(lines)
+            budget.expansions -= radix * sum(map(len, lines.values()))
+            if budget.states < 0 or budget.expansions < 0:
                 return None
             bases = []
             for component, lift in moduli:
@@ -1394,8 +1497,8 @@ class CyclicTranslationLayers:
             domain *= radix ** len(lines)
             for steps in lines.values():
                 factor = _CyclicFactor.compile(radix, {step: aliases[0] for step, aliases in steps.items()}, check)
-                remaining_coefficients -= len(sizes) * len(factor.layers)
-                if remaining_coefficients < 0:
+                budget.coefficients -= len(sizes) * len(factor.layers)
+                if budget.coefficients < 0:
                     return None
                 sizes = _convolve_layers(sizes, tuple(map(len, factor.layers)), check)
                 for step, aliases in steps.items():
@@ -1556,7 +1659,7 @@ class _ModularPhaseValues:
         raise ValueError("VALUE_OUTSIDE_MODULAR_PHASES")
 
 
-def _cyclic_support_groups(width, vectors, check):
+def _move_support_groups(width, supports, check):
     parent = list(range(width))
 
     def root(index):
@@ -1566,10 +1669,9 @@ def _cyclic_support_groups(width, vectors, check):
         return index
 
     active = []
-    for label, vector in enumerate(vectors):
+    for label, support in enumerate(supports):
         if check is not None:
             check()
-        support = [axis for axis, shift in enumerate(vector) if shift]
         if support:
             first, *others = support
             for axis in others:

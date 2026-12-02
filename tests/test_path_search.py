@@ -445,6 +445,76 @@ def test_session_composes_formula_with_directed_factor(tmp_path, monkeypatch, sh
     assert _records(window) == exact_words
 
 
+def test_session_composes_transpositions_with_coupled_directed_rotations(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected GPU probe")
+
+    monkeypatch.setattr(BfsSession, "_native_nearest", unexpected)
+    monkeypatch.setattr(BfsSession, "_native_runtime", unexpected)
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    start = [0, 1, 2] + [3, 4, 5] * 2 + [6, 7, 8] + [9, 9]
+    identity = list(range(len(start)))
+
+    def move(left=0, right=0, swap_constants=False):
+        return (identity[:3] + [3 + (offset + left) % 6 for offset in range(6)]
+                + [9 + (offset + right) % 3 for offset in range(3)]
+                + (identity[12:][::-1] if swap_constants else identity[12:]))
+
+    swaps = []
+    for left, right in ((0, 1), (0, 2), (1, 2)):
+        swap = identity.copy()
+        swap[left], swap[right] = swap[right], swap[left]
+        swaps.append(swap)
+    # Labels 3 and 5 agree on the orbit but differ as permutations. Labels 6
+    # and 7 are loops because of the rotation period and constant symbols.
+    moves = [*swaps, move(1, 1), move(1), move(4, 1, True), move(3), move(swap_constants=True)]
+    graph = GraphDefinition.permutation(moves, start)
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 8)
+    compile_layers = workload_geometry.IndependentPermutationLayers.compile
+    plan = compile_layers(graph)
+    assert plan.domain == 54
+    assert tuple(factor.positions for factor in plan.components) == ((0, 1, 2), tuple(range(3, 12)))
+    assert plan.moves_by_label[6:] == (None, None)
+
+    loop_free = compile_layers(GraphDefinition.permutation(moves[:-2], start))
+    _, period = loop_free.window_reverse_distances(1, loop_free.components[1].seed, lambda: None)
+    assert period == 3
+    # Joining both active factors leaves a single unsupported block.
+    bridged = GraphDefinition.permutation([*moves, swaps[0][:3] + move(1, 1)[3:]], start)
+    assert compile_layers(bridged) is None
+
+    target = start
+    for label in (0, 3, 3):
+        target = graph.successor(target, label)
+    targets = [[*target[:-1], 10], target]
+    exact_layers = graph.exact_layers(54)
+    expected = _oracle(graph, targets, 4)
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets, direction="bidirectional")
+        window = session.solve(graph, targets=targets, goal_mode="window", extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert {traversal.report["backend"], nearest.report["backend"], window.report["backend"]} == {
+        "analytic_independent_permutation"
+    }
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert Counter(traversal.iter_states(depth)) == Counter(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 3
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected
+    assert window.report["completed_through_length"] == 4 and _records(window) == expected
+    assert (1, (0, 3, 5)) in expected
+    assert (1, (0, 3, 6, 5)) in expected
+    assert (1, (7, 0, 3, 5)) in expected
+
+
 def test_independent_certificate_counts_a_factor_beyond_the_real_enumeration_budget(monkeypatch):
     from multigpubfs import workload_geometry
 
