@@ -1079,6 +1079,8 @@ def test_final_prefix_does_not_replace_a_measured_full_traversal():
     (True, 44, True), (True, 44, False), (True, 38, True), (False, 44, True),
 ])
 def test_final_capacity_refusal_requires_deeper_exact_recovery(preset, capacity_stop, contender_depth, stamps):
+    # Below depth 63, wraparound is unreachable and each layer doubles.
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 0), ([2, 1, 0, 1], 0)], [0, 1])
     candidates = ("reference", "packed", "dense", "other")
     geometry = dict(world=1, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
 
@@ -1097,7 +1099,7 @@ def test_final_capacity_refusal_requires_deeper_exact_recovery(preset, capacity_
         raise ProfileBudgetExpired("pilot deadline")
 
     chosen, report = choose_execution(
-        _binary_graph(52), candidates, preset, monotonic() + 15, launch, pilot_depth=50,
+        graph, candidates, preset, monotonic() + 15, launch, pilot_depth=50,
     )
     assert report["screening"]["selected"] == "packed"
     if not capacity_stop or contender_depth <= 40:
