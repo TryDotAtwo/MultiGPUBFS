@@ -833,7 +833,7 @@ def analytic_path_options(graph, mode, *, deadline=None):
             if relations is not None:
                 return {"_analytic_xor": relations}
         deadline_check = check if deadline is not None else None
-        product = IndependentPermutationLayers.compile(graph, check=deadline_check)
+        product = IndependentPermutationLayers.compile_paths(graph, check=deadline_check)
         if product is None:
             product = CyclicTranslationLayers.compile(graph, check=deadline_check)
         check()

@@ -398,8 +398,16 @@ def test_session_analytic_binary_tree_keeps_exact_layers_and_words(tmp_path, mon
     nearby = graph.successor(start, 2)
     targets = [[0] * len(start), nearby]
 
+    compile_layers = workload_geometry.IndependentPermutationLayers.compile
+    assert compile_layers(graph_of(start, [*edges, (2, 4)])) is None
+    wide_edges = [(0, 1), (1, 2), *((0, p) for p in range(3, 32))]
+    large = compile_layers(graph_of([7, -11] * 16, wide_edges))
+    assert large.domain == 601_080_390 and large.layer_sizes()[1] == 17
+
     with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
         traversal = session.bfs(graph, save_all_states=True)
+        monkeypatch.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 3)
+        assert compile_layers(graph) is None
         nearest = session.solve(graph, targets=[terminal])
         window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
                                extra_steps=1, max_lineage_bytes=0)
@@ -426,15 +434,6 @@ def test_session_analytic_binary_tree_keeps_exact_layers_and_words(tmp_path, mon
     assert words == _oracle(graph, targets, 2)
     assert all(graph.successor(start, label) != start for label in range(graph.generator_count))
     assert words[1, (6,)] == words[1, (6, 0)] == 1
-
-    compile_layers = workload_geometry.IndependentPermutationLayers.compile
-    assert compile_layers(graph_of(start, [*edges, (2, 4)])) is None
-    wide_edges = [(0, 1), (1, 2), *((0, p) for p in range(3, 32))]
-    large = compile_layers(graph_of([7, -11] * 16, wide_edges))
-    assert large.domain == 601_080_390 and large.layer_sizes()[1] == 17
-
-    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 3)
-    assert compile_layers(graph) is None
 
 
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])

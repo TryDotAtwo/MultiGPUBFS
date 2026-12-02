@@ -906,27 +906,25 @@ class _BinaryTreeTranspositionFactor:
     edges: tuple
     children: tuple
     initial_counts: tuple
-    prefixes: tuple
-    sizes: tuple
 
     @classmethod
-    def compile(cls, positions, seed, moves, budget, check):
+    def compile(cls, positions, seed, moves, check):
         width = len(positions)
         symbols = Counter(seed)
         if width < 4 or len(symbols) != 2 or len(moves) != width - 1:
-            return None, budget
+            return None
         neighbors = [[] for _ in positions]
         for move, label in moves:
             if check is not None:
                 check()
             changed = [index for index, source in enumerate(move) if index != source]
             if len(changed) != 2:
-                return None, budget
+                return None
             left, right = changed
             neighbors[left].append((right, label))
             neighbors[right].append((left, label))
         if max(map(len, neighbors)) <= 2:
-            return None, budget  # Paths have their own certificate.
+            return None  # Paths have their own certificate.
 
         children = [[] for _ in positions]
         order = [0]
@@ -940,68 +938,14 @@ class _BinaryTreeTranspositionFactor:
                     children[parent].append(child)
                     edges.append((child, parent, label))
         if len(order) != width:
-            return None, budget
+            return None
         edges.reverse()
         # Track the less frequent symbol to reduce the count dimension.
         zero, one = sorted(symbols, key=lambda value: (-symbols[value], value))
-        ones = symbols[one]
         initial = [int(value == one) for value in seed]
         for child, parent, _ in edges:
             initial[parent] += initial[child]
-
-        # Prefix tables index (ones, internal edge cost) for each rooted
-        # subtree. Charge each convolution pair before allocating outputs.
-        prefixes = [None] * width
-        for node in reversed(order):
-            if check is not None:
-                check()
-            tables = [{(0, 0): 1, (1, 0): 1}]
-            for child in children[node]:
-                previous = tables[-1]
-                child_totals = prefixes[child][-1]
-                terms = len(previous) * len(child_totals)
-                if terms > budget:
-                    return None, budget
-                budget -= terms
-                following = Counter()
-                for (prior_count, prior_cost), prior_ways in previous.items():
-                    for i, ((count, cost), ways) in enumerate(child_totals.items()):
-                        if check is not None and i % 256 == 0:
-                            check()
-                        total = prior_count + count
-                        if total <= ones:
-                            following[total, prior_cost + cost + abs(count - initial[child])] += prior_ways * ways
-                tables.append(following)
-            prefixes[node] = tuple(tables)
-        root = {cost: ways for (count, cost), ways in prefixes[0][-1].items() if count == ones}
-        sizes = tuple(root.get(depth, 0) for depth in range(max(root) + 1))
-        children = tuple(map(tuple, children))
-        return cls(positions, seed, (zero, one), tuple(edges), children, tuple(initial), tuple(prefixes), sizes), budget
-
-    def layer_sizes(self):
-        return self.sizes
-
-    def iter_layer_states(self, depth):
-        if not 0 <= depth < len(self.sizes):
-            return
-        state = list(self.seed)
-
-        def visit(node, child_count, ones, cost):
-            if child_count == 0:
-                state[node] = self.symbols[ones]
-                yield None
-                return
-            child = self.children[node][child_count - 1]
-            previous = self.prefixes[node][child_count - 1]
-            for count, internal in self.prefixes[child][-1]:
-                rest = ones - count, cost - internal - abs(count - self.initial_counts[child])
-                if rest not in previous:
-                    continue
-                for _ in visit(child, len(self.children[child]), count, internal):
-                    yield from visit(node, child_count - 1, *rest)
-
-        for _ in visit(0, len(self.children[0]), self.initial_counts[0], depth):
-            yield tuple(state)
+        return cls(positions, seed, (zero, one), tuple(edges), tuple(map(tuple, children)), tuple(initial))
 
     def start_distances(self, check):
         return self.target_distances(self.seed, check)[0]
@@ -1036,6 +980,73 @@ class _BinaryTreeTranspositionFactor:
                 # A nonzero flow has an occupied source and an empty sink,
                 # hence a legal forward swap on a path between them.
                 raise RuntimeError("ANALYTIC_BINARY_TREE_FLOW_MISMATCH")
+
+
+@dataclass(frozen=True)
+class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
+    prefixes: tuple
+    sizes: tuple
+
+    @classmethod
+    def from_tree(cls, tree, budget, check):
+        # Prefix tables index (ones, internal edge cost) for each rooted
+        # subtree. Charge each convolution pair before allocating outputs.
+        ones = tree.initial_counts[0]
+        prefixes = [None] * len(tree.positions)
+        postorder = [child for child, _, _ in tree.edges]
+        postorder.append(0)
+        for node in postorder:
+            if check is not None:
+                check()
+            tables = [{(0, 0): 1, (1, 0): 1}]
+            for child in tree.children[node]:
+                previous = tables[-1]
+                child_totals = prefixes[child][-1]
+                terms = len(previous) * len(child_totals)
+                if terms > budget:
+                    return None, budget
+                budget -= terms
+                following = Counter()
+                for (prior_count, prior_cost), prior_ways in previous.items():
+                    for i, ((count, cost), ways) in enumerate(child_totals.items()):
+                        if check is not None and i % 256 == 0:
+                            check()
+                        total = prior_count + count
+                        if total <= ones:
+                            edge_cost = abs(count - tree.initial_counts[child])
+                            following[total, prior_cost + cost + edge_cost] += prior_ways * ways
+                tables.append(following)
+            prefixes[node] = tuple(tables)
+        root = {cost: ways for (count, cost), ways in prefixes[0][-1].items() if count == ones}
+        sizes = tuple(root.get(depth, 0) for depth in range(max(root) + 1))
+        layers = cls(tree.positions, tree.seed, tree.symbols, tree.edges, tree.children, tree.initial_counts,
+                     tuple(prefixes), sizes)
+        return layers, budget
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.seed)
+
+        def visit(node, child_count, ones, cost):
+            if child_count == 0:
+                state[node] = self.symbols[ones]
+                yield None
+                return
+            child = self.children[node][child_count - 1]
+            previous = self.prefixes[node][child_count - 1]
+            for count, internal in self.prefixes[child][-1]:
+                rest = ones - count, cost - internal - abs(count - self.initial_counts[child])
+                if rest not in previous:
+                    continue
+                for _ in visit(child, len(self.children[child]), count, internal):
+                    yield from visit(node, child_count - 1, *rest)
+
+        for _ in visit(0, len(self.children[0]), self.initial_counts[0], depth):
+            yield tuple(state)
 
 
 @dataclass(frozen=True)
@@ -1196,110 +1207,14 @@ class _CyclicPermutationFactor:
 
 
 @dataclass(frozen=True)
-class IndependentPermutationLayers:
-    """Cartesian sums of enumerated and certified local distance layers."""
-
+class _IndependentPermutationPaths:
     backend = "analytic_independent_permutation"
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor, ...
     ]
-    sizes: tuple
-    domain: int
     moves_by_label: tuple
-
-    @classmethod
-    def compile(cls, graph, *, check=None, complete_transpositions_only=False):
-        from .permutation_coordinates import multiset_domain
-
-        width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
-        action = graph.action
-        if action["kind"] != "permutation":
-            return None
-        start = tuple(graph.start)
-        projected = _independent_permutation_components(start, action["generators"], check)
-        if projected is None:
-            return None
-
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
-        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
-        components = []
-        moves_by_label = [None] * graph.generator_count
-        sizes = [1]
-        for positions, labels_by_move, coupled in projected:
-            if check is not None:
-                check()
-            if not labels_by_move:
-                continue
-            moves = tuple((move, labels[0]) for move, labels in labels_by_move.items())
-            width = len(positions)
-            expansion_work = width * len(moves)
-            # Each discovered state must be expanded to prove exhaustion.
-            state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
-            seed = tuple(start[position] for position in positions)
-            factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
-            if factor is None and not complete_transpositions_only and not coupled:
-                factor, remaining_coefficients = _BinaryTreeTranspositionFactor.compile(
-                    positions, seed, moves, remaining_coefficients, check,
-                )
-            # For a lone component require a structural certificate. A bounded
-            # local BFS on an arbitrary connected graph is still only a probe.
-            if factor is None and (complete_transpositions_only or len(projected) == 1):
-                return None
-            if factor is None:
-                exceeds_enumeration = multiset_domain(Counter(seed).values()) > state_limit
-                if exceeds_enumeration and not coupled:
-                    factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
-                if factor is None and (coupled or exceeds_enumeration):
-                    budget = _CyclicCompileBudget(remaining_states, remaining_work, remaining_coefficients)
-                    candidate = _CyclicPermutationFactor.compile(positions, seed, moves, budget, check)
-                    if candidate is not None:
-                        elements = sum(len(axes) * len(rotations) for axes, rotations in candidate.layers.cycles)
-                        if elements <= remaining_elements:
-                            factor = candidate
-                            remaining_states, remaining_work = budget.states, budget.expansions
-                            remaining_elements -= elements
-                            remaining_coefficients = budget.coefficients
-            if factor is None:
-                layers = _local_permutation_layers(seed, moves, state_limit, check)
-                if layers is None:
-                    return None
-                local_states = sum(map(len, layers))
-                remaining_states -= local_states
-                remaining_elements -= width * local_states
-                remaining_work -= expansion_work * local_states
-                factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
-            counts = factor.layer_sizes()
-            if len(counts) < 2:
-                continue
-            remaining_coefficients -= len(sizes) * len(counts)
-            if remaining_coefficients < 0:
-                return None
-            sizes = _convolve_layers(sizes, counts, check)
-            for move, labels in labels_by_move.items():
-                if isinstance(factor, _CyclicPermutationFactor) and move in factor.loops:
-                    continue
-                for label in labels:
-                    moves_by_label[label] = len(components), move
-            components.append(factor)
-
-        standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
-                              _BinaryTreeTranspositionFactor)
-        if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
-            return None
-        if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
-            return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
-        # Projecting a path gives the sum lower bound. Concatenating local
-        # words attains it because each original move affects only one factor.
-        return cls(start, tuple(components), tuple(sizes), sum(sizes), tuple(moves_by_label))
-
-    def layer_sizes(self):
-        return self.sizes
 
     def nearest(self, targets, check):
         depths = self._depths(check)
@@ -1342,6 +1257,123 @@ class IndependentPermutationLayers:
         for factor, state, lookup in zip(self.components, states, depths):
             check()
             yield from factor.shortest_word(state, lookup, check)
+
+
+@dataclass(frozen=True)
+class IndependentPermutationLayers(_IndependentPermutationPaths):
+    """Cartesian sums of enumerated and certified local distance layers."""
+
+    sizes: tuple
+    domain: int
+
+    @classmethod
+    def compile(cls, graph, *, check=None, complete_transpositions_only=False):
+        return cls._compile(graph, check, complete_transpositions_only, paths_only=False)
+
+    @classmethod
+    def compile_paths(cls, graph, *, check=None):
+        return cls._compile(graph, check, False, paths_only=True)
+
+    @classmethod
+    def _compile(cls, graph, check, complete_transpositions_only, *, paths_only):
+        from .permutation_coordinates import multiset_domain
+
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        if action["kind"] != "permutation":
+            return None
+        start = tuple(graph.start)
+        projected = _independent_permutation_components(start, action["generators"], check)
+        if projected is None:
+            return None
+
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        components = []
+        moves_by_label = [None] * graph.generator_count
+        sizes = [1]
+        for positions, labels_by_move, coupled in projected:
+            if check is not None:
+                check()
+            if not labels_by_move:
+                continue
+            moves = tuple((move, labels[0]) for move, labels in labels_by_move.items())
+            width = len(positions)
+            expansion_work = width * len(moves)
+            # Each discovered state must be expanded to prove exhaustion.
+            state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
+            seed = tuple(start[position] for position in positions)
+            factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
+            if factor is None and not complete_transpositions_only and not coupled:
+                factor = _BinaryTreeTranspositionFactor.compile(positions, seed, moves, check)
+                if factor is not None and not paths_only:
+                    factor, remaining_coefficients = _BinaryTreeTranspositionLayers.from_tree(
+                        factor, remaining_coefficients, check,
+                    )
+            # For a lone component require a structural certificate. A bounded
+            # local BFS on an arbitrary connected graph is still only a probe.
+            if factor is None and (complete_transpositions_only or len(projected) == 1):
+                return None
+            if factor is None:
+                exceeds_enumeration = multiset_domain(Counter(seed).values()) > state_limit
+                if exceeds_enumeration and not coupled:
+                    factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
+                if factor is None and (coupled or exceeds_enumeration):
+                    budget = _CyclicCompileBudget(remaining_states, remaining_work, remaining_coefficients)
+                    candidate = _CyclicPermutationFactor.compile(positions, seed, moves, budget, check)
+                    if candidate is not None:
+                        elements = sum(len(axes) * len(rotations) for axes, rotations in candidate.layers.cycles)
+                        if elements <= remaining_elements:
+                            factor = candidate
+                            remaining_states, remaining_work = budget.states, budget.expansions
+                            remaining_elements -= elements
+                            remaining_coefficients = budget.coefficients
+            if factor is None:
+                layers = _local_permutation_layers(seed, moves, state_limit, check)
+                if layers is None:
+                    return None
+                local_states = sum(map(len, layers))
+                remaining_states -= local_states
+                remaining_elements -= width * local_states
+                remaining_work -= expansion_work * local_states
+                factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
+            # A recognized tree always has a nontrivial orbit. Paths need
+            # the edge-flow distances, so this factor has no layer tables.
+            if not (paths_only and isinstance(factor, _BinaryTreeTranspositionFactor)):
+                counts = factor.layer_sizes()
+                if len(counts) < 2:
+                    continue
+                if not paths_only:
+                    remaining_coefficients -= len(sizes) * len(counts)
+                    if remaining_coefficients < 0:
+                        return None
+                    sizes = _convolve_layers(sizes, counts, check)
+            for move, labels in labels_by_move.items():
+                if isinstance(factor, _CyclicPermutationFactor) and move in factor.loops:
+                    continue
+                for label in labels:
+                    moves_by_label[label] = len(components), move
+            components.append(factor)
+
+        standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
+                              _BinaryTreeTranspositionFactor)
+        if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
+            return None
+        if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
+            return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
+        # Projecting a path gives the sum lower bound. Concatenating local
+        # words attains it because each original move affects only one factor.
+        path_args = start, tuple(components), tuple(moves_by_label)
+        if paths_only:
+            return _IndependentPermutationPaths(*path_args)
+        return cls(*path_args, tuple(sizes), sum(sizes))
+
+    def layer_sizes(self):
+        return self.sizes
 
     def iter_layer_states(self, depth):
         if not 0 <= depth < len(self.sizes):
