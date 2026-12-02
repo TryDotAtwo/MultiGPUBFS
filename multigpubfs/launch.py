@@ -519,8 +519,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if 'MGBFS_SEGMENT_PACKET_CONTROL_ADDR' in native_env and capabilities.get('segmented_packet_transport_v1') is not True:
    raise RuntimeError('SEGMENT_PACKET_CUDA_ABI_UNAVAILABLE: rebuild the native executable and CUDA library')
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
-   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
-    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
+  if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
+   raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
   if _owner_layout_plan is not None and capabilities.get('bitmap_dense_rank_interval_v1') is not True:
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ORDER_NATIVE_ABI_MISSING')
   if (_owner_layout_plan is not None and native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1'
@@ -661,12 +661,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    from .owner_layout import check_relative_owner_receipts
    check_relative_owner_receipts(ranks,owner_layout_selection['plan'],
                                  direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
-   elif mixed_interval:
-    if not isinstance(ranks,list) or len(ranks)<2 or any(
-     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0
-     or rank.get('bitmap_owner_layout')!='mixed-rank-interval' for rank in ranks
-    ):
-     raise RuntimeError('BITMAP_OWNER_MIXED_INTERVAL_RECEIPT_MISMATCH')
+  elif mixed_interval:
+   if not isinstance(ranks,list) or len(ranks)<2 or any(
+    not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0
+    or rank.get('bitmap_owner_layout')!='mixed-rank-interval' for rank in ranks
+   ):
+    raise RuntimeError('BITMAP_OWNER_MIXED_INTERVAL_RECEIPT_MISMATCH')
   elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
    if not isinstance(ranks,list) or not ranks or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')
