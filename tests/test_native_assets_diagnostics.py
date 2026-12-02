@@ -264,8 +264,16 @@ class Assets(unittest.TestCase):
   chosen=next(x for x in c if x["variant"]=="shared-universal");r.overrides(chosen)
 
  def test_delivery_report_keeps_early_component_source_and_hash_identity(self):
-  manager=self.manager();hw=hardware(75);root=manager.prepare(hw)
-  with patch.dict(self.module._roots,{"fixture":(root,manager,hw)},clear=True):data=self.module.status(root)
+  manager=self.manager();hw=hardware(75)
+  index=Path(self.tmp.name)/"delivery-index.json"
+  index.write_text(json.dumps(self.index))
+  with (patch.dict(self.module._roots,{},clear=True),
+        patch.object(self.module.platform,"system",return_value="Linux"),
+        patch.object(self.module.platform,"machine",return_value="x86_64"),
+        patch.object(self.module,"AssetManager",return_value=manager),
+        patch.object(self.module,"compatible_driver",return_value=(hw,None))):
+   root=self.module.ensure_runtime(index)
+   data=self.module.status(root)
   self.assertIn("native_build_declaration",data,"Early native delivery report omits component provenance")
   declared=data["native_build_declaration"];self.assertEqual(declared["native_binary_source_commit"],"a"*40);self.assertEqual(declared["cuda_library_source_commit"],"b"*40);self.assertEqual(declared["architectures"],[75]);self.assertEqual(declared["declared_artifact_sha256"]["bin/mgbfs"],h(b"fixture executable"))
 
@@ -276,7 +284,9 @@ class Assets(unittest.TestCase):
   except ImportError:self.skipTest("CayleyPy API runs in full CPU and installed GPU acceptance")
   backend.disable_native();original=CayleyGraph.bfs;package=Path(self.tmp.name)/"activation-package";package.mkdir();(package/"native_assets.json").write_text(json.dumps(self.index));manager=self.manager()
   try:
-   with patch.object(d,"__file__",str(package/"native_distribution.py")),patch.object(d.os.path,"exists",return_value=True),patch.object(self.module,"ensure_runtime",side_effect=lambda path:manager.prepare(hardware(75))),patch.dict(os.environ,{},clear=True):backend.enable_native()
+   def prepare(path,*,universal=False,devices=None):
+    return manager.prepare(hardware(75),universal=universal,devices=devices)
+   with patch.object(d,"__file__",str(package/"native_distribution.py")),patch.object(d.os.path,"exists",return_value=True),patch.object(self.module,"ensure_runtime",side_effect=prepare),patch.dict(os.environ,{},clear=True):backend.enable_native()
    self.assertIsNot(CayleyGraph.bfs,original);self.assertEqual({p[0] for p in self.calls},{"common.tar.gz","cuda-sm75.tar.gz"})
   finally:backend.disable_native()
  def test_activation_download_failure_leaves_original_api_intact(self):
