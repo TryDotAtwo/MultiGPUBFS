@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 from hashlib import sha256
-from itertools import product
+from itertools import combinations, product
 import json
 import os
 from pathlib import Path
@@ -321,6 +321,56 @@ def _directed_product_fixture():
     second = [0, 1, 2, 4, 5, 3, 6, 7]
     graph = GraphDefinition.permutation([list(range(len(start))), second, first, first], start)
     return graph, [[1, 0, 2, 4, 5, 3, 7, 7], [2, 0, 1, 4, 5, 3, 7, 7]]
+
+
+def test_session_analytic_complete_binary_swaps_keep_exact_layers_and_words(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in ("MGBFS_NATIVE_DISTRIBUTED_NEAREST", _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def complete_swaps(width):
+        moves = []
+        for left, right in combinations(range(width), 2):
+            move = list(range(width))
+            move[left], move[right] = right, left
+            moves.append(move)
+        return moves
+
+    start = [7, -11, 7, -11]
+    moves = complete_swaps(len(start))
+    assert IndependentPermutationLayers.compile(GraphDefinition.permutation(moves[:-1], start)) is None
+    graph = GraphDefinition.permutation([*moves, moves[-1]], start)
+    targets = [[7, 7, 7, -11], [-11, 7, -11, 7]]
+    exact_layers = graph.exact_layers(6)
+    assert graph.exact_layer_sizes(1) == (1, 4, 1)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.bfs(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert all(result.report["backend"] == "analytic_independent_permutation"
+               for result in (traversal, nearest, window))
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert sorted(traversal.iter_states(depth)) == sorted(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= _oracle(graph, targets, 2)
+    assert window.report["completed_through_length"] == 3
+    words = _records(window)
+    assert words == _oracle(graph, targets, 3)
+    assert words[1, (0, 6)] == words[1, (1, 0, 6)] == 1
+
+    large = GraphDefinition.permutation(complete_swaps(64), [7, -11] * 32)
+    sizes = large.exact_layer_sizes(1)
+    assert sum(sizes) == 1_832_624_140_942_590_534
+    assert (len(sizes), sizes[1], sizes[-1]) == (33, 1024, 1)
 
 
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])

@@ -785,6 +785,88 @@ class _CompleteTranspositionDistances:
 
 
 @dataclass(frozen=True)
+class _BinaryTranspositionDistances:
+    reference: tuple
+    symbols: tuple
+    check: Callable[[], None]
+
+    def get(self, state):
+        self.check()
+        if len(state) != len(self.reference):
+            return None
+        first, second = self.symbols
+        lost = gained = 0
+        for current, desired in zip(state, self.reference):
+            if current == first and desired == second:
+                lost += 1
+            elif current == second and desired == first:
+                gained += 1
+            elif current != desired or current not in self.symbols:
+                return None
+        # A non-loop swap corrects at most one mismatch of each kind. Any
+        # unmatched position can be paired with one of the opposite kind.
+        return lost if lost == gained else None
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _BinaryCompleteTranspositionFactor:
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    first_positions: tuple
+    second_positions: tuple
+    sizes: tuple
+    labels: dict
+
+    @classmethod
+    def from_labels(cls, positions, seed, labels):
+        first, second = dict.fromkeys(seed)
+        first_positions = tuple(i for i, value in enumerate(seed) if value == first)
+        second_positions = tuple(i for i, value in enumerate(seed) if value == second)
+        a, b = len(first_positions), len(second_positions)
+        sizes = tuple(comb(a, depth) * comb(b, depth) for depth in range(min(a, b) + 1))
+        return cls(positions, seed, (first, second), first_positions, second_positions, sizes, labels)
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        first, second = self.symbols
+        for removed in combinations(self.first_positions, depth):
+            partial = list(self.seed)
+            for position in removed:
+                partial[position] = second
+            for added in combinations(self.second_positions, depth):
+                state = partial.copy()
+                for position in added:
+                    state[position] = first
+                yield tuple(state)
+
+    def start_distances(self, check):
+        return self.target_distances(self.seed, check)[0]
+
+    def target_distances(self, target, check):
+        # Width is at least three, so every state has an equal-symbol pair.
+        return _BinaryTranspositionDistances(target, self.symbols, check), 1
+
+    def shortest_word(self, target, _lookup, check):
+        first, second = self.symbols
+        removed = (position for position in self.first_positions if target[position] == second)
+        added = (position for position in self.second_positions if target[position] == first)
+        for left, right in zip(removed, added, strict=True):
+            check()
+            yield self.labels[min(left, right), max(left, right)]
+
+
+@dataclass(frozen=True)
 class _CompleteTranspositionFactor:
     positions: tuple
     seed: tuple
@@ -794,7 +876,8 @@ class _CompleteTranspositionFactor:
     @classmethod
     def compile(cls, positions, seed, moves, check):
         width = len(positions)
-        if width < 3 or len(moves) != comb(width, 2) or len(set(seed)) != width:
+        distinct = len(set(seed))
+        if width < 3 or len(moves) != comb(width, 2) or distinct not in (2, width):
             return None
         labels = {}
         for move, label in moves:
@@ -806,6 +889,8 @@ class _CompleteTranspositionFactor:
             labels[changed] = label
         if len(labels) != len(moves):
             return None
+        if distinct == 2:
+            return _BinaryCompleteTranspositionFactor.from_labels(positions, seed, labels)
         sizes = [1]
         for previous_width in range(1, width):
             sizes.append(0)
@@ -946,7 +1031,7 @@ class IndependentPermutationLayers:
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
-        | _CyclicPermutationFactor, ...
+        | _BinaryCompleteTranspositionFactor | _CyclicPermutationFactor, ...
     ]
     sizes: tuple
     domain: int
@@ -1027,7 +1112,8 @@ class IndependentPermutationLayers:
                     moves_by_label[label] = len(components), move
             components.append(factor)
 
-        if not components or len(components) == 1 and not isinstance(components[0], _CompleteTranspositionFactor):
+        complete_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor)
+        if not components or len(components) == 1 and not isinstance(components[0], complete_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
             return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
