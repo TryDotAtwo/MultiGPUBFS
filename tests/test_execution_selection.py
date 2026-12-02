@@ -1782,6 +1782,33 @@ def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exch
     assert evidence["production_direct_rank_confirmed"] is False
 
 
+def test_singleton_two_bit_receipt_confirms_storage_without_measured_speed():
+    from multigpubfs.memory_admission import DENSE_COLOR_ARM
+
+    domain = 3 ** 12
+    plan = {"selected": DENSE_COLOR_ARM, "status": "ADMISSION_ONLY_UNVERIFIED",
+            "speed_status": "UNVERIFIED", "dense_color_rank_domain": domain}
+    rank = {
+        "dense_local_direct_rank": True, "dense_local_direct_action": "mixed",
+        "bitmap_frontier": "dense", "resident_codec": "dense-ranked-v1",
+        "bitmap_logical_owner": 0, "bitmap_owner_page": 0, "bitmap_domain": domain,
+        "bitmap_owner_rows": domain, "packet_transport": None, "remote_records_sent": 0,
+        "remote_payload_transfers": 0, "frontier_workspace_bytes": 4096,
+        "frontier_tile_index": {"prefix_layout": "flat", "capacity_tiles": 0},
+        "bitmap_storage_bits_per_state": 2, "bitmap_storage_bytes": 8 * ((domain + 31) // 32),
+    }
+    report = {"status": "INCOMPLETE", "reason": "TIME_LIMIT", "layer_sizes": [1, 2, 3],
+              "world": 1, "segment_memory_by_rank": [rank]}
+
+    assert not confirms_execution(plan, report)
+    assert plan["production_dense_color_confirmed"] is True
+    assert plan["speed_status"] == "UNVERIFIED"
+
+    rank["remote_payload_transfers"] = 1
+    assert not confirms_execution(plan, report)
+    assert plan["production_dense_color_confirmed"] is False
+
+
 def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
     from multigpubfs.memory_admission import DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL
 

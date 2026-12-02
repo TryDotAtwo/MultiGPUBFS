@@ -2764,8 +2764,6 @@ impl SegmentedDistributedBfs {
                         || save_all_states
                         || cold.is_some()
                         || p.shards != 1
-                        || p.world < 2
-                        || !p.compact_transport
                         || strategy_code != SegmentStrategy::Atomic.code()
                         || relative_order
                         || owner_suffix.is_some()
@@ -2782,8 +2780,18 @@ impl SegmentedDistributedBfs {
                     let config = packet_config
                         .as_mut()
                         .filter(|config| {
-                            config.rank_id_bytes().is_some()
-                                && config.rank_prefilter_policy().0 == "off"
+                            // Local rank records already carry the full ID. Only peer
+                            // delivery needs the compact destination-local wire codec.
+                            let ranked_delivery = if local_rank {
+                                p.world == 1
+                                    && config.is_local_rank()
+                                    && config.direct_rank_action().is_some()
+                            } else {
+                                p.world >= 2
+                                    && p.compact_transport
+                                    && config.rank_id_bytes().is_some()
+                            };
+                            ranked_delivery && config.rank_prefilter_policy().0 == "off"
                         })
                         .ok_or("DENSE_COLOR_REQUIRES_COMPACT_CYCLIC_RANK_PUSH")?;
                     config.bitmap_owner = Some(fns.owner);

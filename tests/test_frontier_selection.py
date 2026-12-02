@@ -611,6 +611,61 @@ def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain(
     assert LOCAL_DIRECT_RANK_ARM not in compile_arms(1 << 20, {"MGBFS_DENSE_PRODUCT_RANK": "0"})
 
 
+def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
+    from multigpubfs.memory_admission import (
+        BITMAP_XOR_I64_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL,
+        DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+    )
+
+    identity = list(range(24))
+    generators = []
+    for left in range(2, len(identity), 2):
+        move = identity.copy()
+        move[:2] = [1, 0]
+        move[left:left + 2] = [left + 1, left]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, [-500 + 83 * i for i in identity])
+    old = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_xor_span_v1", DENSE_COLOR_ABI,
+        LOCAL_DIRECT_RANK_ABI, "segmented_packet_transport_v1",
+    ), True)
+    signed = {**old, BITMAP_XOR_I64_ABI: True}
+    colored = {**signed, DENSE_LOCAL_COLOR_ABI: True}
+
+    def compile_arms(caps, budget, *, world=1, archive=False):
+        launch = dict(compact_allowed=world > 1, save_all_states=archive)
+        candidate, geometry = automatic_dense(
+            graph, caps, {}, {}, lambda: [{"free_bytes": budget}] * world, **launch,
+        )
+        return {} if candidate is None else ranked_dense_arms(
+            graph, candidate, geometry[0], caps, {}, world=world, **launch,
+        )
+
+    assert graph.xor_orbit().domain == 2048
+    assert list(compile_arms(old, 4096)) == ["ranked_dense"]
+    assert compile_arms(old, 1024) == {}
+    assert compile_arms(signed, 1024)[LOCAL_DIRECT_RANK_ARM].domain == 2048
+    assert compile_arms(signed, 512, world=2)["ranked_dense_product"].domain == 2048
+    assert compile_arms(signed, 600) == {}
+    assert compile_arms(colored, 600, archive=True) == {}
+
+    pair = compile_arms(colored, 4096)
+    control, compact = [pair[name] for name in (DENSE_COLOR_CONTROL, DENSE_COLOR_ARM)]
+    control_args, control_env = control.memory.compile_launch({})
+    compact_args, compact_env = compact.memory.compile_launch({})
+    assert control.domain == compact.domain == 2048
+    assert control_args == compact_args == {
+        "bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic", "shards": 1,
+    }
+    assert control_env[LOCAL_DIRECT_RANK_ENV] == "1"
+    assert compact_env == {**control_env, "MGBFS_DENSE_COLOR_BITS": "2"}
+    assert control_env["MGBFS_DENSE_COLOR_BITS"] == "3"
+    tight = compile_arms(colored, 600)
+    assert list(tight) == [DENSE_COLOR_ARM]
+    assert tight[DENSE_COLOR_ARM].domain == compact.domain
+
+
 def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
     start = list(range(32))
     generators = []

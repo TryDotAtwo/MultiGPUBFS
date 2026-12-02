@@ -950,7 +950,24 @@ def _mixed_push_shape(report, domain, *, allow_pull=False):
 
 
 def _dense_color_layout(report, domain, bits):
-    shape = _dense_generation_shape(report, domain)
+    local = report.get("world") == 1
+    if local:
+        action = _local_direct_rank_evidence(report, domain)
+        if type(domain) is not int or domain <= 0 or action is None:
+            return None
+        rank = report["segment_memory_by_rank"][0]
+        index = rank.get("frontier_tile_index")
+        if (rank.get("remote_payload_transfers") != 0
+                or rank.get("dense_pull_action") is not None or rank.get("dense_pull_layers", 0) != 0
+                or rank.get("dense_owner_adaptation_enabled") is True
+                or rank.get("dense_owner_migration_depths") or rank.get("dense_owner_migrated_at") is not None
+                or not isinstance(index, dict)):
+            return None
+        shape = [{"domain": domain, "layout": rank.get("bitmap_owner_layout", "cyclic"),
+                  "owner": 0, "rows": domain, "action": action, "protocol": "local-owner",
+                  "prefix_layout": index.get("prefix_layout")}]
+    else:
+        shape = _dense_generation_shape(report, domain)
     if not shape:
         return None
     storage, workspace = [], []
@@ -961,7 +978,7 @@ def _dense_color_layout(report, domain, bits):
         if (layout["layout"] != "cyclic" or layout["prefix_layout"] != "flat"
                 or rank["frontier_tile_index"].get("capacity_tiles") != 0
                 or "generation_parent_format" in rank
-                or rank["packet_transport"].get("destination_rank_logical_owner") != layout["owner"]
+                or not local and rank["packet_transport"].get("destination_rank_logical_owner") != layout["owner"]
                 or rank.get("bitmap_storage_bits_per_state") != bits
                 or rank.get("bitmap_storage_bytes") != expected
                 or type(scratch) is not int or scratch <= 0):
@@ -1241,6 +1258,17 @@ def confirms_execution(selection, report):
         selection["production_dense_prefix_confirmed"] = confirmed
         if not confirmed:
             return False
+    selected = selection.get("selected")
+    expected_color_layout = None
+    if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+        expected_color_layout = selection.get("selected_dense_color_layout")
+        color_domain = (expected_color_layout["shape"][0]["domain"] if expected_color_layout
+                        else selection.get("dense_color_rank_domain"))
+        bits = 2 if selected == DENSE_COLOR_ARM else 3
+        layout = _dense_color_layout(report, color_domain, bits)
+        selection["production_dense_color_confirmed"] = layout is not None and (
+            expected_color_layout is None or layout == expected_color_layout
+        )
     expected = tuple(selection.get("matched_layer_sizes", ()))
     dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
     if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
@@ -1276,14 +1304,8 @@ def confirms_execution(selection, report):
             return False
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
-    selected = selection.get("selected")
     if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
-        expected_layout = selection.get("selected_dense_color_layout")
-        color_domain = expected_layout["shape"][0]["domain"] if expected_layout else None
-        bits = 2 if selected == DENSE_COLOR_ARM else 3
-        layout_verified = expected_layout is not None and _dense_color_layout(report, color_domain, bits) == expected_layout
-        selection["production_dense_color_confirmed"] = layout_verified
-        if not layout_verified:
+        if expected_color_layout is None or not selection["production_dense_color_confirmed"]:
             return False
     if dormant_pull:
         witness = selection["mixed_pull_dormant_prefix"]
@@ -1447,6 +1469,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = control if control in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
+        if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+            result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
             _bind_selected_pilot(result, reports.get(selected, {}))
         return selected, result

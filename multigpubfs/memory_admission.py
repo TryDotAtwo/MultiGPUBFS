@@ -20,8 +20,10 @@ BITMAP_OWNER_LAYOUT_ENV = (
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
+BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
 DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
+DENSE_LOCAL_COLOR_ABI = "bitmap_dense_local_ranked_colors_v1"
 LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
 LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
@@ -215,6 +217,11 @@ def _native_xor_orbit(graph, capabilities):
     return orbit
 
 
+def _native_xor_state_supported(graph, capabilities):
+    return ((graph.state_elements <= 24 or capabilities.get("bitmap_dense_xor_wide_states_v1") is True)
+            and (permutation_state_bytes(graph) == 1 or capabilities.get(BITMAP_XOR_I64_ABI) is True))
+
+
 def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
                     certified_only=False, save_all_states=False, diagnostics=None):
     """Screen mandatory storage for ranked Dense before native admission."""
@@ -259,8 +266,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
             and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "1"
             and env.get("MGBFS_DENSE_XOR_SPAN") != "0"
-            and (graph.state_elements <= 24 or capabilities.get("bitmap_dense_xor_wide_states_v1") is True)
-            and permutation_state_bytes(graph) == 1):
+            and _native_xor_state_supported(graph, capabilities)):
         orbit = _native_xor_orbit(graph, capabilities)
         if orbit is not None and orbit.domain < domain:
             compressed = bitmap_bytes_by_rank(orbit.domain, len(budgets))
@@ -281,8 +287,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     # Even the smallest logical owner needs this much. Check compressed XOR
     # above first so a fitting ordinary three-plane recipe keeps its priority.
     if min(budgets) < 3 * min(bitmap):
-        if (not certified_only and not save_all_states and remote_direct
-                and capabilities.get(DENSE_COLOR_ABI) is True):
+        if not certified_only and not save_all_states and (remote_direct or local_direct):
             base = TraversalMemory("permutation_bitmap", "atomic", "DENSE_COLOR_ONLY_CAPACITY", launch_options)
             colors = _dense_color_capacity(graph, base, domain, capabilities, env, budgets)
             if colors is not None:
@@ -341,8 +346,7 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
         coordinates = PermutationCoordinates.compile(graph)
         if coordinates.domain != domain or coordinates.rank_transition_words() is None:
             return None
-    elif (permutation_state_bytes(graph) != 1 or graph.state_elements > 24
-            and capabilities.get("bitmap_dense_xor_wide_states_v1") is not True):
+    elif not _native_xor_state_supported(graph, capabilities):
         return None
     compressed = (orbit is not None and orbit.domain < domain
                   and capabilities.get("bitmap_dense_xor_span_v1") is True
@@ -579,8 +583,10 @@ def _dense_generation_arms(graph, materialized, domain, product, capabilities, e
 
 def _dense_color_arms(graph, materialized, domain, product, capabilities, env, world):
     """Use the same direct Push recipe for both exact frontier representations."""
-    if (not 2 <= world <= 128 or capabilities.get(DENSE_COLOR_ABI) is not True
-            or capabilities.get("segmented_packet_transport_v1") is not True
+    local = world == 1
+    if (not 1 <= world <= 128 or capabilities.get(DENSE_COLOR_ABI) is not True
+            or (capabilities.get(DENSE_LOCAL_COLOR_ABI if local else "segmented_packet_transport_v1")
+                is not True)
             or any(key in env for key in (*BITMAP_OWNER_LAYOUT_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV,
                                           "MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH", "MGBFS_SEGMENT_MAX_RANK_STATES"))
             or env.get("MGBFS_BITMAP_DENSE_PREFIX", "flat") != "flat"
@@ -589,7 +595,12 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
                 "MGBFS_SEGMENT_DENSE_OWNER_ADAPT", "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS",
             ))):
         return {}
-    if product is None:
+    if local:
+        if product is None:
+            return {}
+        memory, domain = product.memory, product.domain
+        direct, adjacent = memory.workers.direct_rank, memory.workers.adjacent_rank
+    elif product is None:
         from .owner_layout_evidence import has_relative_order_certificate
 
         if (capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is not True
@@ -608,7 +619,7 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
     options = memory.launch_options
     # The flat CUDA prefix scans 512 ranks per tile and CUB accepts int items.
     if (not world <= domain <= world * 512 * ((1 << 31) - 1)
-            or options.get("transport") != "compact"
+            or options.get("transport") != (None if local else "compact")
             or options.get("bitmap_owner_layout") not in (None, "cyclic")
             or options.get("bitmap_owner_page", 0) != 0
             or options.get("_owner_layout_plan") is not None):
@@ -628,9 +639,12 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
     from .permutation_coordinates import PermutationCoordinates
 
     world = len(budgets)
-    product = dense_product_candidate(
-        graph, candidate, domain, capabilities, env, compact_allowed=True, save_all_states=False,
-    )
+    if world == 1:
+        product = _local_rank_candidate(graph, candidate, domain, capabilities, env, save_all_states=False)
+    else:
+        product = dense_product_candidate(
+            graph, candidate, domain, capabilities, env, compact_allowed=True, save_all_states=False,
+        )
     colors = _dense_color_arms(
         graph, candidate, domain, RankedDenseArm(*product) if product is not None else None, capabilities, env, world,
     ).get(DENSE_COLOR_ARM)
@@ -656,7 +670,7 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.workers.dense_color_bits == "2":
-        if compact_allowed and not save_all_states:
+        if not save_all_states and (compact_allowed or world == 1 and capabilities.get(DENSE_LOCAL_COLOR_ABI) is True):
             return {DENSE_COLOR_ARM: RankedDenseArm(candidate, domain)}
         return {}
     if candidate.workers.local_direct_rank == "1":
@@ -670,7 +684,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
     arms = {}
     if pinned:
         arms["ranked_dense_product"] = RankedDenseArm(candidate, domain)
-    elif direct is not None:
+    elif world > 1 and direct is not None:
         materialized = replace(candidate, workers=replace(candidate.workers, direct_rank="0"))
         arms["ranked_dense_product"] = RankedDenseArm(*direct)
     elif world == 1:
@@ -678,6 +692,10 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         if local is not None:
             arms[LOCAL_DIRECT_RANK_ARM] = RankedDenseArm(*local)
     product = arms.get("ranked_dense_product")
+    if world == 1 and not save_all_states:
+        arms.update(_dense_color_arms(
+            graph, materialized, domain, arms.get(LOCAL_DIRECT_RANK_ARM), capabilities, env, world,
+        ))
     if compact_allowed and not save_all_states:
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
