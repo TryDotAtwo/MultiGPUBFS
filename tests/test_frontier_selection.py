@@ -534,6 +534,38 @@ def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
     assert colors.workers.dense_color_bits == "2" and colors.workers.direct_rank == "1"
 
 
+def test_xor_constant_cycle_preserves_ranked_dense_and_old_wheel_control():
+    start = list(range(16)) + [200, 200, 200]
+    identity = list(range(len(start)))
+    moves = []
+    for pair in range(1, 8):
+        move = identity.copy()
+        move[:2] = [1, 0]
+        move[2 * pair:2 * pair + 2] = [2 * pair + 1, 2 * pair]
+        if pair == 1:
+            move[-3:] = [17, 18, 16]
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "bitmap_dense_xor_span_v1",
+        "segmented_packet_transport_v1",
+    ), True)
+    current = dict(capabilities, bitmap_dense_xor_constant_orbits_v1=True)
+
+    def prepare(caps, budget):
+        return automatic_dense(graph, caps, {}, {}, lambda: [{"free_bytes": budget}] * 2, compact_allowed=True)
+
+    assert graph.xor_orbit().domain == 128
+    assert prepare(capabilities, 40) == (None, None)
+    candidate, geometry = prepare(current, 40)
+    assert geometry == (128, False) and candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
+    candidate, geometry = prepare(capabilities, 128)
+    arms = ranked_dense_arms(graph, candidate, geometry[0], capabilities, {}, world=2,
+                            compact_allowed=True, save_all_states=False)
+    assert arms["ranked_dense_product"].domain == 256
+
+
 def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
     from multigpubfs.memory_admission import (
         LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,

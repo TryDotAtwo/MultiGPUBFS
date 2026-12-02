@@ -351,10 +351,11 @@ impl PositionOrbitDomain {
         Ok(state)
     }
     /// Returns exact generator masks when the variable components are pairs.
-    /// The least significant bit belongs to the last nonconstant component.
+    /// Constant components consume no bits. The least significant bit belongs
+    /// to the last nonconstant component.
     pub(crate) fn xor_generator_masks(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
         if !self.components.iter().all(|(positions, domain)| {
-            positions.len() == 1 || (positions.len() == 2 && domain.size() == 2)
+            domain.size() == 1 || (positions.len() == 2 && domain.size() == 2)
         }) {
             return None;
         }
@@ -365,14 +366,18 @@ impl PositionOrbitDomain {
                     return None;
                 }
                 let mut mask = 0;
-                for (positions, _) in &self.components {
-                    let first = positions[0];
-                    if positions.len() == 1 {
-                        if generator[first as usize] != first {
+                for (positions, domain) in &self.components {
+                    if domain.size() == 1 {
+                        if positions.iter().any(|&position| {
+                            positions
+                                .binary_search(&generator[position as usize])
+                                .is_err()
+                        }) {
                             return None;
                         }
                         continue;
                     }
+                    let first = positions[0];
                     let second = positions[1];
                     let swapped = match (generator[first as usize], generator[second as usize]) {
                         pair if pair == (first, second) => false,
@@ -698,7 +703,7 @@ mod page_map_tests {
 
 #[cfg(test)]
 mod position_orbit_tests {
-    use super::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
+    use super::{mixed_predecessor_peers, xor_span, BitmapPartition, PositionOrbitDomain};
 
     #[test]
     fn mixed_predecessor_peers_match_exact_edges_and_their_reciprocals() {
@@ -871,6 +876,72 @@ mod position_orbit_tests {
         let cycle = vec![vec![1, 2, 0]];
         let ternary = PositionOrbitDomain::new(&[0, 1, 2], &cycle).unwrap();
         assert!(ternary.xor_generator_masks(&cycle).is_none());
+    }
+    #[test]
+    fn pair_orbit_xor_span_ignores_frozen_cycles_and_decodes_exact_states() {
+        use mgbfs_core::graph_definition::{GraphAction, GraphDefinitionV2};
+        use std::collections::BTreeSet;
+
+        let start = [8, 41, -11, 41, 14, -5, 8, 41, -23, 19];
+        let generators = vec![
+            vec![5, 3, 4, 7, 2, 0, 6, 1, 8, 9],
+            vec![5, 1, 2, 3, 4, 0, 6, 7, 9, 8],
+            vec![0, 7, 4, 1, 2, 5, 6, 3, 9, 8],
+            vec![0, 3, 2, 7, 4, 5, 6, 1, 8, 9],
+        ];
+        let domain = PositionOrbitDomain::new(&start, &generators).unwrap();
+        let origin = domain.rank(&start).unwrap();
+        assert_eq!((domain.size(), origin), (8, 4));
+        let masks = domain.xor_generator_masks(&generators).unwrap();
+        assert_eq!(masks, [6, 5, 3, 0]);
+        for rank in 0..domain.size() {
+            let state = domain.unrank(rank).unwrap();
+            assert_eq!(domain.rank(&state).unwrap(), rank);
+            for (generator, &mask) in generators.iter().zip(&masks) {
+                let expected_child: Vec<_> = generator
+                    .iter()
+                    .map(|&position| state[position as usize])
+                    .collect();
+                assert_eq!(domain.unrank(rank ^ mask).unwrap(), expected_child);
+            }
+        }
+
+        let mut crossing = generators[3].clone();
+        crossing.swap(1, 6);
+        assert!(domain.xor_generator_masks(&[crossing]).is_none());
+
+        let basis = xor_span(&masks);
+        assert_eq!(basis.len(), 2);
+        let decoded: BTreeSet<_> = (0..1 << basis.len())
+            .map(|code| {
+                let rank = basis
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| code & (1 << index) != 0)
+                    .fold(origin, |rank, (_, row)| rank ^ row);
+                domain.unrank(rank).unwrap()
+            })
+            .collect();
+        let graph = GraphDefinitionV2 {
+            schema: 2,
+            name: "exact XOR with a frozen cycle".into(),
+            generator_names: ["AB and cycle", "AC", "BC and cycle", "cycle"]
+                .map(String::from)
+                .to_vec(),
+            action: GraphAction::Permutation {
+                degree: start.len() as u32,
+                generators,
+            },
+            start: start.to_vec(),
+            expected_max_unique_states: Some(4),
+        };
+        let expected: BTreeSet<_> = graph
+            .exact_layers(4)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(decoded, expected);
     }
     #[test]
     fn component_product_is_closed_even_when_generators_are_coupled() {

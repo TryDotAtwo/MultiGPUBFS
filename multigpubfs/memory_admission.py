@@ -206,6 +206,15 @@ def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
     return planes + flat <= budget and flat - grouped >= 1 << 20
 
 
+def _native_xor_orbit(graph, capabilities):
+    orbit = graph.xor_orbit()
+    if (orbit is not None and capabilities.get("bitmap_dense_xor_constant_orbits_v1") is not True
+            and any(component.radix == 1 and len(component.positions) > 1
+                    for component in orbit.coordinates.components)):
+        return None
+    return orbit
+
+
 def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
                     certified_only=False, save_all_states=False, diagnostics=None):
     """Screen mandatory storage for ranked Dense before native admission."""
@@ -252,7 +261,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             and env.get("MGBFS_DENSE_XOR_SPAN") != "0"
             and (graph.state_elements <= 24 or capabilities.get("bitmap_dense_xor_wide_states_v1") is True)
             and permutation_state_bytes(graph) == 1):
-        orbit = graph.xor_orbit()
+        orbit = _native_xor_orbit(graph, capabilities)
         if orbit is not None and orbit.domain < domain:
             compressed = bitmap_bytes_by_rank(orbit.domain, len(budgets))
             if 3 * max(compressed) <= min(budgets):
@@ -322,7 +331,7 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
             or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") != "auto"
             or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "1"):
         return None
-    orbit = graph.xor_orbit()
+    orbit = _native_xor_orbit(graph, capabilities)
     if orbit is None:
         from .permutation_coordinates import PermutationCoordinates
 
@@ -442,9 +451,8 @@ def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, n
 
 
 def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
-    orbit = graph.xor_orbit()
-    if orbit is None or any(len(c.positions) != 1 and (len(c.positions) != 2 or c.radix != 2)
-                            for c in orbit.coordinates.components):
+    orbit = _native_xor_orbit(graph, capabilities)
+    if orbit is None:
         return False
     slices = world
     exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
@@ -711,7 +719,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             and product.domain % world == 0
             and capabilities.get("bitmap_dense_mixed_pull_v1") is True
             and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
-            and graph.xor_orbit() is None
+            and _native_xor_orbit(graph, capabilities) is None
             and _mixed_pull_workspace_fits(graph, product.domain, world, capabilities, env)):
         push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
         hybrid = replace(push, workers=replace(push.workers, xor_pull="mixed-auto"))
