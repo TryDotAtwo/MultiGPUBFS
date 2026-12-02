@@ -1,4 +1,6 @@
 #include <cuda_runtime.h>
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -14,7 +16,9 @@ constexpr uint32_t words_per_tile = mgbfs_dense_words_per_tile;
 constexpr uint32_t bits_per_tile = mgbfs_dense_bits_per_tile;
 constexpr uint32_t block_size = 256;
 constexpr uint32_t wide_group_tiles = 128;
+constexpr uint32_t small_active_tiles = 128;
 constexpr uint32_t wide_scan_chunk = 1u << 20;
+static_assert(block_size % words_per_tile == 0);
 static_assert((wide_group_tiles - 1) * bits_per_tile <= UINT16_MAX);
 
 uint64_t tiles_for(uint64_t bits) {
@@ -54,6 +58,38 @@ __global__ void count_tiles(const uint64_t* bits, uint64_t owner_len, const uint
          index += uint64_t(blockDim.x) * gridDim.x) {
         const uint64_t tile = active_tiles ? active_tiles[index] : index;
         prefix[index + 1] = tile_population(bits, tile, owner_len);
+    }
+}
+
+__global__ void prefix_single_active_tile(const uint64_t* bits, uint64_t owner_len,
+                                           const uint32_t* active_tile, uint32_t* sorted_tile,
+                                           uint64_t* prefix) {
+    const uint32_t tile = *active_tile;
+    *sorted_tile = tile;
+    prefix[0] = 0;
+    prefix[1] = tile_population(bits, tile, owner_len);
+}
+
+__global__ void prefix_small_active_tiles(const uint64_t* bits, uint64_t owner_len,
+                                           const uint32_t* active_tiles, uint32_t* sorted_tiles,
+                                           uint32_t count, uint64_t* prefix) {
+    using Sort = cub::BlockRadixSort<uint32_t, small_active_tiles, 1>;
+    using Scan = cub::BlockScan<uint32_t, small_active_tiles>;
+    __shared__ union {
+        Sort::TempStorage sort;
+        Scan::TempStorage scan;
+    } temporary;
+    const uint32_t lane = threadIdx.x;
+    uint32_t key[1] = {lane < count ? active_tiles[lane] : UINT32_MAX};
+    Sort(temporary.sort).Sort(key);
+    __syncthreads();
+    uint32_t sum;
+    const uint32_t population = lane < count ? tile_population(bits, key[0], owner_len) : 0;
+    Scan(temporary.scan).InclusiveSum(population, sum);
+    if (lane == 0) prefix[0] = 0;
+    if (lane < count) {
+        sorted_tiles[lane] = key[0];
+        prefix[lane + 1] = sum;
     }
 }
 
@@ -117,19 +153,45 @@ __global__ void mark_seed(uint64_t* bits, uint64_t local) {
     mgbfs_dense_mark(bits, mgbfs_dense_active_banks, local);
 }
 
+// Migration copies bitmap words into a newly initialized bank. Rebuild its
+// bounded metadata without changing any state bits or copying device pointers.
+__global__ void rebuild_active(uint64_t* bits, uint64_t owner_len, uint64_t words) {
+    constexpr uint32_t warp_lanes = 32;
+    constexpr uint32_t tile_mask = (1u << words_per_tile) - 1;
+    static_assert(block_size % warp_lanes == 0 && warp_lanes % words_per_tile == 0);
+    const uint32_t lane = threadIdx.x % warp_lanes;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    auto* active = mgbfs_dense_active(bits);
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> count(active->count);
+    for (uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x - lane;
+         first < words; first += stride) {
+        const bool full = lane == 0 && count.load(cuda::memory_order_relaxed) >= active->capacity;
+        if (__shfl_sync(UINT32_MAX, int(full), 0)) return;
+        const uint64_t word = first + lane;
+        const uint32_t occupied = __ballot_sync(UINT32_MAX, bitmap_word(bits, word, owner_len) != 0);
+        if (lane % words_per_tile == 0 && (occupied & (tile_mask << lane))) {
+            mgbfs_dense_register_tile(active, word / words_per_tile);
+        }
+    }
+}
+
 __global__ void clear_active(uint64_t* bits, uint64_t words, uint64_t occupied_words) {
     const auto* active = mgbfs_dense_active(bits);
     const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     if (active->count < active->capacity) {
-        for (uint64_t slot = thread; slot < active->count; slot += stride) {
+        // Eight neighboring lanes retire the eight consecutive words of a
+        // tile. Each tile appears at most once before overflow.
+        const uint64_t lane = thread % words_per_tile;
+        for (uint64_t slot = thread / words_per_tile; slot < active->count;
+             slot += stride / words_per_tile) {
             const uint32_t tile = active->tiles[slot];
-            const uint64_t start = uint64_t(tile) * words_per_tile;
-            #pragma unroll
-            for (uint32_t word = 0; word < words_per_tile; ++word)
-                if (start + word < words) bits[start + word] = 0;
-            auto* occupied = reinterpret_cast<unsigned long long*>(active->occupied);
-            atomicAnd(occupied + tile / 64, ~(1ull << (tile % 64)));
+            const uint64_t word = uint64_t(tile) * words_per_tile + lane;
+            if (word < words) bits[word] = 0;
+            if (lane == 0) {
+                auto* occupied = reinterpret_cast<unsigned long long*>(active->occupied);
+                atomicAnd(occupied + tile / 64, ~(1ull << (tile % 64)));
+            }
         }
     } else {
         // Registration stops at the cap. The frontier remains authoritative,
@@ -288,7 +350,9 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
             rank -= choices;
         }
         if (symbol == domain.distinct) return false;
-        output.write(positions ? positions[position] : position, domain.symbols[symbol]);
+        const uint32_t column = positions ? positions[position] :
+            mgbfs_suffix_coordinate(position, domain.elements, suffix);
+        output.write(column, domain.symbols[symbol]);
     }
     return rank == 0;
 }
@@ -296,6 +360,15 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
 template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
+    if (domain.distinct & bitmap_xor_span_flag) {
+        if (!domain.counts || domain.counts[4] >= 64) return false;
+        uint64_t expanded = bitmap_span_word(domain.counts);
+        for (uint32_t i = 0; i < domain.counts[4]; ++i)
+            if (rank & (1ull << i)) expanded ^= bitmap_span_word(domain.counts + 5 + i * 2);
+        domain = bitmap_span_product(domain);
+        rank = expanded;
+        if (rank >= domain.total) return false;
+    }
     if (domain.distinct == 13 && domain.elements == 13 && domain.total == factorial(13)) {
         unrank_13<0>(rank, (1u << 13) - 1, domain.symbols, output);
         return true;
@@ -398,10 +471,10 @@ __global__ void materialize(const uint64_t* bits, uint64_t owner_len, const uint
 
 }  // namespace
 
-extern "C" int mgbfs_dense_bitmap_prefix_scratch_v1(uint64_t owner_len, size_t* prefix_bytes, size_t* scratch_bytes) {
+static int prefix_scratch(uint64_t owner_len, size_t* prefix_bytes, size_t* scratch_bytes, bool grouped) {
     const uint64_t tiles = tiles_for(owner_len);
     if (!prefix_bytes || !scratch_bytes) return int(cudaErrorInvalidValue);
-    const bool wide = uses_wide_prefix(tiles);
+    const bool wide = grouped || uses_wide_prefix(tiles);
     const uint64_t groups = wide ? groups_for(tiles) : tiles;
     if (groups + 1 > SIZE_MAX / sizeof(uint64_t)) return int(cudaErrorInvalidValue);
     *prefix_bytes = size_t(groups + 1) * sizeof(uint64_t);
@@ -416,14 +489,24 @@ extern "C" int mgbfs_dense_bitmap_prefix_scratch_v1(uint64_t owner_len, size_t* 
                                            static_cast<uint64_t*>(nullptr), scan_items));
 }
 
-extern "C" int mgbfs_dense_bitmap_prefix_v1(const uint64_t* bits, uint64_t owner_len, uint64_t* prefix,
-                                            void* scratch, size_t scratch_bytes, void* stream) {
+extern "C" int mgbfs_dense_bitmap_prefix_scratch_v1(uint64_t owner_len, size_t* prefix_bytes,
+                                                    size_t* scratch_bytes) {
+    return prefix_scratch(owner_len, prefix_bytes, scratch_bytes, false);
+}
+
+extern "C" int mgbfs_dense_bitmap_grouped_prefix_scratch_v1(uint64_t owner_len, size_t* prefix_bytes,
+                                                            size_t* scratch_bytes) {
+    return prefix_scratch(owner_len, prefix_bytes, scratch_bytes, true);
+}
+
+static int build_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t* prefix,
+                        void* scratch, size_t scratch_bytes, void* stream, bool grouped) {
     const uint64_t tiles = tiles_for(owner_len);
     if (!prefix || (tiles && (!bits || !scratch))) return int(cudaErrorInvalidValue);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const cudaError_t initialized = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
     if (initialized != cudaSuccess || !tiles) return int(initialized);
-    if (uses_wide_prefix(tiles))
+    if (grouped || uses_wide_prefix(tiles))
         return int(build_wide_prefix(bits, owner_len, tiles, prefix, scratch, scratch_bytes, cuda_stream));
     count_tiles<<<blocks_for(tiles), block_size, 0, cuda_stream>>>(bits, owner_len, nullptr, tiles, prefix);
     const cudaError_t counted = cudaGetLastError();
@@ -431,15 +514,27 @@ extern "C" int mgbfs_dense_bitmap_prefix_v1(const uint64_t* bits, uint64_t owner
     return int(cub::DeviceScan::InclusiveSum(scratch, scratch_bytes, prefix + 1, prefix + 1, int(tiles), cuda_stream));
 }
 
+extern "C" int mgbfs_dense_bitmap_prefix_v1(const uint64_t* bits, uint64_t owner_len, uint64_t* prefix,
+                                            void* scratch, size_t scratch_bytes, void* stream) {
+    return build_prefix(bits, owner_len, prefix, scratch, scratch_bytes, stream, false);
+}
+
+extern "C" int mgbfs_dense_bitmap_grouped_prefix_v1(const uint64_t* bits, uint64_t owner_len,
+                                                    uint64_t* prefix, void* scratch,
+                                                    size_t scratch_bytes, void* stream) {
+    return build_prefix(bits, owner_len, prefix, scratch, scratch_bytes, stream, true);
+}
+
 // The materializer in this translation unit decodes exact rank-interval tags.
 extern "C" int mgbfs_dense_bitmap_rank_interval_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_multiset_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_wide_index_abi_v1() { return 1; }
 
 static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
                               const uint32_t* active_tiles, uint64_t tiles, uint64_t start,
                               uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
                               uint32_t page, uint64_t boundary, uint32_t state_bytes,
-                              void* soa, uint32_t* error, void* stream) {
+                              void* soa, uint32_t* error, void* stream, bool grouped = false) {
     if (!rows) return 0;
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
         || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64 || domain.total <= owner
@@ -452,7 +547,10 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
     } else if (mgbfs_bitmap_has_rank_interval(page)) {
         if (boundary || domain.elements < 2 || domain.elements > 16 ||
-            domain.elements != domain.distinct || (page & mgbfs_bitmap_suffix_mask) > domain.elements ||
+            !domain.distinct || domain.distinct > domain.elements ||
+            (page & mgbfs_bitmap_suffix_mask) > domain.elements ||
+            domain.total > mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
+        if (domain.distinct == domain.elements &&
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
     } else if ((!page && boundary) || (page && ((page & (page - 1)) || page > (1u << 20)
                || boundary != domain.total - domain.total % (uint64_t(page) * world)))) {
@@ -460,7 +558,7 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     }
     const uint32_t blocks = blocks_for(rows);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-    const bool wide = !active_tiles && uses_wide_prefix(tiles);
+    const bool wide = !active_tiles && (grouped || uses_wide_prefix(tiles));
     if (state_bytes == 0 && domain.elements <= 16) {
         materialize<0><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
     } else if (state_bytes == 1) {
@@ -482,12 +580,26 @@ extern "C" int mgbfs_dense_bitmap_materialize_v1(const uint64_t* bits, uint64_t 
                              world, owner, page, boundary, state_bytes, soa, error, stream);
 }
 
+extern "C" int mgbfs_dense_bitmap_grouped_materialize_v1(
+    const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, uint64_t start,
+    uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
+    uint32_t page, uint64_t boundary, uint32_t state_bytes, void* soa, uint32_t* error, void* stream) {
+    return launch_materialize(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                              domain, world, owner, page, boundary, state_bytes, soa, error, stream, true);
+}
+
 extern "C" int mgbfs_dense_bitmap_active_scratch_v2(uint32_t capacity, size_t* header, size_t* scratch) {
     if (!header || !scratch || capacity < 2 || capacity > INT_MAX) return int(cudaErrorInvalidValue);
     *header = sizeof(MgbfsDenseActive);
     *scratch = 0;
-    return int(cub::DeviceRadixSort::SortKeys(nullptr, *scratch, static_cast<const uint32_t*>(nullptr),
-                                             static_cast<uint32_t*>(nullptr), int(capacity)));
+    auto status = cub::DeviceRadixSort::SortKeys(nullptr, *scratch, static_cast<const uint32_t*>(nullptr),
+                                                static_cast<uint32_t*>(nullptr), int(capacity));
+    if (status != cudaSuccess) return int(status);
+    size_t scan = 0;
+    status = cub::DeviceScan::InclusiveSum(nullptr, scan, static_cast<const uint64_t*>(nullptr),
+                                           static_cast<uint64_t*>(nullptr), int(capacity));
+    if (status == cudaSuccess && scan > *scratch) *scratch = scan;
+    return int(status);
 }
 
 extern "C" int mgbfs_dense_bitmap_active_init_v2(uint64_t* bits, uint64_t* occupied, uint32_t* tiles,
@@ -503,14 +615,24 @@ extern "C" int mgbfs_dense_bitmap_active_seed_v2(uint64_t* bits, uint64_t local,
     return int(cudaGetLastError());
 }
 
+extern "C" int mgbfs_dense_bitmap_active_rebuild_v1(uint64_t* bits, uint64_t owner_len, void* stream) {
+    if (!bits || !owner_len || tiles_for(owner_len) > uint64_t(UINT32_MAX) + 1) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint64_t words = owner_len / 64 + (owner_len % 64 != 0);
+    rebuild_active<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        bits, owner_len, words);
+    return int(cudaGetLastError());
+}
+
 extern "C" int mgbfs_dense_bitmap_active_clear_v2(uint64_t* bits, uint64_t owner_len,
-                                                 uint32_t capacity, void* stream) {
-    if (!bits || !owner_len || !capacity) return int(cudaErrorInvalidValue);
+                                                 uint32_t launch_items, void* stream) {
+    if (!bits || !owner_len || !launch_items) return int(cudaErrorInvalidValue);
     const uint64_t tile_count = tiles_for(owner_len);
     const uint64_t words = owner_len / 64 + (owner_len % 64 != 0);
     const uint64_t occupied_words = tile_count / 64 + (tile_count % 64 != 0);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
-    clear_active<<<blocks_for(capacity), block_size, 0, cuda_stream>>>(bits, words, occupied_words);
+    clear_active<<<blocks_for(launch_items), block_size, 0, cuda_stream>>>(bits, words, occupied_words);
     const auto cleared = cudaGetLastError();
     if (cleared != cudaSuccess) return int(cleared);
     // The count is the first field in the aligned device header.
@@ -524,6 +646,15 @@ extern "C" int mgbfs_dense_bitmap_active_prefix_v2(const uint64_t* bits, uint64_
     if (!bits || !active_tiles || !sorted_tiles || !count || count > INT_MAX ||
         !prefix || !scratch || count > tiles_for(owner_len)) return int(cudaErrorInvalidValue);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (count == 1) {
+        prefix_single_active_tile<<<1, 1, 0, cuda_stream>>>(bits, owner_len, active_tiles, sorted_tiles, prefix);
+        return int(cudaGetLastError());
+    }
+    if (count <= small_active_tiles) {
+        prefix_small_active_tiles<<<1, small_active_tiles, 0, cuda_stream>>>(
+            bits, owner_len, active_tiles, sorted_tiles, count, prefix);
+        return int(cudaGetLastError());
+    }
     size_t sort_bytes = scratch_bytes;
     auto status = cub::DeviceRadixSort::SortKeys(scratch, sort_bytes, active_tiles, sorted_tiles,
                                                  int(count), 0, 32, cuda_stream);
@@ -549,11 +680,11 @@ extern "C" int mgbfs_dense_bitmap_active_materialize_v2(
 
 static int launch_locals(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
                          const uint32_t* active_tiles, uint64_t count, uint64_t start, uint32_t rows,
-                         uint64_t* locals, uint32_t* error, void* stream) {
+                         uint64_t* locals, uint32_t* error, void* stream, bool grouped = false) {
     if (!rows) return 0;
     if (!bits || !prefix || !locals || !error || !count || count > tiles_for(owner_len) ||
         start > UINT64_MAX - (rows - 1)) return int(cudaErrorInvalidValue);
-    const bool wide = !active_tiles && uses_wide_prefix(count);
+    const bool wide = !active_tiles && (grouped || uses_wide_prefix(count));
     materialize_locals<<<blocks_for(rows), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
         bits, owner_len, prefix, active_tiles, count, start, rows, wide, locals, error);
     return int(cudaGetLastError());
@@ -566,9 +697,142 @@ extern "C" int mgbfs_dense_bitmap_select_local_v1(
                          locals, error, stream);
 }
 
+extern "C" int mgbfs_dense_bitmap_grouped_select_local_v1(
+    const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, uint64_t start, uint32_t rows,
+    uint64_t* locals, uint32_t* error, void* stream) {
+    return launch_locals(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                         locals, error, stream, true);
+}
+
 extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
     const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix, const uint32_t* active_tiles,
     uint32_t count, uint64_t start, uint32_t rows, uint64_t* locals, uint32_t* error, void* stream) {
     if (!active_tiles) return int(cudaErrorInvalidValue);
     return launch_locals(bits, owner_len, prefix, active_tiles, count, start, rows, locals, error, stream);
+}
+
+
+extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
+
+namespace {
+
+// Permute bit i to i XOR offset while leaving the word address unchanged.
+__device__ uint64_t xor_word_permute(uint64_t word, uint32_t offset) {
+    constexpr uint64_t low[] = {
+        0x5555555555555555ull, 0x3333333333333333ull, 0x0f0f0f0f0f0f0f0full,
+        0x00ff00ff00ff00ffull, 0x0000ffff0000ffffull, 0x00000000ffffffffull,
+    };
+    #pragma unroll
+    for (uint32_t bit = 0; bit < 6; ++bit) {
+        const uint32_t shift = 1u << bit;
+        if (offset & shift) word = ((word & low[bit]) << shift) | ((word >> shift) & low[bit]);
+    }
+    return word;
+}
+
+__global__ void xor_pull_words(const uint64_t* const* current, uint64_t* visited, uint64_t* next,
+                               const uint64_t* masks, uint32_t moves, uint64_t local_rows,
+                               uint32_t partitions, uint32_t owner, uint32_t next_banks,
+                               unsigned long long* accepted) {
+    using Count = cub::BlockReduce<unsigned long long, block_size>;
+    __shared__ Count::TempStorage scratch;
+    const uint64_t words = local_rows / 64 + (local_rows < 64);
+    const uint64_t valid = local_rows < 64 ? (1ull << local_rows) - 1 : UINT64_MAX;
+    unsigned long long count = 0;
+    for (uint64_t word = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         word < words; word += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t unseen = ~visited[word] & valid;
+        uint64_t found = 0;
+        for (uint32_t move = 0; move < moves && found != unseen; ++move) {
+            const uint64_t delta = masks[move] / partitions;
+            const uint32_t peer = owner ^ (masks[move] & (partitions - 1));
+            found |= xor_word_permute(current[peer][word ^ (delta / 64)], delta % 64) & unseen;
+        }
+        if (found && next_banks == mgbfs_dense_active_banks) {
+            mgbfs_dense_mark(next, next_banks, word * 64 + __ffsll(found) - 1);
+        }
+        next[word] = found;
+        visited[word] |= found;
+        count += __popcll(found);
+    }
+    const auto total = Count(scratch).Sum(count);
+    if (threadIdx.x == 0 && total) atomicAdd(accepted, total);
+}
+
+__global__ void mixed_pull_words(const uint64_t* const* current, uint64_t* visited, uint64_t* next,
+                                 const uint64_t* inverse_program, uint32_t moves, uint64_t local_rows,
+                                 uint32_t partitions, uint32_t owner, uint32_t next_banks,
+                                 unsigned long long* accepted) {
+    using Count = cub::BlockReduce<unsigned long long, block_size>;
+    __shared__ Count::TempStorage scratch;
+    const uint64_t words = local_rows / 64 + (local_rows % 64 != 0);
+    unsigned long long count = 0;
+    for (uint64_t word = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         word < words; word += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t first = word * 64;
+        const uint64_t remaining = local_rows - first;
+        const uint64_t valid = remaining < 64 ? (1ull << remaining) - 1 : UINT64_MAX;
+        const uint64_t previous = visited[word];
+        uint64_t found = 0;
+        for (uint64_t unseen = ~previous & valid; unseen; unseen &= unseen - 1) {
+            const uint32_t bit = __ffsll(unseen) - 1;
+            const uint64_t target = (first + bit) * partitions + owner;
+            for (uint32_t move = 0; move < moves; ++move) {
+                const uint64_t source = bitmap_mixed_rank_move(inverse_program, move, target);
+                const uint64_t local = source / partitions;
+                if ((current[source % partitions][local / 64] >> (local % 64)) & 1ull) {
+                    found |= 1ull << bit;
+                    break;
+                }
+            }
+        }
+        if (found && next_banks == mgbfs_dense_active_banks) {
+            mgbfs_dense_mark(next, next_banks, first + __ffsll(found) - 1);
+        }
+        next[word] = found;
+        visited[word] = previous | found;
+        count += __popcll(found);
+    }
+    const auto total = Count(scratch).Sum(count);
+    if (threadIdx.x == 0 && total) atomicAdd(accepted, total);
+}
+
+}
+
+// The device table lists immutable, readable frontier planes by logical owner.
+// The compiled masks are certified below local_rows * partitions. Visited and
+// next are disjoint owner-local writable planes. Next's active index, when
+// supplied, must start empty, as must the accepted count.
+extern "C" int mgbfs_dense_bitmap_xor_pull_v1(
+    const uint64_t* const* current, uint64_t* visited, uint64_t* next, const uint64_t* masks,
+    uint32_t moves, uint64_t local_rows, uint32_t partitions, uint32_t owner,
+    uint32_t next_banks, unsigned long long* accepted, void* stream) {
+    if (!current || !visited || !next || !masks || !accepted || !moves
+        || !local_rows || (local_rows & (local_rows - 1))
+        || !partitions || (partitions & (partitions - 1)) || owner >= partitions
+        || local_rows > UINT64_MAX / partitions || !mgbfs_dense_banks(next_banks)) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint64_t words = local_rows / 64 + (local_rows < 64);
+    xor_pull_words<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        current, visited, next, masks, moves, local_rows, partitions, owner, next_banks, accepted);
+    return int(cudaGetLastError());
+}
+
+// Each compiled inverse maps the destination back along one original action.
+// Current planes use equal cyclic owner strides and are immutable for the layer.
+extern "C" int mgbfs_dense_bitmap_mixed_pull_v1(
+    const uint64_t* const* current, uint64_t* visited, uint64_t* next, const uint64_t* inverse_program,
+    uint32_t moves, uint64_t local_rows, uint32_t partitions, uint32_t owner,
+    uint32_t next_banks, unsigned long long* accepted, void* stream) {
+    if (!current || !visited || !next || !inverse_program || !accepted || !moves
+        || !local_rows || !partitions || owner >= partitions
+        || local_rows > UINT64_MAX / partitions || !mgbfs_dense_banks(next_banks)) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint64_t words = local_rows / 64 + (local_rows % 64 != 0);
+    mixed_pull_words<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        current, visited, next, inverse_program, moves, local_rows, partitions, owner, next_banks,
+        accepted);
+    return int(cudaGetLastError());
 }

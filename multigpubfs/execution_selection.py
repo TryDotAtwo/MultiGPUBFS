@@ -1,6 +1,5 @@
 """Select exact traversal candidates with one bounded, comparable pilot."""
 
-from itertools import islice
 from math import isfinite
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -8,6 +7,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ._topspin import FrontierUnavailable
+from .memory_admission import COLD_HISTORY_ARM, LOOP_FREE_HASH_ARM
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
 
@@ -15,19 +15,54 @@ from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, pr
 _CPU_EDGE_LIMIT = 12_000
 _CPU_RAM_BYTES = 4 << 20
 _CPU_SECONDS = 0.18
-_PILOT_DEPTH = 23
+AUTO_SELECTION_SECONDS = 110
+_PILOT_DEPTH = 64
+_FINAL_PILOT_COUNT = 3
+_DENSE_PULL_CONTROLS = {
+    "ranked_dense_xor_pull": ("ranked_dense_xor_push", "xor"),
+    "ranked_dense_mixed_pull": ("ranked_dense_mixed_push", "mixed-radix"),
+}
+_MATCHED_CONTROLS = (
+    ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
+    ("hash_generation_adaptive", "hash_generation_control"),
+    ("ranked_dense_product_prefilter", "ranked_dense_product"),
+    ("ranked_dense_grouped", "ranked_dense"),
+)
+_SEGMENTED_EXCHANGE_ARMS = {
+    "segmented_exchange_compact": "compact",
+    "segmented_exchange_exact": "exact",
+    "hash_generation_control": "compact",
+    "hash_generator_reduced_compact": "compact",
+    "hash_generator_reduced_exact": "exact",
+}
+_REDUCED_GENERATOR_ARMS = frozenset({
+    "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
+})
 _MIN_WORK = 4096
 _PHYSICAL_BASELINE_TOLERANCE = 64 << 20
 _FULL_REASONS = {"FRONTIER_EXHAUSTED", "GRAPH_EXHAUSTED"}
 _PREFIX_REASONS = {"LAYER_CAPACITY_LIMIT", "PROFILE_LAYER_LIMIT"}
 _TIME_REASONS = {"TIME_LIMIT", "DEADLINE"}
+_PILOT_TIMEOUTS = _TIME_REASONS | {"PILOT_DEADLINE", "ProfileBudgetExpired", "TimeoutExpired"}
 EXECUTION_MEMORY_REFUSALS = frozenset({
     "GENERIC_DISTRIBUTED_HEADROOM", "GENERIC_DISTRIBUTED_NO_CAPACITY",
     "GENERIC_DISTRIBUTED_EMPTY_BOUND", "GENERIC_VRAM_CAPACITY", "REQUESTED_CAPACITY_EXCEEDS_ADMISSION",
     "DENSE_BITMAP_NO_VRAM", "DENSE_BITMAP_PARENT_NO_VRAM", "SORTED_ADMISSION_HEADROOM",
     "SORTED_ADMISSION_NO_CAPACITY", "SORTED_EMPTY_BOUND", "SORTED_OWNER_ADMISSION_NO_CAPACITY",
     "REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION", "SEGMENTED_ADMISSION_HEADROOM", "SEGMENTED_NO_CAPACITY",
+    "SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED", "BITMAP_DOMAIN_NO_VRAM",
 })
+
+
+def _dense_pull_control(candidate, candidates):
+    control, _ = _DENSE_PULL_CONTROLS[candidate]
+    return control if control in candidates else "ranked_dense_product"
+
+
+def automatic_selection_seconds(max_seconds):
+    if max_seconds in (None, 0):
+        return AUTO_SELECTION_SECONDS
+    return min(AUTO_SELECTION_SECONDS, max_seconds / 3)
 
 
 def _cpu_prefix(graph, deadline):
@@ -40,6 +75,21 @@ def _cpu_prefix(graph, deadline):
     width = graph.state_elements
     if width > 256:
         return receipt("WIDTH_LIMIT")
+    # A certified formula supplies exact reference layers even when the
+    # graph is too large for the startup oracle to enumerate.
+    if (graph.generator_count * width <= _CPU_EDGE_LIMIT
+            and monotonic() < deadline):
+        plan = graph.xor_orbit()
+        if plan is not None and plan.has_analytic_distance:
+            return {"layer_sizes": list(plan.layer_sizes()), "checked_edges": 0,
+                    "stop": "EXHAUSTED", "method": "CERTIFIED_XOR_WEIGHT"}
+        if monotonic() < deadline and plan is None:
+            from .workload_geometry import transposition_geometry
+
+            geometry = transposition_geometry(graph, include_layers=True)
+            if geometry is not None and "layer_sizes" in geometry:
+                return {"layer_sizes": list(geometry["layer_sizes"]), "checked_edges": 0,
+                        "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
     state_limit = _CPU_RAM_BYTES // (128 + 40 * width)
     start = tuple(graph.start)
     seen = {start}
@@ -114,13 +164,99 @@ def _compatible_memory(row, reference):
                for current, previous in zip(baseline, reference_baseline))
 
 
-def _choose_measured(preset, reports, evidence):
+def _heavy_prefix_window(sizes):
+    # Commit i -> i+1 expands frontier i. A prefix may already be past its
+    # maximum width, so select work around the peak using source layers.
+    if len(sizes) < 5:
+        return None
+    sources = sizes[:-1]
+    peak = max(range(len(sources)), key=sources.__getitem__)
+    target = max(_MIN_WORK, (sum(sources) + 1) // 2)
+    first = work = 0
+    best = None
+    for last, count in enumerate(sources, start=1):
+        work += count
+        if last <= peak:
+            continue
+        while first < peak and last - first > 2 and work - sources[first] >= target:
+            work -= sources[first]
+            first += 1
+        if last - first >= 2 and work >= target:
+            window = (last - first, -work, first, last)
+            if best is None or window < best:
+                best = window
+    return None if best is None else best[2:]
+
+
+def _loop_counts_between(row, first, last):
+    boundary = row["scope"], row["last_depth"]
+    if (first == 0 and last == boundary[1] + int(boundary[0] == "FULL_BFS")
+            and row.get("loop_route_counter_boundary") == boundary):
+        return row.get("loop_route_candidate_counts")
+    checkpoints = row.get("loop_route_committed_counts_by_rank")
+    if checkpoints and last < len(checkpoints[0]):
+        return [counts[last] - counts[first] for counts in checkpoints]
+    return None
+
+
+def _choose_measured(preset, reports, evidence, stamps=None):
     base, *alternatives = reports
+    # Both history policies can add substantial work or allocations after
+    # a short probe. Only complete traversals establish their performance.
+    full_history_arms = {"hash_full_history", COLD_HISTORY_ARM}
+    if base["candidate"] == COLD_HISTORY_ARM and base["scope"] != "FULL_BFS":
+        return base["candidate"], evidence
     compatible = [row for row in alternatives if row["scope"] == base["scope"]
-                  and row["last_depth"] == base["last_depth"]]
+                  and row["last_depth"] == base["last_depth"]
+                  and (row["candidate"] not in full_history_arms or row["scope"] == "FULL_BFS")]
     if not compatible:
         return base["candidate"], evidence
     comparable = [base, *compatible]
+
+    loop_free = next((row for row in compatible if row["candidate"] == LOOP_FREE_HASH_ARM), None)
+    if loop_free is not None:
+        end = base["last_depth"] + int(base["scope"] == "FULL_BFS")
+        matched = (
+            base.get("loop_route") == "all-generators"
+            and _matched_rank_geometry(loop_free, base)
+            and base.get("admitted_batches") is not None
+            and loop_free.get("admitted_batches") == base["admitted_batches"]
+            and all(_loop_counts_between(row, 0, end) is not None for row in (base, loop_free))
+        )
+        if not matched:
+            evidence["loop_route_comparison"] = "MATCHED_COUNTERS_UNAVAILABLE"
+            comparable.remove(loop_free)
+            loop_free = None
+
+    grouped = next((row for row in comparable if row["candidate"] == "ranked_dense_grouped"), None)
+    if grouped is not None:
+        control = next((row for row in comparable if row["candidate"] == "ranked_dense"), None)
+        grouped_index = grouped["dense_prefix_index_by_rank"]
+        control_index = control.get("dense_prefix_index_by_rank") if control is not None else None
+        if not control_index or any(index["prefix_layout"] != "flat" for index in control_index):
+            evidence["dense_prefix_comparison"] = "FLAT_CONTROL_UNAVAILABLE"
+        elif (not _matched_rank_geometry(grouped, control)
+              or grouped.get("admitted_batches") is None
+              or grouped["admitted_batches"] != control.get("admitted_batches")
+              or [index["capacity_tiles"] for index in grouped_index]
+              != [index["capacity_tiles"] for index in control_index]):
+            evidence["dense_prefix_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+        elif preset == "balanced" and (
+            any(row.get("dense_prefix_scope_unverified") for row in (grouped, control))
+            or not any(index["sequential_layers"] for index in grouped_index)
+            or not any(index["sequential_layers"] for index in control_index)
+        ):
+            evidence["dense_prefix_comparison"] = "SEQUENTIAL_SCAN_NOT_VERIFIED_IN_PREFIX"
+        else:
+            evidence["dense_prefix_comparison"] = {
+                "flat_index_by_rank": control_index, "grouped_index_by_rank": grouped_index,
+                "sequential_scan_required": preset == "balanced",
+            }
+        if isinstance(evidence["dense_prefix_comparison"], str):
+            if grouped is base:
+                return base["candidate"], evidence
+            comparable.remove(grouped)
+            grouped = None
 
     # Use identical timing boundaries across arms. Some engines only expose the
     # native expansion time for the entire capped run.
@@ -130,9 +266,163 @@ def _choose_measured(preset, reports, evidence):
         base["native_seconds"] is None or stamp_arms >= native_arms
     )
     timing = "commit_seconds" if use_stamp else "native_seconds"
+    # Native sequential counters cover the entire completed run. They cannot
+    # establish whether a grouped scan ran within a narrower heavy window.
+    if preset == "balanced" and base["scope"] == "MATCHED_PREFIX" and grouped is None:
+        window = _heavy_prefix_window(base["layer_sizes"])
+        if stamps and window is not None:
+            first, last = window
+            # A migration begins after its layer is committed. Comparing only
+            # the heavy window could credit the new ownership after skipping
+            # the cost of the transfer that produced it.
+            if any(0 <= row.get("dense_owner_migrated_at", -1) < first for row in comparable):
+                evidence["heavy_window_excluded"] = "DENSE_OWNER_MIGRATION_BEFORE_WINDOW"
+                window = None
+            elif any(0 <= row.get("generation_first_delegated_depth", -1) < first for row in comparable):
+                evidence["heavy_window_excluded"] = "FIRST_GENERATION_DELEGATION_BEFORE_WINDOW"
+                window = None
+            elif any("rank_prefilter_first_policy_depth" in row for row in comparable):
+                # The samples used to choose the runtime policy precede the
+                # first active wave. Charge them to the same prefix.
+                evidence["heavy_window_excluded"] = "SENDER_PREFILTER_PROBE_OUTSIDE_WINDOW"
+                window = None
+            elif any(row.get("dense_pull_layers_by_rank") and not first <= row.get("dense_first_pull_depth", -1) < last
+                     for row in comparable):
+                evidence["heavy_window_excluded"] = "PULL_NOT_VERIFIED_IN_HEAVY_WINDOW"
+                window = None
+            elif loop_free is not None and any(
+                _loop_counts_between(row, first, last) is None for row in (base, loop_free)
+            ):
+                evidence["heavy_window_excluded"] = "LOOP_ROUTE_COUNTERS_UNAVAILABLE_IN_WINDOW"
+                window = None
+        if stamps and window is not None:
+            first, last = window
+            durations = {}
+            for row in comparable:
+                timestamps = stamps.get(row["candidate"])
+                if timestamps and len(timestamps) > last:
+                    seconds = _seconds(timestamps[last] - timestamps[first])
+                    if seconds is not None:
+                        durations[row["candidate"]] = seconds
+            if len(durations) == len(comparable):
+                timing = "heavy_commit_seconds"
+                evidence["heavy_window_checkpoints"] = [first, last]
+                evidence["heavy_window_expanded_parents"] = sum(base["layer_sizes"][first:last])
+                for row in comparable:
+                    row[timing] = durations[row["candidate"]]
     if base[timing] is None:
         return base["candidate"], evidence
     comparable = [row for row in comparable if row[timing] is not None]
+    if loop_free is not None and loop_free in comparable:
+        end = base["last_depth"] + int(base["scope"] == "FULL_BFS")
+        first, last = evidence.get("heavy_window_checkpoints", (0, end))
+        control_counts = _loop_counts_between(base, first, last)
+        filtered_counts = _loop_counts_between(loop_free, first, last)
+        if sum(filtered_counts) < sum(control_counts):
+            evidence["loop_route_comparison"] = {
+                "control_candidates_by_rank": control_counts,
+                "filtered_candidates_by_rank": filtered_counts,
+                "expansion_checkpoints": [first, last],
+                "last_depth": base["last_depth"],
+            }
+        else:
+            evidence["loop_route_comparison"] = "NO_CANDIDATE_REDUCTION"
+            comparable.remove(loop_free)
+    prefilter = next((row for row in comparable if row["candidate"] == "ranked_dense_product_prefilter"), None)
+    if prefilter is not None:
+        control = next((row for row in comparable if row["candidate"] == "ranked_dense_product"), None)
+        end = prefilter["last_depth"] + int(prefilter["scope"] == "FULL_BFS")
+        exercised = prefilter.get("rank_prefilter_first_policy_depth", end) < end
+        matched = (_matched_rank_geometry(prefilter, control)
+                   and prefilter.get("admitted_batches") == control.get("admitted_batches"))
+        if not exercised:
+            evidence["rank_prefilter_comparison"] = "POLICY_NOT_EXERCISED_IN_PREFIX"
+        elif not matched:
+            evidence["rank_prefilter_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+        else:
+            evidence["rank_prefilter_comparison"] = {
+                "first_filtered_depth": prefilter["rank_prefilter_first_policy_depth"],
+                "timing_basis": timing, "adaptive_seconds": prefilter[timing], "control_seconds": control[timing],
+            }
+        if prefilter is not base and (not exercised or not matched or prefilter[timing] >= control[timing]):
+            comparable.remove(prefilter)
+    delegation = next((row for row in comparable if row["candidate"] == "hash_generation_adaptive"), None)
+    if delegation is not None:
+        last_source_end = delegation["last_depth"] + int(delegation["scope"] == "FULL_BFS")
+        first, last = evidence.get("heavy_window_checkpoints", (0, last_source_end))
+        depth = delegation.get("generation_first_delegated_depth")
+        control = next((row for row in comparable if row["candidate"] == "hash_generation_control"), None)
+        matched = _matched_rank_geometry(delegation, control)
+        exercised = depth is not None and first <= depth < last
+        if not exercised:
+            evidence["hash_generation_comparison"] = "DELEGATION_NOT_VERIFIED_IN_WINDOW"
+        elif control is None:
+            evidence["hash_generation_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+        elif not matched:
+            evidence["hash_generation_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+        else:
+            evidence["hash_generation_comparison"] = {
+                "first_delegated_depth": depth,
+                "timing_basis": timing,
+                "adaptive_seconds": delegation[timing],
+                "control_seconds": control[timing],
+            }
+        if (preset == "balanced" and delegation is not base
+                and (not exercised or not matched or delegation[timing] >= control[timing])):
+            comparable.remove(delegation)
+    adaptive = next((row for row in comparable if row["candidate"] == "ranked_dense_adaptive"), None)
+    if adaptive is not None:
+        control = next((row for row in comparable
+                        if row["candidate"] == "ranked_dense_adaptive_control"), None)
+        migration = adaptive.get("dense_owner_migrated_at")
+        matched = _matched_rank_geometry(adaptive, control)
+        last_source_end = adaptive["last_depth"] + int(adaptive["scope"] == "FULL_BFS")
+        first, last = evidence.get("heavy_window_checkpoints", (0, last_source_end))
+        exercised = migration is not None and first <= migration < last
+        if not exercised:
+            evidence["dense_owner_adaptation_comparison"] = "MIGRATION_NOT_EXERCISED"
+        elif control is None:
+            evidence["dense_owner_adaptation_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+        elif not matched:
+            evidence["dense_owner_adaptation_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+        else:
+            evidence["dense_owner_adaptation_comparison"] = {
+                "depth": migration,
+                "timing_basis": timing,
+                "adaptive_seconds": adaptive[timing],
+                "control_seconds": control[timing],
+            }
+        if (preset == "balanced" and adaptive is not base
+                and (not matched or not exercised
+                     or adaptive[timing] >= control[timing])):
+            comparable.remove(adaptive)
+    if preset == "balanced":
+        for candidate, (_, action) in _DENSE_PULL_CONTROLS.items():
+            pull = next((row for row in comparable if row["candidate"] == candidate), None)
+            if pull is None:
+                continue
+            control_name = _dense_pull_control(candidate, evidence["candidates"])
+            push = next((row for row in comparable if row["candidate"] == control_name), None)
+            pull_depth = pull.get("dense_first_pull_depth")
+            # Alignment can shorten the measured prefix after reading pilot receipts.
+            if pull_depth is None:
+                pull_executed = not pull.get("pull_tail_trimmed")
+            else:
+                pull_executed = pull_depth < pull["last_depth"] + int(pull["scope"] == "FULL_BFS")
+            matched = push is not None and (action == "xor" or (
+                _matched_rank_geometry(pull, push)
+                and pull.get("admitted_batches") == push.get("admitted_batches")
+            ))
+            if not pull_executed or not matched or pull[timing] >= push[timing]:
+                key = "xor_pull_comparison" if action == "xor" else "mixed_pull_comparison"
+                evidence[key] = (
+                    "PULL_NOT_EXERCISED_IN_PREFIX" if not pull_executed else
+                    "MATCHED_PUSH_UNAVAILABLE" if push is None else
+                    "CONTROL_GEOMETRY_UNVERIFIED" if not matched else "MATCHED_PUSH_FASTER_OR_EQUAL"
+                )
+                if pull is base:
+                    return base["candidate"], evidence
+                comparable.remove(pull)
     if len(comparable) < 2:
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
@@ -140,7 +430,8 @@ def _choose_measured(preset, reports, evidence):
     balanced = fastest if preset == "maxmemory" or fastest[timing] < margin * base[timing] else base
     evidence.update(scope=base["scope"], timing_basis=timing, matched_depth=base["last_depth"],
                     matched_states=base["states"], balanced_reference=balanced["candidate"],
-                    matched_layer_sizes=base["layer_sizes"], compared_candidates=[row["candidate"] for row in comparable])
+                    matched_layer_sizes=base["layer_sizes"], compared_candidates=[row["candidate"] for row in comparable],
+                    compared_seconds={row["candidate"]: row[timing] for row in comparable})
     if preset == "balanced":
         return balanced["candidate"], dict(evidence, status="MEASURED")
 
@@ -171,30 +462,111 @@ def _choose_measured(preset, reports, evidence):
     return min(admissible)[2], dict(evidence, status="MEASURED")
 
 
+def _matched_rank_geometry(arm, control):
+    return (control is not None and arm.get("rank_geometry") is not None
+            and arm["rank_geometry"] == control.get("rank_geometry"))
+
+
+def _rank_geometry(report):
+    fields = ("world", "shards", "batch", "queue_capacity", "capacity", "state_bytes")
+    plans = report.get("rank_plans")
+    if not plans or not all(isinstance(plan, dict) and all(type(plan.get(key)) is int for key in fields)
+                            for plan in plans):
+        return None
+    return [{key: plan[key] for key in fields} for plan in plans]
+
+
+def _admitted_batches(report):
+    ranks = report.get("segment_memory_by_rank") or ()
+    if not ranks or not all(isinstance(rank, dict) and type(rank.get("admitted_batch")) is int
+                            and rank["admitted_batch"] > 0 for rank in ranks):
+        return None
+    return [rank["admitted_batch"] for rank in ranks]
+
+
+def _dense_owner_migration_depths(ranks, last_depth):
+    """Read a consistent committed migration sequence, including older receipts."""
+    agreed = None
+    for rank in ranks:
+        first = rank.get("dense_owner_migrated_at")
+        depths = rank.get("dense_owner_migration_depths", [] if first is None else [first])
+        if (not isinstance(depths, list)
+                or first is not None and type(first) is not int
+                or first != (depths[0] if depths else None)
+                or not all(type(depth) is int and 0 < depth <= last_depth for depth in depths)
+                or any(left >= right for left, right in zip(depths, depths[1:]))
+                or agreed is not None and depths != agreed):
+            return None
+        agreed = depths
+    return agreed
+
+
+def _dense_prefix_indexes(report):
+    ranks = report.get("segment_memory_by_rank") or ()
+    indexes = [rank.get("frontier_tile_index") for rank in ranks if isinstance(rank, dict)]
+    fields = ("capacity_tiles", "prefix_bytes", "scan_workspace_bytes", "sequential_layers")
+    if not ranks or len(indexes) != len(ranks) or not all(
+        isinstance(index, dict) and index.get("prefix_layout") in ("flat", "grouped")
+        and all(type(index.get(key)) is int and index[key] >= 0 for key in fields)
+        and index["prefix_bytes"] > 0 and index["scan_workspace_bytes"] > 0
+        for index in indexes
+    ):
+        return None
+    return [{key: index[key] for key in ("prefix_layout", *fields)} for index in indexes]
+
+
+def _bind_selected_pilot(evidence, attempt):
+    for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
+                  "dense_owner_migration_depths", "cold_history_by_rank"):
+        key = f"selected_{field}"
+        if field in attempt:
+            evidence[key] = attempt[field]
+        else:
+            evidence.pop(key, None)
+
+
 def _seconds(value):
     return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
 
 
+def _mapped_hash_index_evidence(report):
+    ranks = report.get("segment_memory_by_rank") or ()
+    installations = [row.get("hash_snapshot_mapped_host_installations") for row in ranks]
+    if (not installations or not all(type(value) is int and value >= 0 for value in installations)
+            or not any(installations)):
+        return None
+    return installations
+
+
 def _align_balanced_prefixes(reports, stamps):
     base, *alternatives = reports
-    if base["scope"] == "FULL_BFS" and any(row["scope"] == "FULL_BFS" for row in alternatives):
+    if (base["scope"] == "FULL_BFS" and base["native_seconds"] is not None
+            and any(row["scope"] == "FULL_BFS" and row["native_seconds"] is not None
+                    for row in alternatives)):
         return reports
     base_stamps = stamps.get(base["candidate"])
     if not base_stamps:
         return reports
     depths = []
+    full_depths = []
     for row in alternatives:
         if row["scope"] == base["scope"] and row["last_depth"] == base["last_depth"]:
-            if ((row["commit_seconds"] is not None and base["commit_seconds"] is not None) or
-                    (row["native_seconds"] is not None and base["native_seconds"] is not None)):
-                return reports
+            if (row["commit_seconds"] is None and row["native_seconds"] is not None
+                    and base["native_seconds"] is not None):
+                # Keep the largest existing checkpoint even if this arm only
+                # supplies whole-prefix native time.
+                depths.append(base["last_depth"])
         row_stamps = stamps.get(row["candidate"])
         if row_stamps:
             depth = min(row["last_depth"], base["last_depth"])
             if (_seconds(row_stamps[depth] - row_stamps[0]) is not None and
                     _seconds(base_stamps[depth] - base_stamps[0]) is not None and
                     sum(base["layer_sizes"][:depth + 1]) >= _MIN_WORK):
-                depths.append(depth)
+                if row["scope"] == base["scope"] == "FULL_BFS":
+                    full_depths.append(depth)
+                else:
+                    depths.append(depth)
+    depths = depths or full_depths
     if not depths:
         return reports
     depth = max(depths)
@@ -202,31 +574,332 @@ def _align_balanced_prefixes(reports, stamps):
     comparable = []
     for row in reports:
         arm = stamps.get(row["candidate"])
-        if arm and len(arm) > depth:
+        if row["scope"] == "MATCHED_PREFIX" and row["last_depth"] == depth:
+            comparable.append(row)
+        elif arm and len(arm) > depth:
             comparable.append(dict(row, scope="MATCHED_PREFIX", last_depth=depth, layer_sizes=sizes,
                                    states=sum(sizes), native_seconds=None,
+                                   pull_tail_trimmed=bool(row.get("dense_pull_layers_by_rank")),
+                                   dense_prefix_scope_unverified=(
+                                       row.get("dense_prefix_scope_unverified", False)
+                                       or row["scope"] == "FULL_BFS" or row["last_depth"] > depth
+                                   ),
                                    commit_seconds=_seconds(arm[depth] - arm[0])))
     return comparable
 
 
+def check_hash_dedup_receipt(report, strategy):
+    ranks = report.get("segment_memory_by_rank")
+    if not ranks or any(rank.get("segment_strategy") != strategy for rank in ranks):
+        raise RuntimeError("EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH")
+
+
+def _reduced_generator_counts(report):
+    ranks = report.get("segment_memory_by_rank") or ()
+    if (not ranks or len(ranks) != report.get("world", len(ranks))
+            or not all(isinstance(row, dict) for row in ranks)):
+        return None
+    counts = [(row.get("traversal_input_generators"), row.get("traversal_active_generators")) for row in ranks]
+    original, active = counts[0]
+    if (type(original) is not int or type(active) is not int or not 0 < active < original
+            or any(pair != counts[0] for pair in counts[1:])):
+        return None
+    return [original, active]
+
+
+def _dense_pull_layers_by_rank(report, candidate=None):
+    ranks = report.get("segment_memory_by_rank", ())
+    if not ranks or not all(isinstance(rank, dict) for rank in ranks):
+        return None
+    _, action = _DENSE_PULL_CONTROLS.get(candidate, (None, None))
+    if action == "mixed-radix":
+        depth = ranks[0].get("dense_first_pull_depth")
+        if type(depth) is not int or depth < 0 or any(
+                rank.get("dense_pull_action") != action
+                or rank.get("dense_first_pull_depth") != depth for rank in ranks):
+            return None
+    counts = [rank.get("dense_pull_layers", 0) for rank in ranks]
+    if not all(type(count) is int and count > 0 and count == counts[0] for count in counts):
+        return None
+    return counts
+
+
+def _product_rank_evidence(report, domain):
+    ranks = report.get("segment_memory_by_rank")
+    if not ranks or len(ranks) != report.get("world", len(ranks)):
+        return None
+    generators = []
+    for rank in ranks:
+        if not isinstance(rank, dict) or rank.get("bitmap_domain") != domain:
+            return None
+        count = rank.get("product_route_generators")
+        if type(count) is not int or count <= 0:
+            return None
+        generators.append(count)
+    return generators if all(count == generators[0] for count in generators) else None
+
+
+def _rank_prefilter_evidence(report):
+    ranks = report.get("segment_memory_by_rank") or ()
+    if not ranks or len(ranks) != report.get("world", len(ranks)):
+        return None
+    depths, removed = [], []
+    for rank in ranks:
+        packet = rank.get("packet_transport") if isinstance(rank, dict) else None
+        if not isinstance(packet, dict) or packet.get("rank_prefilter_policy") != "auto":
+            return None
+        policy, count = packet.get("rank_prefilter_auto"), packet.get("rank_prefilter_removed_remote_rows")
+        if not isinstance(policy, dict) or type(count) is not int or count < 0:
+            return None
+        depth = policy.get("first_committed_policy_depth")
+        if depth is not None:
+            if type(depth) is not int or depth < 0:
+                return None
+            depths.append(depth)
+        removed.append(count)
+    return (min(depths), removed) if depths and any(removed) else None
+
+
+def _hash_full_history_executed(report):
+    world = report.get("world")
+    ranks = report.get("segment_memory_by_rank")
+    return (type(world) is int and world > 0 and isinstance(ranks, list) and len(ranks) == world
+            and all(isinstance(row, dict) and row.get("banks") == 1
+                    and row.get("segment_strategy") == "batch" and not row.get("bitmap_bytes")
+                    and row.get("exact_cold_history") is None for row in ranks))
+
+
+def _cold_history_evidence(report):
+    ranks = report.get("segment_memory_by_rank")
+    world = report.get("world")
+    if type(world) is not int or world < 1 or not isinstance(ranks, list) or len(ranks) != world:
+        return None
+    fields = ("rows", "disk_bytes", "peak_disk_bytes_upper_bound", "ram_budget_bytes", "disk_budget_bytes")
+    history = []
+    for rank in ranks:
+        if (not isinstance(rank, dict) or rank.get("banks") != 3
+                or rank.get("segment_strategy") != "batch" or rank.get("exact_exchange") is not True
+                or rank.get("packet_transport") is not None):
+            return None
+        stats = rank.get("exact_cold_history")
+        if (not isinstance(stats, dict)
+                or any(type(stats.get(field)) is not int or stats[field] < 0 for field in fields)
+                or stats["ram_budget_bytes"] == 0 or stats["disk_budget_bytes"] == 0
+                or not stats["disk_bytes"] <= stats["peak_disk_bytes_upper_bound"] <= stats["disk_budget_bytes"]
+                or bool(stats["rows"]) != bool(stats["disk_bytes"])):
+            return None
+        row = {field: stats[field] for field in fields}
+        if "state_archive_disk_budget_bytes" in rank:
+            archive_disk = rank["state_archive_disk_budget_bytes"]
+            if type(archive_disk) is not int or archive_disk <= 0:
+                return None
+            row["state_archive_disk_budget_bytes"] = archive_disk
+        history.append(row)
+    return history
+
+
+def _segmented_exchange(report):
+    world = report.get("world")
+    ranks = report.get("segment_memory_by_rank")
+    if type(world) is not int or world < 2 or not isinstance(ranks, list) or len(ranks) != world:
+        return None
+    if not all(isinstance(row, dict) and row.get("exact_exchange") is True for row in ranks):
+        return None
+    packets = [row.get("packet_transport") for row in ranks]
+    if all(packet is None for packet in packets):
+        return "exact"
+    if all(isinstance(packet, dict) and packet.get("protocol") in (
+            "nccl_compact_credit_v1", "nccl_compact_credit_v2") for packet in packets):
+        if len({packet["protocol"] for packet in packets}) == 1:
+            return "compact"
+    return None
+
+
+def _loop_route_evidence(report):
+    if _segmented_exchange(report) != "exact":
+        return None
+    ranks = report["segment_memory_by_rank"]
+    route = ranks[0].get("candidate_route")
+    if route not in ("all-generators", "permutation-self-loop"):
+        return None
+    counts = [rank.get("exact_batch_routed_candidates") for rank in ranks]
+    if not all(rank.get("segment_strategy") == "batch" and rank.get("candidate_route") == route
+               and type(count) is int and count >= 0 for rank, count in zip(ranks, counts)):
+        return None
+    return route, counts
+
+
+def _loop_route_checkpoints(report, totals):
+    checkpoints = [rank.get("exact_batch_committed_candidates") for rank in report["segment_memory_by_rank"]]
+    length = min(len(report["layer_sizes"]), _PILOT_DEPTH + 1)
+    if length and all(
+        isinstance(values, list) and len(values) == length and values[0] == 0
+        and all(type(count) is int and 0 <= count <= total for count in values)
+        and all(left <= right for left, right in zip(values, values[1:]))
+        for values, total in zip(checkpoints, totals)
+    ):
+        return checkpoints
+    return None
+
+
 def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
+    actual = tuple(report["layer_sizes"])
+    complete = report["status"] == "COMPLETE"
+    # Exact reference layers still apply if a runtime detail prevents a
+    # performance comparison.
+    oracle = selection.get("cpu_prefix", {})
+    oracle_sizes = tuple(oracle.get("layer_sizes", ()))
+    if oracle_sizes:
+        _check_prefix(actual, complete, oracle_sizes, oracle.get("stop") == "EXHAUSTED")
+    completed_sizes = tuple(selection.get("completed_candidate_layer_sizes", ()))
+    if completed_sizes and selection["selected"] == selection.get("completed_candidate"):
+        _check_prefix(actual, complete, completed_sizes, True)
+    if selection.get("selected") == "hash_dedup_alternate":
+        check_hash_dedup_receipt(report, selection.get("launch_segment_strategy"))
+    if selection.get("selected") in _REDUCED_GENERATOR_ARMS:
+        counts = _reduced_generator_counts(report)
+        if counts is None:
+            raise RuntimeError("EXECUTION_REDUCED_GENERATOR_PLAN_NOT_VERIFIED")
+        selection["production_generator_counts"] = counts
+    if selection.get("selected") == LOOP_FREE_HASH_ARM:
+        route = _loop_route_evidence(report)
+        confirmed = route is not None and route[0] == "permutation-self-loop"
+        selection["production_loop_free_confirmed"] = confirmed
+        if not confirmed:
+            return False
+        selection["production_loop_free_candidates_by_rank"] = route[1]
+    if selection.get("selected") == "hash_full_history":
+        confirmed = _hash_full_history_executed(report)
+        selection["production_hash_full_history_confirmed"] = confirmed
+        if not confirmed:
+            raise RuntimeError("EXECUTION_HASH_FULL_HISTORY_NOT_VERIFIED")
+    if selection.get("selected") == COLD_HISTORY_ARM:
+        history = _cold_history_evidence(report)
+        if history is None:
+            raise RuntimeError("EXECUTION_COLD_HISTORY_PLAN_NOT_VERIFIED")
+        selection["production_cold_history_by_rank"] = history
+        prefix = tuple(selection.get("cold_history_layer_sizes", ()))
+        if prefix:
+            _check_prefix(actual, complete, prefix, False)
+            selection["production_cold_history_matched_depth"] = min(len(actual), len(prefix)) - 1
+        pilot = selection.get("selected_cold_history_by_rank")
+        if pilot is not None:
+            quotas = ("ram_budget_bytes", "disk_budget_bytes", "state_archive_disk_budget_bytes")
+            same_quotas = len(history) == len(pilot) and all(
+                all(row.get(key) == reference.get(key) for key in quotas) for row, reference in zip(history, pilot)
+            )
+            if not same_quotas or (complete and not any(row["rows"] for row in history)):
+                selection["production_performance_status"] = "UNVERIFIED_COLD_HISTORY"
+                return False
+    exchange = _SEGMENTED_EXCHANGE_ARMS.get(selection.get("selected"))
+    if exchange is not None:
+        realized = _segmented_exchange(report)
+        selection["production_transport"] = realized
+        selection["production_transport_confirmed"] = realized == exchange
+        if realized != exchange:
+            return False
+    if selection.get("selected") == "ranked_dense_grouped":
+        indexes = _dense_prefix_indexes(report)
+        pilot_indexes = selection.get("selected_dense_prefix_index_by_rank")
+        comparison = selection.get("dense_prefix_comparison")
+        confirmed = bool(indexes and all(index["prefix_layout"] == "grouped" for index in indexes))
+        if confirmed and pilot_indexes is not None:
+            confirmed = ([index["capacity_tiles"] for index in indexes]
+                         == [index["capacity_tiles"] for index in pilot_indexes])
+        if confirmed and isinstance(comparison, dict) and comparison.get("sequential_scan_required"):
+            confirmed = any(index["sequential_layers"] for index in indexes)
+        selection["production_dense_prefix_index_by_rank"] = indexes
+        selection["production_dense_prefix_confirmed"] = confirmed
+        if not confirmed:
+            return False
     expected = tuple(selection.get("matched_layer_sizes", ()))
     if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"} or not expected:
         return False
-    actual = tuple(report["layer_sizes"])
-    complete = report["status"] == "COMPLETE"
+    domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
+    if domain is not None:
+        confirmed = _product_rank_evidence(report, domain) is not None
+        selection["production_direct_rank_confirmed"] = confirmed
+        if not confirmed:
+            return False
     pilot_complete = selection["scope"] == "FULL_BFS"
     _check_prefix(actual, complete, expected, pilot_complete)
+    geometry = selection.get("selected_rank_geometry")
+    if geometry is not None:
+        batches = selection.get("selected_admitted_batches")
+        matches = (_rank_geometry(report) == geometry
+                   and (batches is None or _admitted_batches(report) == batches))
+        selection["production_geometry_confirmed"] = matches
+        if not matches:
+            selection["production_performance_status"] = "UNVERIFIED_GEOMETRY"
+            return False
+    first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
+    last = min(last, len(actual) - int(not complete))
+    selected = selection.get("selected")
+    if selected == "ranked_dense_product_prefilter":
+        prefilter = _rank_prefilter_evidence(report)
+        confirmed = prefilter is not None and first <= prefilter[0] < last
+        selection["production_adaptation_confirmed"] = confirmed
+        if not confirmed:
+            return False
+    if selected in {"hash_index_mapped", "hash_index_hybrid"}:
+        installations = _mapped_hash_index_evidence(report)
+        selection["production_mapped_hash_index_installations_by_rank"] = installations
+        if installations is None:
+            return False
+    if selected in _DENSE_PULL_CONTROLS:
+        counts = _dense_pull_layers_by_rank(report, selected)
+        selection["production_pull_layers_by_rank"] = counts
+        if counts is None:
+            return False
+        ranks = report["segment_memory_by_rank"]
+        depths = [rank.get("dense_first_pull_depth") for rank in ranks]
+        if any(depth is not None for depth in depths) or "heavy_window_checkpoints" in selection:
+            in_window = all(type(depth) is int and depth == depths[0] and first <= depth < last
+                            for depth in depths)
+            selection["production_adaptation_confirmed"] = in_window
+            if not in_window:
+                return False
+    elif selected in {"ranked_dense_adaptive", "hash_generation_adaptive"}:
+        ranks = report.get("segment_memory_by_rank") or ()
+        depth = None
+        matching_migrations = True
+        if ranks and all(isinstance(rank, dict) for rank in ranks):
+            if selected == "ranked_dense_adaptive":
+                depths = _dense_owner_migration_depths(ranks, len(actual) - 1)
+                if depths:
+                    depth = depths[0]
+                    selection["production_dense_owner_migration_depths"] = depths
+                    measured = selection.get("selected_dense_owner_migration_depths")
+                    if measured is not None:
+                        matching_migrations = ([item for item in depths if item < last]
+                                               == [item for item in measured if item < last])
+            else:
+                delegated = [rank.get("generation_delegated_parents_received") for rank in ranks]
+                depths = [rank.get("generation_first_delegated_depth") for rank in ranks]
+                if all(type(count) is int and count >= 0 and
+                       (type(value) is int if count else value is None)
+                       for count, value in zip(delegated, depths)) and any(delegated):
+                    depth = min(value for value in depths if value is not None)
+        in_window = depth is not None and first <= depth < last and matching_migrations
+        selection["production_adaptation_confirmed"] = in_window
+        if not in_window:
+            return False
     return len(actual) >= len(expected) and (not pilot_complete or complete)
 
 
 def prefer_admitted_orbit(preset, selection, orbit, world):
     """Use a certified local-action majority when a pilot can't rank full plans."""
     status = selection["status"]
-    orbit_compared = "dihedral_dense" in selection.get("compared_candidates", ())
+    orbit_compared = any(key.startswith("dihedral_dense") for key in selection.get("compared_candidates", ()))
+    full_comparison = status == "MEASURED" and selection.get("scope") == "FULL_BFS"
+    orbit_refused = any(
+        attempt["candidate"] == "dihedral_dense"
+        and (attempt.get("admission") in EXECUTION_MEMORY_REFUSALS or attempt.get("capacity_stop"))
+        for attempt in selection.get("attempts", ())
+    )
     if (preset != "balanced" or status not in {"INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "MEASURED"}
-            or orbit_compared
+            or orbit_compared or full_comparison or orbit_refused
             or orbit is None or world < 2 or not orbit.get("rotation_full_domain")
             or orbit["allocated_rank_domain"] < _MIN_WORK):
         return selection["selected"]
@@ -243,8 +916,8 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
     return selection["selected"]
 
 
-def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
-                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False):
+def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
+                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None, completed_pilots=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -253,7 +926,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     measured layers. A certified work estimate may choose a shallower common
     `pilot_depth` when the default depth would exceed the startup budget.
     """
-    candidates = tuple(dict.fromkeys(islice(candidates, 3)))
+    candidates = tuple(dict.fromkeys(candidates))
     if not candidates:
         raise ValueError("EXECUTION_CANDIDATES_REQUIRED")
     if preset not in ("balanced", "maxmemory"):
@@ -269,8 +942,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
 
     def finish(selected=None, decision=None):
         selected = fallback if selected is None else selected
-        return selected, dict(evidence if decision is None else decision,
-                              selected=selected, seconds=monotonic() - started)
+        result = dict(evidence if decision is None else decision, selected=selected, seconds=monotonic() - started)
+        if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
+            _bind_selected_pilot(result, reports.get(selected, {}))
+        return selected, result
+
+    def finish_completed(completed, unmeasured, **comparison):
+        evidence.update(status="COMPLETION_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                        unmeasured_baseline=unmeasured, completed_candidate=completed["candidate"],
+                        completed_candidate_geometry=completed.get("rank_geometry"),
+                        completed_candidate_layer_sizes=completed["layer_sizes"], **comparison)
+        return finish(completed["candidate"])
 
     if admitted_fallback:
         evidence.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
@@ -285,42 +967,69 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         return finish()
     # One extra allowed expansion observes the empty frontier when the CPU
     # proved the exhaustion depth.
-    depth = evidence["pilot_depth"] = len(known) if cpu_full else (pilot_depth or _PILOT_DEPTH)
+    requested_depth = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
+    depth = evidence["pilot_depth"] = min(len(known), requested_depth) if cpu_full else requested_depth
     order = candidates if first_probe not in candidates else (first_probe, *(c for c in candidates if c != first_probe))
     dense_domains = dense_domains or {}
+    product_domains = {
+        candidate: dense_domains[candidate]
+        for candidate in ("ranked_dense_product", "ranked_dense_product_prefilter",
+                          "ranked_dense_xor_push", "ranked_dense_xor_pull",
+                          "ranked_dense_mixed_push", "ranked_dense_mixed_pull")
+        if candidate in candidates and candidate in dense_domains
+    }
+    if product_domains:
+        evidence["product_rank_domains"] = product_domains
     observed = []
     reports = {}
     stamps = {}
     runnable = set()
     baseline_refusal = None
-    with TemporaryDirectory(prefix="mgbfs-execution-pilots-") as directory:
+    reusable = {
+        candidate: report for candidate, report in (completed_pilots or {}).items()
+        if len(report["layer_sizes"]) <= depth
+    }
+    timed_count = sum(candidate not in reusable for candidate in order)
+    with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
-            # Reserve time for the primary comparison. The optional third
-            # arm uses what is left once the first two return.
-            phase_end = now + (deadline - now - 0.5) / (2 if index == 0 else 1)
             attempt = {"candidate": candidate}
             evidence["attempts"].append(attempt)
-            if phase_end - now < 0.35:
-                attempt["reason"] = "STARTUP_BUDGET"
-                break
-            try:
-                with profile_budget(phase_end):
-                    report = launch(candidate, Path(directory) / str(index), depth, phase_end)
-            except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
-                attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
-                if isinstance(error, NativeGraphAdmissionError) and error.native_code:
-                    attempt["admission"] = error.native_code
-                    if candidate == base and error.native_code in EXECUTION_MEMORY_REFUSALS:
-                        baseline_refusal = error.native_code
-                continue
-            except RuntimeError as error:
-                if str(error) != "AUTOTUNE_PILOT_WALL_DEADLINE" and not str(error).startswith(
-                        ("NATIVE_EXECUTION_TIMEOUT:", "NATIVE_STARTUP_QUERY_TIMEOUT:")):
-                    raise
-                attempt.update(reason="PILOT_DEADLINE", wall_seconds=monotonic() - now)
-                continue
+            previous = reusable.get(candidate)
+            if previous is not None:
+                report = previous
+                attempt["reused_full_pilot"] = True
+            else:
+                remaining = [key for key in order[index:] if key not in reusable]
+                # Reserve an extra share for a wide portfolio's timed reference.
+                reference_reserve = int(timed_count >= 5 and base in remaining)
+                weight = 1 + (reference_reserve if candidate == base else 0)
+                phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                if phase_end - now < 0.35:
+                    attempt["reason"] = "STARTUP_BUDGET"
+                    if not reusable:
+                        break
+                    continue
+                try:
+                    with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
+                        report = launch(candidate, Path(arm) / "result", depth, phase_end)
+                except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
+                    attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
+                    if isinstance(error, NativeGraphAdmissionError) and error.native_code:
+                        attempt["admission"] = error.native_code
+                        if candidate == base and error.native_code in EXECUTION_MEMORY_REFUSALS:
+                            baseline_refusal = error.native_code
+                    continue
+                except RuntimeError as error:
+                    if str(error) != "AUTOTUNE_PILOT_WALL_DEADLINE" and not str(error).startswith(
+                            ("NATIVE_EXECUTION_TIMEOUT:", "NATIVE_STARTUP_QUERY_TIMEOUT:")):
+                        raise
+                    attempt.update(reason="PILOT_DEADLINE", wall_seconds=monotonic() - now)
+                    continue
 
+            for stage in ("pilot_admission_wall_seconds", "launch_wall_seconds"):
+                if stage in report:
+                    attempt[stage] = report[stage]
             sizes = tuple(report.get("layer_sizes", ()))
             reason = report.get("reason")
             complete = report.get("status") == "COMPLETE" and reason in _FULL_REASONS
@@ -331,9 +1040,104 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
+            if candidate in _REDUCED_GENERATOR_ARMS:
+                counts = _reduced_generator_counts(report)
+                if counts is None:
+                    attempt["comparison_excluded"] = "REDUCED_GENERATOR_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["generator_counts"] = counts
+            if LOOP_FREE_HASH_ARM in candidates and candidate in (base, LOOP_FREE_HASH_ARM):
+                route = _loop_route_evidence(report)
+                if candidate == LOOP_FREE_HASH_ARM and (route is None or route[0] != "permutation-self-loop"):
+                    attempt["comparison_excluded"] = "LOOP_FREE_ROUTE_NOT_VERIFIED"
+                    continue
+                if route is not None:
+                    attempt["loop_route"], attempt["loop_route_candidate_counts"] = route
+                    checkpoints = _loop_route_checkpoints(report, route[1])
+                    if checkpoints is not None:
+                        attempt["loop_route_committed_counts_by_rank"] = checkpoints
+            if candidate == "hash_full_history" and not _hash_full_history_executed(report):
+                attempt["comparison_excluded"] = "HASH_FULL_HISTORY_NOT_VERIFIED"
+                continue
+            if candidate == COLD_HISTORY_ARM:
+                history = _cold_history_evidence(report)
+                if history is None:
+                    attempt["comparison_excluded"] = "COLD_HISTORY_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["cold_history_by_rank"] = history
+                if not any(row["rows"] for row in history):
+                    attempt["comparison_excluded"] = "COLD_HISTORY_NOT_EXERCISED"
+                    continue
+                attempt["cold_history_layer_sizes"] = list(sizes)
+            exchange = _SEGMENTED_EXCHANGE_ARMS.get(candidate)
+            if exchange is not None:
+                realized = _segmented_exchange(report)
+                if realized != exchange:
+                    attempt["comparison_excluded"] = "SEGMENTED_EXCHANGE_NOT_VERIFIED"
+                    continue
+                attempt["transport"] = realized
+            if candidate in {"ranked_dense", "ranked_dense_grouped"}:
+                indexes = _dense_prefix_indexes(report)
+                if candidate == "ranked_dense_grouped" and (
+                    not indexes or any(index["prefix_layout"] != "grouped" for index in indexes)
+                ):
+                    attempt["comparison_excluded"] = "GROUPED_PREFIX_NOT_VERIFIED"
+                    continue
+                if indexes is not None:
+                    attempt["dense_prefix_index_by_rank"] = indexes
+                    if not complete and reason in _TIME_REASONS:
+                        attempt["dense_prefix_scope_unverified"] = True
+            if candidate in {"hash_index_mapped", "hash_index_hybrid"}:
+                installations = _mapped_hash_index_evidence(report)
+                if installations is None:
+                    attempt["comparison_excluded"] = "MAPPED_HASH_INDEX_NOT_EXERCISED"
+                    continue
+                attempt["mapped_hash_index_installations_by_rank"] = installations
+                peaks = [rank.get("hash_snapshot_mapped_peak_bytes")
+                         for rank in report["segment_memory_by_rank"]]
+                if all(type(peak) is int and peak >= 0 for peak in peaks):
+                    attempt["mapped_hash_index_peak_bytes_by_rank"] = peaks
+            product_domain = product_domains.get(candidate)
+            if product_domain is not None:
+                generators = _product_rank_evidence(report, product_domain)
+                if generators is None:
+                    attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["product_route_generators_by_rank"] = generators
+            if candidate == "ranked_dense_product_prefilter":
+                prefilter = _rank_prefilter_evidence(report)
+                if prefilter is None:
+                    attempt["comparison_excluded"] = "SENDER_PREFILTER_NOT_EXERCISED"
+                    continue
+                attempt["rank_prefilter_first_policy_depth"], attempt["rank_prefilter_removed_by_rank"] = prefilter
+            if (complete and completed_pilots is not None and not attempt.get("reused_full_pilot")
+                    and report.get("physical_peak_bytes_by_rank")):
+                completed_pilots[candidate] = report
+
             states = sum(sizes)
+            if (report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_LAYER"):
+                attempt["capacity_stop"] = "STATE_ARCHIVE_WRITE_FAILED"
+            elif report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_DISK_BUDGET":
+                attempt["capacity_stop"] = reason
+            elif (report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10"
+                    and any((rank.get("resource_detail") or {}).get("reason") == "hash_lookup_series_limit"
+                            for rank in report.get("segment_memory_by_rank", ()))):
+                attempt["capacity_stop"] = "HASH_SERIES_LIMIT"
+            elif (report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10"
+                    and any((rank.get("resource_detail") or {}).get("reason") == "segment_budget"
+                            for rank in report.get("segment_memory_by_rank", ()))):
+                attempt["capacity_stop"] = "SEGMENT_MEMORY_BUDGET"
+            elif (candidate == COLD_HISTORY_ARM and report.get("status") == "INCOMPLETE"
+                    and reason == "RESOURCE_10"
+                    and any((rank.get("resource_detail") or {}).get("detail") == "EXACT_HISTORY_DISK_LIMIT"
+                            for rank in report["segment_memory_by_rank"])):
+                attempt["capacity_stop"] = "EXACT_HISTORY_DISK_LIMIT"
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
+            if preset == "maxmemory" and report.get("status") == "INCOMPLETE" and reason in _TIME_REASONS:
+                # A timed-out arm can locate a later matched checkpoint. Its
+                # peak is unusable here because it may include the next layer.
+                attempt["checkpoint_layer_sizes"] = list(sizes)
             if not complete and max(sizes) * 64 < dense_domains.get(candidate, 0):
                 attempt["density_estimate"] = "SPARSE_PREFIX"
             if states < _MIN_WORK or monotonic() > deadline:
@@ -355,20 +1159,126 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             attempt.update(scope="FULL_BFS" if complete else "MATCHED_PREFIX", states=states,
                            native_seconds=None if timed else _seconds(report.get("bfs_seconds")),
                            commit_seconds=commit, layer_sizes=list(sizes))
+            if "loop_route" in attempt and not timed:
+                attempt["loop_route_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
+            geometry = _rank_geometry(report)
+            if geometry is not None:
+                attempt["rank_geometry"] = geometry
+                batches = _admitted_batches(report)
+                if batches is not None and len(batches) == len(geometry):
+                    attempt["admitted_batches"] = batches
+            if "external_trial" in report:
+                attempt["external_trial"] = report["external_trial"]
+            rank_memory = report.get("segment_memory_by_rank", ())
+            if rank_memory and all(isinstance(rank, dict) for rank in rank_memory):
+                if all(rank.get("dense_owner_adaptation_enabled") is True for rank in rank_memory):
+                    attempt["dense_owner_adaptation_enabled"] = True
+                depths = _dense_owner_migration_depths(rank_memory, len(sizes) - 1)
+                if depths is None:
+                    raise RuntimeError("EXECUTION_DENSE_OWNER_MIGRATION_MISMATCH")
+                if depths:
+                    attempt["dense_owner_migrated_at"] = depths[0]
+                    attempt["dense_owner_migration_depths"] = depths
+                pull_layers = _dense_pull_layers_by_rank(report, candidate)
+                if pull_layers is not None:
+                    attempt["dense_pull_layers_by_rank"] = pull_layers
+                    pull_depths = [rank.get("dense_first_pull_depth") for rank in rank_memory]
+                    if any(depth is not None for depth in pull_depths):
+                        if not all(type(depth) is int and 0 <= depth < len(sizes) and depth == pull_depths[0]
+                                   for depth in pull_depths):
+                            raise RuntimeError("EXECUTION_DENSE_PULL_DEPTH_MISMATCH")
+                        attempt["dense_first_pull_depth"] = pull_depths[0]
+                delegated = [rank.get("generation_delegated_parents_received") for rank in rank_memory]
+                if all(type(value) is int and value >= 0 for value in delegated):
+                    attempt["generation_delegated_parents_received_by_rank"] = delegated
+                    first_delegated = [rank.get("generation_first_delegated_depth") for rank in rank_memory]
+                    if any(delegated) and all(
+                        type(depth) is int and 0 <= depth < len(sizes) if count else depth is None
+                        for count, depth in zip(delegated, first_delegated)
+                    ):
+                        attempt["generation_first_delegated_depth"] = min(
+                            depth for depth in first_delegated if depth is not None
+                        )
+                domains = [rank.get("bitmap_domain") for rank in rank_memory]
+                sizes_bytes = [rank.get("bitmap_bytes") for rank in rank_memory]
+                if all(type(domain) is int and domain > 0 for domain in domains) and all(
+                        type(size) is int and size > 0 for size in sizes_bytes):
+                    attempt["bitmap_domain_by_rank"] = domains
+                    attempt["bitmap_plane_bytes_by_rank"] = sizes_bytes
             attempt.update(_observed_memory(report))
+            if candidate in _DENSE_PULL_CONTROLS and not attempt.get("dense_pull_layers_by_rank"):
+                # The pilot only exercised the paired push path. Timing noise
+                # cannot establish that enabling pull helps this workload.
+                attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
+                continue
             reports[candidate] = attempt
     if base not in reports:
+        baseline_stop = next((
+            attempt for attempt in evidence["attempts"]
+            if attempt["candidate"] == base and (
+                attempt["reason"] in _PILOT_TIMEOUTS
+                or attempt.get("capacity_stop") is not None
+            )
+        ), None)
+        if baseline_stop is not None or baseline_refusal:
+            reason = baseline_refusal or baseline_stop.get("capacity_stop", "PILOT_DEADLINE")
+            unmeasured = {"candidate": base, "reason": reason}
+            hard_capacity = bool(baseline_refusal or baseline_stop.get("capacity_stop"))
+            finished = [reports[key] for key in candidates
+                        if key in reports and reports[key]["scope"] == "FULL_BFS"
+                        and (key != COLD_HISTORY_ARM or hard_capacity)]
+            if len(finished) >= 2:
+                selected, decision = _choose_measured(preset, finished, evidence, stamps)
+                if decision["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}:
+                    decision["unmeasured_baseline"] = unmeasured
+                    return finish(selected, decision)
+            if finished:
+                fastest = min(finished, key=lambda row: row["native_seconds"] or float("inf"))
+                return finish_completed(fastest, unmeasured)
+            cold = next((attempt for attempt in evidence["attempts"] if attempt["candidate"] == COLD_HISTORY_ARM), None)
+            if (hard_capacity and cold is not None and COLD_HISTORY_ARM in runnable
+                    and cold["last_depth"] > max(
+                        (attempt.get("last_depth", -1) for attempt in evidence["attempts"] if attempt is not cold),
+                        default=-1,
+                    )):
+                evidence.update(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                                unmeasured_baseline=unmeasured, cold_history_committed_depth=cold["last_depth"],
+                                cold_history_layer_sizes=cold["cold_history_layer_sizes"],
+                                selected_cold_history_by_rank=cold["cold_history_by_rank"])
+                return finish(COLD_HISTORY_ARM)
         if baseline_refusal:
             evidence["baseline_refusal"] = baseline_refusal
-            if runnable or admitted_fallback:
+            admitted_runnable = runnable if admitted_fallback and fallback == COLD_HISTORY_ARM else (
+                runnable - {COLD_HISTORY_ARM}
+            )
+            if admitted_runnable or admitted_fallback:
                 evidence.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
-                if fallback not in runnable and runnable:
-                    fallback = next(candidate for candidate in candidates if candidate in runnable)
+                if fallback not in admitted_runnable and admitted_runnable:
+                    fallback = next(candidate for candidate in candidates if candidate in admitted_runnable)
         return finish()
     comparable = [reports[key] for key in candidates if key in reports]
     if preset == "balanced":
+        reference = reports[base]
+        lower_bound = reference["commit_seconds"]
+        if reference["reason"] in _TIME_REASONS and lower_bound is not None:
+            # A full run can beat the elapsed reference without prefix stamps.
+            # Keep plans that require stronger evidence on the usual path.
+            scoped = {arm for arm, _ in _MATCHED_CONTROLS} | {
+                *_DENSE_PULL_CONTROLS, COLD_HISTORY_ARM, LOOP_FREE_HASH_ARM,
+            }
+            faster = [row for row in comparable if row["scope"] == "FULL_BFS"
+                      and base not in scoped and row["candidate"] not in scoped
+                      and row["native_seconds"] is not None and row["native_seconds"] < lower_bound]
+            if faster:
+                fastest = min(faster, key=lambda row: row["native_seconds"])
+                unmeasured = {"candidate": base, "reason": reference["reason"]}
+                return finish_completed(fastest, unmeasured, completed_faster_than_reference={
+                    "reference_committed_depth": reference["last_depth"],
+                    "reference_seconds_lower_bound": lower_bound,
+                    "completed_native_seconds": fastest["native_seconds"],
+                })
         comparable = _align_balanced_prefixes(comparable, stamps)
-    selected, decision = _choose_measured(preset, comparable, evidence)
+    selected, decision = _choose_measured(preset, comparable, evidence, stamps)
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
         decision.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
     if decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE", "ADMISSION_ONLY_UNVERIFIED"}:
@@ -376,3 +1286,290 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     else:
         decision.pop("speed_status", None)
     return finish(selected, decision)
+
+def order_execution_candidates(candidates, rotations, *, preset="balanced"):
+    """Keep the comparison reference and give different execution strategies pilot time."""
+    candidates = list(dict.fromkeys(candidates))
+    rotations = {key: request for key, request in rotations.items() if key in candidates}
+    first_rotation = next(iter(rotations), None)
+    action_variants = []
+    if first_rotation is not None:
+        coordinates = rotations[first_rotation].get("coordinates")
+        action_variants = [
+            key for key, request in rotations.items()
+            if key.endswith("_decoded") or request.get("coordinates") != coordinates
+        ]
+    structural = ["dihedral_dense", "ranked_dense", "ranked_dense_product", "ranked_dense_grouped",
+                  "ranked_dense_product_prefilter", "ranked_dense_xor_push",
+                  "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
+                  "ranked_dense_adaptive", "ranked_dense_adaptive_control",
+                  "ranked_dense_owner", "segmented_exchange_compact", LOOP_FREE_HASH_ARM, "hash_generator_reduced",
+                  "hash_generator_reduced_compact", "hash_generator_reduced_exact",
+                  "hash_generation_control", "hash_generation_adaptive"]
+    priority = ([first_rotation] if first_rotation is not None else []) + structural
+    if preset == "maxmemory":
+        # Generation delegation varies the expansion schedule. Try the plans
+        # that actually change hash storage or the owner index first.
+        generation_pair = ("hash_generation_adaptive", "hash_generation_control")
+        priority = [key for key in priority if key not in generation_pair]
+        priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
+                         COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
+        return list(dict.fromkeys([
+            *candidates[:1], *(key for key in priority if key in candidates), *action_variants,
+            *(key for key in candidates if key not in generation_pair),
+            *(key for key in generation_pair if key in candidates),
+        ]))
+    return list(dict.fromkeys([
+        *candidates[:1], *(key for key in priority if key in candidates), *action_variants, *candidates,
+    ]))
+
+
+def execution_trial_bound(candidates, preset, external_candidates):
+    """Bound collective launches, including required finalist controls."""
+    candidates = set(candidates)
+    external = candidates.intersection(external_candidates)
+    if len(candidates) <= _FINAL_PILOT_COUNT:
+        return len(external)
+    controls = sum(alternate in candidates and control in external
+                   for alternate, control in _MATCHED_CONTROLS)
+    if preset == "balanced":
+        controls += sum(_dense_pull_control(candidate, candidates) in external
+                        for candidate in _DENSE_PULL_CONTROLS if candidate in candidates)
+    return len(external) + min(len(external), _FINAL_PILOT_COUNT + controls)
+
+
+def _memory_retry_checkpoint(attempts, reference, screen_depth):
+    baseline = next((arm for arm in attempts if arm["candidate"] == reference), None)
+    if baseline is None or baseline.get("capacity_stop") or baseline.get("comparison_excluded"):
+        return None
+
+    def capped_depth(arm):
+        return arm["last_depth"] - int(arm.get("scope") == "FULL_BFS")
+
+    baseline_sizes = baseline.get("layer_sizes") or baseline.get("checkpoint_layer_sizes")
+    baseline_timed = baseline["reason"] in _PILOT_TIMEOUTS
+    if not baseline_sizes and not baseline_timed:
+        return None
+    retry = None
+    for arm in attempts:
+        if arm is baseline or arm.get("comparison_excluded") or arm.get("capacity_stop"):
+            continue
+        sizes = arm.get("layer_sizes") or arm.get("checkpoint_layer_sizes")
+        if not sizes or not (baseline_timed or arm["reason"] in _PILOT_TIMEOUTS):
+            continue
+        limit = min(capped_depth(arm), screen_depth)
+        if baseline_sizes:
+            checkpoint = min(limit, capped_depth(baseline))
+        else:
+            # A killed process supplied no checkpoint. Leave the reference
+            # room to finish while keeping the represented work nontrivial.
+            checkpoint = min(limit, max(1, limit // 3))
+            while checkpoint < limit and sum(sizes[:checkpoint + 1]) < _MIN_WORK:
+                checkpoint += 1
+        if checkpoint < 1 or sum(sizes[:checkpoint + 1]) < _MIN_WORK:
+            continue
+        priority = (checkpoint, bool(arm.get("physical_peak_bytes_by_rank")), arm["reason"] not in _PILOT_TIMEOUTS)
+        if retry is None or priority > retry[0]:
+            retry = priority, arm["candidate"]
+    return None if retry is None else (retry[0][0], retry[1])
+
+
+def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
+                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None):
+    """Screen an open portfolio, then spend the remaining budget on the finalists."""
+    candidates = tuple(dict.fromkeys(candidates))
+    options = dict(first_probe=first_probe, dense_domains=dense_domains,
+                   fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
+                   pilot_directory=pilot_directory)
+    started = monotonic()
+    # Maxmemory compares full-scope physical peaks. Retain exhausted arms
+    # while giving timed-out candidates the remaining launch budget.
+    if preset == "maxmemory" and len(candidates) > _FINAL_PILOT_COUNT and deadline - started >= 10:
+        options["completed_pilots"] = {}
+    if len(candidates) <= _FINAL_PILOT_COUNT or deadline - started < 10:
+        return _compare_execution(graph, candidates, preset, deadline, launch,
+                                  pilot_depth=pilot_depth, **options)
+
+    screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
+    winner, screening = _compare_execution(
+        graph, candidates, preset, started + (deadline - started) * 0.45, launch,
+        pilot_depth=screen_depth, **options,
+    )
+    if screening["status"] == "SMALL_EXACT_GRAPH":
+        return winner, screening
+    if preset == "balanced" and screening.get("scope") == "FULL_BFS" and screening["status"] == "MEASURED":
+        times = screening["compared_seconds"]
+        # The comparison can drop a completed arm, for example when its
+        # adaptive branch never ran. That arm still covered the full graph.
+        full_arms = {
+            attempt["candidate"] for attempt in screening["attempts"]
+            if attempt.get("scope") == "FULL_BFS"
+            and attempt.get("layer_sizes") == screening["matched_layer_sizes"]
+            and attempt.get("comparison_excluded") is None
+        }
+        if full_arms == set(candidates):
+            fastest, runner_up = sorted(times.values())[:2]
+            # A close race still gets a second sample. With a clear lead
+            # and no unmeasured arms, it would only repeat the same work.
+            if fastest > 0 and runner_up >= fastest * 1.5:
+                return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_CLEAR_LEAD")
+            # A second full run is a precision check. Avoid paying for another
+            # worker launch when orchestration dwarfs the cost of the whole
+            # runner-up traversal, even if the native timings are close.
+            launch_overheads = [
+                attempt["wall_seconds"] - attempt["native_seconds"]
+                for attempt in screening["attempts"]
+                if attempt["candidate"] in times
+                and attempt.get("scope") == "FULL_BFS"
+                and attempt.get("wall_seconds") is not None
+                and attempt.get("native_seconds") is not None
+            ]
+            if len(launch_overheads) >= len(times) and min(launch_overheads) >= 16 * runner_up:
+                return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_REPROBE_OVERHEAD")
+    if (
+        preset == "maxmemory"
+        and screening.get("scope") == "FULL_BFS"
+        and screening["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+        and {arm["candidate"] for arm in screening["attempts"] if "guarded_peak_bytes" in arm}
+        == set(candidates)
+    ):
+        # All plans already ran on the entire graph with compatible physical
+        # peak evidence. A deeper checkpoint cannot add any comparable work.
+        return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_MEASURED")
+    # An aligned prefix uses derived timings at the common boundary. The raw
+    # attempt timestamps may describe a longer run and cannot rank finalists.
+    measured = screening.get("compared_seconds", {})
+    ranked = sorted(measured, key=measured.__getitem__)
+    priorities = [winner, *ranked]
+    if ranked and preset == "maxmemory":
+        # Retain the measured speed reference and the best memory alternative.
+        # An arm that misses the slowdown limit on early layers can still
+        # qualify on the larger matched workload in the final round.
+        memory_ranked = sorted(
+            (attempt for attempt in screening["attempts"]
+             if attempt["candidate"] in measured and "guarded_peak_bytes" in attempt),
+            key=lambda attempt: (attempt["guarded_peak_bytes"], measured[attempt["candidate"]]),
+        )
+        priorities = [winner, screening["balanced_reference"],
+                      *(attempt["candidate"] for attempt in memory_ranked), *ranked]
+    final_depth = pilot_depth
+    if not ranked:
+        # A missing reference can make the round inconclusive even when a
+        # late candidate completed the entire graph. Preserve that candidate
+        # before filling the remaining slots with unmeasured defaults.
+        completed = [attempt for attempt in screening["attempts"]
+                     if attempt.get("scope") == "FULL_BFS" and attempt.get("native_seconds") is not None
+                     and attempt.get("comparison_excluded") is None]
+        completed.sort(key=lambda attempt: attempt["native_seconds"])
+        priorities = [*(attempt["candidate"] for attempt in completed), winner]
+        if preset == "maxmemory":
+            retry = _memory_retry_checkpoint(screening["attempts"], candidates[0], screen_depth)
+            if retry is not None:
+                final_depth, arm = retry
+                priorities = [arm, *priorities]
+                screening["memory_retry_checkpoint"] = final_depth
+    if preset == "maxmemory" and screening.get("scope") == "FULL_BFS" and ranked:
+        attempts = {arm["candidate"]: arm["reason"] for arm in screening["attempts"]}
+        retry = [key for key in candidates if key not in attempts
+                 or attempts[key] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}]
+        priorities = [winner, screening["balanced_reference"], *retry, *priorities]
+    final_order = list(dict.fromkeys([candidates[0], *priorities, *candidates]))
+    if any(attempt.get("scope") == "FULL_BFS" for attempt in screening["attempts"]):
+        # A shorter replay can hide a capacity failure already observed on this
+        # graph. Keep the failed arm in screening evidence and spend the final
+        # budget on alternatives that have not hit a storage limit.
+        exhausted = {attempt["candidate"] for attempt in screening["attempts"]
+                     if attempt.get("capacity_stop") is not None
+                     or attempt.get("admission") in EXECUTION_MEMORY_REFUSALS}
+        final_order = [candidate for candidate in final_order if candidate not in exhausted]
+        if exhausted:
+            screening["excluded_from_final_by_capacity"] = sorted(exhausted)
+    finalists = final_order[:_FINAL_PILOT_COUNT]
+    if preset == "maxmemory" and screening.get("scope") == "FULL_BFS" and ranked:
+        # Retain every compatible measured arm. A fresh speed reference can
+        # change the slowdown allowance of arms outside the initial finalists.
+        measured_full = {arm["candidate"] for arm in screening["attempts"]
+                         if "guarded_peak_bytes" in arm}
+        # Cached arms do not count against the three additional native launches.
+        uncached = [key for key in final_order if key not in measured_full][:_FINAL_PILOT_COUNT]
+        finalists = list(dict.fromkeys([
+            *final_order[:1],
+            *(key for key in final_order if key in measured_full),
+            *uncached,
+        ]))
+    # When the hybrid advances, reserve its matched one-shard control.
+    # If the product arm already uses one shard, the compiler omits the
+    # duplicate push recipe and the product arm itself is the control.
+    if preset == "balanced":
+        for candidate in _DENSE_PULL_CONTROLS:
+            if candidate in finalists:
+                push = _dense_pull_control(candidate, candidates)
+                if push in final_order and push not in finalists:
+                    finalists.append(push)
+    for alternate, control in _MATCHED_CONTROLS:
+        if alternate in finalists and control in final_order and control not in finalists:
+            finalists.append(control)
+    selected, final = _compare_execution(
+        graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
+        **dict(options, fallback=winner),
+    )
+    final_inconclusive = final["status"] in {
+        "INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "PHYSICAL_PEAK_UNAVAILABLE",
+    }
+    screening_proved_full = (
+        screening.get("scope") == "FULL_BFS"
+        and screening["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+    ) or (
+        screening["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        and screening.get("unmeasured_baseline", {}).get("reason") != "PILOT_DEADLINE"
+    )
+    final_proved_full = (
+        final.get("scope") == "FULL_BFS"
+        and final["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+    ) or (
+        final["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        and ("completed_faster_than_reference" not in screening
+             or "completed_faster_than_reference" in final)
+    )
+    rejected_in_final = {
+        attempt["candidate"] for attempt in final["attempts"]
+        if attempt.get("comparison_excluded") in {
+            "DIRECT_RANK_PLAN_NOT_VERIFIED", "SEGMENTED_EXCHANGE_NOT_VERIFIED", "HASH_FULL_HISTORY_NOT_VERIFIED",
+            "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED",
+            "LOOP_FREE_ROUTE_NOT_VERIFIED",
+        }
+    }
+    if (final_inconclusive or (screening_proved_full and not final_proved_full)
+            or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full)):
+        if winner in rejected_in_final:
+            selected = next((key for key in (fallback, *candidates)
+                             if key is not None and key not in rejected_in_final), None)
+            if selected is None:
+                raise RuntimeError("EXECUTION_NO_VERIFIED_CANDIDATE")
+            evidence = dict(final, selected=selected, status="INCONCLUSIVE",
+                            speed_status="UNVERIFIED")
+        else:
+            selected, evidence = winner, dict(screening)
+    else:
+        evidence = dict(final)
+        # Both samples cover the whole graph. Compare only finalists observed
+        # in both rounds, retaining the reference on equal means.
+        if (preset == "balanced" and screening.get("scope") == final.get("scope") == "FULL_BFS"
+                and screening.get("matched_layer_sizes") == final.get("matched_layer_sizes")):
+            initial_times = screening["compared_seconds"]
+            final_times = final["compared_seconds"]
+            earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
+            later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
+            fields = ("rank_geometry", "admitted_batches")
+            if len(final_times) > 1 and all(
+                key in earlier and all(earlier[key].get(field) == later[key].get(field) for field in fields)
+                for key in final_times
+            ):
+                mean_times = {key: (initial_times[key] + seconds) / 2 for key, seconds in final_times.items()}
+                selected = min(mean_times, key=mean_times.__getitem__)
+                evidence.update(selected=selected, balanced_reference=selected,
+                                timing_basis="two_round_mean_native_seconds", compared_seconds=mean_times)
+                _bind_selected_pilot(evidence, later[selected])
+    evidence.update(candidates=list(candidates), screening=screening, final_round=final,
+                    attempts=[*screening["attempts"], *final["attempts"]], seconds=monotonic() - started)
+    return selected, evidence

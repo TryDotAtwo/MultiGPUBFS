@@ -1,5 +1,259 @@
 //! Strategy selection and wave-level retry decisions shared by CPU tests
 //! and the native segmented execution path.
+/// Copy the same exact ranks in every bitmap plane. Offsets are in u64 words
+/// relative to each rank's plane, independent of its padding and GPU rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapOwnerCopy {
+    pub source: usize,
+    pub destination: usize,
+    pub source_word: u64,
+    pub destination_word: u64,
+    pub words: u64,
+}
+
+/// Count the current expansion and at most one more per unseen rank, subject
+/// to the pilot cutoff and the forecast horizon of eight layers.
+pub(crate) fn dense_owner_swap_horizon(
+    domain: u64,
+    visited_count: u64,
+    depth: u64,
+    profile_max_layers: Option<u32>,
+) -> u64 {
+    let max_expansions = domain.saturating_sub(visited_count).min(7) + 1;
+    profile_max_layers.map_or(max_expansions, |limit| {
+        u64::from(limit).saturating_sub(depth).min(max_expansions)
+    })
+}
+
+#[test]
+fn dense_owner_swap_horizon_respects_both_bounds() {
+    assert_eq!(dense_owner_swap_horizon(100, 10, 6, None), 8);
+    assert_eq!(dense_owner_swap_horizon(100, 98, 6, None), 3);
+    assert_eq!(dense_owner_swap_horizon(100, 100, 6, None), 1);
+    assert_eq!(dense_owner_swap_horizon(100, 98, 6, Some(8)), 2);
+    assert_eq!(dense_owner_swap_horizon(100, 98, 6, Some(6)), 0);
+}
+
+/// Require both recent frontiers to favor the same physical owner permutation.
+/// Returns the conservative estimated saving per layer, before migration.
+pub fn dense_owner_swap_saving(
+    current: &[u64],
+    previous: &[u64],
+    rank_ns_per_parent: &[u32],
+    pair: (usize, usize),
+) -> u128 {
+    let (left, right) = pair;
+    if current.len() != previous.len() || current.len() != rank_ns_per_parent.len()
+        || left >= current.len() || right >= current.len() || left == right
+        || rank_ns_per_parent.contains(&0)
+    {
+        return 0;
+    }
+    let layer_saving = |counts: &[u64]| {
+        let time = |owner: usize, rank: usize| {
+            u128::from(counts[owner]) * u128::from(rank_ns_per_parent[rank])
+        };
+        let other = (0..counts.len()).filter(|&rank| rank != left && rank != right)
+            .map(|rank| time(rank, rank)).max().unwrap_or(0);
+        other.max(time(left, left)).max(time(right, right))
+            .saturating_sub(other.max(time(left, right)).max(time(right, left)))
+    };
+    layer_saving(current).min(layer_saving(previous))
+}
+
+#[test]
+fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
+    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 1], (0, 1)), 700);
+    assert_eq!(dense_owner_swap_saving(&[100, 10], &[10, 100], &[10, 1], (0, 1)), 0);
+    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 10], (0, 1)), 0);
+    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 0], (0, 1)), 0);
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10, 100], &[90, 20, 95], &[10, 1, 10], (0, 1)), 0
+    );
+}
+
+/// Build migration against separate destination planes so local compaction
+/// can never overwrite a source still needed by a peer.
+pub fn bitmap_owner_copies(
+    owner_before: &[usize],
+    owner_after: &[usize],
+    shard_words: &[u64],
+    source_words: &[u64],
+    destination_words: &[u64],
+) -> Result<Vec<BitmapOwnerCopy>, &'static str> {
+    if owner_before.len() != shard_words.len()
+        || owner_after.len() != shard_words.len()
+        || source_words.len() != destination_words.len()
+        || source_words.is_empty()
+    {
+        return Err("BITMAP_MIGRATION_SHAPE");
+    }
+    let mut source_end = vec![0u64; source_words.len()];
+    let mut destination_end = vec![0u64; source_words.len()];
+    let mut copies = Vec::<BitmapOwnerCopy>::new();
+    for ((&source, &destination), &words) in
+        owner_before.iter().zip(owner_after).zip(shard_words)
+    {
+        if source >= source_words.len() || destination >= destination_words.len() {
+            return Err("BITMAP_MIGRATION_RANK");
+        }
+        if words == 0 {
+            continue;
+        }
+        let source_word = source_end[source];
+        let destination_word = destination_end[destination];
+        source_end[source] = source_word.checked_add(words)
+            .filter(|&end| end <= source_words[source]).ok_or("BITMAP_MIGRATION_SOURCE")?;
+        destination_end[destination] = destination_word.checked_add(words)
+            .filter(|&end| end <= destination_words[destination]).ok_or("BITMAP_MIGRATION_CAPACITY")?;
+        if let Some(last) = copies.last_mut().filter(|last| {
+            last.source == source && last.destination == destination
+                && last.source_word + last.words == source_word
+                && last.destination_word + last.words == destination_word
+        }) {
+            last.words += words;
+        } else {
+            copies.push(BitmapOwnerCopy { source, destination, source_word, destination_word, words });
+        }
+    }
+    Ok(copies)
+}
+
+#[test]
+fn bitmap_migration_copies_every_plane_without_overlap() {
+    let before = [0, 0, 1, 1, 0];
+    let after = [0, 1, 1, 0, 0];
+    let widths = [2, 1, 1, 2, 1];
+    let copies = bitmap_owner_copies(&before, &after, &widths, &[4, 3], &[5, 2]).unwrap();
+    for plane in 0..3 {
+        let source = [[1, 2, 3, 7], [4, 5, 6, 0]].map(|words| words.map(|w| w + 10 * plane));
+        let mut dest = [vec![0; 5], vec![0; 2]];
+        for copy in &copies {
+            let src = copy.source_word as usize;
+            let dst = copy.destination_word as usize;
+            let len = copy.words as usize;
+            dest[copy.destination][dst..dst + len]
+                .copy_from_slice(&source[copy.source][src..src + len]);
+        }
+        assert_eq!(dest[0], [1, 2, 5, 6, 7].map(|w| w + 10 * plane));
+        assert_eq!(dest[1], [3, 4].map(|w| w + 10 * plane));
+    }
+    assert_eq!(bitmap_owner_copies(&before, &after, &widths, &[4, 3], &[4, 3]),
+               Err("BITMAP_MIGRATION_CAPACITY"));
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrontierRange {
+    pub shard: usize,
+    pub segment: usize,
+    pub bank: u32,
+    pub begin: u64,
+    pub end: u64,
+    pub logical_start: u64,
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+impl FrontierRange {
+    /// Detach exactly `rows` from the end of the current frontier in its
+    /// original order. Errors leave the donor's frontier available for retry.
+    pub(crate) fn split_suffix(
+        ranges: &mut Vec<Self>,
+        mut rows: u64,
+    ) -> Result<Vec<Self>, &'static str> {
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        for (index, range) in ranges.iter().copied().enumerate().rev() {
+            let len = range.end.checked_sub(range.begin).ok_or("FRONTIER_RANGE_INVALID")?;
+            if rows > len {
+                rows -= len;
+                continue;
+            }
+            if rows == len {
+                return Ok(ranges.split_off(index));
+            }
+            let offset = len - rows;
+            let logical_start = range.logical_start.checked_add(offset)
+                .ok_or("FRONTIER_LOGICAL_ROW_OVERFLOW")?;
+            let boundary = range.end - rows;
+            let mut suffix = ranges.split_off(index);
+            ranges.push(Self { end: boundary, ..range });
+            suffix[0] = Self { begin: boundary, logical_start, ..range };
+            return Ok(suffix);
+        }
+        Err("FRONTIER_TRANSFER_TOO_LARGE")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frontier_transfer_preserves_bounds_and_identity() {
+    let first = FrontierRange {
+        shard: 2, segment: 3, bank: 1, begin: 7, end: 12, logical_start: 90,
+    };
+    let last = FrontierRange { segment: 4, begin: 0, end: 2, logical_start: 95, ..first };
+    let mut ranges = vec![first, last];
+    assert!(FrontierRange::split_suffix(&mut ranges, 8).is_err());
+    assert_eq!(ranges, [first, last]);
+    let suffix = FrontierRange::split_suffix(&mut ranges, 4).unwrap();
+    assert_eq!(ranges, [FrontierRange { end: 10, ..first }]);
+    assert_eq!(suffix, [FrontierRange { begin: 10, logical_start: 93, ..first }, last]);
+}
+
+/// Estimate a bounded transfer of frontier rows. Both route streams wait for
+/// the parent transfer before generation. Returns pair time, transfer time
+/// and row count in minimization order.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn generation_transfer_rows(
+    donor_rows: u64,
+    donor_row_ns: u64,
+    worker_ns: u128,
+    worker_row_ns: u64,
+    startup_ns: u64,
+    wire_row_ns: u64,
+    receive_rows: u64,
+) -> Option<(u128, u128, u64)> {
+    let limit = donor_rows.min(receive_rows);
+    if donor_row_ns <= wire_row_ns || worker_row_ns == 0 || limit == 0 {
+        return None;
+    }
+    let original = u128::from(donor_rows) * u128::from(donor_row_ns);
+    if original <= worker_ns.saturating_add(u128::from(startup_ns)) {
+        return None;
+    }
+    // The common transfer delay cancels at the crossing. On either side,
+    // the maximum is monotone because the wire slope is below the donor's.
+    let crossing = (original - worker_ns)
+        / (u128::from(donor_row_ns) + u128::from(worker_row_ns));
+    let floor = crossing.min(u128::from(limit)) as u64;
+    [floor, floor.saturating_add(1).min(limit)]
+        .into_iter()
+        .filter(|&rows| rows != 0)
+        .filter_map(|rows| {
+            let donor = u128::from(donor_rows - rows) * u128::from(donor_row_ns);
+            let worker = worker_ns.saturating_add(u128::from(rows) * u128::from(worker_row_ns));
+            let wire = u128::from(startup_ns) + u128::from(rows) * u128::from(wire_row_ns);
+            let time = donor.max(worker).saturating_add(wire);
+            (time < original).then_some((time, wire, rows))
+        })
+        .min()
+}
+
+#[cfg(test)]
+#[test]
+fn generation_transfer_accounts_for_link_cost_on_both_streams() {
+    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 0, 100), Some((500, 0, 50)));
+    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 0, 12), Some((880, 0, 12)));
+    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 10, 100), None);
+    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 480, 1, 100), None);
+    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 100, 1, 100), Some((650, 150, 50)));
+    assert_eq!(
+        generation_transfer_rows(u64::MAX, u64::MAX, 0, u64::MAX, 0, 0, 1),
+        Some((u128::from(u64::MAX) * u128::from(u64::MAX - 1), 0, 1)),
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentStrategy {
     Atomic,
@@ -172,6 +426,24 @@ pub fn bitmap_dense_frontier_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_grouped_prefix_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: [&[u8]; 4] = [
+            b"mgbfs_dense_bitmap_grouped_prefix_scratch_v1\0",
+            b"mgbfs_dense_bitmap_grouped_prefix_v1\0",
+            b"mgbfs_dense_bitmap_grouped_materialize_v1\0",
+            b"mgbfs_dense_bitmap_grouped_select_local_v1\0",
+        ];
+        bitmap_dense_frontier_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_wide_index_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -202,6 +474,28 @@ pub fn dihedral_frontier_abi_ready() -> bool {
     false
 }
 
+pub fn dihedral_frontier_arena_modes() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        if !dihedral_frontier_abi_ready() {
+            return 0;
+        }
+        let symbol = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_topspin_arena_modes_v1\0".as_ptr().cast(),
+            )
+        };
+        if symbol.is_null() {
+            return 0;
+        }
+        let modes: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(symbol) };
+        return unsafe { modes() } & (16 | 32 | 64 | 128 | 256 | 512 | 1024);
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub fn bitmap_dense_rank_interval_abi_ready() -> bool {
     let symbols: &[&[u8]] = &[
@@ -217,6 +511,162 @@ pub fn bitmap_dense_rank_interval_abi_ready() -> bool {
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 pub fn bitmap_dense_rank_interval_abi_ready() -> bool {
     false
+}
+
+pub fn bitmap_dense_multiset_rank_interval_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_pack4_compact_multiset_rank_interval_abi_v1\0",
+            b"mgbfs_dense_bitmap_multiset_rank_interval_abi_v1\0",
+        ];
+        bitmap_dense_rank_interval_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+pub fn bitmap_dense_relative_adjacent_rank_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_segmented_compact_relative_adjacent_rank_v1\0",
+            b"mgbfs_segmented_dense_rank_packet_v1\0",
+            b"mgbfs_dense_bitmap_select_local_v1\0",
+        ];
+        bitmap_pack4_abi_ready()
+            && bitmap_dense_frontier_abi_ready()
+            && packet_transport_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+pub fn bitmap_dense_product_rank_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_segmented_compact_product_rank_v1\0",
+            b"mgbfs_segmented_dense_rank_packet_v1\0",
+            b"mgbfs_bitmap_accept_packet_v1\0",
+            b"mgbfs_dense_bitmap_select_local_v1\0",
+        ];
+        bitmap_dense_frontier_abi_ready()
+            && bitmap_orbit_abi_ready()
+            && packet_transport_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn bitmap_dense_rank_prefilter_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_segmented_compact_rank_prefilter_v1\0",
+            b"mgbfs_segmented_dense_prefilter_scratch_v2\0",
+        ];
+        bitmap_dense_product_rank_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+pub fn bitmap_dense_mixed_rank_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_product_rank_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_segmented_compact_mixed_rank_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
+pub fn bitmap_dense_xor_span_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_product_rank_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_xor_span_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn bitmap_dense_xor_pull_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_dense_bitmap_xor_pull_v1\0",
+            b"mgbfs_nccl_all_gather_words_v1\0",
+        ];
+        bitmap_dense_xor_span_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn bitmap_dense_xor_sparse_pull_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_xor_pull_abi_ready() && !unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, b"mgbfs_nccl_exchange_peer_words_v1\0".as_ptr().cast())
+        }.is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn bitmap_dense_mixed_pull_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_dense_bitmap_mixed_pull_v1\0",
+            b"mgbfs_nccl_all_gather_words_v1\0",
+        ];
+        bitmap_dense_mixed_rank_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -438,6 +888,25 @@ pub fn batch_abi_ready() -> bool {
 pub fn batch_abi_ready() -> bool {
     false
 }
+
+pub fn segmented_loop_free_route_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let kernels: [&[u8]; 2] = [
+            b"mgbfs_segmented_loop_free_route_v1\0",
+            b"mgbfs_segmented_loop_free_scratch_v1\0",
+        ];
+        batch_abi_ready()
+            && kernels.iter().all(|name| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 pub type DenseOriginsFn =
     unsafe extern "C" fn(*const u32, u32, u32, u32, u32, *mut u32, *mut std::ffi::c_void) -> i32;
 #[cfg(all(feature = "cuda", target_os = "linux"))]

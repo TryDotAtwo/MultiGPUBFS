@@ -1,7 +1,24 @@
 """Certified workload bounds; no CPU successor generation in the GPU path."""
 
-from collections import Counter
-from math import comb
+from bisect import bisect_left
+from collections import Counter, deque
+from dataclasses import dataclass, replace
+from itertools import combinations, permutations, product
+from math import comb, factorial, gcd, isqrt, lcm, prod
+
+from .permutation_coordinates import StarTranspositionPaths, XorOrbit
+
+
+_PATH_COEFFICIENT_WORK = 250_000
+_INTERLEAVED_COEFFICIENT_CELLS = 64_000
+_INDEPENDENT_MAX_WIDTH = 256
+_INDEPENDENT_SCAN_WORK = 250_000
+_INDEPENDENT_EXPANSION_WORK = 250_000
+_INDEPENDENT_LOCAL_STATES = 8_192
+_INDEPENDENT_LOCAL_ELEMENTS = 256_000
+_INDEPENDENT_COEFFICIENT_WORK = 250_000
+_XOR_RELATION_OPTIONS = 64
+_XOR_RELATION_HISTOGRAM_WORK = 250_000
 
 
 def _unit_interval_product(widths):
@@ -48,20 +65,261 @@ def independent_swap_frontier_bound(graph):
          "maximum_frontier": comb(dimensions, dimensions // 2)}
 
 
-def transposition_geometry(graph):
-    """Certify the rank domain and global frontier lower bound of swap actions.
+def _path_layer_polynomial(path_counts):
+    sizes = [1]
+    for counts in path_counts:
+        previous = counts[0]
+        for count in counts[1:]:
+            # Multiply by the Gaussian binomial for interleaving the new
+            # group with the previous ones. Each partial product is a
+            # polynomial: [previous + i choose i]_q.
+            for i in range(1, count + 1):
+                numerator_shift = previous + i
+                out = [0] * (len(sizes) + previous)
+                for depth in range(len(out)):
+                    if depth < len(sizes):
+                        out[depth] = sizes[depth]
+                    if depth >= numerator_shift:
+                        out[depth] -= sizes[depth - numerator_shift]
+                    if depth >= i:
+                        out[depth] += out[depth - i]
+                sizes = out
+            previous += count
+    return sizes
 
-    Edges of a connected position component generate every transposition in
-    that component. Components can be rearranged independently, giving the
-    product of their exact multinomial orders. A spanning-tree leaf can be
-    filled with its target symbol in at most m-1 swaps among m remaining
-    positions. Remove it and repeat, also when symbols repeat.
 
-    On a path with distinct symbols, label tokens in their initial path
-    order. Distance is the number of inversions. Independent components have
-    additive distances, so their q-factorials multiply. Skip the exact peak
-    when that calculation would make this geometry query expensive.
-    """
+def _convolve_layers(left, right, check=None):
+    sizes = [0] * (len(left) + len(right) - 1)
+    for prefix, ways in enumerate(left):
+        if check is not None:
+            check()
+        for depth, count in enumerate(right, prefix):
+            sizes[depth] += ways * count
+    return sizes
+
+
+def transposition_path_components(graph):
+    """Compile disjoint position paths and their original generator IDs."""
+    if graph.action["kind"] != "permutation":
+        return None
+    start = graph.start
+    neighbors = [{} for _ in start]
+    for label, move in enumerate(graph.action["generators"]):
+        changed = [position for position, source in enumerate(move) if position != source]
+        if not changed:
+            continue
+        if len(changed) != 2:
+            return None
+        left, right = changed
+        neighbors[left].setdefault(right, label)
+        neighbors[right].setdefault(left, label)
+    unseen = set(range(len(start)))
+    paths = []
+    while unseen:
+        component = [unseen.pop()]
+        for position in component:
+            adjacent = neighbors[position].keys() & unseen
+            unseen.difference_update(adjacent)
+            component.extend(adjacent)
+        if len(component) == 1:
+            paths.append((tuple(component), ()))
+            continue
+        if any(len(neighbors[position]) > 2 for position in component):
+            return None
+        endpoints = [position for position in component if len(neighbors[position]) == 1]
+        if len(endpoints) != 2:
+            return None
+        path = [min(endpoints)]
+        labels = []
+        previous = None
+        while True:
+            following = next((p for p in neighbors[path[-1]] if p != previous), None)
+            if following is None:
+                break
+            labels.append(neighbors[path[-1]][following])
+            previous = path[-1]
+            path.append(following)
+        paths.append((tuple(path), tuple(labels)))
+    return tuple(paths)
+
+
+def transposition_path_distance(paths, start, target, check):
+    """Count inversions of the stable occurrence matching in O(n log n)."""
+    if len(target) != len(start):
+        raise ValueError("TARGET_WIDTH")
+    distance = 0
+    for path, _ in paths:
+        check()
+        positions = {}
+        for rank, position in enumerate(path, 1):
+            positions.setdefault(start[position], deque()).append(rank)
+        tree = [0] * (len(path) + 1)
+        for matched, position in enumerate(path):
+            check()
+            occurrences = positions.get(target[position])
+            if not occurrences:
+                return None
+            rank = occurrences.popleft()
+            # Subtract already matched occurrences to this rank's left.
+            distance += matched
+            prefix = rank
+            while prefix:
+                distance -= tree[prefix]
+                prefix -= prefix & -prefix
+            while rank < len(tree):
+                tree[rank] += 1
+                rank += rank & -rank
+    return distance
+
+
+def transposition_path_witness(paths, start, target, check):
+    """Cross each inversion of the stable occurrence matching once."""
+    if len(target) != len(start):
+        raise ValueError("TARGET_WIDTH")
+    word = []
+    for path, labels in paths:
+        check()
+        current = [start[position] for position in path]
+        wanted = [target[position] for position in path]
+        if Counter(current) != Counter(wanted):
+            return None
+        for index, symbol in enumerate(wanted):
+            check()
+            source = current.index(symbol, index)
+            word.extend(labels[step] for step in range(source - 1, index - 1, -1))
+            current[index + 1:source + 1] = current[index:source]
+            current[index] = symbol
+    return tuple(word)
+
+
+@dataclass(frozen=True)
+class _TranspositionPathPlan:
+    positions: tuple
+    symbols: tuple
+    counts: tuple
+    maximum: int
+    occurrences: tuple = ()
+    strides: tuple = ()
+    suffix_maxima: tuple = ()
+    region_symbols: tuple = ()
+    region_parent: tuple[int, int] | None = None
+
+
+def _path_plan(positions, occurrences, *, region_parent=None):
+    counts = tuple(map(len, occurrences.values()))
+    size = len(positions)
+    maximum = (size * size - sum(count * count for count in counts)) // 2
+    interleaved = any(indices[-1] - indices[0] + 1 != len(indices) for indices in occurrences.values())
+    return _TranspositionPathPlan(
+        tuple(positions), tuple(occurrences), counts, maximum,
+        tuple(map(tuple, occurrences.values())) if interleaved else (),
+        region_parent=region_parent,
+    )
+
+
+def _append_path_factors(paths, positions, occurrences):
+    path = _path_plan(positions, occurrences)
+    if not path.occurrences:
+        paths.append(path)
+        return
+    regions = []
+    end = -1
+    for symbol, indices in occurrences.items():
+        if indices[0] > end:
+            regions.append({})
+        regions[-1][symbol] = indices
+        end = max(end, indices[-1])
+    if len(regions) == 1:
+        paths.append(path)
+        return
+
+    # All occurrences in one region precede every occurrence in the next.
+    # Therefore the cross-region inversions depend only on the coarse word.
+    # Within a region only the order of its own occurrences matters.
+    counts = tuple(sum(map(len, region.values())) for region in regions)
+    maximum = (len(positions) ** 2 - sum(count * count for count in counts)) // 2
+    singletons = tuple(next(iter(region)) if len(region) == 1 else None for region in regions)
+    parent = len(paths)
+    paths.append(_TranspositionPathPlan(
+        tuple(positions), tuple(range(len(regions))), counts, maximum, region_symbols=singletons,
+    ))
+    begin = 0
+    for index, (region, count) in enumerate(zip(regions, counts)):
+        end = begin + count
+        if len(region) > 1:
+            local = {symbol: [position - begin for position in indices]
+                     for symbol, indices in region.items()}
+            paths.append(_path_plan(positions[begin:end], local, region_parent=(parent, index)))
+        begin = end
+
+
+def _unused_before(occurrences, consumed, position):
+    return position - sum(min(count, bisect_left(indices, position))
+                          for indices, count in zip(occurrences, consumed))
+
+
+def _interleaved_suffix_histograms(path, strides, slots, keep_paths):
+    """Count inversions internal to the unused suffix for every count vector."""
+    histograms = [None] * slots
+    histograms[-1] = [1]
+    for key in range(slots - 2, -1, -1):
+        consumed = tuple(key // stride % (count + 1) for stride, count in zip(strides, path.counts))
+        histogram = []
+        for symbol, count in enumerate(consumed):
+            if count == path.counts[symbol]:
+                continue
+            # Taking the earliest unused occurrence of this symbol puts it
+            # ahead of every still-unused occurrence at a smaller source index.
+            first = path.occurrences[symbol][count]
+            shift = _unused_before(path.occurrences, consumed, first)
+            tail = histograms[key + strides[symbol]]
+            width = shift + len(tail)
+            if width > len(histogram):
+                histogram.extend([0] * (width - len(histogram)))
+            for index, ways in enumerate(tail, shift):
+                histogram[index] += ways
+        histograms[key] = histogram
+    result = histograms[0]
+    maxima = tuple(len(histogram) - 1 for histogram in histograms) if keep_paths else ()
+    return result, maxima
+
+
+def _path_histograms(paths, keep_paths):
+    contiguous = [path for path in paths if not path.occurrences]
+    degree = sum(path.maximum for path in contiguous)
+    counts = [sorted(path.counts, reverse=True) for path in contiguous]
+    work = (degree + 1) * sum(sum(row[1:]) for row in counts)
+    cells = 0
+    interleaved = {}
+    for index, path in enumerate(paths):
+        if not path.occurrences:
+            continue
+        strides, slots = [], 1
+        for count in path.counts:
+            strides.append(slots)
+            slots *= count + 1
+        width = path.maximum + 1
+        cells += slots * width
+        work += slots * len(path.counts) * (width + sum(count.bit_length() for count in path.counts))
+        work += (degree + 1) * width
+        degree += path.maximum
+        if cells > _INTERLEAVED_COEFFICIENT_CELLS or work > _PATH_COEFFICIENT_WORK:
+            return None, ()
+        interleaved[index] = tuple(strides), slots
+    if work > _PATH_COEFFICIENT_WORK:
+        return None, ()
+
+    sizes = _path_layer_polynomial(counts)
+    for index, (strides, slots) in interleaved.items():
+        path = paths[index]
+        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths)
+        sizes = _convolve_layers(sizes, histogram)
+        if keep_paths:
+            paths[index] = replace(path, maximum=len(histogram) - 1, strides=strides, suffix_maxima=maxima)
+    return tuple(sizes), tuple(paths) if keep_paths else ()
+
+
+def _transposition_geometry(graph, *, keep_paths=False):
     action = graph.action
     if action['kind'] != 'permutation':
         return None
@@ -79,7 +337,7 @@ def transposition_geometry(graph):
 
     unseen = set(range(len(start)))
     domain, diameter = 1, 0
-    path_sizes = []
+    paths = []
     exact_paths = True
     while unseen:
         component = [unseen.pop()]
@@ -97,19 +355,1285 @@ def transposition_geometry(graph):
             domain *= comb(seen, count)
         diameter += comb(size, 2)
         degrees = [len(neighbors[position]) for position in component]
-        if len(counts) == size and max(degrees) <= 2 and sum(degrees) == 2 * (size - 1):
-            path_sizes.append(size)
-        else:
+        if max(degrees) > 2 or sum(degrees) != 2 * (size - 1):
             exact_paths = False
+            continue
+        position = min(p for p in component if len(neighbors[p]) == 1)
+        ordered = []
+        prior = None
+        while position is not None:
+            ordered.append(position)
+            following = next((p for p in neighbors[position] if p != prior), None)
+            prior, position = position, following
+        occurrences = {}
+        for index, position in enumerate(ordered):
+            occurrences.setdefault(start[position], []).append(index)
+        _append_path_factors(paths, ordered, occurrences)
 
     diameter = min(diameter, domain - 1)
-    peak = None
-    if exact_paths and diameter * sum(path_sizes) <= 250_000:
-        peak = max(_unit_interval_product(width for size in path_sizes for width in range(2, size + 1)))
+    layers, plans = _path_histograms(paths, keep_paths) if exact_paths else (None, ())
+    if layers is not None:
+        if sum(layers) != domain:
+            raise RuntimeError("TRANSPOSITION_LAYER_DOMAIN_MISMATCH")
+        diameter = len(layers) - 1
+    peak = max(layers) if layers is not None else None
     # Apart from the one seed, the remaining states occupy at most diameter layers.
-    minimum = peak if peak is not None else (domain - 2) // diameter + 1
-    return {'kind': 'CERTIFIED_TRANSPOSITION_COMPONENTS', 'rank_domain': domain,
-            'diameter_upper_bound': diameter, 'minimum_peak_frontier': minimum, 'maximum_frontier': peak}
+    minimum = peak if peak is not None else (domain - 2) // diameter + 1 if diameter else 1
+    geometry = {'kind': 'CERTIFIED_TRANSPOSITION_COMPONENTS', 'rank_domain': domain,
+                'diameter_upper_bound': diameter, 'minimum_peak_frontier': minimum, 'maximum_frontier': peak}
+    return geometry, layers, plans
+
+
+def transposition_geometry(graph, *, include_layers=False):
+    """Certify domain and frontier bounds of isolated adjacent-swap components.
+
+    In a connected position component the exact domain is multinomial,
+    even if the edges branch. Moving each target token to a spanning-tree
+    leaf and removing that leaf gives a diameter upper bound. When the
+    changing components are paths, independent inversion distances add.
+    Contiguous symbol blocks use Gaussian multinomials. Interleaving is
+    factored into disjoint regions and counted with bounded suffix histograms.
+    """
+    planned = _transposition_geometry(graph)
+    if planned is None:
+        return None
+    geometry, layers, _ = planned
+    if include_layers and layers is not None:
+        geometry['layer_sizes'] = layers
+    return geometry
+
+
+@dataclass(frozen=True)
+class TranspositionPathLayers:
+    """Exact layers and state enumeration for disjoint adjacent-swap paths."""
+
+    start: tuple
+    paths: tuple
+    sizes: tuple
+    domain: int
+
+    @classmethod
+    def compile(cls, graph):
+        # Bound recursive enumeration depth independently of the number
+        # and size of coefficients in the layer histogram.
+        if graph.state_elements > 256:
+            return None
+        planned = _transposition_geometry(graph, keep_paths=True)
+        if planned is None:
+            return None
+        geometry, sizes, paths = planned
+        if sizes is None:
+            return None
+        return cls(tuple(graph.start), paths, sizes, geometry["rank_domain"])
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.start)
+        region_at = [0] * len(state)
+        suffix_maxima = [0] * (len(self.paths) + 1)
+        for i in range(len(self.paths) - 1, -1, -1):
+            suffix_maxima[i] = self.paths[i].maximum + suffix_maxima[i + 1]
+
+        def visit(path_index, remaining):
+            if path_index == len(self.paths):
+                yield tuple(state)
+                return
+            path = self.paths[path_index]
+            positions = path.positions
+            if path.region_parent is not None:
+                parent, region = path.region_parent
+                positions = tuple(position for position in self.paths[parent].positions
+                                  if region_at[position] == region)
+            if path.suffix_maxima:
+                yield from interleaved(path, path_index, positions, [0] * len(path.symbols), 0, 0, remaining)
+            else:
+                output = region_at if path.region_symbols else state
+                yield from contiguous(path, path_index, positions, output, list(path.counts), 0, remaining, path.maximum)
+
+        def contiguous(path, path_index, positions, output, counts, index, remaining, capacity):
+            size = len(positions)
+            if index == size:
+                if path.region_symbols:
+                    for position in positions:
+                        symbol = path.region_symbols[region_at[position]]
+                        if symbol is not None:
+                            state[position] = symbol
+                yield from visit(path_index + 1, remaining)
+                return
+            lower = 0
+            later = suffix_maxima[path_index + 1]
+            for symbol, count in enumerate(counts):
+                if count:
+                    following = capacity - (size - index - count)
+                    if lower <= remaining <= lower + following + later:
+                        counts[symbol] -= 1
+                        output[positions[index]] = path.symbols[symbol]
+                        yield from contiguous(
+                            path, path_index, positions, output, counts, index + 1, remaining - lower, following,
+                        )
+                        counts[symbol] += 1
+                    lower += count
+
+        def interleaved(path, path_index, positions, consumed, key, index, remaining):
+            if index == len(positions):
+                yield from visit(path_index + 1, remaining)
+                return
+            later = suffix_maxima[path_index + 1]
+            for symbol, count in enumerate(consumed):
+                if count == path.counts[symbol]:
+                    continue
+                first = path.occurrences[symbol][count]
+                shift = _unused_before(path.occurrences, consumed, first)
+                child = key + path.strides[symbol]
+                # Remaining multiset words are connected by adjacent swaps,
+                # so all inversion counts between 0 and the maximum occur.
+                if 0 <= remaining - shift <= path.suffix_maxima[child] + later:
+                    state[positions[index]] = path.symbols[symbol]
+                    consumed[symbol] += 1
+                    yield from interleaved(
+                        path, path_index, positions, consumed, child, index + 1, remaining - shift,
+                    )
+                    consumed[symbol] -= 1
+
+        yield from visit(0, depth)
+
+
+def _star_outer_cycle_cost(length):
+    return 0 if length == 1 else length + 1
+
+
+def _star_layer_coefficients(maximum_leaves, check):
+    outer = [(1,)]
+    with_pivot = [(1,)]
+    for leaves in range(1, maximum_leaves + 1):
+        check()
+        # Order the other positions in the cycle of the least unused leaf.
+        # A size-j cycle leaves an independent permutation on leaves-j leaves.
+        counts = [0] * (leaves + leaves // 2 + 1)
+        orders = 1
+        for length in range(1, leaves + 1):
+            shift = _star_outer_cycle_cost(length)
+            for depth, count in enumerate(outer[leaves - length], shift):
+                counts[depth] += orders * count
+            orders *= leaves - length
+        outer.append(tuple(counts))
+
+        counts = [0] * len(counts)
+        orders = 1
+        for used in range(leaves + 1):
+            # The pivot's cycle costs one move per leaf in it.
+            for depth, count in enumerate(outer[leaves - used], used):
+                counts[depth] += orders * count
+            orders *= leaves - used
+        with_pivot.append(tuple(counts))
+    return tuple(outer), tuple(with_pivot)
+
+
+def _layer_coefficient(sizes, depth):
+    return sizes[depth] if 0 <= depth < len(sizes) else 0
+
+
+@dataclass(frozen=True)
+class StarTranspositionLayers:
+    """Cycle-count histogram and layer enumeration of certified stars."""
+
+    start: tuple
+    stars: tuple
+    outer_sizes: tuple
+    local_sizes: tuple
+    suffix_sizes: tuple
+    domain: int
+
+    backend = "analytic_star_transpositions"
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        # Bound the cubic coefficient loop and recursive state enumeration.
+        if graph.state_elements > 128:
+            return None
+        check = check if check is not None else lambda: None
+        paths = StarTranspositionPaths.compile(graph, check)
+        if paths is None:
+            return None
+        stars = tuple((pivot, tuple(sorted(labels))) for pivot, labels in paths.stars if labels)
+        outer, local = _star_layer_coefficients(max(len(leaves) for _, leaves in stars), check)
+        suffix = [(1,)] * (len(stars) + 1)
+        for i in range(len(stars) - 1, -1, -1):
+            suffix[i] = tuple(_convolve_layers(local[len(stars[i][1])], suffix[i + 1], check))
+        domain = prod(factorial(len(leaves) + 1) for _, leaves in stars)
+        if sum(suffix[0]) != domain:
+            raise RuntimeError("STAR_TRANSPOSITION_LAYER_DOMAIN")
+        return cls(paths.start, stars, outer, local, tuple(suffix), domain)
+
+    def layer_sizes(self):
+        return self.suffix_sizes[0]
+
+    def iter_layer_states(self, depth):
+        if not _layer_coefficient(self.layer_sizes(), depth):
+            return
+        state = list(self.start)
+
+        def write_cycle(first, tail):
+            previous = first
+            for position in tail:
+                state[previous] = self.start[position]
+                previous = position
+            state[previous] = self.start[first]
+
+        def write_outer(unused, distance, index, later):
+            if distance == 0:
+                for position in unused:
+                    state[position] = self.start[position]
+                yield from visit(index + 1, later)
+                return
+            first, *others = unused
+            leaves = len(unused)
+            for length in range(1, leaves + 1):
+                child_distance = distance - _star_outer_cycle_cost(length)
+                if not _layer_coefficient(self.outer_sizes[leaves - length], child_distance):
+                    continue
+                for tail in permutations(others, length - 1):
+                    write_cycle(first, tail)
+                    used = set(tail)
+                    after = tuple(position for position in others if position not in used)
+                    yield from write_outer(after, child_distance, index, later)
+
+        def visit(index, remaining):
+            if index == len(self.stars):
+                yield tuple(state)
+                return
+            pivot, positions = self.stars[index]
+            leaves = len(positions)
+            for distance, count in enumerate(self.local_sizes[leaves]):
+                later = remaining - distance
+                if not count or not _layer_coefficient(self.suffix_sizes[index + 1], later):
+                    continue
+                for used in range(min(distance, leaves) + 1):
+                    if not _layer_coefficient(self.outer_sizes[leaves - used], distance - used):
+                        continue
+                    for tail in permutations(positions, used):
+                        write_cycle(pivot, tail)
+                        used_positions = set(tail)
+                        unused = tuple(position for position in positions if position not in used_positions)
+                        yield from write_outer(unused, distance - used, index, later)
+
+        yield from visit(0, depth)
+
+
+@dataclass(frozen=True)
+class IndependentPermutationLayers:
+    """Cartesian sums of exact directed layers on independent position blocks."""
+
+    backend = "analytic_independent_permutation"
+    start: tuple
+    components: tuple
+    sizes: tuple
+    domain: int
+    moves_by_label: tuple
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        if action["kind"] != "permutation":
+            return None
+        start = tuple(graph.start)
+        projected = _independent_permutation_components(start, action["generators"], check)
+        if projected is None:
+            return None
+
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        components = []
+        moves_by_label = [None] * graph.generator_count
+        sizes = [1]
+        for positions, labels_by_move in projected:
+            if not labels_by_move:
+                continue
+            moves = tuple((move, labels[0]) for move, labels in labels_by_move.items())
+            width = len(positions)
+            expansion_work = width * len(moves)
+            # Each discovered state must be expanded to prove exhaustion.
+            # Refuse before retaining a state that cannot fit these budgets.
+            state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
+            seed = tuple(start[position] for position in positions)
+            layers = _local_permutation_layers(seed, moves, state_limit, check)
+            if layers is None:
+                return None
+            counts = tuple(map(len, layers))
+            local_states = sum(counts)
+            remaining_states -= local_states
+            remaining_elements -= width * local_states
+            remaining_work -= expansion_work * local_states
+            if len(layers) < 2:
+                continue
+            remaining_coefficients -= len(sizes) * len(counts)
+            if remaining_coefficients < 0:
+                return None
+            sizes = _convolve_layers(sizes, counts, check)
+            for move, labels in labels_by_move.items():
+                for label in labels:
+                    moves_by_label[label] = len(components), move
+            components.append((positions, layers, moves))
+
+        if len(components) < 2:
+            return None
+        # An edge can spend a move in only one changing block. Project any
+        # path for the distance lower bound, then concatenate local witnesses
+        # for the matching upper bound. Local reachable tuples multiply.
+        return cls(start, tuple(components), tuple(sizes), sum(sizes), tuple(moves_by_label))
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def nearest(self, targets, check):
+        depths = self._depths()
+        best = min(self._path_targets(targets, depths, check), key=lambda item: item[:2], default=None)
+        if best is None:
+            return None
+        distance, index, target, local_targets = best
+        return distance, index, target, self._shortest_word(local_targets, depths, check)
+
+    def _depths(self):
+        return tuple(
+            {state: depth for depth, layer in enumerate(layers) for state in layer}
+            for _, layers, _ in self.components
+        )
+
+    def _path_targets(self, targets, depths, check):
+        active = {position for positions, _, _ in self.components for position in positions}
+        fixed = tuple((i, value) for i, value in enumerate(self.start) if i not in active)
+        for index, target in targets:
+            check()
+            if any(target[i] != value for i, value in fixed):
+                continue
+            local_targets = tuple(
+                tuple(target[position] for position in positions) for positions, _, _ in self.components
+            )
+            local_depths = tuple(lookup.get(state, -1) for lookup, state in zip(depths, local_targets))
+            if -1 not in local_depths:
+                yield sum(local_depths), index, target, local_targets
+
+    def path_targets(self, targets, check):
+        return self._path_targets(targets, self._depths(), check)
+
+    def window_start(self):
+        return tuple(layers[0][0] for _, layers, _ in self.components)
+
+    def window_step(self, state, move):
+        return tuple(state[index] for index in move)
+
+    def window_reverse_distances(self, component, target, check):
+        from .permutation_coordinates import _inverse_sources
+
+        _, layers, moves = self.components[component]
+        inverses = tuple(_inverse_sources(move) for move, _ in moves)
+        # A finite orbit under permutations is closed under the inverse moves:
+        # each inverse is a positive power of its forward permutation.
+        distances = {target: 0}
+        pending = deque([target])
+        period = 0
+        while pending:
+            check()
+            state = pending.popleft()
+            depth = distances[state] + 1
+            for move in inverses:
+                parent = self.window_step(state, move)
+                if parent not in distances:
+                    distances[parent] = depth
+                    pending.append(parent)
+                elif period != 1:
+                    # The distance differences telescope along any walk.
+                    period = gcd(period, depth - distances[parent])
+        if len(distances) != sum(map(len, layers)):
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distances, period
+
+    def _shortest_word(self, states, depths, check):
+        from .permutation_coordinates import _inverse_sources
+
+        for (_, _, moves), state, lookup in zip(self.components, states, depths):
+            check()
+            depth = lookup[state]
+            if depth == 0:
+                continue
+            inverses = tuple((_inverse_sources(move), label) for move, label in moves)
+            reversed_word = []
+            for previous_depth in range(depth - 1, -1, -1):
+                check()
+                for inverse, label in inverses:
+                    parent = tuple(state[index] for index in inverse)
+                    if lookup.get(parent) == previous_depth:
+                        reversed_word.append(label)
+                        state = parent
+                        break
+                else:
+                    raise RuntimeError("ANALYTIC_PRODUCT_PREDECESSOR_MISMATCH")
+            yield from reversed(reversed_word)
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.start)
+        suffix_depth = [0] * (len(self.components) + 1)
+        for i in range(len(self.components) - 1, -1, -1):
+            suffix_depth[i] = suffix_depth[i + 1] + len(self.components[i][1]) - 1
+
+        def visit(index, remaining):
+            if index == len(self.components):
+                yield tuple(state)
+                return
+            positions, layers, _ = self.components[index]
+            lower = max(0, remaining - suffix_depth[index + 1])
+            upper = min(remaining, len(layers) - 1)
+            for local_depth in range(lower, upper + 1):
+                for local_state in layers[local_depth]:
+                    for position, value in zip(positions, local_state):
+                        state[position] = value
+                    yield from visit(index + 1, remaining - local_depth)
+
+        yield from visit(0, depth)
+
+
+def _independent_permutation_components(start, generators, check):
+    from .permutation_coordinates import position_components
+
+    def checked_generators():
+        for generator in generators:
+            check()
+            yield generator
+
+    blocks = position_components(len(start), generators if check is None else checked_generators())
+    blocks = tuple(block for block in blocks if any(start[position] != start[block[0]] for position in block[1:]))
+    if len(blocks) < 2:
+        return None
+    owner = [-1] * len(start)
+    local_index = [0] * len(start)
+    for component, block in enumerate(blocks):
+        for index, position in enumerate(block):
+            owner[position] = component
+            local_index[position] = index
+    projected = [{} for _ in blocks]
+    for label, generator in enumerate(generators if check is None else checked_generators()):
+        component = -1
+        for position, source in enumerate(generator):
+            if source == position or owner[position] < 0:
+                continue
+            if component >= 0 and component != owner[position]:
+                return None
+            component = owner[position]
+        if component >= 0:
+            move = tuple(local_index[generator[position]] for position in blocks[component])
+            projected[component].setdefault(move, []).append(label)
+    return tuple(zip(blocks, projected))
+
+
+def _local_permutation_layers(start, moves, state_limit, check):
+    if state_limit < 1:
+        return None
+    seen = {start}
+    layers = [(start,)]
+    while True:
+        following = []
+        for state in layers[-1]:
+            if check is not None:
+                check()
+            for move, _ in moves:
+                child = tuple(state[index] for index in move)
+                if child in seen:
+                    continue
+                if len(seen) == state_limit:
+                    return None
+                seen.add(child)
+                following.append(child)
+        if not following:
+            return tuple(layers)
+        layers.append(tuple(following))
+
+
+@dataclass(frozen=True)
+class XorGeneratorRelations:
+    """Exact XOR distances with a bounded number of redundant move choices."""
+
+    backend = "analytic_xor_relations"
+    orbit: XorOrbit
+    unit_labels: dict
+    independent_axes: int
+    blocks: tuple
+
+    @classmethod
+    def compile(cls, orbit, check):
+        unit_labels, redundant = {}, {}
+        for label, mask in enumerate(orbit.masks):
+            check()
+            if mask:
+                labels = redundant if mask & (mask - 1) else unit_labels
+                labels.setdefault(mask, label)
+        if (len(unit_labels) != len(orbit.basis) or not redundant
+                or len(redundant) >= _XOR_RELATION_OPTIONS):
+            return None
+
+        # Redundant moves in disjoint supports can be optimized separately.
+        supports = []
+        for mask in redundant:
+            merged = mask
+            independent = []
+            for support in supports:
+                if support & mask:
+                    merged |= support
+                else:
+                    independent.append(support)
+            supports = [*independent, merged]
+
+        blocks = []
+        limit = _XOR_RELATION_OPTIONS
+        for support in supports:
+            moves = tuple((mask, label) for mask, label in redundant.items() if mask & support)
+            if limit == 0:
+                return None
+            # Only the resulting XOR delta affects which unit moves remain.
+            # A bounded BFS keeps the shortest redundant word for each delta,
+            # even when exponentially many redundant subsets have that delta.
+            minimum = {0: ()}
+            pending = [0]
+            for delta in pending:
+                check()
+                for mask, label in moves:
+                    child = delta ^ mask
+                    if child not in minimum:
+                        if len(minimum) == limit:
+                            return None
+                        minimum[child] = (*minimum[delta], label)
+                        pending.append(child)
+            limit -= len(minimum)
+            blocks.append((support, tuple(minimum.items())))
+        return cls(orbit, unit_labels, (orbit.domain - 1) ^ sum(supports), tuple(blocks))
+
+    @property
+    def masks(self):
+        # Ranking can collapse aliases. Window must receive each original ID.
+        return self.orbit.masks
+
+    def encode(self, state):
+        return self.orbit.encode(state)
+
+    def distance(self, rank):
+        distance = (rank & self.independent_axes).bit_count()
+        for support, choices in self.blocks:
+            local = rank & support
+            distance += min(len(labels) + (local ^ delta).bit_count() for delta, labels in choices)
+        return distance
+
+    def shortest_word(self, rank):
+        word = []
+        for support, choices in self.blocks:
+            local = rank & support
+            delta, labels = min(choices, key=lambda move: len(move[1]) + (local ^ move[0]).bit_count())
+            word.extend(labels)
+            rank ^= delta
+        while rank:
+            bit = rank & -rank
+            word.append(self.unit_labels[bit])
+            rank ^= bit
+        return tuple(word)
+
+
+@dataclass(frozen=True)
+class _XorWeightLayers:
+    axes: tuple
+    profiles: tuple
+    counts: tuple
+
+    @classmethod
+    def compile(cls, support, choices, work_left, check):
+        # Bit positions flipped by the same options can be permuted freely.
+        # A profile records their weights, with no need to visit their subsets.
+        groups = {}
+        while support:
+            bit = support & -support
+            signature = tuple(bool(bit & delta) for delta, _ in choices)
+            groups.setdefault(signature, []).append(bit)
+            support ^= bit
+        signatures = tuple(groups)
+        axes = tuple(map(tuple, groups.values()))
+        widths = tuple(map(len, axes))
+        profile_count = prod(width + 1 for width in widths)
+        work = profile_count * len(choices) * len(widths)
+        if work > work_left:
+            return None
+        binomials = tuple(tuple(comb(width, weight) for weight in range(width + 1)) for width in widths)
+        coefficients = tuple(
+            (len(labels), tuple(signature[index] for signature in signatures))
+            for index, (_, labels) in enumerate(choices)
+        )
+        profiles = [[] for _ in range(sum(widths) + 1)]
+        counts = [0] * len(profiles)
+        for weights in product(*(range(width + 1) for width in widths)):
+            check()
+            depth = min(changes + sum(width - weight if flip else weight
+                                      for width, weight, flip in zip(widths, weights, flips))
+                        for changes, flips in coefficients)
+            profiles[depth].append(weights)
+            counts[depth] += prod(row[weight] for row, weight in zip(binomials, weights))
+        end = max(i for i, count in enumerate(counts) if count) + 1
+        return cls(axes, tuple(map(tuple, profiles[:end])), tuple(counts[:end])), work
+
+    def iter_ranks(self, depth):
+        def expand(index, weights, rank):
+            if index == len(self.axes):
+                yield rank
+                return
+            for subset in combinations(self.axes[index], weights[index]):
+                yield from expand(index + 1, weights, rank | sum(subset))
+
+        for weights in self.profiles[depth]:
+            yield from expand(0, weights, 0)
+
+
+@dataclass(frozen=True)
+class XorRelationLayers:
+    """Exact layer counts and streaming output on a bounded weight quotient."""
+
+    backend = XorGeneratorRelations.backend
+    orbit: XorOrbit
+    factors: tuple
+    sizes: tuple
+
+    @classmethod
+    def compile(cls, orbit, check):
+        if len(orbit.basis) > _INDEPENDENT_MAX_WIDTH:
+            return None
+        relations = XorGeneratorRelations.compile(orbit, check)
+        if relations is None:
+            return None
+        blocks = relations.blocks
+        if relations.independent_axes:
+            blocks = (*blocks, (relations.independent_axes, ((0, ()),)))
+        work_left = _XOR_RELATION_HISTOGRAM_WORK
+        factors, sizes = [], [1]
+        for support, choices in blocks:
+            factor = _XorWeightLayers.compile(support, choices, work_left, check)
+            if factor is None:
+                return None
+            local, work = factor
+            factors.append(local)
+            work_left -= work
+            sizes = _convolve_layers(sizes, local.counts, check)
+        return cls(orbit, tuple(factors), tuple(sizes))
+
+    @property
+    def domain(self):
+        return self.orbit.domain
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        suffix = [0] * (len(self.factors) + 1)
+        for i in range(len(self.factors) - 1, -1, -1):
+            suffix[i] = suffix[i + 1] + len(self.factors[i].counts) - 1
+
+        def visit(index, remaining, rank):
+            if index == len(self.factors):
+                yield self.orbit.decode(rank)
+                return
+            factor = self.factors[index]
+            lower = max(0, remaining - suffix[index + 1])
+            for local in range(lower, min(len(factor.counts), remaining + 1)):
+                for item in factor.iter_ranks(local):
+                    yield from visit(index + 1, remaining - local, rank | item)
+
+        yield from visit(0, depth, 0)
+
+
+@dataclass(frozen=True)
+class _CyclicFactor:
+    layers: tuple
+    distances: tuple
+    parents: tuple
+    period: int
+
+    @classmethod
+    def compile(cls, modulus, steps, check):
+        distances = [0] + [-1] * (modulus - 1)
+        parents = [None] * modulus
+        layers = [[0]]
+        period = 0
+        while True:
+            following = []
+            for phase in layers[-1]:
+                if check is not None:
+                    check()
+                for step, label in steps.items():
+                    child = (phase + step) % modulus
+                    if distances[child] < 0:
+                        distances[child] = len(layers)
+                        parents[child] = phase, label
+                        following.append(child)
+                    elif period != 1:
+                        period = gcd(period, distances[phase] + 1 - distances[child])
+            if not following:
+                return cls(tuple(map(tuple, layers)), tuple(distances), tuple(parents), period)
+            layers.append(following)
+
+
+@dataclass(frozen=True)
+class _CyclicCoordinates:
+    indices: tuple
+    modulus: int
+    directions: tuple
+    bases: tuple
+
+    def coefficients(self, phases):
+        combined = [0] * len(self.directions)
+        for modulus, lift, basis in self.bases:
+            remainder, coefficients = _reduce_cyclic_vector(phases, basis, modulus)
+            if any(remainder):
+                return None
+            # Undo the row reductions to recover the original action axes.
+            for i in range(len(basis) - 1, -1, -1):
+                _, _, inverse, previous = basis[i]
+                scalar = coefficients[i] = coefficients[i] * inverse % modulus
+                for j, value in enumerate(previous):
+                    coefficients[j] = (coefficients[j] - scalar * value) % modulus
+                combined[i] += lift * scalar
+        return [value % self.modulus for value in combined]
+
+
+@dataclass(frozen=True)
+class CyclicTranslationLayers:
+    """Exact ranks and directed layers for independent cyclic directions."""
+
+    backend = "analytic_cyclic_translation"
+    _prime_only = False
+    start: tuple
+    fixed: tuple
+    modulus: int
+    cycles: tuple
+    coordinates: tuple
+    factors: tuple
+    sizes: tuple
+    domain: int
+    moves_by_label: tuple
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        start = tuple(graph.start)
+        matrix = action["kind"] == "matrix"
+        if action["kind"] == "permutation":
+            phases = _cyclic_phase_actions(start, action["generators"], check)
+        elif matrix and not cls._prime_only:
+            phases = _matrix_translation_phases(start, action, check)
+        else:
+            return None
+        if phases is None:
+            return None
+        cycles, vectors = phases
+        periods = tuple(len(rotations) for _, rotations in cycles)
+        modulus = lcm(*periods)
+        if not matrix and modulus < 3:
+            return None
+        # A prime LCM must itself be a local period and fit within the width.
+        prime = not matrix and modulus <= width and all(
+            modulus % factor for factor in range(2, isqrt(modulus) + 1)
+        )
+        if cls._prime_only and not prime:
+            return None
+
+        coordinates, factors, sizes = [], [], [1]
+        moves_by_label = [None] * graph.generator_count
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        domain = 1
+        for indices, labels in _cyclic_support_groups(len(cycles), vectors, check):
+            if check is not None:
+                check()
+            radix = lcm(*(periods[index] for index in indices))
+            if radix > remaining_states:
+                return None
+            spacing = tuple(radix // periods[index] for index in indices)
+            # Each distinguishable local phase embeds in its cyclic group.
+            # Multiplication by a CRT unit preserves these subgroups.
+            projected = [(label, tuple(vectors[label][index] * scale for index, scale in zip(indices, spacing)))
+                         for label in labels]
+            moduli = _prime_power_projections(radix)
+            lines = _cyclic_directions(projected, len(indices), radix, moduli, check)
+            if lines is None:
+                return None
+            remaining_states -= radix * len(lines)
+            remaining_work -= radix * sum(map(len, lines.values()))
+            if remaining_states < 0 or remaining_work < 0:
+                return None
+            bases = []
+            for component, lift in moduli:
+                basis = _cyclic_basis(lines, component, check)
+                if basis is None:
+                    return None
+                bases.append((component, lift, basis))
+            coordinates.append(_CyclicCoordinates(indices, radix, tuple(lines), tuple(bases)))
+            domain *= radix ** len(lines)
+            for steps in lines.values():
+                factor = _CyclicFactor.compile(radix, {step: aliases[0] for step, aliases in steps.items()}, check)
+                remaining_coefficients -= len(sizes) * len(factor.layers)
+                if remaining_coefficients < 0:
+                    return None
+                sizes = _convolve_layers(sizes, tuple(map(len, factor.layers)), check)
+                for step, aliases in steps.items():
+                    for label in aliases:
+                        moves_by_label[label] = len(factors), (step, radix)
+                factors.append(factor)
+
+        # The support partition and the change of basis place each original
+        # label on one coordinate. Directed distances add and layers convolve.
+        active = {position for positions, _ in cycles for position in positions}
+        fixed = tuple((position, value) for position, value in enumerate(start) if position not in active)
+        if matrix:
+            plan = _MatrixTranslationLayers
+        else:
+            plan = PrimeTranslationLayers if prime else cls
+        return plan(start, fixed, modulus, cycles, tuple(coordinates), tuple(factors), tuple(sizes),
+                    domain, tuple(moves_by_label))
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def _coefficients(self, state):
+        if len(state) != len(self.start) or any(state[i] != value for i, value in self.fixed):
+            return None
+        phases = []
+        for positions, rotations in self.cycles:
+            try:
+                phases.append(rotations.index(tuple(state[i] for i in positions)))
+            except ValueError:
+                return None
+        combined = []
+        for coordinates in self.coordinates:
+            embedded = [phases[index] * (coordinates.modulus // len(self.cycles[index][1]))
+                        for index in coordinates.indices]
+            coefficients = coordinates.coefficients(embedded)
+            if coefficients is None:
+                return None
+            combined.extend(coefficients)
+        return combined
+
+    def encode(self, state):
+        coefficients = self._coefficients(state)
+        if coefficients is None:
+            raise ValueError("STATE_OUTSIDE_CYCLIC_TRANSLATION_ORBIT")
+        rank = 0
+        for factor, coefficient in zip(self.factors, coefficients):
+            rank = rank * len(factor.distances) + coefficient
+        return rank
+
+    def decode(self, rank):
+        if not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_CYCLIC_TRANSLATION_ORBIT")
+        state = list(self.start)
+        for coordinates in reversed(self.coordinates):
+            radix = coordinates.modulus
+            phases = [0] * len(coordinates.indices)
+            for direction in reversed(coordinates.directions):
+                rank, coefficient = divmod(rank, radix)
+                if coefficient:
+                    phases = [(phase + coefficient * offset) % radix for phase, offset in zip(phases, direction)]
+            for index, phase in zip(coordinates.indices, phases):
+                positions, rotations = self.cycles[index]
+                local_phase = phase // (radix // len(rotations))
+                for position, value in zip(positions, rotations[local_phase]):
+                    state[position] = value
+        return tuple(state)
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        suffix = [0] * (len(self.factors) + 1)
+        for i in range(len(self.factors) - 1, -1, -1):
+            suffix[i] = suffix[i + 1] + len(self.factors[i].layers) - 1
+
+        def visit(index, remaining, rank):
+            if index == len(self.factors):
+                yield self.decode(rank)
+                return
+            factor = self.factors[index]
+            layers = factor.layers
+            radix = len(factor.distances)
+            lower = max(0, remaining - suffix[index + 1])
+            for local in range(lower, min(remaining + 1, len(layers))):
+                for digit in layers[local]:
+                    yield from visit(index + 1, remaining - local, rank * radix + digit)
+
+        yield from visit(0, depth, 0)
+
+    def nearest(self, targets, check):
+        best = min(self.path_targets(targets, check), key=lambda item: item[:2], default=None)
+        if best is None:
+            return None
+        distance, index, target, coefficients = best
+        return distance, index, target, self._shortest_word(coefficients, check)
+
+    def path_targets(self, targets, check):
+        for index, target in targets:
+            check()
+            coefficients = self._coefficients(target)
+            if coefficients is None:
+                continue
+            distance = sum(factor.distances[digit] for factor, digit in zip(self.factors, coefficients))
+            yield distance, index, target, tuple(coefficients)
+
+    def window_start(self):
+        return (0,) * len(self.factors)
+
+    def window_step(self, state, move):
+        step, radix = move
+        return (state + step) % radix
+
+    def window_reverse_distances(self, component, target, check):
+        check()
+        factor = self.factors[component]
+        radix = len(factor.distances)
+        distances = tuple(factor.distances[(target - phase) % radix] for phase in range(radix))
+        return distances, factor.period
+
+    def _shortest_word(self, coefficients, check):
+        for factor, phase in zip(self.factors, coefficients):
+            labels = []
+            while phase:
+                check()
+                phase, label = factor.parents[phase]
+                labels.append(label)
+            yield from reversed(labels)
+
+
+class PrimeTranslationLayers(CyclicTranslationLayers):
+    backend = "analytic_prime_translation"
+    _prime_only = True
+
+
+class _MatrixTranslationLayers(CyclicTranslationLayers):
+    backend = "analytic_matrix_translation"
+
+
+@dataclass(frozen=True)
+class _ModularPhaseValues:
+    """The one-entry state words on a modular coordinate's reachable coset."""
+
+    start: int
+    stride: int
+    modulus: int
+
+    def __len__(self):
+        return self.modulus // self.stride
+
+    def __getitem__(self, phase):
+        return ((self.start + phase * self.stride) % self.modulus,)
+
+    def index(self, word):
+        value = word[0]
+        if 0 <= value < self.modulus:
+            phase, remainder = divmod((value - self.start) % self.modulus, self.stride)
+            if remainder == 0:
+                return phase
+        raise ValueError("VALUE_OUTSIDE_MODULAR_PHASES")
+
+
+def _cyclic_support_groups(width, vectors, check):
+    parent = list(range(width))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    active = []
+    for label, vector in enumerate(vectors):
+        if check is not None:
+            check()
+        support = [axis for axis, shift in enumerate(vector) if shift]
+        if support:
+            first, *others = support
+            for axis in others:
+                parent[root(axis)] = root(first)
+            active.append((label, first))
+
+    groups = {}
+    for axis in range(width):
+        groups.setdefault(root(axis), ([], []))[0].append(axis)
+    for label, axis in active:
+        groups[root(axis)][1].append(label)
+    return groups.values()
+
+
+def _prime_power_projections(modulus):
+    remaining = modulus
+    components = []
+    for divisor in range(2, isqrt(modulus) + 1):
+        power = 1
+        while remaining % divisor == 0:
+            power *= divisor
+            remaining //= divisor
+        if power > 1:
+            components.append(power)
+    if remaining > 1:
+        components.append(remaining)
+    # Each lift is one in its prime-power component and zero in all others.
+    return tuple((part, (modulus // part) * pow(modulus // part, -1, part)) for part in components)
+
+
+def _single_cyclic_direction(partial, width, modulus, moduli, check):
+    if not partial or len(partial) * width * len(moduli) > _INDEPENDENT_EXPANSION_WORK:
+        return None
+    direction = [0] * width
+    scalars = [0] * len(partial)
+    for component, lift in moduli:
+        if check is not None:
+            check()
+        primitive = next(((position, vector) for _, vector in partial
+                          for position, shift in enumerate(vector) if gcd(shift, component) == 1), None)
+        if primitive is None:
+            return None
+        anchor, vector = primitive
+        inverse = pow(vector[anchor], -1, component)
+        part = tuple(shift * inverse % component for shift in vector)
+        # This projection has a primitive move. Verify other moves, even
+        # those with nonunit steps, on exactly the same projected axis.
+        for i, (_, vector) in enumerate(partial):
+            if check is not None:
+                check()
+            scalar = vector[anchor] % component
+            if any(shift % component != scalar * entry % component for shift, entry in zip(vector, part)):
+                return None
+            scalars[i] += lift * scalar
+        direction = [value + lift * entry for value, entry in zip(direction, part)]
+    steps = {}
+    for (label, _), scalar in zip(partial, scalars):
+        steps.setdefault(scalar % modulus, []).append(label)
+    return {tuple(value % modulus for value in direction): steps}
+
+
+def _cyclic_directions(vectors, width, modulus, moduli, check):
+    lines, partial = {}, []
+    for label, vector in vectors:
+        if check is not None:
+            check()
+        if not any(vector):
+            continue
+        normalized = [0] * width
+        anchors = []
+        scalar = 0
+        for component, lift in moduli:
+            anchor = next((i for i, value in enumerate(vector) if gcd(value, component) == 1), None)
+            if anchor is None:
+                partial.append((label, vector))
+                break
+            unit = vector[anchor]
+            scaled = lift * pow(unit, -1, component)
+            normalized = [value + scaled * shift for value, shift in zip(normalized, vector)]
+            scalar += lift * unit
+            anchors.append(anchor)
+        else:
+            # Unit multiples have the same normalized ray, even when the
+            # invertible anchor differs between prime-power components.
+            direction = tuple(value % modulus for value in normalized)
+            _, steps = lines.setdefault(direction, (tuple(anchors), {}))
+            steps.setdefault(scalar % modulus, []).append(label)
+            if len(lines) > width:
+                return None
+
+    if not lines:
+        return _single_cyclic_direction(partial, width, modulus, moduli, check)
+    if len(partial) * len(lines) * width > _INDEPENDENT_EXPANSION_WORK:
+        return None
+    for label, vector in partial:
+        if check is not None:
+            check()
+        for direction, (anchors, steps) in lines.items():
+            scalar = sum(lift * vector[anchor] for anchor, (_, lift) in zip(anchors, moduli)) % modulus
+            if all(value == scalar * shift % modulus for value, shift in zip(vector, direction)):
+                steps.setdefault(scalar, []).append(label)
+                break
+        else:
+            return None
+    return {direction: steps for direction, (_, steps) in lines.items()}
+
+
+def _cyclic_basis(directions, modulus, check):
+    basis = []
+    for direction in directions:
+        if check is not None:
+            check()
+        remainder, previous = _reduce_cyclic_vector(direction, basis, modulus)
+        pivot = next((i for i, value in enumerate(remainder) if gcd(value, modulus) == 1), None)
+        if pivot is None:
+            return None
+        inverse = pow(remainder[pivot], -1, modulus)
+        basis.append((pivot, tuple(value * inverse % modulus for value in remainder), inverse, previous))
+    return tuple(basis)
+
+
+def _reduce_cyclic_vector(vector, basis, modulus):
+    remainder = [value % modulus for value in vector]
+    coefficients = []
+    for pivot, row, _, _ in basis:
+        scalar = remainder[pivot]
+        coefficients.append(scalar)
+        if scalar:
+            remainder = [(value - scalar * bias) % modulus for value, bias in zip(remainder, row)]
+    return remainder, coefficients
+
+
+def _position_cycle(move, origin):
+    positions = [origin]
+    while move[positions[-1]] != origin:
+        positions.append(move[positions[-1]])
+    return positions
+
+
+def _recover_cyclic_order(block, generators, check):
+    origin = block[0]
+    width = len(block)
+    prime_orders = tuple(part for part, _ in _prime_power_projections(width))
+    powers = {}
+    for move in generators:
+        positions = _position_cycle(move, origin)
+        order = len(positions)
+        if order == width:
+            return positions
+        for part in prime_orders:
+            if part not in powers and order % part == 0:
+                powers[part] = move, order // part
+    if len(powers) != len(prime_orders):
+        return None
+
+    # For rotations these powers have pairwise coprime orders and their
+    # product is a full rotation. The caller still checks each original
+    # action on the candidate order before certifying any state.
+    sources = list(block)
+    for part in prime_orders:
+        move, exponent = powers[part]
+        for _ in range(exponent):
+            if check is not None:
+                check()
+            sources = [move[position] for position in sources]
+    positions = _position_cycle(dict(zip(block, sources)), origin)
+    return positions if len(positions) == width else None
+
+
+def _cyclic_phase_actions(start, generators, check):
+    from .permutation_coordinates import position_components
+
+    def checked_generators():
+        for generator in generators:
+            if check is not None:
+                check()
+            yield generator
+
+    blocks = position_components(len(start), checked_generators())
+    blocks = [block for block in blocks if any(start[i] != start[block[0]] for i in block[1:])]
+    if not blocks:
+        return None
+    cycles, vectors = [], [[] for _ in generators]
+    for block in blocks:
+        origin = block[0]
+        width = len(block)
+        positions = _recover_cyclic_order(block, checked_generators(), check)
+        if positions is None:
+            return None
+        index = {position: i for i, position in enumerate(positions)}
+        seed = tuple(start[i] for i in positions)
+        # A periodic starting word has fewer distinguishable rotations than
+        # its physical block. Distinct rotations are exactly its first period.
+        rotations = tuple(dict.fromkeys(seed[i:] + seed[:i] for i in range(width)))
+        period = len(rotations)
+        for label, generator in enumerate(checked_generators()):
+            shift = index[generator[origin]]
+            if any(generator[position] != positions[(i + shift) % width] for i, position in enumerate(positions)):
+                return None
+            vectors[label].append(shift % period)
+        cycles.append((tuple(positions), rotations))
+    return tuple(cycles), tuple(map(tuple, vectors))
+
+
+def _matrix_translation_phases(start, action, check):
+    from .graph_definition import I64_MAX
+
+    generators = action["generators"]
+    rows, cols = action["rows"], action["cols"]
+    if rows * len(start) * len(generators) > _INDEPENDENT_SCAN_WORK:
+        return None
+    modulus = generators[0]["modulo"]
+    if not modulus or any(g["modulo"] != modulus for g in generators) or any(
+        not 0 <= value < modulus for value in start
+    ):
+        return None
+    wrap_preserves_residue = (modulus & (modulus - 1)) == 0
+    dependents = [set() for _ in range(rows)]
+    variable = set()
+    shifts = []
+    for generator in generators:
+        coefficients = generator["matrix"]
+        vector = []
+        for row in range(rows):
+            if check is not None:
+                check()
+            raw = coefficients[row * rows:(row + 1) * rows]
+            if not wrap_preserves_residue and sum(map(abs, raw)) * (modulus - 1) > I64_MAX:
+                return None
+            reduced = [value % modulus for value in raw]
+            for source, value in enumerate(reduced):
+                if value:
+                    dependents[source].add(row)
+            delta = tuple(
+                (sum(value * start[source * cols + col] for source, value in enumerate(reduced))
+                 - start[row * cols + col]) % modulus
+                for col in range(cols)
+            )
+            if any(delta):
+                variable.add(row)
+            vector.extend(delta)
+        shifts.append(vector)
+
+    # Rows outside this closure have no inputs from variable rows and each
+    # generator fixes their seed. They therefore stay fixed throughout the orbit.
+    pending = list(variable)
+    while pending:
+        for row in dependents[pending.pop()] - variable:
+            variable.add(row)
+            pending.append(row)
+    variable = sorted(variable)
+    for generator in generators:
+        if check is not None:
+            check()
+        coefficients = generator["matrix"]
+        if any(coefficients[row * rows + source] % modulus != int(row == source)
+               for row in variable for source in variable):
+            return None
+
+    # The linear part on variable rows is identity. Their seed deltas are
+    # constant shifts on the whole invariant slice, for every column.
+    phases = []
+    for position, start_value in enumerate(start):
+        stride = gcd(modulus, *(vector[position] for vector in shifts))
+        if stride < modulus:
+            phases.append((position, _ModularPhaseValues(start_value, stride, modulus)))
+    cycles = tuple(((position,), values) for position, values in phases)
+    vectors = tuple(tuple(vector[position] // values.stride for position, values in phases) for vector in shifts)
+    return cycles, vectors
 
 
 def certified_frontier_bound(graph):

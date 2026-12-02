@@ -7,9 +7,9 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
-def _binary_graph():
-    # Its first coordinate follows x -> 2*x or 2*x+1 mod 2**30.
-    modulus = 1 << 30
+def _binary_graph(bits=30):
+    # Its first coordinate follows x -> 2*x or 2*x+1 mod 2**bits.
+    modulus = 1 << bits
     return GraphDefinition.matrix(
         2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1]
     )
@@ -29,6 +29,205 @@ def _prefix_report(depth, seconds, peak=None):
     }
 
 
+@pytest.mark.parametrize("route,count,seconds,winner", [
+    ("permutation-self-loop", 9_000, 1.0, True),
+    ("permutation-self-loop", 9_000, 3.0, False),
+    ("permutation-self-loop", 18_000, 1.0, False),
+    ("all-generators", 9_000, 1.0, False),
+])
+def test_generic_loop_filter_requires_a_runtime_receipt_and_matched_benefit(route, count, seconds, winner):
+    baseline, filtered = "current", "hash_loop_free"
+    geometry = dict(world=2, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
+
+    def launch(candidate, _output, depth, _deadline):
+        alternative = candidate == filtered
+        rank = dict(segment_strategy="batch", exact_exchange=True, packet_transport=None,
+                    candidate_route=route if alternative else "all-generators",
+                    exact_batch_routed_candidates=count if alternative else 18_000, admitted_batch=512)
+        return dict(_prefix_report(depth, seconds if alternative else 2.0),
+                    world=2, rank_plans=[geometry, geometry], segment_memory_by_rank=[rank.copy(), rank.copy()])
+
+    chosen, evidence = choose_execution(
+        _binary_graph(), (baseline, filtered), "balanced", monotonic() + 3, launch, pilot_depth=14,
+    )
+    assert chosen == (filtered if winner else baseline)
+    if winner:
+        assert evidence["loop_route_comparison"]["filtered_candidates_by_rank"] == [count, count]
+        production = launch(filtered, None, evidence["matched_depth"], None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][1]["candidate_route"] = "all-generators"
+        assert not confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("savings_in_window", [True, False])
+def test_loop_filter_matches_timed_pilots_on_heavy_commits(savings_in_window):
+    baseline, filtered = "current", "hash_loop_free"
+    geometry = dict(world=2, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
+
+    def launch(candidate, _output, _depth, _deadline):
+        alternative = candidate == filtered
+        last = 14 if alternative else 16
+        seconds = 0.1 if alternative else 0.2
+        checkpoints = list(range(0, (last + 1) * 1000, 1000))
+        if alternative:
+            checkpoints = [
+                count - 500 * (index if savings_in_window else min(index, 8))
+                for index, count in enumerate(checkpoints)
+            ]
+        rank = dict(segment_strategy="batch", exact_exchange=True, packet_transport=None,
+                    candidate_route="permutation-self-loop" if alternative else "all-generators",
+                    exact_batch_committed_candidates=checkpoints, admitted_batch=512,
+                    exact_batch_routed_candidates=25_000 if alternative else 18_000)
+        return dict(_prefix_report(last, seconds * last), reason="DEADLINE", world=2,
+                    rank_plans=[geometry, geometry], segment_memory_by_rank=[rank.copy(), rank.copy()],
+                    layer_committed_seconds=[seconds * depth for depth in range(last + 1)])
+
+    chosen, evidence = choose_execution(
+        _binary_graph(), (baseline, filtered), "balanced", monotonic() + 3, launch, pilot_depth=17,
+    )
+    if savings_in_window:
+        assert chosen == filtered
+        first, last = evidence["heavy_window_checkpoints"]
+        assert evidence["matched_depth"] == last == 14
+        comparison = evidence["loop_route_comparison"]
+        assert comparison["expansion_checkpoints"] == [first, last]
+        assert comparison["filtered_candidates_by_rank"] == [500 * (last - first)] * 2
+        assert comparison["control_candidates_by_rank"] == [1000 * (last - first)] * 2
+    else:
+        assert chosen == baseline
+        assert evidence["loop_route_comparison"] == "NO_CANDIDATE_REDUCTION"
+
+
+@pytest.mark.parametrize("memory_stop", [True, False])
+def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory_stop):
+    cold = "hash_cold_history"
+    cold_rank = {
+        "banks": 3,
+        "segment_strategy": "batch",
+        "exact_exchange": True,
+        "packet_transport": None,
+        "exact_cold_history": {
+            "rows": 64,
+            "disk_bytes": 2048,
+            "peak_disk_bytes_upper_bound": 4096,
+            "ram_budget_bytes": 1 << 20,
+            "disk_budget_bytes": 4 << 20,
+        },
+    }
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == cold:
+            return dict(_prefix_report(depth, 2.0), world=2, segment_memory_by_rank=[cold_rank] * 2)
+        report = _prefix_report(depth - 1, 1.0)
+        report["reason"] = "RESOURCE_10" if memory_stop else "TIME_LIMIT"
+        if memory_stop:
+            report["segment_memory_by_rank"] = [{"resource_detail": {"reason": "segment_budget"}}]
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("resident", cold), "balanced", monotonic() + 3, launch, pilot_depth=14
+    )
+    if memory_stop:
+        assert selected == cold
+        assert evidence["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+        assert evidence["speed_status"] == "UNVERIFIED"
+        assert evidence["cold_history_committed_depth"] == 14
+        assert evidence["cold_history_layer_sizes"] == _layers(14)
+        assert evidence["selected_cold_history_by_rank"] == [cold_rank["exact_cold_history"]] * 2
+
+        shorter = dict(_prefix_report(13, 2.0), world=2, reason="RESOURCE_10",
+                       segment_memory_by_rank=[cold_rank] * 2)
+        assert not confirms_execution(evidence, shorter)
+        assert evidence["production_cold_history_matched_depth"] == 13
+
+        changed_rank = dict(cold_rank,
+                            exact_cold_history=dict(cold_rank["exact_cold_history"], disk_budget_bytes=8 << 20))
+        changed_quota = dict(shorter, segment_memory_by_rank=[changed_rank, cold_rank])
+        assert not confirms_execution(evidence, changed_quota)
+        assert evidence["production_performance_status"] == "UNVERIFIED_COLD_HISTORY"
+        differing_layer = dict(changed_quota, layer_sizes=[*_layers(13), _layers(14)[-1] + 1])
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            confirms_execution(evidence, differing_layer)
+    else:
+        assert selected == "resident"
+        assert evidence["status"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("seconds,active,transport,winner", [
+    (1.0, 9, None, True), (3.0, 9, None, False), (1.0, 20, None, False),
+    (1.0, 9, "compact", True), (1.0, 9, "exact", False), (1.0, 20, "compact", False),
+])
+def test_reduced_generator_arm_requires_measured_win_and_runtime_receipt(seconds, active, transport, winner):
+    reduced = "hash_generator_reduced_compact" if transport else "hash_generator_reduced"
+    counts = {"traversal_input_generators": 20, "traversal_active_generators": active,
+              "exact_exchange": transport is not None,
+              "packet_transport": {"protocol": "nccl_compact_credit_v2"} if transport == "compact" else None}
+
+    def launch(candidate, _output, depth, _deadline):
+        report = _prefix_report(depth, seconds if candidate == reduced else 2.0)
+        if candidate == reduced:
+            report.update(world=2, segment_memory_by_rank=[counts.copy(), counts.copy()])
+        return report
+
+    chosen, evidence = choose_execution(_binary_graph(), ("current", reduced), "balanced", monotonic() + 3, launch)
+    assert chosen == (reduced if winner else "current")
+    if winner:
+        assert confirms_execution(evidence, launch(reduced, None, evidence["matched_depth"], None))
+        assert evidence["production_generator_counts"] == [20, 9]
+        if transport:
+            assert evidence["production_transport_confirmed"]
+    elif transport == "exact":
+        assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
+
+
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+@pytest.mark.parametrize("complete,banks", [(False, 1), (True, 3), (True, 1)])
+def test_hash_full_history_needs_exhaustion_and_the_actual_one_bank_layout(preset, complete, banks):
+    from math import comb
+
+    root = list(range(26))
+    moves = []
+    for left in range(0, len(root), 2):
+        move = root.copy()
+        move[left:left + 2] = reversed(move[left:left + 2])
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, root)
+    sizes = [comb(len(moves), i) for i in range(len(moves) + 1)]
+    alternate = "hash_full_history"
+
+    def launch(candidate, _output, depth, _deadline):
+        is_alternate = candidate == alternate
+        peak = (1 if is_alternate else 3) << 30
+        return {
+            "world": 2,
+            "status": "COMPLETE" if complete else "INCOMPLETE",
+            "reason": "FRONTIER_EXHAUSTED" if complete else "PROFILE_LAYER_LIMIT",
+            "layer_sizes": sizes if complete else sizes[:depth + 1],
+            "bfs_seconds": 1.0 if is_alternate else 2.0,
+            "physical_peak_bytes_by_rank": [peak, peak],
+            "segment_memory_by_rank": [
+                {"banks": banks if is_alternate else 3, "segment_strategy": "batch", "bitmap_bytes": 0}
+                for _ in range(2)
+            ],
+        }
+
+    depth = len(sizes) if complete else 10
+    selected, evidence = choose_execution(
+        graph, ("current", alternate), preset, monotonic() + 3, launch, pilot_depth=depth,
+    )
+    won = complete and banks == 1
+    assert selected == (alternate if won else "current")
+    if banks != 1:
+        assert evidence["attempts"][-1]["comparison_excluded"] == "HASH_FULL_HISTORY_NOT_VERIFIED"
+    if won:
+        production = launch(alternate, None, depth, None)
+        assert confirms_execution(evidence, production)
+        assert evidence["production_hash_full_history_confirmed"] is True
+        production["segment_memory_by_rank"][1]["banks"] = 3
+        with pytest.raises(RuntimeError, match="EXECUTION_HASH_FULL_HISTORY_NOT_VERIFIED"):
+            confirms_execution(evidence, production)
+
+
 def test_execution_selection_compares_only_matched_prefixes():
     calls = []
 
@@ -37,7 +236,7 @@ def test_execution_selection_compares_only_matched_prefixes():
         calls.append((candidate, target))
         if candidate == "unmatched":
             return _prefix_report(depth - 1, 1.0)
-        return _prefix_report(depth, {"generic": 10.0, "orbit": 6.0}[candidate])
+        return _prefix_report(depth, {"generic": 10.0, "orbit": 6.0, "fourth": 12.0}[candidate])
 
     selected, evidence = choose_execution(
         _binary_graph(), ("generic", "orbit", "unmatched", "fourth"), "balanced", monotonic() + 2, launch
@@ -47,20 +246,231 @@ def test_execution_selection_compares_only_matched_prefixes():
     assert evidence["matched_depth"] == evidence["pilot_depth"]
     assert evidence["cpu_prefix"]["layer_sizes"][:4] == [1, 1, 2, 4]
     assert evidence["cpu_prefix"]["checked_edges"] <= 12_000
-    assert [candidate for candidate, _ in calls] == ["generic", "orbit", "unmatched"]
-    assert len({target for _, target in calls}) == 3
+    assert [candidate for candidate, _ in calls] == ["generic", "orbit", "unmatched", "fourth"]
+    assert len({target for _, target in calls}) == 4
     assert confirms_execution(evidence, _prefix_report(evidence["matched_depth"] + 1, 5.0))
     assert not confirms_execution(evidence, _prefix_report(evidence["matched_depth"] - 1, 5.0))
 
 
-def test_sparse_prefix_does_not_discard_measured_dense_winner():
+@pytest.mark.parametrize("candidate, action", [
+    ("ranked_dense_xor_pull", None),
+    ("ranked_dense_mixed_pull", "mixed-radix"),
+])
+@pytest.mark.parametrize("pull_layers", [0, 2])
+def test_dense_pull_must_run_before_it_can_win_a_comparison(candidate, action, pull_layers):
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
+    extra = {"dense_pull_action": action, "dense_first_pull_depth": 1} if action is not None else {}
+
     def launch(candidate, target, depth, phase_end):
-        return _prefix_report(depth, 1.0 if candidate == "dense" else 2.0)
+        is_pull = candidate.endswith("_pull")
+        report = _prefix_report(depth, 1.0 if is_pull else 2.0)
+        report["rank_plans"] = [plan, plan]
+        if is_pull:
+            report["segment_memory_by_rank"] = [dict(extra, dense_pull_layers=pull_layers)] * 2
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("ranked_dense_product", candidate),
+        "balanced", monotonic() + 3, launch,
+    )
+
+    assert selected == (candidate if pull_layers else "ranked_dense_product")
+    pull = evidence["attempts"][1]
+    if pull_layers:
+        assert pull["dense_pull_layers_by_rank"] == [2, 2]
+        production = _prefix_report(evidence["matched_depth"], 1.0)
+        production["rank_plans"] = [plan, plan]
+        assert not confirms_execution(evidence, production)
+        assert evidence["production_pull_layers_by_rank"] is None
+        production["segment_memory_by_rank"] = [
+            dict(extra, dense_pull_layers=2), dict(extra, dense_pull_layers=1),
+        ]
+        assert not confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][1]["dense_pull_layers"] = 2
+        assert confirms_execution(evidence, production)
+        assert evidence["production_pull_layers_by_rank"] == [2, 2]
+        if action is not None:
+            production["segment_memory_by_rank"][1]["dense_pull_action"] = "xor"
+            assert not confirms_execution(evidence, production)
+    else:
+        assert pull["comparison_excluded"] == "PULL_NOT_EXERCISED"
+
+
+def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank():
+    direct, prefilter = "ranked_dense_product", "ranked_dense_product_prefilter"
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
+    domain = 1 << 20
+
+    def launch(candidate, _target, depth, _end):
+        adaptive = candidate == prefilter
+        report = _prefix_report(depth, 1.0 if adaptive else 2.0)
+        packet = {"rank_prefilter_policy": "auto" if adaptive else "off",
+                  "rank_prefilter_removed_remote_rows": 256 if adaptive else 0,
+                  "rank_prefilter_auto": {"first_committed_policy_depth": depth - 1}}
+        return dict(report, world=2, rank_plans=[plan, plan], segment_memory_by_rank=[
+            dict(bitmap_domain=domain, product_route_generators=2, admitted_batch=512, packet_transport=packet)
+            for _ in range(2)
+        ])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), (direct, prefilter), "balanced", monotonic() + 3, launch,
+        dense_domains={direct: domain, prefilter: domain},
+    )
+    assert selected == prefilter and evidence["status"] == "MEASURED"
+    production = launch(prefilter, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    for rank in production["segment_memory_by_rank"]:
+        rank["packet_transport"]["rank_prefilter_auto"]["first_committed_policy_depth"] = None
+    assert not confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
+def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
+    alternative = f"segmented_exchange_{transport}"
+    compact = {"protocol": "nccl_compact_credit_v2"}
+    expected = compact if transport == "compact" else None
+    opposite = None if expected else compact
+
+    def launch(candidate, _target, depth, _end):
+        alternate = candidate == alternative
+        peak = (1 if alternate else 3) << 30
+        packet = expected if alternate else opposite
+        return dict(_prefix_report(depth, 1.0 if alternate else 2.0, [peak, peak]), world=2,
+                    segment_memory_by_rank=[{"exact_exchange": True, "packet_transport": packet} for _ in range(2)])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", alternative), preset, monotonic() + 3, launch,
+    )
+    assert selected == alternative
+    assert evidence["attempts"][-1]["transport"] == transport
+    production = launch(alternative, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    assert evidence["production_transport"] == transport
+    production["segment_memory_by_rank"][-1]["packet_transport"] = opposite
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_transport_confirmed"] is False
+
+    def mismatched(candidate, target, depth, end):
+        if candidate == alternative:
+            return production
+        return launch(candidate, target, depth, end)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", alternative), preset, monotonic() + 3, mismatched,
+    )
+    assert selected == "current"
+    assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
+
+
+@pytest.mark.parametrize("candidate", ["ranked_dense_adaptive", "hash_generation_adaptive", "ranked_dense_xor_pull"])
+@pytest.mark.parametrize("depth", [None, 1, 2, 3, 4])
+def test_production_adaptation_must_occur_in_measured_window(candidate, depth):
+    production = _prefix_report(6, 1.0)
+    if candidate == "ranked_dense_adaptive":
+        ranks = [{"dense_owner_migrated_at": depth}] * 2
+    elif candidate == "ranked_dense_xor_pull":
+        ranks = [{"dense_pull_layers": 1, "dense_first_pull_depth": depth}] * 2
+    else:
+        ranks = [
+            {"generation_delegated_parents_received": int(depth is not None),
+             "generation_first_delegated_depth": depth},
+            {"generation_delegated_parents_received": 0},
+        ]
+    production["segment_memory_by_rank"] = ranks
+    selection = {"selected": candidate, "status": "MEASURED", "scope": "MATCHED_PREFIX",
+                 "matched_layer_sizes": _layers(4), "heavy_window_checkpoints": [2, 4]}
+
+    confirmed = depth in (2, 3)
+    assert confirms_execution(selection, production) is confirmed
+    assert selection["production_adaptation_confirmed"] is confirmed
+
+
+@pytest.mark.parametrize(("other", "measured", "confirmed"), [
+    ([2, 4], [2, 4], True),
+    ([2, 4], [2, 3], False),
+    ([2, 3], [2, 4], False),
+    ([2, 4], [2, 4, 5], True),  # Last checkpoint does not include expansion of depth 5.
+])
+def test_production_dense_migrations_match_the_measured_sequence(other, measured, confirmed):
+    production = _prefix_report(7, 1.0)
+    production["segment_memory_by_rank"] = [
+        {"dense_owner_migrated_at": 2, "dense_owner_migration_depths": [2, 4]},
+        {"dense_owner_migrated_at": 2, "dense_owner_migration_depths": other},
+    ]
+    selection = {"selected": "ranked_dense_adaptive", "status": "MEASURED", "scope": "MATCHED_PREFIX",
+                 "matched_layer_sizes": _layers(5), "heavy_window_checkpoints": [2, 5],
+                 "selected_dense_owner_migration_depths": measured}
+    assert confirms_execution(selection, production) is confirmed
+    assert selection["production_adaptation_confirmed"] is confirmed
+
+
+def test_xor_pull_without_comparable_push_cannot_win_balanced():
+    pull = "ranked_dense_xor_pull"
+    push = "ranked_dense_xor_push"
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == push:
+            raise ProfileBudgetExpired("push deadline")
+        report = _prefix_report(depth, 1.0 if candidate == pull else 2.0)
+        if candidate == pull:
+            report["segment_memory_by_rank"] = [{"dense_pull_layers": 2}] * 2
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", pull, push), "balanced", monotonic() + 3, launch,
+    )
+    assert selected == "baseline"
+    assert evidence["xor_pull_comparison"] == "MATCHED_PUSH_UNAVAILABLE"
+
+
+def test_maxmemory_prefers_completed_arm_after_capacity_refusal_without_nvml():
+    geometry = dict(world=2, shards=1, batch=64, queue_capacity=128, capacity=1024, state_bytes=4)
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == "generic":
+            raise NativeGraphAdmissionError("does not fit", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+        seconds = 2.0 if candidate == "packed" else 1.0
+        return dict(_prefix_report(19, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    rank_plans=[geometry, geometry] if candidate == "dense" else [])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("generic", "packed", "dense"), "maxmemory", monotonic() + 2,
+        launch, fallback="packed",
+    )
+    assert selected == "dense"
+    assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+    assert evidence["unmeasured_baseline"]["reason"] == "GENERIC_DISTRIBUTED_NO_CAPACITY"
+    assert evidence["completed_candidate_geometry"] == [geometry, geometry]
+
+
+def test_sparse_prefix_does_not_discard_measured_dense_winner():
+    geometry = dict(world=2, shards=4, batch=64, queue_capacity=128, capacity=1024, state_bytes=4)
+
+    def launch(candidate, target, depth, phase_end):
+        report = _prefix_report(depth, 1.0 if candidate == "dense" else 2.0)
+        if candidate == "dense":
+            report["rank_plans"] = [geometry, geometry]
+            report["segment_memory_by_rank"] = [
+                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 64},
+                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 32},
+            ]
+        return report
 
     selected, evidence = choose_execution(_binary_graph(), ("generic", "dense"), "balanced",
-                                          monotonic() + 2, launch, dense_domains={"dense": 1 << 40})
+                                          monotonic() + 2, launch, pilot_depth=23, dense_domains={"dense": 1 << 40})
     assert selected == "dense"
-    assert evidence["attempts"][1]["density_estimate"] == "SPARSE_PREFIX"
+    measured = evidence["attempts"][1]
+    assert measured["density_estimate"] == "SPARSE_PREFIX"
+    assert measured["bitmap_domain_by_rank"] == [1 << 40, 1 << 40]
+    assert measured["bitmap_plane_bytes_by_rank"] == [1 << 36, 1 << 36]
+    assert evidence["selected_rank_geometry"] == [geometry, geometry]
+    production = launch("dense", None, 23, None)
+    assert confirms_execution(evidence, production)
+    assert evidence["production_geometry_confirmed"] is True
+    production["segment_memory_by_rank"][1]["admitted_batch"] = 48
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_geometry_confirmed"] is False
+    assert evidence["production_performance_status"] == "UNVERIFIED_GEOMETRY"
 
 
 @pytest.mark.parametrize("refused", [False, True])
@@ -79,14 +489,17 @@ def test_admitted_alternative_replaces_refusal_but_not_baseline_timeout(refused)
     assert not confirms_execution(evidence, _prefix_report(2, 5.0))
 
 
-@pytest.mark.parametrize("preset,status,compared,expected", [
-    ("balanced", "INCONCLUSIVE", (), "dihedral_dense"),
-    ("balanced", "MEASURED", ("generic", "ranked_dense"), "dihedral_dense"),
-    ("balanced", "MEASURED", ("generic", "dihedral_dense"), "generic"),
-    ("maxmemory", "INCONCLUSIVE", (), "generic"),
+@pytest.mark.parametrize("preset,status,scope,compared,attempts,expected", [
+    ("balanced", "INCONCLUSIVE", None, (), (), "dihedral_dense"),
+    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "ranked_dense"), (), "dihedral_dense"),
+    ("balanced", "MEASURED", "FULL_BFS", ("generic", "ranked_dense"), (), "generic"),
+    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "dihedral_dense"), (), "generic"),
+    ("balanced", "INCONCLUSIVE", None, (),
+     ({"candidate": "dihedral_dense", "capacity_stop": "SEGMENT_MEMORY_BUDGET"},), "generic"),
+    ("maxmemory", "INCONCLUSIVE", None, (), (), "generic"),
 ])
 def test_certified_local_orbit_is_eligible_when_its_pilot_has_no_comparable_work(
-    monkeypatch, preset, status, compared, expected,
+    monkeypatch, preset, status, scope, compared, attempts, expected,
 ):
     from multigpubfs import _topspin
 
@@ -106,7 +519,8 @@ def test_certified_local_orbit_is_eligible_when_its_pilot_has_no_comparable_work
     assert plan["allocated_rank_domain"] == 494_010_316_800
     assert max(plan["guarded_minimum_bytes_by_rank"]) == 23_223_877_624
 
-    evidence = {"status": status, "selected": "generic", "compared_candidates": compared}
+    evidence = {"status": status, "scope": scope, "selected": "generic",
+                "compared_candidates": compared, "attempts": attempts}
     assert prefer_admitted_orbit(preset, evidence, plan, 8) == expected
     if expected == "dihedral_dense":
         assert evidence["status"] == "STRUCTURAL_FALLBACK_UNVERIFIED"
@@ -161,6 +575,32 @@ def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     assert evidence["cpu_prefix"]["layer_sizes"] == [1, 1]
 
 
+@pytest.mark.parametrize("installations", [0, 2])
+def test_maxmemory_requires_mapped_index_usage(installations):
+    mapped = "hash_index_mapped"
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == mapped:
+            report = _prefix_report(depth, 2.0, [500 << 20])
+            report["segment_memory_by_rank"] = [{
+                "hash_snapshot_mapped_host_installations": installations,
+                "hash_snapshot_mapped_host_bytes": 0,
+            }]
+            return report
+        return _prefix_report(depth, 1.0, [1200 << 20])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("generic", mapped), "maxmemory", monotonic() + 2, launch,
+    )
+    attempt = next(row for row in evidence["attempts"] if row["candidate"] == mapped)
+    if installations:
+        assert selected == mapped
+        assert attempt["mapped_hash_index_installations_by_rank"] == [installations]
+    else:
+        assert selected == "generic"
+        assert attempt["comparison_excluded"] == "MAPPED_HASH_INDEX_NOT_EXERCISED"
+
+
 @pytest.mark.parametrize("drift", [0, 65 << 20])
 def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
     def launch(candidate, target, depth, phase_end):
@@ -197,5 +637,801 @@ def test_time_limited_prefix_compares_only_at_same_commit_boundary(stamped, dept
     )
     assert selected == ("orbit" if stamped else "generic")
     if stamped:
-        assert evidence["timing_basis"] == "commit_seconds"
+        assert evidence["timing_basis"] == "heavy_commit_seconds"
+        first, last = evidence["heavy_window_checkpoints"]
+        assert 0 < first < last == evidence["matched_depth"]
         assert evidence["matched_depth"] == evidence["pilot_depth"] - depth_gap
+
+@pytest.mark.parametrize("candidate,seconds,winner", [
+    ("direct", 2.0, "direct"),
+    ("direct", 3.0, "baseline"),
+    ("direct", 6.0, "baseline"),
+    ("ranked_dense_grouped", 2.0, "baseline"),
+])
+def test_full_bfs_must_beat_the_timed_reference_committed_lower_bound(candidate, seconds, winner):
+    def launch(arm, target, depth, phase_end):
+        if arm == "baseline":
+            return dict(_prefix_report(12, 12.0), reason="TIME_LIMIT",
+                        layer_committed_seconds=[3 + layer * 0.25 for layer in range(13)])
+        report = dict(_prefix_report(13, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if arm == "ranked_dense_grouped":
+            index = dict(prefix_layout="grouped", capacity_tiles=16, prefix_bytes=64,
+                         scan_workspace_bytes=64, sequential_layers=1)
+            report["segment_memory_by_rank"] = [{"frontier_tile_index": index}]
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(13), ("baseline", candidate), "balanced", monotonic() + 2, launch, pilot_depth=16,
+    )
+    assert selected == winner
+    if winner == candidate:
+        assert evidence["unmeasured_baseline"] == {"candidate": "baseline", "reason": "TIME_LIMIT"}
+        assert evidence["completed_faster_than_reference"] == {
+            "reference_committed_depth": 12, "reference_seconds_lower_bound": 3.0,
+            "completed_native_seconds": 2.0,
+        }
+        assert evidence["speed_status"] == "UNVERIFIED"
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            confirms_execution(evidence, dict(_prefix_report(12, 2.0), status="COMPLETE"))
+    else:
+        assert "completed_faster_than_reference" not in evidence
+
+
+def test_timed_reference_win_survives_a_final_round_without_a_speed_comparison():
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        if candidate == "baseline" and calls.count(candidate) == 1:
+            return dict(_prefix_report(12, 12.0), reason="DEADLINE",
+                        layer_committed_seconds=[layer * 0.25 for layer in range(13)])
+        if candidate == "late" or (candidate == "direct" and calls.count(candidate) == 1):
+            return dict(_prefix_report(13, 2.0 if candidate == "direct" else 8.0),
+                        status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        raise ProfileBudgetExpired("pilot deadline")
+
+    selected, evidence = choose_execution(
+        _binary_graph(13), ("baseline", "direct", "late", "other"), "balanced",
+        monotonic() + 15, launch, pilot_depth=16,
+    )
+    assert selected == "direct"
+    assert evidence["completed_faster_than_reference"]["reference_seconds_lower_bound"] == 3.0
+    assert evidence["final_round"]["selected"] == "late"
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_full_candidate_shares_prefix_with_two_capped_candidates(migrated):
+    def launch(candidate, target, depth, phase_end):
+        complete = candidate == "direct"
+        report = _prefix_report(depth + int(complete), 20.0 if complete else 10.0)
+        if complete:
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+            if migrated:
+                report["segment_memory_by_rank"] = [{"dense_owner_migrated_at": 2}] * 2
+        step = {"baseline": 0.2, "other": 0.15, "direct": 0.1}[candidate]
+        report["layer_committed_seconds"] = [i * step for i in range(len(report["layer_sizes"]))]
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", "other", "direct"), "balanced",
+        monotonic() + 2, launch, pilot_depth=24,
+    )
+    assert selected == "direct"
+    assert evidence["matched_depth"] == 24
+    assert evidence["timing_basis"] == ("commit_seconds" if migrated else "heavy_commit_seconds")
+    if migrated:
+        assert evidence["heavy_window_excluded"] == "DENSE_OWNER_MIGRATION_BEFORE_WINDOW"
+    assert evidence["compared_candidates"] == ["baseline", "other", "direct"]
+
+
+@pytest.mark.parametrize(("pull_depth", "push_gap"), [(None, 0), (23, 0), (24, 0), (None, 1)])
+def test_pull_comparison_requires_evidence_for_heavy_window(pull_depth, push_gap):
+    push = "ranked_dense_xor_push"
+    pull = "ranked_dense_xor_pull"
+
+    def launch(candidate, target, depth, phase_end):
+        step = 0.1 if candidate == pull else 0.2
+        if candidate == push:
+            depth -= push_gap
+        report = _prefix_report(depth, 10.0)
+        if candidate == push and push_gap:
+            report["reason"] = "TIME_LIMIT"
+        report["layer_committed_seconds"] = [i * step for i in range(depth + 1)]
+        if candidate == pull:
+            report["segment_memory_by_rank"] = [{"dense_pull_layers": 1, "dense_first_pull_depth": pull_depth}] * 2
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), (push, pull), "balanced", monotonic() + 2, launch, pilot_depth=24,
+    )
+    if pull_depth == 24 or push_gap:
+        assert selected == push
+        assert evidence["xor_pull_comparison"] == "PULL_NOT_EXERCISED_IN_PREFIX"
+        return
+    assert selected == pull
+    if pull_depth is None:
+        assert evidence["timing_basis"] == "commit_seconds"
+        assert evidence["heavy_window_excluded"] == "PULL_NOT_VERIFIED_IN_HEAVY_WINDOW"
+    else:
+        assert evidence["timing_basis"] == "heavy_commit_seconds"
+        first, last = evidence["heavy_window_checkpoints"]
+        assert first <= pull_depth < last
+
+
+def test_heavy_window_uses_expanded_frontiers_and_excludes_the_fading_tail():
+    from multigpubfs.execution_selection import _heavy_prefix_window
+
+    sizes = [1, 80, 4000, 7000, 2500, 800, 90, 10, 1]
+    assert _heavy_prefix_window(sizes) == (2, 4)
+    assert _heavy_prefix_window([1, 1, 8, 64, 100_000]) is None
+
+
+def test_full_candidate_without_total_time_does_not_discard_timed_prefix():
+    def launch(candidate, target, depth, phase_end):
+        capped = candidate == "capped"
+        report = _prefix_report(depth if capped else depth + 1,
+                                None if candidate == "unstamped_total" else 10.0)
+        if not capped:
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        step = 0.1 if capped else 0.2
+        report["layer_committed_seconds"] = [i * step for i in range(len(report["layer_sizes"]))]
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", "unstamped_total", "capped"), "balanced",
+        monotonic() + 2, launch, pilot_depth=24,
+    )
+    assert selected == "capped"
+    assert evidence["scope"] == "MATCHED_PREFIX"
+    assert evidence["matched_depth"] == 24
+
+
+def test_extended_budget_leaves_time_for_all_three_candidates(monkeypatch):
+    from multigpubfs import execution_selection
+
+    clock = [0.0]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    stops = []
+
+    def launch(candidate, target, depth, phase_end):
+        stops.append(phase_end - clock[0])
+        clock[0] = phase_end
+        return _prefix_report(depth, 1.0)
+
+    choose_execution(_binary_graph(), ("generic", "dense", "orbit"), "balanced",
+                     execution_selection.automatic_selection_seconds(None), launch, pilot_depth=23)
+    assert stops == pytest.approx([36.5, 36.5, 36.5])
+    assert execution_selection.automatic_selection_seconds(30) == 10
+
+def test_screening_can_promote_a_candidate_beyond_the_first_three():
+    candidates = ("generic", "dense", "packed2", "packed5", "packed7")
+    durations = dict(zip(candidates, (4.0, 3.0, 2.0, 1.0, 5.0)))
+
+    def launch(candidate, target, depth, phase_end):
+        return _prefix_report(depth, durations[candidate])
+
+    selected, evidence = choose_execution(_binary_graph(), candidates, "balanced", monotonic() + 110, launch)
+    assert selected == "packed5"
+    assert set(evidence["screening"]["compared_candidates"]) == set(candidates)
+    assert evidence["final_round"]["matched_depth"] > evidence["screening"]["matched_depth"]
+    assert "packed5" in evidence["final_round"]["candidates"]
+
+
+def test_screening_ranks_finalists_using_aligned_commit_times():
+    candidates = ("generic", "slow", "other", "runner_up", "winner")
+    rates = dict(zip(candidates, (4.0, 5.0, 6.0, 2.0, 1.0)))
+
+    def launch(candidate, target, depth, phase_end):
+        if depth > 32:
+            return _prefix_report(depth, 1.0 if candidate == "runner_up" else 4.0)
+        committed = depth if candidate == "generic" else depth - 1
+        report = _prefix_report(committed, 100.0)
+        report["reason"] = "TIME_LIMIT"
+        report["layer_committed_seconds"] = [rates[candidate] * d for d in range(committed + 1)]
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "balanced", monotonic() + 110, launch,
+    )
+    assert evidence["screening"]["selected"] == "winner"
+    assert evidence["screening"]["matched_depth"] == 31
+    assert evidence["final_round"]["candidates"] == ["generic", "winner", "runner_up"]
+    assert selected == "runner_up"
+
+
+def test_transposition_paths_certify_layers_beyond_oracle_capacity():
+    from multigpubfs.execution_selection import _cpu_prefix
+
+    paths = ((4, 0, 5, 2), (3, 1, 6))
+    start = [21, -10, 13, 7, 1, 5, 0]
+    moves = []
+    for path in paths:
+        for left, right in zip(path, path[1:]):
+            move = list(range(len(start)))
+            move[left], move[right] = right, left
+            moves.append(move)
+    # Duplicates and identity leave distances unchanged.
+    graph = GraphDefinition.permutation([*moves, moves[0], list(range(len(start)))], start)
+    expected = tuple(map(len, graph.exact_layers(144)))
+    assert sum(expected) == 144
+    assert graph.exact_layer_sizes(1) == expected
+    receipt = _cpu_prefix(graph, monotonic() + 2)
+    assert tuple(receipt["layer_sizes"]) == expected
+    assert receipt["method"] == "CERTIFIED_TRANSPOSITION_PATHS"
+    assert receipt["checked_edges"] == 0
+
+
+@pytest.mark.parametrize("start,other", [
+    ([9, 9, 1, 1, 7, 7, 7], [4, 4, -5]),
+    ([9, 1, 9, 1, 7, 7, 7], [4, 4, -5]),
+    ([9, 1, 9, 1, 7, 7, 7], [4, -5, 4]),
+])
+def test_multiset_path_layer_certificate_and_enumeration_handle_interleaving(start, other):
+    from multigpubfs.workload_geometry import TranspositionPathLayers, transposition_geometry
+
+    split = len(start)
+    start = start + other
+    moves = []
+    for left in (*range(split - 1), *range(split, len(start) - 1)):
+        move = list(range(len(start)))
+        move[left], move[left + 1] = left + 1, left
+        moves.append(move)
+    graph = GraphDefinition.permutation([*moves, moves[0], list(range(len(start)))], start)
+    geometry = transposition_geometry(graph, include_layers=True)
+    layers = graph.exact_layers(630)
+    expected = tuple(map(len, layers))
+    assert sum(expected) == geometry["rank_domain"] == 630
+    assert graph.exact_layer_sizes(1) == geometry["layer_sizes"] == expected
+    assert geometry["diameter_upper_bound"] == len(expected) - 1
+    assert geometry["maximum_frontier"] == max(expected)
+    plan = TranspositionPathLayers.compile(graph)
+    assert plan.layer_sizes() == expected
+    for depth, layer in enumerate(layers):
+        actual = list(plan.iter_layer_states(depth))
+        assert len(actual) == len(layer)
+        assert set(actual) == set(map(tuple, layer))
+
+
+def test_adjacent_path_histogram_factors_local_interleaving_at_large_domain():
+    from itertools import combinations
+    from math import factorial
+
+    from multigpubfs.workload_geometry import (
+        TranspositionPathLayers, transposition_path_components, transposition_path_distance,
+    )
+
+    singleton_count = 12
+    start = [99, -1, 99, *range(singleton_count), -9, 60, -9]
+    generators = []
+    for left in range(len(start) - 1):
+        move = list(range(len(start)))
+        move[left], move[left + 1] = left + 1, left
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+
+    # Independently count arrangements of two three-token region IDs.
+    # Inserting each new distinct ID contributes any inversion count up
+    # to the length of the previous word. The two ABA regions each have
+    # one internal arrangement at distance zero and two at distance one.
+    expected = [0] * 10
+    for positions in combinations(range(6), 3):
+        expected[sum(position - index for index, position in enumerate(positions))] += 1
+    factors = [[1] * (6 + inserted + 1) for inserted in range(singleton_count)] + [[1, 2], [1, 2]]
+    for factor in factors:
+        next_sizes = [0] * (len(expected) + len(factor) - 1)
+        for i, count in enumerate(expected):
+            for j, ways in enumerate(factor):
+                next_sizes[i + j] += count * ways
+        expected = next_sizes
+
+    plan = TranspositionPathLayers.compile(graph)
+    assert plan.domain == sum(expected) == factorial(len(start)) // 4
+    assert plan.layer_sizes() == graph.exact_layer_sizes(1) == tuple(expected)
+    paths = transposition_path_components(graph)
+    check = lambda: None
+    assert list(plan.iter_layer_states(0)) == [tuple(start)]
+    for depth in (len(expected) - 2, len(expected) - 1):
+        actual = list(plan.iter_layer_states(depth))
+        assert len(actual) == len(set(actual)) == expected[depth]
+        assert all(transposition_path_distance(paths, start, state, check) == depth for state in actual)
+
+
+def test_interleaved_path_work_budget_declines_before_allocating_histograms(monkeypatch):
+    from math import factorial
+
+    from multigpubfs import workload_geometry
+
+    def unexpected(*args):
+        pytest.fail("unbounded interleaved path DP allocation")
+
+    monkeypatch.setattr(workload_geometry, "_interleaved_suffix_histograms", unexpected)
+    start = [*range(15), 0]
+    generators = []
+    for left in range(len(start) - 1):
+        move = list(range(len(start)))
+        move[left:left + 2] = [left + 1, left]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+
+    geometry = workload_geometry.transposition_geometry(graph, include_layers=True)
+    assert geometry["rank_domain"] == factorial(16) // 2
+    assert geometry["minimum_peak_frontier"] > 0 and geometry["maximum_frontier"] is None
+    assert "layer_sizes" not in geometry
+    assert workload_geometry.TranspositionPathLayers.compile(graph) is None
+    with pytest.raises(ValueError, match="ORACLE_CAPACITY"):
+        graph.exact_layer_sizes(1)
+
+
+def test_independent_permutation_layers_reject_coupling_and_enforce_cumulative_state_budget(monkeypatch):
+    from multigpubfs import workload_geometry
+
+    start = [0, 1, 2, 3, 4, 5, 7, 7]
+    first = [1, 2, 0, 3, 4, 5, 7, 6]
+    second = [0, 1, 2, 4, 5, 3, 6, 7]
+    coupled = [1, 2, 0, 4, 5, 3, 7, 6]
+    compile_layers = workload_geometry.IndependentPermutationLayers.compile
+
+    # The fixed last block is harmless, but a single simultaneous move in
+    # the two changing blocks would be a shortest-distance shortcut.
+    graph = GraphDefinition.permutation([first, second], start)
+    plan = compile_layers(graph)
+    assert plan.layer_sizes() == (1, 2, 3, 2, 1) and plan.domain == 9
+    assert compile_layers(GraphDefinition.permutation([first, second, coupled], start)) is None
+
+    # Each block has three states. Individually both fit, jointly they don't.
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 5)
+    assert compile_layers(graph) is None
+
+
+def test_certified_exhaustion_respects_screen_depth_then_compares_full_runs():
+    start = list(range(10))
+    moves = []
+    for left in range(len(start) - 1):
+        move = start.copy()
+        move[left], move[left + 1] = left + 1, left
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    expected = graph.exact_layer_sizes(1)
+    assert len(expected) == 46
+    candidates = ("generic", "dense", "orbit", "compact")
+
+    def launch(candidate, target, depth, phase_end):
+        exhausted = depth == len(expected)
+        return {
+            "status": "COMPLETE" if exhausted else "INCOMPLETE",
+            "reason": "FRONTIER_EXHAUSTED" if exhausted else "PROFILE_LAYER_LIMIT",
+            "layer_sizes": expected[:depth + 1],
+            "bfs_seconds": 1.0 if candidate == "dense" else 2.0,
+        }
+
+    selected, evidence = choose_execution(graph, candidates, "balanced", monotonic() + 110, launch)
+    assert selected == "dense"
+    assert evidence["screening"]["pilot_depth"] == 32
+    assert evidence["screening"]["scope"] == "MATCHED_PREFIX"
+    assert evidence["final_round"]["pilot_depth"] == 46
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["matched_layer_sizes"] == list(expected)
+
+
+def test_final_prefix_does_not_replace_a_measured_full_traversal():
+    launched = set()
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate not in launched:
+            launched.add(candidate)
+            return dict(_prefix_report(30, 1.0 if candidate == "dense" else 1.4),
+                        status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        interval = 2.0 if candidate == "dense" else 1.0
+        return dict(_prefix_report(16, 1.0), reason="TIME_LIMIT",
+                    layer_committed_seconds=[i * interval for i in range(17)])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("generic", "dense", "orbit", "compact"),
+        "balanced", monotonic() + 15, launch,
+    )
+    assert selected == "dense"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["final_round"]["scope"] == "MATCHED_PREFIX"
+    assert evidence["final_round"]["selected"] == "generic"
+
+
+def test_production_checks_certified_layers_beyond_the_timing_window():
+    selection = {
+        "status": "MEASURED", "scope": "MATCHED_PREFIX", "matched_layer_sizes": [1, 2],
+        "cpu_prefix": {"stop": "EXHAUSTED", "layer_sizes": [1, 2, 2, 1]},
+    }
+    assert confirms_execution(selection, {"status": "INCOMPLETE", "layer_sizes": [1, 2, 2]})
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(selection, {"status": "INCOMPLETE", "layer_sizes": [1, 2, 3]})
+    fallback = dict(selection, status="INCONCLUSIVE")
+    assert not confirms_execution(fallback, {"status": "COMPLETE", "layer_sizes": [1, 2, 2, 1]})
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(fallback, {"status": "COMPLETE", "layer_sizes": [1, 2, 2]})
+
+@pytest.mark.parametrize("stop,timed_out", [
+    ("PILOT_DEADLINE", "profile"),
+    ("PILOT_DEADLINE", "subprocess"),
+    ("PILOT_DEADLINE", "native"),
+    ("HASH_SERIES_LIMIT", None),
+    ("STATE_ARCHIVE_WRITE_FAILED", None),
+    ("STATE_ARCHIVE_DISK_BUDGET", None),
+])
+def test_completed_alternatives_remain_comparable_when_baseline_stops(stop, timed_out):
+    def launch(candidate, target, depth, phase_end):
+        if candidate == "baseline":
+            if stop == "STATE_ARCHIVE_WRITE_FAILED":
+                return dict(_prefix_report(depth - 1, 1.0), reason="STATE_ARCHIVE_LAYER")
+            if stop == "STATE_ARCHIVE_DISK_BUDGET" or timed_out == "native":
+                reason = "TIME_LIMIT" if timed_out == "native" else stop
+                return dict(_prefix_report(depth - 1, 1.0), reason=reason)
+            if stop == "HASH_SERIES_LIMIT":
+                return dict(_prefix_report(depth - 1, 1.0), reason="RESOURCE_10",
+                            segment_memory_by_rank=[
+                                {"resource_detail": {"reason": "hash_lookup_series_limit"}},
+                            ])
+            if timed_out == "subprocess":
+                from subprocess import TimeoutExpired
+
+                raise TimeoutExpired("native pilot", 1)
+            raise ProfileBudgetExpired("pilot deadline")
+        report = _prefix_report(depth, 2.0 if candidate == "compressed" else 20.0)
+        return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", "dense", "compressed"), "balanced",
+        monotonic() + 2, launch, pilot_depth=24,
+    )
+    assert selected == "compressed"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["compared_candidates"] == ["dense", "compressed"]
+    assert evidence["unmeasured_baseline"] == {"candidate": "baseline", "reason": stop}
+
+def test_screening_keeps_a_completed_late_candidate_without_comparable_baseline():
+    candidates = ("baseline", "capacity", "dense", "xor")
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate != "xor":
+            raise ProfileBudgetExpired("pilot deadline")
+        if depth < 32:
+            return _prefix_report(depth, 1.0)
+        return dict(_prefix_report(depth, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "maxmemory", monotonic() + 12, launch, fallback="capacity",
+    )
+    assert selected == "xor"
+    assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+    assert evidence["final_round"]["candidates"] == ["baseline", "xor", "capacity"]
+
+
+def test_capacity_refusal_preserves_completed_screening_arm_over_prefix():
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        if candidate == "baseline":
+            raise NativeGraphAdmissionError("does not fit", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+        if depth == 32:
+            if candidate == "packed":
+                return dict(_prefix_report(32, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+            raise ProfileBudgetExpired("pilot deadline")
+        return _prefix_report(depth, 1.0, [600 << 20])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", "packed", "dense", "other"), "maxmemory",
+        monotonic() + 30, launch, pilot_depth=48,
+    )
+    assert calls.count("baseline") == 1
+    assert selected == "packed"
+    assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+
+
+@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize("baseline_times_out", [True, False])
+def test_maxmemory_remeasures_peaks_at_the_shared_committed_checkpoint(completed, baseline_times_out):
+    candidates = ("baseline", "capacity", "dense", "xor")
+
+    def launch(candidate, target, depth, phase_end):
+        if depth == 32:
+            if not baseline_times_out:
+                if candidate == "xor":
+                    # The value covers work after the last commit and cannot
+                    # compete with the peaks from the shorter, capped replay.
+                    return dict(_prefix_report(16, 0.5, [50 << 20]), reason="TIME_LIMIT")
+                if candidate == "baseline":
+                    if completed:
+                        return dict(_prefix_report(25, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+                    return _prefix_report(depth, 1.0)
+                raise ProfileBudgetExpired("other arm")
+            if candidate == "xor":
+                if completed:
+                    return dict(_prefix_report(25, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+                return _prefix_report(depth, 1.0)
+            return dict(_prefix_report(16, 2.0), reason="TIME_LIMIT")
+        assert depth == 16
+        faster = candidate != "xor"
+        report = _prefix_report(depth, 1.0 if faster else 2.0, [(1000 if faster else 400) << 20])
+        return dict(report, physical_devices_by_rank=["GPU-a"], physical_peak_scope="device_wide",
+                    physical_baseline_bytes_by_rank=[100 << 20])
+
+    selected, evidence = choose_execution(_binary_graph(), candidates, "maxmemory", monotonic() + 12, launch)
+    assert selected == "xor"
+    assert evidence["status"] == "MEASURED"
+    assert evidence["matched_depth"] == evidence["screening"]["memory_retry_checkpoint"] == 16
+    assert evidence["scope"] == "MATCHED_PREFIX"
+
+
+def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
+    candidates = ("baseline", "fast", "other", "low_peak")
+
+    def launch(candidate, target, depth, phase_end):
+        seconds = {"baseline": 2.0, "fast": 1.0, "other": 1.5,
+                   "low_peak": 12.0 if depth == 32 else 2.0}
+        peak = (400 if candidate == "low_peak" else 1000) << 20
+        return _prefix_report(depth, seconds[candidate], [peak])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "maxmemory", monotonic() + 110, launch,
+    )
+
+    assert evidence["screening"]["selected"] == "fast"
+    assert "low_peak" in evidence["final_round"]["compared_candidates"]
+    assert selected == "low_peak"
+
+@pytest.mark.parametrize("changed_geometry", [False, True])
+def test_balanced_full_bfs_finalists_use_both_samples(changed_geometry):
+    candidates = ("baseline", "steady", "late_fast", "other")
+    samples = {"baseline": (4.0, 4.0), "steady": (1.0, 1.0),
+               "late_fast": (1.4, 0.9), "other": (5.0, 5.0)}
+    trials = []
+
+    def launch(candidate, target, depth, phase_end):
+        final_round = depth != 32
+        seconds = samples[candidate][final_round]
+        batch = 96 if final_round and changed_geometry and candidate == "late_fast" else 64
+        geometry = dict(world=1, shards=4, batch=batch, queue_capacity=128, capacity=1024, state_bytes=4)
+        trials.append((candidate, final_round))
+        return dict(_prefix_report(32, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    rank_plans=[geometry], external_trial=len(trials) - 1)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "balanced", monotonic() + 30, launch,
+    )
+    assert evidence["final_round"]["selected"] == "late_fast"
+    assert trials[evidence["selected_external_trial"]] == (selected, True)
+    if changed_geometry:
+        assert selected == evidence["selected"] == "late_fast"
+        assert evidence["compared_seconds"]["late_fast"] == pytest.approx(0.9)
+        assert evidence["selected_rank_geometry"][0]["batch"] == 96
+    else:
+        assert selected == evidence["selected"] == "steady"
+        assert evidence["compared_seconds"]["late_fast"] == pytest.approx(1.15)
+        assert evidence["timing_basis"] == "two_round_mean_native_seconds"
+
+
+@pytest.mark.parametrize("extra", ["slow", "ranked_dense_adaptive"])
+def test_balanced_does_not_replay_full_portfolio_with_clear_leader(extra):
+    calls = []
+    seconds = {"baseline": 5.0, "fast": 1.0, "other": 1.8, extra: 3.0}
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        return dict(_prefix_report(32, seconds[candidate]),
+                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), seconds, "balanced", monotonic() + 30, launch,
+    )
+
+    assert calls == list(seconds)
+    assert selected == "fast"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_CLEAR_LEAD"
+
+
+def test_balanced_skips_full_reprobe_when_worker_launch_dominates(monkeypatch):
+    from multigpubfs import execution_selection
+
+    now = monotonic()
+    calls = []
+    times = {"baseline": 0.40, "dense": 0.05, "product": 0.06, "other": 0.17}
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: now)
+
+    def launch(candidate, target, depth, phase_end):
+        nonlocal now
+        calls.append(candidate)
+        now += 2.1
+        return dict(_prefix_report(32, times[candidate]),
+                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), times, "balanced", now + 60, launch,
+    )
+    assert calls == list(times)
+    assert selected == "dense"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_REPROBE_OVERHEAD"
+
+
+@pytest.mark.parametrize("push", ["ranked_dense_xor_push", "ranked_dense_product"])
+def test_xor_pull_finalist_keeps_geometry_control_in_final_round(push):
+    pull = "ranked_dense_xor_pull"
+    seconds = {"baseline": 10.0, pull: 1.4, "other": 1.0, push: 3.0}
+
+    def launch(candidate, target, depth, phase_end):
+        report = _prefix_report(32, seconds[candidate])
+        report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if candidate == pull:
+            report["segment_memory_by_rank"] = [{"dense_pull_layers": 2}] * 2
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), tuple(seconds), "balanced", monotonic() + 30, launch,
+    )
+    assert selected == "other"
+    assert evidence["final_round"]["compared_candidates"] == ["baseline", "other", pull, push]
+
+
+def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
+    plans = {"base": (1.0, 1000), "packed": (2.0, 400),
+             "other": (2.0, 800), "alternate": (3.0, 900)}
+    launched = []
+
+    def launch(candidate, target, depth, phase_end):
+        launched.append(candidate)
+        seconds, peak = plans[candidate]
+        return dict(_prefix_report(19, seconds, [peak << 20]),
+                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), plans, "maxmemory", monotonic() + 110, launch,
+    )
+
+    assert launched == list(plans)
+    assert selected == "packed"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_MEASURED"
+
+
+def test_maxmemory_reuses_finished_reference_while_retrying_a_timeout():
+    from multigpubfs.process_control import ProfileBudgetExpired
+
+    plans = ("base", "packed", "retry", "other")
+    launched = []
+
+    def launch(candidate, target, depth, phase_end):
+        launched.append(candidate)
+        if candidate == "retry" and launched.count(candidate) == 1:
+            raise ProfileBudgetExpired()
+        peak = {"base": 1000, "packed": 500, "retry": 400, "other": 800}[candidate]
+        return dict(_prefix_report(19, 1.0 if candidate == "base" else 2.0, [peak << 20]),
+                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), plans, "maxmemory", monotonic() + 110, launch,
+    )
+
+    assert launched == [*plans, "retry"]
+    assert selected == "retry"
+    assert evidence["scope"] == "FULL_BFS"
+    assert [row["candidate"] for row in evidence["final_round"]["attempts"]
+            if row.get("reused_full_pilot")] == ["base", "packed", "other"]
+
+
+def test_maxmemory_prioritizes_storage_before_generation_delegation():
+    from multigpubfs.execution_selection import order_execution_candidates
+
+    candidates = ("balanced_default", "hash_generation_adaptive", "hash_generation_control",
+                  "capacity_default", "hash_dedup_alternate")
+    memory_order = order_execution_candidates(candidates, {}, preset="maxmemory")
+    assert memory_order == [candidates[0], *candidates[3:], *candidates[1:3]]
+    assert order_execution_candidates(candidates, {}, preset="balanced") == list(candidates)
+
+
+def test_external_trial_bound_includes_finalist_controls_only_on_external_ranks():
+    from multigpubfs.execution_selection import execution_trial_bound
+
+    candidates = (
+        "dihedral_dense", "ranked_dense_xor_pull", "ranked_dense_xor_push",
+        "ranked_dense_adaptive", "ranked_dense_adaptive_control",
+        "hash_generation_adaptive", "hash_generation_control",
+    )
+    external = candidates[1:]
+    assert execution_trial_bound(candidates, "balanced", external) == 12
+    assert execution_trial_bound(candidates, "maxmemory", external) == 11
+    assert execution_trial_bound(candidates[:3], "balanced", external) == 2
+
+def test_direct_rank_timing_requires_observed_domain_and_program():
+    product = "ranked_dense_product"
+    domain = 1 << 24
+
+    def choose(reported_domain):
+        def launch(candidate, target, depth, phase_end):
+            report = _prefix_report(depth, 1.0 if candidate == product else 2.0)
+            if candidate == product:
+                report["segment_memory_by_rank"] = [
+                    {"bitmap_domain": reported_domain, "product_route_generators": 2}
+                ] * 2
+            return report
+
+        return choose_execution(
+            _binary_graph(), ("baseline", product), "balanced", monotonic() + 3, launch,
+            dense_domains={product: domain},
+        )
+
+    winner, evidence = choose(domain * 2)
+    assert winner == "baseline"
+    assert evidence["attempts"][1]["comparison_excluded"] == "DIRECT_RANK_PLAN_NOT_VERIFIED"
+
+    winner, evidence = choose(domain)
+    assert winner == product
+    assert evidence["attempts"][1]["product_route_generators_by_rank"] == [2, 2]
+    production = _prefix_report(evidence["matched_depth"], 1.0)
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_direct_rank_confirmed"] is False
+    production["segment_memory_by_rank"] = [
+        {"bitmap_domain": domain, "product_route_generators": 2}
+    ] * 2
+    assert confirms_execution(evidence, production)
+    assert evidence["production_direct_rank_confirmed"] is True
+
+def test_final_round_can_disqualify_direct_rank_screening_winner():
+    product = "ranked_dense_product"
+    domain = 1 << 30
+    times = {"baseline": 10.0, product: 1.0, "other": 1.4, "extra": 4.0}
+    calls = dict.fromkeys(times, 0)
+
+    def launch(candidate, target, depth, phase_end):
+        calls[candidate] += 1
+        if candidate != product and calls[candidate] > 1:
+            return _prefix_report(0, times[candidate])
+        report = dict(_prefix_report(32, times[candidate]),
+                      status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if candidate == product:
+            report["segment_memory_by_rank"] = [{"bitmap_domain": domain, "product_route_generators": 2}]
+            if calls[candidate] > 1:
+                report["segment_memory_by_rank"][0]["bitmap_domain"] *= 2
+        return report
+
+    winner, evidence = choose_execution(
+        _binary_graph(), times, "balanced", monotonic() + 30, launch,
+        dense_domains={product: domain},
+    )
+
+    assert evidence["screening"]["selected"] == product
+    assert winner == evidence["selected"] == "baseline"
+    assert evidence["status"] == "INCONCLUSIVE"
+    assert evidence["speed_status"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("control_layout,sequential,expected", [
+    ("flat", 4, "ranked_dense_grouped"),
+    ("flat", 0, "ranked_dense"),
+    ("grouped", 4, "ranked_dense"),
+])
+def test_grouped_dense_prefix_requires_distinct_realized_layout_and_scan(control_layout, sequential, expected):
+    def index(layout):
+        return {"prefix_layout": layout, "capacity_tiles": 2048,
+                "prefix_bytes": 2_000_000 if layout == "flat" else 500_000,
+                "scan_workspace_bytes": 1024, "sequential_layers": sequential}
+
+    def launch(candidate, target, depth, phase_end):
+        grouped = candidate == "ranked_dense_grouped"
+        report = _prefix_report(depth, 1.0 if grouped else 2.0)
+        report["segment_memory_by_rank"] = [{
+            "admitted_batch": 64, "frontier_tile_index": index("grouped" if grouped else control_layout),
+        }]
+        report["rank_plans"] = [{
+            "world": 1, "shards": 1, "batch": 64, "queue_capacity": 64, "capacity": 0, "state_bytes": 16,
+        }]
+        return report
+
+    candidates = ("ranked_dense", "ranked_dense_grouped")
+    winner, evidence = choose_execution(_binary_graph(), candidates, "balanced", monotonic() + 3, launch)
+    assert winner == expected
+    if winner == "ranked_dense_grouped":
+        production = launch(winner, None, evidence["matched_depth"], None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][0]["frontier_tile_index"] = index("flat")
+        assert not confirms_execution(evidence, production)
+        assert evidence["production_dense_prefix_confirmed"] is False

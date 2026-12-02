@@ -1,8 +1,9 @@
 """Exact nearest paths and bounded labeled walks on one or more local CUDA GPUs."""
 
-from collections import Counter
+from collections import Counter, deque
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 import json
 import math
@@ -289,17 +290,22 @@ class _ParquetPaths:
         self.staged_bytes = self.staged.stat().st_size
         self.row_groups = 0
 
-    def add(self, target, generators):
+    def require_space(self, length):
+        """Apply the same logical row admission before or during enumeration."""
         self.check()
         if self.max_paths is not None and self.total >= self.max_paths:
             raise _Stopped("PATH_LIMIT")
         # Admission allows for uncompressed row data and per-row-group metadata.
         # The actual completed file is checked again before it becomes visible.
-        size = 32 + 8 * len(generators)
+        size = 32 + 8 * length
         if self.max_bytes is not None:
             estimated = self.path_bytes + self.staged_bytes + 768 + 384 * self.row_groups
             if estimated + self.pending_bytes + size > self.max_bytes:
                 raise _Stopped("OUTPUT_LIMIT")
+        return size
+
+    def add(self, target, generators):
+        size = self.require_space(len(generators))
         self.pending.append({
             "target_index": target,
             "length": len(generators),
@@ -787,12 +793,431 @@ def _path_options(
     return extra, preset, max_paths, max_output_bytes, max_lineage_bytes, lineage_cache_bytes
 
 
+def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested):
+    if tune != "auto" or native_requested or mode not in ("nearest", "window"):
+        return None, {}
+    deadline = _deadline(max_seconds, started)
+    if deadline is not None and perf_counter() >= deadline:
+        return deadline, {"_selection_timed_out": True}
+    options = analytic_path_options(graph, mode, deadline=deadline)
+    if not options and deadline is not None and perf_counter() >= deadline:
+        options = {"_selection_timed_out": True}
+    return deadline, options
+
+
+def analytic_path_options(graph, mode, *, deadline=None):
+    from .permutation_coordinates import StarTranspositionPaths
+    from .workload_geometry import (
+        CyclicTranslationLayers, IndependentPermutationLayers, XorGeneratorRelations, transposition_path_components,
+    )
+
+    orbit = graph.xor_orbit()
+    if orbit is not None and orbit.has_analytic_distance:
+        return {"_analytic_xor": orbit}
+    if mode not in {"nearest", "window"}:
+        return {}
+    def check():
+        if deadline is not None and perf_counter() >= deadline:
+            raise _Stopped("TIME_LIMIT")
+
+    try:
+        check()
+        paths = transposition_path_components(graph)
+        if paths is not None:
+            return {"_analytic_swap": paths}
+        stars = StarTranspositionPaths.compile(graph, check)
+        if stars is not None:
+            return {"_analytic_stars": stars}
+        if orbit is not None:
+            relations = XorGeneratorRelations.compile(orbit, check)
+            if relations is not None:
+                return {"_analytic_xor": relations}
+        deadline_check = check if deadline is not None else None
+        product = IndependentPermutationLayers.compile(graph, check=deadline_check)
+        if product is None:
+            product = CyclicTranslationLayers.compile(graph, check=deadline_check)
+        check()
+    except _Stopped:
+        return {"_selection_timed_out": True}
+    return {"_analytic_product": product} if product is not None else {}
+
+
+def _prepare_analytic_path_output(distance, report, writer):
+    report["d_min"] = distance
+    maximum = distance + report["k"]
+    if maximum > I64_MAX:
+        raise _Stopped("LENGTH_RANGE")
+    report["max_length"] = maximum
+    # Once the exact shortest distance is known, at least one row must
+    # exist at this length. Test its admission before building any word.
+    writer.require_space(distance)
+
+
+def _run_analytic_swap(paths, graph, targets, check, report, writer):
+    from .workload_geometry import transposition_path_distance, transposition_path_witness
+
+    start = graph.start
+    best = None
+    window = report["goal_mode"] == "window"
+    reachable = []
+    for index, target in targets:
+        check()
+        distance = transposition_path_distance(paths, start, target, check)
+        if distance is None:
+            continue
+        if best is None or (distance, index) < best[:2]:
+            best = distance, index, target
+        if window:
+            reachable.append((distance, index, target))
+    if best is None:
+        report["status"] = "UNREACHABLE"
+        return
+    distance, index, target = best
+    _prepare_analytic_path_output(distance, report, writer)
+    if window:
+        _write_swap_window(paths, graph, reachable, check, writer.add, report, writer.flush)
+        return
+    word = transposition_path_witness(paths, start, target, check)
+    if word is None or len(word) != distance:
+        raise RuntimeError("ANALYTIC_SWAP_DISTANCE_MISMATCH")
+    writer.add(index, word)
+    report["completed_through_length"] = distance
+
+
+def _run_analytic_stars(stars, targets, check, report, writer):
+    window = report["goal_mode"] == "window"
+    reachable = []
+    best = None
+    for index, target in targets:
+        relative = stars.project(target, check)
+        if relative is None:
+            continue
+        distance = stars.distance(relative, check)
+        if best is None or (distance, index) < best[:2]:
+            best = distance, index, relative
+        if window:
+            reachable.append((distance, index, relative))
+    if best is None:
+        check()
+        report["status"] = "UNREACHABLE"
+        return
+
+    distance, index, relative = best
+    _prepare_analytic_path_output(distance, report, writer)
+    if not window:
+        word = tuple(stars.shortest_word(relative, check))
+        if len(word) != distance or any(destination != position for position, destination in enumerate(relative)):
+            raise RuntimeError("ANALYTIC_STAR_WITNESS_MISMATCH")
+        writer.add(index, word)
+        report["completed_through_length"] = distance
+        return
+
+    reachable.sort(key=lambda item: item[:2])
+    parity = None not in stars.moves
+    for length in range(distance, report["max_length"] + 1):
+        check()
+        for suffix, index, relative in reachable:
+            if suffix > length:
+                break
+            if not parity or (length - suffix) % 2 == 0:
+                _write_star_words(stars, relative, suffix, index, length, parity, check, writer.add)
+        writer.flush()
+        report["completed_through_length"] = length
+
+
+def _write_star_words(stars, relative, distance, index, length, parity, check, add):
+    if length == 0:
+        add(index, ())
+        return
+    word = []
+    frames = [(iter(enumerate(stars.moves)), distance)]
+    while frames:
+        check()
+        choices, distance = frames[-1]
+        choice = next(choices, None)
+        if choice is None:
+            frames.pop()
+            if word:
+                move = stars.moves[word.pop()]
+                if move is not None:
+                    pivot, spoke = move
+                    relative[pivot], relative[spoke] = relative[spoke], relative[pivot]
+            continue
+        label, move = choice
+        child_distance = distance if move is None else distance + stars.swap_delta(relative, *move)
+        remaining = length - len(frames)
+        if child_distance > remaining or (parity and (remaining - child_distance) % 2):
+            continue
+        if remaining == 0:
+            add(index, (*word, label))
+            continue
+        if move is not None:
+            pivot, spoke = move
+            relative[pivot], relative[spoke] = relative[spoke], relative[pivot]
+        word.append(label)
+        frames.append((iter(enumerate(stars.moves)), child_distance))
+
+
+def _run_analytic_product(product, graph, targets, check, report, writer):
+    check()
+    if report["goal_mode"] == "window":
+        projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
+        if not projected:
+            report["status"] = "UNREACHABLE"
+            return
+        _prepare_analytic_path_output(projected[0][0], report, writer)
+        _write_product_window(product, projected, check, report, writer)
+        return
+    witness = product.nearest(targets, check)
+    if witness is None:
+        report["status"] = "UNREACHABLE"
+        return
+    distance, index, target, labels = witness
+    _prepare_analytic_path_output(distance, report, writer)
+    endpoint = graph.start
+    word = []
+    for label in labels:
+        check()
+        endpoint = graph.successor(endpoint, label)
+        word.append(label)
+    if len(word) != distance or tuple(endpoint) != target:
+        raise RuntimeError("ANALYTIC_PRODUCT_WITNESS_MISMATCH")
+    writer.add(index, word)
+    report["completed_through_length"] = distance
+
+
+def _write_product_window(product, targets, check, report, writer):
+    @lru_cache(maxsize=16)
+    def reverse_distances(component, target):
+        return product.window_reverse_distances(component, target, check)
+
+    initial = product.window_start()
+    period = 1 if None in product.moves_by_label else 0
+    for length in range(report["d_min"], report["max_length"] + 1):
+        check()
+        for distance, index, _, target in targets:
+            if distance > length:
+                break
+            if length == 0:
+                writer.add(index, ())
+                continue
+            if period and (length - distance) % period:
+                continue
+            prepared = tuple(reverse_distances(i, coordinate) for i, coordinate in enumerate(target))
+            if not period:
+                # Each local word has its own length residue; interleaving
+                # adds their lengths, so this gcd is a necessary condition.
+                period = math.gcd(*(local for _, local in prepared))
+                if (length - distance) % period:
+                    continue
+            tables = tuple(table for table, _ in prepared)
+            _write_product_words(product, initial, tables, distance, index, length, check, writer.add)
+        writer.flush()
+        report["completed_through_length"] = length
+
+
+def _write_product_words(product, initial, tables, distance, index, length, check, add):
+    # Each original label changes at most one coordinate. The exact
+    # directed suffix distance is the sum of the coordinate distances.
+    states = list(initial)
+    moves = product.moves_by_label
+    frames = [(iter(enumerate(moves)), distance, None)]
+    word = []
+    while frames:
+        check()
+        choices, distance, restore = frames[-1]
+        choice = next(choices, None)
+        if choice is None:
+            frames.pop()
+            if restore is not None:
+                axis, previous = restore
+                states[axis] = previous
+            if word:
+                word.pop()
+            continue
+        label, move = choice
+        next_distance = distance
+        if move is not None:
+            axis, action = move
+            previous = states[axis]
+            child = product.window_step(previous, action)
+            next_distance += tables[axis][child] - tables[axis][previous]
+        remaining = length - len(frames)
+        if next_distance > remaining:
+            continue
+        if remaining == 0:
+            add(index, (*word, label))
+            continue
+        undo = None
+        if move is not None:
+            states[axis] = child
+            undo = axis, previous
+        word.append(label)
+        frames.append((iter(enumerate(moves)), next_distance, undo))
+
+
+def _write_swap_window(paths, graph, targets, check, add, report, flush):
+    # Keep every generator ID, including repeated transpositions and identities.
+    # Orient each edge along its position path for the inversion update.
+    start = graph.start
+    edges = {frozenset((a, b)): (a, b) for path, _ in paths for a, b in zip(path, path[1:])}
+    moves = []
+    for generator in graph.action["generators"]:
+        check()
+        changed = frozenset(position for position, source in enumerate(generator) if position != source)
+        moves.append(edges[changed] if changed else None)
+
+    projected = []
+    for distance, index, target in targets:
+        order = [0] * graph.state_elements
+        for path, _ in paths:
+            wanted = {}
+            for slot, position in enumerate(path):
+                check()
+                wanted.setdefault(target[position], deque()).append(slot)
+            for position in path:
+                check()
+                order[position] = wanted[start[position]].popleft()
+        projected.append((distance, index, order))
+
+    flips_parity = None not in moves and all(
+        len({start[position] for position in path}) == len(path) for path, _ in paths
+    )
+    for length in range(report["d_min"], report["max_length"] + 1):
+        check()
+        candidates = [item for item in projected if item[0] <= length
+                      and (not flips_parity or item[0] % 2 == length % 2)]
+        if candidates:
+            _write_swap_words(start, moves, candidates, length, check, add)
+        flush()
+        report["completed_through_length"] = length
+
+
+def _write_swap_words(start, moves, targets, length, check, add):
+    if length == 0:
+        add(targets[0][1], ())
+        return
+    # Tokens of an equal symbol retain their path order. Swapping unequal
+    # adjacent tokens changes exactly one inversion relative to each target.
+    # The same swap undoes the update, so a frame needs no copy of the state
+    # or of the target distances.
+    tokens = list(range(len(start)))
+    distances = [distance for distance, _, _ in targets]
+
+    def swap(edge):
+        if edge is None:
+            return
+        a, b = edge
+        left, right = tokens[a], tokens[b]
+        if start[left] == start[right]:
+            return
+        tokens[a], tokens[b] = right, left
+        for i, (_, _, order) in enumerate(targets):
+            distances[i] += 1 if order[left] < order[right] else -1
+
+    frames = [iter(enumerate(moves))]
+    word = []
+    while frames:
+        check()
+        move = next(frames[-1], None)
+        if move is None:
+            frames.pop()
+            if word:
+                swap(moves[word.pop()])
+            continue
+        label, edge = move
+        swap(edge)
+        remaining = length - len(frames)
+        if remaining:
+            if min(distances) <= remaining:
+                word.append(label)
+                frames.append(iter(enumerate(moves)))
+                continue
+        elif 0 in distances:
+            add(targets[distances.index(0)][1], (*word, label))
+        swap(edge)
+
+
+def _run_analytic_xor(orbit, graph, targets, check, report, writer):
+    ranks = {}
+    check()
+    for index, state in targets:
+        check()
+        try:
+            rank = orbit.encode(state)
+        except ValueError:
+            # The validated state is outside the certified reachable orbit.
+            continue
+        ranks[rank] = index, state
+    if not ranks:
+        report["status"] = "UNREACHABLE"
+        return
+    distance, index, rank, state = min(
+        (orbit.distance(rank), index, rank, state) for rank, (index, state) in ranks.items()
+    )
+    _prepare_analytic_path_output(distance, report, writer)
+    if report["goal_mode"] == "window":
+        for length in range(distance, report["max_length"] + 1):
+            _write_xor_words(orbit, ranks, length, check, writer.add)
+            writer.flush()
+            report["completed_through_length"] = length
+        return
+    labels = orbit.shortest_word(rank)
+    endpoint = graph.start
+    for label in labels:
+        check()
+        endpoint = graph.successor(endpoint, label)
+    if len(labels) != distance or tuple(endpoint) != state:
+        raise RuntimeError("ANALYTIC_XOR_WITNESS_MISMATCH")
+    writer.add(index, labels)
+    report["completed_through_length"] = distance
+
+
+def _write_xor_words(orbit, targets, length, check, add):
+    # XOR translation preserves the certified distance. Prune only when
+    # every target is farther than the number of steps still available.
+    # One frame per prefix keeps memory bounded by the word length.
+    check()
+    # If every move flips rank parity, a walk of this length can reach
+    # only targets of that parity. Identity labels disable this shortcut.
+    if all(mask.bit_count() & 1 for mask in orbit.masks):
+        targets = {rank: target for rank, target in targets.items()
+                   if (rank.bit_count() & 1) == (length & 1)}
+        if not targets:
+            return
+    if length == 0:
+        if 0 in targets:
+            add(targets[0][0], ())
+        return
+    frames = [(0, iter(enumerate(orbit.masks)))]
+    word = []
+    while frames:
+        check()
+        rank, moves = frames[-1]
+        move = next(moves, None)
+        if move is None:
+            frames.pop()
+            if word:
+                word.pop()
+            continue
+        label, mask = move
+        child = rank ^ mask
+        remaining = length - len(frames)
+        if remaining == 0:
+            if child in targets:
+                add(targets[child][0], (*word, label))
+        elif any(orbit.distance(child ^ target) <= remaining for target in targets):
+            word.append(label)
+            frames.append((child, iter(enumerate(orbit.masks))))
+
+
 def solve(
     graph, *, start=None, targets, direction="forward", goal_mode="nearest", extra_steps=0,
     preset="balanced", devices=None, output, max_seconds=None, max_paths=None,
     max_output_bytes=None, distributed=None, lineage_dir=None, max_lineage_bytes=None,
     lineage_cache_bytes=8 << 20, native=None, _native_receipt=None, _started=None, _native_window_data=None,
-    _native_window_files=None, _output_reserved=False,
+    _native_window_files=None, _output_reserved=False, _analytic_xor=None, _analytic_swap=False,
+    _analytic_product=None, _analytic_stars=None, _selection_timed_out=False,
 ):
     """Search exact states with NVIDIA CUDA and write a streamed path artifact.
 
@@ -818,15 +1243,26 @@ def solve(
         raise ValueError("NATIVE_PATH_REQUIRES_NEAREST")
     graph, states = _graph_and_targets(graph, start, targets)
     action = graph.action
-    reverse = inverse_action(graph) if direction == "bidirectional" else None
+    # The product's reverse steps are already exact on its certified start
+    # orbit. A matrix can be singular on the full residue space outside it.
+    reverse = inverse_action(graph) if direction == "bidirectional" and _analytic_product is None else None
     active_targets = _active_path_targets(graph, states, direction)
     try:
         import pyarrow as arrow
         import pyarrow.parquet as pq
     except ImportError as error:
         raise RuntimeError("PATH_SEARCH_REQUIRES_PYARROW") from error
+    analytic_backend = (
+        getattr(_analytic_xor, "backend", "analytic_xor") if _analytic_xor is not None else
+        "analytic_swap_path" if _analytic_swap else
+        "analytic_star_transpositions" if _analytic_stars is not None else
+        _analytic_product.backend if _analytic_product is not None else
+        "execution_selection" if _selection_timed_out else None
+    )
     torch = None
-    if not native_path:
+    if analytic_backend is not None:
+        devices = ()
+    elif not native_path:
         try:
             import torch
         except ImportError as error:
@@ -852,7 +1288,8 @@ def solve(
         "goal_mode": goal_mode,
         "direction": direction,
         "preset": preset,
-        "backend": ("native_cuda_nccl" if _native_receipt is not None or _native_window_data is not None or native is not None and isinstance(native[2], tuple) else
+        "backend": analytic_backend or (
+                    "native_cuda_nccl" if _native_receipt is not None or _native_window_data is not None or native is not None and isinstance(native[2], tuple) else
                     "native_cuda" if native is not None else
                     "torch_cuda" if distributed is None else "torch_cuda_nccl"),
         "devices": [str(device) for device in devices],
@@ -870,7 +1307,8 @@ def solve(
         "max_seconds": max_seconds,
         "max_paths": max_paths,
         "max_output_bytes": max_output_bytes,
-        "lineage_storage": "native_predecessor_scan" if native_path and not native_window else "disk_csr",
+        "lineage_storage": ("none" if analytic_backend is not None else
+                            "native_predecessor_scan" if native_path and not native_window else "disk_csr"),
         "max_lineage_bytes": max_lineage_bytes,
         "lineage_cache_bytes": lineage_cache_bytes,
         "lineage_cache_peak_bytes": 0,
@@ -908,7 +1346,17 @@ def solve(
         store = None
         try:
             try:
-                if _native_receipt is not None:
+                if _selection_timed_out:
+                    raise _Stopped("TIME_LIMIT")
+                elif _analytic_xor is not None:
+                    _run_analytic_xor(_analytic_xor, graph, active_targets, check, report, writer)
+                elif _analytic_swap:
+                    _run_analytic_swap(_analytic_swap, graph, active_targets, check, report, writer)
+                elif _analytic_stars is not None:
+                    _run_analytic_stars(_analytic_stars, active_targets, check, report, writer)
+                elif _analytic_product is not None:
+                    _run_analytic_product(_analytic_product, graph, active_targets, check, report, writer)
+                elif _native_receipt is not None:
                     _record_native_nearest(_native_receipt, graph, active_targets, check, add, report)
                 elif _native_window_data is not None:
                     nearest, receipt, root, window_stop_reason = _native_window_data

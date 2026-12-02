@@ -1,6 +1,12 @@
 """Cold launch inventory; no host checks in the GPU iteration path."""
+from dataclasses import dataclass
 from pathlib import Path
+import os
 import re,shutil,tempfile
+
+
+def _mountinfo_path(value):
+    return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
 
 def inventory(proc=Path('/proc')):
  limits=[];sources=[]
@@ -13,12 +19,21 @@ def inventory(proc=Path('/proc')):
   for line in (proc/'self/mountinfo').read_text().splitlines():
    left,right=line.split(' - ',1);fields=left.split();kind=right.split()[0]
    if kind not in ('cgroup','cgroup2'):continue
-   unescape=lambda text:re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),text)
-   root=Path(unescape(fields[3]));mount=Path(unescape(fields[4]));v2=kind=='cgroup2'
+   root=_mountinfo_path(fields[3]);mount=_mountinfo_path(fields[4]);v2=kind=='cgroup2'
    for _,controllers,location in groups:
     if (v2 and controllers) or (not v2 and 'memory' not in controllers.split(',')):continue
-    try:relative=Path(location).relative_to(root)
-    except ValueError:continue
+    group = Path(location)
+    if not group.is_absolute() or '..' in group.parts:
+     continue
+    try:
+     relative = group.relative_to(root)
+    except ValueError:
+     # A container can report its cgroup relative to the namespace root
+     # while mountinfo names the backing subtree in the host hierarchy.
+     # Resolve this mismatch only when the process reports the root itself.
+     if group != Path('/'):
+      continue
+     relative = Path()
     node=mount/relative
     while True:
      try:
@@ -30,6 +45,105 @@ def inventory(proc=Path('/proc')):
      node=node.parent
  except (OSError,ValueError):pass
  return {'available_bytes':min(limits) if limits else None,'sources':sources}
+
+_LOCAL_DISK_FILESYSTEMS = frozenset({
+    "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay", "xfs", "zfs",
+})
+STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
+
+
+def archive_finalization_reserve(state_elements):
+    # The native writer reserves blocks for terminal samples and metadata.
+    return (1 << 20) + 44_000 * state_elements
+
+
+@dataclass(frozen=True)
+class ColdHistoryBudget:
+    directory: str
+    ram_bytes: int
+    disk_bytes: int
+    archive_disk_bytes: int | None = None
+
+
+def cold_history_inventory(scratch, proc=Path("/proc")):
+    """Read Linux host and filesystem availability before proposing disk history."""
+    try:
+        path = Path(scratch).resolve()
+        while not path.exists():
+            path = path.parent
+        if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+            return None
+        node = (proc / "sys/kernel/random/boot_id").read_text().strip()
+        if not node:
+            return None
+        # Use the actual mount for this directory, including a deeper bind
+        # or volume mount inside a writable container overlay.
+        stat = path.stat()
+        device = f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}"
+        mount = None
+        for line in (proc / "self/mountinfo").read_text().splitlines():
+            left, right = line.split(" - ", 1)
+            fields = left.split()
+            if fields[2] != device:
+                continue
+            point = _mountinfo_path(fields[4])
+            depth = len(point.parts)
+            if path.is_relative_to(point) and (mount is None or depth >= mount[0]):
+                mount = (depth, right.split()[0], fields[5].split(","))
+        if mount is None or mount[1] not in _LOCAL_DISK_FILESYSTEMS or "rw" not in mount[2]:
+            return None
+        volume = os.statvfs(path)
+        if volume.f_flag & os.ST_RDONLY:
+            return None
+        ram = inventory(proc)["available_bytes"]
+        if ram is None:
+            return None
+        return {"node": node, "directory": str(path), "ram_bytes": ram,
+                "disk_bytes": volume.f_frsize * volume.f_bavail}
+    except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def cold_history_budgets(rank_observations, *, archive_state_elements=None, history_coordinate_bytes=8):
+    """Give every rank a quota without counting shared node resources twice."""
+    minimum_history = 1 << 20
+    minimum_archive = 0
+    if archive_state_elements is not None:
+        archive_row = 8 * archive_state_elements
+        minimum_archive = archive_finalization_reserve(archive_state_elements) + archive_row + 256
+        # Account for both inputs and the replacement during compaction.
+        history_row = 2 * (8 + history_coordinate_bytes * archive_state_elements)
+    minimum_disk = minimum_history + minimum_archive
+
+    observations = tuple(rank_observations)
+    nodes = {}
+    for row in observations:
+        if (not isinstance(row, dict)
+                or not all(isinstance(row.get(key), str) and row[key] for key in ("node", "directory"))
+                or not all(type(row.get(key)) is int and row[key] > 0 for key in ("ram_bytes", "disk_bytes"))):
+            return ()
+        nodes.setdefault(row["node"], []).append(row)
+    limits = {}
+    for node, rows in nodes.items():
+        # Independent overlay mount IDs can share a backing volume. Budget
+        # the smallest visible free space once for all ranks on this node.
+        ram = min(64 << 20, min(row["ram_bytes"] for row in rows) // (4 * len(rows)))
+        disk = min(row["disk_bytes"] for row in rows) // (2 * len(rows))
+        # The native planner checks its final width-dependent RAM footprint.
+        if ram < minimum_history or disk < minimum_disk:
+            return ()
+        # Small changes in free space should keep the actual recipe and its
+        # session cache key stable. Preserve admission at the exact minimum.
+        disk_step = 1 << min(25, max(0, disk.bit_length() - 9))
+        disk = max(minimum_disk, disk // disk_step * disk_step)
+        archive_disk = None
+        if minimum_archive:
+            remaining = disk - minimum_disk
+            archive_disk = minimum_archive + remaining * archive_row // (archive_row + history_row)
+            disk -= archive_disk
+        limits[node] = ram, disk, archive_disk
+    return tuple(ColdHistoryBudget(row["directory"], *limits[row["node"]]) for row in observations)
+
 
 def admit(graph,world=1,external=False,output=None):
  info=inventory()
@@ -44,8 +158,18 @@ def admit(graph,world=1,external=False,output=None):
  if output is not None:
   # Native rank snapshots and final merged JSON coexist. Pilots live in temp.
   disk_required=(64<<20)+payload*4+len(graph.to_json())*4+world*(1<<20)
-  for target in (Path(output),Path(tempfile.gettempdir())):
+  targets = [Path(output)]
+  if not external:
+   # Local native admission and profiling can use system scratch. External
+   # production stages each rank's definition and output under output.parent.
+   targets.append(Path(tempfile.gettempdir()))
+  checked_filesystems = set()
+  for target in targets:
    while not target.exists():target=target.parent
+   filesystem = target.stat().st_dev
+   if filesystem in checked_filesystems:
+    continue
+   checked_filesystems.add(filesystem)
    free=shutil.disk_usage(target).free
    if free<disk_required:raise RuntimeError('HOST_DISK_ADMISSION_FAILED: estimated compact output '+str(disk_required)+'; free '+str(free))
    disk.append({'free_bytes':free,'estimated_required_bytes':disk_required})

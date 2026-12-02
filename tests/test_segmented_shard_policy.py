@@ -91,6 +91,9 @@ def test_pack4_geometry_keeps_other_workloads_and_explicit_knobs():
 
     env = {'MGBFS_MEMORY_PRESET': 'balanced', 'MGBFS_EXPERIMENTAL_BITMAP': '1',
            'MGBFS_SEGMENT_PACK4': '1', 'MGBFS_SEGMENT_STRATEGY': 'atomic'}
+    queued = balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_BITMAP_FRONTIER='queue'))
+    assert queued is not None and queued['minimum_shards'] == 8
+    assert balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_BITMAP_FRONTIER='dense')) is None
     assert balanced_pack4_geometry(coxeter(12), 2, env) is None
     assert balanced_pack4_geometry(coxeter(13), 1, env) is None
     assert balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_MEMORY_PRESET='max_capacity')) is None
@@ -115,6 +118,29 @@ def test_directed_graph_uses_visited_orbit_bound():
     assert p['bound_kind']!='CERTIFIED_COXETER_GLOBAL_FRONTIER'
     assert p['global_live_bound']>=8
     assert p['target_shards']>=4
+
+
+def test_coupled_permutation_uses_component_domains_for_wide_hash_shards():
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    width = 20
+    start = list(range(256, 256 + width))
+    moves = [[position ^ 1 if position // 2 == pair else position for position in range(width)]
+             for pair in range(width // 2)]
+    moves.append([position ^ 1 if position < 4 else position for position in range(width)])
+    graph = GraphDefinition.permutation(moves, start)
+    hardware = admission(n=width, world=2, free=12 << 30)
+    hardware['plan'].update(history_layers=1, state_bytes=8)
+
+    assert IndependentPermutationLayers.compile(graph) is None
+    plan = choose_segmented_shards(graph, hardware, target_rows=256)
+    capped = choose_segmented_shards(graph, hardware, target_rows=256, rank_limit=128)
+
+    assert plan['bound_kind'] == 'PERMUTATION_POSITION_MULTISET_UPPER'
+    assert plan['global_live_bound'] == plan['global_peak_bank_bound'] == 1 << 10
+    assert plan['target_shards'] == 4
+    assert not plan['guarantees_shard_limit']
+    assert capped['target_shards'] == 1 and capped['estimated_peak_bank_rows_per_rank'] == 128
 
 
 def test_tuner_does_not_try_below_sized_target(tmp_path,monkeypatch):

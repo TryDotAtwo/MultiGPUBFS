@@ -320,6 +320,45 @@ extern "C" int mgbfs_nccl_send_recv_pair(void* raw,const void* hashes,uint64_t h
 }
 extern "C" int mgbfs_nccl_all_gather_u32(void* raw,const uint32_t* send,uint32_t* recv,void* raw_stream){auto*p=static_cast<Comm*>(raw);if(!p||!p->value||p->terminal_started||!send||!recv)return 1;if(p->cancel_requested&&p->cancel_requested(p->cancel_context))return 7;return await_nccl(p,ncclAllGather(send,recv,1,ncclUint32,p->value,static_cast<cudaStream_t>(raw_stream)));}
 extern "C" int mgbfs_nccl_all_gather_u64(void* raw,const uint64_t* send,uint64_t* recv,void* raw_stream){auto*p=static_cast<Comm*>(raw);if(!p||!p->value||p->terminal_started||!send||!recv)return 1;if(p->cancel_requested&&p->cancel_requested(p->cancel_context))return 7;return await_nccl(p,ncclAllGather(send,recv,1,ncclUint64,p->value,static_cast<cudaStream_t>(raw_stream)));}
+
+extern "C" int mgbfs_nccl_all_gather_words_v1(
+    void* raw, const uint64_t* send, uint64_t* receive, size_t words, void* stream) {
+    auto* comm = static_cast<Comm*>(raw);
+    if (!comm || !comm->value || comm->terminal_started || !send || !receive || !words) return 1;
+    if (comm->cancel_requested && comm->cancel_requested(comm->cancel_context)) return 7;
+    return await_nccl(comm, ncclAllGather(send, receive, words, ncclUint64,
+                                          comm->value, static_cast<cudaStream_t>(stream)));
+}
+
+// A certified, symmetric peer set sends the same immutable owner plane to
+// every selected peer. One ordered group posts all 2 * peer_count operations.
+extern "C" int mgbfs_nccl_exchange_peer_words_v1(
+    void* raw, const uint64_t* send, uint64_t* receive, size_t words,
+    const uint32_t* peers, uint32_t peer_count, void* raw_stream) {
+    auto* comm = static_cast<Comm*>(raw);
+    if (!comm || !comm->value || comm->terminal_started || !send || !receive || !peers
+        || !peer_count || comm->world > 128 || peer_count >= comm->world
+        || !words || words > SIZE_MAX / sizeof(uint64_t) / peer_count) return 1;
+    bool seen[128] = {};
+    for (uint32_t i = 0; i < peer_count; ++i) {
+        if (peers[i] >= comm->world || peers[i] == comm->rank || seen[peers[i]]) return 1;
+        seen[peers[i]] = true;
+    }
+    if (comm->cancel_requested && comm->cancel_requested(comm->cancel_context)) return 7;
+    auto stream = static_cast<cudaStream_t>(raw_stream);
+    if (ncclGroupStart() != ncclSuccess) return 2;
+    int status = 0;
+    for (uint32_t i = 0; i < peer_count && !status; ++i) {
+        const auto sent = ncclSend(send, words, ncclUint64, int(peers[i]), comm->value, stream);
+        if (sent != ncclSuccess && sent != ncclInProgress) { status = 3; break; }
+        const auto received = ncclRecv(receive + size_t(i) * words, words, ncclUint64,
+                                       int(peers[i]), comm->value, stream);
+        if (received != ncclSuccess && received != ncclInProgress) status = 4;
+    }
+    const auto end = ncclGroupEnd();
+    const int settled = (end == ncclSuccess || end == ncclInProgress) ? await_nccl(comm, end) : 5;
+    return status ? status : settled;
+}
 extern "C" int mgbfs_nccl_all_gather_pair_u64(void* raw,const uint64_t* send,uint64_t* recv,void* raw_stream){auto*p=static_cast<Comm*>(raw);if(!p||!p->value||p->terminal_started||!send||!recv)return 1;if(p->cancel_requested&&p->cancel_requested(p->cancel_context))return 7;return await_nccl(p,ncclAllGather(send,recv,2,ncclUint64,p->value,static_cast<cudaStream_t>(raw_stream)));}
 extern "C" int mgbfs_nccl_all_reduce_max_u32(void* raw,const uint32_t* send,uint32_t* recv,void* raw_stream){auto*p=static_cast<Comm*>(raw);if(!p||!p->value||p->terminal_started||!send||!recv)return 1;if(p->cancel_requested&&p->cancel_requested(p->cancel_context))return 7;return await_nccl(p,ncclAllReduce(send,recv,1,ncclUint32,ncclMax,p->value,static_cast<cudaStream_t>(raw_stream)));}
 extern "C" int mgbfs_nccl_all_reduce_max_pair_u32(void* raw,const uint32_t* send,uint32_t* recv,void* raw_stream){auto*p=static_cast<Comm*>(raw);if(!p||!p->value||p->terminal_started||!send||!recv)return 1;if(p->cancel_requested&&p->cancel_requested(p->cancel_context))return 7;return await_nccl(p,ncclAllReduce(send,recv,2,ncclUint32,ncclMax,p->value,static_cast<cudaStream_t>(raw_stream)));}

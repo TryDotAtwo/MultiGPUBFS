@@ -27,6 +27,8 @@ impl SegmentedDistributedBfs {
         before: &[Vec<u64>],
         boundary_stop: &impl Fn() -> u32,
         next_stop: &mut u32,
+        generation_rate: u32,
+        generation_transfer_ns: u64,
     ) -> Result<CompletedLayer> {
         let mut current = Vec::new();
         let mut local = 0u64;
@@ -79,7 +81,7 @@ impl SegmentedDistributedBfs {
         let counts = if self.plan.world == 1 {
             vec![local]
         } else {
-            self.gather_layer_boundary(local, boundary_stop, next_stop)?
+            self.gather_layer_boundary(local, boundary_stop, next_stop, generation_rate, generation_transfer_ns)?
         };
         let global = total(&counts)?;
         Ok(CompletedLayer {
@@ -95,14 +97,22 @@ impl SegmentedDistributedBfs {
         local: u64,
         boundary_stop: &impl Fn() -> u32,
         next_stop: &mut u32,
+        generation_rate: u32,
+        generation_transfer_ns: u64,
     ) -> Result<Vec<u64>> {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
+        // Leave the full stop word intact. The low timing half encodes
+        // generation ns per parent; staging owns the high half.
+        let rate = u64::from(generation_rate.div_ceil(16).min(u32::from(u16::MAX)));
+        let sample = self.generation_staging.as_ref().map_or(0u16, |staging| {
+            staging.boundary_sample(self.rank as usize, self.depth, generation_transfer_ns)
+        });
         let boundary = [
             local,
             if packet {
-                u64::from(boundary_stop())
+                u64::from(boundary_stop()) | (rate << 32) | (u64::from(sample) << 48)
             } else {
                 0
             },
@@ -149,8 +159,16 @@ impl SegmentedDistributedBfs {
         })?;
         self.wait_boundary_stream()?;
         if packet {
+            if let Some(staging) = &mut self.generation_staging {
+                staging.record_committed_observations(self.depth, &counts);
+            }
             for rank in 0..world {
-                *next_stop = (*next_stop).max(counts[2 * rank + 1] as u32);
+                let status_and_rate = counts[2 * rank + 1];
+                *next_stop = (*next_stop).max(status_and_rate as u32);
+                let rate = u32::from((status_and_rate >> 32) as u16) * 16;
+                if rate != 0 && !self.generation_rates.is_empty() {
+                    self.generation_rates[rank] = rate;
+                }
                 counts[rank] = counts[2 * rank];
             }
             counts.truncate(world);
@@ -170,7 +188,11 @@ impl SegmentedDistributedBfs {
         self.number_window_roots()?;
         self.previous_snapshot_valid = false;
         self.dense_previous_snapshot = None;
-        self.counts = layer.counts;
+        if self.bitmap.is_some() && !self.generation_rates.is_empty() {
+            self.dense_owner_previous_counts = std::mem::replace(&mut self.counts, layer.counts);
+        } else {
+            self.counts = layer.counts;
+        }
         self.depth += 1;
         Ok(DistributedAdvance::Layer {
             local: layer.local,

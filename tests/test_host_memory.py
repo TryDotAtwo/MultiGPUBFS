@@ -1,7 +1,11 @@
+import os
 import unittest,tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
-from multigpubfs.host_memory import inventory,admit
+from multigpubfs.host_memory import (
+    ColdHistoryBudget, admit, archive_finalization_reserve, cold_history_budgets, cold_history_inventory, inventory,
+)
 from multigpubfs.graph_definition import GraphDefinition
 class HostMemoryTests(unittest.TestCase):
  def fixture(self,v2=True):
@@ -22,6 +26,13 @@ class HostMemoryTests(unittest.TestCase):
    (m/'memory.limit_in_bytes').write_text(str(1<<62));(m/'memory.usage_in_bytes').write_text('0')
    (m/'child/memory.limit_in_bytes').write_text('100');(m/'child/memory.usage_in_bytes').write_text('101')
    self.assertEqual(inventory(p/'proc')['available_bytes'],0)
+ def test_namespaced_container_uses_mounted_root_limit(self):
+  tmp,p,m=self.fixture()
+  with tmp:
+   (p/'proc/self/cgroup').write_text('0::/\n')
+   (m/'memory.max').write_text(str(512<<20))
+   (m/'memory.current').write_text(str(400<<20))
+   self.assertEqual(inventory(p/'proc')['available_bytes'],112<<20)
  def test_unknown(self):
   with tempfile.TemporaryDirectory() as p:self.assertIsNone(inventory(Path(p))['available_bytes'])
  def test_insufficient_memory_rejected(self):
@@ -41,4 +52,66 @@ class HostMemoryTests(unittest.TestCase):
   usage=namedtuple('usage','total used free')(100,99,1)
   with patch('multigpubfs.host_memory.inventory',return_value={'available_bytes':None,'sources':[]}),patch('multigpubfs.host_memory.shutil.disk_usage',return_value=usage):
    with self.assertRaisesRegex(RuntimeError,'HOST_DISK_ADMISSION_FAILED'):admit(graph,output=Path('/tmp/nonexistent-cold-output'))
+ def test_external_rank_does_not_require_system_temp_space(self):
+  graph=GraphDefinition.permutation([[0]],[0])
+  with tempfile.TemporaryDirectory() as output:
+   with patch('multigpubfs.host_memory.inventory',return_value={'available_bytes':None,'sources':[]}),patch('multigpubfs.host_memory.tempfile.gettempdir',side_effect=AssertionError('unused system scratch')):
+    self.assertEqual(len(admit(graph,world=2,external=True,output=output)['disk']),1)
+
+class ColdHistoryBudgetTests(unittest.TestCase):
+    def test_disk_quota_keeps_exact_joint_minimum(self):
+        archive = archive_finalization_reserve(25) + 8 * 25 + 256
+        disk = 2 * ((1 << 20) + archive)
+        first = {"node": "node-a", "directory": "/scratch", "ram_bytes": 32 << 20, "disk_bytes": disk}
+        self.assertEqual(cold_history_budgets([first], archive_state_elements=25), (
+            ColdHistoryBudget(first["directory"], 8 << 20, 1 << 20, archive),
+        ))
+        self.assertEqual(cold_history_budgets([dict(first, disk_bytes=disk - 1)], archive_state_elements=25), ())
+
+    @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
+    def test_escaped_mount_and_rank_quotas(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            proc = root / "proc"
+            scratch = root / "disk volume"
+            scratch.mkdir()
+            (proc / "self").mkdir(parents=True)
+            (proc / "sys/kernel/random").mkdir(parents=True)
+            (proc / "sys/kernel/random/boot_id").write_text("node-a\n")
+            (proc / "meminfo").write_text("MemAvailable: 262144 kB\n")
+            mount = str(scratch).replace(" ", r"\040")
+            device = scratch.stat().st_dev
+            device = f"{os.major(device)}:{os.minor(device)}"
+            mounts = f"1 0 {device} / / rw - tmpfs tmpfs rw\n2 1 {device} / {mount} rw"
+            mountinfo = proc / "self/mountinfo"
+            mountinfo.write_text(mounts + " - xfs /dev/disk rw\n")
+            volume = SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=1 << 19)
+            with patch("multigpubfs.host_memory.os.statvfs", return_value=volume):
+                first = cold_history_inventory(scratch / "future-output", proc)
+                self.assertEqual(first, {"node": "node-a", "directory": str(scratch),
+                                         "ram_bytes": 256 << 20, "disk_bytes": 2 << 30})
+                mountinfo.write_text(mounts + " - tmpfs tmpfs rw\n")
+                self.assertIsNone(cold_history_inventory(scratch, proc))
+
+            second = dict(first, directory="/other-rank-scratch", disk_bytes=1 << 30)
+            third = dict(first, node="node-b")
+            self.assertEqual(cold_history_budgets([first, second, third]), (
+                ColdHistoryBudget(str(scratch), 32 << 20, 256 << 20),
+                ColdHistoryBudget(second["directory"], 32 << 20, 256 << 20),
+                ColdHistoryBudget(str(scratch), 64 << 20, 1 << 30),
+            ))
+            joint = cold_history_budgets([first, second, third], archive_state_elements=25)
+            self.assertEqual([item.disk_bytes + item.archive_disk_bytes for item in joint],
+                             [256 << 20, 256 << 20, 1 << 30])
+            cramped = dict(first, disk_bytes=8 << 20)
+            (wide,) = cold_history_budgets([cramped], archive_state_elements=25)
+            (packed,) = cold_history_budgets([cramped], archive_state_elements=25, history_coordinate_bytes=1)
+            self.assertEqual(wide.disk_bytes + wide.archive_disk_bytes, 4 << 20)
+            self.assertEqual(packed.disk_bytes + packed.archive_disk_bytes, 4 << 20)
+            self.assertGreater(wide.archive_disk_bytes, 2 << 20)
+            self.assertGreater(packed.archive_disk_bytes, wide.archive_disk_bytes)
+            cramped["disk_bytes"] = 6 << 20
+            self.assertEqual(cold_history_budgets([cramped], archive_state_elements=25), ())
+
+
 if __name__=='__main__':unittest.main()

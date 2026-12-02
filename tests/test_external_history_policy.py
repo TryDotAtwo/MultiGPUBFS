@@ -35,4 +35,33 @@ class LocalSortedPlans(unittest.TestCase):
   with self.assertRaisesRegex(RuntimeError,'IDENTITY'):_merge_local_sorted_plans(p,'g',None)
  def test_explicit_capacity_mismatch_rejected(self):
   with self.assertRaisesRegex(RuntimeError,'CAPACITY'):_merge_local_sorted_plans(self.parts(2),'g',100)
+
+
+class ColdHistoryIdentity(unittest.TestCase):
+    def test_only_rank_local_storage_fields_may_differ_after_capability_check(self):
+        from multigpubfs.distributed_launch import _segmented_environment_identity
+        from multigpubfs.launch import _COLD_HISTORY_ENV, _COLD_HISTORY_RANK_BUDGET
+
+        transport = {"MGBFS_SEGMENT_EXACT_EXCHANGE": "1", "MGBFS_SEGMENT_STRATEGY": "batch"}
+        first = dict(transport, **dict(zip(_COLD_HISTORY_ENV, ("/local/a", "1048576", "4194304"))))
+        second = dict(transport, **dict(zip(_COLD_HISTORY_ENV, ("/scratch/b", "2097152", "8388608"))))
+        self.assertNotEqual(_segmented_environment_identity(first), _segmented_environment_identity(second))
+        first[_COLD_HISTORY_RANK_BUDGET] = second[_COLD_HISTORY_RANK_BUDGET] = "1"
+        expected = _segmented_environment_identity(first)
+        self.assertEqual(expected, _segmented_environment_identity(second))
+        self.assertNotEqual(expected, _segmented_environment_identity(transport))
+        second["MGBFS_SEGMENT_EXACT_EXCHANGE"] = "0"
+        self.assertNotEqual(expected, _segmented_environment_identity(second))
+
+    def test_archive_budget_values_are_rank_local_but_capping_mode_agrees(self):
+        from multigpubfs.distributed_launch import _segmented_environment_identity
+        from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV
+
+        first, second = ({STATE_ARCHIVE_DISK_ENV: str(limit)} for limit in (4 << 20, 8 << 20))
+        identity = _segmented_environment_identity(first, save_all_states=True)
+        self.assertEqual(identity, _segmented_environment_identity(second, save_all_states=True))
+        self.assertNotEqual(identity, _segmented_environment_identity({}, save_all_states=True))
+        self.assertEqual(_segmented_environment_identity(first), _segmented_environment_identity({}))
+
+
 if __name__=='__main__':unittest.main()

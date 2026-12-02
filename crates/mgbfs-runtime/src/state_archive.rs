@@ -13,14 +13,32 @@ pub(crate) const CHUNK_BYTES: usize = 128 * 1024;
 const STATES: &str = "states.bin";
 const INDEX: &str = "layers.jsonl";
 const MANIFEST: &str = "manifest.json";
+#[cfg(target_os = "linux")]
+const FINALIZATION_RESERVE: &str = "finalization.reserve";
+pub(crate) const DISK_BUDGET: &str = "STATE_ARCHIVE_DISK_BUDGET";
+
+pub(crate) fn configured_disk_budget() -> Result<Option<u64>> {
+    let Some(raw) = std::env::var_os("MGBFS_STATE_ARCHIVE_DISK_BYTES") else {
+        return Ok(None);
+    };
+    raw.to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .map(Some)
+        .ok_or_else(|| format!("{DISK_BUDGET}: expected positive MGBFS_STATE_ARCHIVE_DISK_BYTES"))
+}
+
+fn finalization_reserve_bytes(width: u32) -> u64 {
+    (1 << 20) + 44_000 * u64::from(width)
+}
 
 #[derive(Serialize)]
-struct Layer {
+struct Layer<'a> {
     depth: u64,
     byte_offset: u64,
     rows: u64,
     bytes: u64,
-    sha256: String,
+    sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -46,6 +64,7 @@ pub(crate) struct StateArchive {
     world: u32,
     width: u32,
     graph_digest: String,
+    disk_budget: Option<u64>,
     state_bytes: u64,
     index_bytes: u64,
     rows: u64,
@@ -56,7 +75,13 @@ pub(crate) struct StateArchive {
 }
 
 fn io(stage: &'static str) -> impl FnOnce(std::io::Error) -> String {
-    move |error| format!("STATE_ARCHIVE_{stage} {error}")
+    move |error| {
+        #[cfg(target_os = "linux")]
+        if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            return format!("{DISK_BUDGET} {stage} {error}");
+        }
+        format!("STATE_ARCHIVE_{stage} {error}")
+    }
 }
 
 impl StateArchive {
@@ -66,9 +91,18 @@ impl StateArchive {
         rank: u32,
         world: u32,
         width: u32,
+        disk_budget: Option<u64>,
     ) -> Result<Self> {
         if rank >= world || width == 0 {
             return Err("STATE_ARCHIVE_GEOMETRY".into());
+        }
+        // This is a logical byte quota. Leave the same finalization reserve
+        // even on filesystems that do not support preallocating its blocks.
+        let reserve_bytes = finalization_reserve_bytes(width);
+        if disk_budget.is_some_and(|budget| budget < reserve_bytes) {
+            return Err(format!(
+                "{DISK_BUDGET}: limit is below the finalization reserve"
+            ));
         }
         let path = output.join(DIRECTORY);
         fs::create_dir(&path).map_err(io("DIRECTORY"))?;
@@ -79,14 +113,32 @@ impl StateArchive {
                 .open(path.join(name))
                 .map_err(io("OPEN"))
         };
+        let states = create(STATES)?;
+        let index = create(INDEX)?;
+        // Reserve physical blocks before archive payload can consume them.
+        // This covers bounded state samples and leaves room for report metadata.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let reserve = create(FINALIZATION_RESERVE)?;
+            let bytes = libc::off_t::try_from(reserve_bytes)
+                .map_err(|_| "STATE_ARCHIVE_FINALIZATION_RESERVE_SIZE")?;
+            let code = unsafe { libc::posix_fallocate(reserve.as_raw_fd(), 0, bytes) };
+            if code != 0 && code != libc::EOPNOTSUPP && code != libc::ENOSYS {
+                return Err(io("FINALIZATION_RESERVE")(
+                    std::io::Error::from_raw_os_error(code),
+                ));
+            }
+        }
         Ok(Self {
-            states: create(STATES)?,
-            index: create(INDEX)?,
+            states,
+            index,
             path,
             rank,
             world,
             width,
             graph_digest: graph_digest.to_owned(),
+            disk_budget,
             state_bytes: 0,
             index_bytes: 0,
             rows: 0,
@@ -95,6 +147,10 @@ impl StateArchive {
             index_hash: Sha256::new(),
             buffer: Vec::with_capacity(CHUNK_BYTES),
         })
+    }
+
+    pub(crate) fn disk_budget(&self) -> Option<u64> {
+        self.disk_budget
     }
 
     // Stage bytes durably before the cross-rank vote. An unsuccessful vote
@@ -120,6 +176,26 @@ impl StateArchive {
             .rows
             .checked_add(row_count)
             .ok_or("STATE_ARCHIVE_ROW_COUNT")?;
+        let mut layer = Layer {
+            depth,
+            byte_offset: self.state_bytes,
+            rows: row_count,
+            bytes,
+            sha256: "",
+        };
+        if let Some(budget) = self.disk_budget {
+            // The digest contributes exactly 64 ASCII hex digits and no
+            // escapes. The only other byte after the JSON object is '\n'.
+            let metadata = serde_json::to_vec(&layer).map_err(|err| err.to_string())?;
+            let fits = state_bytes
+                .checked_add(self.index_bytes)
+                .and_then(|used| used.checked_add(metadata.len() as u64 + 65))
+                .and_then(|used| used.checked_add(finalization_reserve_bytes(self.width)))
+                .is_some_and(|projected| projected <= budget);
+            if !fits {
+                return Err(format!("{DISK_BUDGET}: rank {} depth {depth}", self.rank));
+            }
+        }
         let mut state_hash = self.state_hash.clone();
         let mut layer_hash = Sha256::new();
         let mut remaining = row_count;
@@ -151,13 +227,8 @@ impl StateArchive {
         if remaining != 0 {
             return Err("STATE_ARCHIVE_ROW_COUNT".into());
         }
-        let layer = Layer {
-            depth,
-            byte_offset: self.state_bytes,
-            rows: row_count,
-            bytes,
-            sha256: format!("{:x}", layer_hash.finalize()),
-        };
+        let digest = format!("{:x}", layer_hash.finalize());
+        layer.sha256 = &digest;
         let mut record = serde_json::to_vec(&layer).map_err(|err| err.to_string())?;
         record.push(b'\n');
         let index_bytes = self
@@ -191,6 +262,13 @@ impl StateArchive {
         let states = truncate(&mut self.states, self.state_bytes);
         let index = truncate(&mut self.index, self.index_bytes);
         states.and(index)
+    }
+
+    pub(crate) fn release_finalization_reserve(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        fs::remove_file(self.path.join(FINALIZATION_RESERVE))
+            .map_err(io("FINALIZATION_RELEASE"))?;
+        Ok(())
     }
 
     pub(crate) fn finish(&self, archive_status: &str) -> Result<serde_json::Value> {
@@ -247,10 +325,12 @@ fn truncate(file: &mut File, size: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        cell::Cell,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-    #[test]
-    fn accepted_layers_roundtrip_and_discarded_layer_does_not_extend_prefix() -> Result<()> {
+    fn with_archive_root(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "mgbfs-state-archive-{}-{}",
             std::process::id(),
@@ -260,8 +340,15 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
-        let result = (|| -> Result<_> {
-            let mut writer = StateArchive::create(&root, "graph", 1, 2, 2)?;
+        let result = test(&root);
+        fs::remove_dir_all(root).unwrap();
+        result
+    }
+
+    #[test]
+    fn accepted_layers_roundtrip_and_discarded_layer_does_not_extend_prefix() -> Result<()> {
+        with_archive_root(|root| {
+            let mut writer = StateArchive::create(root, "graph", 1, 2, 2, None)?;
             let alphabet = [i64::MIN, 42];
             let layer = writer.stage(0, 1, Some(&alphabet), |emit| emit(&[vec![1, 0]]))?;
             writer.accept(layer);
@@ -274,6 +361,7 @@ mod tests {
                 })
                 .is_err());
             writer.discard()?;
+            writer.release_finalization_reserve()?;
             let descriptor = writer.finish("INCOMPLETE")?;
             assert_eq!(descriptor["completed_through_depth"], 1);
             assert_eq!(descriptor["rows"], 1);
@@ -298,12 +386,47 @@ mod tests {
             assert_eq!(index[1]["rows"], 0);
             assert_eq!(index[1]["byte_offset"], 16);
             Ok(())
-        })();
-        fs::remove_file(root.join(DIRECTORY).join(STATES)).unwrap();
-        fs::remove_file(root.join(DIRECTORY).join(INDEX)).unwrap();
-        fs::remove_file(root.join(DIRECTORY).join(MANIFEST)).unwrap();
-        fs::remove_dir(root.join(DIRECTORY)).unwrap();
-        fs::remove_dir(root).unwrap();
-        result
+        })
+    }
+
+    #[test]
+    fn disk_budget_rejects_next_index_record_before_visiting_rows() -> Result<()> {
+        with_archive_root(|root| {
+            let state = 3i64.to_le_bytes();
+            let expected_index = format!(
+                "{{\"depth\":0,\"byte_offset\":0,\"rows\":1,\"bytes\":8,\"sha256\":\"{:x}\"}}\n",
+                Sha256::digest(state)
+            );
+            let cap = finalization_reserve_bytes(1) + (state.len() + expected_index.len()) as u64;
+            let mut writer = StateArchive::create(root, "graph", 0, 2, 1, Some(cap))?;
+            assert_eq!(writer.disk_budget(), Some(cap));
+            let staged = writer.stage(0, 1, None, |emit| emit(&[vec![3]]))?;
+            writer.accept(staged);
+            let visited = Cell::new(false);
+            let error = match writer.stage(1, 0, None, |_| {
+                visited.set(true);
+                Ok(())
+            }) {
+                Err(error) => error,
+                Ok(_) => panic!("index record exceeded quota"),
+            };
+            assert!(error.starts_with(DISK_BUDGET));
+            assert!(!visited.get());
+            let archive = root.join(DIRECTORY);
+            assert_eq!(fs::read(archive.join(STATES)).unwrap(), state);
+            assert_eq!(
+                fs::read_to_string(archive.join(INDEX)).unwrap(),
+                expected_index
+            );
+
+            writer.discard()?;
+            writer.release_finalization_reserve()?;
+            let report = writer.finish("INCOMPLETE")?;
+            assert_eq!(report["completed_through_depth"], 0);
+            assert_eq!(report["rows"], 1);
+            assert_eq!(report["layers"]["bytes"], expected_index.len() as u64);
+            assert_eq!(report["states"]["bytes"], state.len() as u64);
+            Ok(())
+        })
     }
 }

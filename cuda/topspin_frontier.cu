@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,7 @@ struct Request {
     OwnerIntervals owner_intervals{};
     uint64_t* committed_ns = nullptr;
     Word active_tile_width = 0;
+    Word field_bits = 1;
 
     Word edges_per_state() const { return rotation ? std::max(1u, rotation->count) : 1; }
 };
@@ -108,6 +110,8 @@ struct Rank {
     Word* host_counts = nullptr;
     std::array<Word, max_devices> host_offsets{};
     Word active_tiles = 0;
+    Word active_tile_width = 0;
+    Word field_bits = TwoBit ? 2 : 1;
     Word* active_counts = nullptr;
     Word* host_active_counts = nullptr;
     uint64_t* extract_ids = nullptr;
@@ -163,7 +167,8 @@ struct Rank {
         begin = Index(first);
         end = Index(last);
         const size_t local_states = size_t(end - begin) * phases;
-        bitmap_words = (local_states * (TwoBit ? 2 : 1) + word_bits - 1) / word_bits;
+        if constexpr (TwoBit) field_bits = request.field_bits;
+        bitmap_words = tiles_for(local_states, word_bits / field_bits);
         TOPSPIN_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         allocate(visited, bitmap_words);
         allocate(counters, 1);
@@ -193,7 +198,8 @@ struct Rank {
         }
         if constexpr (layout == Layout::dihedral) {
             if (request.active_tile_width && local_states) {
-                active_tiles = Word(tiles_for(end - begin, request.active_tile_width));
+                active_tile_width = request.active_tile_width;
+                active_tiles = Word(tiles_for(end - begin, active_tile_width));
                 allocate(active_counts, active_tiles);
                 TOPSPIN_CUDA(cudaMallocHost(&host_active_counts, size_t(active_tiles) * sizeof(Word)));
             }
@@ -212,6 +218,13 @@ struct Rank {
         committed_visited = states;
         current_bank = 0;
         if (!bitmap_words) return;
+        if constexpr (TwoBit) {
+            // Subsequent tile counts are written by the previous layer's seal.
+            if (owns_root && active_tiles) {
+                std::fill_n(host_active_counts, active_tiles, 0);
+                host_active_counts[(root_ring - begin) / active_tile_width] = 1;
+            }
+        }
         TOPSPIN_CUDA(cudaMemsetAsync(visited, 0, bitmap_words * sizeof(Word), stream));
         if constexpr (Sparse) {
             TOPSPIN_CUDA(cudaMemsetAsync(masks, 0, size_t(end - begin) * sizeof(Word), stream));
@@ -219,10 +232,10 @@ struct Rank {
             TOPSPIN_CUDA(cudaMemsetAsync(bitmaps[0], 0, bitmap_words * sizeof(Word), stream));
         }
         if (owns_root) {
-            const uint64_t bit = ((root_ring - begin) * phases + root_id % phases) * (TwoBit ? 2 : 1);
+            const uint64_t state = (root_ring - begin) * phases + root_id % phases;
             Word* mark = &host->overflow;
-            *mark = 1u << (bit % word_bits);
-            const auto word = bit / word_bits;
+            *mark = 1u << ((state % (word_bits / field_bits)) * field_bits);
+            const auto word = state / (word_bits / field_bits);
             TOPSPIN_CUDA(cudaMemcpyAsync(visited + word, mark, sizeof(*mark), cudaMemcpyHostToDevice, stream));
             if constexpr (Sparse) {
                 static constexpr Record<N, layout> record = 1;
@@ -265,7 +278,7 @@ struct Rank {
 
     Owner<N, layout> owner() const {
         return {begin, end, capacity, send_capacity, visited, bitmaps[current_bank ^ 1], masks,
-                queues[current_bank ^ 1], counters, send, current_bank + 1};
+                queues[current_bank ^ 1], counters, send, current_bank + 1, field_bits};
     }
 
     template<bool Sparse>
@@ -277,22 +290,22 @@ struct Rank {
         const Word amount = offset < work<Sparse>() ? Word(std::min<Index>(tile, work<Sparse>() - offset)) : 0;
         if (amount) {
             if constexpr (layout == Layout::dihedral) {
-                static_assert(!Sparse && !TwoBit, "dihedral traversal uses a Dense frontier");
+                static_assert(!Sparse, "dihedral traversal uses a Dense frontier");
                 const bool multiset = N % 2 == 1 && request.multiset.suffix_count;
                 if constexpr (N % 2 == 1) {
                     if (multiset) {
-                        expand_dihedral<N, true><<<grid(amount), block_size, 0, stream>>>(
+                        expand_dihedral<N, true, TwoBit><<<grid(amount), block_size, 0, stream>>>(
                             owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset);
                     }
                 }
                 if (!multiset) {
-                    expand_dihedral<N><<<grid(amount), block_size, 0, stream>>>(
+                    expand_dihedral<N, false, TwoBit><<<grid(amount), block_size, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation, {});
                 }
             } else if (request.rotation) {
-                if constexpr (!Sparse && !TwoBit && N >= 3 && N <= rotation_degree_limit
+                if constexpr (!Sparse && N >= 3 && N <= rotation_degree_limit
                               && !alternating_layout<layout>) {
-                    expand_rotations<N, layout><<<grid(amount), block_size, 0, stream>>>(
+                    expand_rotations<N, layout, TwoBit><<<grid(amount), block_size, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation);
                 } else {
                     throw std::logic_error("rotation traversal requires a supported Dense rank");
@@ -329,13 +342,26 @@ struct Rank {
     }
 
     template<bool Sparse>
-    void seal_next(Word blocks) {
+    void seal_next(Word blocks, bool capture_current) {
         if constexpr (Sparse) {
             if (begin == end) return;
             select();
             seal_records<N, layout><<<blocks, block_size, 0, stream>>>(
                 queues[current_bank ^ 1], masks, end - begin, capacity, counters);
             TOPSPIN_CUDA(cudaGetLastError());
+        } else if constexpr (TwoBit) {
+            if (!bitmap_words) return;
+            select();
+            const Word count_blocks = active_tiles ? active_tiles : Word(std::min<size_t>(
+                (bitmap_words + block_size - 1) / block_size, seal_block_limit));
+            const uint64_t words_per_tile = uint64_t(active_tile_width) * phases / (word_bits / field_bits);
+            seal_packed_color<<<count_blocks, block_size, 0, stream>>>(
+                visited, uint64_t(end - begin) * phases, uint64_t(begin) * phases, field_bits,
+                current_bank + 1, words_per_tile, active_counts, capture_current ? extract_ids : nullptr,
+                capture_current ? Word(states) : 0, counters);
+            TOPSPIN_CUDA(cudaGetLastError());
+            if (active_tiles) TOPSPIN_CUDA(cudaMemcpyAsync(host_active_counts, active_counts,
+                size_t(active_tiles) * sizeof(Word), cudaMemcpyDeviceToHost, stream));
         } else if constexpr (!TwoBit) {
             if (!bitmap_words) return;
             select();
@@ -364,7 +390,7 @@ struct Rank {
 
     template<bool Sparse>
     void commit() {
-        states = TwoBit ? host->states : host->sealed_states;
+        states = host->sealed_states;
         if constexpr (Sparse) records = host->records;
         committed_visited += states;
         current_bank ^= 1;
@@ -380,7 +406,7 @@ struct Rank {
                                  : grid(Word(items));
         extract<N, Sparse, layout, TwoBit><<<blocks, block_size, 0, stream>>>(
             TwoBit ? visited : bitmaps[current_bank], queues[current_bank], begin, work<Sparse>(), extract_ids,
-            states, &counters->outgoing, current_bank + 1);
+            states, &counters->outgoing, current_bank + 1, field_bits);
         TOPSPIN_CUDA(cudaGetLastError());
         TOPSPIN_CUDA(cudaMemcpyAsync(output, extract_ids, size_t(states) * sizeof(uint64_t),
                                     cudaMemcpyDeviceToHost, stream));
@@ -388,6 +414,17 @@ struct Rank {
                                     cudaMemcpyDeviceToHost, stream));
         sync();
         if (host->outgoing != states) throw std::runtime_error("TopSpin terminal cardinality mismatch");
+        std::sort(output, output + states);
+    }
+
+    void write_captured_ids(uint64_t* output) {
+        if (host->records != states)
+            throw std::runtime_error("TopSpin colored terminal cardinality mismatch");
+        if (!states) return;
+        select();
+        TOPSPIN_CUDA(cudaMemcpyAsync(output, extract_ids, size_t(states) * sizeof(uint64_t),
+                                    cudaMemcpyDeviceToHost, stream));
+        sync();
         std::sort(output, output + states);
     }
 };
@@ -561,6 +598,7 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
               const PeerTopology& topology,
               uint64_t* layers, Word layer_capacity, MgbfsTopspinResultV1& result) {
     constexpr Word phases = phase_count<N, layout>;
+    constexpr bool packed_colors = TwoBit;
     using Index = Ring<N, layout>;
     const uint64_t domain = uint64_t(request.rings) * phases;
     const Word devices = request.device_count;
@@ -574,10 +612,15 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
     [[maybe_unused]] Word previous_layer_records = 0;
     Word candidate_penultimate = UINT32_MAX;
     Word candidate_depth = UINT32_MAX;
-    auto snapshot = [&](uint64_t* output) {
+    auto snapshot = [&](uint64_t* output, bool captured = false) {
         const auto begin = Clock::now();
         for (Word r = 0; r < devices; ++r) {
-            ranks[r].template write_ids<Sparse>(output);
+            if constexpr (TwoBit) {
+                if (captured) ranks[r].write_captured_ids(output);
+                else ranks[r].template write_ids<Sparse>(output);
+            } else {
+                ranks[r].template write_ids<Sparse>(output);
+            }
             output += ranks[r].states;
         }
         extraction_ns += elapsed(begin);
@@ -636,16 +679,19 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
             result.status = MGBFS_TOPSPIN_CANCELLED;
             break;
         }
-        const bool keep_current = states <= request.terminal_capacity &&
+        const bool capture_current = packed_colors && request.terminal_capacity &&
+            states <= request.terminal_capacity;
+        const bool keep_current = !packed_colors && states <= request.terminal_capacity &&
             (domain - result.states <= request.terminal_capacity || (depth && states < layers[depth - 1]));
         if (keep_current) {
             // Expansion retires the current color in a two-bit arena.
             snapshot(request.terminal_ids);
         }
         for (Word r = 0; r < devices; ++r) ranks[r].template begin_layer<Sparse>();
-        const Word tile = devices == 1
-            ? Word(std::min<Index>(work, Rank<N, layout, TwoBit>::wide ? transport_capacity : UINT32_MAX))
-            : request.slot_capacity / (phases * request.edges_per_state());
+        const Word tile = request.active_tile_width ? request.active_tile_width :
+            (devices == 1
+                ? Word(std::min<Index>(work, Rank<N, layout, TwoBit>::wide ? transport_capacity : UINT32_MAX))
+                : request.slot_capacity / (phases * request.edges_per_state()));
         auto expand_range = [&](Index offset, Word width, const Word* counts = nullptr) {
             for (Word r = 0; r < devices; ++r)
                 ranks[r].template expand_tile<Sparse>(offset, !counts || counts[r] ? width : 0, request);
@@ -655,11 +701,13 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
         if (request.active_tile_width) {
             // The device count pass replaces per-window discovery of empty
             // work. A counted phase can emit at most one ID per external move.
-            for (auto& rank : ranks) rank.count_current_tiles(tile);
-            for (auto& rank : ranks) {
-                if (!rank.states) continue;
-                rank.select();
-                rank.sync();
+            if constexpr (!packed_colors) {
+                for (auto& rank : ranks) rank.count_current_tiles(tile);
+                for (auto& rank : ranks) {
+                    if (!rank.states) continue;
+                    rank.select();
+                    rank.sync();
+                }
             }
             const Word edges = request.edges_per_state();
             const Word state_limit = request.slot_capacity / edges;
@@ -708,7 +756,7 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
         const Word seal_blocks = Word(std::min<uint64_t>(
             (states + block_size - 1) / block_size, seal_block_limit));
         for (Word r = 0; r < devices; ++r) {
-            ranks[r].template seal_next<Sparse>(seal_blocks);
+            ranks[r].template seal_next<Sparse>(seal_blocks, capture_current);
             ranks[r].collect_counts();
         }
         for (Word r = 0; r < devices; ++r) {
@@ -721,6 +769,8 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
             if (rank.host->overflow & 4) {
                 if constexpr (Sparse)
                     throw std::runtime_error("TopSpin sparse frontier has an invalid or repeated ring record");
+                else if constexpr (packed_colors)
+                    throw std::runtime_error("TopSpin colored arena contains invalid fields or terminal IDs");
                 else
                     throw std::runtime_error("TopSpin bitmap frontier has nonzero padding or overlaps visited");
             }
@@ -729,7 +779,16 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
         uint64_t next_states = 0;
         for (Word r = 0; r < devices; ++r) {
             auto& rank = ranks[r];
-            if constexpr (!TwoBit) {
+            if constexpr (packed_colors) {
+                const auto sealed = rank.host->sealed_states;
+                if (rank.host->visited_population != rank.committed_visited + sealed)
+                    throw std::runtime_error("TopSpin colored visited population differs from the committed prefix");
+                if (sealed != rank.host->states) {
+                    std::fprintf(stderr, "TOPSPIN_COLOR_AUDIT depth=%u rank=%u counted=%llu sealed=%llu\n",
+                        depth, r, rank.host->states, sealed);
+                }
+                next_states += sealed;
+            } else if constexpr (!TwoBit) {
                 const auto sealed = rank.host->sealed_states;
                 const auto counted = rank.host->states;
                 if (sealed != counted) {
@@ -755,12 +814,14 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
             // L and R reach every phase of each visited distinct-token ring.
             if (result.states % phases)
                 throw std::runtime_error("TopSpin exhausted with an incomplete rotation orbit");
-            finish(states, depth, keep_current);
+            if (capture_current) snapshot(request.terminal_ids, true);
+            finish(states, depth, keep_current || capture_current);
             break;
         }
 
-        if (keep_current) {
-            std::copy_n(request.terminal_ids, states, request.penultimate_ids);
+        if (keep_current || capture_current) {
+            if (capture_current) snapshot(request.penultimate_ids, true);
+            else std::copy_n(request.terminal_ids, states, request.penultimate_ids);
             candidate_penultimate = Word(states);
             candidate_depth = depth;
         }
@@ -793,7 +854,8 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
                 const auto [begin, end] = rank_bounds(rank, request);
                 const uint64_t local = uint64_t(end - begin) * phases;
                 const uint64_t remote = uint64_t(request.rings - (end - begin)) * phases;
-                const uint64_t words = (local * (TwoBit ? 2 : 1) + word_bits - 1) / word_bits;
+                const Word field_bits = TwoBit ? request.field_bits : 1u;
+                const uint64_t words = tiles_for(local, word_bits / field_bits);
                 const uint64_t fixed = (TwoBit ? 1 : 3) * words * sizeof(Word) + sizeof(Counters)
                     + std::min<uint64_t>(request.terminal_capacity, local) * sizeof(uint64_t)
                     + ((local && request.device_count > 2) ? sizeof(RouteDirectory) : 0);
@@ -830,7 +892,13 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
     }
     if constexpr (layout == Layout::dihedral) {
         if (request.device_count > 1) {
-            const Word tile = request.slot_capacity / (phases * request.edges_per_state());
+            Word tile = request.slot_capacity / (phases * request.edges_per_state());
+            if constexpr (TwoBit) {
+                // Independently sealing each tile requires its boundary to
+                // align with the physical arena words it will retire.
+                const Word alignment = (word_bits / request.field_bits) / std::gcd(word_bits / request.field_bits, phases);
+                tile -= tile % alignment;
+            }
             bool fits = tile != 0;
             for (Word r = 0; fits && r < request.device_count; ++r) {
                 const auto [begin, end] = rank_bounds(r, request);
@@ -881,8 +949,9 @@ void dispatch_mode(Word mode, Request request, uint64_t* layers, Word capacity,
     if constexpr (layout == Layout::orientation) {
         if (N <= 2 || request.k == 1) request.rings = 1;
     }
-    if (mode == MGBFS_TOPSPIN_DENSE) run<N, false, layout>(request, layers, capacity, result);
-    else run<N, true, layout>(request, layers, capacity, result);
+    if (mode == MGBFS_TOPSPIN_RING) run<N, true, layout>(request, layers, capacity, result);
+    else if (request.field_bits > 1) run<N, false, layout, true>(request, layers, capacity, result);
+    else run<N, false, layout>(request, layers, capacity, result);
 }
 
 template<int N>
@@ -937,7 +1006,8 @@ void dispatch_dihedral(Request request, uint64_t* layers, Word capacity,
     }
     const uint64_t terminal_base = request.rotation->count ? 0 : request.root_id / (2 * N) * (2 * N);
     request.root_id -= terminal_base;
-    run<N, false, Layout::dihedral>(request, layers, capacity, result);
+    if (request.field_bits > 1) run<N, false, Layout::dihedral, true>(request, layers, capacity, result);
+    else run<N, false, Layout::dihedral>(request, layers, capacity, result);
     // A graph with no off-orbit edge allocates only the root ring. Report its
     // IDs in the same canonical coordinates as in the ambient domain.
     if (terminal_base) {
@@ -970,6 +1040,8 @@ bool parse_rotations(Word n, const Word* permutations, Word move_count, Rotation
         move_count > (dihedral ? 2 * n : n) + rotation_off_ring_limit)
         throw std::invalid_argument("invalid rotation traversal action dimensions");
     bool even = true;
+    const char* compiled_steps = std::getenv("MGBFS_ORBIT_DIRECT_STEPS");
+    const bool direct = !dihedral && (!compiled_steps || compiled_steps[0] != '0');
     for (Word move = 0; move < move_count; ++move) {
         const Word* row = permutations + move * n;
         Word used = 0, parity = 0;
@@ -997,6 +1069,18 @@ bool parse_rotations(Word n, const Word* permutations, Word move_count, Rotation
         for (Word i = 0; i < n; ++i) {
             moves.move[moves.count][i] = uint8_t(row[i]);
             moves.inverse[moves.count][row[i]] = uint8_t(i);
+        }
+        if (direct) {
+            Word changed = 0, first = n, last = n;
+            for (Word i = 0; i < n; ++i) {
+                if (row[i] == i) continue;
+                if (changed++ == 0) first = i;
+                last = i;
+            }
+            if (changed == 2) {
+                if (last == first + 1) moves.adjacent[moves.count] = uint8_t(first + 1);
+                else if (first == 0 && last == n - 1) moves.adjacent[moves.count] = uint8_t(n);
+            }
         }
         ++moves.count;
     }
@@ -1057,8 +1141,27 @@ void parse_dihedral_multiset(Word n, const Word* start, Request& request) {
 } // namespace
 } // namespace mgbfs::topspin
 
+static uint32_t packed_field_bits(uint32_t mode) {
+    switch (mode) {
+        case MGBFS_TOPSPIN_DIHEDRAL_TWO_BIT: return 2;
+        case MGBFS_ORBIT_PACKED_THREE_BIT: return 3;
+        case MGBFS_TOPSPIN_DIHEDRAL_FOUR_BIT: return 4;
+        case MGBFS_ORBIT_PACKED_FIVE_BIT: return 5;
+        case MGBFS_ORBIT_PACKED_SIX_BIT: return 6;
+        case MGBFS_ORBIT_PACKED_SEVEN_BIT: return 7;
+        case MGBFS_TOPSPIN_DIHEDRAL_EIGHT_BIT: return 8;
+        default: return 1;
+    }
+}
+
+extern "C" uint32_t mgbfs_orbit_packed_modes_v1(void) {
+    return MGBFS_TOPSPIN_DIHEDRAL_TWO_BIT | MGBFS_TOPSPIN_DIHEDRAL_FOUR_BIT |
+        MGBFS_TOPSPIN_DIHEDRAL_EIGHT_BIT | MGBFS_ORBIT_PACKED_THREE_BIT |
+        MGBFS_ORBIT_PACKED_FIVE_BIT | MGBFS_ORBIT_PACKED_SIX_BIT | MGBFS_ORBIT_PACKED_SEVEN_BIT;
+}
+
 extern "C" uint32_t mgbfs_topspin_arena_modes_v1(void) {
-    return MGBFS_TOPSPIN_PARITY_COMPRESSED | MGBFS_TOPSPIN_PARITY_TWO_BIT;
+    return MGBFS_TOPSPIN_PARITY_COMPRESSED | MGBFS_TOPSPIN_PARITY_TWO_BIT | mgbfs_orbit_packed_modes_v1();
 }
 
 extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
@@ -1084,8 +1187,10 @@ static int traverse_native(
         if (result) *result = {};
         const bool two_bit = mode == MGBFS_TOPSPIN_PARITY_TWO_BIT;
         const bool compressed = mode == MGBFS_TOPSPIN_PARITY_COMPRESSED || two_bit;
+        const Word field_bits = packed_field_bits(mode);
+        const bool colored = field_bits > 1;
         if (!result || !devices || !layers || !layer_capacity || !k || k > n ||
-            (!compressed && mode > MGBFS_TOPSPIN_RING) || device_count < 1 ||
+            (!compressed && !colored && mode > MGBFS_TOPSPIN_RING) || device_count < 1 ||
             (mode != MGBFS_TOPSPIN_RING && ring_capacity) ||
             (terminal_capacity && (!penultimate_ids || !terminal_ids)))
             throw std::invalid_argument("invalid TopSpin traversal parameters");
@@ -1112,6 +1217,7 @@ static int traverse_native(
                         allocated_by_rank, sampled_by_rank};
         request.owner_ends = owner_ends;
         request.committed_ns = committed_ns;
+        request.field_bits = two_bit ? 2 : field_bits;
         if (permutations) {
             RotationMoves rotation;
             const bool even = parse_rotations(n, permutations, move_count, rotation, dihedral);
@@ -1200,7 +1306,7 @@ extern "C" int mgbfs_rotation_traverse_v1(
     MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
     uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
     const uint32_t* permutations, uint32_t move_count) {
-    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count) {
+    if (!permutations || (mode != MGBFS_TOPSPIN_DENSE && packed_field_bits(mode) == 1) || !move_count) {
         if (error && error_capacity) std::snprintf(error, error_capacity, "invalid rotation traversal parameters");
         return 1;
     }
@@ -1252,7 +1358,7 @@ extern "C" int mgbfs_dihedral_traverse_v2(
     uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
     const uint32_t* permutations, uint32_t move_count, const uint32_t* start_tokens,
     const uint64_t* owner_ends, uint64_t* committed_ns) {
-    if (!permutations || mode != MGBFS_TOPSPIN_DENSE || !move_count) {
+    if (!permutations || !move_count || (mode != MGBFS_TOPSPIN_DENSE && packed_field_bits(mode) == 1)) {
         if (error && error_capacity) std::snprintf(error, error_capacity, "invalid dihedral traversal parameters");
         return 1;
     }

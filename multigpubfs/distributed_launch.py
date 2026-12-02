@@ -44,34 +44,72 @@ def _cold_profile_inventory(inventory):
                  additional_reserve_bytes=item['cold_additional_reserve_bytes']) for item in inventory]
 
 
-def _segmented_environment_identity(env):
-    return {key: value for key, value in env.items()
-            if (key.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', '_MGBFS_PRESET_'))
-                or key in ('MGBFS_MEMORY_PRESET', 'MGBFS_EXPERIMENTAL_BITMAP',
-                           'MGBFS_GENERIC_VRAM_RESERVE_BYTES'))
-            and key != 'MGBFS_SEGMENT_PACKET_BIND_ADDR'}
+def _segmented_environment_identity(env, *, save_all_states=False):
+    from .host_memory import STATE_ARCHIVE_DISK_ENV
+    from .launch import _COLD_HISTORY_ENV, _COLD_HISTORY_RANK_BUDGET
+
+    identity = {key: value for key, value in env.items()
+                if (key.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', '_MGBFS_PRESET_'))
+                    or key in ('MGBFS_MEMORY_PRESET', 'MGBFS_EXPERIMENTAL_BITMAP',
+                               'MGBFS_GENERIC_VRAM_RESERVE_BYTES', 'MGBFS_DENSE_ADJACENT_RANK',
+                               'MGBFS_DENSE_PRODUCT_RANK', 'MGBFS_DENSE_XOR_SPAN', 'MGBFS_DENSE_XOR_PULL',
+                               'MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE'))
+                and key != 'MGBFS_SEGMENT_PACKET_BIND_ADDR'}
+    directory, ram, disk = _COLD_HISTORY_ENV
+    if directory in identity and env.get(_COLD_HISTORY_RANK_BUDGET) == '1':
+        # The worker's readiness handshake compares the history mode. Paths
+        # and budgets apply to local sorting and lookup after exact exchange.
+        identity[directory] = True
+        identity.pop(ram, None)
+        identity.pop(disk, None)
+    if save_all_states:
+        identity[STATE_ARCHIVE_DISK_ENV] = STATE_ARCHIVE_DISK_ENV in env
+    return identity
 
 
 def _execution_prefix(admission, reports):
     from .segmented_profile import _pilot_evidence
+    from .traversal_receipt import _agreed_archive_failed_depth
 
     sizes, committed, _, _, _ = _pilot_evidence(admission, reports, admission['plan']['batch'])
     first = reports[0]
     timing = [report.get('bfs_seconds') for report in reports]
-    result = dict(status=first['status'], reason=first['reason'], layer_sizes=sizes,
+    result = dict(status=first['status'], reason=first['reason'], layer_sizes=sizes, world=len(reports),
+                  rank_plans=admission.get('rank_plans', [admission['plan']] * len(reports)),
                   layer_committed_seconds=[max(times) for times in zip(*committed)])
+    failed_depth = _agreed_archive_failed_depth(reports)
+    if failed_depth is not None:
+        result['state_archive_failed_depth'] = failed_depth
     if all(type(seconds) in (int, float) and 0 < seconds < float('inf') for seconds in timing):
         result['bfs_seconds'] = max(timing)
-    memory = [report.get('_execution_memory') for report in reports]
-    if any(sample is None for sample in memory):
-        return result
+    rank_memory = [report.get('segment_memory') for report in reports]
+    if all(isinstance(row, dict) for row in rank_memory):
+        result['segment_memory_by_rank'] = rank_memory
+    result.update(_physical_peak_fields([report.get('_execution_memory') for report in reports]))
+    return result
+
+
+def _rank_peak(sample):
+    if sample.get('samples', 0) < 3 or sample.get('error'):
+        return None
+    return {
+        'scope': sample['scope'],
+        'device': f"{socket.gethostname()}:{sample['pci_bus_ids_by_rank'][0]}",
+        'peak': sample['peak_bytes_by_rank'][0],
+        'baseline': sample['baseline_bytes_by_rank'][0],
+    }
+
+
+def _physical_peak_fields(memory):
+    if not memory or any(sample is None for sample in memory):
+        return {}
     devices = [sample['device'] for sample in memory]
     scopes = {sample['scope'] for sample in memory}
-    if len(set(devices)) == len(reports) and len(scopes) == 1:
-        result.update(physical_devices_by_rank=devices, physical_peak_scope=scopes.pop(),
-                      physical_peak_bytes_by_rank=[sample['peak'] for sample in memory],
-                      physical_baseline_bytes_by_rank=[sample['baseline'] for sample in memory])
-    return result
+    if len(set(devices)) != len(memory) or len(scopes) != 1:
+        return {}
+    return dict(physical_devices_by_rank=devices, physical_peak_scope=scopes.pop(),
+                physical_peak_bytes_by_rank=[sample['peak'] for sample in memory],
+                physical_baseline_bytes_by_rank=[sample['baseline'] for sample in memory])
 
 
 def _execution_graph_plan(native, env, graph_path, directory, inventory, shards, batch=None, *, raise_refusal=False):
@@ -126,12 +164,11 @@ def _execution_pilot_bound(graph):
 
     if coxeter_frontier_bound(graph) is None:
         return None, None
-    # Cold NCCL startup takes a substantial portion of a five-second budget.
-    # The exact q-factorial counts let both arms stop at the same useful work.
+    # The exact q-factorial counts let all arms stop after the same work.
     sizes = _unit_interval_product(range(1, graph.state_elements + 1))
     total = 0
-    for depth, count in enumerate(sizes[:24]):
-        if depth > 1 and total + count > 2_000_000:
+    for depth, count in enumerate(sizes[:65]):
+        if depth > 1 and total + count > 50_000_000:
             return depth - 1, total
         total += count
     return None, None
@@ -139,12 +176,14 @@ def _execution_pilot_bound(graph):
 
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, candidates=None, excluded=None,
-                               admitted_fallback=False, local_probe=None):
+                               admitted_fallback=False, local_probe=None, archive_directory=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
-    from .execution_selection import choose_execution
+    from .execution_selection import check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import _rank_launch_config, _with_packet_job_token
+    from .memory_admission import bitmap_owner_interval_kind
+    from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
 
@@ -154,12 +193,15 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     if cold is None:
         return {'selected': fallback, 'evidence': {'status': 'COLD_INVENTORY_UNAVAILABLE', 'selected': fallback}}
     candidates = tuple(environments) if candidates is None else tuple(candidates)
+    save_all_states = archive_directory is not None
+    if save_all_states:
+        archive_directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='execution-pilot-', dir=cluster.scratch) as temporary:
         directory = Path(temporary)
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
         digest = graph.digest()
-        measured_plans = {}
+        trial_plans = []
 
         def admit_cold(variant, cutoff):
             key, depth = variant
@@ -178,20 +220,24 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 return None
             if plan is None:
                 return None
-            config = _with_packet_job_token(_rank_launch_config(plan, digest, bitmap=bitmap, depth=depth), env)
+            config = _with_packet_job_token(
+                _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
+            )
             return plan, {'recipe': key, 'native_config': config}
 
         def launch(label, request, cutoff):
+            from contextlib import nullcontext
+
             env = environments[request['recipe']]
+            storage = (tempfile.TemporaryDirectory(dir=archive_directory, prefix='archive-arm-')
+                       if save_all_states else nullcontext(directory))
             with sample_local_peak((device,), env) as sample:
-                report = launch_trial(store, label, request['native_config'], cutoff, temporary=directory,
-                                      native=native, definition=definition, env=env, rank=rank, world=world,
-                                      device=device, native_seconds=0)
-            if report is not None and sample.get('samples', 0) >= 3 and not sample.get('error'):
-                report['_execution_memory'] = {
-                    'scope': sample['scope'], 'device': f"{socket.gethostname()}:{sample['pci_bus_ids_by_rank'][0]}",
-                    'peak': sample['peak_bytes_by_rank'][0], 'baseline': sample['baseline_bytes_by_rank'][0],
-                }
+                with storage as arm_directory:
+                    report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
+                                          native=native, definition=definition, env=env, rank=rank, world=world,
+                                          device=device, native_seconds=0)
+            if report is not None:
+                report['_execution_memory'] = _rank_peak(sample)
             return report
 
         def choose(end, probe):
@@ -204,7 +250,26 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
                 plan, reports = trial
                 result = _execution_prefix(plan, reports)
-                measured_plans[key] = plan
+                if save_all_states:
+                    from .traversal_receipt import archive_commit_timestamps, validate_state_archive_prefix
+
+                    validate_state_archive_prefix(dict(result, world=world, graph_digest=digest),
+                                                  [report["_execution_archive"] for report in reports])
+                    result['layer_committed_seconds'] = archive_commit_timestamps(
+                        reports, len(result['layer_sizes']),
+                    )
+                if key == 'hash_dedup_alternate':
+                    check_hash_dedup_receipt(result, environments[key]['MGBFS_SEGMENT_STRATEGY'])
+                if environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_ORDER') == '1':
+                    receipt = certified_relative_owner_plan(graph, world)
+                    if receipt is None:
+                        raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY')
+                    check_relative_owner_receipts(result.get('segment_memory_by_rank'), receipt['plan'])
+                suffix = environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX')
+                if suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset':
+                    check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
+                result['external_trial'] = len(trial_plans)
+                trial_plans.append(plan)
                 return result
 
             depth, states = _execution_pilot_bound(graph)
@@ -217,25 +282,31 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             if depth is not None:
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
             geometry = None
-            selected_plan = measured_plans.get(selected)
-            if selected_plan is not None and evidence['status'] in {'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN'}:
+            completion_fallback = evidence['status'] == 'COMPLETION_FALLBACK_UNVERIFIED'
+            selected_trial = evidence.get('selected_external_trial')
+            selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
+            if selected_plan is not None and evidence['status'] in {
+                'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN', 'COMPLETION_FALLBACK_UNVERIFIED',
+            }:
                 from .segmented_profile import batch_profile_geometry
 
-                geometry = {'shards': selected_plan['plan']['shards'], 'batch': selected_plan['plan']['batch'],
-                            'admission': batch_profile_geometry(selected_plan)}
+                geometry = {'shards': selected_plan['plan']['shards'],
+                            'batch': selected_plan['plan']['batch'],
+                            'admission': None if completion_fallback else batch_profile_geometry(selected_plan)}
             return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
 
-        context = [(key, _segmented_environment_identity(environments[key]) if key in environments else None)
+        context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
+                    if key in environments else None)
                    for key in candidates]
-        signature = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-        max_trials = sum(key in environments for key in candidates)
+        signature = hashlib.sha256(json.dumps([save_all_states, context], sort_keys=True).encode()).hexdigest()
+        max_trials = execution_trial_bound(candidates, preset, environments)
         return run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
                                     prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
                                     rank_context=signature)
 
 
 def readmit_external_execution(graph, native, env, inventory, cluster, geometry):
-    """Require the measured source batch, queue and ownership at live admission."""
+    """Recheck live capacity for the measured shard and batch geometry."""
     from .segmented_profile import batch_profile_geometry
 
     with tempfile.TemporaryDirectory(prefix='execution-admit-', dir=cluster.scratch) as temp:
@@ -243,26 +314,39 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
         plan = _execution_graph_plan(native, env, definition, directory, inventory, geometry['shards'], geometry['batch'])
-    if plan is None or batch_profile_geometry(plan) != geometry['admission']:
+    if plan is None or (geometry['admission'] is not None and
+                        batch_profile_geometry(plan) != geometry['admission']):
         return None
     return plan
 
 
 def _checked_owner_environment(graph, env, receipt, world):
-    from .owner_layout import finalize_owner_layout, owner_layout_env
-    from .memory_admission import bitmap_owner_interval_suffix
+    from .owner_layout import (RELATIVE_ORDER, certified_relative_owner_plan, finalize_owner_layout,
+                               owner_layout_env, relative_owner_rank_routes_compatible)
+    from .memory_admission import bitmap_domain, bitmap_owner_interval_kind, bitmap_owner_interval_suffix
 
     if not isinstance(receipt, dict) or receipt.get('chosen') is None:
         raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_MISSING')
     option = receipt['chosen']
-    bitmap_owner_interval_suffix(graph, option)
+    if option == RELATIVE_ORDER:
+        if receipt != certified_relative_owner_plan(graph, world) or not relative_owner_rank_routes_compatible(env):
+            raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY')
+        return owner_layout_env(env, option)
+    suffix = bitmap_owner_interval_suffix(graph, option)
     expected = finalize_owner_layout(graph, option, receipt, world)
     if receipt.get('plan_sha256') != expected['plan_sha256'] or receipt.get('plan') != expected['plan']:
         raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY')
+    if (suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset'
+            and (env.get('_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE') != '1'
+                 or expected['plan']['rank_domain'] != bitmap_domain(graph))):
+        raise RuntimeError('EXTERNAL_OWNER_MULTISET_LAYOUT_PLAN_IDENTITY')
     return owner_layout_env(env, option)
 
 
 def _check_owner_rank_receipt(config, report, rank):
+    from .owner_layout import RELATIVE_ORDER, relative_owner_receipt_matches
+    from .memory_admission import BITMAP_MULTISET_INTERVAL_ABI
+
     selection = config['owner_layout_selection']
     option = selection['chosen']
     if option == 'cyclic':
@@ -270,14 +354,20 @@ def _check_owner_rank_receipt(config, report, rank):
     elif isinstance(option, dict):
         layout, suffix = 'suffix-interval', option['suffix_length']
     else:
-        layout, suffix = option, 0
+        layout, suffix = option, None if option == RELATIVE_ORDER else 0
     memory = report.get('segment_memory', {})
+    plan = selection['plan']
     if (report.get('rank') != rank or report.get('world') != len(config['devices'])
             or report.get('device') != config['devices'][rank] or report.get('plan') != config['rank_plans'][rank]
             or report.get('graph_digest') != config['graph_digest']
             or report.get('backend') != 'EXPERIMENTAL_PERMUTATION_BITMAP'
             or memory.get('resident_codec') != 'dense-ranked-v1' or memory.get('bitmap_owner_page') != 0
-            or memory.get('bitmap_owner_layout') != layout or memory.get('bitmap_owner_suffix') != suffix):
+            or memory.get('bitmap_owner_layout') != layout or memory.get('bitmap_owner_suffix') != suffix
+            or option == RELATIVE_ORDER and not relative_owner_receipt_matches(memory, rank, plan)
+            or plan['abi'] == BITMAP_MULTISET_INTERVAL_ABI
+            and (memory.get('bitmap_domain') != plan['rank_domain']
+                 or memory.get('bitmap_owner_rows') != plan['owner_rows_by_rank'][rank]
+                 or memory.get('bitmap_logical_owner') != plan['logical_to_physical_owner'].index(rank))):
         raise RuntimeError(f'EXTERNAL_OWNER_LAYOUT_RANK_RECEIPT_MISMATCH {rank}')
     report['owner_layout_selection'] = selection
 
@@ -382,7 +472,8 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
         try:
             with profile_budget(min(deadline, time.monotonic() + 0.12)):
                 cache = _external_owner_cache_path(graph, baseline, cold, topology, env)
-                saved = read_owner_profile(cache, graph=graph, world=world)
+                saved = read_owner_profile(cache, graph=graph, world=world,
+                                           multiset_interval=env.get('_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE') == '1')
         except ProfileBudgetExpired:
             saved = None
         if saved is not None:
@@ -396,7 +487,8 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
                 return finalize_owner_layout(graph, layout, dict(receipt, external_trial_requests=[]), world)
         option, evidence = rank_layout_candidates(
             graph, inventory, [row['node'] for row in topology], deadline=deadline,
-            cyclic_position_orbits=env.get('_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE') == '1')
+            cyclic_position_orbits=env.get('_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE') == '1',
+            multiset_interval=env.get('_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE') == '1')
         receipt = dict(neutral, **evidence)
         if option is None:
             return finalize_owner_layout(graph, 'cyclic', receipt, world)
@@ -492,7 +584,8 @@ def _native_rank_failure(code, rank, job, log_path):
     return RuntimeError(f'{message}: {detail}' if detail else message)
 
 
-def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False):
+def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None):
+ from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
                       _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_compact_path_env,_rank_launch_config,
                       _receipt,_with_packet_job_token)
@@ -509,6 +602,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
   native_env=owner_layout_env(native_env,'cyclic')
  rank=int(os.environ['RANK']);world=int(os.environ['WORLD_SIZE']);local=int(os.environ.get('LOCAL_RANK','0'))
  if not 1<world<=128 or not 0<=rank<world:raise ValueError('EXTERNAL_RANK_RANGE')
+ if fixed_owner_selection is not None:
+  if not resident_admission or not segmented or path_targets is not None or owner_auto or autotune:
+   raise RuntimeError('EXTERNAL_OWNER_LAYOUT_UNSUPPORTED')
+  native_env=_checked_owner_environment(graph,native_env,fixed_owner_selection,world)
  device=local if devices is None else devices[0]
  if devices is not None and len(devices)!=1:raise ValueError('EXTERNAL_RANK_REQUIRES_ONE_LOCAL_DEVICE')
  if inventory_snapshot is not None and (
@@ -545,9 +642,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
    identity={'graph':digest,'world':world,'capacity':capacity,'seconds':max_seconds,'shards':shards,'autotune':autotune,'transport':native_env.get('MGBFS_GENERIC_TRANSPORT'),'candidate_order':native_env.get('MGBFS_GENERIC_SORT'),'history_algorithm':native_env.get('MGBFS_GENERIC_HISTORY','hash'),'owner_lanes':native_env.get('MGBFS_GENERIC_OWNER_LANES','1'),'generator_backend':native_env.get('MGBFS_GENERIC_GENERATOR','cuda'),'gemm_variant':native_env.get('MGBFS_GEMM_VARIANT','auto'),**artifacts}
    identity['batch']=batch
    identity['owner_auto']=owner_auto
+   if fixed_owner_selection is not None:identity['owner_layout_plan_sha256']=fixed_owner_selection['plan_sha256']
    if save_all_states:identity['save_all_states']=True
    if owner_auto:
     identity['owner_cyclic_position_orbits']=native_env.get('_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE')=='1'
+    identity['owner_multiset_interval']=native_env.get('_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE')=='1'
    if path_targets is not None:
     identity['path_bidirectional']=path_bidirectional
     identity['path_window']=path_window
@@ -563,7 +662,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if segmented_window:
      identity['path_segmented_window']=True
    if segmented:
-    identity['segmented']=_segmented_environment_identity(native_env)
+    identity['segmented']=_segmented_environment_identity(native_env,save_all_states=save_all_states)
    store.put(f'identity/{rank}',identity)
    if rank==0:
     peers=[store.get(f'identity/{i}') for i in range(world)]
@@ -654,11 +753,16 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if segmented:
      from .segmented_network import AgreementRelay
      relay=AgreementRelay(store,label,bootstrap,rank,world)
+    from contextlib import ExitStack
+    from .gpu_memory import sample_local_peak
+    sampling=ExitStack()
+    sample={}
     log=(folder/f'rank-{rank}.log').open('w');job=None
     try:
      command=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(folder/f'rank-{rank}'),str(wire(seconds))]
      job_env=dict(phase_env,RANK=str(rank),WORLD_SIZE=str(world),LOCAL_RANK=str(device),MGBFS_JOB_PHASE_PATH=str(folder/f'rank-{rank}.phase.json'))
      if resident_admission:job_env['MGBFS_GENERIC_VRAM_RESERVE_BYTES']=str(config['additional_reserve_bytes'])
+     if path_targets is None:sample=sampling.enter_context(sample_local_peak((device,),job_env))
      job=cluster.launch_rank(command,job_env,log) if cluster is not None else subprocess.Popen(command,env=job_env,stdout=log,stderr=subprocess.STDOUT)
      if rank==0 and not segmented:
       bootstrap_deadline=time.monotonic()+600
@@ -695,7 +799,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
         try:job.wait(timeout=5)
         except subprocess.TimeoutExpired as error:
          raise RuntimeError('EXTERNAL_NATIVE_RANK_CLEANUP_TIMEOUT_NO_RESTART') from error
-     finally:log.close()
+     finally:
+      sampling.close()
+      log.close()
     if path_targets is not None:
      local=json.loads((folder/f'rank-{rank}'/'path.json').read_text(encoding='utf-8'))
      from .generic_session import path_workspace
@@ -727,9 +833,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if owner_selection is not None:_check_owner_rank_receipt(config,report,rank)
     evidence=read_terminal_evidence(rank_output,report)
     payload={'report':report,'states':states,'pid':job.pid,
-             'hostname':socket.gethostname(),'terminal_evidence':evidence}
+             'hostname':socket.gethostname(),'terminal_evidence':evidence,'production_peak':_rank_peak(sample)}
     if config.get('save_all_states'):
-     payload['state_archive']=dict(read_rank_state_archive(rank_output,report),hostname=payload['hostname'])
+     archive=read_rank_state_archive(rank_output,report,disk_budget=phase_env.get(STATE_ARCHIVE_DISK_ENV))
+     payload['state_archive']=dict(archive,hostname=payload['hostname'])
     store.put(label+f'/receipt/{rank}',payload)
     if rank==0:
      parts=[store.get(label+f'/receipt/{i}') for i in range(world)];reports=[v['report'] for v in parts]
@@ -742,8 +849,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       batches=[row.get('admitted_batch') for row in result['segment_memory_by_rank']]
       batch_matches=(matching_owner_geometry(owner_baseline,config) and batches==owner_selection['pilot_admitted_batches'])
       result['owner_layout_selection']=dict(owner_selection,production_matches_profile_batch=batch_matches)
+     elif owner_selection is not None:
+      result['owner_layout_selection']=owner_selection
      result.update(host_memory=[store.get(f'host-memory/{i}') for i in range(world)],
                    scope='network external-rank exact path; actual multi-host hardware acceptance separately required')
+     peak=_physical_peak_fields([part['production_peak'] for part in parts])
+     if peak:result['production_gpu_memory']=peak
      result['rank_worker_pids']=[part['pid'] for part in parts]
      result['rank_hostnames']=[part['hostname'] for part in parts]
      evidence=merge_terminal_evidence(result,[part['terminal_evidence'] for part in parts])
@@ -759,7 +870,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      for i in range(world):store.get(label+f'/consumed/{i}')
      store.release_prefix(label+'/')
     return result['report']
-   segmented_profile=None;profile_cache=None;profile_key=None;owner_selection=None;owner_profile_cache=None
+   segmented_profile=None;profile_cache=None;profile_key=None;owner_selection=fixed_owner_selection;owner_profile_cache=None
    inventory=None
    if segmented and shards is None:
     inventory=inventories('segmented-geometry')
@@ -822,7 +933,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       return candidate,dict(evidence,status='REUSED_MEASURED_EXTERNAL_BATCH_PROFILE')
 
      run_trial=partial(launch_trial,store,temporary=temporary,native=native,definition=definition,
-                       env=native_env,rank=rank,world=world,device=device)
+                       env=native_env,rank=rank,world=world,device=device,
+                       native_seconds=None if profile_deadline is not None else 1)
      admitted_plan,segmented_profile=run_batch_trials(store,rank,world,admitted_plan,profile_deadline,
                                                      admit_cold,admit_resident,run_trial,reuse=reuse_batch)
    if owner_auto:

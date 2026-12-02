@@ -11,6 +11,18 @@ struct BitmapDeviceDomain {
  uint64_t total;
 };
 
+// Both forward and inverse programs replace independent mixed-radix digits.
+__device__ __forceinline__ uint64_t bitmap_mixed_rank_move(
+    const uint64_t* program, uint32_t move, uint64_t rank) {
+    uint64_t target = rank;
+    for (uint64_t at = program[move]; at < program[move + 1]; at += 3) {
+        const uint64_t stride = program[at];
+        const uint64_t digit = (rank / stride) % program[at + 1];
+        target = target - digit * stride + program[program[at + 2] + digit] * stride;
+    }
+    return target;
+}
+
 // Computes floor(ways * fraction / remaining) without overflowing uint64_t.
 // The required fraction is <= remaining; the result is therefore <= ways.
 __device__ __forceinline__ uint64_t bitmap_scale(uint64_t ways,uint32_t fraction,uint32_t remaining){
@@ -101,8 +113,23 @@ template<class A> struct BitmapComponentAccessor {
   return source.value(row,positions[element]);
  }
 };
+// Header: original rank of the root, original domain, basis size, and
+// descending GF(2) basis rows. The original codec metadata follows it.
+constexpr uint32_t bitmap_xor_span_flag = 0x40000000u;
+
+__device__ inline uint64_t bitmap_span_word(const uint32_t* words) {
+ return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+}
+
+__device__ inline BitmapDeviceDomain bitmap_span_product(BitmapDeviceDomain domain) {
+ domain.total = bitmap_span_word(domain.counts + 2);
+ domain.distinct &= ~bitmap_xor_span_flag;
+ domain.counts += 5 + 2 * domain.counts[4];
+ return domain;
+}
+
 template<class A>
-__device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out){
+__device__ bool bitmap_product_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out){
  if(!(domain.distinct&0x80000000u))return bitmap_rank_component(domain,a,row,out);
  if(!out||!domain.symbols||!domain.counts||!domain.elements||domain.elements>64||!domain.total)return false;
  const uint32_t components=domain.distinct&0x7fffffffu;
@@ -122,4 +149,27 @@ __device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t
  }
  if(element_sum!=domain.elements||product!=domain.total||rank>=domain.total)return false;
  *out=rank;return true;
+}
+
+
+template<class A>
+__device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out) {
+ if (!(domain.distinct & bitmap_xor_span_flag))
+  return bitmap_product_rank(domain, a, row, out);
+ if (!domain.counts || !out || domain.counts[4] >= 64) return false;
+ uint64_t rank;
+ if (!bitmap_product_rank(bitmap_span_product(domain), a, row, &rank)) return false;
+ uint64_t delta = rank ^ bitmap_span_word(domain.counts);
+ uint64_t code = 0;
+ for (uint32_t i = 0; i < domain.counts[4]; ++i) {
+  const uint64_t basis = bitmap_span_word(domain.counts + 5 + i * 2);
+  if (!basis) return false;
+  if (delta & (1ull << (63 - __clzll(basis)))) {
+   delta ^= basis;
+   code |= 1ull << i;
+  }
+ }
+ if (delta || code >= domain.total) return false;
+ *out = code;
+ return true;
 }

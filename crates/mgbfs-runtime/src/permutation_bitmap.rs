@@ -113,6 +113,83 @@ impl MultisetDomain {
     }
 }
 
+/// Exact span of XOR actions, stored as descending pivot rows.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn xor_span(masks: &[u64]) -> Vec<u64> {
+    let mut pivots = [0u64; 64];
+    for &mask in masks {
+        let mut row = mask;
+        while row != 0 {
+            let pivot = 63 - row.leading_zeros() as usize;
+            if pivots[pivot] == 0 {
+                pivots[pivot] = row;
+                break;
+            }
+            row ^= pivots[pivot];
+        }
+    }
+    pivots.into_iter().rev().filter(|&row| row != 0).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn xor_span_matches_even_parity_orbit() {
+    let moves: Vec<u64> = (0..8).flat_map(|i| (0..i).map(move |j| (1 << i) | (1 << j))).collect();
+    let basis = xor_span(&moves);
+    assert_eq!(basis.len(), 7);
+    let mut decoded: Vec<u64> = (0..1 << basis.len()).map(|code| {
+        basis.iter().enumerate().filter(|(i, _)| code & (1 << i) != 0)
+            .fold(0, |state, (_, row)| state ^ row)
+    }).collect();
+    decoded.sort_unstable();
+    assert_eq!(decoded, (0u64..256).filter(|n| n.count_ones() % 2 == 0).collect::<Vec<_>>());
+}
+
+/// Component roots of the undirected graph connecting each position to its
+/// source under each generator. Independent of any rank or bitmap width.
+pub(crate) fn permutation_position_roots(
+    degree: usize,
+    generators: &[Vec<u32>],
+) -> Result<Vec<usize>, &'static str> {
+    fn root(parent: &mut [usize], mut position: usize) -> usize {
+        while parent[position] != position {
+            parent[position] = parent[parent[position]];
+            position = parent[position];
+        }
+        position
+    }
+
+    let mut parent: Vec<_> = (0..degree).collect();
+    let mut size = vec![1usize; degree];
+    let mut used = vec![false; degree];
+    for generator in generators {
+        if generator.len() != degree {
+            return Err("BITMAP_ORBIT_GENERATOR");
+        }
+        used.fill(false);
+        for (position, &source) in generator.iter().enumerate() {
+            let source = source as usize;
+            if source >= degree || used[source] {
+                return Err("BITMAP_ORBIT_GENERATOR");
+            }
+            used[source] = true;
+            let mut a = root(&mut parent, position);
+            let mut b = root(&mut parent, source);
+            if a == b {
+                continue;
+            }
+            if size[a] < size[b] {
+                std::mem::swap(&mut a, &mut b);
+            }
+            parent[b] = a;
+            size[a] = size[a] + size[b];
+        }
+    }
+    Ok((0..degree)
+        .map(|position| root(&mut parent, position))
+        .collect())
+}
+
 /// Exact closed product of multiset domains on position components. The
 /// generator action may couple components; this is a closed superdomain, not
 /// a claim that every combination is reachable from the starting state.
@@ -128,38 +205,9 @@ impl PositionOrbitDomain {
         if n == 0 || n > 64 || generators.is_empty() {
             return Err("BITMAP_ORBIT_SHAPE");
         }
-        fn root(parent: &mut [usize], mut p: usize) -> usize {
-            while parent[p] != p {
-                parent[p] = parent[parent[p]];
-                p = parent[p];
-            }
-            p
-        }
-        let mut parent = (0..n).collect::<Vec<_>>();
-        for generator in generators {
-            if generator.len() != n {
-                return Err("BITMAP_ORBIT_GENERATOR");
-            }
-            let mut used = 0u64;
-            for (i, &value) in generator.iter().enumerate() {
-                let j = value as usize;
-                if j >= n {
-                    return Err("BITMAP_ORBIT_GENERATOR");
-                }
-                let bit = 1u64 << j;
-                if used & bit != 0 {
-                    return Err("BITMAP_ORBIT_GENERATOR");
-                }
-                used |= bit;
-                let a = root(&mut parent, i);
-                let b = root(&mut parent, j);
-                parent[a] = b;
-            }
-        }
         let mut groups = BTreeMap::<usize, Vec<u32>>::new();
-        for i in 0..n {
-            let r = root(&mut parent, i);
-            groups.entry(r).or_default().push(i as u32);
+        for (position, root) in permutation_position_roots(n, generators)?.into_iter().enumerate() {
+            groups.entry(root).or_default().push(position as u32);
         }
         let mut positions: Vec<_> = groups.into_values().collect();
         positions.sort_by_key(|p| p[0]);
@@ -262,6 +310,93 @@ impl PositionOrbitDomain {
             })
             .collect()
     }
+    /// Compiles a bounded program of exact mixed-radix digit substitutions.
+    /// The first G+1 words delimit generator blocks of (stride, radix,
+    /// table offset) triples. Table entries are replacement digits.
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn rank_transition_program(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
+        const MAX_WORDS: usize = 8192;
+        let headers = generators.len().checked_add(1)?;
+        if headers > MAX_WORDS {
+            return None;
+        }
+        let mut program = vec![0; headers];
+        let mut tables = Vec::new();
+        let mut offsets = Vec::new();
+        let mut compiled = BTreeMap::new();
+        for (index, generator) in generators.iter().enumerate() {
+            if generator.len() != self.elements {
+                return None;
+            }
+            program[index] = program.len() as u64;
+            let mut stride = 1u64;
+            for (positions, component) in self.components.iter().rev() {
+                let radix = component.size();
+                let next_stride = stride.checked_mul(radix)?;
+                let moved = radix > 1 && positions.iter().any(|&p| generator[p as usize] != p);
+                if moved {
+                    if program.len() + tables.len() + 3 > MAX_WORDS {
+                        return None;
+                    }
+                    let permutation: Option<Vec<_>> = positions
+                        .iter()
+                        .map(|&p| positions.binary_search(&generator[p as usize]).ok())
+                        .collect();
+                    // Sorted symbol labels are immaterial to a digit permutation
+                    // when the ordered multiplicities also match.
+                    let key = (component.counts(), permutation?);
+                    let table_offset = if let Some(&offset) = compiled.get(&key) {
+                        offset
+                    } else {
+                        let size = usize::try_from(radix).ok()?;
+                        if size > MAX_WORDS - program.len() - tables.len() - 3 {
+                            return None;
+                        }
+                        let offset = tables.len();
+                        for digit in 0..radix {
+                            let values = component.unrank(digit).ok()?;
+                            let child: Vec<_> = key.1.iter().map(|&i| values[i]).collect();
+                            tables.push(component.rank(&child).ok()?);
+                        }
+                        compiled.insert(key, offset);
+                        offset
+                    };
+                    program.extend([stride, radix, 0]);
+                    offsets.push((program.len() - 1, table_offset));
+                }
+                stride = next_stride;
+            }
+        }
+        program[generators.len()] = program.len() as u64;
+        let table_base = program.len();
+        for (address, offset) in offsets {
+            program[address] = (table_base + offset) as u64;
+        }
+        program.extend(tables);
+        Some(program)
+    }
+
+    /// Compile the predecessor for each forward action, even when its inverse
+    /// is not among the graph's generators.
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn predecessor_transition_program(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
+        let inverse: Option<Vec<_>> = generators.iter().map(|generator| {
+            let mut inverse = vec![u32::MAX; self.elements];
+            if generator.len() != self.elements {
+                return None;
+            }
+            for (destination, &source) in generator.iter().enumerate() {
+                let position = inverse.get_mut(source as usize)?;
+                if *position != u32::MAX {
+                    return None;
+                }
+                *position = u32::try_from(destination).ok()?;
+            }
+            Some(inverse)
+        }).collect();
+        self.rank_transition_program(&inverse?)
+    }
+
     /// Layout consumed by a capability-checked CUDA bitmap rank implementation.
     /// The single-component layout is exactly the historical ABI. For multiple
     /// components, the high bit denotes descriptors of seven u32 words each:
@@ -483,6 +618,46 @@ mod page_map_tests {
 #[cfg(test)]
 mod position_orbit_tests {
     use super::{BitmapPartition, PositionOrbitDomain};
+
+    #[test]
+    fn mixed_rank_program_matches_permutations_on_every_product_digit() {
+        let start = [1, 0, 0, -1, 2, 3, 5, 4];
+        let generators = vec![
+            vec![1, 2, 0, 4, 5, 3, 7, 6],
+            vec![0, 1, 2, 5, 4, 3, 6, 7],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        ];
+        let domain = PositionOrbitDomain::new(&start, &generators).unwrap();
+        assert_eq!(domain.size(), 36);
+        assert!(domain.xor_generator_masks(&generators).is_none());
+        let program = domain.rank_transition_program(&generators).unwrap();
+        let predecessors = domain.predecessor_transition_program(&generators).unwrap();
+        for parent in 0..domain.size() {
+            let state = domain.unrank(parent).unwrap();
+            for (index, generator) in generators.iter().enumerate() {
+                let mut child = parent;
+                for op in program[program[index] as usize..program[index + 1] as usize].chunks_exact(3) {
+                    let digit = (parent / op[0]) % op[1];
+                    child = child - digit * op[0] + program[(op[2] + digit) as usize] * op[0];
+                }
+                let reference: Vec<_> = generator.iter().map(|&p| state[p as usize]).collect();
+                assert_eq!(child, domain.rank(&reference).unwrap());
+                let mut recovered = child;
+                let ops = &predecessors[predecessors[index] as usize..predecessors[index + 1] as usize];
+                for op in ops.chunks_exact(3) {
+                    let digit = (child / op[0]) % op[1];
+                    recovered = recovered - digit * op[0]
+                        + predecessors[(op[2] + digit) as usize] * op[0];
+                }
+                assert_eq!(recovered, parent);
+            }
+        }
+        let wide = [0, 1, 2, 3, 4, 5, 6, 7];
+        let cycle = vec![vec![1, 2, 3, 4, 5, 6, 7, 0]];
+        assert!(PositionOrbitDomain::new(&wide, &cycle).unwrap()
+            .rank_transition_program(&cycle).is_none());
+    }
+
     fn check_closed(start: Vec<i64>, gens: Vec<Vec<u32>>, expected: u64) {
         let d = PositionOrbitDomain::new(&start, &gens).unwrap();
         assert_eq!(d.size(), expected);

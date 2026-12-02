@@ -9,7 +9,8 @@ from time import monotonic
 
 from .adjacent_layer_sampling import AdjacentLayerSampler
 from .graph_definition import GraphDefinition
-from .memory_admission import BitmapOwnerLayout
+from .memory_admission import BitmapOwnerLayout, bitmap_owner_interval_kind
+from .permutation_coordinates import multiset_domain, position_components
 
 
 _MAX_GENERATORS = 256
@@ -50,25 +51,25 @@ def _permutation_rank(state, positions, available):
     return rank
 
 
-def _position_components(start, generators):
-    parent = list(range(len(start)))
+def _multiset_rank(state, positions, multiplicities, radix):
+    counts = list(multiplicities)
+    remaining = len(positions)
+    rank, ways = 0, radix
+    for position in positions:
+        symbol = state[position]
+        rank += ways * sum(counts[:symbol]) // remaining
+        ways = ways * counts[symbol] // remaining
+        counts[symbol] -= 1
+        remaining -= 1
+    return rank
 
-    def root(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
 
-    for permutation in generators:
-        for coordinate, source in enumerate(permutation):
-            parent[root(coordinate)] = root(source)
-    groups = {}
-    for coordinate in range(len(start)):
-        groups.setdefault(root(coordinate), []).append(coordinate)
-    return tuple(
-        (tuple(positions), sum(1 << start[index] for index in positions), factorial(len(positions)))
-        for positions in groups.values()
-    )
+def _rank_component(start, positions, alphabet, *, ordinal):
+    if ordinal:
+        return positions, sum(1 << start[position] for position in positions), factorial(len(positions))
+    counts = Counter(start[position] for position in positions)
+    multiplicities = tuple(counts[symbol] for symbol in range(alphabet))
+    return positions, multiplicities, multiset_domain(multiplicities)
 
 
 @dataclass(frozen=True)
@@ -90,8 +91,10 @@ class _Layout:
         if self.name == RELATIVE_ORDER:
             return int(state.index(len(state) - 1) < state.index(len(state) - 2))
         rank = 0
-        for positions, mask, radix in self.components:
-            rank = rank * radix + _permutation_rank(state, positions, mask)
+        for positions, symbols, radix in self.components:
+            digit = (_permutation_rank(state, positions, symbols) if isinstance(symbols, int)
+                     else _multiset_rank(state, positions, symbols, radix))
+            rank = rank * radix + digit
         if self.name == "cyclic":
             return rank % self.world
         rows, larger = divmod(self.domain, self.world)
@@ -296,6 +299,7 @@ def collect_owner_layout_evidence(
     max_candidates: int = 16_384,
     cyclic_position_orbits: bool = True,
     relative_order: bool = False,
+    multiset_interval: bool = False,
     nodes=None,
 ) -> dict:
     """Project one exact prefix and a separately seeded random-walk holdout.
@@ -322,20 +326,21 @@ def collect_owner_layout_evidence(
 
     if deadline <= started:
         return {"status": "NO_EVIDENCE", "reason": "TIME_LIMIT"}
-    degree = graph.state_elements
-    if not 2 <= degree <= 16 or sorted(graph.start) != list(range(degree)):
+    kind = bitmap_owner_interval_kind(graph)
+    if kind is None or kind == "multiset" and not multiset_interval:
         return {"status": "UNSUPPORTED", "reason": "ORDINAL_PERMUTATION_REQUIRED"}
     if graph.generator_count > _MAX_GENERATORS:
         return {"status": "NO_EVIDENCE", "reason": "GENERATOR_LIMIT"}
-    action = graph.action
-    if action["kind"] != "permutation":
-        return {"status": "UNSUPPORTED", "reason": "ORDINAL_PERMUTATION_REQUIRED"}
     start = tuple(graph.start)
+    degree = len(start)
+    alphabet = len(set(start))
+    ordinal = kind == "ordinal"
     # Preserve multiplicity while making the projection insensitive to generator enumeration order.
-    generators = tuple(sorted(map(tuple, action["generators"])))
+    generators = tuple(sorted(map(tuple, graph.action["generators"])))
     sample_seed = int.from_bytes(sha256(bytes([degree]) + b"".join(map(bytes, generators))).digest(), "big")
-    full = (tuple(range(degree)), (1 << degree) - 1, factorial(degree))
-    orbits = _position_components(start, generators)
+    full = _rank_component(start, tuple(range(degree)), alphabet, ordinal=ordinal)
+    orbits = tuple(_rank_component(start, positions, alphabet, ordinal=ordinal)
+                   for positions in position_components(degree, generators))
     cyclic_parts = orbits if cyclic_position_orbits else (full,)
     layouts = [
         _Layout.build("cyclic", "cyclic", world, cyclic_parts, start),
@@ -345,12 +350,13 @@ def collect_owner_layout_evidence(
         positions = tuple(range(degree - 1, degree - suffix - 1, -1)) + tuple(range(degree - suffix))
         layouts.append(_Layout.build(f"suffix-{suffix}", {"suffix_length": suffix}, world,
                                      ((positions, full[1], full[2]),), start))
-    if relative_order and world == 2 and _certified_adjacent_swaps(degree, generators):
+    if ordinal and relative_order and world == 2 and _certified_adjacent_swaps(degree, generators):
         layouts.append(_Layout.build(RELATIVE_ORDER, RELATIVE_ORDER, world, (full,), start))
 
     now = monotonic()
-    support_bounds = _support_bounds(generators, layouts, orbits, range(world) if nodes is None else nodes,
-                                     min(deadline, now + min(0.035, (deadline - now) / 8)))
+    support_bounds = (_support_bounds(generators, layouts, orbits, range(world) if nodes is None else nodes,
+                                      min(deadline, now + min(0.035, (deadline - now) / 8)))
+                      if ordinal else {})
 
     owners = {}
 

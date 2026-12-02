@@ -19,6 +19,13 @@ enum MgbfsTopspinMode {
     MGBFS_TOPSPIN_RING = 1,
     MGBFS_TOPSPIN_PARITY_COMPRESSED = 4,
     MGBFS_TOPSPIN_PARITY_TWO_BIT = 8,
+    MGBFS_TOPSPIN_DIHEDRAL_TWO_BIT = 16,
+    MGBFS_TOPSPIN_DIHEDRAL_FOUR_BIT = 32,
+    MGBFS_TOPSPIN_DIHEDRAL_EIGHT_BIT = 64,
+    MGBFS_ORBIT_PACKED_THREE_BIT = 128,
+    MGBFS_ORBIT_PACKED_FIVE_BIT = 256,
+    MGBFS_ORBIT_PACKED_SIX_BIT = 512,
+    MGBFS_ORBIT_PACKED_SEVEN_BIT = 1024,
 };
 enum MgbfsTopspinStatus {
     MGBFS_TOPSPIN_COMPLETE = 0,
@@ -55,6 +62,7 @@ typedef struct MgbfsTopspinResultV1 {
 // invalid arguments or CUDA failures. A nonzero cancel result ends traversal at
 // the last committed layer. The callback is invoked on the calling CPU thread.
 // The capability reports supported opt-in arena bits without starting CUDA.
+MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_orbit_packed_modes_v1(void);
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_topspin_arena_modes_v1(void);
 
 MGBFS_TOPSPIN_EXPORT int mgbfs_topspin_traverse_v1(
@@ -127,6 +135,8 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_multiset_traverse_v1(
 // Optional start_tokens selects the exact multiset codec. Optional owner_ends
 // has device_count exclusive orbit-ID bounds in physical CUDA device order.
 // committed_ns, when provided, has room for layer_capacity timing samples.
+// This entry also accepts DIHEDRAL_TWO_BIT, DIHEDRAL_FOUR_BIT and
+// DIHEDRAL_EIGHT_BIT when advertised by mgbfs_topspin_arena_modes_v1.
 MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_traverse_v2(
     uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
     uint32_t warmups, uint32_t ring_capacity_per_device, uint64_t* layer_counts,

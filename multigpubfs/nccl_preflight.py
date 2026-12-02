@@ -473,7 +473,22 @@ def _rank(root, rank):
     code = lib.mgbfs_nccl_create(rank, world, devices[rank], uid, C.byref(comm), error, len(error))
     if code:
         raise RuntimeError('NCCL_INIT: ' + str(code) + ' ' + error.value.decode())
-    q = max(16, min(524288, (1024*MiB)//(world*160)))
+    # Bounded exchange uses the same pitch on every rank. Size diagnostic
+    # scratch from the least free rank and leave room for lazy NCCL allocations.
+    budget = root / f'rank-{rank}.free'
+    pending = budget.with_suffix('.free.tmp')
+    pending.write_text(str(free()), encoding='ascii')
+    pending.replace(budget)
+    paths = [root / f'rank-{peer}.free' for peer in range(world)]
+    while not all(path.exists() for path in paths):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('NCCL_PROBE_MEMORY_CONSENSUS_TIMEOUT')
+        time.sleep(.01)
+    minimum_free = min(int(path.read_text(encoding='ascii')) for path in paths)
+    q = min(524288, (1024*MiB)//(world*160),
+            max(0, minimum_free//4 - 8*world)//(320*world))
+    if q < 16:
+        raise RuntimeError('NCCL_PROBE_INSUFFICIENT_VRAM')
     sizes = [world*4, world*q*32, world*q*128]
     allocations = []
     for size in sizes*2:

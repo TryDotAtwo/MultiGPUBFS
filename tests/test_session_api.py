@@ -47,7 +47,8 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
     from multigpubfs.memory_admission import TraversalMemory
     from multigpubfs.process_control import NativeGraphAdmissionError
 
-    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    # A 3-cycle keeps this fixture on the GPU selector after analytic swap detection.
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
     generic = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
     ranked = TraversalMemory("permutation_bitmap", "atomic", "DENSE_CANDIDATE", {"bitmap_frontier": "dense"})
     inventory = [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
@@ -68,14 +69,14 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
             return {"backend": memory_backend}
         assert memory_backend == "permutation_bitmap"
         output.mkdir()
-        (output / "states.json").write_text(json.dumps({"current": [[1, 0]], "previous_small": [[0, 1]]}))
-        return {"status": "COMPLETE", "layer_sizes": [1, 1], "graph_digest": actual.digest()}
+        layers = actual.exact_layers(6)
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1]), "previous_small": sorted(layers[-2])}))
+        return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": actual.digest()}
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, {}))
-    monkeypatch.setattr(api.BfsSession, "_automatic_rotation_frontier", lambda *_: (None, None))
     monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
@@ -84,11 +85,134 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
         result = session.bfs(graph)
-    assert result.bfs_completed and planned == ["permutation_bitmap", "segmented24"]
+    assert result.bfs_completed and planned == ["permutation_bitmap", "segmented24", "segmented24"]
     selection = result.report["execution_selection"]
     assert selection["selected"] == "ranked_dense"
     assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
     assert selection["excluded"]["dihedral_dense"]["reason"] == "DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE"
+
+
+def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, monkeypatch):
+    from multigpubfs import _topspin, distributed_launch, host_memory, profile_selection
+    from multigpubfs.memory_admission import TraversalMemory
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    memory = TraversalMemory("segmented24", "batch", "BOUNDED_HASH", {})
+    capabilities = {"segmented_strategies_v1": {"batch": True}, "segmented_hash_series_v1": True}
+    inventory = [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30}]
+    launched = []
+
+    def run_graph(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        launched.append(_native_env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+        assert _native_env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        output.mkdir()
+        layers = actual.exact_layers(6)
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": actual.digest()}
+
+    def admit(_graph, _native, prepare, _inventory, _deadline):
+        assert set(prepare) == {"current", "capacity_default", "hash_index_mapped", "hash_index_hybrid"}
+        assert prepare["current"]()["MGBFS_SEGMENT_HASH_HOST_BYTES"] == "0"
+        assert prepare["capacity_default"]()["MGBFS_SEGMENT_HASH_HOST_BYTES"] == "0"
+        assert prepare["hash_index_mapped"]()["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        hybrid = prepare["hash_index_hybrid"]()
+        assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in hybrid
+        assert hybrid["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(512 << 20)
+        return {"current": False, "capacity_default": False, "hash_index_mapped": True, "hash_index_hybrid": False}, {}
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {"MGBFS_SEGMENT_STRATEGY": "batch"}))
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    monkeypatch.setattr(host_memory, "inventory", lambda: {"available_bytes": 8 << 30})
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+
+    with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
+        result = session.bfs(graph, preset="maxmemory")
+
+    assert launched == [str(512 << 20)]
+    assert result.bfs_completed
+    selection = result.report["execution_selection"]
+    assert selection["selected"] == "hash_index_mapped"
+    assert selection["speed_status"] == "UNVERIFIED"
+
+
+def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, host_memory, profile_selection
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, TraversalMemory
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    sizes = list(map(len, layers))
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    features = {
+        "segmented_exact_cold_history_v1": True, "segmented_exact_exchange_v1": True,
+        "segmented_strategies_v1": {"batch": True},
+    }
+    free_disk = iter(((2 << 30) + (1 << 20), 2 << 30, (2 << 30) - (1 << 20)))
+    quotas, pilots, releases = [], [], []
+    resident = False
+
+    def inventory(*_args):
+        return [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": (6 if resident else 8) << 30,
+                 "cold_additional_reserve_bytes": 0, "cached_reusable_bytes": (2 << 30) if resident else 0}]
+
+    def release(_pool):
+        nonlocal resident
+        releases.append(resident)
+        resident = False
+
+    def admit(_graph, _native, prepare, _inventory, _deadline):
+        quotas.append(int(prepare[COLD_HISTORY_ARM]()["MGBFS_SEGMENT_HISTORY_DISK_BYTES"]))
+        return dict.fromkeys(prepare, True), {}
+
+    def choose(_graph, candidates, *_args, **_kwargs):
+        assert COLD_HISTORY_ARM in candidates
+        pilots.append(quotas[-1])
+        return "current", {"selected": "current", "status": "MEASURED", "scope": "FULL_BFS",
+                           "matched_layer_sizes": sizes, "attempts": []}
+
+    def run_graph(actual, output, *, _native_env, **options):
+        nonlocal resident
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        resident = True
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return {"status": "COMPLETE", "layer_sizes": sizes, "graph_digest": actual.digest()}
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
+    monkeypatch.setattr(api.generic_session.Pool, "release_memory", release)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, features))
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(host_memory, "cold_history_inventory", lambda directory: {
+        "node": "node-a", "directory": str(directory), "ram_bytes": 1 << 30, "disk_bytes": next(free_disk),
+    })
+
+    with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
+        results = [session.bfs(graph, output=tmp_path / f"run-{index}") for index in range(3)]
+
+    assert quotas[:2] == [1 << 30, 1 << 30] and quotas[2] < quotas[1]
+    assert pilots == [quotas[0], quotas[2]]
+    assert releases == [False, True]
+    selections = [result.report["execution_selection"] for result in results]
+    assert all(item["production_prefix_confirmed"] for item in selections)
+    assert [item.get("reused", False) for item in selections] == [False, True, False]
 
 
 def test_optional_atlas_publication_preserves_local_result(tmp_path, monkeypatch):
@@ -182,6 +306,7 @@ def test_explicit_topspin_frontiers_use_normal_session_results(tmp_path, monkeyp
 
 
 def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
     from multigpubfs import path_search
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
@@ -192,8 +317,9 @@ def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
         calls.append((definition.start, options))
         return output
 
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: None)
     monkeypatch.setattr(path_search, "solve", solve)
-    with open_session(gpus=2, output_root=tmp_path) as session:
+    with open_session(gpus=2, output_root=tmp_path, tune="off") as session:
         result = session.solve(graph, start=[1, 0], targets=[[0, 1]], direction="bidirectional",
                                goal_mode="window", extra_steps=3, preset="max_capacity", max_paths=2)
     assert calls[0][0] == [1, 0]
@@ -429,6 +555,7 @@ def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypat
 
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
     repeated = GraphDefinition.permutation([[1, 0, 2]], [0, 1, 0])
+    gapped = GraphDefinition.permutation([[1, 0, 2]], [0, 2, 0])
     capabilities = dict.fromkeys((
         "bitmap_dense_frontier_v1", "bitmap_pack4_experimental_v1",
         "bitmap_dense_rank_interval_v1", "segmented_exact_exchange_v1",
@@ -448,7 +575,8 @@ def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypat
     settings = []
 
     def preflight(native, devices, env, output, definition):
-        assert native == "native" and tuple(devices) == (0, 1) and definition.digest() == graph.digest()
+        assert native == "native" and tuple(devices) == (0, 1)
+        assert definition.digest() in (graph.digest(), repeated.digest())
         assert env["MGBFS_EXPERIMENTAL_BITMAP"] == "1"
         assert env["MGBFS_SEGMENT_PACK4"] == "1" and env["MGBFS_BITMAP_FRONTIER"] == "dense"
         assert env["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] == "127.0.0.1:10000"
@@ -464,8 +592,14 @@ def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypat
             with pytest.raises(StopBeforeGpu):
                 session.bfs(graph, native_options=options)
 
-        with pytest.raises(ValueError, match="ORDINAL_PERMUTATION"):
+        with pytest.raises(ValueError, match="CONTIGUOUS_MULTISET"):
+            session.bfs(gapped, native_options={"bitmap_owner_layout": "lex-rank-interval"})
+        with pytest.raises(RuntimeError, match="MULTISET_INTERVAL_NATIVE_ABI_MISSING"):
             session.bfs(repeated, native_options={"bitmap_owner_layout": "lex-rank-interval"})
+        capabilities["bitmap_dense_multiset_rank_interval_v1"] = True
+        for layout in ("lex-rank-interval", {"suffix_length": 2}):
+            with pytest.raises(StopBeforeGpu):
+                session.bfs(repeated, native_options={"bitmap_owner_layout": layout})
         with pytest.raises(ValueError, match="INVALID_BITMAP_OWNER_SUFFIX_LENGTH"):
             session.bfs(graph, native_options={"bitmap_owner_layout": {"suffix_length": True}})
         with pytest.raises(ValueError, match="CONFLICT: transport"):
@@ -475,7 +609,8 @@ def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypat
         with pytest.raises(RuntimeError, match="BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING"):
             session.bfs(graph, native_options={"bitmap_owner_layout": "lex-rank-interval"})
 
-    assert settings == [("0", None, "0"), ("0", None, "2"), ("0", None, None), ("4", "1", "3")]
+    assert settings == [("0", None, "0"), ("0", None, "2"), ("0", None, None), ("4", "1", "3"),
+                        ("0", None, "0"), ("0", None, "2")]
     assert tuple(os.environ[key] for key in BITMAP_OWNER_LAYOUT_ENV) == ("4", "1", "3")
 
 
@@ -580,3 +715,373 @@ def test_session_hash_strategy_respects_preset_and_capabilities(
         assert policy["selection_reason"] == "SEGMENTED_BOUNDED_HASH"
     if preset == "maxmemory":
         assert policy["capacity_slowdown_status"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+def test_session_nearest_uses_certified_xor_word_without_cuda(tmp_path, monkeypatch, direction):
+    from multigpubfs.api import BfsSession
+
+    pytest.importorskip("pyarrow")
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: pytest.fail("native probe"))
+    start = [0, 1, 2, 3, 4, 5]
+    graph = GraphDefinition.permutation([
+        start, [1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4],
+    ], start)
+    unreachable = [1, 0, 2, 3, 4, 5]
+    target = [0, 1, 3, 2, 5, 4]
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[unreachable, target], direction=direction)
+        assert result.status == "COMPLETE"
+        assert result.report["backend"] == "analytic_xor"
+        assert result.report["d_min"] == 2
+        [path] = result.iter_paths()
+        assert path == {"target_index": 1, "length": 2, "generator_ids": [1, 2]}
+        stopped = session.solve(graph, targets=[target], max_paths=0)
+        assert stopped.status == "INCOMPLETE"
+        assert stopped.report["d_min"] == 2
+        assert stopped.report["completed_through_length"] is None
+        absent = session.solve(graph, targets=[unreachable])
+        assert absent.status == "UNREACHABLE"
+        assert list(absent.iter_paths()) == []
+
+
+def test_session_nearest_uses_certified_transposition_swap_path(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.workload_geometry import (
+        transposition_path_components, transposition_path_distance, transposition_path_witness,
+    )
+
+    pytest.importorskip("pyarrow")
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: pytest.fail("native probe"))
+    graph = GraphDefinition.permutation([
+        [0, 1, 2, 3, 4], [1, 0, 2, 3, 4], [0, 2, 1, 3, 4],
+        [0, 1, 3, 2, 4], [0, 2, 1, 3, 4],
+    ], [0, 1, 0, 1, 7])
+    target = [1, 1, 0, 0, 7]
+    unreachable = [1, 1, 0, 7, 0]
+    paths = transposition_path_components(graph)
+    for distance, layer in enumerate(graph.exact_layers(6)):
+        for state in layer:
+            assert transposition_path_distance(paths, graph.start, state, lambda: None) == distance
+            word = transposition_path_witness(paths, graph.start, state, lambda: None)
+            assert len(word) == distance
+            reached = graph.start
+            for generator in word:
+                reached = graph.successor(reached, generator)
+            assert reached == state
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[unreachable, target], direction="bidirectional")
+        assert result.status == "COMPLETE"
+        assert result.report["backend"] == "analytic_swap_path"
+        assert result.report["d_min"] == 3
+        assert list(result.iter_paths()) == [
+            {"target_index": 1, "length": 3, "generator_ids": [1, 3, 2]},
+        ]
+        assert session.solve(graph, targets=[unreachable]).status == "UNREACHABLE"
+        nearer = [1, 0, 0, 1, 7]
+        result = session.solve(graph, targets=[target, nearer])
+        assert list(result.iter_paths()) == [
+            {"target_index": 1, "length": 1, "generator_ids": [1]},
+        ]
+
+
+@pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+@pytest.mark.parametrize("identity", [False, True])
+def test_analytic_xor_window_preserves_labeled_walks_and_coverage(tmp_path, monkeypatch, direction, identity):
+    from itertools import product
+
+    from multigpubfs.api import BfsSession
+
+    pytest.importorskip("pyarrow")
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: pytest.fail("native probe"))
+    start = [0, 1, 2, 3]
+    first, second = [1, 0, 2, 3], [0, 1, 3, 2]
+    generators = [first, first, second]
+    if identity:
+        generators.insert(0, start)
+    graph = GraphDefinition.permutation(generators, start)
+    targets = [start, first]
+    expected = set()
+    for length in range(4):
+        for word in product(range(len(generators)), repeat=length):
+            endpoint = start
+            for label in word:
+                endpoint = graph.successor(endpoint, label)
+            if endpoint in targets:
+                expected.add((targets.index(endpoint), word))
+
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=targets, goal_mode="window", extra_steps=3,
+                               direction=direction, max_lineage_bytes=0)
+        assert result.status == "COMPLETE"
+        assert result.report["backend"] == "analytic_xor"
+        assert result.report["completed_through_length"] == 3
+        rows = [(row["target_index"], tuple(row["generator_ids"])) for row in result.iter_paths()]
+        assert len(rows) == len(expected) and set(rows) == expected
+
+        stopped = session.solve(graph, targets=targets, goal_mode="window", extra_steps=3,
+                                direction=direction, max_paths=2)
+        assert stopped.status == "INCOMPLETE"
+        assert stopped.report["completed_through_length"] == 0
+        assert len(list(stopped.iter_paths())) == 2
+
+
+@pytest.mark.parametrize("root", [
+    pytest.param([4, 4, 1, 8, 3, 2, 2], id="contiguous"),
+    pytest.param([4, 1, 4, 8, 2, 3, 2], id="interleaved"),
+])
+def test_analytic_transposition_archive_matches_exact_layers(tmp_path, monkeypatch, root):
+    moves = []
+    for left in (0, 1, 2, 4, 5):
+        move = list(range(len(root)))
+        move[left:left + 2] = [left + 1, left]
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, root)
+    layers = graph.exact_layers(36)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph, save_all_states=True)
+    assert result.report["backend"] == "analytic_transposition_paths"
+    assert result.layer_sizes == list(map(len, layers))
+    for depth, layer in enumerate(layers):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+
+
+def test_independent_permutation_factors_archive_the_reachable_product(tmp_path, monkeypatch):
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], [11, 17, 23, 3, 5, 7],
+    )
+    layers = graph.exact_layers(9)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+
+    assert result.bfs_completed
+    assert result.report["backend"] == "analytic_independent_permutation"
+    assert result.report["rank_domain"] == 9
+    assert result.layer_sizes == [1, 2, 3, 2, 1]
+    for depth, layer in enumerate(layers):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+
+
+def test_analytic_traverse_retains_exact_terminal_layers(tmp_path, monkeypatch):
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    start = [1, 0, 2, 3, 4, 5]
+    graph = GraphDefinition.permutation([[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], start)
+    layers = graph.exact_layers(4)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph)
+    assert result.bfs_completed
+    assert result.report["backend"] == "analytic_xor"
+    assert result.layer_sizes == list(map(len, layers))
+    assert {tuple(state) for state in result.last_layer()} == set(map(tuple, layers[-1]))
+    assert {tuple(state) for state in result.get_layer(1)} == set(map(tuple, layers[1]))
+    from multigpubfs.atlas import _traversal
+
+    states = json.loads((result.output / "states.json").read_bytes())
+    published = _traversal(result.report, states, {"start_state": start})
+    assert published["observed_states"] == 4
+    assert published["retained_unique_states"] == 3
+
+
+def test_relation_layer_sizes_do_not_require_enumerating_the_reachable_domain(tmp_path, monkeypatch):
+    from math import comb
+
+    width = 25
+    start = list(range(2 * width))
+    moves = [list(range(left)) + [left + 1, left] + start[left + 2:]
+             for left in range(0, len(start), 2)]
+    moves.append([index ^ 1 for index in start])
+    graph = GraphDefinition.permutation(moves, start)
+    expected = [0] * (1 + (width + 1) // 2)
+    for weight in range(width + 1):
+        expected[min(weight, 1 + width - weight)] += comb(width, weight)
+
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph)
+
+    assert result.bfs_completed and result.report["backend"] == "analytic_xor_relations"
+    assert result.layer_sizes == expected and sum(expected) == 1 << width
+    assert len(result.layer_samples[result.completed_depth]) == 1000
+    for row in result.layer_samples[result.completed_depth]:
+        weight = sum(left != row[left] for left in range(0, len(start), 2))
+        assert min(weight, 1 + width - weight) == result.completed_depth
+
+
+def test_analytic_sample_timeout_keeps_certified_counts(tmp_path, monkeypatch):
+    from multigpubfs.permutation_coordinates import XorOrbit
+
+    graph = GraphDefinition.permutation(
+        [[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], [1, 0, 2, 3, 4, 5],
+    )
+    clock = [0.0]
+    original = XorOrbit.iter_layer_states
+
+    def timed(self, depth):
+        for index, row in enumerate(original(self, depth)):
+            if depth == 1 and index == 1:
+                clock[0] = 2.0
+            yield row
+
+    monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(XorOrbit, "iter_layer_states", timed)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph, max_seconds=1)
+    layers = graph.exact_layers(4)
+    assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
+    assert result.report["terminal_sample_stop"] == "TIME_LIMIT"
+    assert set(map(tuple, result.last_layer())) == set(map(tuple, layers[-1]))
+    states = json.loads((result.output / "states.json").read_bytes())
+    assert states["previous_small"] == []
+
+
+@pytest.mark.parametrize(("interrupted_depth", "disk_limited"), [(None, False), (1, False), (2, False), (2, True)])
+def test_analytic_xor_archive_commits_only_complete_layers(tmp_path, monkeypatch, interrupted_depth, disk_limited):
+    from multigpubfs.permutation_coordinates import XorOrbit
+
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    start = [1, 0, 2, 3, 4, 5]
+    graph = GraphDefinition.permutation([[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], start)
+    layers = graph.exact_layers(4)
+    if disk_limited:
+        from types import SimpleNamespace
+        from multigpubfs import traversal_receipt
+
+        free = iter([1 << 30] * interrupted_depth + [0])
+        monkeypatch.setattr(traversal_receipt, "disk_usage", lambda _: SimpleNamespace(free=next(free)))
+    elif interrupted_depth is not None:
+        clock = [0.0]
+        original = XorOrbit.iter_layer_states
+
+        def timed(self, depth):
+            for index, row in enumerate(original(self, depth)):
+                if depth == interrupted_depth and index == (1 if depth == 1 else 0):
+                    clock[0] = 2.0
+                yield row
+
+        monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
+        monkeypatch.setattr(XorOrbit, "iter_layer_states", timed)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(
+            graph, save_all_states=True,
+            max_seconds=1 if interrupted_depth and not disk_limited else None,
+        )
+    expected = layers[:interrupted_depth]
+    assert result.bfs_completed is (interrupted_depth is None)
+    assert result.layer_sizes == list(map(len, expected))
+    assert result.state_archive["completed_through_depth"] == len(expected) - 1
+    assert (result.output / "states-all" / "states.bin").stat().st_size == sum(map(len, expected)) * 48
+    states = json.loads((result.output / "states.json").read_bytes())
+    assert set(map(tuple, states["current"])) == set(map(tuple, expected[-1]))
+    for depth, layer in enumerate(expected):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+
+
+@pytest.mark.parametrize("filename", ["states.bin", "layers.jsonl"])
+def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, filename):
+    import errno
+
+    graph = GraphDefinition.permutation(
+        [[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], [1, 0, 2, 3, 4, 5],
+    )
+    expected = graph.exact_layers(4)[:2]
+    original_open = Path.open
+    writes = 0
+
+    class FaultyFile:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def __getattr__(self, attr):
+            return getattr(self.stream, attr)
+
+        def write(self, data):
+            nonlocal writes
+            writes += 1
+            if writes == 3:
+                return self.stream.write(data[:1])
+            if writes == 4:
+                raise OSError(errno.ENOSPC, "injected partial layer write")
+            return self.stream.write(data)
+
+    def open_with_fault(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        return FaultyFile(stream) if mode == "wb" and path.name == filename else stream
+
+    monkeypatch.setattr(Path, "open", open_with_fault)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph, save_all_states=True)
+
+    assert writes == 4
+    assert result.report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
+    assert result.layer_sizes == list(map(len, expected))
+    archive = result.output / "states-all"
+    assert len((archive / "layers.jsonl").read_bytes().splitlines()) == 2
+    assert (archive / "states.bin").stat().st_size == sum(map(len, expected)) * 48
+    for depth, layer in enumerate(expected):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+
+
+def test_disk_budget_receipt_distinguishes_computed_and_archived_depths():
+    from multigpubfs.traversal_receipt import _archive_prefix
+
+    report = {"status": "INCOMPLETE", "reason": "STATE_ARCHIVE_DISK_BUDGET",
+              "layer_sizes": [1, 4, 6]}
+    assert _archive_prefix(report, 2) == [1, 4, 6]
+    report["state_archive_failed_depth"] = 2
+    assert _archive_prefix(report, 1) == [1, 4]
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_TRAVERSAL_PREFIX"):
+        _archive_prefix(report, 2)
+
+
+def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatch):
+    from multigpubfs.workload_geometry import StarTranspositionLayers
+
+    start = [7, -5, 11, -13, 23, 7, 3, 8]
+    generators = [list(range(len(start)))]
+    for pivot, spoke in ((2, 0), (2, 1), (2, 4), (2, 6), (3, 5), (3, 7), (2, 1)):
+        move = list(range(len(start)))
+        move[pivot], move[spoke] = move[spoke], move[pivot]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    exact = graph.exact_layers(720)
+    sizes = tuple(map(len, exact))
+    assert graph.exact_layer_sizes(1) == sizes
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        complete = session.bfs(graph, save_all_states=True)
+
+        clock = [0.0]
+        original = StarTranspositionLayers.iter_layer_states
+
+        def interrupt_inside_layer(self, depth):
+            for index, state in enumerate(original(self, depth)):
+                if depth == 2 and index == 1:
+                    clock[0] = 2.0
+                yield state
+
+        monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
+        monkeypatch.setattr(StarTranspositionLayers, "iter_layer_states", interrupt_inside_layer)
+        partial = session.bfs(graph, save_all_states=True, max_seconds=1)
+
+    assert complete.bfs_completed and complete.report["backend"] == "analytic_star_transpositions"
+    assert complete.report["rank_domain"] == sum(sizes) == 720
+    assert complete.state_archive["completed_through_depth"] == len(sizes) - 1
+    assert complete.layer_sizes == list(sizes)
+    for depth, layer in enumerate(exact):
+        assert set(complete.iter_states(depth)) == set(map(tuple, layer))
+
+    assert not partial.bfs_completed and partial.report["reason"] == "TIME_LIMIT"
+    assert partial.layer_sizes == list(sizes[:2])
+    assert partial.state_archive["completed_through_depth"] == 1
+    assert (partial.output / "states-all" / "states.bin").stat().st_size == sum(sizes[:2]) * len(start) * 8
+    assert set(partial.iter_states(1)) == set(map(tuple, exact[1]))

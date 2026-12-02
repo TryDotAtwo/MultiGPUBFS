@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ from . import generic_session
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
-    _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
+    _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
     _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
     _compact_path_capability, _require_memory_backend, _require_segmented_path_capabilities,
     _supports_segmented_path, run_graph,
@@ -110,6 +110,12 @@ class TraversalResult:
         return self.report.get("state_archive")
 
     @property
+    def archived_through_depth(self):
+        """Last depth fully written to the state archive, if any."""
+        archive = self.state_archive
+        return None if archive is None else archive.get("completed_through_depth")
+
+    @property
     def atlas_publication(self):
         receipt = self.output / "atlas-publication.json"
         return json.loads(receipt.read_bytes()) if receipt.is_file() else None
@@ -145,6 +151,88 @@ def _traversal_result(graph, output, report, policy):
     return TraversalResult(output, graph, report, layers, samples)
 
 
+def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save_all_states,
+                        backend="analytic_xor"):
+    from hashlib import sha256
+
+    sizes = orbit.layer_sizes()
+    counted = time.perf_counter()
+    complete = deadline is None or counted < deadline
+    if not complete:
+        sizes = (1,)
+    output.mkdir(parents=True, exist_ok=False)
+    archive = None
+    disk_limited = False
+    sampling_timed_out = False
+    sample_limit = 1000
+    states = {"schema": 2, "state_encoding": "signed_int64_vectors",
+              "current_sample_limit": sample_limit, "current": [], "previous_small": []}
+    if save_all_states:
+        from .traversal_receipt import write_analytic_state_archive
+
+        archive, states["current"], states["previous_small"], disk_limited = write_analytic_state_archive(
+            output, graph, orbit, sizes, deadline, count_complete=complete, sample_limit=sample_limit,
+        )
+        sizes = sizes[:archive["completed_through_depth"] + 1]
+        complete = archive["archive_status"] == "COMPLETE"
+    else:
+        from itertools import islice
+
+        for depth, key in ((len(sizes) - 1, "current"), (len(sizes) - 2, "previous_small")):
+            if depth >= 0 and (key == "current" or sizes[depth] < sample_limit):
+                if depth == 0:
+                    states[key] = [list(graph.start)]
+                    continue
+                if deadline is not None and time.perf_counter() >= deadline:
+                    sampling_timed_out = True
+                    continue
+                for row in islice(orbit.iter_layer_states(depth), sample_limit):
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        sampling_timed_out = True
+                        break
+                    states[key].append(list(row))
+        # Counts were proved before the deadline. Only the optional state samples
+        # may be incomplete. Never present a partial penultimate layer as exact.
+        if len(sizes) > 1 and len(states["previous_small"]) != sizes[-2]:
+            states["previous_small"].clear()
+    raw = json.dumps(states).encode("utf-8")
+    (output / "states.json").write_bytes(raw)
+    elapsed = time.perf_counter() - started
+    report = {
+        "schema": 2, "backend": backend, "graph_digest": graph.digest(),
+        "status": "COMPLETE" if complete else "INCOMPLETE",
+        "reason": ("GRAPH_EXHAUSTED" if complete else
+                   "STATE_ARCHIVE_DISK_BUDGET" if disk_limited else "TIME_LIMIT"),
+        "layer_sizes": list(sizes), "devices": [], "bfs_seconds": 0.0, "wall_seconds": elapsed,
+        "analytic_count_seconds": counted - started,
+        "states_sha256": sha256(raw).hexdigest(),
+    }
+    if sampling_timed_out:
+        report["terminal_sample_stop"] = "TIME_LIMIT"
+    if backend == "analytic_xor":
+        report.update(xor_rank_domain=orbit.domain, xor_maximum_generator_weight=orbit.maximum_weight)
+    else:
+        report["rank_domain"] = orbit.domain
+    if archive is not None:
+        from .traversal_receipt import write_state_archive
+
+        report["world"] = 1
+        write_state_archive(output, report, [archive])
+    return _traversal_result(graph, output, report, {
+        "preset": preset, "memory_backend": backend, "placement": "cpu",
+        "selection_reason": {
+            "analytic_xor": "CERTIFIED_XOR_DISTANCE",
+            "analytic_xor_relations": "CERTIFIED_XOR_WEIGHT_QUOTIENT",
+            "analytic_transposition_paths": "CERTIFIED_TRANSPOSITION_PATHS",
+            "analytic_star_transpositions": "CERTIFIED_STAR_TRANSPOSITIONS",
+            "analytic_independent_permutation": "CERTIFIED_INDEPENDENT_PERMUTATION_FACTORS",
+            "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
+            "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
+            "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
+        }[backend],
+    })
+
+
 def _explicit_transport_env(env, capabilities, world, transport):
     if world < 2:
         raise ValueError("TRAVERSAL_TRANSPORT_REQUIRES_MULTIPLE_RANKS")
@@ -165,6 +253,11 @@ def _explicit_transport_env(env, capabilities, world, transport):
 def _traversal_exchange_env(env, capabilities, world, transport, preset, autotune, packet_address, *,
                             packet_slots=None, external=False):
     env = dict(env)
+    if _COLD_HISTORY_ENV[0] in env:
+        if (transport not in (None, "exact") or packet_slots is not None or _PACKET_ADDR in env
+                or env.get("MGBFS_SEGMENT_EXACT_EXCHANGE", "1") != "1"):
+            raise ValueError("EXACT_HISTORY_REQUIRES_BATCH_EXACT_TRAVERSAL")
+        return dict(env, MGBFS_SEGMENT_EXACT_EXCHANGE="1")
     if transport is not None:
         env = _explicit_transport_env(env, capabilities, world, transport)
     if packet_slots is not None:
@@ -403,6 +496,11 @@ class BfsSession:
                 if save_all_states:
                     raise ValueError("STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND")
                 return self._traverse_topspin(graph, preset, output, max_seconds, manual)
+            if _COLD_HISTORY_ENV[0] in os.environ:
+                if (manual.get("memory_backend", "segmented24") != "segmented24"
+                        or manual.get("segment_strategy", "batch") != "batch"):
+                    raise ValueError("EXACT_HISTORY_REQUIRES_BATCH_EXACT_TRAVERSAL")
+                manual.update(memory_backend="segmented24", segment_strategy="batch")
             configure_bitmap_owner_layout(graph, manual)
             if "transport" in manual and manual["transport"] not in ("exact", "compact"):
                 raise ValueError("INVALID_TRAVERSAL_TRANSPORT")
@@ -420,6 +518,76 @@ class BfsSession:
             from .cluster import current_cluster
 
             cluster = current_cluster()
+            if (self._tune == "auto" and not manual
+                    and self._profile_registry is None and "MGBFS_PROFILE_REGISTRY" not in os.environ
+                    and not explicit_frontier_environment(os.environ)
+                    and not any(key in os.environ for key in (
+                        "MGBFS_DENSE_PRODUCT_RANK", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN",
+                        "MGBFS_DENSE_XOR_PULL",
+                    ))
+                    and (cluster is not None or os.environ.get("WORLD_SIZE", "1") == "1")):
+                from .path_search import _deadline
+
+                if cluster is not None:
+                    cluster._validate_session(self)
+                started = time.perf_counter()
+                deadline = _deadline(max_seconds, started)
+
+                from .process_control import ProfileBudgetExpired
+
+                def check_analysis():
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        raise ProfileBudgetExpired("ANALYTIC_TRAVERSAL_DEADLINE")
+
+                orbit = graph.xor_orbit()
+                if orbit is not None:
+                    if not save_all_states or orbit.domain * graph.state_elements * 8 < 1 << 64:
+                        if orbit.has_analytic_distance:
+                            return _analytic_traversal(graph, orbit, output, preset, started, deadline,
+                                                       save_all_states=save_all_states)
+                        from .workload_geometry import XorRelationLayers
+
+                        try:
+                            relations = XorRelationLayers.compile(orbit, check_analysis)
+                        except ProfileBudgetExpired:
+                            relations = None
+                        if relations is not None:
+                            return _analytic_traversal(
+                                graph, relations, output, preset, started, deadline,
+                                save_all_states=save_all_states, backend=relations.backend,
+                            )
+                else:
+                    from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
+                                                    StarTranspositionLayers, TranspositionPathLayers)
+
+                    paths = TranspositionPathLayers.compile(graph)
+                    backend = "analytic_transposition_paths"
+                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                        try:
+                            paths = StarTranspositionLayers.compile(
+                                graph, check=check_analysis if deadline is not None else None,
+                            )
+                        except ProfileBudgetExpired:
+                            paths = None
+                        if paths is not None:
+                            backend = paths.backend
+                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                        paths = IndependentPermutationLayers.compile(graph)
+                        backend = "analytic_independent_permutation"
+                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                        try:
+                            paths = CyclicTranslationLayers.compile(
+                                graph, check=check_analysis if deadline is not None else None,
+                            )
+                        except ProfileBudgetExpired:
+                            paths = None
+                        if paths is not None:
+                            backend = paths.backend
+                    if paths is not None and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):
+                        return _analytic_traversal(
+                            graph, paths, output, preset, started, deadline,
+                            save_all_states=save_all_states, backend=backend,
+                        )
             if cluster is not None:
                 settings = {"native_options": manual} if manual else {}
                 if save_all_states:
@@ -468,24 +636,16 @@ class BfsSession:
                 recipe, profile_status = select_registry_recipe(
                     registry, graph, preset, native, env, capabilities, deadline,
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
-                    catalog=catalog,
+                    catalog=catalog, save_all_states=save_all_states,
                 )
 
-            specialization = None
-            if self._tune != "off" and not manual and recipe is None and not save_all_states:
-                report, specialization = self._automatic_rotation_frontier(
-                    graph, output, max_seconds, native, env, devices)
-                if report is not None:
-                    reason = ("CERTIFIED_POSITIONAL_ROTATION_CODEC" if report["backend"] == "rotation_dense_frontier"
-                              else "CERTIFIED_ROTATION_REVERSAL_CODEC")
-                    return self._topspin_result(graph, output, preset, report, reason)
+            from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
+
             tuning = {"capacity_slowdown_limit": 4.0}
             if self._tune == "auto":
-                tuning.update(pilot_limit=3, pilot_wall_seconds=5, preserve_implicit_bitmap_banks=True)
-                if deadline is None and discovery_budget is not None:
-                    deadline = time.monotonic() + discovery_budget
-                if deadline is not None:
-                    tuning["startup_deadline"] = deadline
+                tuning.update(pilot_limit=3, pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
+                deadline = time.monotonic() + automatic_selection_seconds(max_seconds)
+                tuning["startup_deadline"] = deadline
 
             execution_selection = None
             frontier_selection = None
@@ -495,25 +655,53 @@ class BfsSession:
             def record_execution(report):
                 from .execution_selection import confirms_execution
 
+                if save_all_states:
+                    measured_archive = (capabilities.get("graph_profile_state_archive_v1") is True
+                                        and execution_selection["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"})
+                    execution_selection["pilot_result_contract"] = (
+                        "STATE_ARCHIVE" if capabilities.get("graph_profile_state_archive_v1") is True else "LAYER_COUNTS"
+                    )
+                    execution_selection["archive_performance_status"] = (
+                        execution_selection["scope"] if measured_archive else "UNVERIFIED"
+                    )
                 report["execution_selection"] = execution_selection
                 confirmed = confirms_execution(execution_selection, report)
+                execution_selection["production_prefix_confirmed"] = confirmed
                 if execution_cache_key is None:
+                    return
+                if save_all_states and any(
+                    attempt.get("capacity_stop") in {"STATE_ARCHIVE_WRITE_FAILED", "STATE_ARCHIVE_DISK_BUDGET"}
+                    for attempt in execution_selection.get("attempts", ())
+                ):
+                    # A missing arm here reflects current output capacity, and
+                    # its ranking can change when space becomes available.
+                    self._execution_profiles.pop(execution_cache_key, None)
                     return
                 if confirmed:
                     if len(self._execution_profiles) >= 32:
                         self._execution_profiles.pop(next(iter(self._execution_profiles)))
                     self._execution_profiles[execution_cache_key] = deepcopy(execution_selection)
-                elif execution_selection["status"] == "LIVE_ADMISSION_FALLBACK":
+                elif (execution_selection["status"] == "LIVE_ADMISSION_FALLBACK"
+                      or execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
+                      or execution_selection.get("production_geometry_confirmed") is False
+                      or execution_selection.get("production_adaptation_confirmed") is False
+                      or execution_selection.get("production_direct_rank_confirmed") is False
+                      or execution_selection.get("production_transport_confirmed") is False
+                      or execution_selection.get("production_loop_free_confirmed") is False
+                      or ("production_mapped_hash_index_installations_by_rank" in execution_selection
+                          and execution_selection["production_mapped_hash_index_installations_by_rank"] is None)
+                      or ("production_pull_layers_by_rank" in execution_selection
+                          and execution_selection["production_pull_layers_by_rank"] is None)):
                     self._execution_profiles.pop(execution_cache_key, None)
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
                        probe_inventory=None, preset_override=None, prepare_execution=False):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
-                options = dict(memory.launch_options)
                 probing = phase_end is not None
                 autotune = (self._tune != "off" and not manual and recipe is None and not probing
                             and not pilot_attempted and not prepare_execution)
                 launch_env = env if recipe is None else dict(env, **recipe.settings)
+                options, launch_env = memory.compile_launch(launch_env)
                 if (self._tune == "auto" and recipe is None
                         and not probing and not pilot_attempted
                         and options.get("bitmap_frontier", launch_env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
@@ -523,7 +711,8 @@ class BfsSession:
                                                   "_profile_isolated": True}
                 if prepare_execution:
                     kwargs["_prepare_execution_env"] = True
-                if save_all_states and not probing and not prepare_execution:
+                if (save_all_states and not prepare_execution
+                        and (not probing or capabilities.get("graph_profile_state_archive_v1") is True)):
                     kwargs["save_all_states"] = True
                 if probing and probe_inventory is not None:
                     from .distributed_launch import _match_resident_reserve
@@ -534,12 +723,26 @@ class BfsSession:
                     launch_env, capabilities, len(devices), options.pop("transport", None), chosen,
                     autotune, self._local_packet_address, packet_slots=options.pop("packet_slots", None),
                 )
-                return run_graph(
-                    graph, target, devices=devices, executable=native, backend="generic",
-                    autotune=autotune, max_seconds=None if probing else max_seconds,
-                    memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
-                    _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
-                )
+                def execute():
+                    return run_graph(
+                        graph, target, devices=devices, executable=native, backend="generic",
+                        autotune=autotune, max_seconds=None if probing else max_seconds,
+                        memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
+                        _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
+                    )
+
+                if probing or prepare_execution or autotune:
+                    return execute()
+
+                from .gpu_memory import sample_local_peak
+
+                with sample_local_peak(devices, launch_env) as peak:
+                    report = execute()
+                if peak.get("samples", 0) and not peak.get("error"):
+                    report["production_gpu_memory"] = {
+                        **peak, "measurement_window": "production_launch",
+                    }
+                return report
 
             if recipe is not None:
                 try:
@@ -561,20 +764,29 @@ class BfsSession:
                 memory = baseline
                 execution_preset = preset
                 if self._tune != "off" and not manual:
-                    from ._topspin import FrontierUnavailable, admit_frontier, dihedral_request, traverse as orbit_traverse
+                    from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
+                                           dihedral_request, dihedral_storage_candidates,
+                                           traverse as orbit_traverse)
                     from .autotune import _configuration_digest
                     from .distributed_launch import _cold_profile_inventory, preflight_execution_candidates
-                    from .execution_selection import choose_execution, prefer_admitted_orbit
+                    from .execution_selection import (check_hash_dedup_receipt, choose_execution,
+                                                      order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
+                    from .memory_admission import (TraversalArm, choose_traversal_fallback, cold_history_available,
+                                                   cold_history_coordinate_bytes, compile_traversal_arms, mapped_hash_index_budget,
+                                                   ranked_dense_owner_arms)
                     from .process_control import ProfileBudgetExpired
 
                     dense_status = {}
                     candidate, geometry = automatic_dense(
                         graph, capabilities, env, manual, load_inventory, compact_allowed=True,
-                        certified_only=self._tune == "full", diagnostics=dense_status,
+                        certified_only=self._tune == "full", save_all_states=save_all_states,
+                        diagnostics=dense_status,
                     )
                     orbit = (dihedral_request(graph, max_seconds) if self._tune == "auto"
                              and not explicit_frontier_environment(env) else None)
+                    rotations = (rotation_execution_candidates(graph, max_seconds, preset, env)
+                                 if self._tune == "auto" and not save_all_states else {})
                     excluded = {}
                     if candidate is None and dense_status:
                         excluded["ranked_dense"] = dense_status
@@ -582,34 +794,73 @@ class BfsSession:
                         excluded["dihedral_dense"] = {"status": "UNSUPPORTED_ARCHIVE"}
                         orbit = None
                     domain, certified = geometry or (None, False)
-                    if candidate is not None or orbit is not None:
-                        phase_limit = min(time.monotonic() + 5, deadline or float("inf"))
+                    automatic = self._tune == "auto"
+
+                    def host_budget():
+                        from .host_memory import inventory as host_inventory
+                        available = host_inventory()["available_bytes"]
+                        return mapped_hash_index_budget([("local", available)] * len(devices))
+
+                    def resolve(other_preset):
+                        return self._memory_policy(graph, devices, native, env, other_preset, manual,
+                                                   load_inventory=load_inventory)[0]
+
+                    cold_budget = None
+                    if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
+                        from .host_memory import cold_history_budgets, cold_history_inventory
+
+                        scratch = cold_history_inventory(output.parent)
+                        budgets = cold_history_budgets(
+                            [scratch] * len(devices),
+                            archive_state_elements=graph.state_elements if save_all_states else None,
+                            history_coordinate_bytes=cold_history_coordinate_bytes(graph, capabilities),
+                        )
+                        if budgets:
+                            cold_budget = budgets[0]
+
+                    configurations = compile_traversal_arms(
+                        graph, preset, baseline, resolve, capabilities, env, balanced_key="current",
+                        automatic=automatic, compact_allowed=automatic and len(devices) > 1,
+                        save_all_states=save_all_states, world=len(devices),
+                        dense=candidate, dense_geometry=geometry, host_budget=host_budget,
+                        cold_budget=cold_budget,
+                    )
+                    if (candidate is not None or orbit is not None or rotations
+                            or automatic and len(configurations) > 1 or "hash_index_mapped" in configurations):
+                        phase_limit = deadline or (time.monotonic() + 5)
                         probe_inventory = _cold_profile_inventory(load_inventory())
-                        configurations = {"current": (baseline, preset)}
-                        if preset == "maxmemory":
-                            balanced, _ = self._memory_policy(graph, devices, native, env, "balanced", manual,
-                                                              load_inventory=load_inventory)
-                            configurations = {"current": (balanced, "balanced"), "capacity_default": (baseline, preset)}
                         default = "current" if preset == "balanced" else "capacity_default"
-                        if candidate is not None:
-                            configurations["ranked_dense"] = (candidate, preset if certified else "balanced")
+                        owner_evidence = None
+                        if candidate is not None and automatic and len(devices) > 1:
+                            dense_preset = preset if certified else "balanced"
+                            owner_arms, owner_evidence = ranked_dense_owner_arms(
+                                graph, candidate, domain, capabilities, load_inventory(),
+                                [0] * len(devices), deadline=phase_limit, relative_env=env,
+                            )
+                            configurations.update((key, TraversalArm(arm.memory, dense_preset, arm.domain))
+                                                  for key, arm in owner_arms.items())
+                        dense_domains = {key: arm.rank_domain for key, arm in configurations.items()
+                                         if arm.rank_domain is not None}
 
                         prepare = {}
-                        for key in ("ranked_dense", "current", "capacity_default"):
+                        dense_first = ("ranked_dense", "ranked_dense_product")
+                        for key in dict.fromkeys((*dense_first, *dense_domains, *configurations)):
                             if key not in configurations:
                                 continue
-                            config, arm_preset = configurations[key]
-                            if config.backend == "legacy":
+                            arm = configurations[key]
+                            if arm.memory.backend == "legacy":
                                 excluded[key] = {"status": "LEGACY_EXECUTION_PREFLIGHT_UNAVAILABLE"}
                                 continue
-                            prepare[key] = lambda config=config, arm_preset=arm_preset: launch(
-                                config, capabilities, target=None, prepare_execution=True, preset_override=arm_preset,
+                            prepare[key] = lambda arm=arm: launch(
+                                arm.memory, capabilities, target=None, prepare_execution=True, preset_override=arm.preset,
                             )
                         if orbit is not None:
                             try:
                                 orbit = admit_frontier(graph, native, env, devices, orbit,
                                                        load_inventory(), deadline=phase_limit,
-                                                       v2_available=capabilities.get("dihedral_frontier_v2") is True)
+                                                       v2_available=capabilities.get("dihedral_frontier_v2") is True,
+                                                       memory_preset=preset,
+                                                       dihedral_modes=capabilities.get("dihedral_frontier_arena_modes", 0))
                             except (FrontierUnavailable, ProfileBudgetExpired, subprocess.TimeoutExpired) as error:
                                 excluded["dihedral_dense"] = {
                                     "status": "NATIVE_ADMISSION_REFUSED" if isinstance(error, FrontierUnavailable)
@@ -622,37 +873,44 @@ class BfsSession:
                         excluded.update(generic_exclusions)
 
                         candidates = [key for key in configurations if admitted.get(key)]
+                        orbit_requests = {}
                         if orbit is not None:
-                            candidates.append("dihedral_dense")
-                        fallback = ("ranked_dense" if certified and admitted.get("ranked_dense") else default)
-                        if admitted.get(fallback) is False and candidates:
-                            fallback = candidates[0]
-                        # Prefer distinct storage schemes when only three candidates can run.
-                        if len(candidates) > 3:
-                            candidates.remove("capacity_default")
-                            excluded["capacity_default"] = {"status": "ADMITTED_OUTSIDE_PILOT_LIMIT"}
-                        safe_fallback = fallback != default and admitted.get(default) is False
+                            orbit_requests["dihedral_dense"] = orbit
+                            if capabilities.get("dihedral_frontier_v2") is True:
+                                for request in dihedral_storage_candidates(
+                                        graph, native, env, devices, orbit, load_inventory(),
+                                        capabilities.get("dihedral_frontier_arena_modes", 0) or 0, phase_limit):
+                                    orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
+                        orbit_requests.update(rotations)
+                        candidates.extend(orbit_requests)
+                        fallback, safe_fallback = choose_traversal_fallback(
+                            configurations, admitted, candidates, rotations, default=default, certified_dense=certified,
+                        )
+                        candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback
                         time_for_probe = self._tune == "auto" and (max_seconds in (None, 0) or max_seconds >= 6)
                         if len(candidates) > 1 and time_for_probe and time.monotonic() < phase_limit:
-                            self._pool.release_memory()
-                            if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
-                                   for row in load_inventory()):
-                                probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
                             pilot_attempted = True
 
                             def probe(key, target, depth, end):
                                 sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
                                 with sampler as measured:
-                                    if key == "dihedral_dense":
+                                    if key in orbit_requests:
                                         actual = orbit_traverse(graph, target, native, env, devices,
-                                                                dict(orbit, max_seconds=None, pilot_layers=depth + 1),
+                                                                dict(orbit_requests[key], max_seconds=None,
+                                                                     pilot_layers=depth + 1),
                                                                 pilot_deadline=end)
                                     else:
-                                        config, arm_preset = configurations[key]
-                                        actual = launch(config, capabilities, target=target, phase_end=end,
+                                        arm = configurations[key]
+                                        actual = launch(arm.memory, capabilities, target=target, phase_end=end,
                                                         probe_depth=depth, probe_inventory=probe_inventory,
-                                                        preset_override=arm_preset)
+                                                        preset_override=arm.preset)
+                                        if key == "hash_dedup_alternate":
+                                            check_hash_dedup_receipt(actual, arm.memory.strategy)
+                                        if save_all_states and capabilities.get("graph_profile_state_archive_v1") is True:
+                                            actual["layer_committed_seconds"] = actual.get(
+                                                "archive_layer_committed_seconds",
+                                            )
                                 if measured.get("samples", 0) >= 3 and not measured.get("error"):
                                     actual["physical_peak_bytes_by_rank"] = measured["peak_bytes_by_rank"]
                                     actual["physical_baseline_bytes_by_rank"] = measured["baseline_bytes_by_rank"]
@@ -660,20 +918,55 @@ class BfsSession:
                                     actual["physical_devices_by_rank"] = measured["pci_bus_ids_by_rank"]
                                 return actual
 
+                            pilot_directory = None
+                            archive_filesystem = None
+                            if save_all_states and capabilities.get("graph_profile_state_archive_v1") is True:
+                                from shutil import disk_usage
+
+                                pilot_directory = output.parent.resolve()
+                                pilot_directory.mkdir(parents=True, exist_ok=True)
+                                archive_filesystem = (
+                                    pilot_directory, pilot_directory.stat().st_dev,
+                                    disk_usage(pilot_directory).free // (128 << 20),
+                                )
+                            orbit_recipes = tuple(
+                                (key, json.dumps({field: value for field, value in request.items()
+                                                  if field != "max_seconds"}, sort_keys=True))
+                                for key, request in orbit_requests.items() if key in candidates
+                            )
+                            recipes = tuple(
+                                (key, arm.memory.backend, arm.memory.strategy, arm.memory.workers, arm.preset,
+                                 arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True))
+                                for key, arm in configurations.items() if key in candidates
+                            )
+                            identity = (graph.digest(), preset, save_all_states, tuple(candidates),
+                                        recipes, orbit_recipes, archive_filesystem,
+                                        self._pool.worker_identity(native, devices, env), _configuration_digest(env))
+
+                            def cache_key(rows):
+                                if rows is None:
+                                    return None
+                                return identity + (tuple(row["free_bytes"] // (128 << 20) for row in rows),)
+
+                            live = load_inventory()
                             if probe_inventory is not None:
-                                pressure = tuple(row["free_bytes"] // (128 << 20) for row in probe_inventory)
-                                orbit_identity = None if orbit is None else (
-                                    tuple(orbit.get("owner_ends", ())), orbit.get("dihedral_abi"))
-                                execution_cache_key = (graph.digest(), preset, tuple(candidates), pressure, orbit_identity,
-                                                       self._pool.worker_identity(native, devices, env),
-                                                       _configuration_digest(env))
+                                # The warm inventory already includes reclaimable arena bytes.
+                                execution_cache_key = cache_key(live)
                             saved = self._execution_profiles.get(execution_cache_key)
+                            if saved is None:
+                                self._pool.release_memory()
+                                if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
+                                       for row in live):
+                                    probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
+                                execution_cache_key = cache_key(probe_inventory)
+                                saved = self._execution_profiles.get(execution_cache_key)
                             if saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
                                     first_probe="dihedral_dense" if preset == "balanced" else None,
-                                    dense_domains={"ranked_dense": domain}, excluded=excluded,
-                                    admitted_fallback=safe_fallback,
+                                    dense_domains=dense_domains,
+                                    excluded=excluded,
+                                    admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
@@ -686,19 +979,35 @@ class BfsSession:
                             if safe_fallback:
                                 pilot_attempted = True
                                 execution_selection["speed_status"] = "UNVERIFIED"
+                        if owner_evidence is not None:
+                            execution_selection["owner_layout_screening"] = owner_evidence
                         selected = prefer_admitted_orbit(preset, execution_selection, orbit, len(devices))
-                        if selected == "dihedral_dense":
+                        if selected in orbit_requests:
                             try:
                                 self._pool.release_memory()
-                                report = orbit_traverse(graph, output, native, env, devices, orbit)
+                                report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
                             except FrontierUnavailable as error:
-                                selected = fallback if fallback != "dihedral_dense" else default
+                                selected = fallback if fallback in configurations else default
                                 execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=selected,
                                                            admission=str(error))
                             else:
                                 record_execution(report)
                                 return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
-                        memory, execution_preset = configurations[selected]
+                        arm = configurations[selected]
+                        memory, execution_preset = arm.memory, arm.preset
+                        geometry = execution_selection.get("selected_rank_geometry")
+                        if selected == execution_selection.get("completed_candidate"):
+                            geometry = execution_selection.get("completed_candidate_geometry")
+                        if (selected == execution_selection["selected"]
+                                and geometry and len(geometry) == len(devices)):
+                            shards = {plan["shards"] for plan in geometry}
+                            batches = {plan["batch"] for plan in geometry}
+                            if len(shards) == len(batches) == 1 and min(shards | batches) > 0:
+                                options = dict(memory.launch_options)
+                                options.setdefault("shards", shards.pop())
+                                options.setdefault("_batch", batches.pop())
+                                memory = replace(memory, launch_options=options)
+                        execution_selection["launch_segment_strategy"] = memory.strategy
                         fallback = default
                     elif excluded:
                         frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
@@ -712,12 +1021,10 @@ class BfsSession:
                     memory = baseline
                     if execution_selection is not None:
                         execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=fallback,
-                                                   admission=str(error))
+                                                   admission=str(error), launch_segment_strategy=memory.strategy)
                     elif frontier_selection is not None:
                         frontier_selection.update(status="DENSE_LIVE_ADMISSION_FALLBACK", admission=str(error))
                     report = launch(memory, capabilities)
-            if specialization is not None:
-                report["rotation_frontier_selection"] = specialization
             if execution_selection is not None:
                 record_execution(report)
             if frontier_selection is not None:
@@ -731,31 +1038,8 @@ class BfsSession:
 
     bfs = traverse
 
-    def _automatic_rotation_frontier(self, graph, output, max_seconds, native, env, devices):
-        from ._topspin import _MAX_DEVICES, FrontierUnavailable, automatic_requests, traverse
-
-        if len(devices) > _MAX_DEVICES:
-            return None, None
-        requests = automatic_requests(graph, max_seconds, env)
-        if not requests:
-            return None, None
-        self._pool.release_memory()
-        refusal = []
-        for request in requests:
-            try:
-                report = traverse(graph, output, native, env, devices, request)
-            except FrontierUnavailable as error:
-                refusal.append(str(error))
-                if str(error).startswith("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE"):
-                    break
-                continue
-            report["rotation_frontier_selection"] = {"status": "CERTIFIED_EXACT_CODEC",
-                                                      "admission_refusals": refusal}
-            return report, None
-        return None, {"status": "EXACT_GENERIC_FALLBACK", "admission_refusals": refusal}
-
     def _traverse_topspin(self, graph, preset, output, max_seconds, options):
-        from ._topspin import prepare, traverse
+        from ._topspin import admit_frontier, prepare, traverse
         from .cluster import current_cluster
 
         request = prepare(graph, max_seconds, options)
@@ -766,6 +1050,9 @@ class BfsSession:
         devices = self._native_devices(native, env)
         self._release_path_memory()
         self._pool.release_memory()
+        if request.get("orbit_kind") == "dihedral":
+            request = admit_frontier(graph, native, env, devices, request,
+                                     self._live_inventory(native, devices, env), memory_preset=preset)
         report = traverse(graph, output, native, env, devices, request)
         return self._topspin_result(graph, output, preset, report, "EXPLICIT_TOPSPIN_FRONTIER")
 
@@ -801,24 +1088,48 @@ class BfsSession:
                 return cluster.solve(self, graph, output, options)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
-            from .path_search import solve
+            from .path_search import _select_analytic_path, solve
 
             devices = self._devices or self._local_devices
             if devices is None and self._gpus is not None:
                 devices = tuple(range(self._gpus))
             native = None
             native_mode = goal_mode in ("nearest", "window")
+            native_eligible = (direction in ("forward", "bidirectional") and native_mode
+                               and graph.generator_count < 0x7fff_ffff)
             compact = os.environ.get(_PATH_COMPACT) == "1"
-            segmented_nearest = (os.environ.get(_PATH_SEGMENTED_NEAREST) == "1"
-                                 and direction in ("forward", "bidirectional") and goal_mode == "nearest"
-                                 and devices is not None and len(devices) > 1)
-            segmented_window = goal_mode == "window" and os.environ.get(_PATH_SEGMENTED_WINDOW) == "1"
-            if (direction in ("forward", "bidirectional") and native_mode
-                    and graph.generator_count < 0x7fff_ffff):
+            path_setting = os.environ.get(_PATH_SEGMENTED_WINDOW if goal_mode == "window" else _PATH_SEGMENTED_NEAREST)
+            segmented_nearest = (path_setting == "1" and goal_mode == "nearest"
+                                 and direction in ("forward", "bidirectional") and devices is not None and len(devices) > 1)
+            segmented_window = path_setting == "1" and goal_mode == "window"
+            selection_started = time.perf_counter()
+            # An explicit distributed request takes precedence when the local
+            # runtime can actually launch it. Ordinary auto needs no GPU probe.
+            legacy_preflight = (self._tune == "auto" and native_eligible and not compact and path_setting != "1"
+                                and os.environ.get("MGBFS_NATIVE_DISTRIBUTED_NEAREST") == "1"
+                                and (devices is None or len(devices) > 1))
+            if legacy_preflight:
                 native = self._native_nearest(devices, direction, window=goal_mode == "window",
                                               maxmemory=preset == "maxmemory")
-                if native is not None:
-                    options["native"] = native
+            distributed = native is not None and isinstance(native[2], tuple) and len(native[2]) > 1
+            deadline, analytic = _select_analytic_path(
+                graph, goal_mode, max_seconds, selection_started, tune=self._tune,
+                native_requested=compact or path_setting == "1" or distributed,
+            )
+            started = selection_started if deadline is not None else None
+            if analytic:
+                result = solve(graph, targets=targets, output=output, _started=selection_started,
+                               **analytic, **options)
+                _record_graph(output, graph)
+                return result
+            if native_eligible and not legacy_preflight:
+                native = self._native_nearest(devices, direction, window=goal_mode == "window",
+                                              maxmemory=preset == "maxmemory")
+            if deadline is not None and time.perf_counter() >= deadline:
+                result = solve(graph, targets=targets, output=output, _started=started,
+                               _selection_timed_out=True, **options)
+                _record_graph(output, graph)
+                return result
             if native is None:
                 if segmented_window:
                     raise RuntimeError("NATIVE_PATH_SEGMENTED_WINDOW_UNAVAILABLE_FOR_QUERY")
@@ -830,12 +1141,13 @@ class BfsSession:
                     self._pool.release_memory()
                 self._path_ran = True
             else:
+                options["native"] = native
                 self._release_path_memory()
                 if isinstance(native[2], tuple):
                     self._pool.release_nearest_memory()
                 if not native[3]:
                     self._pool.release_memory()
-            result = solve(graph, targets=targets, devices=devices, output=output, **options)
+            result = solve(graph, targets=targets, devices=devices, output=output, _started=started, **options)
             _record_graph(output, graph)
             return result
 

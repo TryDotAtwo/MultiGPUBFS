@@ -1,9 +1,10 @@
 """Storage policy shared by local and external BFS sessions."""
 
 from collections import Counter
-from dataclasses import dataclass
-from math import comb
+from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias, TypedDict
+
+from .host_memory import ColdHistoryBudget, STATE_ARCHIVE_DISK_ENV
 
 
 class BitmapSuffixInterval(TypedDict):
@@ -16,6 +17,27 @@ BITMAP_OWNER_LAYOUT_ENV = (
     "MGBFS_SEGMENT_BITMAP_OWNER_ORDER",
     "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX",
 )
+BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
+COLD_HISTORY_ARM = "hash_cold_history"
+LOOP_FREE_HASH_ARM = "hash_loop_free"
+
+
+def bitmap_owner_interval_kind(graph) -> Literal["ordinal", "multiset"] | None:
+    degree = graph.state_elements
+    if not 2 <= degree <= 16 or graph.action["kind"] != "permutation":
+        return None
+    symbols = set(graph.start)
+    if symbols != set(range(len(symbols))):
+        return None
+    return "ordinal" if len(symbols) == degree else "multiset"
+
+
+def require_bitmap_owner_interval_capability(graph, capabilities):
+    if capabilities.get("bitmap_dense_rank_interval_v1") is not True:
+        raise RuntimeError("BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING")
+    if (bitmap_owner_interval_kind(graph) == "multiset"
+            and capabilities.get(BITMAP_MULTISET_INTERVAL_ABI) is not True):
+        raise RuntimeError("BITMAP_OWNER_MULTISET_INTERVAL_NATIVE_ABI_MISSING")
 
 
 def bitmap_owner_interval_suffix(graph, layout: BitmapOwnerLayout | None) -> int | None:
@@ -29,10 +51,8 @@ def bitmap_owner_interval_suffix(graph, layout: BitmapOwnerLayout | None) -> int
             raise ValueError("INVALID_BITMAP_OWNER_SUFFIX_LENGTH")
     else:
         raise ValueError("INVALID_BITMAP_OWNER_LAYOUT")
-    degree = graph.state_elements
-    if (graph.action["kind"] != "permutation" or not 2 <= degree <= 16
-            or sorted(graph.start) != list(range(degree))):
-        raise ValueError("BITMAP_OWNER_INTERVAL_REQUIRES_ORDINAL_PERMUTATION")
+    if bitmap_owner_interval_kind(graph) is None:
+        raise ValueError("BITMAP_OWNER_INTERVAL_REQUIRES_ORDINAL_PERMUTATION_OR_CONTIGUOUS_MULTISET")
     return suffix
 
 
@@ -105,32 +125,16 @@ def bitmap_frontier_banks(env, *, maxmemory=False):
 
 
 def bitmap_domain(graph, *, position_orbits=False):
-    if position_orbits:
-        parent = list(range(graph.state_elements))
+    from .permutation_coordinates import multiset_domain, position_components
 
-        def root(index):
-            while parent[index] != index:
-                parent[index] = parent[parent[index]]
-                index = parent[index]
-            return index
-
-        for generator in graph.action["generators"]:
-            for index, source in enumerate(generator):
-                parent[root(index)] = root(source)
-        by_orbit = {}
-        for index, symbol in enumerate(graph.start):
-            by_orbit.setdefault(root(index), Counter())[symbol] += 1
-        groups = by_orbit.values()
-    else:
-        groups = (Counter(graph.start),)
+    start = graph.start
+    components = (position_components(len(start), graph.action["generators"])
+                  if position_orbits else (range(len(start)),))
     domain = 1
-    for counts in groups:
-        used = 0
-        for frequency in counts.values():
-            domain *= comb(used + frequency, frequency)
-            if domain >= 1 << 64:
-                return None
-            used += frequency
+    for component in components:
+        domain *= multiset_domain(Counter(start[index] for index in component).values())
+        if domain >= 1 << 64:
+            return None
     return domain
 
 
@@ -162,8 +166,27 @@ def explicit_frontier_environment(env):
                or key == "MGBFS_MEMORY_PRESET" for key in env if key not in infrastructure)
 
 
+def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
+    if capabilities.get("bitmap_dense_grouped_prefix_v1") is not True:
+        return False
+    # The default owner map is balanced by domain size, but can move the
+    # largest range to any physical rank. Native workspace admission also
+    # accounts for routes, CUB scratch and the optional active-tile index.
+    largest = (domain + len(budgets) - 1) // len(budgets)
+    tiles = (largest + 511) // 512
+    if tiles > (1 << 31) - 1:
+        return False  # Native auto already requires grouping above this bound.
+    planes = 3 * 8 * max(1, (largest + 63) // 64)
+    flat = 8 * (tiles + 1)
+    grouped = 2 * tiles + 8 * ((tiles + 127) // 128 + 1)
+    budget = min(budgets)
+    # Native auto already tries grouped when flat cannot fit. Reserve a
+    # separate pilot for a plausible flat control and a meaningful difference.
+    return planes + flat <= budget and flat - grouped >= 1 << 20
+
+
 def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
-                    certified_only=False, diagnostics=None):
+                    certified_only=False, save_all_states=False, diagnostics=None):
     """Propose ranked Dense when its three mandatory planes could fit."""
     def reject(reason, **details):
         if diagnostics is not None:
@@ -191,6 +214,27 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
         return reject("LIVE_INVENTORY_UNAVAILABLE")
     budgets = [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
     bitmap = bitmap_bytes_by_rank(domain, len(budgets))
+    ambient_domain = domain
+    # Keep the ordinary candidate and its A/B geometry when it can pass
+    # the plane screen. A capacity-only candidate must pin the cyclic layout
+    # that the native compressed route actually supports.
+    if (min(budgets) < 3 * min(bitmap) and not certified_only
+            and (not save_all_states or capabilities.get("bitmap_dense_product_archive_v1") is True)
+            and compact_allowed and len(budgets) > 1 and position_orbits
+            and capabilities.get("bitmap_dense_xor_span_v1") is True
+            and capabilities.get("bitmap_dense_product_rank_v1") is True
+            and capabilities.get("segmented_packet_transport_v1") is True
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+            and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "1"
+            and env.get("MGBFS_DENSE_XOR_SPAN") != "0"
+            and (graph.state_elements <= 24 or capabilities.get("bitmap_dense_xor_wide_states_v1") is True)
+            and all(0 <= value < 256 for value in graph.start)):
+        orbit = graph.xor_orbit()
+        if orbit is not None and orbit.domain < domain:
+            compressed = bitmap_bytes_by_rank(orbit.domain, len(budgets))
+            if 3 * max(compressed) <= min(budgets):
+                domain, bitmap = orbit.domain, compressed
+    xor_span = domain != ambient_domain
     # This is only a necessary capacity test. The native plan applies per-rank
     # arenas, counters, routes, scratch and the current runtime's reserves.
     if min(budgets) < 3 * min(bitmap):
@@ -199,7 +243,9 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     packed = (_pack4_supported(graph, capabilities) and graph.state_elements <= 16
               and sorted(set(graph.start)) == list(range(len(set(graph.start)))))
     launch_options = {"bitmap_frontier": "dense", "bitmap_pack4": packed}
-    if (compact_allowed and len(budgets) > 1 and packed
+    if xor_span:
+        launch_options.update(transport="compact", bitmap_owner_layout="cyclic")
+    elif (compact_allowed and len(budgets) > 1 and packed
             and capabilities.get("bitmap_dense_rank_interval_v1") is True
             and capabilities.get("segmented_packet_transport_v1") is True):
         launch_options["transport"] = "compact"
@@ -214,13 +260,196 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     if certified_only and not certified:
         return reject("NO_CERTIFIED_DENSE_WORKLOAD")
     reason = "CERTIFIED_DENSE_LAYER" if certified else "MEASURED_DENSE_PREFIX"
+    if xor_span:
+        reason = "CERTIFIED_XOR_SPAN_STORAGE"
     if diagnostics is not None:
-        diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,
+        diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain, ambient_domain=ambient_domain,
                            plane_bytes_by_rank=[3 * size for size in bitmap])
-    return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options), (domain, certified)
+    workers = WorkerPlan(
+        direct_rank="1" if xor_span else None,
+        dense_prefix="auto" if not xor_span and _grouped_dense_prefix_candidate(
+            domain, budgets, capabilities,
+        ) else None,
+    )
+    return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options, workers), (domain, certified)
 
 
-def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory):
+def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states):
+    """Compile a direct rank arm independently of the ordinary Dense layout."""
+    if ((save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True)
+            or not compact_allowed or candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
+            or capabilities.get("segmented_packet_transport_v1") is not True
+            or capabilities.get("bitmap_dense_product_rank_v1") is not True
+            or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") != "auto"
+            or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "1"
+            or not all(0 <= value <= 255 for value in graph.start)):
+        return None
+    wide = graph.state_elements > 24
+    if wide and capabilities.get("bitmap_dense_xor_wide_states_v1") is not True:
+        return None
+    orbit = graph.xor_orbit()
+    mixed = orbit is None
+    if mixed:
+        from .permutation_coordinates import PermutationCoordinates
+
+        if wide or capabilities.get("bitmap_dense_mixed_rank_v1") is not True:
+            return None
+        coordinates = PermutationCoordinates.compile(graph)
+        if coordinates.domain != domain or coordinates.rank_transition_words() is None:
+            return None
+    compressed = (orbit is not None and orbit.domain < domain
+                  and capabilities.get("bitmap_dense_xor_span_v1") is True
+                  and env.get("MGBFS_DENSE_XOR_SPAN") != "0")
+    options = dict(candidate.launch_options, transport="compact", bitmap_owner_layout="cyclic")
+    direct = replace(candidate, launch_options=options, workers=replace(candidate.workers, direct_rank="1"))
+    return direct, orbit.domain if compressed else domain
+
+
+@dataclass(frozen=True)
+class RankedDenseArm:
+    memory: "TraversalMemory"
+    domain: int
+
+
+def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
+    """Compile the qualified owner layouts for the same exact Dense workload."""
+    kind = bitmap_owner_interval_kind(graph)
+    if (candidate.workers.direct_rank == "1"
+            or capabilities.get("bitmap_dense_rank_interval_v1") is not True
+            or capabilities.get("segmented_packet_transport_v1") is not True
+            or candidate.launch_options.get("transport") != "compact"
+            or not candidate.launch_options.get("bitmap_pack4")
+            or kind is None
+            or kind == "multiset" and capabilities.get(BITMAP_MULTISET_INTERVAL_ABI) is not True):
+        return {}, None
+    from .owner_layout import (RELATIVE_ORDER, certified_relative_owner_plan, rank_layout_candidates,
+                               relative_owner_rank_routes_compatible)
+
+    relative_plan = (certified_relative_owner_plan(graph, len(inventory))
+                     if relative_env is not None and relative_owner_rank_routes_compatible(relative_env) else None)
+
+    owner, evidence = rank_layout_candidates(
+        graph, inventory, nodes, deadline=deadline,
+        cyclic_position_orbits=capabilities.get("permutation_bitmap_position_orbits_v1") is True,
+        relative_order=relative_plan is not None, multiset_interval=kind == "multiset",
+    )
+    if owner is None:
+        return {}, evidence
+    arms = {}
+    for index, layout in enumerate(evidence["ranked_alternatives"]):
+        name = "ranked_dense_owner" if index == 0 else f"ranked_dense_owner_{index}"
+        options = dict(candidate.launch_options)
+        if layout == RELATIVE_ORDER:
+            options.pop("bitmap_owner_layout", None)
+            options["_owner_layout_plan"] = relative_plan
+            arm_domain = relative_plan["plan"]["rank_domain"]
+        else:
+            options["bitmap_owner_layout"] = layout
+            forecast = next((row for row in evidence.get("forecasts", ()) if row["option"] == layout), None)
+            if kind == "multiset" and forecast is None:
+                continue
+            arm_domain = forecast["rank_domain"] if forecast is not None else domain
+        memory = replace(candidate, launch_options=options)
+        arms[name] = RankedDenseArm(memory, arm_domain)
+    return arms, evidence
+
+
+def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
+    orbit = graph.xor_orbit()
+    if orbit is None or any(len(c.positions) != 1 and (len(c.positions) != 2 or c.radix != 2)
+                            for c in orbit.coordinates.components):
+        return False
+    slices = world
+    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
+    if exchange not in ("0", "1", "auto"):
+        return False
+    if exchange != "0" and capabilities.get("bitmap_dense_xor_sparse_pull_v1") is True:
+        # With span storage native CUDA uses descending pivot-row coordinates.
+        # The CPU distance codec can use original basis generators instead.
+        compressed = domain < orbit.coordinates.domain
+        rows = tuple((pivot, row) for pivot, row, _ in orbit.elimination) if compressed else ()
+        deltas = set()
+        for move in orbit.coordinates.moves:
+            remainder = sum(c.weight for c, _ in move if c.radix == 2)
+            if compressed:
+                code = 0
+                for index, (pivot, row) in enumerate(rows[:(world - 1).bit_length()]):
+                    if remainder & pivot:
+                        remainder ^= row
+                        code |= 1 << index
+            else:
+                code = remainder
+            if delta := code & (world - 1):
+                deltas.add(delta)
+        if exchange == "1" or len(deltas) <= world // 2:
+            slices = len(deltas)
+    return ((domain // world + 63) // 64) * 8 * slices <= 32 << 20
+
+
+def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
+    """Compile the paired materialized and direct execution arms for either launcher."""
+    pinned = candidate.workers.direct_rank == "1"
+    direct = dense_product_candidate(
+        graph, candidate, domain, capabilities, env,
+        compact_allowed=compact_allowed, save_all_states=save_all_states,
+    )
+    materialized = candidate
+    arms = {}
+    if pinned:
+        arms["ranked_dense_product"] = RankedDenseArm(candidate, domain)
+    elif direct is not None:
+        materialized = replace(candidate, workers=replace(candidate.workers, direct_rank="0"))
+        arms["ranked_dense_product"] = RankedDenseArm(*direct)
+    product = arms.get("ranked_dense_product")
+    if (product is not None and compact_allowed and world > 1
+            and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
+            and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env
+            and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
+        workers = replace(product.memory.workers, rank_prefilter="auto")
+        arms["ranked_dense_product_prefilter"] = RankedDenseArm(
+            replace(product.memory, workers=workers), product.domain,
+        )
+    if (product is not None and compact_allowed and 1 < world <= 128 and world & (world - 1) == 0
+            and product.domain >= world and product.domain & (product.domain - 1) == 0
+            and capabilities.get("bitmap_dense_xor_pull_v1") is True
+            and _xor_pull_workspace_fits(graph, product.domain, world, capabilities, env)
+            and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states):
+        push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
+        hybrid = replace(push, workers=replace(push.workers, xor_pull="auto"))
+        if push != product.memory:
+            arms["ranked_dense_xor_push"] = RankedDenseArm(push, product.domain)
+        arms["ranked_dense_xor_pull"] = RankedDenseArm(hybrid, product.domain)
+    if (product is not None and compact_allowed and 1 < world <= 128
+            and product.domain % world == 0
+            and ((product.domain // world + 63) // 64) * 8 * world <= 32 << 20
+            and capabilities.get("bitmap_dense_mixed_pull_v1") is True
+            and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
+            and graph.xor_orbit() is None):
+        push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
+        hybrid = replace(push, workers=replace(push.workers, xor_pull="mixed-auto"))
+        if push != product.memory:
+            arms["ranked_dense_mixed_push"] = RankedDenseArm(push, product.domain)
+        arms["ranked_dense_mixed_pull"] = RankedDenseArm(hybrid, product.domain)
+    if pinned:
+        return arms
+    if materialized.workers.dense_prefix == "auto" and "MGBFS_BITMAP_DENSE_PREFIX" not in env:
+        grouped = replace(materialized, workers=replace(materialized.workers, dense_prefix="grouped"))
+        arms["ranked_dense_grouped"] = RankedDenseArm(grouped, domain)
+    if (world > 1 and compact_allowed and not save_all_states
+            and capabilities.get("bitmap_dense_owner_adaptation_v1") is True
+            and "MGBFS_SEGMENT_DENSE_OWNER_ADAPT" not in env
+            and not materialized.launch_options.get("bitmap_pack4")
+            and materialized.launch_options.get("transport") != "compact"):
+        adaptive = replace(materialized, launch_options=dict(
+            materialized.launch_options, transport="compact", bitmap_owner_layout="cyclic", shards=1,
+        ), workers=replace(materialized.workers, direct_rank="0"))
+        for name, enabled in (("ranked_dense_adaptive", "1"), ("ranked_dense_adaptive_control", "0")):
+            memory = replace(adaptive, workers=replace(adaptive.workers, dense_owner_adaptation=enabled))
+            arms[name] = RankedDenseArm(memory, domain)
+    return {"ranked_dense": RankedDenseArm(materialized, domain), **arms}
+
+
+def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory, *, strategy):
     if (capabilities.get("permutation_bitmap_v1") is not True
             or graph.action["kind"] != "permutation" or graph.state_elements > 64):
         return None
@@ -249,7 +478,7 @@ def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory):
         explicit = options.get("bitmap_pack4")
         requested = explicit if explicit is not None else env.get("MGBFS_SEGMENT_PACK4") == "1"
         packed = (
-            options.get("segment_strategy", "atomic") == "atomic"
+            strategy in (None, "atomic")
             and _pack4_supported(graph, capabilities)
             and (requested or _default_pack4(graph, pack4_preset, capabilities, env, options))
         )
@@ -272,11 +501,61 @@ def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory):
 
 
 @dataclass(frozen=True)
+class WorkerPlan:
+    """Execution switches and rank-local resources lowered into the native environment."""
+
+    direct_rank: Literal["0", "1"] | None = None
+    xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
+    dense_owner_adaptation: Literal["0", "1"] | None = None
+    generation_transfer: str | None = None
+    reduce_generators: Literal["1"] | None = None
+    loop_free_route: Literal["1"] | None = None
+    hash_index_vram_bytes: str | None = None
+    hash_index_host_bytes: str | None = None
+    rank_prefilter: Literal["auto"] | None = None
+    hash_full_history: Literal["1"] | None = None
+    dense_prefix: Literal["auto", "grouped"] | None = None
+    cold_history: ColdHistoryBudget | None = None
+
+    def apply(self, env: dict[str, str]) -> dict[str, str]:
+        worker_env = dict(env)
+        for setting, value in (
+            ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
+            ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
+            ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
+            ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),
+            ("MGBFS_SEGMENT_REDUCE_GENERATORS", self.reduce_generators),
+            ("MGBFS_SEGMENT_LOOP_FREE_ROUTE", self.loop_free_route),
+            ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", self.hash_index_vram_bytes),
+            ("MGBFS_SEGMENT_HASH_HOST_BYTES", self.hash_index_host_bytes),
+            ("MGBFS_SEGMENT_DENSE_RANK_PREFILTER", self.rank_prefilter),
+            ("MGBFS_SEGMENT_FULL_HISTORY", self.hash_full_history),
+            ("MGBFS_BITMAP_DENSE_PREFIX", self.dense_prefix),
+        ):
+            if value is not None:
+                worker_env[setting] = value
+        if self.cold_history is not None:
+            worker_env.update(
+                MGBFS_SEGMENT_HISTORY_DIRECTORY=self.cold_history.directory,
+                MGBFS_SEGMENT_HISTORY_RAM_BYTES=str(self.cold_history.ram_bytes),
+                MGBFS_SEGMENT_HISTORY_DISK_BYTES=str(self.cold_history.disk_bytes),
+            )
+            if self.cold_history.archive_disk_bytes is not None:
+                worker_env[STATE_ARCHIVE_DISK_ENV] = str(self.cold_history.archive_disk_bytes)
+        return worker_env
+
+
+@dataclass(frozen=True)
 class TraversalMemory:
     backend: str
     strategy: str
     reason: str
     launch_options: dict
+    workers: WorkerPlan = WorkerPlan()
+
+    def compile_launch(self, env: dict[str, str]) -> tuple[dict, dict[str, str]]:
+        """Lower the shared plan into public launch arguments and worker settings."""
+        return dict(self.launch_options), self.workers.apply(env)
 
 
 def bounded_hash_available(capabilities, env):
@@ -289,42 +568,367 @@ def bounded_hash_available(capabilities, env):
     )
 
 
+def alternate_hash_dedup(memory, capabilities, env, *, save_all_states):
+    """Offer a second exact owner strategy on the same hash representation."""
+    if (memory.backend != "segmented24" or save_all_states
+            or "MGBFS_SEGMENT_STRATEGY" in env or not bounded_hash_available(capabilities, env)):
+        return None
+    if memory.strategy != "batch":
+        strategy = "batch"
+    else:
+        supported = capabilities["segmented_strategies_v1"]
+        strategy = ("warp" if supported.get("warp") is True
+                    and capabilities.get("segmented_warp_hash_safe_v1") is True else "atomic")
+    return replace(memory, strategy=strategy)
+
+
+def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save_all_states):
+    """Compile matched hash plans that differ only in generation delegation."""
+    if (memory.backend != "segmented24" or not compact_allowed or save_all_states
+            or capabilities.get("segmented_generation_transfer_v1") is not True
+            or "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" in env):
+        return {}
+    return {
+        name: replace(memory, launch_options=dict(memory.launch_options, transport="compact"),
+                      workers=replace(memory.workers, generation_transfer=transfer))
+        for name, transfer in (("hash_generation_adaptive", "auto"), ("hash_generation_control", "0"))
+    }
+
+
+def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states):
+    """Compile a traversal-only alternate for equal successor actions."""
+    if (memory.backend != "segmented24" or save_all_states
+            or capabilities.get("segmented_generator_reduction_v1") is not True
+            or "MGBFS_SEGMENT_REDUCE_GENERATORS" in env
+            or graph.generator_count < 2
+            or graph.state_elements * graph.generator_count > 262_144):
+        return None
+    action = graph.action
+    generators = action["generators"]
+    if action["kind"] == "matrix":
+        n = action["rows"]
+        if (capabilities.get("segmented_matrix_generator_reduction_v1") is not True
+                or n * n * len(generators) > 262_144):
+            return None
+        modulus = generators[0]["modulo"]
+        canonical_modulus = None
+        if (modulus and all(g["modulo"] == modulus for g in generators)
+                and all(0 <= x < modulus for x in graph.start)):
+            canonical_modulus = modulus
+        identity = tuple(int(i % (n + 1) == 0) for i in range(n * n))
+        unique = set()
+        for generator in generators:
+            mod = generator["modulo"]
+            matrix = generator["matrix"]
+            # Only a divisor of 2^64 can ignore the signed wrap before
+            # modular reduction. For other moduli compare raw coefficients.
+            if mod and not (mod & (mod - 1)):
+                matrix = (x % mod for x in matrix)
+            coefficients = tuple(matrix)
+            if mod not in (0, canonical_modulus) or coefficients != identity:
+                unique.add((mod, coefficients))
+    else:
+        positions = tuple(range(graph.state_elements))
+        if capabilities.get("segmented_generator_constant_components_v1") is True:
+            from .permutation_coordinates import position_components
+
+            # Each component's multiset is invariant, so constant components
+            # remain unchanged on every walk from this start.
+            start = graph.start
+            positions = tuple(
+                position for component in position_components(graph.state_elements, generators)
+                if any(start[i] != start[component[0]] for i in component[1:])
+                for position in component
+            )
+        unique = {tuple(move[i] for i in positions) for move in generators}
+        unique.discard(positions)
+    if max(1, len(unique)) == graph.generator_count:
+        return None
+    return replace(memory, workers=replace(memory.workers, reduce_generators="1"))
+
+
+def mapped_hash_index_budget(rank_hosts):
+    """Budget the shared host once, then use a common limit on all ranks."""
+    nodes = {}
+    for host, available in rank_hosts:
+        if type(available) is not int or available < 0:
+            return 0
+        nodes.setdefault(host, []).append(available)
+    return min((min(min(rows) // (4 * len(rows)), 512 << 20) for rows in nodes.values()),
+               default=0)
+
+
+def mapped_hash_index(memory, capabilities, env, host_budget):
+    """Compare mapped RAM snapshots with the same exact Batch owner in VRAM."""
+    if (memory.backend != "segmented24" or memory.strategy != "batch"
+            or not bounded_hash_available(capabilities, env)
+            or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env
+            or host_budget <= 0):
+        return None
+    explicit_host = env.get("MGBFS_SEGMENT_HASH_HOST_BYTES")
+    if explicit_host is not None:
+        try:
+            if not 0 < int(explicit_host) <= host_budget:
+                return None
+        except ValueError:
+            return None
+    return replace(memory, workers=replace(
+        memory.workers, hash_index_vram_bytes="0",
+        hash_index_host_bytes=explicit_host if explicit_host is not None else str(host_budget),
+    ))
+
+
+@dataclass(frozen=True)
+class TraversalArm:
+    """One executable traversal recipe and its comparison contract."""
+
+    memory: TraversalMemory
+    preset: Literal["balanced", "maxmemory"]
+    rank_domain: int | None = None
+
+
+def _alternate_segmented_exchange(memory, preset, capabilities, env, *, world, compact_allowed):
+    if (world < 2 or not compact_allowed
+            or memory.backend not in ("segmented24", "permutation_bitmap")
+            or memory.launch_options.get("transport") is not None
+            or memory.launch_options.get("bitmap_frontier") == "dense"
+            or explicit_frontier_environment(env)
+            or capabilities.get("segmented_exact_exchange_v1") is not True
+            or capabilities.get("segmented_packet_transport_v1") is not True):
+        return None
+    # The balanced pilot defaults to exact exchange. The capacity pilot
+    # defaults to compact exchange when a packet control endpoint can be made.
+    transport = "compact" if preset == "balanced" else "exact"
+    alternate = replace(memory, launch_options=dict(memory.launch_options, transport=transport))
+    return f"segmented_exchange_{transport}", TraversalArm(alternate, preset)
+
+
+def _loop_free_hash_arm(graph, memory, capabilities, env, *, world, save_all_states):
+    if (world < 2 or save_all_states or explicit_frontier_environment(env)
+            or memory.backend != "segmented24" or memory.strategy != "batch"
+            or memory.launch_options.get("transport") not in (None, "exact")
+            or capabilities.get("segmented_loop_free_route_v1") is not True
+            or graph.action["kind"] != "permutation"):
+        return None
+    symbols = Counter(graph.start)
+    if len(symbols) == graph.state_elements:
+        return None
+    if (len(symbols) == 2 and graph.generator_count == graph.state_elements - 1
+            and 2 * min(symbols.values()) < graph.generator_count
+            and graph.state_elements * graph.generator_count <= 262_144):
+        from .workload_geometry import transposition_path_components
+
+        # Leave the already automatic adjacent-boundary specialization alone.
+        paths = transposition_path_components(graph)
+        if (paths is not None and len(paths) == 1
+                and paths[0][0] == tuple(range(graph.state_elements))):
+            return None
+    return TraversalArm(replace(
+        memory, launch_options=dict(memory.launch_options, transport="exact"),
+        workers=replace(memory.workers, loop_free_route="1"),
+    ), "balanced")
+
+
+def cold_history_available(capabilities, env, *, save_all_states):
+    strategies = capabilities.get("segmented_strategies_v1")
+    archive_admitted = not save_all_states or (
+        STATE_ARCHIVE_DISK_ENV not in env
+        and all(capabilities.get(feature) is True for feature in (
+            "graph_save_all_states_v1", "graph_profile_state_archive_v1", "graph_state_archive_rank_budget_v1",
+        ))
+    )
+    return (archive_admitted and not explicit_frontier_environment(env)
+            and capabilities.get("segmented_exact_cold_history_v1") is True
+            and capabilities.get("segmented_exact_exchange_v1") is True
+            and isinstance(strategies, dict) and strategies.get("batch") is True)
+
+
+def _resident_alphabet8_supported(graph, capabilities):
+    return (graph.action["kind"] == "permutation" and graph.state_elements > 24
+            and capabilities.get("segmented_resident_alphabet8_v1") is True
+            and any(not 0 <= value <= 255 for value in graph.start) and len(set(graph.start)) <= 256)
+
+
+def cold_history_coordinate_bytes(graph, capabilities):
+    # Match preferred_state_bytes and the dictionary enabled on the SSD arm.
+    return 1 if graph.action["kind"] == "permutation" and (
+        all(0 <= value <= 255 for value in graph.start) or _resident_alphabet8_supported(graph, capabilities)
+    ) else 8
+
+
+def _cold_history_arm(graph, preset, budget, capabilities):
+    # A reversible walk already retains just three GPU layer banks without
+    # an SSD index. For very large matrix action sets, let bounded profiling
+    # decide rather than proving inverse closure quadratically at startup.
+    action = graph.action
+    generators = graph.generator_count
+    closure_work = generators * graph.state_elements if action["kind"] == "permutation" else (
+        generators * generators * action["rows"] ** 3
+    )
+    if closure_work <= 262_144 and graph.inverse_closed():
+        return None
+    options = {"transport": "exact"}
+    if _resident_alphabet8_supported(graph, capabilities):
+        options["resident_alphabet8"] = True
+    memory = TraversalMemory(
+        "segmented24", "batch", "EXACT_DISK_HISTORY", options,
+        WorkerPlan(hash_index_host_bytes="0", cold_history=budget),
+    )
+    return TraversalArm(memory, preset)
+
+
+def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
+                           balanced_key, automatic, compact_allowed, save_all_states, world,
+                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None):
+    """Form compatible full-traversal recipes before rank admission or timing."""
+    balanced = baseline if preset == "balanced" else resolve("balanced")
+    arms = {balanced_key: TraversalArm(balanced, "balanced")}
+    if preset == "maxmemory" or (automatic and baseline.backend != "legacy"):
+        capacity = baseline if preset == "maxmemory" else resolve("maxmemory")
+        arms["capacity_default"] = TraversalArm(capacity, "maxmemory")
+
+    alternate = None
+    if automatic:
+        loop_free = _loop_free_hash_arm(
+            graph, balanced, capabilities, env, world=world, save_all_states=save_all_states,
+        )
+        if loop_free is not None:
+            arms[LOOP_FREE_HASH_ARM] = loop_free
+        if (baseline.backend == "segmented24" and baseline.strategy == "batch"
+                and not save_all_states and not explicit_frontier_environment(env)
+                and capabilities.get("segmented_hash_history_retention_v1") is True
+                and graph.state_elements * graph.generator_count <= 262_144
+                and graph.action["kind"] == "permutation" and graph.inverse_closed()):
+            # Keep the requested strategy, exchange and output. Native
+            # admission sizes each retention policy against the live ranks.
+            workers = replace(baseline.workers, hash_full_history="1")
+            arms["hash_full_history"] = TraversalArm(replace(baseline, workers=workers), preset)
+        generation = adaptive_hash_generation(
+            baseline, capabilities, env, compact_allowed=compact_allowed, save_all_states=save_all_states,
+        )
+        exchange = _alternate_segmented_exchange(
+            baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
+        )
+        if exchange is not None:
+            key, arm = exchange
+            # The compact delegation control already runs this recipe with
+            # the native default of zero transferred parents.
+            if key != "segmented_exchange_compact" or "hash_generation_control" not in generation:
+                arms[key] = arm
+        alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
+        if alternate is not None:
+            arms["hash_dedup_alternate"] = TraversalArm(alternate, preset)
+        hash_reference, hash_preset = ((baseline, preset) if baseline.backend == "segmented24"
+                                       else (balanced, "balanced"))
+        reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,
+                                          save_all_states=save_all_states)
+        if reduced is not None:
+            arms["hash_generator_reduced"] = TraversalArm(reduced, hash_preset)
+            reduced_exchange = _alternate_segmented_exchange(
+                reduced, hash_preset, capabilities, env, world=world, compact_allowed=compact_allowed,
+            )
+            if reduced_exchange is not None:
+                _, arm = reduced_exchange
+                transport = arm.memory.launch_options["transport"]
+                arms[f"hash_generator_reduced_{transport}"] = arm
+        for key, memory in generation.items():
+            arms[key] = TraversalArm(memory, preset)
+
+    batch = alternate if alternate is not None and alternate.strategy == "batch" else baseline
+    if preset == "maxmemory" and not save_all_states and batch.strategy == "batch" and host_budget is not None:
+        mapped = mapped_hash_index(batch, capabilities, env, host_budget())
+        if mapped is not None:
+            arms["hash_index_mapped"] = TraversalArm(mapped, preset)
+            if "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env:
+                hybrid = replace(mapped, workers=replace(mapped.workers, hash_index_vram_bytes=None))
+                arms["hash_index_hybrid"] = TraversalArm(hybrid, preset)
+
+    # This also pins the device-only recipes on workers that previously
+    # defaulted to 512 MiB of mapped RAM on every rank.
+    if "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env and bounded_hash_available(capabilities, env):
+        for key, arm in arms.items():
+            memory = arm.memory
+            if (memory.backend == "segmented24" and memory.strategy == "batch"
+                    and memory.workers.hash_index_host_bytes is None):
+                workers = replace(memory.workers, hash_index_host_bytes="0")
+                arms[key] = replace(arm, memory=replace(memory, workers=workers))
+
+    if dense is not None:
+        domain, certified = dense_geometry
+        for key, candidate in ranked_dense_arms(
+            graph, dense, domain, capabilities, env, compact_allowed=compact_allowed,
+            save_all_states=save_all_states, world=world,
+        ).items():
+            arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
+    if (automatic and cold_budget is not None
+            and (not save_all_states or cold_budget.archive_disk_bytes is not None)
+            and cold_history_available(capabilities, env, save_all_states=save_all_states)):
+        cold = _cold_history_arm(graph, preset, cold_budget, capabilities)
+        if cold is not None:
+            arms[COLD_HISTORY_ARM] = cold
+    return arms
+
+
+def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, certified_dense):
+    """Choose an exact production fallback from the shared admission outcomes."""
+    fallback = default
+    if certified_dense:
+        for key in ("ranked_dense", "ranked_dense_product"):
+            if key in arms and admitted.get(key):
+                fallback = key
+                break
+    if admitted.get(fallback) is False:
+        in_memory = next((key for key in candidates if key not in rotations and key != COLD_HISTORY_ARM), None)
+        if in_memory is not None:
+            fallback = in_memory
+        elif (COLD_HISTORY_ARM in candidates and not any(
+                admitted.get(key) is None for key in arms if key != COLD_HISTORY_ARM)):
+            # A timed-out or unsupported device plan is not a VRAM refusal.
+            fallback = COLD_HISTORY_ARM
+    safe = admitted.get(default) is False and fallback in candidates
+    return fallback, safe
+
+
 def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inventory, *,
                              default_backend="segmented24"):
     """Select storage and pass the same representation options to native admission."""
     options = dict(options)
     if bitmap_owner_interval_suffix(graph, options.get("bitmap_owner_layout")) is not None:
-        if capabilities.get("bitmap_dense_rank_interval_v1") is not True:
-            raise RuntimeError("BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING")
+        require_bitmap_owner_interval_capability(graph, capabilities)
     backend = options.pop("memory_backend", None)
+    strategy = options.pop("segment_strategy", None)
+    if strategy is None:
+        strategy = env.get("MGBFS_SEGMENT_STRATEGY")
+    if "MGBFS_SEGMENT_HISTORY_DIRECTORY" in env:
+        if backend not in (None, "segmented24") or strategy not in (None, "batch"):
+            raise ValueError("EXACT_HISTORY_REQUIRES_BATCH_EXACT_TRAVERSAL")
+        backend, strategy = "segmented24", "batch"
     frontier = options.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER", "queue"))
     if frontier not in ("queue", "dense"):
         raise ValueError("BITMAP_FRONTIER_INVALID")
     if frontier == "dense":
-        if backend not in (None, "permutation_bitmap") or options.get("segment_strategy", "atomic") != "atomic":
+        if backend not in (None, "permutation_bitmap") or strategy not in (None, "atomic"):
             raise ValueError("DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP")
         backend = "permutation_bitmap"
     reason = "EXPLICIT_NATIVE_OPTIONS"
     if backend is None:
-        bitmap_reason = _bitmap_reason(graph, preset, capabilities, env, options, load_inventory)
+        bitmap_reason = _bitmap_reason(graph, preset, capabilities, env, options, load_inventory,
+                                       strategy=strategy)
         backend = "permutation_bitmap" if bitmap_reason else default_backend
         reason = bitmap_reason or ("LEGACY_COMPATIBILITY" if backend == "legacy" else "SEGMENTED_EXACT_HISTORY")
-    default_strategy = (
-        "warp" if backend == "segmented24" and capabilities.get("segmented_warp_hash_safe_v1") is True
-        else "atomic"
-    )
-    if ("segment_strategy" not in options and backend == "segmented24"
-            and bounded_hash_available(capabilities, env)):
-        default_strategy = "batch"
-        reason = "SEGMENTED_BOUNDED_HASH"
-    strategy = options.pop("segment_strategy", default_strategy)
+    if strategy is None:
+        if backend == "segmented24" and bounded_hash_available(capabilities, env):
+            strategy, reason = "batch", "SEGMENTED_BOUNDED_HASH"
+        elif backend == "segmented24" and capabilities.get("segmented_warp_hash_safe_v1") is True:
+            strategy = "warp"
+        else:
+            strategy = "atomic"
     pack4_preset = "maxmemory" if reason == "HASH_FRONTIER_EXCEEDS_AVAILABLE_VRAM" else preset
     if backend == "permutation_bitmap" and strategy == "atomic" and graph.action["kind"] == "permutation":
         if _default_pack4(graph, pack4_preset, capabilities, env, options):
             options["bitmap_pack4"] = True
-    if (preset == "maxmemory" and backend == "segmented24" and graph.action["kind"] == "permutation"
-            and graph.state_elements > 24 and capabilities.get("segmented_resident_alphabet8_v1") is True
+    if (preset == "maxmemory" and backend == "segmented24"
             and "resident_alphabet8" not in options and "MGBFS_SEGMENT_RESIDENT_ALPHABET8" not in env
-            and any(not 0 <= value <= 255 for value in graph.start) and len(set(graph.start)) <= 256):
+            and _resident_alphabet8_supported(graph, capabilities)):
         options["resident_alphabet8"] = True
     return TraversalMemory(backend, strategy, reason, options)

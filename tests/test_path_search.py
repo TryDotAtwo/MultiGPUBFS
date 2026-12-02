@@ -18,7 +18,7 @@ import pytest
 from multigpubfs import path_search
 from multigpubfs.api import open_session
 from multigpubfs import path_lineage
-from multigpubfs.graph_definition import GraphDefinition
+from multigpubfs.graph_definition import GraphDefinition, I64_MAX
 from multigpubfs.path_network import PathNetwork, close_path_group, connect
 
 
@@ -77,6 +77,664 @@ def test_window_keeps_alias_generators_repeated_states_and_later_targets(
     assert _records(result) == _oracle(graph, targets, limit)
     assert result.report == json.loads((tmp_path / "report.json").read_text())
     assert result.report["path_bytes"] == (tmp_path / "paths.parquet").stat().st_size
+
+
+@pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_session_analytic_swap_window_matches_labeled_oracle(tmp_path, monkeypatch, direction, repeated):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_WINDOW, raising=False)
+    start = [0, 7, 0 if repeated else 2, 6, 1, 8]
+    generators = []
+    # The first position path runs 0 -> 4 -> 2 and has a duplicated edge label.
+    for a, b in ((4, 2), (0, 4), (4, 2), (1, 3)):
+        move = list(range(len(start)))
+        move[a], move[b] = move[b], move[a]
+        generators.append(move)
+    if repeated:
+        generators.insert(0, list(range(len(start))))
+    graph = GraphDefinition.permutation(generators, start)
+    target = graph.successor(start, int(repeated))
+    unreachable = [0, 8, start[2], 6, 1, 7]
+    targets = [unreachable, target, start, target]
+    expected = _oracle(graph, targets, 3)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=targets, direction=direction, goal_mode="window",
+                               extra_steps=3, max_lineage_bytes=0)
+        stopped = session.solve(graph, targets=targets, direction=direction, goal_mode="window",
+                                extra_steps=3, max_paths=2)
+
+    assert result.status == "COMPLETE"
+    assert result.report["backend"] == "analytic_swap_path"
+    assert result.report["lineage_storage"] == "none"
+    assert result.report["d_min"] == 0 and result.report["completed_through_length"] == 3
+    assert _records(result) == expected
+    assert stopped.status == "INCOMPLETE" and stopped.report["stop_reason"] == "PATH_LIMIT"
+    assert stopped.report["completed_through_length"] == 0 and stopped.report["path_count"] == 2
+    assert _records(stopped) <= expected
+
+
+def test_session_analytic_star_transpositions_nearest_and_labelled_window(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    start = [101, -5, 11, -13, 23, 101]
+    generators = [list(range(len(start)))]
+    for a, b in ((2, 0), (2, 1), (2, 4), (3, 5), (2, 0)):
+        move = list(range(len(start)))
+        move[a], move[b] = move[b], move[a]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    unreachable = start.copy()
+    unreachable[0], unreachable[3] = unreachable[3], unreachable[0]
+    target = start.copy()
+    target[0], target[1] = target[1], target[0]
+    targets = [unreachable, target, graph.successor(target, 4), target]
+    expected_shortest = _oracle(graph, targets, 3)
+    expected_window = _oracle(graph, targets, 4)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        nearest = session.solve(graph, targets=targets, direction="forward")
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+        partial = session.solve(graph, targets=targets, goal_mode="window", extra_steps=1,
+                                max_paths=sum(expected_shortest.values()) + 1)
+
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["backend"] == window.report["backend"] == "analytic_star_transpositions"
+    assert nearest.report["d_min"] == nearest.report["completed_through_length"] == 3
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected_shortest
+    assert window.report["d_min"] == 3 and window.report["completed_through_length"] == 4
+    assert window.report["lineage_storage"] == "none"
+    assert _records(window) == expected_window
+    assert partial.status == "INCOMPLETE" and partial.report["stop_reason"] == "PATH_LIMIT"
+    assert partial.report["completed_through_length"] == 3
+    assert expected_shortest <= _records(partial) <= expected_window
+
+
+@pytest.mark.parametrize("backend", ["analytic_swap_path", "analytic_xor"])
+@pytest.mark.parametrize("options, reason, maximum", [
+    ({"extra_steps": I64_MAX}, "LENGTH_RANGE", None),
+    ({"max_paths": 0}, "PATH_LIMIT", 1),
+    ({"max_output_bytes": 0}, "OUTPUT_LIMIT", 1),
+])
+def test_analytic_window_checks_length_and_first_row_before_enumeration(tmp_path, monkeypatch, backend,
+                                                                     options, reason, maximum):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_WINDOW
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("window should stop before enumerating words")
+
+    monkeypatch.setattr(BfsSession, "_native_nearest", unexpected)
+    monkeypatch.setattr(path_search, "_write_swap_window", unexpected)
+    monkeypatch.setattr(path_search, "_write_xor_words", unexpected)
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_WINDOW, raising=False)
+    target = [1, 0, 2]
+    generators = [target, [0, 2, 1]] if backend == "analytic_swap_path" else [target]
+    graph = GraphDefinition.permutation(generators, [0, 1, 2])
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=[target], goal_mode="window", **options)
+
+    assert result.status == "INCOMPLETE"
+    assert result.report["backend"] == backend
+    assert result.report["stop_reason"] == reason
+    assert result.report["d_min"] == 1 and result.report["max_length"] == maximum
+    assert result.report["completed_through_length"] is None and result.report["path_count"] == 0
+    assert not list(result.iter_paths())
+
+
+def test_session_analytic_xor_relations_match_coupled_labels(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    width = 6
+    masks = [*(1 << bit for bit in range(width)), 0b000111, 0b111100, 0b111100, 0]
+    moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(2 * width)] for mask in masks]
+    start = [1, 0] + [0, 1] * (width - 1)
+    graph = GraphDefinition.permutation(moves, start)
+    assert not graph.xor_orbit().has_analytic_distance
+    exact_layers = graph.exact_layers(1 << width)
+    target = graph.successor(graph.successor(start, 6), 7)
+    unreachable = [2, *start[1:]]
+    targets = [unreachable, target]
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert nearest.status == window.status == "COMPLETE"
+    assert traversal.bfs_completed
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor_relations"
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["completed_through_length"] == 2
+    assert _records(nearest) == {(1, (6, 7)): 1}
+    assert window.report["completed_through_length"] == 3
+    records = _records(window)
+    assert records == _oracle(graph, targets, 3)
+    assert records[1, (6, 9, 8)] == 1
+
+
+def test_session_analytic_xor_multipartite_pairs_archive_and_labelled_paths(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    # The first block is K(2,2) with unit moves on one part. The second
+    # is even-only K(2,2) and needs a relay for a same-part target.
+    masks = [0, 5, 9, 6, 10, 1, 2, 80, 144, 96, 160, 5]
+    start = [1, 0] + [0, 1] * 7
+    moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks]
+    graph = GraphDefinition.permutation(moves, start)
+    orbit = graph.xor_orbit()
+    assert orbit.domain == 128 and len(orbit.pair_blocks) == 2
+    assert not GraphDefinition.permutation(moves[:4] + moves[5:], start).xor_orbit().pair_blocks
+    exact = graph.exact_layers(128)
+    assert graph.exact_layer_sizes(1) == tuple(map(len, exact))
+    unreachable = start.copy()
+    unreachable[8], unreachable[9] = unreachable[9], unreachable[8]
+    same_part = graph.successor(graph.successor(start, 7), 9)
+    odd = graph.successor(graph.successor(start, 1), 5)
+    targets = [unreachable, same_part, odd]
+    expected_shortest = _oracle(graph, targets, 2)
+    expected_window = _oracle(graph, targets, 3)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.bfs(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and traversal.report["backend"] == "analytic_xor"
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+        for state in layer:
+            rank = orbit.encode(state)
+            word = orbit.shortest_word(rank)
+            actual = start
+            for label in word:
+                actual = graph.successor(actual, label)
+            assert len(word) == depth and actual == state
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected_shortest
+    assert window.report["completed_through_length"] == 3
+    assert _records(window) == expected_window
+
+
+def test_session_analytic_xor_relations_count_distinct_deltas(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    # Seven redundant masks yield only 16 deltas. Two of the redundant
+    # directions must be combined to reach the target in two steps.
+    masks = [*(1 << bit for bit in range(8)), 3, 12, 48, 192, 15, 51, 240, 0, 12]
+    start = [1, 0] + [0, 1] * 7
+    moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks]
+    graph = GraphDefinition.permutation(moves, start)
+    assert not graph.xor_orbit().has_analytic_distance
+    exact = graph.exact_layers(256)
+    target = graph.successor(graph.successor(start, 9), 11)
+    expected = _oracle(graph, [target], 3)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.bfs(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=[target])
+        window = session.solve(graph, targets=[target], goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor_relations"
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (0, (16, 11, 15)) in expected
+
+
+def _directed_product_fixture():
+    start = [0, 1, 2, 3, 4, 5, 7, 7]
+    first = [1, 2, 0, 3, 4, 5, 7, 6]
+    second = [0, 1, 2, 4, 5, 3, 6, 7]
+    graph = GraphDefinition.permutation([list(range(len(start))), second, first, first], start)
+    return graph, [[1, 0, 2, 4, 5, 3, 7, 7], [2, 0, 1, 4, 5, 3, 7, 7]]
+
+
+@pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+def test_session_analytic_product_nearest_preserves_directed_labels(tmp_path, monkeypatch, direction):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_NEAREST, raising=False)
+    graph, targets = _directed_product_fixture()
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=targets, direction=direction)
+
+    assert result.status == "COMPLETE"
+    assert result.report["backend"] == "analytic_independent_permutation"
+    assert result.report["lineage_storage"] == "none"
+    assert result.report["d_min"] == result.report["completed_through_length"] == 3
+    assert _records(result) == {(1, (2, 2, 1)): 1}
+    assert _records(result) <= _oracle(graph, targets, 3)
+    assert not _oracle(graph, targets, 2)
+
+
+@pytest.mark.parametrize("backend,direction", [
+    ("analytic_independent_permutation", "forward"),
+    ("analytic_prime_translation", "bidirectional"),
+])
+def test_session_analytic_product_window_matches_labeled_oracle(tmp_path, monkeypatch, backend, direction):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_WINDOW
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected GPU probe")
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", unexpected)
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_WINDOW, raising=False)
+    if backend == "analytic_independent_permutation":
+        graph, (unreachable, farthest) = _directed_product_fixture()
+        # A nonidentity permutation of a constant block is also a loop label.
+        equal_swap = [0, 1, 2, 3, 4, 5, 7, 6]
+        graph = GraphDefinition.permutation([*graph.action["generators"], equal_swap], graph.start)
+    else:
+        start = list(range(6))
+        coupled = [1, 2, 0, 4, 5, 3]
+        directed = [1, 2, 0, 3, 4, 5]
+        graph = GraphDefinition.permutation([coupled, directed, directed], start)
+        unreachable = [1, 0, 2, 3, 4, 5]
+        farthest = start
+        for label in (0, 0, 1, 1):
+            farthest = graph.successor(farthest, label)
+    immediate = graph.successor(graph.start, 1)
+    targets = [unreachable, farthest, graph.start, immediate, farthest]
+    window = {"direction": direction, "goal_mode": "window", "extra_steps": 4, "max_lineage_bytes": 0}
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=targets, **window)
+        stopped = session.solve(graph, targets=targets, max_paths=2, **window)
+
+    expected = _oracle(graph, targets, 4)
+    assert result.status == "COMPLETE" and result.report["backend"] == backend
+    assert result.report["lineage_storage"] == "none"
+    assert result.report["d_min"] == 0 and result.report["completed_through_length"] == 4
+    assert _records(result) == expected
+    if backend == "analytic_prime_translation":
+        assert [row["length"] for row in result.report["counts"]] == [0, 1, 3, 4]
+    assert stopped.status == "INCOMPLETE" and stopped.report["stop_reason"] == "PATH_LIMIT"
+    assert stopped.report["completed_through_length"] == 0 and stopped.report["path_count"] == 2
+    assert _records(stopped) <= expected
+
+
+@pytest.mark.parametrize("goal_mode", ["nearest", "window"])
+def test_session_analytic_product_preflight_obeys_request_deadline(tmp_path, monkeypatch, goal_mode):
+    from multigpubfs import api, workload_geometry
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(api.BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_NEAREST, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_WINDOW, raising=False)
+    now = 10.0
+    monkeypatch.setattr(api.time, "perf_counter", lambda: now)
+    monkeypatch.setattr(path_search, "perf_counter", lambda: now)
+    project = workload_geometry._independent_permutation_components
+
+    def advance_clock(*args):
+        nonlocal now
+        projection = project(*args)
+        now += 2.0
+        return projection
+
+    monkeypatch.setattr(workload_geometry, "_independent_permutation_components", advance_clock)
+    graph, targets = _directed_product_fixture()
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        stopped = session.solve(graph, targets=targets, goal_mode=goal_mode, max_seconds=1.0)
+        unlimited = session.solve(graph, targets=targets, goal_mode=goal_mode, max_seconds=0)
+
+    assert stopped.status == "INCOMPLETE" and stopped.report["stop_reason"] == "TIME_LIMIT"
+    assert stopped.report["max_seconds"] == 1.0
+    assert stopped.report["completed_through_length"] is None
+    assert not list(stopped.iter_paths())
+    assert unlimited.status == "COMPLETE" and unlimited.report["max_seconds"] == 0
+    expected = {(1, (2, 2, 1)): 1} if goal_mode == "nearest" else _oracle(graph, targets, 3)
+    assert _records(unlimited) == expected
+
+
+def test_session_analytic_prime_translation_ranks_coupled_directed_cycles(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+    from multigpubfs.workload_geometry import IndependentPermutationLayers, PrimeTranslationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_NEAREST, raising=False)
+
+    prime = 5
+    start = [value for block in range(3) for value in ([10 + block] + [-block] * (prime - 1))]
+
+    def move(a, b, c):
+        return [block * prime + (position + shift) % prime
+                for block, shift in enumerate((a, b, c)) for position in range(prime)]
+
+    positive, negative, directed = move(1, 1, 0), move(-1, -1, 0), move(1, 0, 1)
+    moves = [move(0, 0, 0), positive, negative, directed, directed]
+    graph = GraphDefinition.permutation(moves, start)
+    assert IndependentPermutationLayers.compile(graph) is None
+    plan = PrimeTranslationLayers.compile(graph)
+    assert plan.domain == prime ** 2
+    exact_layers = graph.exact_layers(128)
+    assert plan.layer_sizes() == tuple(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert set(plan.iter_layer_states(depth)) == set(map(tuple, layer))
+    for rank in range(plan.domain):
+        assert plan.encode(plan.decode(rank)) == rank
+    assert PrimeTranslationLayers.compile(GraphDefinition.permutation(moves + [move(2, 1, 1)], start)) is None
+
+    word = (2,) + (3,) * (prime - 1)
+    target = start
+    for label in word:
+        target = graph.successor(target, label)
+    unreachable = start[1:prime] + start[:1] + start[prime:]
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        result = session.solve(graph, targets=[unreachable, target], direction="bidirectional")
+
+    assert traversal.bfs_completed and traversal.report["backend"] == "analytic_prime_translation"
+    assert traversal.report["rank_domain"] == prime ** 2
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert result.status == "COMPLETE" and result.report["backend"] == "analytic_prime_translation"
+    assert result.report["d_min"] == result.report["completed_through_length"] == len(word)
+    assert _records(result) == {(1, word): 1}
+
+
+def test_session_analytic_cyclic_translation_matches_composite_period_oracle(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers, PrimeTranslationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    start = ([0, 1, 1, 1, 1, 1] * 2 + [2, 3, 3, 3, 3, 3] + [4, 5, 5, 5, 5, 5])
+
+    def move(a, b, c):
+        return [offset + (position + shift) % width
+                for offset, width, shift in ((0, 12, a), (12, 6, b), (18, 6, c))
+                for position in range(width)]
+
+    # The (2, 3, 0) direction has full order six but no unit coordinate
+    # modulo six. Its third multiple is a separate original label.
+    moves = [move(6, 3, 0), move(2, 3, 0), move(1, 1, 1), move(1, 1, 1)]
+    graph = GraphDefinition.permutation(moves, start)
+    assert PrimeTranslationLayers.compile(graph) is None
+    plan = CyclicTranslationLayers.compile(graph)
+    assert plan.modulus == 6 and plan.domain == 36
+    for rank in range(plan.domain):
+        assert plan.encode(plan.decode(rank)) == rank
+    coupled = GraphDefinition.permutation([*moves, move(3, 4, 1)], start)
+    assert CyclicTranslationLayers.compile(coupled) is None
+
+    target = graph.successor(graph.successor(start, 0), 2)
+    unreachable = start[1:12] + start[:1] + start[12:]
+    targets = [unreachable, target]
+    exact_layers = graph.exact_layers(36)
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, goal_mode="window", direction="bidirectional",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and traversal.report["backend"] == "analytic_cyclic_translation"
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["backend"] == window.report["backend"] == "analytic_cyclic_translation"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert _records(nearest) == {(1, (0, 2)): 1}
+    assert _records(window) == _oracle(graph, targets, 3)
+    assert window.report["counts"] == [{"length": 2, "count": 4}]
+    assert window.report["completed_through_length"] == 3
+
+
+def test_session_analytic_cyclic_translation_lifts_unequal_periods(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    start = [-4, 8, -4, 8, -5, 15, 12, 31, 30, 44, -6, 3]
+
+    def move(shifts):
+        return [offset + (position + shift) % width
+                for (offset, width), shift in zip(((0, 4), (4, 2), (6, 3), (9, 3)), shifts)
+                for position in range(width)]
+
+    # Two directions each have order six. Their second and third multiples
+    # may mix zero phases with nonzero phases, and labels 1 and 4 agree only
+    # on this orbit because the first physical cycle has effective period two.
+    shifts = [(1, 0, 1, 1), (1, 1, 1, 2), (2, 0, 2, 2), (3, 1, 0, 0), (3, 1, 1, 2), (2, 0, 0, 0)]
+    moves = [move(steps) for steps in shifts]
+    graph = GraphDefinition.permutation(moves, start)
+    plan = CyclicTranslationLayers.compile(graph)
+    assert plan.modulus == 6 and plan.domain == 36
+    assert [len(rotations) for _, rotations in plan.cycles] == [2, 2, 3, 3]
+    assert all(plan.encode(plan.decode(rank)) == rank for rank in range(plan.domain))
+    coupled = GraphDefinition.permutation([*moves, move((2, 1, 2, 0))], start)
+    assert CyclicTranslationLayers.compile(coupled) is None
+    exact = graph.exact_layers(36)
+    target = graph.successor(graph.successor(start, 2), 1)
+    expected = _oracle(graph, [target], 3)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=[target])
+        window = session.solve(graph, targets=[target], goal_mode="window", direction="bidirectional", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_cyclic_translation"
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (0, (5, 2, 4)) in expected
+
+
+def test_session_analytic_cyclic_translation_recovers_order_from_partial_steps(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    start = [-4, 2, 1, 7, -3, 8] + [11, 3, 5, 7, -1, 9] * 2
+
+    def move(left, right):
+        return ([(position + left) % 6 for position in range(6)]
+                + [6 + (position + right) % 12 for position in range(12)])
+
+    # The active steps 2 and 3 generate all six phases together. No
+    # original label has order six on the first physical block or twelve
+    # on the second. Label 2 aliases label 0 on the reachable states.
+    moves = [move(2, 2), move(3, 3), move(2, 8), move(0, 6)]
+    graph = GraphDefinition.permutation(moves, start)
+    plan = CyclicTranslationLayers.compile(graph)
+    assert plan.modulus == plan.domain == 6
+    assert all(plan.encode(plan.decode(rank)) == rank for rank in range(plan.domain))
+    coupled = GraphDefinition.permutation([*moves, move(2, 0)], start)
+    assert CyclicTranslationLayers.compile(coupled) is None
+    exact = graph.exact_layers(6)
+    target = graph.successor(graph.successor(start, 0), 1)
+    unreachable = start[1:6] + start[:1] + start[6:]
+    targets = [unreachable, target]
+    expected = _oracle(graph, targets, 3)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_cyclic_translation"
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (1, (3, 2, 1)) in expected
+
+
+def test_session_analytic_cyclic_translation_factors_disjoint_supports(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers, IndependentPermutationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    start = list(range(16))
+
+    def move(*shifts):
+        return [offset + (position + shift) % width
+                for (offset, width), shift in zip(((0, 3), (3, 3), (6, 5), (11, 5)), shifts)
+                for position in range(width)]
+
+    left, right = move(1, 1, 0, 0), move(0, 0, 1, 1)
+    generators = [move(0, 0, 0, 0), left, left, right]
+    graph = GraphDefinition.permutation(generators, start)
+    assert IndependentPermutationLayers.compile(graph) is None
+    plan = CyclicTranslationLayers.compile(graph)
+    assert plan.modulus == plan.domain == 15
+    assert tuple(len(factor.distances) for factor in plan.factors) == (3, 5)
+    assert all(plan.encode(plan.decode(rank)) == rank for rank in range(plan.domain))
+
+    # A move touching both groups invalidates the independence proof. The
+    # merged group also fails the cyclic direction certificate in this case.
+    coupled = GraphDefinition.permutation([*generators, move(1, 0, 1, 0)], start)
+    assert CyclicTranslationLayers.compile(coupled) is None
+
+    target = graph.successor(graph.successor(start, 1), 3)
+    unreachable = start[1:3] + start[:1] + start[3:]
+    targets = [unreachable, target]
+    exact = graph.exact_layers(15)
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_cyclic_translation"
+    assert traversal.layer_sizes == list(map(len, exact)) == [1, 2, 3, 3, 3, 2, 1]
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert nearest.report["path_count"] == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (1, (2, 0, 3)) in expected
+    assert window.report["completed_through_length"] == 3
+
+
+def test_session_analytic_matrix_translation_matches_labeled_oracle(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    start = [0, 0, 2, 3, 4, 5, 1, 2, 1, 2]
+
+    def move(left=0, right=0, dependent=0):
+        # The last two rows take the same seed value. The action is singular
+        # on the full residue space, but bijective on the certified orbit.
+        return [1, 0, 0, left, 0,
+                0, 1, 0, left, 0,
+                0, 0, 1, right, 0,
+                dependent, 0, 0, 0, 1,
+                0, 0, 0, 0, 1], 6
+
+    generators = [move(), move(left=2), move(left=2), move(right=3)]
+    graph = GraphDefinition.matrix(5, 2, generators, start)
+    plan = CyclicTranslationLayers.compile(graph)
+    assert plan.domain == 6
+    assert tuple(len(factor.distances) for factor in plan.factors) == (3, 2)
+    assert all(plan.encode(plan.decode(rank)) == rank for rank in range(plan.domain))
+
+    # A seed-fixed row that reads a changing row cannot be treated as frozen.
+    changed = GraphDefinition.matrix(5, 2, [*generators, move(dependent=1)], start)
+    assert changed.successor(start, len(generators)) == start
+    assert CyclicTranslationLayers.compile(changed) is None
+
+    # Signed wrapping can change residues for modulus 3, while modulus 4
+    # divides 2**64 and permits coefficient reduction even with wrapping.
+    overflowing = GraphDefinition.matrix(1, 1, [([I64_MAX], 3)], [2])
+    assert overflowing.successor([2], 0) == [1]
+    assert CyclicTranslationLayers.compile(overflowing) is None
+    power_of_two = GraphDefinition.matrix(2, 1, [([I64_MAX - 2, I64_MAX, 0, I64_MAX - 2], 4)], [3, 3])
+    power_plan = CyclicTranslationLayers.compile(power_of_two)
+    assert [set(map(tuple, layer)) for layer in power_of_two.exact_layers(4)] == [
+        set(power_plan.iter_layer_states(depth)) for depth in range(4)
+    ]
+
+    target = graph.successor(graph.successor(start, 1), 3)
+    unreachable = [2, *start[1:]]
+    with pytest.raises(ValueError, match="STATE_OUTSIDE_CYCLIC_TRANSLATION_ORBIT"):
+        plan.encode(unreachable)
+    targets = [unreachable, target]
+    exact = graph.exact_layers(6)
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_matrix_translation"
+    assert traversal.layer_sizes == list(map(len, exact)) == [1, 2, 2, 1]
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (1, (2, 0, 3)) in expected
+    assert window.report["completed_through_length"] == 3
 
 
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])

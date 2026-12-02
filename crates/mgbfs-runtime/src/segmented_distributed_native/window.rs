@@ -447,7 +447,7 @@ impl SegmentedDistributedBfs {
                 };
                 return Ok(DistributedAdvance::Resource { fatal: code });
             }
-            let layer = self.prepare_layer_commit(0, &[], stop, boundary)?;
+            let layer = self.prepare_layer_commit(0, &[], stop, boundary, 0, 0)?;
             if layer.global == 0 {
                 return Ok(DistributedAdvance::Complete);
             }

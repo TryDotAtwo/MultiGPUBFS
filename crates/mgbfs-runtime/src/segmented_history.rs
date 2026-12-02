@@ -1,5 +1,7 @@
 //! Checked address and sizing contracts for an independently segmented history.
 //! This module alone is not a GPU BFS backend.
+pub mod disk;
+
 use std::ops::Range;
 
 /// A local row is 32 bits; its cardinality needs 64 bits to represent 2^32.

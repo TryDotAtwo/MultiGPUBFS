@@ -648,8 +648,12 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    # current free memory; keep legacy pilots on their common fixed workload.
    pilot_deadline=None
    if budget_deadline is not None:
-    pilot_deadline=min(budget_deadline,time.monotonic()+pilot_wall_seconds)
-    candidate_env['MGBFS_NATIVE_QUERY_SECONDS']=str(min(pilot_wall_seconds,float(env.get('MGBFS_NATIVE_QUERY_SECONDS','60'))))
+    remaining_arms=min(len(scheduled),pilot_limit or len(scheduled))-index
+    pilot_deadline=budget_deadline
+    if (pilot_wall_seconds or 0)>5:
+     pilot_deadline=now+(budget_deadline-now)/remaining_arms
+    arm_seconds=pilot_deadline-now
+    candidate_env['MGBFS_NATIVE_QUERY_SECONDS']=str(min(arm_seconds,float(env.get('MGBFS_NATIVE_QUERY_SECONDS','60'))))
    try:admission=_admit(graph,selected,capacity if segmented else common_capacity,shards,native,candidate_env,temporary)
    except ProfileBudgetExpired:
     timed_out_trials.append('pilot-'+str(index))

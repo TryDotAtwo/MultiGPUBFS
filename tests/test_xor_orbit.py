@@ -1,0 +1,110 @@
+from itertools import combinations
+from random import Random
+
+import pytest
+
+from multigpubfs import GraphDefinition
+
+
+def test_independent_xor_blocks_with_different_move_weights():
+    graph = swap_graph(4, (1, 2, 3, 4, 8))
+    orbit = graph.xor_orbit()
+    layers = graph.exact_layers(16)
+    assert orbit.has_analytic_distance
+    assert orbit.layer_sizes() == (1, 5, 7, 3)
+    for depth, layer in enumerate(layers):
+        assert set(orbit.iter_layer_states(depth)) == set(map(tuple, layer))
+        for state in layer:
+            destination = orbit.encode(state)
+            word = orbit.shortest_word(destination)
+            assert len(word) == depth
+            rank = 0
+            for generator in word:
+                rank = orbit.step(rank, generator)
+            assert rank == destination
+
+def swap_graph(width, masks, start=0):
+    moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(2 * width)] for mask in masks]
+    initial = [(i % 2) ^ ((start >> (i // 2)) & 1) for i in range(2 * width)]
+    return GraphDefinition.permutation(moves, initial)
+
+
+def test_affine_orbit_matches_explicit_bfs():
+    rng = Random(11)
+    for n in range(1, 7):
+        families = [[0], [1 << i for i in range(n)]]
+        families.extend(rng.sample(range(1 << n), rng.randrange(1, 1 << n)) for _ in range(15))
+        for masks in families:
+            graph = swap_graph(n, masks, rng.randrange(1 << n))
+            distances = {tuple(row): depth for depth, layer in enumerate(graph.exact_layers(1 << n))
+                         for row in layer}
+            orbit = graph.xor_orbit()
+            assert orbit.domain == len(distances)
+            assert graph.exact_layer_sizes(1 << n) == tuple(sum(d == i for d in distances.values())
+                                                              for i in range(max(distances.values()) + 1))
+            for rank in range(orbit.domain):
+                state = orbit.decode(rank)
+                assert state in distances and orbit.encode(state) == rank
+                for generator in range(len(masks)):
+                    assert orbit.decode(orbit.step(rank, generator)) == tuple(graph.successor(list(state), generator))
+            if orbit.maximum_weight is not None:
+                assert dict((state, distance) for distance, state in orbit.iter_ranked_states()) == distances
+
+
+def test_even_orbit_uses_half_the_rank_domain():
+    graph = swap_graph(12, [a ^ b for a, b in combinations((1 << i for i in range(12)), 2)])
+    orbit = graph.xor_orbit()
+    assert orbit.coordinates.domain == 4096
+    assert orbit.domain == 2048
+    with pytest.raises(ValueError, match="STATE_OUTSIDE_XOR_ORBIT"):
+        orbit.encode([1, 0] + [0, 1] * 11)
+
+
+def test_analytic_layers_and_original_generator_words():
+    moves = [mask for mask in range(1, 64) if mask.bit_count() <= 2]
+    graph = swap_graph(6, [0, *moves, moves[0]], start=9)
+    orbit = graph.xor_orbit()
+    assert orbit.maximum_weight == 2
+    assert graph.exact_layer_sizes(1) == tuple(map(len, graph.exact_layers(64)))
+    for depth, layer in enumerate(graph.exact_layers(64)):
+        for state in layer:
+            rank = orbit.encode(state)
+            word = orbit.shortest_word(rank)
+            assert len(word) == depth
+            current = graph.start
+            for move in word:
+                current = graph.successor(current, move)
+            assert current == state
+
+
+def test_non_swap_actions_fall_back():
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    assert graph.xor_orbit() is None
+    assert graph.exact_layer_sizes(3) == (1, 1, 1)
+    with pytest.raises(ValueError, match="ORACLE_CAPACITY"):
+        graph.exact_layer_sizes(2)
+
+
+def test_rank_pull_reconstructs_directed_layers_and_preserves_labels():
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 3, 4], [0, 1, 2, 4, 3], [1, 2, 0, 3, 4]], [-4, 2, 2, 0, 5],
+    )
+    xor_graph = swap_graph(5, [3, 6, 24, 0, 3])
+    for graph, coordinates in ((graph, PermutationCoordinates.compile(graph)), (xor_graph, xor_graph.xor_orbit())):
+        start = coordinates.encode(graph.start)
+        frontier, visited = {start}, {start}
+        layers = []
+        generators = range(len(graph.action["generators"]))
+        for rank in range(coordinates.domain):
+            state = coordinates.decode(rank)
+            for label in generators:
+                source = coordinates.decode(coordinates.predecessor(rank, label))
+                assert tuple(graph.successor(list(source), label)) == state
+        while frontier:
+            layers.append(sorted(coordinates.decode(rank) for rank in frontier))
+            frontier = {rank for rank in range(coordinates.domain) if rank not in visited
+                        and any(coordinates.predecessor(rank, label) in frontier for label in generators)}
+            visited.update(frontier)
+        assert layers == [sorted(map(tuple, layer)) for layer in graph.exact_layers(coordinates.domain)]

@@ -1,9 +1,11 @@
 """Validate and merge exact traversal results from local or external ranks."""
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+from shutil import disk_usage
 import struct
 import tempfile
 
@@ -68,7 +70,7 @@ def _verify_rank_manifest(path, rank):
         raise RuntimeError("STATE_ARCHIVE_RANK_MANIFEST_CONTENT")
 
 
-def read_rank_state_archive(rank_output, native_report):
+def read_rank_state_archive(rank_output, native_report, *, disk_budget=None):
     """Bind a native rank archive to the fixed manifest before exchanging receipts."""
     path = Path(rank_output).resolve() / _RANK_MANIFEST
     native = native_report.get("state_archive")
@@ -83,6 +85,14 @@ def read_rank_state_archive(rank_output, native_report):
         raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
     if rank["archive_status"] != native_report["status"]:
         raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_STATUS")
+    if disk_budget is not None:
+        from .host_memory import archive_finalization_reserve
+
+        budget = int(disk_budget)
+        observed = native_report.get("segment_memory", {}).get("state_archive_disk_budget_bytes")
+        used = rank["states"]["bytes"] + rank["layers"]["bytes"] + archive_finalization_reserve(rank["state_width"])
+        if type(observed) is not int or observed != budget or used > budget:
+            raise RuntimeError("STATE_ARCHIVE_RANK_DISK_BUDGET_MISMATCH")
     _verify_rank_manifest(path, rank)
     return rank
 
@@ -93,16 +103,138 @@ def _archive_prefix(report, archived_depth):
             or report.get("status") not in _STATUSES):
         raise RuntimeError("STATE_ARCHIVE_TRAVERSAL_SCOPE")
     end = len(sizes)
-    if report["status"] == "INCOMPLETE" and report.get("reason") == "STATE_ARCHIVE_LAYER":
+    failed_depth = report.get("state_archive_failed_depth")
+    if failed_depth is not None:
+        if (report["status"] != "INCOMPLETE" or report.get("reason") != "STATE_ARCHIVE_DISK_BUDGET"
+                or not _count(failed_depth) or failed_depth != end - 1):
+            raise RuntimeError("STATE_ARCHIVE_TRAVERSAL_PREFIX")
+        end = failed_depth
+    elif report["status"] == "INCOMPLETE" and report.get("reason") == "STATE_ARCHIVE_LAYER":
         end -= 1
     if archived_depth != (end - 1 if end else None):
         raise RuntimeError("STATE_ARCHIVE_TRAVERSAL_PREFIX")
     return sizes[:end]
 
 
-def write_state_archive(output, aggregate_report, rank_archives):
-    """Publish a compact global locator for already verified rank manifests."""
-    output = Path(output).resolve()
+def _agreed_archive_failed_depth(reports):
+    depth = reports[0].get("state_archive_failed_depth")
+    for report in reports:
+        other = report.get("state_archive_failed_depth")
+        if other != depth or (other is not None and not _count(other)):
+            raise RuntimeError("STATE_ARCHIVE_FAILED_DEPTH_RANK_MISMATCH")
+    return depth
+
+
+def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *, count_complete, sample_limit):
+    """Stream complete layers using the same index and locator as native ranks."""
+    from time import perf_counter
+
+    manifest_path = output / _RANK_MANIFEST
+    manifest_path.parent.mkdir()
+    codec = struct.Struct(f"<{graph.state_elements}q")
+    state_hash = hashlib.sha256()
+    index_hash = hashlib.sha256()
+    committed = rows = index_bytes = 0
+    disk_limited = False
+    # Leave room for both terminal samples and the archive/report metadata.
+    metadata_reserve = 1024 * 1024 + 48 * sample_limit * graph.state_elements
+    previous_small, current = [], []
+    def write_all(stream, data):
+        remaining = memoryview(data)
+        while remaining:
+            written = stream.write(remaining)
+            if not written:
+                raise OSError(errno.EIO, "STATE_ARCHIVE_SHORT_WRITE")
+            remaining = remaining[written:]
+
+    with (manifest_path.parent / _RANK_FILES["states"]).open("wb", buffering=0) as states, (
+        manifest_path.parent / _RANK_FILES["layers"]
+    ).open("wb", buffering=0) as index:
+        for depth, expected in enumerate(sizes):
+            if disk_usage(manifest_path.parent).free < expected * codec.size + metadata_reserve:
+                if depth == 0:
+                    raise OSError("STATE_ARCHIVE_DISK_BUDGET")
+                disk_limited = True
+                break
+            offset = rows * codec.size
+            layer_hash = hashlib.sha256()
+            pending_hash = state_hash.copy()
+            count = 0
+            sample = []
+            chunk = bytearray()
+            line = None
+
+            def flush_chunk():
+                if chunk:
+                    write_all(states, chunk)
+                    layer_hash.update(chunk)
+                    pending_hash.update(chunk)
+                    chunk.clear()
+
+            try:
+                for state in orbit.iter_layer_states(depth):
+                    if count == expected:
+                        raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
+                    if depth and deadline is not None and perf_counter() >= deadline:
+                        break
+                    block = codec.pack(*state)
+                    if count < sample_limit:
+                        sample.append(list(state))
+                    chunk.extend(block)
+                    if len(chunk) >= _CHUNK_BYTES:
+                        flush_chunk()
+                    count += 1
+                else:
+                    if count != expected:
+                        raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
+                    flush_chunk()
+                    entry = {"depth": depth, "rows": count, "byte_offset": offset,
+                             "bytes": count * codec.size, "sha256": layer_hash.hexdigest()}
+                    line = (_JSON_ENCODER.encode(entry) + "\n").encode("utf-8")
+                    write_all(index, line)
+            except OSError as error:
+                if depth == 0 or error.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                    raise
+                disk_limited = True
+            if disk_limited or line is None:
+                states.truncate(offset)
+                index.truncate(index_bytes)
+                break
+            index_hash.update(line)
+            index_bytes += len(line)
+            rows += count
+            committed += 1
+            previous_small = current if len(current) < sample_limit else []
+            current = sample
+            state_hash = pending_hash
+        for stream in (states, index):
+            stream.flush()
+            os.fsync(stream.fileno())
+    manifest = {
+        "schema": 1, "rank": 0, "world": 1,
+        "graph_digest": graph.digest(), "state_width": graph.state_elements,
+        "state_encoding": _STATE_ENCODING,
+        "archive_status": "COMPLETE" if count_complete and committed == len(sizes) else "INCOMPLETE",
+        "completed_through_depth": committed - 1, "rows": rows,
+        "states": {"file": _RANK_FILES["states"], "bytes": rows * codec.size,
+                   "sha256": state_hash.hexdigest()},
+        "layers": {"file": _RANK_FILES["layers"], "bytes": index_bytes,
+                   "sha256": index_hash.hexdigest()},
+    }
+    raw = _JSON_ENCODER.encode(manifest).encode("utf-8")
+    temporary = manifest_path.with_suffix(".tmp")
+    with temporary.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(manifest_path)
+    receipt = dict(manifest, manifest=_RANK_MANIFEST, path=str(manifest_path.resolve()),
+                   manifest_sha256=hashlib.sha256(raw).hexdigest())
+    return receipt, current, previous_small, disk_limited
+
+
+def validate_state_archive_prefix(aggregate_report, rank_archives):
+    """Check that rank manifests cover the traversal's committed prefix."""
     world = aggregate_report.get("world")
     if not _count(world) or not 1 <= world <= 128 or len(rank_archives) != world:
         raise RuntimeError("STATE_ARCHIVE_WORLD_MISMATCH")
@@ -110,7 +242,6 @@ def write_state_archive(output, aggregate_report, rank_archives):
         _validate_rank_archive(rank)
     first = rank_archives[0]
     fields = ("state_width", "state_encoding", "completed_through_depth", "archive_status")
-    ranks = []
     for rank, item in enumerate(rank_archives):
         if (item["rank"] != rank or item["world"] != world
                 or item["graph_digest"] != aggregate_report.get("graph_digest")
@@ -120,15 +251,28 @@ def write_state_archive(output, aggregate_report, rank_archives):
         location = Path(item["path"])
         if not location.is_absolute():
             raise RuntimeError("STATE_ARCHIVE_RANK_LOCATION")
-        relative = location.relative_to(output).as_posix() if location.is_relative_to(output) else str(location)
-        ranks.append(dict(item, path=relative))
     sizes = _archive_prefix(aggregate_report, first["completed_through_depth"])
     rows = sum(sizes)
-    if sum(item["rows"] for item in ranks) != rows:
+    if sum(item["rows"] for item in rank_archives) != rows:
         raise RuntimeError("STATE_ARCHIVE_TOTAL_ROW_COUNT")
+    return sizes
+
+
+def write_state_archive(output, aggregate_report, rank_archives):
+    """Publish a compact global locator for already verified rank manifests."""
+    output = Path(output).resolve()
+    sizes = validate_state_archive_prefix(aggregate_report, rank_archives)
+    world = aggregate_report["world"]
+    first = rank_archives[0]
+    fields = ("state_width", "state_encoding", "completed_through_depth", "archive_status")
+    ranks = []
+    for item in rank_archives:
+        location = Path(item["path"])
+        relative = location.relative_to(output).as_posix() if location.is_relative_to(output) else str(location)
+        ranks.append(dict(item, path=relative))
     manifest = {"schema": 1, "world": world, "graph_digest": first["graph_digest"],
                 **{field: first[field] for field in fields},
-                "layer_sizes": sizes, "rows": rows, "ranks": ranks}
+                "layer_sizes": sizes, "rows": sum(sizes), "ranks": ranks}
     digest = hashlib.sha256()
     stream = tempfile.NamedTemporaryFile(dir=output, prefix=f".{_ARCHIVE}.", delete=False)
     temporary = Path(stream.name)
@@ -297,6 +441,19 @@ def write_terminal_evidence(directory, text):
         temporary.replace(directory / "terminal_states.json")
 
 
+def archive_commit_timestamps(reports, layer_count):
+    """Build an aligned timestamp series only from complete rank observations."""
+    series = [report.get("archive_layer_committed_seconds") for report in reports]
+    if not series or any(not isinstance(row, list) or len(row) != layer_count for row in series):
+        return None
+    from math import isfinite
+
+    if any(any(type(value) not in (float, int) or value < 0 or not isfinite(value) for value in row)
+           or any(a > b for a, b in zip(row, row[1:])) for row in series):
+        return None
+    return [max(values) for values in zip(*series)]
+
+
 def merge_rank_traversal(reports, snapshots, config, *, error_prefix, segmented, bitmap,
                          sample_limit_field=False, require_admitted_cuts=False):
     devices = config["devices"]
@@ -314,6 +471,7 @@ def merge_rank_traversal(reports, snapshots, config, *, error_prefix, segmented,
         if (any(report[key] != first[key] for key in ("status", "reason", "layer_sizes"))
                 or len(report["layer_seconds"]) != len(seconds)):
             raise RuntimeError(f"{error_prefix}_LAYER_CONSENSUS_MISMATCH")
+    _agreed_archive_failed_depth(reports)
 
     current = [row for snapshot in snapshots for row in snapshot["current"]]
     previous = [row for snapshot in snapshots for row in snapshot["previous_small"]]
@@ -338,6 +496,11 @@ def merge_rank_traversal(reports, snapshots, config, *, error_prefix, segmented,
         setup_seconds=max(part["setup_seconds"] for part in reports),
         states_sha256=hashlib.sha256(json.dumps(states).encode()).hexdigest(),
     )
+    archive_times = archive_commit_timestamps(reports, len(first["layer_sizes"]))
+    if archive_times is None:
+        result.pop("archive_layer_committed_seconds", None)
+    else:
+        result["archive_layer_committed_seconds"] = archive_times
     if segmented:
         memory = [dict(part["segment_memory"], rank=i, device=devices[i])
                   for i, part in enumerate(reports)]

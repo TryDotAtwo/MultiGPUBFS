@@ -1286,7 +1286,7 @@ impl GenericDistributedMemoryPlan {
         }
         candidate(low)
     }
-    pub fn validate(&self, generators: u32) -> Result<()> {
+    pub(crate) fn with_generator_count(&self, generators: u32) -> Result<Self> {
         let mut expected = Self::with_storage_history_layout(
             self.elements,
             self.world,
@@ -1311,7 +1311,11 @@ impl GenericDistributedMemoryPlan {
                 self.driver_graph_reserve_bytes,
             )?;
         }
-        if *self != expected {
+        Ok(expected)
+    }
+
+    pub fn validate(&self, generators: u32) -> Result<()> {
+        if *self != self.with_generator_count(generators)? {
             return Err("GENERIC_DISTRIBUTED_PLAN_MUTATED".into());
         }
         Ok(())

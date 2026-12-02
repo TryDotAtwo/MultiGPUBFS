@@ -6,6 +6,36 @@ import pytest
 from multigpubfs import GraphDefinition, _topspin
 
 
+@pytest.mark.parametrize("preset,free_gib,override,flags,expected", [
+    ("balanced", 270, None, 16, 2),
+    ("balanced", 500, None, 16, 3),
+    ("maxmemory", 500, None, 16, 2),
+    ("maxmemory", 500, None, 0, 3),
+    ("balanced", 600, "4", 32, 4),
+    ("balanced", 1200, "8", 64, 8),
+    ("maxmemory", 270, None, 0, None),
+    ("balanced", 1200, "4", 0, None),
+])
+def test_dihedral_width_uses_live_abi_and_packed_memory(preset, free_gib, override, flags, expected):
+    request = dict(n=17, allocated_rank_domain=14_820_309_504_000, rotation_moves=(0, 1, 2),
+                   orbit_local_generators=2)
+    inventory = [{"free_bytes": free_gib << 30}] * 13
+    env = {} if override is None else {"MGBFS_DIHEDRAL_BITS": override}
+
+    def admit():
+        return _topspin.admit_frontier(None, None, env, tuple(range(13)), request, inventory,
+                                       v2_available=True, memory_preset=preset, dihedral_modes=flags)
+
+    if expected is None:
+        with pytest.raises(_topspin.FrontierUnavailable):
+            admit()
+        return
+    plan = admit()
+    assert plan["dihedral_bits"] == expected
+    assert plan["owner_ends"][-1] * 34 == request["allocated_rank_domain"]
+    assert max(plan["guarded_minimum_bytes_by_rank"]) <= inventory[0]["free_bytes"]
+
+
 def definition(n, k):
     labels = list(range(n))
     return GraphDefinition.permutation(
@@ -157,8 +187,7 @@ def test_general_rotation_certificate_requires_exact_supported_actions():
     change = list(range(n))
     change[1], change[4] = change[4], change[1]
     graph = GraphDefinition.permutation([change, jump, cycle, change], list(range(n)))
-    assert not _topspin.automatic_requests(graph, None, {})
-    request = _topspin.prepare(graph, None, {"topspin_frontier": "dense"})
+    request, = _topspin.automatic_requests(graph, None, {})
     assert (request["rotation_shifts"], request["rank_domain"], request["rotation_full_domain"]) == (
         2, 3_628_800, True,
     )
@@ -251,3 +280,52 @@ def test_native_v3_receives_and_returns_each_rank_metric(monkeypatch):
     result = _topspin._native_call(dict(request, library="cuda", devices=list(range(8))))
     assert result["allocated_bytes"] == list(range(10, 18))
     assert result["sampled_used_bytes"] == list(range(20, 28))
+
+def test_dense_orbit_preset_orders_storage_candidates():
+    request = {"mode": "dense", "rotation_moves": ((1, 2, 0),)}
+    assert list(_topspin.storage_candidates([request], "balanced", {})) == [
+        request, dict(request, orbit_storage_bits=2),
+    ]
+    assert list(_topspin.storage_candidates([request], "maxmemory", {})) == [
+        dict(request, orbit_storage_bits=2), request,
+    ]
+    assert list(_topspin.storage_candidates([request], "maxmemory", {"MGBFS_ORBIT_BITS": "4"})) == [request]
+
+def test_rotation_candidate_does_not_require_a_majority_of_local_generators():
+    n = 9
+    cycle = [*range(1, n), 0]
+    adjacent = list(range(n))
+    adjacent[0], adjacent[1] = adjacent[1], adjacent[0]
+    distant = list(range(n))
+    distant[0], distant[2] = distant[2], distant[0]
+    graph = GraphDefinition.permutation([distant, cycle, adjacent], list(range(n)), name="unseen")
+    request, = _topspin.automatic_requests(graph, None, {})
+    assert request["rotation_full_domain"]
+    assert request["rotation_shifts"] == 1
+    assert len(request["rotation_moves"]) == 3
+
+def test_coordinate_compiler_keeps_distinct_cycle_bases():
+    n = 7
+    cycle = [*range(1, n), 0]
+    jump = [*range(3, n), *range(3)]
+    adjacent = [1, 0, *range(2, n)]
+    graph = GraphDefinition.permutation([cycle, jump, adjacent], list(range(n)))
+    plans = _topspin.automatic_requests(graph, None, {}, explore_coordinates=True)
+    assert {plan["rotation_adjacent_moves"] for plan in plans} == {0, 1}
+    assert all(plan["rotation_full_domain"] for plan in plans)
+
+
+def test_product_coordinate_program_only_steps_affected_multisets():
+    from multigpubfs.memory_admission import bitmap_domain
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    moves = [[2, 1, 0, 3, 4], [0, 3, 2, 1, 4], [4, 1, 2, 3, 0]]
+    graph = GraphDefinition.permutation(moves, [9, -1, 9, 3, 6])
+    codec = PermutationCoordinates.compile(graph)
+    assert codec.domain == bitmap_domain(graph, position_orbits=True) == 6
+    for rank in range(codec.domain):
+        state = codec.decode(rank)
+        assert codec.encode(state) == rank
+        for generator, move in enumerate(moves):
+            expected = tuple(state[position] for position in move)
+            assert codec.decode(codec.step(rank, generator)) == expected

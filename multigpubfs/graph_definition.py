@@ -107,6 +107,21 @@ class GraphDefinition:
   for g in gs:
    if g['modulo'] and any(not 0<=x<g['modulo'] for x in self._data['start']):return False
   return True
+ def xor_orbit(self):
+  """Compile exact reachable swap coordinates, when the action permits."""
+  from .permutation_coordinates import XorOrbit
+  return XorOrbit.compile(self)
+ def exact_layer_sizes(self,maximum_states):
+  """Count layers analytically when certified; otherwise use the bounded oracle."""
+  if type(maximum_states) is not int or maximum_states<1:raise ValueError('ORACLE_CAPACITY')
+  plan=self.xor_orbit()
+  if plan is not None:return plan.count_layers(maximum_states)
+  from .workload_geometry import StarTranspositionLayers, transposition_geometry
+  geometry=transposition_geometry(self,include_layers=True)
+  if geometry is not None and 'layer_sizes' in geometry:return geometry['layer_sizes']
+  stars=StarTranspositionLayers.compile(self)
+  if stars is not None:return stars.layer_sizes()
+  return tuple(map(len,self.exact_layers(maximum_states)))
  def exact_layers(self,maximum_states):
   if type(maximum_states) is not int or maximum_states<1:raise ValueError('ORACLE_CAPACITY')
   seen={tuple(self.start)};frontier={tuple(self.start)};layers=[]

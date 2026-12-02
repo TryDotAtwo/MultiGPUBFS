@@ -169,8 +169,15 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
     assert status["status"] == "LIVE_ADMITTED_REGISTRY_PROFILE"
 
 
-def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_paths(tmp_path, monkeypatch, registry_case):
+@pytest.mark.parametrize("catalog_schema", [2, 3])
+def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_paths(
+        tmp_path, monkeypatch, registry_case, catalog_schema):
     case = registry_case
+    catalog = json.loads(case["catalog"].read_bytes())
+    catalog["schema"] = catalog_schema
+    data = json.dumps(catalog).encode("utf-8")
+    case["catalog"].write_bytes(data)
+    case["pin"] = hashlib.sha256(data).hexdigest()
     graph, devices, inventory = case["graph"], case["devices"], case["inventory"]
     topology_calls, inventory_calls, plans, native_runs = [], [], [], []
 
@@ -382,9 +389,21 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     assert policy["cross_backend_slowdown_status"] == ("UNVERIFIED" if drift or capacity_faster else bound)
 
 
-@pytest.mark.parametrize("metadata_timeout", [False, True])
-def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypatch, registry_case, metadata_timeout):
+@pytest.mark.parametrize("mode", ["rolling", "metadata-timeout", "full-history"])
+def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypatch, registry_case, mode):
     case = registry_case
+    metadata_timeout = mode == "metadata-timeout"
+    retained_history = mode == "full-history"
+    if retained_history:
+        case["profile"] = dict(case["profile"], banks=1, history_layers=1)
+        case["plan"] = dict(case["plan"], history_layers=1)
+        catalog = json.loads(case["catalog"].read_bytes())
+        catalog["entries"][0]["profiles"] = {
+            "balanced": case["profile"], "max_capacity": dict(case["profile"], bfs_seconds=3.0),
+        }
+        data = json.dumps(catalog).encode("utf-8")
+        case["catalog"].write_bytes(data)
+        case["pin"] = hashlib.sha256(data).hexdigest()
     messages = defaultdict(Future)
 
     class Store:
@@ -402,13 +421,15 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         Cluster(Placement(rank, device, 2, "127.0.0.1", 1, 2, 3, "profile-test"), Store(), tmp_path)
         for rank, device in enumerate(case["devices"])
     ]
-    capabilities = dict(case["capabilities"], segmented_network_agreement_v1=True)
+    capabilities = dict(case["capabilities"], segmented_network_agreement_v1=True,
+                        segmented_hash_history_retention_v1=retained_history)
     by_device = {row["device"]: row for row in case["inventory"]}
     plans, runs = [], {}
     native_admission = {
         "graph_digest": case["graph"].digest(), "inventory": case["inventory"],
         "devices": list(case["devices"]), "plan": dict(case["plan"], world=2),
-        "rank_plans": [dict(case["plan"], world=2, rank=rank) for rank in range(2)],
+        "rank_plans": [dict(case["plan"], world=2, rank=rank, capacity=measured["capacity"])
+                       for rank, measured in enumerate(case["profile"]["rank_geometry"])],
         "owner_cuts": case["cuts"], "additional_reserve_bytes": case["reserve"],
     }
 
@@ -463,6 +484,9 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         assert (run["autotune"], run["shards"], run["_batch"], run["segment_strategy"]) == (False, 3, 2, "batch")
         assert run["_native_env"]["MGBFS_SEGMENT_OWNER_LANES"] == plans[0]["MGBFS_SEGMENT_OWNER_LANES"] == "2"
         assert run["_external_admission"] == {"plan": native_admission, "artifacts": {"native": "bin", "cuda": "so"}}
+        if retained_history:
+            assert report["cluster_profile_registry"]["hash_history_retention"] == "full"
+            assert run["_native_env"]["MGBFS_SEGMENT_FULL_HISTORY"] == plans[0]["MGBFS_SEGMENT_FULL_HISTORY"] == "1"
 
 
 def test_external_rank_uses_prepared_admission_for_the_native_command(tmp_path, monkeypatch, registry_case):
@@ -581,6 +605,65 @@ def test_registry_capacity_compares_against_fastest_live_recipe(
         assert recipe is None and status["status"] == "NO_COMPATIBLE_PROFILE"
 
 
+@pytest.mark.parametrize("mode", ["full", "directed", "old-abi", "pressure", "shrunk",
+                                  "scoped", "archive", "explicit-rolling"])
+def test_registry_replays_one_bank_hash_only_on_comparable_full_history(
+    monkeypatch, registry_case, mode,
+):
+    case = registry_case
+    graph = (GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+             if mode == "directed" else case["graph"])
+    catalog = json.loads(case["catalog"].read_text(encoding="utf-8"))
+    entry = catalog["entries"][0]
+    entry["graph_digest"] = graph.digest()
+    old = case["profile"]
+    full = dict(old, bfs_seconds=1.0, banks=1, history_layers=1, peak_resident_rows_by_rank=[2, 1])
+    if mode == "pressure":
+        full["rank_geometry"] = [dict(rank, free_bytes_at_admission=12 << 30)
+                                 for rank in full["rank_geometry"]]
+    if mode == "scoped":
+        full["rank_geometry"] = [dict(rank, capacity_limit_per_rank=2) for rank in full["rank_geometry"]]
+    entry["profiles"] = {"balanced": full, "max_capacity": old}
+    capabilities = dict(case["capabilities"], segmented_hash_history_retention_v1=mode != "old-abi")
+    calls = []
+
+    def graph_plan(command, *, env, **_):
+        explicit = env.get("MGBFS_SEGMENT_FULL_HISTORY")
+        calls.append(explicit)
+        plan = dict(case["plan"], history_layers=1 if explicit == "1" or mode == "directed" else 3)
+        capacities = [1, 2] if mode == "shrunk" and explicit == "1" else [2, 2]
+        admitted = {"plan": plan, "rank_plans": [dict(plan, capacity=rows) for rows in capacities],
+                    "inventory": case["inventory"], "owner_cuts": case["cuts"]}
+        return CompletedProcess(command, 0, stdout=json.dumps(admitted))
+
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "query", graph_plan)
+    recipe, status = profile_selection.select_registry_recipe(
+        {"source": str(case["catalog"]), "sha256": None}, graph, "balanced", "fake-native",
+        {"MGBFS_SEGMENT_FULL_HISTORY": "0"} if mode == "explicit-rolling" else {},
+        capabilities, time.monotonic() + 5, catalog=catalog, save_all_states=mode == "archive",
+        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        inventory=lambda: case["inventory"], packet_address=None,
+    )
+    assert recipe.evidence == (full if mode in ("full", "directed") else old)
+    expected_calls = {"full": ["1"], "shrunk": ["1", None], "explicit-rolling": ["0"]}
+    assert calls == expected_calls.get(mode, [None])
+    if mode != "full":
+        assert "hash_history_retention" not in status
+        return
+    assert recipe.settings["MGBFS_SEGMENT_FULL_HISTORY"] == "1"
+    assert status["hash_history_retention"] == "full"
+    assert profile_selection.registry_launch_admission(recipe.admission, recipe) == recipe.admission
+    live = dict(recipe.admission)
+    live["rank_plans"] = [dict(live["rank_plans"][0], capacity=1), live["rank_plans"][1]]
+    with pytest.raises(profile_selection.RegistryAdmissionRefused, match="RETAINED_HISTORY_CAPACITY"):
+        profile_selection.registry_launch_admission(live, recipe)
+    measured = _native_receipt(dict(case, profile=full, plan=recipe.admission["plan"]))
+    assert profile_selection.registry_run_receipt(status, full, measured)["runtime_geometry"] == "MATCHED"
+    measured["segment_memory_by_rank"][-1]["banks"] = 3
+    assert profile_selection.registry_run_receipt(status, full, measured)["runtime_geometry"] == "UNVERIFIED"
+
+
 @pytest.mark.parametrize("catalog_source", ["local", "offline-cache", "remote"])
 def test_stalled_catalog_returns_to_startup_fallback(tmp_path, monkeypatch, registry_case, catalog_source):
     remote = "https://github.com/test/profiles/releases/download/v1/catalog.json"
@@ -642,3 +725,23 @@ def test_registry_hash_replay_respects_live_lookup_bound(monkeypatch, registry_c
         else:
             assert recipe.memory.strategy == "batch"
             assert recipe.settings["MGBFS_SEGMENT_HASH_SERIES"] == "1"
+
+
+@pytest.mark.parametrize("env", [
+    {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0", "MGBFS_SEGMENT_HASH_HOST_BYTES": str(128 << 20)},
+    {"MGBFS_BITMAP_FRONTIER": "dense"},
+    {"MGBFS_DENSE_PRODUCT_RANK": "1"},
+    {"MGBFS_DENSE_ADJACENT_RANK": "1"},
+])
+def test_registry_does_not_replay_with_unrecorded_worker_overrides(monkeypatch, registry_case, env):
+    case = registry_case
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "query", lambda *_, **__: pytest.fail("must refuse before admission"))
+    recipe, _ = profile_selection.select_registry_recipe(
+        {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
+        env, case["capabilities"], time.monotonic() + 5,
+        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        inventory=lambda: case["inventory"], packet_address=None,
+        catalog=json.loads(case["catalog"].read_bytes()),
+    )
+    assert recipe is None

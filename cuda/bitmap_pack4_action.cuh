@@ -8,6 +8,15 @@
 #include <cstdio>
 #endif
 
+template<class A> struct BitmapSuffixAccessor {
+    const A& source;
+    uint32_t elements, suffix;
+
+    __device__ __forceinline__ int64_t value(uint32_t row, uint32_t element) const {
+        return source.value(row, mgbfs_suffix_coordinate(element, elements, suffix));
+    }
+};
+
 // Experimental accessor only: the caller must validate before ranking.
 // Error is thread-owned (not a shared error accumulator). Packed storage,
 // descriptor, generators and input pointers must remain immutable for the
@@ -148,8 +157,14 @@ struct BitmapPack4Action {
             *out = rank;
             return true;
         }
-        if constexpr (Reorder) return false;
-        const bool ranked = valid(child, nullptr) && bitmap_rank(domain, *this, child, out);
+        if (!valid(child, nullptr)) return reject("checked_pack4_action", 0, elements, elements, 0);
+        bool ranked;
+        if constexpr (Reorder) {
+            const BitmapSuffixAccessor<BitmapPack4Action> access{*this, elements, suffix};
+            ranked = suffix <= elements && bitmap_rank_component(domain, access, child, out);
+        } else {
+            ranked = bitmap_rank(domain, *this, child, out);
+        }
 #ifdef MGBFS_PACK4_FAULT_DIAGNOSTICS
         if (!ranked) return reject("checked_multiset_rank", parents[child / generators], elements, elements, 0);
 #endif

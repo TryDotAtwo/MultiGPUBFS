@@ -1,0 +1,706 @@
+"""Exact finite coordinate programs for permutation actions."""
+
+from collections import Counter
+from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
+from itertools import combinations
+from math import comb
+
+
+def position_components(elements, generators):
+    parent = list(range(elements))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for move in generators:
+        for target, source in enumerate(move):
+            parent[root(target)] = root(source)
+    components = {}
+    for position in range(elements):
+        components.setdefault(root(position), []).append(position)
+    return tuple(tuple(group) for group in components.values())
+
+
+def multiset_domain(counts):
+    used = 0
+    ways = 1
+    for count in counts:
+        ways *= comb(used + count, count)
+        used += count
+    return ways
+
+
+def _inverse_sources(sources):
+    inverse = [0] * len(sources)
+    for target, source in enumerate(sources):
+        inverse[source] = target
+    return tuple(inverse)
+
+
+@dataclass(frozen=True)
+class StarTranspositionPaths:
+    """Exact distances on disjoint stars with distinct tokens within each star."""
+
+    start: tuple
+    stars: tuple
+    moves: tuple
+
+    @classmethod
+    def compile(cls, graph, check):
+        if graph.action["kind"] != "permutation" or graph.state_elements * graph.generator_count > 262_144:
+            return None
+        start = tuple(graph.start)
+        neighbors = [{} for _ in start]
+        edges = []
+        for label, move in enumerate(graph.action["generators"]):
+            check()
+            changed = [position for position, source in enumerate(move) if position != source]
+            if changed and len(changed) != 2:
+                return None
+            edges.append(tuple(changed) if changed else None)
+            if changed:
+                a, b = changed
+                neighbors[a].setdefault(b, label)
+                neighbors[b].setdefault(a, label)
+
+        stars = []
+        pivots = {}
+        for position in range(len(start)):
+            check()
+            if position in pivots:
+                continue
+            component = [position]
+            seen = {position}
+            for node in component:
+                for other in neighbors[node]:
+                    if other not in seen:
+                        seen.add(other)
+                        component.append(other)
+            pivot = max(component, key=lambda node: (len(neighbors[node]), -node))
+            labels = neighbors[pivot]
+            if (len(labels) != len(component) - 1
+                    or any(len(neighbors[spoke]) != 1 for spoke in labels)
+                    or len({start[node] for node in component}) != len(component)):
+                return None
+            stars.append((pivot, labels))
+            pivots.update(dict.fromkeys(component, pivot))
+        if not any(len(labels) >= 3 for _, labels in stars):
+            return None  # The path certificate already handles this graph.
+
+        moves = []
+        for edge in edges:
+            if edge is None:
+                moves.append(None)
+                continue
+            left, right = edge
+            moves.append((left, right) if pivots[left] == left else (right, left))
+        return cls(start, tuple(stars), tuple(moves))
+
+    def project(self, target, check):
+        """Map each token's current position to its destination in this target."""
+        relative = [0] * len(self.start)
+        for pivot, labels in self.stars:
+            check()
+            positions = (pivot, *labels)
+            destinations = {target[position]: position for position in positions}
+            for position in positions:
+                destination = destinations.get(self.start[position])
+                if destination is None:
+                    return None
+                relative[position] = destination
+        return relative
+
+    def distance(self, relative, check):
+        seen = bytearray(len(relative))
+        distance = 0
+        for pivot, labels in self.stars:
+            for position in (pivot, *labels):
+                check()
+                if seen[position]:
+                    continue
+                current, size = position, 0
+                while not seen[current]:
+                    seen[current] = 1
+                    size += 1
+                    current = relative[current]
+                if size > 1:
+                    distance += size - 1 if position == pivot else size + 1
+        return distance
+
+    def shortest_word(self, relative, check):
+        for pivot, labels in self.stars:
+            for spoke, label in labels.items():
+                check()
+                if relative[pivot] == pivot and relative[spoke] != spoke:
+                    relative[pivot], relative[spoke] = relative[spoke], relative[pivot]
+                    yield label
+                while relative[pivot] != pivot:
+                    check()
+                    destination = relative[pivot]
+                    relative[pivot], relative[destination] = relative[destination], destination
+                    yield labels[destination]
+
+    @staticmethod
+    def swap_delta(relative, pivot, spoke):
+        # A pivot swap merges two cycles or splits the pivot cycle. Its
+        # cost decreases on merging a nontrivial outer cycle or splitting
+        # off a singleton, and increases in the other two cases.
+        current = relative[pivot]
+        if current == spoke:
+            return -1
+        if relative[spoke] == spoke:
+            return 1
+        while current != pivot and current != spoke:
+            current = relative[current]
+        return 1 if current == spoke else -1
+
+
+@dataclass(frozen=True)
+class _Component:
+    positions: tuple
+    symbols: tuple
+    counts: tuple
+    radix: int
+    weight: int
+
+    def encode(self, values):
+        frequencies = dict(zip(self.symbols, self.counts))
+        ways = self.radix
+        rank = 0
+        for left, value in zip(range(len(self.positions), 0, -1), values, strict=True):
+            if frequencies.get(value, 0) == 0:
+                raise ValueError("STATE_OUTSIDE_COORDINATE_DOMAIN")
+            rank += sum(ways * frequencies[symbol] // left for symbol in self.symbols if symbol < value)
+            ways = ways * frequencies[value] // left
+            frequencies[value] -= 1
+        return rank
+
+    def decode(self, rank):
+        frequencies = list(self.counts)
+        ways = self.radix
+        output = []
+        for left in range(len(self.positions), 0, -1):
+            for index, count in enumerate(frequencies):
+                branch = ways * count // left
+                if rank < branch:
+                    output.append(self.symbols[index])
+                    frequencies[index] -= 1
+                    ways = branch
+                    break
+                rank -= branch
+        return output
+
+
+@dataclass(frozen=True)
+class PermutationCoordinates:
+    """A bijection on the independent component multisets, with exact steps."""
+
+    elements: int
+    domain: int
+    components: tuple[_Component, ...]
+    moves: tuple
+    inverse_moves: tuple
+
+    @classmethod
+    def compile(cls, graph):
+        action = graph.action
+        if action["kind"] != "permutation":
+            raise ValueError("PERMUTATION_COORDINATES_REQUIRED")
+        generators = action["generators"]
+        blocks = position_components(graph.state_elements, generators)
+        descriptors = [tuple(sorted(Counter(graph.start[i] for i in block).items())) for block in blocks]
+        domains = [multiset_domain(count for _, count in desc) for desc in descriptors]
+        weight = 1
+        reversed_components = []
+        for block, desc, radix in zip(reversed(blocks), reversed(descriptors), reversed(domains)):
+            symbols, counts = zip(*desc)
+            reversed_components.append(_Component(block, symbols, counts, radix, weight))
+            weight *= radix
+        components = tuple(reversed(reversed_components))
+        local_indices = tuple({position: index for index, position in enumerate(block)} for block in blocks)
+        compiled_moves = tuple(
+            tuple((component, tuple(local[move[position]] for position in component.positions))
+                  for component, local in zip(components, local_indices)
+                  if any(move[position] != position for position in component.positions))
+            for move in generators
+        )
+        inverse_moves = tuple(
+            tuple((component, _inverse_sources(sources)) for component, sources in move)
+            for move in compiled_moves
+        )
+        return cls(graph.state_elements, weight, components, compiled_moves, inverse_moves)
+
+    def rank_transition_words(self, limit=8192):
+        """Count native program words without materializing any digit tables."""
+        words = len(self.moves) + 1
+        tables = set()
+        for move in self.moves:
+            for component, sources in move:
+                if component.radix == 1:
+                    continue
+                words += 3
+                key = (component.counts, sources)
+                if key not in tables:
+                    tables.add(key)
+                    words += component.radix
+                if words > limit:
+                    return None
+        return words if words <= limit else None
+
+    def encode(self, state):
+        if len(state) != self.elements:
+            raise ValueError("STATE_OUTSIDE_COORDINATE_DOMAIN")
+        return sum(component.encode(state[i] for i in component.positions) * component.weight
+                   for component in self.components)
+
+    def _check_rank(self, rank):
+        if not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_COORDINATE_DOMAIN")
+
+    def decode(self, rank):
+        self._check_rank(rank)
+        state = [None] * self.elements
+        for component in self.components:
+            values = component.decode(rank // component.weight % component.radix)
+            for position, value in zip(component.positions, values):
+                state[position] = value
+        return tuple(state)
+
+    def step(self, rank, generator_id):
+        return self._apply(rank, generator_id, self.moves)
+
+    def predecessor(self, rank, generator_id):
+        """Find the source of the original labeled edge ending at rank."""
+        return self._apply(rank, generator_id, self.inverse_moves)
+
+    def _apply(self, rank, generator_id, program):
+        self._check_rank(rank)
+        if not 0 <= generator_id < len(program):
+            raise ValueError("UNKNOWN_GENERATOR")
+        target = rank
+        for component, sources in program[generator_id]:
+            old = rank // component.weight % component.radix
+            values = component.decode(old)
+            new = component.encode(values[i] for i in sources)
+            target += (new - old) * component.weight
+        return target
+
+@dataclass(frozen=True)
+class _XorPairBlock:
+    parts: tuple[tuple[int, ...], ...]
+    part_masks: tuple[int, ...]
+    axes: int
+    anchor: int | None
+    sizes: tuple[int, ...]
+
+    def distance(self, ambient):
+        counts = [(ambient & mask).bit_count() for mask in self.part_masks]
+        total = sum(counts)
+        if self.anchor is not None and total % 2:
+            counts[self.anchor] += 1
+            total += 1
+        return max(total // 2, max(counts))
+
+    def word_masks(self, ambient):
+        use_anchor = self.anchor is not None and (ambient & self.axes).bit_count() % 2
+        chosen = [[node for node in part if (node & ambient) or (node == 0 and use_anchor)]
+                  for part in self.parts]
+        active = [(-len(part), i) for i, part in enumerate(chosen) if part]
+        heapify(active)
+        # Pair the largest two parts. If none is a majority, this preserves
+        # that condition on the remainder. Otherwise only the excess of the
+        # majority survives, and pairs there cost two original edges.
+        while len(active) >= 2:
+            _, left = heappop(active)
+            _, right = heappop(active)
+            yield chosen[left].pop() ^ chosen[right].pop()
+            for part in (left, right):
+                if chosen[part]:
+                    heappush(active, (-len(chosen[part]), part))
+        if active:
+            _, part = active[0]
+            relay_part = 1 if part == 0 else 0
+            relay = self.parts[relay_part][0]
+            while chosen[part]:
+                yield chosen[part].pop() ^ relay
+                yield chosen[part].pop() ^ relay
+
+    def iter_masks(self, depth):
+        caps = [min(len(part), depth) for part in self.parts]
+        suffix_capacity = [0] * (len(caps) + 1)
+        suffix_reaches_max = [False] * (len(caps) + 1)
+        for i in range(len(caps) - 1, -1, -1):
+            suffix_capacity[i] = caps[i] + suffix_capacity[i + 1]
+            suffix_reaches_max[i] = caps[i] == depth or suffix_reaches_max[i + 1]
+
+        def choose(index, left, needs_max, mask):
+            if index == len(caps):
+                yield mask
+                return
+            minimum = max(0, left - suffix_capacity[index + 1])
+            for count in range(minimum, min(left, caps[index]) + 1):
+                remaining = left - count
+                still_needs_max = needs_max and count < depth
+                if still_needs_max and (remaining < depth or not suffix_reaches_max[index + 1]):
+                    continue
+                for subset in combinations(self.parts[index], count):
+                    yield from choose(index + 1, remaining, still_needs_max, mask | sum(subset))
+
+        # The distance is max(total/2, max(part_count)). Enumerate only
+        # even totals whose cap and saturation can realize this depth.
+        for total in range(0, min(2 * depth, suffix_capacity[0]) + 1, 2):
+            needs_max = total < 2 * depth
+            if not needs_max or (total >= depth and suffix_reaches_max[0]):
+                yield from choose(0, total, needs_max, 0)
+
+
+def _multipartite_pair_blocks(masks, dimensions):
+    nonzero = set(masks) - {0}
+    if not nonzero or any(mask.bit_count() > 2 for mask in nonzero):
+        return ()
+    neighbors = {}
+    anchors = set()
+    for mask in nonzero:
+        left = mask & -mask
+        right = mask ^ left
+        adjacent = neighbors.setdefault(left, set())
+        if right == 0:
+            anchors.add(left)
+        else:
+            adjacent.add(right)
+            neighbors.setdefault(right, set()).add(left)
+    # Bounds analysis and the depth of the per-block enumeration stack.
+    if len(neighbors) > 128:
+        return ()
+    unseen = set(neighbors)
+    blocks = []
+    work = 250_000
+    while unseen:
+        first = min(unseen)
+        component = [first]
+        unseen.remove(first)
+        for vertex in component:
+            found = neighbors[vertex] & unseen
+            unseen.difference_update(found)
+            component.extend(found)
+        units = anchors.intersection(component)
+        adjacent = {vertex: neighbors[vertex] | ({0} if vertex in units else set())
+                    for vertex in component}
+        if units:
+            adjacent[0] = units
+        every = set(adjacent)
+        unplaced = every.copy()
+        parts = []
+        while unplaced:
+            part = every - adjacent[min(unplaced)]
+            other = every - part
+            if not part <= unplaced or any(adjacent[vertex] != other for vertex in part):
+                return ()
+            parts.append(tuple(sorted(part)))
+            unplaced.difference_update(part)
+        if len(parts) < 2:
+            return ()
+
+        counts = {(0, 0): 1}
+        for part in parts:
+            work -= len(counts) * (len(part) + 1)
+            if work < 0:
+                return ()
+            choices = [comb(len(part), n) for n in range(len(part) + 1)]
+            following = Counter()
+            for (total, maximum), ways in counts.items():
+                for weight, variants in enumerate(choices):
+                    following[total + weight, max(maximum, weight)] += ways * variants
+            counts = following
+        diameter = max(len(every) // 2, max(map(len, parts)))
+        sizes = [0] * (diameter + 1)
+        for (total, maximum), ways in counts.items():
+            if total % 2 == 0:
+                sizes[max(total // 2, maximum)] += ways
+        part_masks = tuple(map(sum, parts))
+        anchor = 0 if units else None  # The least vertex, 0, makes this the first part.
+        blocks.append(_XorPairBlock(tuple(parts), part_masks, sum(part_masks), anchor, tuple(sizes)))
+    if sum(sum(map(len, block.parts)) - 1 for block in blocks) != dimensions:
+        return ()
+    return tuple(blocks)
+
+
+def _xor_layer_masks(depth, diameters, local_masks):
+    suffix = [0] * (len(diameters) + 1)
+    for i in range(len(diameters) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + diameters[i]
+
+    def choices(index, remaining, prefix):
+        lower = max(0, remaining - suffix[index + 1])
+        for distance in range(lower, min(remaining, diameters[index]) + 1):
+            for mask in local_masks(index, distance):
+                yield remaining - distance, prefix | mask
+
+    if not 0 <= depth <= suffix[0]:
+        return
+    if not diameters:
+        yield 0
+        return
+    stack = [choices(0, depth, 0)]
+    while stack:
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+        elif len(stack) == len(diameters):
+            yield entry[1]
+        else:
+            stack.append(choices(len(stack), *entry))
+
+
+@dataclass(frozen=True)
+class XorOrbit:
+    """Exact coordinates of the reachable affine orbit of swap-only actions."""
+
+    coordinates: PermutationCoordinates
+    origin: int
+    basis: tuple
+    masks: tuple
+    maximum_weight: int | None
+    elimination: tuple
+    distance_blocks: tuple = ()
+    pair_blocks: tuple[_XorPairBlock, ...] = ()
+
+    @classmethod
+    def compile(cls, graph):
+        if graph.action["kind"] != "permutation":
+            return None
+        coordinates = PermutationCoordinates.compile(graph)
+        if any(len(c.positions) != 2 for c in coordinates.components if c.radix != 1):
+            return None
+        original_masks = tuple(sum(c.weight for c, _ in move if c.radix == 2)
+                               for move in coordinates.moves)
+        # Retain actual generators as basis vectors so independent moves
+        # become single-bit moves even if elimination changes their rows.
+        rows = {}
+        basis = []
+        for mask in original_masks:
+            remainder, coefficients = mask, 0
+            for pivot, (row, combination) in sorted(rows.items(), reverse=True):
+                if remainder & (1 << pivot):
+                    remainder ^= row
+                    coefficients ^= combination
+            if remainder:
+                rows[remainder.bit_length() - 1] = (remainder, coefficients ^ (1 << len(basis)))
+                basis.append(mask)
+
+        dimensions = len(basis)
+        elimination = tuple((1 << pivot, row, combination)
+                            for pivot, (row, combination) in sorted(rows.items(), reverse=True))
+
+        def complete_weights(masks):
+            nonzero = set(masks) - {0}
+            weight = max((m.bit_count() for m in nonzero), default=0)
+            return weight if sum(comb(dimensions, w) for w in range(1, weight + 1)) == len(nonzero) else None
+
+        # Prefer original axes if they certify a closed-form distance.
+        if dimensions == coordinates.domain.bit_length() - 1:
+            maximum_weight = complete_weights(original_masks)
+            if maximum_weight is not None:
+                return cls(coordinates, coordinates.encode(graph.start), tuple(1 << i for i in range(dimensions)),
+                           original_masks, maximum_weight, ())
+        masks = tuple(cls._reduce(mask, elimination) for mask in original_masks)
+        candidates = [(tuple(basis), masks, elimination)]
+        if dimensions == coordinates.domain.bit_length() - 1:
+            candidates.insert(0, (tuple(1 << i for i in range(dimensions)), original_masks, ()))
+        for candidate_basis, candidate_masks, candidate_elimination in candidates:
+            blocks = cls._distance_blocks(dimensions, candidate_masks)
+            if blocks:
+                return cls(coordinates, coordinates.encode(graph.start), candidate_basis, candidate_masks,
+                           complete_weights(candidate_masks), candidate_elimination, blocks)
+        pair_blocks = _multipartite_pair_blocks(original_masks, dimensions)
+        return cls(coordinates, coordinates.encode(graph.start), tuple(basis), masks, None, elimination,
+                   pair_blocks=pair_blocks)
+
+    @staticmethod
+    def _distance_blocks(dimensions, masks):
+        # Supports in distinct components never share a move. Within a
+        # component certify that every mask of weight 1 through k exists.
+        groups = [1 << bit for bit in range(dimensions)]
+        nonzero = set(masks) - {0}
+        for mask in nonzero:
+            touched = [group for group in groups if group & mask]
+            if len(touched) > 1:
+                groups = [group for group in groups if not group & mask] + [sum(touched)]
+        blocks = []
+        for group in sorted(groups):
+            moves = [mask for mask in nonzero if mask & group]
+            maximum = max((mask.bit_count() for mask in moves), default=0)
+            width = group.bit_count()
+            if not maximum or len(moves) != sum(comb(width, w) for w in range(1, maximum + 1)):
+                return ()
+            blocks.append((group, maximum))
+        return tuple(blocks)
+
+    @property
+    def has_analytic_distance(self):
+        return self.maximum_weight is not None or bool(self.distance_blocks or self.pair_blocks)
+
+    def _blocks(self):
+        if not self.has_analytic_distance:
+            raise ValueError("XOR_DISTANCE_FORMULA_UNAVAILABLE")
+        return self.distance_blocks or (((self.domain - 1, self.maximum_weight),) if self.maximum_weight else ())
+
+    @staticmethod
+    def _reduce(mask, elimination):
+        if not elimination:
+            return mask
+        rank = 0
+        for pivot, row, combination in elimination:
+            if mask & pivot:
+                mask ^= row
+                rank ^= combination
+        if mask:
+            raise ValueError("STATE_OUTSIDE_XOR_ORBIT")
+        return rank
+
+    def encode(self, state):
+        difference = self.coordinates.encode(state) ^ self.origin
+        rank = self._reduce(difference, self.elimination)
+        if rank >= self.domain:
+            raise ValueError("STATE_OUTSIDE_XOR_ORBIT")
+        return rank
+
+    def step(self, rank, generator_id):
+        if not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_XOR_ORBIT")
+        if not 0 <= generator_id < len(self.masks):
+            raise ValueError("UNKNOWN_GENERATOR")
+        return rank ^ self.masks[generator_id]
+
+    predecessor = step
+
+    @property
+    def domain(self):
+        return 1 << len(self.basis)
+
+    def _ambient_mask(self, rank):
+        mask = 0
+        while rank:
+            low = rank & -rank
+            mask ^= self.basis[low.bit_length() - 1]
+            rank ^= low
+        return mask
+
+    def decode(self, rank):
+        if not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_XOR_ORBIT")
+        return self.coordinates.decode(self.origin ^ self._ambient_mask(rank))
+
+    def distance(self, rank):
+        if not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_XOR_ORBIT")
+        if self.pair_blocks:
+            ambient = self._ambient_mask(rank)
+            return sum(block.distance(ambient) for block in self.pair_blocks)
+        return sum(((rank & group).bit_count() + k - 1) // k for group, k in self._blocks())
+
+    def shortest_word(self, rank):
+        """Return original generator IDs for a certified minimum-length word."""
+        self.distance(rank)
+        generator_by_mask = {}
+        for index, mask in enumerate(self.masks):
+            generator_by_mask.setdefault(mask, index)
+        if self.pair_blocks:
+            ambient = self._ambient_mask(rank)
+            return tuple(generator_by_mask[self._reduce(mask, self.elimination)]
+                         for block in self.pair_blocks for mask in block.word_masks(ambient))
+        word = []
+        for group, k in self._blocks():
+            remaining = rank & group
+            while remaining:
+                mask = 0
+                for _ in range(k):
+                    if not remaining:
+                        break
+                    low = remaining & -remaining
+                    mask |= low
+                    remaining ^= low
+                word.append(generator_by_mask[mask])
+        return tuple(word)
+
+    def layer_sizes(self):
+        counts = [1]
+        if self.pair_blocks:
+            for block in self.pair_blocks:
+                following = [0] * (len(counts) + len(block.sizes) - 1)
+                for depth, ways in enumerate(counts):
+                    for local, number in enumerate(block.sizes, depth):
+                        following[local] += ways * number
+                counts = following
+            return tuple(counts)
+        for group, k in self._blocks():
+            width = group.bit_count()
+            following = [0] * (len(counts) + (width + k - 1) // k)
+            for weight in range(width + 1):
+                depth = (weight + k - 1) // k
+                n = comb(width, weight)
+                for prefix, count in enumerate(counts):
+                    following[prefix + depth] += count * n
+            counts = following
+        return tuple(counts)
+
+    def count_layers(self, maximum_states):
+        """Count exact layers, using compressed traversal when no formula applies."""
+        if type(maximum_states) is not int or maximum_states < 1:
+            raise ValueError("ORACLE_CAPACITY")
+        if self.has_analytic_distance:
+            return self.layer_sizes()
+        if self.domain > maximum_states:
+            raise ValueError("ORACLE_CAPACITY")
+        masks = tuple(sorted(set(self.masks) - {0}))
+        unseen = set(range(1, self.domain))
+        frontier = {0}
+        counts = []
+        while frontier:
+            counts.append(len(frontier))
+            if not unseen:
+                break
+            # XOR edges are reversible. Compare upper bounds on probes
+            # before choosing whether to expand or to inspect unseen ranks.
+            if len(unseen) < len(frontier):
+                following = {v for v in unseen if any(v ^ mask in frontier for mask in masks)}
+            else:
+                following = {u ^ mask for u in frontier for mask in masks if u ^ mask in unseen}
+            unseen.difference_update(following)
+            frontier = following
+        return tuple(counts)
+
+    def iter_layer_states(self, depth):
+        """Enumerate only the requested distance layer in certified coordinates."""
+        if self.pair_blocks:
+            diameters = [len(block.sizes) - 1 for block in self.pair_blocks]
+
+            def pair_masks(block, distance):
+                return self.pair_blocks[block].iter_masks(distance)
+
+            for mask in _xor_layer_masks(depth, diameters, pair_masks):
+                yield self.coordinates.decode(self.origin ^ mask)
+            return
+
+        blocks = [(tuple(1 << bit for bit in range(len(self.basis)) if group & (1 << bit)), k)
+                  for group, k in self._blocks()]
+        diameters = [(len(bits) + k - 1) // k for bits, k in blocks]
+
+        def weight_masks(block, distance):
+            bits, k = blocks[block]
+            first = (distance - 1) * k + 1 if distance else 0
+            for weight in range(first, min(distance * k, len(bits)) + 1):
+                for subset in combinations(bits, weight):
+                    yield sum(subset)
+
+        for rank in _xor_layer_masks(depth, diameters, weight_masks):
+            yield self.decode(rank)
+
+    def iter_ranked_states(self):
+        """Yield (distance, state) without a frontier or visited set."""
+        for rank in range(self.domain):
+            yield self.distance(rank), self.decode(rank)

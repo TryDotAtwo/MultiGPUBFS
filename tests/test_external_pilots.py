@@ -8,6 +8,52 @@ from pathlib import Path
 import pytest
 
 
+def test_distributed_archive_disk_stop_preserves_both_prefixes(tmp_path):
+    from multigpubfs.distributed_launch import _execution_prefix
+    from multigpubfs.traversal_receipt import merge_rank_traversal, validate_state_archive_prefix
+
+    plan = {"batch": 32, "elements": 2}
+    admission = {"graph_digest": "graph", "devices": [0, 1], "plan": plan, "rank_plans": [plan, plan]}
+    owner_cuts = [0, 1 << 31, 1 << 32]
+    reports = [
+        {"rank": rank, "world": 2, "device": rank, "graph_digest": "graph", "plan": plan,
+         "status": "INCOMPLETE", "reason": "STATE_ARCHIVE_DISK_BUDGET", "state_archive_failed_depth": 2,
+         "layer_sizes": [1, 4, 6], "layer_committed_seconds": [0, 1, 2],
+         "archive_layer_committed_seconds": [0.1, 1.1], "layer_seconds": [1, 1], "bfs_seconds": 2.1,
+         "setup_seconds": 0.1, "backend": "EXPERIMENTAL_SEGMENTED24", "segment_strategy": "batch",
+         "segment_memory": {"admitted_batch": 32, "admitted_owner_cuts": owner_cuts}}
+        for rank in range(2)
+    ]
+    snapshots = [{"current": [], "previous_small": []}] * 2
+    rank_archives = [
+        {"schema": 1, "rank": rank, "world": 2, "graph_digest": "graph",
+         "archive_status": "INCOMPLETE", "completed_through_depth": 1,
+         "manifest": "states-all/manifest.json", "manifest_sha256": "a" * 64,
+         "path": str(tmp_path / f"rank-{rank}" / "states-all" / "manifest.json"),
+         "state_encoding": "signed_int64_le_vectors", "state_width": 2, "rows": rows,
+         "states": {"file": "states.bin", "bytes": rows * 16, "sha256": "b" * 64},
+         "layers": {"file": "layers.jsonl", "bytes": 256, "sha256": "c" * 64}}
+        for rank, rows in enumerate((3, 2))
+    ]
+
+    def production():
+        result, _ = merge_rank_traversal(reports, snapshots, admission, error_prefix="EXTERNAL",
+                                         segmented=True, bitmap=False)
+        return result
+
+    pilot = _execution_prefix(admission, reports)
+    for result in (dict(pilot, graph_digest="graph"), production()):
+        assert result["layer_sizes"] == [1, 4, 6]
+        assert result["state_archive_failed_depth"] == 2
+        assert validate_state_archive_prefix(result, rank_archives) == [1, 4]
+
+    reports[1]["state_archive_failed_depth"] = 1
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_FAILED_DEPTH_RANK_MISMATCH"):
+        _execution_prefix(admission, reports)
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_FAILED_DEPTH_RANK_MISMATCH"):
+        production()
+
+
 @pytest.mark.parametrize("stall", [True, False], ids=["reap-expired-pilot", "use-faster-batch"])
 def test_cluster_reaps_pilots_and_admits_the_selected_batch(tmp_path, stall):
     native = tmp_path / "native_fixture.py"

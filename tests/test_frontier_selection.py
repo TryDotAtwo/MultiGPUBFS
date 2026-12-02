@@ -1,7 +1,212 @@
 import pytest
 
 from multigpubfs import GraphDefinition
-from multigpubfs.memory_admission import automatic_dense
+from multigpubfs.memory_admission import (TraversalMemory, automatic_dense, dense_product_candidate, ranked_dense_arms,
+                                         compile_traversal_arms, reduced_hash_generators, resolve_traversal_memory)
+
+
+@pytest.mark.parametrize("env,options,expected", [
+    ({"MGBFS_SEGMENT_STRATEGY": "warp"}, {}, "warp"),
+    ({"MGBFS_SEGMENT_STRATEGY": "warp"}, {"segment_strategy": "atomic"}, "atomic"),
+    ({"MGBFS_SEGMENT_STRATEGY": "batch", "MGBFS_SEGMENT_HASH_SERIES": "0"}, {}, "batch"),
+    ({"MGBFS_SEGMENT_HASH_SERIES": "0"}, {}, "warp"),
+    ({}, {}, "batch"),
+])
+def test_shared_traversal_strategy_precedence(env, options, expected):
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    capabilities = {"segmented_strategies_v1": {"batch": True},
+                    "segmented_hash_series_v1": True, "segmented_warp_hash_safe_v1": True}
+    memory = resolve_traversal_memory(graph, "maxmemory", capabilities, env, options, lambda: [])
+    assert memory.strategy == expected
+    assert "segment_strategy" not in memory.launch_options
+
+
+def test_dense_traversal_validates_resolved_strategy():
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    env = {"MGBFS_SEGMENT_STRATEGY": "warp"}
+    options = {"bitmap_frontier": "dense"}
+    with pytest.raises(ValueError, match="DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP"):
+        resolve_traversal_memory(graph, "balanced", {}, env, options, lambda: [])
+    memory = resolve_traversal_memory(graph, "balanced", {}, env, dict(options, segment_strategy="atomic"),
+                                     lambda: [])
+    assert (memory.backend, memory.strategy) == ("permutation_bitmap", "atomic")
+
+
+@pytest.mark.parametrize("preset,expected", [("balanced", "compact"), ("maxmemory", "exact")])
+def test_shared_portfolio_can_change_only_the_segmented_exchange(preset, expected):
+    from multigpubfs.api import _traversal_exchange_env
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    baseline = TraversalMemory("segmented24", "warp", "DEFAULT", {"shards": 8})
+    caps = {"segmented_exact_exchange_v1": True, "segmented_packet_transport_v1": True}
+
+    def compile_arms(world=2, env=None, endpoint=True, features=None):
+        return compile_traversal_arms(
+            graph, preset, baseline, lambda _: baseline, caps if features is None else features, env or {},
+            balanced_key="current", automatic=True, compact_allowed=endpoint, save_all_states=True, world=world,
+        )
+
+    key = f"segmented_exchange_{expected}"
+    arm = compile_arms()[key]
+    assert arm.preset == preset
+    assert (arm.memory.backend, arm.memory.strategy, arm.memory.workers) == (
+        baseline.backend, baseline.strategy, baseline.workers,
+    )
+    assert arm.memory.launch_options == dict(baseline.launch_options, transport=expected)
+    for external in (False, True):
+        packet_key = "MGBFS_SEGMENT_PACKET_CONTROL_ADDR"
+        settings = _traversal_exchange_env({}, caps, 2, expected, preset, False,
+                                           lambda: "127.0.0.1:12345", external=external)
+        assert settings["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        assert (packet_key in settings) == (expected == "compact")
+    assert key not in compile_arms(world=1)
+    assert key not in compile_arms(endpoint=False)
+    assert key not in compile_arms(features={"segmented_exact_exchange_v1": True})
+    assert key not in compile_arms(env={"MGBFS_SEGMENT_EXACT_EXCHANGE": "1"})
+    if preset == "balanced":
+        plans = compile_traversal_arms(
+            graph, preset, baseline, lambda _: baseline,
+            dict(caps, segmented_generation_transfer_v1=True), {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        )
+        assert key not in plans
+        assert plans["hash_generation_control"].memory.launch_options == arm.memory.launch_options
+
+
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_hash_retention_compiles_only_when_reversible_and_unpinned(preset):
+    graph = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [0, 1, 2])
+    directed = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+    caps = {"segmented_hash_history_retention_v1": True}
+    key = "MGBFS_SEGMENT_FULL_HISTORY"
+
+    def compile_arms(definition=graph, env=None, features=caps, archive=False):
+        return compile_traversal_arms(
+            definition, preset, baseline, lambda _: baseline, features, env or {},
+            balanced_key="current", automatic=True, compact_allowed=False, save_all_states=archive, world=2,
+        )
+
+    alternative = compile_arms()["hash_full_history"]
+    assert alternative.preset == preset
+    assert alternative.memory.compile_launch({"existing": "value"}) == (
+        baseline.launch_options, {"existing": "value", key: "1"},
+    )
+    assert key not in compile_arms()["current"].memory.compile_launch({})[1]
+    assert "hash_full_history" not in compile_arms(directed)
+    assert "hash_full_history" not in compile_arms(env={key: "0"})
+    assert "hash_full_history" not in compile_arms(features={})
+    assert "hash_full_history" not in compile_arms(archive=True)
+
+
+def test_generic_loop_filter_uses_a_matched_batch_exact_recipe():
+    graph = GraphDefinition.permutation([[1, 2, 0, 3], [0, 1, 3, 2]], [0, 0, 0, 1])
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+    caps = {"segmented_loop_free_route_v1": True}
+    setting = "MGBFS_SEGMENT_LOOP_FREE_ROUTE"
+
+    def plans(world=2, env=None, features=caps, archive=False):
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, features, env or {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=archive, world=world,
+        )
+
+    assert plans()["hash_loop_free"].memory.compile_launch({}) == (
+        {"shards": 8, "transport": "exact"}, {setting: "1"},
+    )
+    assert plans()["current"].memory.compile_launch({}) == ({"shards": 8}, {})
+    assert "hash_loop_free" not in plans(world=1)
+    assert "hash_loop_free" not in plans(env={setting: "0"})
+    assert "hash_loop_free" not in plans(features={})
+    assert "hash_loop_free" not in plans(archive=True)
+
+
+def test_generator_projection_requires_native_support_for_invariant_components():
+    graph = GraphDefinition.permutation(
+        [[1, 0, 2, 3, 4], [1, 0, 2, 4, 3], [0, 1, 2, 4, 3], [1, 2, 0, 3, 4]],
+        [0, -5, 2, 3, 3],
+    )
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT", {})
+    caps = {"segmented_generator_reduction_v1": True}
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=False) is None
+    caps["segmented_generator_constant_components_v1"] = True
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=False).workers.reduce_generators == "1"
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=True) is None
+
+
+def test_matrix_reduction_requires_matching_native_capability_and_wrapping_semantics():
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT", {})
+    old = {"segmented_generator_reduction_v1": True}
+    caps = dict(old, segmented_matrix_generator_reduction_v1=True)
+    graph = GraphDefinition.matrix(2, 1, [
+        ([0, 1, 1, 0], 4), ([0, -3, 5, 0], 4), ([5, 0, 0, -3], 4),
+    ], [1, 3])
+    assert reduced_hash_generators(graph, memory, old, {}, save_all_states=False) is None
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=False).workers.reduce_generators == "1"
+    for generators, start in [
+        ([([2], 3), ([-((1 << 63) - 1)], 3)], [2]),  # wrap makes both start edges different
+        ([([1], 2), ([2], 5)], [1]),                # mixed moduli
+        ([([1], 2), ([0], 2)], [3]),                # noncanonical root
+    ]:
+        other = GraphDefinition.matrix(1, 1, generators, start)
+        assert reduced_hash_generators(other, memory, caps, {}, save_all_states=False) is None
+
+
+@pytest.mark.parametrize("byte_abi,state_bytes", [(True, 1), (False, 8)])
+def test_disk_recipe_uses_the_same_exact_codec_for_quotas_and_worker(byte_abi, state_bytes):
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV, cold_history_budgets
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, cold_history_coordinate_bytes
+
+    graph = GraphDefinition.permutation([list(range(1, 25)) + [0]], list(range(-12, 13)))
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {})
+    features = dict.fromkeys(("segmented_exact_cold_history_v1", "segmented_exact_exchange_v1",
+                              "graph_save_all_states_v1", "graph_profile_state_archive_v1",
+                              "graph_state_archive_rank_budget_v1"), True)
+    features.update(segmented_resident_alphabet8_v1=byte_abi, segmented_strategies_v1={"batch": True})
+    width = cold_history_coordinate_bytes(graph, features)
+    assert width == state_bytes
+    observation = {"node": "host", "directory": "/scratch", "ram_bytes": 32 << 20, "disk_bytes": 16 << 20}
+    (budget,) = cold_history_budgets(
+        [observation], archive_state_elements=graph.state_elements, history_coordinate_bytes=width,
+    )
+    plans = compile_traversal_arms(
+        graph, "balanced", baseline, lambda _: baseline, features, {},
+        balanced_key="current", automatic=True, compact_allowed=True, save_all_states=True, world=1,
+        cold_budget=budget,
+    )
+    options, env = plans[COLD_HISTORY_ARM].memory.compile_launch({})
+    assert options.get("resident_alphabet8", False) is byte_abi
+    assert options["transport"] == "exact"
+    assert env[STATE_ARCHIVE_DISK_ENV] == str(budget.archive_disk_bytes)
+    assert env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"] == str(budget.disk_bytes)
+
+
+@pytest.mark.parametrize("preset,base_transport", [("balanced", "compact"), ("maxmemory", "exact")])
+@pytest.mark.parametrize("kind", ["permutation", "matrix"])
+def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
+    graph = (GraphDefinition.permutation([[1, 2, 0], [1, 2, 0], [2, 0, 1]], [0, 1, 2])
+             if kind == "permutation" else GraphDefinition.matrix(1, 1, [([-1], 4), ([3], 4)], [1]))
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 4})
+    features = dict.fromkeys(("segmented_generator_reduction_v1", "segmented_exact_exchange_v1",
+                              "segmented_matrix_generator_reduction_v1", "segmented_packet_transport_v1"), True)
+
+    def plans(world=2, archive=False, env=None):
+        return compile_traversal_arms(
+            graph, preset, baseline, lambda _: baseline, features, env or {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=archive, world=world,
+        )
+
+    key = f"hash_generator_reduced_{base_transport}"
+    candidates = plans()
+    control = candidates["hash_generator_reduced"]
+    alternate = candidates[key]
+    assert alternate.memory.workers == control.memory.workers
+    assert alternate.preset == control.preset == preset
+    assert alternate.memory.launch_options == dict(control.memory.launch_options, transport=base_transport)
+    assert alternate.memory.compile_launch({})[1]["MGBFS_SEGMENT_REDUCE_GENERATORS"] == "1"
+    assert key not in plans(world=1)
+    assert key not in plans(archive=True)
+    assert key not in plans(env={"MGBFS_SEGMENT_EXACT_EXCHANGE": "1"})
 
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
@@ -30,3 +235,355 @@ def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
     assert automatic_dense(graph, capabilities, {}, {}, lambda: inventory) == (None, None)
     assert automatic_dense(graph, capabilities, {"MGBFS_BITMAP_FRONTIER": "queue"}, {},
                            lambda: pytest.fail("explicit queue must win")) == (None, None)
+
+
+def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from multigpubfs import cluster, distributed_launch, launch, owner_layout
+    from multigpubfs.memory_admission import BITMAP_OWNER_LAYOUT_ENV, ranked_dense_owner_arms
+
+    moves = [[1, 0, 2], [0, 2, 1]]
+    graph = GraphDefinition.permutation(moves, [0, 2, 1])
+    inventory = [{"free_bytes": 1 << 30}] * 2
+    caps = dict.fromkeys(("permutation_bitmap_v1", "bitmap_dense_frontier_v1", "bitmap_pack4_experimental_v1",
+                          "bitmap_dense_rank_interval_v1", "segmented_packet_transport_v1",
+                          "segmented_network_agreement_v1"), True)
+    candidate, (domain, _) = automatic_dense(graph, caps, {}, {}, lambda: inventory, compact_allowed=True)
+
+    def screen(*_, relative_order, **__):
+        layouts = [owner_layout.RELATIVE_ORDER] if relative_order else ["lex-rank-interval"]
+        return layouts[0], {"ranked_alternatives": layouts}
+
+    monkeypatch.setattr(owner_layout, "rank_layout_candidates", screen)
+
+    def options(**kwargs):
+        arms, _ = ranked_dense_owner_arms(graph, candidate, domain, caps, inventory, [0, 0],
+                                         deadline=monotonic() + 1, **kwargs)
+        return arms["ranked_dense_owner"].memory.launch_options.copy()
+
+    assert options()["bitmap_owner_layout"] == "lex-rank-interval"
+    assert options(relative_env={"MGBFS_DENSE_ADJACENT_RANK": "1"})["bitmap_owner_layout"] == "lex-rank-interval"
+    arm = options(relative_env={})
+    assert arm.pop("transport") == "compact"
+    plan = arm["_owner_layout_plan"]["plan"]
+    assert plan["graph_digest"] == graph.digest()
+    assert plan["owner_rows_by_rank"] == [3, 3] and plan["logical_to_physical_owner"] == [1, 0]
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(launch, "native_runtime", lambda *_, **__: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_, **__: caps)
+    packet = {"MGBFS_SEGMENT_PACKET_CONTROL_ADDR": "127.0.0.1:10000"}
+    settings = dict(devices=[0, 1], autotune=False, _prepare_execution_env=True, _native_env=packet, **arm)
+
+    lowered = launch.run_graph(graph, None, **settings)
+    assert tuple(lowered.get(key) for key in BITMAP_OWNER_LAYOUT_ENV) == ("0", "1", None)
+    assert set(packet).isdisjoint(BITMAP_OWNER_LAYOUT_ENV)
+
+    other_start = GraphDefinition.permutation(moves, [0, 1, 2])
+    with pytest.raises(ValueError, match="BITMAP_OWNER_RELATIVE_ORDER_PLAN_IDENTITY"):
+        launch.run_graph(other_start, None, **settings)
+
+    # Each external worker sees one local device but verifies the full two-rank plan.
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    placement = SimpleNamespace(world=2)
+    monkeypatch.setattr(cluster, "current_cluster", lambda: SimpleNamespace(placement=placement))
+    external = dict(settings, devices=[0], _prepare_execution_env=False, _prepare_external_env=True)
+    lowered = launch.run_graph(graph, None, **external)
+    assert lowered["MGBFS_SEGMENT_EXTERNAL_LINK"] == "1"
+    assert tuple(lowered.get(key) for key in BITMAP_OWNER_LAYOUT_ENV) == ("0", "1", None)
+    selection = external["_owner_layout_plan"]
+    assert distributed_launch._checked_owner_environment(graph, lowered, selection, 2) == lowered
+    with pytest.raises(RuntimeError, match="EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY"):
+        distributed_launch._checked_owner_environment(other_start, lowered, selection, 2)
+    placement.world = 3
+    with pytest.raises(ValueError, match="SEGMENTED_EXTERNAL_RANK_NOT_VERIFIED"):
+        launch.run_graph(graph, None, **external)
+    placement.world = 2
+    with pytest.raises(ValueError, match="INVALID_BITMAP_OWNER_RELATIVE_ORDER_ARM"):
+        launch.run_graph(graph, None, **dict(external, _native_env=dict(packet, MGBFS_DENSE_ADJACENT_RANK="1")))
+
+    memory = {"resident_codec": "dense-ranked-v1", "bitmap_owner_page": 0,
+              "bitmap_owner_layout": owner_layout.RELATIVE_ORDER, "bitmap_domain": 6, "bitmap_owner_rows": 3}
+    rank_plan = {"capacity": 3}
+    config = {"owner_layout_selection": selection, "devices": [0, 0],
+              "rank_plans": [rank_plan, rank_plan], "graph_digest": graph.digest()}
+    for rank in range(2):
+        receipt = {"rank": rank, "world": 2, "device": 0, "plan": rank_plan, "graph_digest": graph.digest(),
+                   "backend": "EXPERIMENTAL_PERMUTATION_BITMAP",
+                   "segment_memory": dict(memory, bitmap_logical_owner=1-rank)}
+        distributed_launch._check_owner_rank_receipt(config, receipt, rank)
+        assert receipt["owner_layout_selection"] == selection
+    receipt["segment_memory"] = dict(memory, bitmap_logical_owner=1)
+    with pytest.raises(RuntimeError, match="EXTERNAL_OWNER_LAYOUT_RANK_RECEIPT_MISMATCH"):
+        distributed_launch._check_owner_rank_receipt(config, receipt, 1)
+
+
+def test_multiset_owner_interval_prices_full_domain_and_uses_suffix_coordinate_order(monkeypatch):
+    from collections import Counter
+    from itertools import permutations
+    from time import monotonic
+
+    from multigpubfs import owner_layout
+    from multigpubfs.memory_admission import BITMAP_MULTISET_INTERVAL_ABI, ranked_dense_owner_arms
+    from multigpubfs.owner_layout_evidence import collect_owner_layout_evidence
+
+    start = (2, 0, 2, 1, 0, 0)
+    moves = [[1, 0, 2, 3, 4, 5], [0, 2, 1, 3, 4, 5],
+             [0, 1, 2, 4, 3, 5], [0, 1, 2, 3, 5, 4]]
+    graph = GraphDefinition.permutation(moves, list(start))
+    evidence = collect_owner_layout_evidence(graph, 2, deadline=monotonic() + 2, multiset_interval=True)
+    assert evidence["support_bounds"] == {}
+    assert evidence["layouts"]["cyclic"]["domain"] == 9
+    for suffix, coordinates in ((0, (0, 1, 2, 3, 4, 5)), (2, (5, 4, 0, 1, 2, 3))):
+        name = "lex-rank-interval" if suffix == 0 else f"suffix-{suffix}"
+        exact = sorted(set(permutations(start)), key=lambda state: tuple(state[i] for i in coordinates))
+        root = exact.index(start) // 30
+        row = evidence["layouts"][name]
+        assert row["domain"] == len(exact) == 60
+        assert row["owner_rows_by_rank"] == [30, 30] and row["root_logical_owner"] == root
+        destinations = Counter((exact.index(tuple(start[i] for i in move)) // 30) ^ root for move in moves)
+        first = evidence["prefix"]["layers"][0]["layouts"][name]
+        assert first["owner_candidates_by_rank"] == [destinations[0], destinations[1]]
+
+    inventory = [{"free_bytes": 1 << 30}] * 2
+    caps = dict.fromkeys(("permutation_bitmap_v1", "permutation_bitmap_position_orbits_v1",
+                          "bitmap_dense_frontier_v1", "bitmap_pack4_experimental_v1",
+                          "bitmap_dense_rank_interval_v1", "segmented_packet_transport_v1"), True)
+    candidate, (domain, _) = automatic_dense(graph, caps, {}, {}, lambda: inventory, compact_allowed=True)
+    assert domain == 9
+    option = {"suffix_length": 2}
+
+    def screen(*_, cyclic_position_orbits, multiset_interval, **__):
+        assert cyclic_position_orbits and multiset_interval
+        return option, {"ranked_alternatives": [option], "forecasts": [{"option": option, "rank_domain": 60}]}
+
+    monkeypatch.setattr(owner_layout, "rank_layout_candidates", screen)
+    args = (graph, candidate, domain, caps, inventory, [0, 0])
+    assert ranked_dense_owner_arms(*args, deadline=monotonic() + 1) == ({}, None)
+    caps[BITMAP_MULTISET_INTERVAL_ABI] = True
+    arms, _ = ranked_dense_owner_arms(*args, deadline=monotonic() + 1)
+    arm = arms["ranked_dense_owner"]
+    assert arm.domain == 60 and arm.memory.launch_options["bitmap_owner_layout"] == option
+
+    receipt = {"resident_codec": "dense-ranked-v1", "bitmap_owner_layout": "suffix-interval",
+               "bitmap_owner_suffix": 2, "bitmap_domain": 60}
+    owner_layout.check_multiset_interval_receipts(graph, [receipt] * 2, 2)
+    with pytest.raises(RuntimeError, match="BITMAP_OWNER_MULTISET_INTERVAL_RECEIPT_MISMATCH"):
+        owner_layout.check_multiset_interval_receipts(graph, [receipt, dict(receipt, bitmap_domain=9)], 2)
+
+
+def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
+    start = list(range(24))
+    generators = []
+    for pair in range(1, 12):
+        move = start.copy()
+        move[0], move[1] = 1, 0
+        a = pair * 2
+        move[a], move[a + 1] = a + 1, a
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", "bitmap_dense_xor_span_v1",
+        "bitmap_dense_product_rank_v1", "segmented_packet_transport_v1",
+    ), True)
+
+    def inventory():
+        return [{"free_bytes": 512}, {"free_bytes": 512}]
+
+    diagnostics = {}
+    candidate, geometry = automatic_dense(
+        graph, capabilities, {}, {}, inventory, compact_allowed=True, diagnostics=diagnostics,
+    )
+    assert geometry == (2048, False)
+    assert candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
+    assert candidate.launch_options == {
+        "bitmap_frontier": "dense", "bitmap_pack4": False,
+        "transport": "compact", "bitmap_owner_layout": "cyclic",
+    }
+    assert candidate.workers.direct_rank == "1"
+    for required_abi in ("bitmap_dense_product_rank_v1", "segmented_packet_transport_v1"):
+        assert automatic_dense(graph, {**capabilities, required_abi: False}, {}, {}, inventory,
+                               compact_allowed=True) == (None, None)
+    assert diagnostics["ambient_domain"] == 4096
+    assert diagnostics["plane_bytes_by_rank"] == [384, 384]
+    assert automatic_dense(graph, capabilities, {}, {}, inventory) == (None, None)
+    assert automatic_dense(graph, capabilities, {"MGBFS_DENSE_XOR_SPAN": "0"}, {}, inventory,
+                           compact_allowed=True) == (None, None)
+    assert automatic_dense(graph, capabilities, {}, {}, inventory, compact_allowed=True,
+                           save_all_states=True) == (None, None)
+    archived, archived_geometry = automatic_dense(
+        graph, dict(capabilities, bitmap_dense_product_archive_v1=True), {}, {}, inventory,
+        compact_allowed=True, save_all_states=True,
+    )
+    assert archived == candidate
+    assert archived_geometry == geometry
+    assert automatic_dense(graph, dict(capabilities, bitmap_dense_xor_span_v1=False), {}, {}, inventory,
+                           compact_allowed=True) == (None, None)
+
+def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
+    start = list(range(32))
+    generators = []
+    for left in range(2, len(start), 2):
+        move = start.copy()
+        move[0], move[1] = 1, 0
+        move[left], move[left + 1] = left + 1, left
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_xor_span_v1", "segmented_packet_transport_v1",
+    ), True)
+    candidate, (domain, _) = automatic_dense(
+        graph, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 2, compact_allowed=True,
+    )
+    assert domain == 1 << 16
+    assert "transport" not in candidate.launch_options
+
+    def compile_direct(env=None, *, archive=False):
+        return dense_product_candidate(
+            graph, candidate, domain, capabilities, env or {}, compact_allowed=True, save_all_states=archive,
+        )
+
+    assert compile_direct() is None
+    capabilities["bitmap_dense_xor_wide_states_v1"] = True
+    direct, compressed_domain = compile_direct()
+    assert compressed_domain == 1 << 15
+    assert direct.launch_options == {
+        "bitmap_frontier": "dense", "bitmap_pack4": False, "transport": "compact",
+        "bitmap_owner_layout": "cyclic",
+    }
+    assert direct.workers.direct_rank == "1"
+    uncompressed, uncompressed_domain = compile_direct({"MGBFS_DENSE_XOR_SPAN": "0"})
+    assert uncompressed == direct
+    assert uncompressed_domain == domain
+    assert compile_direct({"MGBFS_DENSE_PRODUCT_RANK": "0"}) is None
+    assert compile_direct(archive=True) is None
+    capabilities["bitmap_dense_product_archive_v1"] = True
+    assert compile_direct(archive=True) == (direct, compressed_domain)
+
+    arms = ranked_dense_arms(
+        graph, candidate, domain, {**capabilities, "bitmap_dense_xor_pull_v1": True,
+                                   "bitmap_dense_rank_prefilter_auto_v1": True}, {},
+        compact_allowed=True, save_all_states=False, world=2,
+    )
+    assert arms["ranked_dense_product"].memory == direct
+    push = arms["ranked_dense_xor_push"]
+    pull = arms["ranked_dense_xor_pull"]
+    assert push.domain == pull.domain == compressed_domain
+    assert push.memory.launch_options == {**direct.launch_options, "shards": 1}
+    options, env = pull.memory.compile_launch({})
+    assert options == push.memory.launch_options
+    assert env == {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_DENSE_XOR_PULL": "auto"}
+    prefilter = arms["ranked_dense_product_prefilter"]
+    assert prefilter.domain == compressed_domain
+    assert prefilter.memory.compile_launch({}) == (
+        direct.launch_options, {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "auto"},
+    )
+
+def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
+    start = list(range(58))
+    moves = []
+    for left in range(0, len(start), 2):
+        move = start.copy()
+        move[left], move[left + 1] = left + 1, left
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_frontier_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_xor_span_v1",
+        "bitmap_dense_xor_wide_states_v1", "bitmap_dense_xor_pull_v1", "segmented_packet_transport_v1",
+    ), True)
+    baseline, (domain, _) = automatic_dense(
+        graph, caps, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 8, compact_allowed=True,
+    )
+    assert domain == 1 << 29
+
+    def arms(features, env):
+        return ranked_dense_arms(
+            graph, baseline, domain, features, env, compact_allowed=True, save_all_states=False, world=8,
+        )
+
+    assert "ranked_dense_xor_pull" not in arms(caps, {})
+    sparse = dict(caps, bitmap_dense_xor_sparse_pull_v1=True)
+    assert "ranked_dense_xor_pull" in arms(sparse, {})
+    assert "ranked_dense_xor_pull" not in arms(sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "0"})
+
+
+def test_mixed_rank_candidate_checks_native_table_budget():
+    start = list(range(6))
+    graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+    ), True)
+    inventory = lambda: [{"free_bytes": 1 << 30}] * 2
+    candidate, (domain, _) = automatic_dense(graph, capabilities, {}, {}, inventory)
+    direct, direct_domain = dense_product_candidate(
+        graph, candidate, domain, capabilities, {}, compact_allowed=True, save_all_states=False,
+    )
+    assert direct_domain == 36
+    assert direct.workers.direct_rank == "1"
+    assert direct.launch_options["transport"] == "compact"
+
+    def pull_arms(caps, env=None, *, world=2, archive=False):
+        return ranked_dense_arms(
+            graph, candidate, domain, caps, env or {},
+            compact_allowed=True, save_all_states=archive, world=world,
+        )
+
+    pull_capabilities = dict(capabilities, bitmap_dense_mixed_pull_v1=True)
+    arms = pull_arms(pull_capabilities, world=3)
+    push, pull = arms["ranked_dense_mixed_push"], arms["ranked_dense_mixed_pull"]
+    assert push.domain == pull.domain == direct_domain
+    options, env = pull.memory.compile_launch({})
+    assert options == push.memory.launch_options == {**direct.launch_options, "shards": 1}
+    assert env == {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_DENSE_XOR_PULL": "mixed-auto"}
+    for rejected in (pull_arms(capabilities), pull_arms(pull_capabilities, world=8),
+                     pull_arms(pull_capabilities, {"MGBFS_DENSE_XOR_PULL": "0"}),
+                     pull_arms(pull_capabilities, archive=True)):
+        assert "ranked_dense_mixed_pull" not in rejected
+
+    wide = list(range(8))
+    graph = GraphDefinition.permutation([wide[1:] + wide[:1]], wide)
+    candidate, (domain, _) = automatic_dense(graph, capabilities, {}, {}, inventory)
+    assert domain == 40320
+    assert dense_product_candidate(
+        graph, candidate, domain, capabilities, {}, compact_allowed=True, save_all_states=False,
+    ) is None
+
+
+def test_grouped_dense_prefix_uses_live_budget_and_native_capability():
+    start = list(range(12))
+    graph = GraphDefinition.permutation([start[1:] + start[:1]], start)
+    capabilities = {
+        "permutation_bitmap_v1": True,
+        "bitmap_dense_frontier_v1": True,
+        "bitmap_dense_grouped_prefix_v1": True,
+    }
+    planes = 3 * ((479_001_600 // 2 + 63) // 64) * 8
+
+    def compile_arms(caps, weakest):
+        inventory = [{"free_bytes": 1 << 30}, {"free_bytes": weakest}]
+        memory, (domain, _) = automatic_dense(graph, caps, {}, {}, lambda: inventory)
+        return ranked_dense_arms(
+            graph, memory, domain, caps, {}, compact_allowed=False, save_all_states=False, world=2,
+        )
+
+    arms = compile_arms(capabilities, 1 << 30)
+    ordinary = arms["ranked_dense"].memory.compile_launch({})
+    grouped = arms["ranked_dense_grouped"].memory.compile_launch({})
+    assert ordinary == (grouped[0], {"MGBFS_BITMAP_DENSE_PREFIX": "auto"})
+    assert grouped[1] == {"MGBFS_BITMAP_DENSE_PREFIX": "grouped"}
+    assert "ranked_dense_grouped" not in compile_arms(capabilities, planes)
+    # Native auto already tries grouped if there is no room for the flat control.
+    assert "ranked_dense_grouped" not in compile_arms(capabilities, planes + (2 << 20))
+    assert "ranked_dense_grouped" not in compile_arms(
+        dict(capabilities, bitmap_dense_grouped_prefix_v1=False), 1 << 30,
+    )
+    assert automatic_dense(
+        graph, capabilities, {"MGBFS_BITMAP_DENSE_PREFIX": "flat"}, {}, lambda: [],
+    ) == (None, None)

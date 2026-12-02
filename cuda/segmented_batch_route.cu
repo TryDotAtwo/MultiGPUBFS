@@ -7,6 +7,7 @@
 #include "bitmap_owner_page.cuh"
 #include "bitmap_pack4_action.cuh"
 #include "bitmap_pack4_route.cuh"
+#include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -394,6 +395,7 @@ extern "C" int mgbfs_segmented_compact_route_xor_v1(uint32_t bitmap,uint32_t wor
 
 // The Pack4 producer in this translation unit accepts exact rank-interval tags.
 extern "C" int mgbfs_pack4_compact_rank_interval_abi_v1() { return 1; }
+extern "C" int mgbfs_pack4_compact_multiset_rank_interval_abi_v1() { return 1; }
 
 extern "C" int mgbfs_pack4_compact_route_v1(MgbfsPack4RouteArgs a,void* scratch,size_t scratch_bytes,
  uint32_t max_output_rows,void* stream){
@@ -413,9 +415,11 @@ extern "C" int mgbfs_pack4_compact_route_v1(MgbfsPack4RouteArgs a,void* scratch,
    if(a.dictionary.symbols[symbol]!=symbol)return int(cudaErrorInvalidValue);
  }else if(interval){
   if(a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>16||a.state_bytes!=1||
-     (a.owner_page&mgbfs_bitmap_suffix_mask)>a.dictionary.elements||a.dictionary.distinct!=a.dictionary.elements||
+     (a.owner_page&mgbfs_bitmap_suffix_mask)>a.dictionary.elements||
      a.domain.distinct!=a.dictionary.distinct||
-     a.domain.total!=mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
+     a.domain.total>mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
+  if(a.domain.distinct==a.domain.elements&&
+     a.domain.total!=mgbfs_bitmap_order_domain(a.domain.elements))return int(cudaErrorInvalidValue);
  }else if((!a.owner_page&&a.owner_boundary)||(a.owner_page&&((a.owner_page&(a.owner_page-1))||a.owner_page>(1u<<20)||
   !page_span||a.owner_boundary!=a.domain.total-a.domain.total%page_span)))return int(cudaErrorInvalidValue);
  if(a.state_bytes==1)for(uint32_t i=0;i<a.dictionary.distinct;i++)
@@ -475,49 +479,127 @@ extern "C" int mgbfs_segmented_dense_origins(const uint32_t* offsets,uint32_t wo
 
 namespace {
 
-__global__ void scatter_dense_rank_records(
-    const uint32_t* ordered, const uint64_t* identities, uint32_t rows,
-    GenericRouteRecord* records, const uint32_t* error) {
+// Borrow the unused radix output before sorting. The cache keeps the first
+// exact ID in each slot until the tile ends. Unequal IDs sharing a slot pass
+// through, so collisions only reduce the hit rate.
+constexpr uint32_t kDensePrefilterSlots = 1u << 16;
+struct DenseRoutePrefilter {
+    uint32_t source = 0;
+    uint32_t* removed = nullptr;
+};
+
+__global__ void prefilter_dense_remote_ranks(
+    uint32_t rows, uint32_t shards, uint32_t buckets, uint32_t source,
+    uint32_t cache_mask, unsigned long long* cache, uint32_t* keys,
+    const uint64_t* identities, uint32_t* removed, const uint32_t* error) {
     if (*error) return;
+    uint32_t skipped = 0;
     for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
-         row += blockDim.x * gridDim.x)
-        records[row] = {identities[ordered[row]], 0, 0, 0, 0, 0};
+         row += blockDim.x * gridDim.x) {
+        if (keys[row] / shards == source) continue;
+        const uint64_t id = identities[row];
+        // A bounded u64 domain has valid ranks strictly below its size.
+        if (id == UINT64_MAX) continue;
+        const auto previous = atomicCAS(cache + (mix64(id) & cache_mask), ~0ull,
+                                        static_cast<unsigned long long>(id));
+        if (previous == id) {
+            keys[row] = buckets;
+            ++skipped;
+        }
+    }
+    using Reduce = cub::BlockReduce<uint32_t, 256>;
+    __shared__ typename Reduce::TempStorage shared;
+    const uint32_t block_skipped = Reduce(shared).Sum(skipped);
+    if (threadIdx.x == 0 && block_skipped) atomicAdd(removed, block_skipped);
 }
 
-template<uint32_t Degree>
+template<bool Filtered>
+__global__ void scatter_dense_rank_records(
+    const uint32_t* keys, const uint32_t* ordered, const uint64_t* identities,
+    uint32_t rows, uint32_t buckets, GenericRouteRecord* records, const uint32_t* error) {
+    if (*error) return;
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += blockDim.x * gridDim.x) {
+        if constexpr (Filtered) {
+            if (keys[row] >= buckets) continue;
+        }
+        records[row] = {identities[ordered[row]], 0, 0, 0, 0, 0};
+    }
+}
+
+template<uint32_t Degree, bool Relative>
 void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
                              uint32_t* keys, uint32_t* origins, uint64_t* identities) {
     if (args.degree == Degree) {
-        dense_prepare_adjacent_ranks<Degree><<<blocks, 256, 0, stream>>>(args, keys, origins, identities);
+        dense_prepare_adjacent_ranks<Degree, Relative><<<blocks, 256, 0, stream>>>(
+            args, keys, origins, identities);
     } else if constexpr (Degree < 16) {
-        launch_adjacent_prepare<Degree + 1>(args, blocks, stream, keys, origins, identities);
+        launch_adjacent_prepare<Degree + 1, Relative>(args, blocks, stream, keys, origins, identities);
     }
 }
 
 }  // namespace
 
-extern "C" int mgbfs_segmented_compact_adjacent_rank_v1(
-    const DenseAdjacentRankArgs* input, void* scratch, size_t scratch_bytes,
-    uint32_t max_output_rows, void* opaque_stream) {
-    if (!input) return int(cudaErrorInvalidValue);
-    const auto args = *input;
-    if (args.degree < 2 || args.degree > 16 || !args.world || args.world > 128 ||
+struct DenseProductRankArgs {
+    DenseAdjacentRankArgs base;
+    const uint64_t* program;
+    uint32_t generators;
+};
+static_assert(sizeof(DenseProductRankArgs) == 104);
+
+namespace {
+
+template<bool MixedRadix>
+__global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32_t* keys,
+                                           uint32_t* origins, uint64_t* identities) {
+    const auto args = product.base;
+    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
+         parent += blockDim.x * gridDim.x) {
+        const uint64_t local = args.parent_locals[parent];
+        const bool valid_parent = local < args.owner_rows;
+        const uint64_t rank = valid_parent ? local * args.world + args.owner : 0;
+        for (uint32_t gen = 0; gen < product.generators; ++gen) {
+            const uint32_t index = gen * args.parents + parent;
+            uint64_t id = rank;
+            if constexpr (MixedRadix) {
+                id = bitmap_mixed_rank_move(product.program, gen, rank);
+            } else {
+                id ^= product.program[gen];
+            }
+            const uint32_t owner = uint32_t(id % args.world);
+            const uint32_t target = args.owner_map ? args.owner_map[owner] : owner;
+            const bool valid = valid_parent && id < args.domain && target < args.world;
+            if (!valid) atomicOr(args.error, 8u);
+            const uint32_t shard = uint32_t((uint64_t(uint32_t(mix64(id))) * args.shards) >> 32);
+            keys[index] = valid ? target * args.shards + shard : 0;
+            origins[index] = index;
+            identities[index] = valid ? id : UINT64_MAX;
+        }
+    }
+}
+
+template<class Prepare>
+int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, void* scratch,
+                            size_t scratch_bytes, uint32_t max_output_rows, void* opaque_stream,
+                            Prepare prepare, DenseRoutePrefilter prefilter = {}) {
+    if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
-        args.domain != mgbfs_bitmap_order_domain(args.degree) ||
-        (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval) ||
+        (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval &&
+         args.rank_layout != mgbfs_bitmap_relative_order) ||
         !args.counts || !args.error)
         return int(cudaErrorInvalidValue);
     const uint64_t owner_rows = args.owner < args.domain
         ? 1 + (args.domain - 1 - args.owner) / args.world : 0;
-    const uint64_t children = uint64_t(args.parents) * (args.degree - 1);
+    const uint64_t children = uint64_t(args.parents) * generators;
     if (args.owner_rows != owner_rows || (!owner_rows && args.parents) ||
         children > max_output_rows || children >= 0x7fffffffULL ||
         (children && (!args.parent_locals || !args.output)))
         return int(cudaErrorInvalidValue);
     const uint32_t buckets = args.world * args.shards;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
+    const bool filtered = prefilter.removed != nullptr;
     BatchWorkspace workspace{};
-    auto status = layout(uint32_t(children), buckets, &workspace);
+    auto status = layout(uint32_t(children), buckets, &workspace, false, filtered);
     if (status != cudaSuccess) return int(status);
     if (children && (!scratch || uintptr_t(scratch) % kAlignment || scratch_bytes < workspace.total))
         return int(cudaErrorInvalidValue);
@@ -533,21 +615,140 @@ extern "C" int mgbfs_segmented_compact_adjacent_rank_v1(
     auto* last = first + buckets;
     status = cudaMemsetAsync(first, 0, 2 * buckets * sizeof(uint32_t), stream);
     if (status != cudaSuccess) return int(status);
-    launch_adjacent_prepare<2>(args, std::min((args.parents + 255) / 256, 65535u),
-                               stream, keys, origins, identities);
+    prepare(std::min((args.parents + 255) / 256, 65535u), stream, keys, origins, identities);
     if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
-    status = cub::DeviceRadixSort::SortPairs(base + workspace.temp, workspace.temp_bytes,
-        keys, sorted_keys, origins, sorted_origins, int(children), 0, bits_needed(buckets), stream);
-    if (status != cudaSuccess) return int(status);
     const uint32_t blocks = std::min((uint32_t(children) + 255) / 256, 65535u);
+    if (filtered && children >= 2) {
+        const uint32_t usable = std::min(uint32_t(children) / 2, kDensePrefilterSlots);
+        const uint32_t slots = 1u << (bits_needed(usable + 1) - 1);
+        auto* cache = reinterpret_cast<unsigned long long*>(sorted_keys);
+        status = cudaMemsetAsync(cache, 0xff, slots * sizeof(*cache), stream);
+        if (status != cudaSuccess) return int(status);
+        prefilter_dense_remote_ranks<<<blocks, 256, 0, stream>>>(
+            uint32_t(children), args.shards, buckets, prefilter.source, slots - 1,
+            cache, keys, identities, prefilter.removed, args.error);
+        if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
+    }
+    status = cub::DeviceRadixSort::SortPairs(base + workspace.temp, workspace.temp_bytes,
+        keys, sorted_keys, origins, sorted_origins, int(children), 0,
+        bits_needed(buckets + uint32_t(filtered)), stream);
+    if (status != cudaSuccess) return int(status);
     mark_bounds<<<blocks, 256, 0, stream>>>(sorted_keys, uint32_t(children), buckets, first, last, args.error);
     if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
     finish_counts<<<(buckets + 255) / 256, 256, 0, stream>>>(
         first, last, buckets, args.queue_capacity, args.counts, args.error);
     if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
-    scatter_dense_rank_records<<<blocks, 256, 0, stream>>>(
-        sorted_origins, identities, uint32_t(children), args.output, args.error);
+    if (filtered) {
+        scatter_dense_rank_records<true><<<blocks, 256, 0, stream>>>(
+            sorted_keys, sorted_origins, identities, uint32_t(children), buckets, args.output, args.error);
+    } else {
+        scatter_dense_rank_records<false><<<blocks, 256, 0, stream>>>(
+            nullptr, sorted_origins, identities, uint32_t(children), buckets, args.output, args.error);
+    }
     return int(cudaGetLastError());
+}
+
+template<bool Relative>
+int route_dense_adjacent(
+    const DenseAdjacentRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream, DenseRoutePrefilter prefilter = {}) {
+    if (!input || input->degree < 2 || input->degree > 16 ||
+        input->domain != mgbfs_bitmap_order_domain(input->degree))
+        return int(cudaErrorInvalidValue);
+    if constexpr (Relative) {
+        if (input->world != 2 || input->owner >= 2 || input->owner_rows != input->domain / 2 ||
+            input->rank_layout != mgbfs_bitmap_relative_order)
+            return int(cudaErrorInvalidValue);
+    } else if (input->rank_layout != 0 && input->rank_layout != mgbfs_bitmap_rank_interval) {
+        return int(cudaErrorInvalidValue);
+    }
+    return launch_dense_rank_route(*input, input->degree - 1, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            launch_adjacent_prepare<2, Relative>(*input, blocks, route_stream, keys, origins, ids);
+        }, prefilter);
+}
+
+template<bool Mixed>
+int route_dense_product(
+    const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream, DenseRoutePrefilter prefilter = {}) {
+    if (!input || !input->program || !input->base.domain || input->base.rank_layout ||
+        (!Mixed && (input->base.domain & (input->base.domain - 1))))
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route(input->base, input->generators, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(*input, keys, origins, ids);
+        }, prefilter);
+}
+
+}  // namespace
+
+extern "C" int mgbfs_segmented_compact_adjacent_rank_v1(
+    const DenseAdjacentRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    return route_dense_adjacent<false>(input, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_compact_relative_adjacent_rank_v1(
+    const DenseAdjacentRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    return route_dense_adjacent<true>(input, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_compact_product_rank_v1(
+    const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    return route_dense_product<false>(input, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_compact_mixed_rank_v1(
+    const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    return route_dense_product<true>(input, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_dense_prefilter_scratch_v1(uint32_t children, uint32_t buckets,
+                                                        size_t* bytes) {
+    if (!bytes) return int(cudaErrorInvalidValue);
+    BatchWorkspace workspace{};
+    const auto status = layout(children, buckets, &workspace, false, true);
+    if (status == cudaSuccess) *bytes = workspace.total;
+    return int(status);
+}
+
+extern "C" int mgbfs_segmented_dense_prefilter_scratch_v2(uint32_t children, uint32_t buckets,
+                                                        size_t* bytes) {
+    const int status = mgbfs_segmented_dense_prefilter_scratch_v1(children, buckets, bytes);
+    if (status != int(cudaSuccess)) return status;
+    BatchWorkspace workspace{};
+    const auto unfiltered = layout(children, buckets, &workspace, false, false);
+    if (unfiltered == cudaSuccess && workspace.total > *bytes) *bytes = workspace.total;
+    return int(unfiltered);
+}
+
+struct DenseRankPrefilterArgs {
+    DenseProductRankArgs route;
+    uint32_t action, source;
+    uint32_t* removed;
+};
+static_assert(sizeof(DenseRankPrefilterArgs) == 120);
+
+extern "C" int mgbfs_segmented_compact_rank_prefilter_v1(
+    const DenseRankPrefilterArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !input->removed || input->source >= input->route.base.world)
+        return int(cudaErrorInvalidValue);
+    const DenseRoutePrefilter prefilter{input->source, input->removed};
+    const auto& route = input->route;
+    switch (input->action) {
+        case 0: return route_dense_adjacent<false>(&route.base, scratch, scratch_bytes, max_output_rows, stream, prefilter);
+        case 1: return route_dense_adjacent<true>(&route.base, scratch, scratch_bytes, max_output_rows, stream, prefilter);
+        case 2: return route_dense_product<false>(&route, scratch, scratch_bytes, max_output_rows, stream, prefilter);
+        case 3: return route_dense_product<true>(&route, scratch, scratch_bytes, max_output_rows, stream, prefilter);
+        default: return int(cudaErrorInvalidValue);
+    }
 }
 
 namespace {

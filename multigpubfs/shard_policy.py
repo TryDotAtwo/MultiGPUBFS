@@ -4,18 +4,18 @@ This is a sizing heuristic. Exact routing can be skewed, so the runtime still
 uses independently addressed segments when any logical shard grows further.
 """
 from collections import Counter
-from math import comb, gcd
+from math import gcd
 
 from .memory_admission import bitmap_bytes_by_rank, bitmap_domain, bitmap_frontier_banks, bitmap_frontier_row_bytes
+from .permutation_coordinates import multiset_domain, position_components
 
 LOCAL_SHARD_TARGET = 1 << 32
 MAX_LOGICAL_SHARDS = 4096
 
 
-def _cyclic_orbit(graph):
-    generators=graph.action.get('generators', [])
-    n=len(graph.start); identity=tuple(range(n))
-    generators=[tuple(g) for g in generators if tuple(g)!=identity]
+def _cyclic_orbit(start, generators):
+    n=len(start); identity=tuple(range(n))
+    generators=[move for move in map(tuple,generators) if move!=identity]
     if not generators:
         return 1
     base=generators[0]
@@ -33,7 +33,7 @@ def _cyclic_orbit(graph):
             continue
         values=[]; j=i
         while j not in seen:
-            seen.add(j); values.append(graph.start[j]); j=base[j]
+            seen.add(j); values.append(start[j]); j=base[j]
         period=len(values)
         for candidate in range(1,len(values)+1):
             if len(values)%candidate==0 and all(values[k]==values[k%candidate] for k in range(len(values))):
@@ -45,13 +45,19 @@ def _cyclic_orbit(graph):
 def _orbit_upper(graph):
     action=graph.action
     if action['kind']=='permutation':
-        cyclic=_cyclic_orbit(graph)
+        start=graph.start
+        generators=action['generators']
+        cyclic=_cyclic_orbit(start,generators)
         if cyclic is not None:
             return cyclic,'PERMUTATION_CYCLIC_ORBIT'
-        result=1; used=0
-        for count in Counter(graph.start).values():
-            result*=comb(used+count,count); used+=count
-        return result,'PERMUTATION_MULTISET_UPPER'
+        components=position_components(len(start),generators)
+        domain=1
+        # Even coupled actions preserve the multiset in every position orbit.
+        # Their reachable states occupy a subset of this product domain.
+        for component in components:
+            domain*=multiset_domain(Counter(start[i] for i in component).values())
+        kind='PERMUTATION_POSITION_MULTISET_UPPER' if len(components)>1 else 'PERMUTATION_MULTISET_UPPER'
+        return domain,kind
     if action['kind']=='matrix':
         moduli={g['modulo'] for g in action['generators']}
         if len(moduli)==1:
@@ -73,10 +79,11 @@ def _ceil_div(a,b):
 
 
 def balanced_pack4_geometry(graph, world, env):
-    """Cold starting geometry for large banked Pack4 traversals on two ranks."""
+    """Cold starting geometry for large queued Pack4 traversals on two ranks."""
     if (world != 2 or env.get('MGBFS_MEMORY_PRESET') != 'balanced'
             or env.get('MGBFS_EXPERIMENTAL_BITMAP') != '1'
             or env.get('MGBFS_SEGMENT_PACK4') != '1'
+            or env.get('MGBFS_BITMAP_FRONTIER', 'queue') != 'queue'
             or env.get('MGBFS_SEGMENT_STRATEGY') != 'atomic'
             or env.get('MGBFS_SEGMENT_EXACT_EXCHANGE', '1') != '1'
             or env.get('MGBFS_BITMAP_BANKS', '3') != '3'
@@ -120,13 +127,13 @@ def choose_segmented_shards(graph, admission, *, bitmap=False, target_rows=LOCAL
     certified=coxeter_frontier_bound(graph) if banks in (2,3) else None
     if bitmap and certified is None:
         certified=independent_swap_frontier_bound(graph)
-    orbit,kind=_orbit_upper(graph)
     if certified is not None:
         # Full simultaneously retained consecutive layers, not just the peak.
         global_peak=certified['maximum_frontier']
         orbit=certified['order']; kind=certified['kind']
         global_live=min(global_peak*banks,certified.get('maximum_live_states',orbit))
     else:
+        orbit,kind=_orbit_upper(graph)
         global_live=orbit
         global_peak=orbit
 

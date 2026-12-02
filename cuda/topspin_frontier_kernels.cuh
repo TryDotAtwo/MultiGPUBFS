@@ -24,6 +24,7 @@ struct RotationMoves {
     Word shifts = 0;
     Word reflections = 0;
     Word count = 0;
+    uint8_t adjacent[rotation_off_ring_limit]{};
     uint8_t move[rotation_off_ring_limit][dihedral_degree_limit]{};
     uint8_t inverse[rotation_off_ring_limit][dihedral_degree_limit]{};
 };
@@ -250,8 +251,8 @@ __device__ __forceinline__ Word gather_fields(uint64_t x) {
 }
 
 template<int N, bool Retire>
-__device__ __forceinline__ Word read_color(Word* arena, Word local, Word current) {
-    const size_t first = size_t(local) * N * 2;
+__device__ __forceinline__ Word read_color_slice(Word* arena, uint64_t first, Word current) {
+    static_assert(N <= 32);
     const Word shift = first % word_bits;
     auto* words = arena + first / word_bits;
     uint64_t bits = AtomicWord(words[0]).load(cuda::memory_order_relaxed) >> shift;
@@ -280,6 +281,18 @@ __device__ __forceinline__ Word read_color(Word* arena, Word local, Word current
     return active;
 }
 
+template<int N, bool Retire, class RingIndex>
+__device__ __forceinline__ PhaseMask<N> read_color(Word* arena, RingIndex local, Word current) {
+    const uint64_t first = uint64_t(local) * N * 2;
+    if constexpr (N > 32) {
+        const Word low = read_color_slice<32, Retire>(arena, first, current);
+        const Word high = read_color_slice<N - 32, Retire>(arena, first + 64, current);
+        return (uint64_t(high) << 32) | low;
+    } else {
+        return read_color_slice<N, Retire>(arena, first, current);
+    }
+}
+
 __device__ __forceinline__ Word claim_color_word(Word& target, Word fields, Word next) {
     if (!fields) return 0;
     const AtomicWord word(target);
@@ -293,8 +306,8 @@ __device__ __forceinline__ Word claim_color_word(Word& target, Word fields, Word
 }
 
 template<int N>
-__device__ __forceinline__ Word claim_color(Word* arena, Word local, Word mask, Word next) {
-    const size_t first = size_t(local) * N * 2;
+__device__ __forceinline__ Word claim_color_slice(Word* arena, uint64_t first, Word mask, Word next) {
+    static_assert(N <= 32);
     const Word shift = first % word_bits;
     auto* words = arena + first / word_bits;
     const uint64_t fields = spread_fields(mask);
@@ -303,6 +316,56 @@ __device__ __forceinline__ Word claim_color(Word* arena, Word local, Word mask, 
         accepted += claim_color_word(words[1], Word(fields >> (32 - shift)), next);
     if (shift + N * 2 > 64)
         accepted += claim_color_word(words[2], Word(fields >> (64 - shift)), next);
+    return accepted;
+}
+
+template<int N, class RingIndex>
+__device__ __forceinline__ Word claim_color(Word* arena, RingIndex local, PhaseMask<N> mask, Word next) {
+    const uint64_t first = uint64_t(local) * N * 2;
+    if constexpr (N > 32) {
+        return claim_color_slice<32>(arena, first, Word(mask), next) +
+            claim_color_slice<N - 32>(arena, first + 64, Word(mask >> 32), next);
+    } else {
+        return claim_color_slice<N>(arena, first, mask, next);
+    }
+}
+
+template<int Phases, class Index>
+__device__ __forceinline__ PhaseMask<Phases> read_packed_color(
+    Word* arena, Index local, Word color, Word field_bits) {
+    if (field_bits == 2) return read_color<Phases, false>(arena, local, color);
+    using Mask = PhaseMask<Phases>;
+    const uint64_t first = uint64_t(local) * Phases;
+    const Word fields_per_word = word_bits / field_bits;
+    const Word field_mask = (1u << field_bits) - 1;
+    Mask active = 0;
+    Word offset = 0;
+    while (offset < Phases) {
+        const Word begin = (first + offset) % fields_per_word;
+        const Word word = AtomicWord(arena[(first + offset) / fields_per_word]).load(cuda::memory_order_relaxed);
+        for (Word i = begin; i < fields_per_word && offset < Phases; ++i, ++offset) {
+            if (((word >> (i * field_bits)) & field_mask) == color)
+                active |= Mask{1} << offset;
+        }
+    }
+    return active;
+}
+
+template<int Phases, class Index>
+__device__ __forceinline__ Word claim_packed_color(
+    Word* arena, Index local, PhaseMask<Phases> mask, Word next, Word field_bits) {
+    if (field_bits == 2) return claim_color<Phases>(arena, local, mask, next);
+    const uint64_t first = uint64_t(local) * Phases;
+    const Word fields_per_word = word_bits / field_bits;
+    Word accepted = 0;
+    while (mask) {
+        const uint64_t state = first + first_phase(mask);
+        const Word lone_field = 1u << ((state % fields_per_word) * field_bits);
+        // The two active colors and closed use the low two bits in every
+        // supported field. The colored seal checks all reserved bits.
+        accepted += claim_color_word(arena[state / fields_per_word], lone_field, next);
+        mask &= mask - 1;
+    }
     return accepted;
 }
 
@@ -404,6 +467,7 @@ struct Owner {
     Counters* counts;
     Identity<N, layout>* outgoing;
     Word current_color;
+    Word field_bits;
 };
 
 __device__ __forceinline__ Word warp_reserve(Word* count) {
@@ -421,7 +485,8 @@ __device__ __forceinline__ Word admit(Owner<N, layout> owner, Ring<N, layout> ri
     const auto local = ring - owner.begin;
     if constexpr (TwoBit) {
         static_assert(!Sparse);
-        return claim_color<N>(owner.visited, local, mask, 3 - owner.current_color);
+        return claim_packed_color<phase_count<N, layout>>(
+            owner.visited, local, mask, 3 - owner.current_color, owner.field_bits);
     } else if constexpr (Sparse) {
         const Word accepted = claim_phases<N>(owner.visited, local, mask);
         if (!accepted) return 0;
@@ -484,13 +549,30 @@ __global__ void count_active_tiles(const Word* bitmap, uint64_t states, Word til
     }
 }
 
-template<int N, Layout layout>
+// An adjacent exchange changes just two digits of the Lehmer rank.
+template<int N>
+__device__ __forceinline__ Word adjacent_ring_rank(Word rank, Word position) {
+    const Word low_weight = Word(factorial(N - 2 - position));
+    const Word radix = N - position;
+    const Word high_weight = low_weight * (radix - 1);
+    const int a = int((rank / high_weight) % radix);
+    const int b = int((rank / low_weight) % (radix - 1));
+    const int low_delta = a - int(a > b) - b;
+    const int high_delta = b + int(a <= b) - a;
+    return Word(int64_t(rank) + int64_t(high_delta) * high_weight + int64_t(low_delta) * low_weight);
+}
+
+template<int N, Layout layout, bool Packed>
 __global__ void expand_rotations(Owner<N, layout> owner, const Word* current_bits,
                                 Word offset, Word count, RotationMoves moves) {
     const Word work = blockIdx.x * block_size + threadIdx.x;
     Word discovered = 0;
     if (work < count) {
-        Word phases = read_phases<N>(current_bits, work + offset);
+        Word phases;
+        if constexpr (Packed)
+            phases = read_packed_color<N>(owner.visited, work + offset, owner.current_color, owner.field_bits);
+        else
+            phases = read_phases<N>(current_bits, work + offset);
         if (phases) {
             const Word ring = owner.begin + work + offset;
             Word rotated = 0;
@@ -498,26 +580,35 @@ __global__ void expand_rotations(Owner<N, layout> owner, const Word* current_bit
                 const int shift = __ffs(shifts) - 1;
                 rotated |= (phases >> shift) | ((phases << (N - shift)) & all_phases<N>);
             }
-            discovered = admit<N, false, layout, false>(owner, ring, rotated);
+            discovered = admit<N, false, layout, Packed>(owner, ring, rotated);
             if constexpr (layout != Layout::orientation) {
                 int tokens[N];
-                decode_ring<N, layout>(ring, tokens);
+                bool decoded = false;
                 while (phases) {
                     const Word phase = __ffs(phases) - 1;
                     for (Word move = 0; move < moves.count; ++move) {
                         const Word next_phase = moves.inverse[move][phase];
-                        Word remaining = all_phases<N> & ~1u;
+                        const Word position = (moves.adjacent[move] + N - 1 - phase) % N;
                         Word target = 0;
-                        #pragma unroll
-                        for (int position = 1; position < N; ++position) {
-                            const Word index = moves.move[move][(position + next_phase) % N];
-                            const Word bit = 1u << tokens[(N + index - phase) % N];
-                            target = target * (N - position) + __popc(remaining & (bit - 1));
-                            remaining ^= bit;
+                        if (layout == Layout::permutations && moves.adjacent[move] && position > 0 && position + 1 < N) {
+                            target = adjacent_ring_rank<N>(ring, position);
+                        } else {
+                            if (!decoded) {
+                                decode_ring<N, layout>(ring, tokens);
+                                decoded = true;
+                            }
+                            Word remaining = all_phases<N> & ~1u;
+                            #pragma unroll
+                            for (int column = 1; column < N; ++column) {
+                                const Word index = moves.move[move][(column + next_phase) % N];
+                                const Word bit = 1u << tokens[(N + index - phase) % N];
+                                target = target * (N - column) + __popc(remaining & (bit - 1));
+                                remaining ^= bit;
+                            }
+                            if constexpr (layout == Layout::even) target /= 2;
                         }
-                        if constexpr (layout == Layout::even) target /= 2;
                         if (target >= owner.begin && target < owner.end) {
-                            discovered += admit<N, false, layout, false>(owner, target, 1u << next_phase);
+                            discovered += admit<N, false, layout, Packed>(owner, target, 1u << next_phase);
                         } else {
                             const Word slot = warp_reserve(&owner.counts->outgoing);
                             if (slot < owner.outgoing_capacity)
@@ -694,7 +785,7 @@ __device__ __forceinline__ Word rotate_mask_left(Word mask, Word shift) {
     return ((mask << shift) | (mask >> (N - shift))) & all_phases<N>;
 }
 
-template<int N, bool Multiset = false>
+template<int N, bool Multiset = false, bool Colored = false>
 __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* current_bits,
                                 Ring<N, Layout::dihedral> offset, Word count, RotationMoves moves,
                                 DihedralMultiset multiset) {
@@ -704,7 +795,12 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
     Word discovered = 0;
     if (thread < count) {
         const auto local = offset + thread;
-        Mask phases = read_phases<2 * N>(current_bits, local);
+        Mask phases;
+        if constexpr (Colored) {
+            phases = read_packed_color<2 * N>(owner.visited, local, owner.current_color, owner.field_bits);
+        } else {
+            phases = read_phases<2 * N>(current_bits, local);
+        }
         if (phases) {
             const auto ring = owner.begin + local;
             const Word forward = Word(phases) & all_phases<N>;
@@ -721,7 +817,7 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                 within |= rotate_mask_left<N>(reflected_backward, shift)
                           | (Mask(rotate_mask_left<N>(reflected_forward, shift)) << N);
             }
-            discovered = admit<N, false, layout, false>(owner, ring, within);
+            discovered = admit<N, false, layout, Colored>(owner, ring, within);
             if (moves.count) {
                 const Word distance = Multiset ? Word(ring / multiset.suffix_count) + 1 : 0;
                 const auto packed = Multiset ? decode_dihedral_multiset_ring<N>(ring, multiset, distance)
@@ -735,7 +831,7 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                             : dihedral_destination<N>(packed, phase, moves.move[move], moves.inverse[move]);
                         const auto target = id / (2 * N);
                         if (target >= owner.begin && target < owner.end) {
-                            discovered += admit<N, false, layout, false>(
+                            discovered += admit<N, false, layout, Colored>(
                                 owner, Ring<N, layout>(target), Mask{1} << (id % (2 * N)));
                         } else {
                             const Word slot = warp_reserve(&owner.counts->outgoing);
@@ -764,7 +860,7 @@ __global__ void expand(Owner<N, layout> owner, const Word* current_bits,
             local = record >> N;
             mask = Word(record) & all_phases<N>;
         } else if constexpr (TwoBit) {
-            mask = read_color<N, true>(owner.visited, local, owner.current_color);
+            mask = read_packed_color<N>(owner.visited, local, owner.current_color, owner.field_bits);
         } else {
             mask = read_phases<N>(current_bits, local);
         }
@@ -862,11 +958,74 @@ static __global__ void audit_visited_population(const Word* visited, size_t word
     add_layer_count(states, &counts->visited_population);
 }
 
+// All send/receive consumers finish before this scan. Each thread owns full
+// arena words, so sealing can retire the previous color without atomics.
+// Aligned transport tiles limit each CTA to its next-frontier phase interval.
+static __global__ void seal_packed_color(
+    Word* arena, uint64_t states, uint64_t owner_first_id, Word field_bits, Word current,
+    uint64_t words_per_tile, Word* tile_counts, uint64_t* captured, Word capture_capacity,
+    Counters* counts) {
+    const Word fields_per_word = word_bits / field_bits;
+    const uint64_t words = states / fields_per_word + (states % fields_per_word != 0);
+    const Word used_bits = UINT32_MAX >> (word_bits - fields_per_word * field_bits);
+    const Word low_bits = used_bits / ((1u << field_bits) - 1);
+    const uint64_t begin = tile_counts ? uint64_t(blockIdx.x) * words_per_tile : 0;
+    const uint64_t end = tile_counts && begin + words_per_tile < words ? begin + words_per_tile : words;
+    const uint64_t first = begin + threadIdx.x + (tile_counts ? 0 : uint64_t(blockIdx.x) * block_size);
+    const uint64_t step = tile_counts ? block_size : uint64_t(gridDim.x) * block_size;
+    unsigned long long next_states = 0, occupied = 0;
+    for (uint64_t index = first; index < end; index += step) {
+        const Word word = arena[index];
+        if (!word) continue;
+        if (word & ~(low_bits | (low_bits << 1))) atomicOr(&counts->overflow, 4u);
+        if (index + 1 == words && states % fields_per_word &&
+            word >> ((states % fields_per_word) * field_bits)) atomicOr(&counts->overflow, 4u);
+        const Word low = word & low_bits;
+        const Word high = (word >> 1) & low_bits;
+        const Word old = current == 1 ? (low & ~high) : (high & ~low);
+        const Word next = current == 1 ? (high & ~low) : (low & ~high);
+        next_states += __popc(next);
+        occupied += __popc(low | high);
+        if (!old) continue;
+        arena[index] = word | (old * 3);
+        if (captured) {
+            Word left = old;
+            const Word size = __popc(left);
+            Word offset = atomicAdd(&counts->records, size);
+            if (offset > capture_capacity || size > capture_capacity - offset) {
+                atomicOr(&counts->overflow, 4u);
+                continue;
+            }
+            while (left) {
+                captured[offset++] = owner_first_id + index * fields_per_word +
+                    Word(__ffs(left) - 1) / field_bits;
+                left &= left - 1;
+            }
+        }
+    }
+    if (tile_counts) {
+        __shared__ Word warp_sums[block_size / word_bits];
+        Word next = Word(next_states);
+        for (int offset = word_bits / 2; offset; offset /= 2)
+            next += __shfl_down_sync(0xffffffffu, next, offset);
+        if (threadIdx.x % word_bits == 0) warp_sums[threadIdx.x / word_bits] = next;
+        __syncthreads();
+        if (!threadIdx.x) {
+            Word total = 0;
+            for (Word subtotal : warp_sums) total += subtotal;
+            tile_counts[blockIdx.x] = total;
+        }
+    }
+    add_layer_count(next_states, &counts->sealed_states);
+    __syncthreads();
+    add_layer_count(occupied, &counts->visited_population);
+}
+
 template<int N, bool Sparse, Layout layout, bool TwoBit = false>
 __global__ void extract(Word* current_bits, const Record<N, layout>* current_records,
                         Ring<N, layout> begin, Ring<N, layout> work_count,
                         uint64_t* ids, Word capacity, Word* written,
-                        Word current_color) {
+                        Word current_color, Word field_bits) {
     constexpr Word phases = phase_count<N, layout>;
     using Index = Ring<N, layout>;
     const uint64_t stride = uint64_t(gridDim.x) * block_size;
@@ -879,7 +1038,7 @@ __global__ void extract(Word* current_bits, const Record<N, layout>* current_rec
             local = record >> N;
             mask = Word(record) & all_phases<N>;
         } else if constexpr (TwoBit) {
-            mask = read_color<N, false>(current_bits, local, current_color);
+            mask = read_packed_color<phases>(current_bits, local, current_color, field_bits);
         } else {
             mask = read_phases<phases>(current_bits, local);
         }

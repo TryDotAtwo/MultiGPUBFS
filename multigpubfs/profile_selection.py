@@ -130,22 +130,67 @@ def cluster_rank_hardware(env, host, *, device=None):
     return metadata
 
 
-def _compatible_recipe(profile, env, capabilities, packet_address):
+def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None, full_history=False):
+    # A legacy recipe cannot establish historical performance with worker
+    # settings its schema did not record. Let normal launch selection honor them.
+    retention = "1" if full_history else "0"
+    interval = profile.get("dense_interval")
+    product = profile.get("dense_product")
+    dense = product if product is not None else interval
+    frontier = "dense" if dense is not None else "queue"
+    if (env.get("MGBFS_BITMAP_FRONTIER", frontier) != frontier
+        or dense is None and (env.get("MGBFS_DENSE_ADJACENT_RANK") == "1" or any(key in env for key in (
+            "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX", "MGBFS_BITMAP_DENSE_PREFIX",
+        )))
+        or product is None and env.get("MGBFS_DENSE_PRODUCT_RANK") == "1"
+        or product is not None and "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX" in env
+        or any(key in env for key in (
+            "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
+            "MGBFS_SEGMENT_HISTORY_DIRECTORY", "MGBFS_SEGMENT_HISTORY_RAM_BYTES",
+            "MGBFS_SEGMENT_HISTORY_DISK_BYTES",
+        )) or any(env.get(key, "0") != "0" for key in (
+            "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_REDUCE_GENERATORS",
+            "MGBFS_SEGMENT_BITMAP_OWNER_ORDER", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
+            "MGBFS_SEGMENT_DENSE_OWNER_ADAPT",
+        )) or env.get("MGBFS_SEGMENT_FULL_HISTORY", retention) != retention):
+        return None
     backend = profile["memory_backend"]
     strategy = profile["strategy"]
     codec = profile["resident_codec"]
     wire = profile["packet_wire"]
+    packed = codec == "pack4-v1" or interval is not None
     required = {
         "segmented24": "segmented24_v1",
         "permutation_bitmap": "permutation_bitmap_v1",
     }[backend]
     if (capabilities.get(required) is not True
             or strategy != "atomic" and capabilities.get("segmented_strategies_v1", {}).get(strategy) is not True
-            or codec == "pack4-v1" and capabilities.get("bitmap_pack4_experimental_v1") is not True
+            or packed and capabilities.get("bitmap_pack4_experimental_v1") is not True
             or codec == "alphabet8-v1" and capabilities.get("segmented_resident_alphabet8_v1") is not True
             or profile["compact_transport"] and capabilities.get("segmented_packet_transport_v1") is not True
-            or profile["exact_exchange"] and capabilities.get("segmented_exact_exchange_v1") is not True):
+            or profile["exact_exchange"] and capabilities.get("segmented_exact_exchange_v1") is not True
+            or full_history and capabilities.get("segmented_hash_history_retention_v1") is not True):
         return None
+    if dense is not None and dense["prefix"] == "grouped" and capabilities.get(
+            "bitmap_dense_grouped_prefix_v1") is not True:
+        return None
+    if interval is not None:
+        from .memory_admission import BITMAP_MULTISET_INTERVAL_ABI
+        from .profile_registry import _dense_interval_kind
+
+        kind = _dense_interval_kind(graph, interval) if graph is not None else None
+        if (kind is None
+                or capabilities.get("bitmap_dense_rank_interval_v1") is not True
+                or kind == "multiset" and capabilities.get(BITMAP_MULTISET_INTERVAL_ABI) is not True):
+            return None
+    if product is not None:
+        from .profile_registry import _dense_product_graph
+
+        if (graph is None or any(capabilities.get(key) is not True for key in (
+                "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+                "permutation_bitmap_position_orbits_v1"))
+                or not _dense_product_graph(graph, product)):
+            return None
     if backend == "segmented24":
         bounded = bounded_hash_available(capabilities, env)
         if strategy == "batch":
@@ -161,12 +206,25 @@ def _compatible_recipe(profile, env, capabilities, packet_address):
         "MGBFS_SEGMENT_MAX_ROWS": profile["segment_rows"],
         "MGBFS_SEGMENT_COMPACT_POS": profile["compact_positions"],
         "MGBFS_SEGMENT_STRATEGY": strategy,
-        "MGBFS_SEGMENT_PACK4": codec == "pack4-v1",
+        "MGBFS_SEGMENT_PACK4": packed,
         "MGBFS_SEGMENT_RESIDENT_ALPHABET8": codec == "alphabet8-v1",
     }
     if backend == "permutation_bitmap":
-        settings["MGBFS_BITMAP_BANKS"] = profile["banks"]
+        if dense is None:
+            settings["MGBFS_BITMAP_BANKS"] = profile["banks"]
         settings["MGBFS_SEGMENT_BITMAP_OWNER_PAGE"] = profile["bitmap_owner_page"] or 0
+    if dense is not None:
+        settings.update(
+            MGBFS_BITMAP_FRONTIER="dense",
+            MGBFS_BITMAP_DENSE_PREFIX=dense["prefix"],
+            MGBFS_BITMAP_DENSE_ACTIVE_INDEX=any(dense["active_tiles_by_rank"]),
+            MGBFS_DENSE_ADJACENT_RANK=interval is not None and interval["adjacent_rank"],
+            MGBFS_DENSE_PRODUCT_RANK=product is not None,
+        )
+    if interval is not None:
+        settings["MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX"] = interval["suffix"]
+    if full_history:
+        settings["MGBFS_SEGMENT_FULL_HISTORY"] = "1"
     if backend == "segmented24" and strategy == "batch":
         settings["MGBFS_SEGMENT_HASH_SERIES"] = profile["hash_lookup_series_limit"] == 64
         settings["MGBFS_SEGMENT_HASH_PREFIX_PROBE"] = profile["batch_hash_prefix_probe"]
@@ -181,7 +239,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address):
             MGBFS_SEGMENT_PACKET_BYTE_DIRECT=wire["byte_direct_owner"],
             MGBFS_SEGMENT_PACKET_ROUTE_PROGRESS=wire["route_receive_progress"],
         )
-        if codec == "pack4-v1":
+        if packed and (interval is None or not interval["adjacent_rank"]):
             settings["MGBFS_SEGMENT_PACKET_PACK4"] = wire["wire_state_bytes_per_row"] == 0
         elif wire["wire_record_bytes_per_row"] == 16:
             width = wire["wire_state_bytes_per_row"]
@@ -203,9 +261,15 @@ def _compatible_recipe(profile, env, capabilities, packet_address):
         "shards": profile["shards"], "_batch": profile["batch"],
         "owner_lanes": profile["owner_lanes"], "queue_capacity": profile["queue_capacity"],
         "segment_rows": profile["segment_rows"],
-        "bitmap_pack4": codec == "pack4-v1",
+        "bitmap_pack4": packed,
         "resident_alphabet8": codec == "alphabet8-v1",
     }
+    if dense is not None:
+        layout = "cyclic"
+        if interval is not None:
+            suffix = interval["suffix"]
+            layout = {"suffix_length": suffix} if suffix else "lex-rank-interval"
+        options.update(bitmap_frontier="dense", bitmap_owner_layout=layout)
     return TraversalMemory(backend, strategy, "LIVE_ADMITTED_REGISTRY_PROFILE", options), settings
 
 
@@ -218,19 +282,31 @@ def _registry_pressure(inventory, profile):
     )
 
 
-def _validate_live_recipe(admission, profile, *, freeze_owner_cuts):
+def _validate_live_recipe(admission, profile, *, freeze_owner_cuts, full_history=False):
     plan = admission["plan"]
     defaults = {"compact_transport": False, "compact_route_lookahead": False,
                 "compact_packet_slots": 1, "compact_receive_slots": 1}
-    if (any(plan.get(key, defaults.get(key)) != profile[key] for key in
-            ("shards", "batch", "history_layers", "state_bytes", *defaults))
+    geometry = ("shards", "batch", "history_layers", "state_bytes", *defaults)
+    if (any(plan.get(key, defaults.get(key)) != profile[key] for key in geometry)
             or plan["queue_capacity"] < profile["queue_capacity"]):
         return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+    ranks = profile["rank_geometry"]
+    live = admission.get("rank_plans", [])
+    if full_history:
+        if (not isinstance(live, list) or len(live) != len(ranks)
+                or any(not isinstance(current, dict)
+                       or any(current.get(key, defaults.get(key)) != profile[key] for key in geometry)
+                       or current.get("queue_capacity", 0) < profile["queue_capacity"]
+                       for current in live)):
+            return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+        if any(rank["capacity_limit_per_rank"] is not None for rank in ranks):
+            return None, "EXPLICIT_CAPACITY_RECIPE"
+        if any(current.get("capacity", 0) < peak or rank["capacity"] < peak
+               for rank, current, peak in zip(ranks, live, profile["peak_resident_rows_by_rank"])):
+            return None, "RECIPE_LIVE_RETAINED_HISTORY_CAPACITY"
     cuts = profile["owner_cuts"]
     if cuts is None or admission.get("owner_cuts") == cuts:
         return admission, None
-    ranks = profile["rank_geometry"]
-    live = admission.get("rank_plans", [])
     if (not freeze_owner_cuts or len(live) != len(ranks)
             or any(rank["free_bytes_at_admission"] is None or rank["additional_reserve_bytes"] is None
                    or rank["capacity"] < peak or current.get("capacity", 0) < rank["capacity"]
@@ -251,7 +327,10 @@ def _validate_live_recipe(admission, profile, *, freeze_owner_cuts):
 def registry_launch_admission(admission, recipe):
     if _registry_pressure(admission["inventory"], recipe.evidence):
         raise RegistryAdmissionRefused("RECIPE_VRAM_PRESSURE")
-    accepted, refusal = _validate_live_recipe(admission, recipe.evidence, freeze_owner_cuts=True)
+    accepted, refusal = _validate_live_recipe(
+        admission, recipe.evidence, freeze_owner_cuts=True,
+        full_history=recipe.settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1",
+    )
     if refusal is not None:
         raise RegistryAdmissionRefused(refusal)
     return accepted
@@ -290,16 +369,23 @@ def _live_admit(graph, preset, native, env, capabilities, inventory, memory, set
                        env=planning, resident=False, capture_output=True, text=True)
     if result.returncode:
         return None, "RECIPE_REJECTED_BY_LIVE_ADMISSION"
-    return _validate_live_recipe(json.loads(result.stdout), profile, freeze_owner_cuts=freeze_owner_cuts)
+    return _validate_live_recipe(
+        json.loads(result.stdout), profile, freeze_owner_cuts=freeze_owner_cuts,
+        full_history=settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1",
+    )
 
 
 def registry_run_receipt(status, expected, report):
-    from .profile_registry import SCHEMA, _COMMON, _PLAN, _case_profile
+    from .profile_registry import SCHEMA, _COMMON, _PLAN, _case_profile, _confirmed_hash_full_history
 
     if expected is None:
         return status
     receipt = dict(status)
     historical_network = receipt.pop("historical_network_by_rank", None)
+    if status.get("hash_history_retention") == "full" and (
+            report.get("state_archive") is not None
+            or not _confirmed_hash_full_history(report, report.get("segment_memory_by_rank", []))):
+        return dict(receipt, runtime_geometry="UNVERIFIED")
     try:
         actual = _case_profile(report, report["devices"], SCHEMA)
     except (ValueError, TypeError, KeyError, IndexError):
@@ -308,6 +394,8 @@ def registry_run_receipt(status, expected, report):
     rank_fields = ("admitted_batch", "rows_per_bank", "capacity_limit_per_rank", "reserve_bytes")
     matches = (len(actual["rank_geometry"]) == len(expected["rank_geometry"])
                and all(actual[field] == expected[field] for field in fields)
+               and actual.get("dense_interval") == expected.get("dense_interval")
+               and actual.get("dense_product") == expected.get("dense_product")
                and all(left[field] == right[field] for left, right in
                        zip(actual["rank_geometry"], expected["rank_geometry"]) for field in rank_fields))
     receipt["runtime_geometry"] = "MATCHED" if matches else "CHANGED"
@@ -345,12 +433,14 @@ def _load_catalog(spec, env):
 
 def load_activated_catalog(spec, env, graph):
     """Read the saved default once, charging discovery to the optional phase."""
+    from .profile_registry import _GEOMETRY_SCHEMA
+
     deadline = time.monotonic() + 5
     catalog = None
     try:
         with profile_budget(deadline):
             candidate = _load_catalog(spec, env)
-            if candidate is not None and candidate.get("schema") == 2:
+            if candidate is not None and candidate.get("schema", 0) >= _GEOMETRY_SCHEMA:
                 digest = graph.digest()
                 if any(entry["graph_digest"] == digest for entry in candidate["entries"]):
                     profile_timeout(5)
@@ -361,9 +451,10 @@ def load_activated_catalog(spec, env, graph):
 
 
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
-                           hardware, inventory, packet_address, catalog=None):
+                           hardware, inventory, packet_address, catalog=None, save_all_states=False):
     from .native_distribution import runtime_identity
-    from .profile_registry import _NCCL_RUNTIME, hardware_key, matching_profiles
+    from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _hash_full_history_graph, _hash_full_history_shape,
+                                   hardware_key, matching_profiles)
 
     status = {"status": "NO_COMPATIBLE_PROFILE"}
     if spec is None:
@@ -377,7 +468,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 return None, None
             if "error" in catalog:
                 return None, {"status": "REGISTRY_UNAVAILABLE", "reason": catalog["error"]}
-            if not catalog["entries"] or catalog["schema"] < 2:
+            if not catalog["entries"] or catalog["schema"] < _GEOMETRY_SCHEMA:
                 return None, status
             supported = hardware()
             if supported is None:
@@ -428,14 +519,29 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 return None, status
 
             remaining_probes = 3
+            certified_full_history = None
 
             def admit(item):
-                nonlocal remaining_probes, status
+                nonlocal remaining_probes, status, certified_full_history
                 remaining_probes -= 1
                 _, arm, profile = item
                 profile_timeout(5)
                 recipe_preset = "maxmemory" if arm == "max_capacity" else "balanced"
-                candidate = _compatible_recipe(profile, env, capabilities, packet_address)
+                full_history = False
+                if _hash_full_history_shape(profile):
+                    if certified_full_history is None:
+                        certified_full_history = _hash_full_history_graph(graph)
+                    full_history = certified_full_history
+                    if full_history and save_all_states:
+                        status = {"status": "RECIPE_UNAVAILABLE", "reason": "FULL_HISTORY_STATE_ARCHIVE"}
+                        return None
+                if save_all_states and any(key in profile for key in ("dense_interval", "dense_product")):
+                    reason = ("DENSE_PRODUCT_STATE_ARCHIVE" if "dense_product" in profile
+                              else "DENSE_INTERVAL_STATE_ARCHIVE")
+                    status = {"status": "RECIPE_UNAVAILABLE", "reason": reason}
+                    return None
+                candidate = _compatible_recipe(profile, env, capabilities, packet_address,
+                                               graph=graph, full_history=full_history)
                 if candidate is None:
                     status = {"status": "RECIPE_UNAVAILABLE"}
                     return None
@@ -499,6 +605,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 "historical_ratio": entry["profiles"]["max_capacity"]["bfs_seconds"] / fastest,
                 "scope": "FULL_BFS_HISTORICAL_PROFILE",
             }
+            if recipe.settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1":
+                status["hash_history_retention"] = "full"
             if preset == "maxmemory":
                 if local_multigpu:
                     nccl = identity.get(_NCCL_RUNTIME)

@@ -118,6 +118,7 @@ def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
 @pytest.mark.parametrize("mode,expected_preset", [
     ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
+    ("distinct-baselines", "balanced"), ("dense-refused", "maxmemory"),
 ])
 def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(tmp_path, monkeypatch,
                                                                             mode, expected_preset):
@@ -126,20 +127,41 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     options = {"bitmap_frontier": "dense", "bitmap_pack4": True}
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_DENSE_LAYER", options)
     hash_memory = memory_admission.TraversalMemory("segmented24", "batch", "BOUNDED_HASH", {})
+    ordinary_balanced = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
+    distinct_baselines = mode in {"distinct-baselines", "dense-refused"}
+
+    def resolve(_graph, preset, *_args, **_kwargs):
+        if distinct_baselines:
+            return ordinary_balanced if preset == "balanced" else hash_memory
+        return hash_memory if mode == "different-codec" and preset == "maxmemory" else dense
+
+    def preflight(_graph, _native, candidates, *_args, **_kwargs):
+        admitted = dict.fromkeys(candidates, True)
+        if mode == "dense-refused":
+            admitted["ranked_dense"] = False
+        return admitted, {}
+
+    def profile(_graph, _native, envs, _preset, fallback, *_args, dense_domains, candidates, **_kwargs):
+        if distinct_baselines:
+            assert candidates[0] == "balanced_default"
+            assert envs["balanced_default"]["MGBFS_SEGMENT_STRATEGY"] == "warp"
+            assert envs["capacity_default"]["MGBFS_SEGMENT_STRATEGY"] == "batch"
+            assert envs["ranked_dense"]["MGBFS_SEGMENT_STRATEGY"] == "atomic"
+            assert dense_domains == {"ranked_dense": 1000}
+            assert ("ranked_dense" in candidates) == (mode != "dense-refused")
+        return {"selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback}}
+
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
         "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
     })
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
-    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda _graph, preset, *_a, **_k:
-                        hash_memory if mode == "different-codec" and preset == "maxmemory" else dense)
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", resolve)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k:
                         (None, None) if mode == "different-codec" else (dense, (1000, True)))
-    monkeypatch.setattr(distributed_launch, "profile_external_execution",
-                        lambda _g, _n, _e, _p, fallback, *_a, **_k: {
-                            "selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback},
-                        })
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_a, **_k: {"target_shards": 2})
     inventory_calls = [0, 0]
     admitted = []
@@ -159,7 +181,8 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
 
     def run_graph(_graph, output, *, device, memory_preset, **options):
         if output is None:
-            prepared = {"MGBFS_MEMORY_PRESET": memory_preset, "MGBFS_SEGMENT_MAX_ROWS": "4294967296"}
+            prepared = {"MGBFS_MEMORY_PRESET": memory_preset, "MGBFS_SEGMENT_MAX_ROWS": "4294967296",
+                        "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
             if mode == "different-transport" and memory_preset == "maxmemory":
                 prepared["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] = "127.0.0.1:1234"
             return prepared
@@ -183,15 +206,19 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
         worker.join(5)
         assert not worker.is_alive()
         assert len(production) == 2 and all(preset == expected_preset for _, preset, _ in production)
-        if mode == "fits":
+        if mode in {"fits", "distinct-baselines"}:
             assert admitted == [1, 2]
             assert all(binding["plan"]["plan"] == {"shards": 2, "batch": 64} for _, _, binding in production)
             assert report["execution_selection"]["fallback_reason"] == "CERTIFIED_DENSE_BALANCED_LIVE_ADMITTED"
+            assert report["cluster_memory_backend"] == "permutation_bitmap"
         else:
             assert admitted == ([1] if mode == "weak-rank" else [])
             assert all(binding is None for _, _, binding in production)
             if mode == "weak-rank":
                 assert report["execution_selection"]["fallback_reason"] == "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
+            if mode == "dense-refused":
+                assert report["execution_selection"]["selected"] == "capacity_default"
+                assert report["cluster_memory_backend"] == "segmented24"
     finally:
         for store in stores:
             store.close()
@@ -270,7 +297,7 @@ def test_coordinator_dispatches_a_sequence_of_jobs(tmp_path, monkeypatch):
     thread = Thread(target=peers[1].serve)
     thread.start()
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
-    session = open_session(gpus=2)
+    session = open_session(gpus=2, tune="off")
     try:
         assert peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None) == 0
         with pytest.raises(ValueError, match="PATH_TARGET_SHAPE"):
@@ -338,6 +365,221 @@ def test_caught_dispatch_error_closes_generation(tmp_path, monkeypatch):
                 peers[0].traverse(session, graph, tmp_path / "retry", "balanced", None)
     finally:
         peers[0].store.close()
+
+
+@pytest.mark.parametrize("rank_local_budgets", [True, False])
+def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypatch, rank_local_budgets):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from multigpubfs import distributed_launch, launch, native_distribution
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    coordinator = current_thread()
+    keys = launch._COLD_HISTORY_ENV
+    limits = ((str(1 << 20), str(4 << 20)), (str(2 << 20), str(8 << 20)))
+    directories = tuple(str(tmp_path / f"rank-{rank}-history") for rank in range(2))
+    capabilities = {
+        "segmented_network_agreement_v1": True,
+        "segmented_exact_cold_history_v1": True,
+        "segmented_exact_cold_history_rank_budget_v1": rank_local_budgets,
+    }
+
+    def runtime(*_args, **_options):
+        rank = int(current_thread() is not coordinator)
+        return "native", dict(zip(keys, (directories[rank], *limits[rank])))
+
+    launched = {}
+
+    def run_graph(_graph, _output, *, device, _native_env, **_options):
+        assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        launched[device] = tuple(_native_env[key] for key in keys)
+        return {}
+
+    monkeypatch.setattr(native_distribution, "native_runtime", runtime)
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    port = _port()
+    session_id = "rank-local-cold-capacity"
+    stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
+                     stores[rank], tmp_path) for rank in range(2)]
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 257)], [0, 1])
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(peers[1].serve)
+            if rank_local_budgets:
+                report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk",
+                                           "maxmemory", None)
+                assert report["cluster_memory_backend"] == "segmented24"
+                peers[0].stop()
+                worker.result(timeout=5)
+                assert launched == {rank: (directories[rank], *limits[rank]) for rank in range(2)}
+            else:
+                with pytest.raises(RuntimeError, match="CLUSTER_MEMORY_POLICY_ENV_MISMATCH"):
+                    peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk",
+                                      "maxmemory", None)
+                with pytest.raises(RuntimeError, match="CLUSTER_MEMORY_POLICY_ENV_MISMATCH|DISTRIBUTED_PEER_ERROR"):
+                    worker.result(timeout=5)
+                assert not launched
+    finally:
+        for store in stores:
+            store.close()
+
+
+@pytest.mark.parametrize("case", ["fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-old"])
+def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from multigpubfs import artifact_paths, distributed_launch, host_memory, launch, memory_admission, native_distribution
+
+    coordinator = current_thread()
+    arm = memory_admission.COLD_HISTORY_ARM
+    paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
+    for path in paths:
+        path.mkdir()
+    archive = case in {"archive", "archive-old"}
+    measured = case in {"pilot", "archive"}
+    history_paths = [tmp_path, tmp_path / "state-archives" / ("b" * 32)] if archive else paths
+    for path in history_paths:
+        path.mkdir(parents=True, exist_ok=True)
+    budgets = [host_memory.ColdHistoryBudget(
+        str(path), (rank + 1) << 20, (rank + 1) << 24, (rank + 1) << 26 if archive else None,
+    ) for rank, path in enumerate(history_paths)]
+    enabled = case == "fallback" or measured
+    archive_env = host_memory.STATE_ARCHIVE_DISK_ENV
+    keys = (*launch._COLD_HISTORY_ENV, archive_env)
+    prepared = {}
+    production = {}
+
+    def capability(*_):
+        return {
+            "segmented_network_agreement_v1": True,
+            "segmented_exact_exchange_v1": True,
+            "segmented_exact_cold_history_v1": True,
+            "segmented_exact_cold_history_rank_budget_v1": case != "missing-abi" or current_thread() is coordinator,
+            "graph_save_all_states_v1": True,
+            "graph_profile_state_archive_v1": True,
+            "graph_state_archive_rank_budget_v1": case != "archive-old" or current_thread() is coordinator,
+            "segmented_strategies_v1": {"batch": True},
+        }
+
+    def observe(path):
+        return None if case == "missing-disk" and path == paths[1] else {"directory": str(path)}
+
+    def plan_budgets(observations, *, archive_state_elements=None, history_coordinate_bytes):
+        assert [row["directory"] for row in observations] == [str(path) for path in history_paths]
+        assert archive_state_elements == (2 if archive else None)
+        assert history_coordinate_bytes == 8
+        return budgets
+
+    def expected_budget(rank):
+        budget = budgets[rank]
+        return (budget.directory, str(budget.ram_bytes), str(budget.disk_bytes),
+                str(budget.archive_disk_bytes) if archive else None)
+
+    def history_stats(budget):
+        return {
+            "rows": 1, "ram_budget_bytes": budget.ram_bytes, "disk_budget_bytes": budget.disk_bytes,
+            "disk_bytes": 64, "peak_disk_bytes_upper_bound": 128,
+        }
+
+    def run_graph(_graph, output, *, device, _native_env, **options):
+        limits = tuple(_native_env.get(key) for key in keys)
+        if limits[0] is not None:
+            assert limits == expected_budget(device)
+            assert options["memory_backend"] == "segmented24"
+            assert options["segment_strategy"] == "batch"
+            assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+            assert launch._PACKET_ADDR not in _native_env
+        if output is None:
+            if limits[0] is not None:
+                prepared[device] = limits
+            return _native_env
+        assert options.get("save_all_states", False) == archive
+        production[device] = (limits, options.get("_external_admission"))
+        layers = [1] * 4
+        return {"status": "COMPLETE", "layer_sizes": layers, "world": 2, "segment_memory_by_rank": [
+            {"banks": 3, "segment_strategy": "batch", "exact_exchange": True,
+             "exact_cold_history": history_stats(budget),
+             **({"state_archive_disk_budget_bytes": budget.archive_disk_bytes} if archive else {})}
+            for budget in budgets
+        ] if enabled else []}
+
+    def admit(_graph, _native, prepare, *_args, **_kwargs):
+        assert (arm in prepare) == enabled
+        return {key: case != "fallback" or key == arm for key in prepare}, {}
+
+    def profile(_graph, _native, environments, _preset, fallback, inventory, cluster, *_args, **_kwargs):
+        assert (arm in environments) == enabled
+        if not measured:
+            return {"selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback}}
+        assert tuple(environments[arm].get(key) for key in keys) == expected_budget(cluster.placement.rank)
+        if archive:
+            assert _kwargs["archive_directory"] == history_paths[cluster.placement.rank]
+        return {"selected": arm, "geometry": {"shards": 2, "batch": 64, "admission": None},
+                "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": arm,
+                             "matched_layer_sizes": [1] * 4,
+                             "selected_cold_history_by_rank": [
+                                 dict(history_stats(budget), state_archive_disk_budget_bytes=budget.archive_disk_bytes)
+                                 if archive else history_stats(budget) for budget in budgets
+                             ]}}
+
+    rank_plan = {"plan": {"shards": 2, "batch": 64}}
+
+    def readmit(_graph, _native, env, *_args):
+        assert tuple(env.get(key) for key in keys) == expected_budget(0)
+        return rank_plan
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", capability)
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    monkeypatch.setattr(host_memory, "cold_history_inventory", observe)
+    monkeypatch.setattr(host_memory, "cold_history_budgets", plan_budgets)
+    if archive:
+        monkeypatch.setattr("multigpubfs.cluster.secrets.token_hex", lambda _: "b" * 32)
+        monkeypatch.setattr(artifact_paths, "artifact_path", lambda path: tmp_path / path)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
+    monkeypatch.setattr(distributed_launch, "readmit_external_execution", readmit)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
+        "device": device, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
+        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
+    })
+
+    port = _port()
+    session_id = "automatic-disk-history"
+    stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
+                     stores[rank], paths[rank]) for rank in range(2)]
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4)], [0, 1])
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(peers[1].serve)
+            report = peers[0].traverse(
+                open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", None, save_all_states=archive,
+            )
+            peers[0].stop()
+            worker.result(timeout=5)
+        assert (report["execution_selection"]["selected"] == arm) == enabled
+        if case == "fallback":
+            assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
+            assert report["execution_selection"]["speed_status"] == "UNVERIFIED"
+        if measured:
+            assert report["execution_selection"]["production_prefix_confirmed"]
+        if enabled:
+            binding = {"plan": rank_plan, "artifacts": {"native": "bin", "cuda": "lib"}} if measured else None
+            assert prepared == {rank: expected_budget(rank) for rank in range(2)}
+            assert production == {rank: (expected_budget(rank), binding) for rank in range(2)}
+        else:
+            assert not prepared
+            assert production == dict.fromkeys(range(2), ((None,) * len(keys), None))
+    finally:
+        for store in stores:
+            store.close()
 
 
 def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_path, monkeypatch):
@@ -634,7 +876,7 @@ def test_owner_csr_output(tmp_path, monkeypatch, direction):
         store = ControlStore(placement.host, port, rank, placement.session_id, 5, token="owner-files")
         peers.append(Cluster(placement, store, scratch))
     graph = GraphDefinition.permutation([[1, 0], [1, 0]], [0, 1])
-    session = open_session(gpus=2, executable="native")
+    session = open_session(gpus=2, executable="native", tune="off")
     options = dict(targets=[[1, 0]], direction=direction, goal_mode="window", extra_steps=2,
                    lineage_cache_bytes=32, max_seconds=0)
     try:
@@ -744,9 +986,100 @@ def test_native_window_rejects_invalid_lineage_directory_before_dispatch(tmp_pat
     invalid.write_bytes(b"existing file")
     placement = Placement(0, 0, 2, "127.0.0.1", 29501, 29502, 29503, "test", 29504)
     coordinator = Cluster(placement, None, tmp_path)
-    session = open_session(gpus=2)
+    session = open_session(gpus=2, tune="off")
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     options = dict(goal_mode="window", direction="forward", preset="balanced",
                    lineage_dir=invalid, targets=[[1, 0]])
     with pytest.raises(FileExistsError):
         Cluster.solve(coordinator, session, graph, tmp_path / "output", options)
+
+
+def test_cluster_analytic_xor_keeps_workers_on_the_same_command(tmp_path, monkeypatch):
+    from time import sleep
+
+    from multigpubfs.cluster import _active
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    pytest.importorskip("pyarrow")
+    for override in ("MGBFS_NATIVE_DISTRIBUTED_NEAREST", "MGBFS_PROFILE_REGISTRY",
+                     _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(override, raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    port = _port()
+    stores = [ControlStore("127.0.0.1", port, rank, "analytic-session", 1) for rank in range(2)]
+    peers = [Cluster(Placement(rank, 0, 2, "127.0.0.1", port, port+1, port+2, "analytic-session"),
+                     stores[rank], tmp_path) for rank in range(2)]
+    collective_ranks = []
+
+    def run_collective(self, job, output):
+        assert job["mode"] == "traverse" and job["native_options"] == {"memory_backend": "segmented24"}
+        collective_ranks.append((self.placement.rank, self.sequence))
+        if self.placement.rank == 0:
+            output.mkdir()
+            (output / "states.json").write_text(
+                '{"current":[[1,0]],"previous_small":[[0,1]]}', encoding="utf-8",
+            )
+            return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1],
+                        cluster_memory_backend="segmented24")
+
+    monkeypatch.setattr(Cluster, "_run", run_collective)
+    thread = Thread(target=peers[1].serve)
+    thread.start()
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    active = _active.set(peers[0])
+    try:
+        sleep(1.2)  # Longer than the worker control-store outage timeout.
+        assert thread.is_alive()
+        with open_session(gpus=2, output_root=tmp_path) as session:
+            traversal = session.traverse(graph, output=tmp_path / "bfs", save_all_states=True)
+            result = session.solve(graph, targets=[[1, 0]], goal_mode="window", extra_steps=2,
+                                   output=tmp_path / "analytic")
+            assert traversal.report["backend"] == "analytic_xor" and traversal.bfs_completed
+            assert traversal.layer_sizes == [1, 1]
+            assert [list(traversal.iter_states(depth)) for depth in range(2)] == [[(0, 1)], [(1, 0)]]
+            assert [peer.sequence for peer in peers] == [0, 0]
+            collective = session.traverse(graph, output=tmp_path / "collective",
+                                          native_options={"memory_backend": "segmented24"})
+            assert collective.layer_sizes == [1, 1]
+        assert result.report["backend"] == "analytic_xor"
+        assert result.report["completed_through_length"] == 3
+        assert [row["generator_ids"] for row in result.iter_paths()] == [[0], [0, 0, 0]]
+        assert sorted(collective_ranks) == [(0, 0), (1, 0)]
+    finally:
+        _active.reset(active)
+        peers[0].stop()
+        thread.join(5)
+        for store in stores:
+            store.close()
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("distributed_supported", [True, False])
+def test_local_distributed_path_override_uses_live_native_admission(tmp_path, monkeypatch, distributed_supported):
+    from multigpubfs import api, path_search
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MGBFS_NATIVE_DISTRIBUTED_NEAREST", "1")
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_NEAREST, raising=False)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("native", {}))
+    monkeypatch.setattr(api.BfsSession, "_native_devices", lambda self, *args: (0, 1))
+    monkeypatch.setattr(api, "_require_memory_backend", lambda *args: {
+        "graph_path_nearest_v1": True, "graph_path_nearest_distributed_v1": distributed_supported,
+    })
+
+    def solve(_graph, *, output, **options):
+        output.mkdir()
+        return options
+
+    monkeypatch.setattr(path_search, "solve", solve)
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[[1, 0]])
+    if distributed_supported:
+        assert result["native"] == ("native", {}, (0, 1), True)
+        assert "_analytic_xor" not in result
+    else:
+        assert "native" not in result
+        assert result["_analytic_xor"].has_analytic_distance

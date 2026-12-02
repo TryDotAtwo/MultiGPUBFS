@@ -15,11 +15,14 @@ import time
 _MODES = {"dense": 0, "ring": 1}
 _LEGACY_DEGREES = (9, 12, 13)
 _ARENA_MODES = {"three-plane": 4, "two-bit": 8}
+_ORBIT_MODES = {2: 16, 3: 0, 4: 32, 8: 64, "packed3": 128, 5: 256, 6: 512, 7: 1024}
+_ORBIT_WIDTH_OPTIONS = {str(width): width for width in _ORBIT_MODES}
+_DIHEDRAL_BITS_ENV = "MGBFS_DIHEDRAL_BITS"
+_ORBIT_BITS_ENV = "MGBFS_ORBIT_BITS"
 _ARENA_FAMILIES = {(14, 9), (18, 9)}
 _MAX_DEGREE = 16
 _MAX_ROTATION_DEGREE = 13
 _MAX_OFF_RING_MOVES = 16
-_MIN_AUTOMATIC_ROTATION_DOMAIN = 1 << 28
 _MAX_DEVICES = 128
 _LAYER_CAPACITY = 4096
 _TERMINAL_CAPACITY = 4096
@@ -93,19 +96,19 @@ def _rank_layout(n, k, arena=None):
     return "permutations", math.factorial(n - 1)
 
 
-def _rotation_actions(graph, max_seconds):
+def _rotation_coordinate_plans(graph, max_seconds):
     """Translate an explicit positional cycle and other exact permutation moves."""
     if graph.action["kind"] != "permutation":
-        return None
+        return ()
     identity = tuple(range(graph.state_elements))
     moves = sorted(set(map(tuple, graph.action["generators"])) - {identity})
     active = tuple(index for index in identity if any(move[index] != index for move in moves))
     n = len(active)
     if (not 3 <= n <= _MAX_ROTATION_DEGREE or len(moves) > n - 1 + _MAX_OFF_RING_MOVES
             or len({graph.start[i] for i in active}) != n):
-        return None
-    best = None
-    full = False
+        return ()
+    plans = []
+    seen = set()
     for cycle in moves:
         coordinates = [active[0]]
         for _ in range(n - 1):
@@ -133,14 +136,24 @@ def _rotation_actions(graph, max_seconds):
         for support in supports:
             if len(support) == 2:
                 separation_gcd = math.gcd(separation_gcd, support[1] - support[0])
-        full |= separation_gcd == 1
-        if best is None or shifts > best["rotation_shifts"]:
-            best = {"n": n, "rank_layout": layout, "rank_domain": rings * n, "mode": "dense",
-                    "coordinates": coordinates, "rotation_moves": rows, "rotation_shifts": shifts,
-                    "ring_capacity": 0, "max_seconds": max_seconds}
-    if best is not None:
-        best["rotation_full_domain"] = full
-    return best
+        key = tuple(sorted(rows))
+        if key in seen:
+            continue
+        seen.add(key)
+        adjacent = sum(
+            len(support) == 2 and (support[1] - support[0]) in (1, n - 1)
+            for support in supports
+        )
+        plans.append({"n": n, "rank_layout": layout, "rank_domain": rings * n, "mode": "dense",
+                      "coordinates": coordinates, "rotation_moves": key, "rotation_shifts": shifts,
+                      "ring_capacity": 0, "max_seconds": max_seconds,
+                      "rotation_full_domain": separation_gcd == 1 or layout == "cyclic",
+                      "rotation_adjacent_moves": adjacent})
+    return tuple(sorted(plans, key=lambda plan: (-plan["rotation_shifts"], -plan["rotation_adjacent_moves"])))
+
+
+def _rotation_actions(graph, max_seconds):
+    return next(iter(_rotation_coordinate_plans(graph, max_seconds)), None)
 
 
 def dihedral_request(graph, max_seconds):
@@ -210,7 +223,7 @@ def prepare(graph, max_seconds, options):
     return request
 
 
-def automatic_requests(graph, max_seconds, env):
+def automatic_requests(graph, max_seconds, env, *, explore_coordinates=False):
     from .memory_admission import explicit_frontier_environment
     from .work_limits import normalize
 
@@ -219,27 +232,17 @@ def automatic_requests(graph, max_seconds, env):
         return ()
     relation = _rotation_reversal(graph)
     if relation is None:
-        general = _rotation_actions(graph, normalize(max_seconds))
-        if general is not None and general["rank_domain"] >= _MIN_AUTOMATIC_ROTATION_DOMAIN and general["rotation_full_domain"] and (
-            2 * general["rotation_shifts"] >= len(general["rotation_moves"])
-        ):
-            return (general,)
-        return ()
+        general = tuple(plan for plan in _rotation_coordinate_plans(graph, normalize(max_seconds))
+                        if plan["rotation_full_domain"] and plan["rank_layout"] != "cyclic")
+        return general if explore_coordinates else general[:1]
     coordinates, k = relation
     n = len(coordinates)
-    if not 8 <= n <= _MAX_DEGREE and (n, k) not in _ARENA_FAMILIES:
+    if not 8 <= n <= _MAX_DEGREE:
         return ()
-    automatic_arenas = ("three-plane", "two-bit") if (n, k) in _ARENA_FAMILIES else (None,)
-    result = []
-    for arena in automatic_arenas:
-        layout, rings = _rank_layout(n, k, arena)
-        if rings * n < 1 << 16 or n > 13 and layout in {"permutations", "even_permutations"}:
-            continue
-        options = {"topspin_frontier": "dense"}
-        if arena is not None:
-            options["topspin_arena"] = arena
-        result.append(prepare(graph, max_seconds, options))
-    return result
+    layout, rings = _rank_layout(n, k)
+    if rings * n < 1 << 16 or n > 13 and layout in {"permutations", "even_permutations"}:
+        return ()
+    return (prepare(graph, max_seconds, {"topspin_frontier": "dense"}),)
 
 
 class _Result(ct.Structure):
@@ -293,13 +296,13 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
     slot = phases * edges
     payload_bytes = 8 if math.factorial(request["n"]) > _ABSENT else 4
     budgets = tuple(max(0, item["free_bytes"] - item.get("additional_reserve_bytes", 0)) for item in inventory)
+    bits = request.get("dihedral_bits", 3)
 
     def guarded_bytes(count):
         states = count * phases
-        # Native allocates three u32 planes, one counter record and the bounded
-        # evidence buffer. Reserve the minimum usable exchange tile for each
-        # live rank; native admission may choose a larger tile from remaining VRAM.
-        gpu = 12 * ((states + 31) // 32) + 40 + 8 * min(states, _TERMINAL_CAPACITY)
+        slots = 32 // (3 if bits == "packed3" else bits)
+        bitmap = (3 * ((states + 31) // 32) if bits == 3 else (states + slots - 1) // slots) * 4
+        gpu = bitmap + 40 + 8 * min(states, _TERMINAL_CAPACITY)
         if count and world > 1:
             send = min(states * edges, slot)
             receive = min((rings - count) * phases * edges, slot)
@@ -342,22 +345,90 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
     return boundaries[1:], tuple(guarded_bytes(count) for count in counts)
 
 
-def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=None, v2_available=False):
+def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=None, v2_available=False,
+                   memory_preset="balanced", dihedral_modes=0):
     """Admit an exact local orbit ABI and its full per-rank memory geometry."""
     if (not 1 <= len(devices) <= _MAX_DEVICES or len(set(devices)) != len(devices)
             or any(type(device) is not int or not 0 <= device < _ABSENT for device in devices)):
         raise FrontierUnavailable("DIHEDRAL_FRONTIER_TOPOLOGY: expected distinct CUDA devices visible in one process")
     if not inventory or len(inventory) != len(devices) or any(type(row.get("free_bytes")) is not int for row in inventory):
         raise FrontierUnavailable("DIHEDRAL_FRONTIER_INVENTORY_UNAVAILABLE: missing live per-device VRAM")
+    explicit = env.get(_DIHEDRAL_BITS_ENV, env.get(_ORBIT_BITS_ENV))
+    if explicit is not None and explicit not in _ORBIT_WIDTH_OPTIONS:
+        raise FrontierUnavailable("Orbit status width must be 2 through 8 or packed3")
+    widths = ((_ORBIT_WIDTH_OPTIONS[explicit],) if explicit is not None else
+              (2, 3) if memory_preset == "maxmemory" else (3, 2))
     if v2_available:
         # key-info already loaded and queried this CUDA library. The actual
         # traversal verifies the selected ABI again before it allocates.
         abi = 2
     else:
         _, library = _frontier_dependency(native, env)
-        abi = _invoke(dict(request, library=library, devices=devices, probe_abi=True), env, deadline)["dihedral_abi"]
-    ends, required = _dihedral_owner_plan(request, inventory, weighted=abi >= 2)
-    return dict(request, owner_ends=ends, guarded_minimum_bytes_by_rank=required, dihedral_abi=abi)
+        probe = _invoke(dict(request, library=library, devices=devices, probe_abi=True), env, deadline)
+        abi, dihedral_modes = probe["dihedral_abi"], probe.get("dihedral_modes", 0)
+    last_refusal = None
+    for bits in widths:
+        if bits != 3 and (abi < 2 or not ((dihedral_modes or 0) & _ORBIT_MODES[bits])):
+            last_refusal = last_refusal or FrontierUnavailable(
+                f"DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: {bits}-bit arena is unavailable")
+            continue
+        candidate = dict(request, dihedral_bits=bits)
+        try:
+            ends, required = _dihedral_owner_plan(candidate, inventory, weighted=abi >= 2)
+        except FrontierUnavailable as error:
+            last_refusal = error
+            continue
+        return dict(candidate, owner_ends=ends, guarded_minimum_bytes_by_rank=required, dihedral_abi=abi)
+    raise last_refusal
+
+
+def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, modes, deadline):
+    if _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env:
+        return
+    for width, flag in _ORBIT_MODES.items():
+        if width == orbit["dihedral_bits"] or flag and not (modes & flag):
+            continue
+        try:
+            yield admit_frontier(graph, native, dict(env, MGBFS_DIHEDRAL_BITS=str(width)),
+                                 devices, orbit, inventory, deadline=deadline,
+                                 v2_available=True, dihedral_modes=modes)
+        except FrontierUnavailable:
+            continue
+
+
+def storage_candidates(requests, preset, env, *, explore=False):
+    for request in requests:
+        if (_ORBIT_BITS_ENV in env or "arena" in request or
+                request.get("orbit_kind") == "dihedral" or request["mode"] != "dense"):
+            yield request
+            continue
+        packed = dict(request, orbit_storage_bits=2)
+        yield from (packed, request) if preset == "maxmemory" else (request, packed)
+        if explore:
+            for bits in ("packed3", 4, 5, 6, 7, 8):
+                yield dict(request, orbit_storage_bits=bits)
+
+
+def rotation_execution_candidates(graph, max_seconds, preset, env):
+    requests = automatic_requests(graph, max_seconds, env, explore_coordinates=True)
+    candidates = {}
+    for index, coordinates in enumerate(requests):
+        for request in storage_candidates((coordinates,), preset, env, explore=index == 0):
+            width = request.get("orbit_storage_bits", 3)
+            candidates[f"rotation_dense_{index}_{width}bit"] = request
+        if coordinates.get("rotation_adjacent_moves") and "MGBFS_ORBIT_DIRECT_STEPS" not in env:
+            request = next(storage_candidates((coordinates,), preset, env))
+            candidates[f"rotation_dense_{index}_decoded"] = dict(request, rotation_direct_steps=False)
+    return candidates
+
+
+def _arena_flags(library, symbol="mgbfs_topspin_arena_modes_v1"):
+    modes = getattr(library, symbol, None)
+    if modes is None:
+        return 0
+    modes.argtypes = []
+    modes.restype = ct.c_uint32
+    return modes()
 
 
 def _native_call(request):
@@ -380,7 +451,7 @@ def _native_call(request):
         if orbit == "dihedral":
             function, abi = _dihedral_function(library, request)
             if request.get("probe_abi"):
-                return {"dihedral_abi": abi}
+                return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0}
             if abi < request.get("dihedral_abi", 1):
                 raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: live library changed after planning")
         else:
@@ -406,12 +477,18 @@ def _native_call(request):
         function = getattr(library, "mgbfs_topspin_traverse_v2", None)
     arena = request.get("arena")
     mode = _MODES[request["mode"]] if arena is None else _ARENA_MODES[arena]
+    if request.get("orbit_kind") == "dihedral":
+        bits = request.get("dihedral_bits", 3)
+        mode = _ORBIT_MODES[bits]
+        if mode and (abi < 2 or not (_arena_flags(library) & mode)):
+            raise FrontierUnavailable(f"DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: {bits}-bit arena is unavailable")
+    elif request.get("orbit_storage_bits", 3) != 3:
+        bits = request["orbit_storage_bits"]
+        mode = _ORBIT_MODES[bits]
+        if function is None or not (_arena_flags(library, "mgbfs_orbit_packed_modes_v1") & mode):
+            raise FrontierUnavailable(f"ORBIT_FRONTIER_NATIVE_ABI_UNAVAILABLE: {bits}-bit arena is unavailable")
     if arena is not None:
-        supported_modes = getattr(library, "mgbfs_topspin_arena_modes_v1", None)
-        if supported_modes is not None:
-            supported_modes.argtypes = []
-            supported_modes.restype = u32
-        if function is None or supported_modes is None or not (supported_modes() & mode):
+        if function is None or not (_arena_flags(library) & mode):
             raise FrontierUnavailable(f"TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild CUDA library for {arena}")
     terminal_id = u64
     if function is None:
@@ -589,7 +666,15 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         raise ValueError("TOPSPIN_FRONTIER_CUDA_DEVICE_RANGE")
     dependency, library = _frontier_dependency(native, env)
     started = time.monotonic()
+    bits = env.get(_ORBIT_BITS_ENV)
+    if bits is not None and bits not in _ORBIT_WIDTH_OPTIONS:
+        raise ValueError(f"{_ORBIT_BITS_ENV} expects 2 through 8 or packed3")
+    if (bits is not None and request.get("orbit_kind") != "dihedral" and
+            request["mode"] == "dense" and "arena" not in request):
+        request = dict(request, orbit_storage_bits=_ORBIT_WIDTH_OPTIONS[bits])
     arguments = dict(request, devices=devices, library=library)
+    if "rotation_direct_steps" in request:
+        env = dict(env, MGBFS_ORBIT_DIRECT_STEPS="1" if request["rotation_direct_steps"] else "0")
     native_result = (_invoke(arguments, env) if pilot_deadline is None
                      else _invoke(arguments, env, pilot_deadline))
     sizes = native_result["layers"]
@@ -651,7 +736,10 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         "sampled_used_bytes_by_device": native_result["sampled_used_bytes"],
         "sent_bytes": native_result["sent_bytes"], "sent_messages": native_result["sent_messages"],
     }
+    if "orbit_storage_bits" in request:
+        report["orbit_storage_bits_per_state"] = request["orbit_storage_bits"]
     if dihedral:
+        report["orbit_storage_bits_per_state"] = request.get("dihedral_bits", 3)
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
         report["orbit_full_domain_certified"] = full_domain
@@ -662,10 +750,19 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
             report["layer_committed_seconds"] = native_result["layer_committed_seconds"]
     elif generalized:
         report["rotation_shifts"] = request["rotation_shifts"]
+        report["rotation_adjacent_moves"] = request.get("rotation_adjacent_moves", 0)
+        if "rotation_direct_steps" in request:
+            report["rotation_direct_steps"] = request["rotation_direct_steps"]
         report["rotation_off_ring_generators"] = len(request["rotation_moves"]) - request["rotation_shifts"]
         report["rotation_full_domain_certified"] = request["rotation_full_domain"]
     else:
         report["topspin_k"] = request["k"]
+    if "orbit_storage_bits_per_state" in report:
+        width = report["orbit_storage_bits_per_state"]
+        report["orbit_storage_layout"] = "three_planes" if width == 3 else "word_packed"
+        width = 3 if width == "packed3" else width
+        report["orbit_storage_bits_per_state"] = width
+        report["orbit_storage_slots_per_word"] = 32 if report["orbit_storage_layout"] == "three_planes" else 32 // width
     if "arena" in request:
         report["topspin_arena"] = request["arena"]
     output.mkdir(parents=True, exist_ok=False)

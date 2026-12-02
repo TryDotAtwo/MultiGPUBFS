@@ -1,25 +1,30 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
+from itertools import combinations
 import json
+from math import comb
 import os
 from pathlib import Path
 import subprocess
+import time
 from urllib.error import HTTPError
 
 import pytest
 
 from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.profile_registry import (
+    _path,
     export_profiles,
     hardware_key,
     main,
     matching_profile,
     publish_github_registry,
     read_profile_registry,
+    verify_evidence,
     verify_publication,
 )
-from multigpubfs.profile_selection import cluster_hardware
+from multigpubfs.profile_selection import cluster_hardware, registry_run_receipt, select_registry_recipe
 from multigpubfs.traversal_receipt import merge_terminal_evidence, read_terminal_evidence, write_terminal_evidence
 
 
@@ -37,7 +42,8 @@ def _write(path, value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _case(path, graph, layers, *, seconds, pack4=False, full=False, compact=None, devices=INVENTORY["devices"]):
+def _case(path, graph, layers, *, seconds, pack4=False, full=False, compact=None, devices=INVENTORY["devices"],
+          layer_sizes=None):
     path.mkdir()
     compact = layers if compact is None else compact
     digest = graph.digest()
@@ -60,7 +66,8 @@ def _case(path, graph, layers, *, seconds, pack4=False, full=False, compact=None
              "admitted_batch": 128 if pack4 else 64, "rows_per_bank": 512 + i,
              "peak_live_rows": 2, "packet_transport": packet} for i, device in enumerate(devices)]
     report = {
-        "status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": [len(layer) for layer in layers],
+        "status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED",
+        "layer_sizes": [len(layer) for layer in layers] if layer_sizes is None else layer_sizes,
         "graph_digest": digest, "devices": devices, "bfs_seconds": seconds,
         "backend": "EXPERIMENTAL_PERMUTATION_BITMAP" if pack4 else "EXPERIMENTAL_SEGMENTED24",
         "states_sha256": _write(path / "states.json", {"current": compact[-1], "previous_small": compact[-2]}),
@@ -146,6 +153,232 @@ def test_pair_export_pin_cache_and_exact_matching(tmp_path, monkeypatch):
     evidence_path.write_bytes(evidence_path.read_bytes() + b" ")
     with pytest.raises(ValueError, match="ENTRY_MISMATCH"):
         verify_publication(catalog, evidence)
+
+
+def test_registry_rejects_mapped_hash_evidence_before_dropping_worker_state(tmp_path):
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    layers = [[[0, 1]], [[1, 0]]]
+    baseline = _case(tmp_path / "balanced", graph, layers, seconds=1.0)
+    capacity = _case(tmp_path / "maxmemory", graph, layers, seconds=1.5)
+    catalog, evidence_dir = tmp_path / "catalog.json", tmp_path / "evidence"
+    report_path = capacity / "report.json"
+    report = json.loads(report_path.read_bytes())
+    for rank in report["segment_memory_by_rank"]:
+        rank.update(segment_strategy="batch", hash_lookup_series_limit=64, batch_hash_prefix_probe=True)
+    _write(report_path, report)
+
+    def export():
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence_dir)
+
+    entry = export()
+    evidence_path = evidence_dir / (entry["evidence_sha256"] + ".json")
+    witness = json.loads(_path(evidence_path).read_bytes())
+    report["segment_memory_by_rank"][0]["hash_snapshot_mapped_host_installations"] = 1
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+        export()
+    report["segment_memory_by_rank"][0].update(
+        hash_snapshot_mapped_host_installations=0, hash_index_mapped_host_limit_bytes=32 << 20,
+    )
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+        export()
+    assert read_profile_registry(catalog)["entries"] == [entry]
+
+    saved_report = witness["cases"]["max_capacity"]["report"]
+    saved_report["segment_memory_by_rank"][0]["hash_snapshot_mapped_peak_bytes"] = -1
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+        verify_evidence(json.dumps(witness).encode())
+
+
+def test_registry_exports_full_hash_history_with_explicit_rank_geometry(tmp_path):
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    layers = [[[0, 1]], [[1, 0]]]
+    baseline = _case(tmp_path / "balanced", graph, layers, seconds=1.0)
+    capacity = _case(tmp_path / "maxmemory", graph, layers, seconds=1.5)
+    catalog, evidence_dir = tmp_path / "catalog.json", tmp_path / "evidence"
+    report_path = capacity / "report.json"
+    report = json.loads(report_path.read_bytes())
+    report["execution_selection"] = {"selected": "hash_full_history"}
+    for plan in (report["plan"], *report["rank_plans"]):
+        plan["history_layers"] = 1
+    for rank in report["segment_memory_by_rank"]:
+        rank.update(segment_strategy="batch", hash_lookup_series_limit=64)
+    _write(report_path, report)
+
+    def export():
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence_dir)
+
+    entry = export()
+    profile = entry["profiles"]["max_capacity"]
+    assert (profile["history_layers"], profile["banks"], profile["strategy"]) == (1, 1, "batch")
+    verify_publication(catalog, evidence_dir)
+
+    del report["rank_plans"][-1]["history_layers"]
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+        export()
+
+
+@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed"])
+def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monkeypatch, mode):
+    adjacent, mixed = mode == "adjacent", mode == "mixed"
+    if mixed:
+        width, block_size = 21, 3
+        start = list(range(width))
+        start[-2], start[-1] = start[-1], start[-2]
+        generators, final, sizes = [], [], [1]
+        for offset in range(0, width, block_size):
+            final.extend(reversed(start[offset:offset + block_size]))
+            for position in range(offset, offset + block_size - 1):
+                move = list(range(width))
+                move[position], move[position + 1] = move[position + 1], move[position]
+                generators.append(move)
+            following = [0] * (len(sizes) + block_size)
+            for depth, count in enumerate(sizes):
+                for shift, local in enumerate((1, 2, 2, 1)):
+                    following[depth + shift] += count * local
+            sizes = following
+        graph = GraphDefinition.permutation(generators, start)
+        layers = [[graph.successor(final, label) for label in range(len(generators))], [final]]
+        assert sum(sizes) == 6 ** 7 > 32768
+    else:
+        graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
+        layers, sizes = graph.exact_layers(16), None
+    original = _case(tmp_path / "balanced", graph, layers, seconds=2.0, layer_sizes=sizes)
+    capacity = _case(tmp_path / "maxmemory", graph, layers, seconds=4.0, pack4=not mixed, layer_sizes=sizes)
+    dense = _case(tmp_path / "dense", graph, layers, seconds=1.0, pack4=True, layer_sizes=sizes)
+    catalog, evidence_dir = tmp_path / "catalog.json", tmp_path / "evidence"
+
+    def export(baseline):
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence_dir)
+
+    previous = export(original)
+    report_path = dense / "report.json"
+    report = json.loads(report_path.read_bytes())
+    suffix = None if mixed else 0 if adjacent else 1
+    mode_layout = {"suffix": "suffix-interval", "adjacent": "lex-rank-interval", "mixed": "cyclic"}
+    for rank in report["segment_memory_by_rank"]:
+        rank.update(resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                    bitmap_owner_layout=mode_layout[mode],
+                    bitmap_owner_suffix=suffix, bitmap_xor_route=False,
+                    bitmap_bytes=8, frontier_bitmap_bytes=16, frontier_workspace_bytes=2048,
+                    transport_device_peak_bytes=1024,
+                    frontier_tile_index={"prefix_layout": "grouped", "capacity_tiles": 1})
+        rank["packet_transport"].update(adjacent_rank_action=adjacent, product_rank_action=mixed,
+                                        mixed_rank_action=mixed, rank_prefilter_enabled=False)
+        if adjacent or mixed:
+            rank["packet_transport"].update(wire_record_bytes_per_row=4, pack4_direct_owner=False)
+        if mixed:
+            domain = sum(sizes)
+            bitmap_bytes = ((domain // 2 + 63) // 64) * 8
+            rank.update(bitmap_domain=domain, bitmap_owner_rows=domain // 2, bitmap_logical_owner=1 - rank["rank"],
+                        product_route_generators=graph.generator_count, bitmap_bytes=bitmap_bytes,
+                        frontier_bitmap_bytes=2 * bitmap_bytes)
+            rank["packet_transport"]["destination_local_rank_bytes"] = 4
+    if mixed:
+        for plan in [report["plan"], *report["rank_plans"]]:
+            plan["state_bytes"] = 1
+    _write(report_path, report)
+    preferred = export(dense)
+    assert read_profile_registry(catalog)["schema"] == 3
+    assert previous in read_profile_registry(catalog)["entries"]
+    verify_publication(catalog, evidence_dir)
+
+    inventory = {row["device"]: row for row in INVENTORY["inventory"]}
+    rows = [dict(inventory[device], free_bytes=8 << 30, additional_reserve_bytes=0)
+            for device in INVENTORY["devices"]]
+    settings = []
+
+    def graph_plan(command, *, env, **_):
+        settings.append(env)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
+            "plan": report["plan"], "rank_plans": report["rank_plans"], "inventory": rows,
+        }))
+
+    monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *_: RUNTIME)
+    monkeypatch.setattr("multigpubfs.profile_selection.query", graph_plan)
+    capabilities = {key: True for key in ("segmented24_v1", "permutation_bitmap_v1",
+                                           "segmented_packet_transport_v1", "bitmap_dense_grouped_prefix_v1",
+                                           "segmented_exact_exchange_v1")}
+    if mixed:
+        capabilities.update(bitmap_dense_product_rank_v1=True, bitmap_dense_mixed_rank_v1=True,
+                            permutation_bitmap_position_orbits_v1=True)
+    else:
+        capabilities.update(bitmap_pack4_experimental_v1=True, bitmap_dense_rank_interval_v1=True)
+    recipe, receipt = select_registry_recipe(
+        {"source": str(catalog), "sha256": None}, graph, "balanced", "test-native",
+        {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, capabilities,
+        time.monotonic() + 5, hardware=lambda: (rows, INVENTORY["devices"], TOPOLOGY, "535.14"),
+        inventory=lambda: rows, packet_address=lambda: "127.0.0.1:10100",
+    )
+    assert recipe.evidence == preferred["profiles"]["balanced"]
+    layout = {"suffix": {"suffix_length": 1}, "adjacent": "lex-rank-interval", "mixed": "cyclic"}[mode]
+    assert recipe.memory.launch_options["bitmap_owner_layout"] == layout
+    assert recipe.memory.launch_options["bitmap_pack4"] is (not mixed)
+    assert settings[0]["MGBFS_BITMAP_FRONTIER"] == "dense"
+    assert settings[0]["MGBFS_BITMAP_DENSE_PREFIX"] == "grouped"
+    assert settings[0].get("MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX") == (None if mixed else str(suffix))
+    assert settings[0]["MGBFS_DENSE_ADJACENT_RANK"] == str(int(adjacent))
+    assert settings[0]["MGBFS_DENSE_PRODUCT_RANK"] == str(int(mixed))
+    if mixed:
+        assert recipe.evidence["dense_product"]["logical_owners"] == [1, 0]
+    assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "MATCHED"
+    report["segment_memory_by_rank"][-1]["frontier_tile_index"]["capacity_tiles"] = 0
+    assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "CHANGED"
+    if mixed:
+        report["segment_memory_by_rank"][-1]["bitmap_owner_rows"] += 1
+    else:
+        report["segment_memory_by_rank"][-1]["packet_transport"]["product_rank_action"] = True
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+        export(dense)
+
+
+def test_registry_verifies_large_coupled_xor_layers_and_full_terminal_sets(tmp_path):
+    axes = 17
+    start = list(range(2 * axes))
+
+    def flipped(indices):
+        state = start.copy()
+        for axis in indices:
+            i = 2 * axis
+            state[i], state[i + 1] = state[i + 1], state[i]
+        return state
+
+    graph = GraphDefinition.permutation([flipped([bit]) for bit in range(axes)] + [flipped(range(3))], start)
+    sizes = [0] * axes
+    terminal = {axes - 2: [], axes - 1: []}
+    for mask in range(8):
+        first = [axis for axis in range(3) if mask & (1 << axis)]
+        # Either flip the needed first bits, or use the three-bit move and
+        # restore the others. All later bits require their individual moves.
+        local_depth = min(len(first), 4 - len(first))
+        for rest in range(axes - 2):
+            sizes[local_depth + rest] += comb(axes - 3, rest)
+        for depth, states in terminal.items():
+            rest = depth - local_depth
+            if 0 <= rest <= axes - 3:
+                states.extend(flipped([*first, *tail]) for tail in combinations(range(3, axes), rest))
+    assert sum(sizes) == 1 << axes and sum(sizes) > 32768
+    layers = list(terminal.values())
+    baseline = _case(tmp_path / "balanced", graph, layers, seconds=1.0, layer_sizes=sizes)
+    capacity = _case(tmp_path / "maxmemory", graph, layers, seconds=2.0, layer_sizes=sizes)
+    catalog, evidence_dir = tmp_path / "catalog.json", tmp_path / "evidence"
+
+    def export():
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence_dir)
+
+    export()
+    verify_publication(catalog, evidence_dir)
+    report_path = capacity / "report.json"
+    report = json.loads(report_path.read_bytes())
+    final = [*layers[-1]]
+    final[-1] = final[0]
+    report["states_sha256"] = _write(capacity / "states.json", {"current": final, "previous_small": layers[-2]})
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_TERMINAL_SETS"):
+        export()
 
 
 def test_private_release_import_verifies_bytes_before_caching(tmp_path, monkeypatch):

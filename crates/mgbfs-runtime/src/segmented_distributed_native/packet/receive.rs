@@ -144,23 +144,27 @@ impl PacketRuntime {
         } else {
             packet.source
         };
-        let buffer = if source {
+        let (buffer_ptr, buffer_bytes) = if source {
             let slot = &self.tx[outgoing.ok_or("SEGMENT_PACKET_MISSING_SEND")?.slot];
             if let Some(packed) = &slot.packed {
                 packed.wait_on(&self.stream)?;
             }
-            &slot.payload
+            (slot.payload.ptr, slot.payload.bytes)
         } else {
-            &self.rx[rx_index].payload
+            let buffer = &self.rx[rx_index].payload;
+            (buffer.ptr, buffer.bytes)
         };
-        if layout.total > buffer.bytes {
+        if layout.total > buffer_bytes {
             return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
+        }
+        if source {
+            self.start_rank_link_sample(packet, layout.total as u64);
         }
         crate::native_fault::begin("mgbfs_nccl_segment_packet_v1", file!(), line!());
         let status = unsafe {
             (self.config.wire)(
                 ctx.comm,
-                buffer.ptr,
+                buffer_ptr,
                 layout.total as u64,
                 peer,
                 u32::from(source),
@@ -191,6 +195,9 @@ impl PacketRuntime {
             return Err(PacketError::Terminal(terminal));
         }
         crate::native_fault::finish(status)?;
+        if source {
+            self.end_rank_link_sample(packet);
+        }
         Ok(())
     }
 
@@ -624,6 +631,7 @@ impl SegmentedDistributedBfs {
             None,
             Some(&mut pump),
             watchdog.as_deref(),
+            None,
         );
         if let Some(error) = pump_error {
             return Err(error);

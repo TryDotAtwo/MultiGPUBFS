@@ -9,7 +9,9 @@ from math import factorial, isfinite
 from statistics import median
 from time import monotonic
 
-from .memory_admission import BITMAP_OWNER_LAYOUT_ENV
+from .memory_admission import (
+    BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV, bitmap_domain, bitmap_owner_interval_kind,
+)
 from .owner_layout_evidence import RELATIVE_ORDER, collect_owner_layout_evidence, has_relative_order_certificate
 
 
@@ -70,7 +72,8 @@ def _exact_domain_cost(support, generators, rates, nodes):
                    "remote_pairs": [(0, 1, per_direction), (1, 0, per_direction)]}, rates, nodes)["candidate_cost"]
 
 
-def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position_orbits, relative_order=False):
+def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position_orbits, relative_order=False,
+                           multiset_interval=False):
     """Propose at most one alternate for an independent common-depth GPU pilot."""
     report = {"schema": 1, "status": "OWNER_LAYOUT_NO_PROPOSAL", "baseline": "cyclic", "measured": False}
     if len(inventory) == len(nodes) == 1:
@@ -80,7 +83,7 @@ def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position
     evidence = collect_owner_layout_evidence(
         graph, len(inventory), deadline=min(deadline, monotonic() + 0.30),
         max_candidates=8_192, cyclic_position_orbits=cyclic_position_orbits, relative_order=relative_order,
-        nodes=nodes)
+        multiset_interval=multiset_interval, nodes=nodes)
     if monotonic() >= deadline:
         return None, dict(report, sampling_reason="TIME_LIMIT")
     if evidence["status"] != "COLLECTED":
@@ -214,7 +217,7 @@ def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position
                                     item[0], item[1]["prefix_cost"], item[1]["holdout_remote_candidates"]))
     winner = eligible[0][1]
     return deepcopy(winner["option"]), dict(report, status="OWNER_LAYOUT_PROPOSED", proposed=winner["option"],
-                                            ranked_alternatives=[row["option"] for _, row in eligible[:2]])
+                                            ranked_alternatives=[row["option"] for _, row in eligible])
 
 
 def matching_owner_geometry(baseline_plan, candidate_plan):
@@ -267,8 +270,10 @@ def finalize_owner_layout(graph, option, receipt, world):
         if option != "cyclic" and option != RELATIVE_ORDER:
             rows, tail = divmod(domain, world)
             intervals = [index * rows + min(index, tail) for index in range(world + 1)]
+    abi = (BITMAP_MULTISET_INTERVAL_ABI
+           if option != "cyclic" and bitmap_owner_interval_kind(graph) == "multiset" else _ABI)
     plan = {
-        "schema": 1, "graph_digest": graph.digest(), "abi": _ABI, "world": world, "layout": option,
+        "schema": 1, "graph_digest": graph.digest(), "abi": abi, "world": world, "layout": option,
         "rank_domain": domain, "owner_rows_by_rank": evidence.get("owner_rows_by_rank"),
         "logical_to_physical_owner": physical_owners, "rank_interval_offsets": intervals,
     }
@@ -276,6 +281,28 @@ def finalize_owner_layout(graph, option, receipt, world):
         plan["relative_order_labels"] = [graph.state_elements - 1, graph.state_elements - 2]
     digest = sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return dict(receipt, chosen=option, plan=plan, plan_sha256=digest)
+
+
+def certified_relative_owner_plan(graph, world):
+    if world != 2 or not has_relative_order_certificate(graph):
+        return None
+    degree = graph.state_elements
+    domain = factorial(degree)
+    evidence = {
+        "name": RELATIVE_ORDER,
+        "rank_domain": domain,
+        "owner_rows_by_rank": [domain // 2] * world,
+        "root_logical_owner": int(graph.start.index(degree - 1) < graph.start.index(degree - 2)),
+    }
+    return finalize_owner_layout(graph, RELATIVE_ORDER, {
+        "schema": 1, "status": "OWNER_LAYOUT_EXECUTION_ARM", "forecasts": [evidence],
+    }, world)
+
+
+def relative_owner_rank_routes_compatible(env, *, allow_direct_adjacent=False):
+    adjacent_options = ("auto", "0", "1") if allow_direct_adjacent else ("auto", "0")
+    return (env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") in adjacent_options
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "0"))
 
 
 def owner_cache_path(graph, admission, runtime, topology, env, *, relative_order=False):
@@ -286,7 +313,7 @@ def owner_cache_path(graph, admission, runtime, topology, env, *, relative_order
     context = {
         "schema": 2, "graph": graph.digest(), "runtime": runtime, "topology": topology,
         "settings": {key: value for key, value in env.items() if key.startswith((
-            "MGBFS_SEGMENT_", "MGBFS_BITMAP_", "MGBFS_DENSE_ADJACENT_RANK", "NCCL_", "CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES"))
+            "MGBFS_SEGMENT_", "MGBFS_BITMAP_", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_PRODUCT_RANK", "NCCL_", "CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES"))
             and key not in ("MGBFS_SEGMENT_PACKET_CONTROL_ADDR", "MGBFS_SEGMENT_PACKET_BIND_ADDR")},
         "ranks": [
             [item.get("device"), item.get("compute_major"), item.get("compute_minor"),
@@ -302,7 +329,7 @@ def owner_cache_path(graph, admission, runtime, topology, env, *, relative_order
     return artifact_path("owner-layout-profiles", env=env) / (key + ".json")
 
 
-def read_owner_profile(path, *, graph=None, world=None, relative_order=False):
+def read_owner_profile(path, *, graph=None, world=None, relative_order=False, multiset_interval=False):
     from .profile_cache import read_mapping
 
     if path is None:
@@ -335,6 +362,9 @@ def read_owner_profile(path, *, graph=None, world=None, relative_order=False):
                     or rows != [domain // 2] * 2
                     or root != int(graph.start.index(degree - 1) < graph.start.index(degree - 2))):
                 return None
+        elif option != "cyclic" and bitmap_owner_interval_kind(graph) == "multiset":
+            if not multiset_interval or domain != bitmap_domain(graph):
+                return None
         expected = finalize_owner_layout(graph, option, saved, world)
         if saved.get("plan") != expected["plan"] or saved.get("plan_sha256") != expected["plan_sha256"]:
             return None
@@ -358,13 +388,34 @@ def _admit_local_query(command, env, deadline):
     return json.loads(response.stdout)
 
 
-def check_relative_owner_receipts(ranks):
+def relative_owner_receipt_matches(memory, rank, plan=None):
+    if (not isinstance(memory, dict) or memory.get("bitmap_owner_layout") != RELATIVE_ORDER
+            or memory.get("bitmap_owner_page") != 0 or memory.get("bitmap_owner_suffix") is not None):
+        return False
+    return plan is None or (
+        memory.get("resident_codec") == "dense-ranked-v1"
+        and memory.get("bitmap_domain") == plan["rank_domain"]
+        and memory.get("bitmap_owner_rows") == plan["owner_rows_by_rank"][rank]
+        and memory.get("bitmap_logical_owner") == plan["logical_to_physical_owner"].index(rank)
+    )
+
+
+def check_relative_owner_receipts(ranks, plan=None):
     if not isinstance(ranks, list) or len(ranks) != 2 or any(
-        not isinstance(rank, dict) or rank.get("bitmap_owner_layout") != RELATIVE_ORDER
-        or rank.get("bitmap_owner_page") != 0 or rank.get("bitmap_owner_suffix") is not None
-        for rank in ranks
+        not relative_owner_receipt_matches(memory, rank, plan) for rank, memory in enumerate(ranks)
     ):
         raise RuntimeError("BITMAP_OWNER_RELATIVE_ORDER_RECEIPT_MISMATCH")
+
+
+def check_multiset_interval_receipts(graph, ranks, suffix):
+    layout = "lex-rank-interval" if suffix == 0 else "suffix-interval"
+    domain = bitmap_domain(graph)
+    if not isinstance(ranks, list) or len(ranks) < 2 or any(
+        not isinstance(rank, dict) or rank.get("resident_codec") != "dense-ranked-v1"
+        or rank.get("bitmap_owner_layout") != layout or rank.get("bitmap_owner_suffix") != suffix
+        or rank.get("bitmap_domain") != domain for rank in ranks
+    ):
+        raise RuntimeError("BITMAP_OWNER_MULTISET_INTERVAL_RECEIPT_MISMATCH")
 
 
 def _adjacent_pilot_depth(degree):
@@ -399,7 +450,8 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
     devices = baseline["devices"]
     world = len(devices)
     relative_order = (relative_order and world == 2 and has_relative_order_certificate(graph)
-                      and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") in ("auto", "0"))
+                      and relative_owner_rank_routes_compatible(env))
+    multiset_interval = env.get("_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE") == "1"
 
     def result(option, evidence, admission):
         return owner_layout_env(env, option), finalize_owner_layout(graph, option, evidence, world), admission
@@ -421,7 +473,8 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
             if hardware is not None:
                 runtime = runtime_identity(native, env)
                 cache = owner_cache_path(graph, baseline, runtime, hardware, env, relative_order=relative_order)
-            profile = read_owner_profile(cache, graph=graph, world=world, relative_order=relative_order)
+            profile = read_owner_profile(cache, graph=graph, world=world, relative_order=relative_order,
+                                         multiset_interval=multiset_interval)
         if profile is not None:
             option, saved = profile
             if option == "cyclic":
@@ -438,7 +491,8 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
 
     chosen, receipt = rank_layout_candidates(
         graph, baseline["inventory"], ("local",) * world, deadline=deadline,
-        cyclic_position_orbits=env.get("_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE") == "1", relative_order=relative_order)
+        cyclic_position_orbits=env.get("_MGBFS_BITMAP_POSITION_ORBITS_CAPABLE") == "1", relative_order=relative_order,
+        multiset_interval=multiset_interval)
     if chosen is None:
         return result("cyclic", receipt, baseline)
     if chosen == RELATIVE_ORDER:

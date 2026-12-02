@@ -8,6 +8,36 @@ use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
 use std::{ffi::c_void, ptr};
 
+#[derive(Default)]
+pub(super) struct HashIndexPlacement {
+    pub(super) vram_limit_bytes: Option<u64>,
+    pub(super) mapped_host_limit_bytes: u64,
+}
+
+impl HashIndexPlacement {
+    pub(super) fn from_env() -> Result<Self> {
+        fn limit(name: &str, error: &str) -> Result<Option<u64>> {
+            match std::env::var(name) {
+                Ok(value) => value.parse::<u64>().map(Some).map_err(|_| error.to_owned()),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(error.to_owned()),
+            }
+        }
+
+        Ok(Self {
+            vram_limit_bytes: limit(
+                "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES",
+                "SEGMENTED_HASH_INDEX_VRAM_BUDGET",
+            )?,
+            mapped_host_limit_bytes: limit(
+                "MGBFS_SEGMENT_HASH_HOST_BYTES",
+                "SEGMENTED_HASH_HOST_BUDGET",
+            )?
+            .unwrap_or(0),
+        })
+    }
+}
+
 pub(super) fn initial_hash_run_capacity() -> Result<u32> {
     let capacity = std::env::var("MGBFS_SEGMENT_TEST_HASH_RUNS")
         .ok()
@@ -160,24 +190,25 @@ impl SegmentedDistributedBfs {
         Ok(released != 0)
     }
 
-    fn hash_mapped_snapshot_headroom(&self) -> Result<u64> {
-        let limit = std::env::var("MGBFS_SEGMENT_HASH_HOST_BYTES")
-            .ok()
-            .map(|v| v.parse::<u64>().map_err(|_| "SEGMENTED_HASH_HOST_BUDGET"))
-            .transpose()?
-            .unwrap_or(512 << 20);
-        let live = self
-            .hash_shards
+    fn hash_mapped_snapshot_bytes(&self) -> u64 {
+        self.hash_shards
             .iter()
             .flatten()
             .flat_map(|item| &item.snapshots)
             .map(|snapshot| snapshot.storage.mapped_bytes())
-            .sum::<u64>();
-        Ok(limit.saturating_sub(live))
+            .sum()
+    }
+
+    fn hash_mapped_snapshot_headroom(&self) -> u64 {
+        let limit = self.hash_index_placement.mapped_host_limit_bytes;
+        if limit == 0 {
+            return 0;
+        }
+        limit.saturating_sub(self.hash_mapped_snapshot_bytes())
     }
 
     fn migrate_hash_snapshots(&mut self, shard: usize, bytes: u64) -> Result<Option<u64>> {
-        if bytes > self.hash_mapped_snapshot_headroom()? {
+        if bytes > self.hash_mapped_snapshot_headroom() {
             return Ok(None);
         }
         let item = self.hash_shards[shard]
@@ -218,6 +249,9 @@ impl SegmentedDistributedBfs {
             item.snapshots[index] = replacement;
         }
         self.hash_snapshot_device_migrations += moved;
+        self.hash_snapshot_mapped_peak_bytes = self
+            .hash_snapshot_mapped_peak_bytes
+            .max(self.hash_mapped_snapshot_bytes());
         Ok(Some(moved))
     }
 
@@ -492,13 +526,9 @@ impl SegmentedDistributedBfs {
                 })
                 .map_or(0, |old| old.storage.device_bytes())
         };
-        let snapshot_device_limit = std::env::var("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES")
-            .ok()
-            .map(|v| {
-                v.parse::<u64>()
-                    .map_err(|_| "SEGMENTED_HASH_INDEX_VRAM_BUDGET")
-            })
-            .transpose()?
+        let snapshot_device_limit = self
+            .hash_index_placement
+            .vram_limit_bytes
             .unwrap_or(u64::MAX);
         let snapshot_device_live = self
             .hash_shards
@@ -566,7 +596,7 @@ impl SegmentedDistributedBfs {
             }
         }
         if buffers.is_none() {
-            let mapped_headroom = self.hash_mapped_snapshot_headroom()?;
+            let mapped_headroom = self.hash_mapped_snapshot_headroom();
             // Scratch is temporary. Keep the published lookup index in VRAM
             // when the sort fits only with mapped host scratch.
             let device_headroom = self.remaining_bytes.min(
@@ -598,7 +628,7 @@ impl SegmentedDistributedBfs {
             }
         }
         if buffers.is_none() {
-            if total as u64 > self.hash_mapped_snapshot_headroom()? {
+            if total as u64 > self.hash_mapped_snapshot_headroom() {
                 return Ok(None);
             }
             let Some(storage) = RawBuffer::try_mapped(storage_bytes, self.base.device)? else {
@@ -610,6 +640,9 @@ impl SegmentedDistributedBfs {
             buffers = Some((storage, scratch));
         }
         let (storage, scratch) = buffers.ok_or("SEGMENTED_HASH_SERIES_BUFFERS")?;
+        self.hash_snapshot_mapped_peak_bytes = self.hash_snapshot_mapped_peak_bytes.max(
+            self.hash_mapped_snapshot_bytes() + storage.mapped_bytes() + scratch.mapped_bytes(),
+        );
         let device_bytes = storage.device_bytes() + scratch.device_bytes();
         self.storage_peak_requested = self
             .storage_peak_requested

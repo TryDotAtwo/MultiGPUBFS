@@ -68,8 +68,14 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_driver_diagnostics.py
       - name: Check extended diagnostic evidence contracts
         run: python3 -m unittest discover -s tests -p test_extended_diagnostics.py
+      - name: Check committed pilot work and exact plan selection
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q tests/test_execution_selection.py tests/test_frontier_selection.py -k "loop_filter or dense_pull"
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
+        env:
+          MGBFS_TARGET_ARCH: "86"
         run: python3 scripts/build_portable_native.py
       - name: Reuse checked portable native artifacts for Python-only updates
         if: inputs.reuse_release != ''
@@ -158,6 +164,8 @@ jobs:
               required=(
                   'bitmap_pack4_experimental_v1',
                   'bitmap_pack4_adaptive_v2',
+                  'segmented_loop_free_route_v1',
+                  'bitmap_dense_mixed_pull_v1',
                   'permutation_bitmap_v1',
                   'segmented_memory_presets_v1',
                   'segmented_packet_transport_v1',

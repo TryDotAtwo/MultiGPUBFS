@@ -11,8 +11,9 @@ from .segmented_profile import select_batch_pilot
 _PREFIX = "segmented-profile"
 _CLEANUP_SECONDS = 0.75
 _EXECUTION_CONTROL_DRAIN_SECONDS = 2.5
+_CHILD_KILL_GRACE_SECONDS = 2.0
 _MIN_TRIAL_SECONDS = 0.25
-_PEER_WATCHDOG_SECONDS = 6.5
+_PEER_WATCHDOG_GRACE_SECONDS = 1.5
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
@@ -25,6 +26,8 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
             return None
     except TimeoutError:
         return None
+    if native_seconds is None:
+        native_seconds = max(1, int(deadline - time.perf_counter() - 2))
     folder = temporary / label.rsplit("/", 1)[-1]
     folder.mkdir()
     configuration = folder / "launch.json"
@@ -62,7 +65,15 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 time.sleep(max(0.0, min(0.01, deadline - time.perf_counter())))
             if proc.returncode or time.perf_counter() >= deadline:
                 return None
-            return _receipt(output, config["graph_digest"])
+            report = _receipt(output, config["graph_digest"])
+            if config.get("save_all_states"):
+                from .host_memory import STATE_ARCHIVE_DISK_ENV
+                from .traversal_receipt import read_rank_state_archive
+
+                report["_execution_archive"] = read_rank_state_archive(
+                    output, report, disk_budget=child_env.get(STATE_ARCHIVE_DISK_ENV),
+                )
+            return report
         except TimeoutError:
             return None
         finally:
@@ -73,7 +84,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     try:
-                        proc.wait(timeout=0.35)
+                        proc.wait(timeout=_CHILD_KILL_GRACE_SECONDS)
                     except subprocess.TimeoutExpired as error:
                         raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
 
@@ -82,10 +93,10 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                            *, prefix, max_trials, selector_deadlines=False, rank_context=True):
     """Broadcast one coordinator decision after all trial children are reaped."""
     selection_key = f"{prefix}/selection"
+    remaining = 5.0 if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
     if rank != 0:
-        watchdog = time.perf_counter() + _PEER_WATCHDOG_SECONDS
-        if selector_deadlines:
-            watchdog += _EXECUTION_CONTROL_DRAIN_SECONDS
+        watchdog = (time.perf_counter() + remaining + _PEER_WATCHDOG_GRACE_SECONDS
+                    + _EXECUTION_CONTROL_DRAIN_SECONDS)
         for index in range(max_trials):
             label = f"{prefix}/trial-{index}"
             ready_at = time.perf_counter()
@@ -100,8 +111,7 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
             store.put(f"{label}/reaped/{rank}", report, deadline=watchdog)
         return store.get(selection_key, deadline=watchdog)
 
-    remaining = 5.0 if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
-    end = time.perf_counter() + min(5.0, remaining)
+    end = time.perf_counter() + remaining
     index = 0
 
     def probe(variant, phase_deadline=None):
@@ -133,6 +143,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         # Leave time for another candidate, rank acknowledgements and readmission.
         if selector_deadlines:
             seconds = min(available_end, end - _CLEANUP_SECONDS) - now
+        elif remaining > 5.0:
+            seconds = (end - now - _CLEANUP_SECONDS) / (max_trials - index)
         else:
             seconds = min(1.75, (end - now - _CLEANUP_SECONDS) / 2)
         if seconds < _MIN_TRIAL_SECONDS:
@@ -142,8 +154,7 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         # Native execution still stops at trial_end. The distributed control
         # drain lets a delayed ACK prove that every child has exited before
         # the normal ranks reuse their GPUs and packet endpoint.
-        cleanup_end = (trial_end + _EXECUTION_CONTROL_DRAIN_SECONDS if selector_deadlines
-                       else min(end, trial_end + _CLEANUP_SECONDS))
+        cleanup_end = trial_end + _EXECUTION_CONTROL_DRAIN_SECONDS
         launch_key = f"{label}/launch"
         request = {"config": config, "lease_seconds": trial_end - lease_reference}
         reaped = f"{label}/reaped/"
@@ -223,6 +234,6 @@ def run_owner_trials(store, rank, world, startup_deadline, launch, choose):
 
 def run_execution_trials(store, rank, world, startup_deadline, admit_cold, launch, choose, *, prefix, max_trials,
                          rank_context):
-    """Use the shared selector's per-arm deadline inside the five-second rank protocol."""
+    """Use the shared selector's per-arm deadline inside the collective startup deadline."""
     return _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
                                   prefix=prefix, max_trials=max_trials, selector_deadlines=True, rank_context=rank_context)
