@@ -210,7 +210,8 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
     assert selection["production_geometry_confirmed"] and selection["production_prefix_confirmed"]
 
 
-def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separate_history_disk", [False, True])
+def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, monkeypatch, separate_history_disk):
     from contextlib import nullcontext
     from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, host_memory, profile_selection
     from multigpubfs.memory_admission import COLD_HISTORY_ARM, TraversalMemory
@@ -225,6 +226,13 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
     }
     free_disk = iter(((2 << 30) + (1 << 20), 2 << 30, (2 << 30) - (1 << 20)))
     quotas, pilots, releases = [], [], []
+    scratch_root = tmp_path / "scratch"
+    scratch_root.mkdir()
+    monkeypatch.setenv("MGBFS_GENERIC_SESSION_LOG_ROOT", str(scratch_root))
+    result_root = tmp_path / "results"
+    result_root.mkdir()
+    selected = COLD_HISTORY_ARM if separate_history_disk else "current"
+    history_directory = None
     resident = False
 
     def inventory(*_args):
@@ -237,14 +245,16 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
         resident = False
 
     def admit(_graph, _native, prepare, _inventory, _deadline):
-        quotas.append(int(prepare[COLD_HISTORY_ARM]()["MGBFS_SEGMENT_HISTORY_DISK_BYTES"]))
+        worker_env = prepare[COLD_HISTORY_ARM]()
+        assert worker_env["MGBFS_SEGMENT_HISTORY_DIRECTORY"] == str(history_directory)
+        quotas.append(int(worker_env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"]))
         return dict.fromkeys(prepare, True), {}
 
     def choose(_graph, candidates, *_args, **_kwargs):
         assert COLD_HISTORY_ARM in candidates
         pilots.append(quotas[-1])
-        return "current", {"selected": "current", "status": "MEASURED", "scope": "FULL_BFS",
-                           "matched_layer_sizes": sizes, "attempts": []}
+        return selected, {"selected": selected, "status": "MEASURED", "scope": "FULL_BFS",
+                          "matched_layer_sizes": sizes, "attempts": []}
 
     def run_graph(actual, output, *, _native_env, **options):
         nonlocal resident
@@ -253,7 +263,27 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
         resident = True
         output.mkdir()
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
-        return {"status": "COMPLETE", "layer_sizes": sizes, "graph_digest": actual.digest()}
+        report = {"status": "COMPLETE", "layer_sizes": sizes, "graph_digest": actual.digest()}
+        if separate_history_disk:
+            assert output.parent == result_root
+            assert _native_env["MGBFS_SEGMENT_HISTORY_DIRECTORY"] == str(history_directory)
+            assert int(_native_env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"]) == quotas[-1]
+            report.update(world=1, segment_memory_by_rank=[{
+                "banks": 3, "segment_strategy": "batch", "exact_exchange": True,
+                "exact_cold_history": {
+                    "rows": 1, "disk_bytes": 32, "peak_disk_bytes_upper_bound": 64,
+                    "ram_budget_bytes": int(_native_env["MGBFS_SEGMENT_HISTORY_RAM_BYTES"]),
+                    "disk_budget_bytes": quotas[-1],
+                },
+            }])
+        return report
+
+    def disk_inventory(directory):
+        if separate_history_disk and directory == result_root:
+            return None
+        assert directory == history_directory
+        return {"node": "node-a", "directory": str(directory), "ram_bytes": 1 << 30,
+                "disk_bytes": next(free_disk)}
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(api, "run_graph", run_graph)
@@ -267,12 +297,13 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
     monkeypatch.setattr(execution_selection, "choose_execution", choose)
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
-    monkeypatch.setattr(host_memory, "cold_history_inventory", lambda directory: {
-        "node": "node-a", "directory": str(directory), "ram_bytes": 1 << 30, "disk_bytes": next(free_disk),
-    })
+    monkeypatch.setattr(host_memory, "cold_history_inventory", disk_inventory)
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
-        results = [session.bfs(graph, output=tmp_path / f"run-{index}") for index in range(3)]
+        history_directory = session._pool.root if separate_history_disk else result_root
+        if separate_history_disk:
+            assert history_directory.parent == scratch_root
+        results = [session.bfs(graph, output=result_root / f"run-{index}") for index in range(3)]
 
     assert quotas[:2] == [1 << 30, 1 << 30] and quotas[2] < quotas[1]
     assert pilots == [quotas[0], quotas[2]]

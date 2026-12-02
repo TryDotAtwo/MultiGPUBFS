@@ -812,16 +812,25 @@ class BfsSession:
                     if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
                         from .host_memory import STATE_ARCHIVE_DISK_ENV, cold_history_budgets, cold_history_inventory
 
-                        scratch = cold_history_inventory(output.parent)
-                        if scratch is not None and save_all_states and STATE_ARCHIVE_DISK_ENV in env:
-                            scratch = dict(scratch, archive_disk_limit=env[STATE_ARCHIVE_DISK_ENV])
-                        budgets = cold_history_budgets(
-                            [scratch] * len(devices),
-                            archive_state_elements=graph.state_elements if save_all_states else None,
-                            history_coordinate_bytes=cold_history_coordinate_bytes(graph, capabilities),
-                        )
-                        if budgets:
-                            cold_budget = budgets[0]
+                        # The archive and history share a disk quota when all
+                        # states are saved. Otherwise the worker scratch can
+                        # host history independently of the result filesystem.
+                        history_roots = (output.parent,) if save_all_states else (output.parent, self._pool.root)
+                        coordinate_bytes = cold_history_coordinate_bytes(graph, capabilities)
+                        for root in dict.fromkeys(history_roots):
+                            scratch = cold_history_inventory(root)
+                            if scratch is None:
+                                continue
+                            if save_all_states and STATE_ARCHIVE_DISK_ENV in env:
+                                scratch = dict(scratch, archive_disk_limit=env[STATE_ARCHIVE_DISK_ENV])
+                            budgets = cold_history_budgets(
+                                [scratch] * len(devices),
+                                archive_state_elements=graph.state_elements if save_all_states else None,
+                                history_coordinate_bytes=coordinate_bytes,
+                            )
+                            if budgets:
+                                cold_budget = budgets[0]
+                                break
 
                     configurations = compile_traversal_arms(
                         graph, preset, baseline, resolve, capabilities, env, balanced_key="current",
