@@ -687,7 +687,8 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world):
     memory = product.memory
     # Pin both arms to one shard. Changing owner IDs also changes the shard
     # hash, which would mix two effects in a comparison with multiple shards.
-    options = dict(memory.launch_options, shards=1)
+    options = dict(memory.launch_options, shards=1, bitmap_owner_page=0)
+    options.pop("bitmap_owner_layout", None)
     workers = replace(memory.workers, adjacent_rank="0", xor_pull="0")
     control = replace(memory, launch_options=options, workers=workers)
     interval = replace(control, workers=replace(workers, dense_mixed_interval="1"))

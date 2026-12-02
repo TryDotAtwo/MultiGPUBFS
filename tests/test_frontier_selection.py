@@ -1109,7 +1109,7 @@ def test_grouped_dense_prefix_uses_live_budget_and_native_capability():
     ) == (None, None)
 
 
-def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage():
+def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
     )
@@ -1163,8 +1163,30 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage():
         control_args, control_env = control.memory.compile_launch({})
         interval_args, interval_env = candidate.memory.compile_launch({})
         assert control.domain == candidate.domain == 54
-        assert control_args == interval_args and control_args["shards"] == 1
+        assert control_args == interval_args
+        assert control_args["shards"] == 1 and control_args["bitmap_owner_page"] == 0
+        assert "bitmap_owner_layout" not in control_args
         assert interval_env == {**control_env, MIXED_INTERVAL_ENV: "1"}
+
+        from multigpubfs import launch
+
+        monkeypatch.delenv("WORLD_SIZE", raising=False)
+        monkeypatch.setattr(launch, "native_runtime", lambda *_, **__: ("native", {}))
+        monkeypatch.setattr(launch, "_require_memory_backend", lambda *_, **__: capabilities)
+        packet = "MGBFS_SEGMENT_PACKET_CONTROL_ADDR"
+        settings = dict(interval_args, devices=[0, 1], autotune=False, _prepare_execution_env=True,
+                        memory_backend=candidate.memory.backend, segment_strategy=candidate.memory.strategy,
+                        _native_env={**interval_env, packet: "127.0.0.1:10000"})
+        settings.pop("transport")
+        lowered = launch.run_graph(graph, None, **settings)
+        assert lowered[MIXED_INTERVAL_ENV] == "1"
+        assert lowered["MGBFS_SEGMENT_BITMAP_OWNER_PAGE"] == "0"
+        with pytest.raises(ValueError, match="BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT"):
+            launch.run_graph(graph, None, **dict(settings, bitmap_owner_layout="cyclic"))
+        capabilities[BITMAP_MIXED_INTERVAL_ABI] = False
+        with pytest.raises(RuntimeError, match="BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING"):
+            launch.run_graph(graph, None, **settings)
+        capabilities[BITMAP_MIXED_INTERVAL_ABI] = True
 
     triangle = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [1, 0, 0])
     assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
