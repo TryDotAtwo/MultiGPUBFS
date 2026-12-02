@@ -1022,6 +1022,49 @@ def test_independent_permutation_layers_reject_coupling_and_enforce_cumulative_s
     assert compile_layers(graph) is None
 
 
+def test_complete_transpositions_count_and_stream_a_single_certified_component():
+    from itertools import combinations, islice
+    from math import factorial
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    def graph_for(width):
+        start = list(range(-width, 0))
+        swaps = []
+        for left, right in combinations(range(width), 2):
+            move = list(range(width))
+            move[left], move[right] = right, left
+            swaps.append(move)
+        return start, swaps, GraphDefinition.permutation(swaps + [swaps[-1]], start)
+
+    start, swaps, graph = graph_for(5)
+    plan = IndependentPermutationLayers.compile(graph)
+    for depth, layer in enumerate(graph.exact_layers(factorial(5))):
+        streamed = list(plan.iter_layer_states(depth))
+        assert len(streamed) == len(layer)
+        assert set(streamed) == set(map(tuple, layer))
+    assert graph.exact_layer_sizes(1) == (1, 10, 35, 50, 24)
+    wrong_action = [1, 2, 0, 3, 4]
+    for wrong in (GraphDefinition.permutation(swaps[:-1], start),
+                  GraphDefinition.permutation([*swaps[:-1], wrong_action], start),
+                  GraphDefinition.permutation(swaps, [-5, -5, -3, -2, -1])):
+        assert IndependentPermutationLayers.compile(wrong) is None
+
+    start, _, graph = graph_for(11)
+    sizes = graph.exact_layer_sizes(1)
+    assert sum(sizes) == factorial(11)
+    assert sizes[0] == 1 and sizes[1] == 55 and sizes[-1] == factorial(10)
+    plan = IndependentPermutationLayers.compile(graph)
+    samples = list(islice(plan.iter_layer_states(10), 4))
+    assert len(set(samples)) == 4
+    check = lambda: None
+    for state in samples:
+        distance, _, _, witness = plan.nearest([(0, state)], check)
+        actual = start
+        for step, label in enumerate(witness, 1):
+            actual = graph.successor(actual, label)
+        assert distance == step == 10 and tuple(actual) == state
+
+
 def test_certified_exhaustion_respects_screen_depth_then_compares_full_runs():
     start = list(range(10))
     moves = []

@@ -120,11 +120,13 @@ class GraphDefinition:
   if type(maximum_states) is not int or maximum_states<1:raise ValueError('ORACLE_CAPACITY')
   plan=self.xor_orbit()
   if plan is not None:return plan.count_layers(maximum_states)
-  from .workload_geometry import StarTranspositionLayers, transposition_geometry
+  from .workload_geometry import IndependentPermutationLayers, StarTranspositionLayers, transposition_geometry
   geometry=transposition_geometry(self,include_layers=True)
   if geometry is not None and 'layer_sizes' in geometry:return geometry['layer_sizes']
   stars=StarTranspositionLayers.compile(self)
   if stars is not None:return stars.layer_sizes()
+  factors=IndependentPermutationLayers.compile(self,complete_transpositions_only=True)
+  if factors is not None:return factors.layer_sizes()
   return tuple(map(len,self.exact_layers(maximum_states)))
  def exact_layers(self,maximum_states):
   if type(maximum_states) is not int or maximum_states<1:raise ValueError('ORACLE_CAPACITY')

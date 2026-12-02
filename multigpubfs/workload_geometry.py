@@ -756,18 +756,123 @@ class _AnalyticPermutationFactor:
 
 
 @dataclass(frozen=True)
+class _CompleteTranspositionDistances:
+    position_of: dict
+    check: Callable[[], None]
+
+    def get(self, state):
+        self.check()
+        relative = [self.position_of.get(value) for value in state]
+        if len(relative) != len(self.position_of) or None in relative or len(set(relative)) != len(relative):
+            return None
+        # Each transposition changes the cycle count by exactly one.
+        visited = bytearray(len(relative))
+        distance = len(relative)
+        for position in range(len(relative)):
+            if visited[position]:
+                continue
+            distance -= 1
+            while not visited[position]:
+                visited[position] = 1
+                position = relative[position]
+        return distance
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _CompleteTranspositionFactor:
+    positions: tuple
+    seed: tuple
+    sizes: tuple
+    labels: dict
+
+    @classmethod
+    def compile(cls, positions, seed, moves, check):
+        width = len(positions)
+        if width < 3 or len(moves) != comb(width, 2) or len(set(seed)) != width:
+            return None
+        labels = {}
+        for move, label in moves:
+            if check is not None:
+                check()
+            changed = tuple(index for index, source in enumerate(move) if index != source)
+            if len(changed) != 2:
+                return None
+            labels[changed] = label
+        if len(labels) != len(moves):
+            return None
+        sizes = [1]
+        for previous_width in range(1, width):
+            sizes.append(0)
+            for depth in range(previous_width, 0, -1):
+                sizes[depth] += previous_width * sizes[depth - 1]
+        return cls(positions, seed, tuple(sizes), labels)
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        width = len(self.seed)
+        relative = list(range(width))
+
+        def insert(position, remaining):
+            if position == width:
+                yield tuple(self.seed[source] for source in relative)
+                return
+            if remaining < width - position:
+                # A new singleton cycle preserves distance.
+                yield from insert(position + 1, remaining)
+            if remaining:
+                # Inserting into one existing cycle increases distance by one.
+                for predecessor in range(position):
+                    following = relative[predecessor]
+                    relative[predecessor] = position
+                    relative[position] = following
+                    yield from insert(position + 1, remaining - 1)
+                    relative[predecessor] = following
+                relative[position] = position
+
+        if 0 <= depth < width:
+            yield from insert(1, depth)
+
+    def start_distances(self, check):
+        return self.target_distances(self.seed, check)[0]
+
+    def target_distances(self, target, check):
+        return _CompleteTranspositionDistances({value: index for index, value in enumerate(target)}, check), 2
+
+    def shortest_word(self, target, _lookup, check):
+        values = list(self.seed)
+        positions = {value: index for index, value in enumerate(values)}
+        for left, wanted in enumerate(target):
+            check()
+            if values[left] == wanted:
+                continue
+            right = positions[wanted]
+            positions[values[left]] = right
+            positions[wanted] = left
+            values[left], values[right] = values[right], values[left]
+            yield self.labels[left, right]
+
+
+@dataclass(frozen=True)
 class IndependentPermutationLayers:
     """Cartesian sums of enumerated and certified local distance layers."""
 
     backend = "analytic_independent_permutation"
     start: tuple
-    components: tuple[_EnumeratedPermutationFactor | _AnalyticPermutationFactor, ...]
+    components: tuple[_EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor, ...]
     sizes: tuple
     domain: int
     moves_by_label: tuple
 
     @classmethod
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, complete_transpositions_only=False):
         from .permutation_coordinates import multiset_domain
 
         width = graph.state_elements
@@ -799,8 +904,12 @@ class IndependentPermutationLayers:
             # Each discovered state must be expanded to prove exhaustion.
             state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
             seed = tuple(start[position] for position in positions)
-            factor = None
-            if multiset_domain(Counter(seed).values()) > state_limit:
+            factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
+            # For a lone component require a structural certificate. A bounded
+            # local BFS on an arbitrary connected graph is still only a probe.
+            if factor is None and (complete_transpositions_only or len(projected) == 1):
+                return None
+            if factor is None and multiset_domain(Counter(seed).values()) > state_limit:
                 factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
             if factor is None:
                 layers = _local_permutation_layers(seed, moves, state_limit, check)
@@ -823,7 +932,7 @@ class IndependentPermutationLayers:
                     moves_by_label[label] = len(components), move
             components.append(factor)
 
-        if len(components) < 2:
+        if not components or len(components) == 1 and not isinstance(components[0], _CompleteTranspositionFactor):
             return None
         # Projecting a path gives the sum lower bound. Concatenating local
         # words attains it because each original move affects only one factor.
@@ -909,7 +1018,7 @@ def _independent_permutation_components(start, generators, check):
 
     blocks = position_components(len(start), generators if check is None else checked_generators())
     blocks = tuple(block for block in blocks if any(start[position] != start[block[0]] for position in block[1:]))
-    if len(blocks) < 2:
+    if not blocks:
         return None
     owner = [-1] * len(start)
     local_index = [0] * len(start)

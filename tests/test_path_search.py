@@ -393,7 +393,7 @@ def test_session_analytic_product_window_matches_labeled_oracle(tmp_path, monkey
     assert _records(stopped) <= expected
 
 
-@pytest.mark.parametrize("shape", ["path", "star"])
+@pytest.mark.parametrize("shape", ["path", "star", "complete"])
 def test_session_composes_formula_with_directed_factor(tmp_path, monkeypatch, shape):
     from multigpubfs import workload_geometry
     from multigpubfs.api import BfsSession
@@ -406,19 +406,21 @@ def test_session_composes_formula_with_directed_factor(tmp_path, monkeypatch, sh
     monkeypatch.setattr(BfsSession, "_native_runtime", unexpected)
     for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
         monkeypatch.delenv(setting, raising=False)
-    # The directed cycle fits the enumeration budget, the adjacent-swap path
-    # or star does not. Keep the total graph small enough for exhaustive BFS.
+    # The directed cycle fits the budget, the transposition component
+    # requires a formula. The product is small enough for an independent BFS.
     monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 8)
     start = ([0, 1, 0, 2, 3] if shape == "path" else list(range(5))) + [5, 6, 7]
     moves = []
     for right in range(1, 5):
-        left = right - 1 if shape == "path" else 0
-        move = list(range(len(start)))
-        move[left], move[right] = move[right], move[left]
-        moves.append(move)
+        lefts = range(right) if shape == "complete" else (right - 1 if shape == "path" else 0,)
+        for left in lefts:
+            move = list(range(len(start)))
+            move[left], move[right] = move[right], move[left]
+            moves.append(move)
     directed = [0, 1, 2, 3, 4, 6, 7, 5]
+    cycle_label, alias_label = len(moves), len(moves) + 1
     graph = GraphDefinition.permutation([*moves, directed, moves[0]], start)
-    target = graph.successor(graph.successor(start, 0), 4)
+    target = graph.successor(graph.successor(start, 0), cycle_label)
     targets = [[*target[:-1], 9], target]
     exact_layers = graph.exact_layers(360)
     exact_words = _oracle(graph, targets, 4)
@@ -439,7 +441,7 @@ def test_session_composes_formula_with_directed_factor(tmp_path, monkeypatch, sh
     assert _records(nearest) and _records(nearest) <= exact_words
     assert all(len(word) == 2 for _, word in _records(nearest))
     assert window.report["completed_through_length"] == 4
-    assert (1, (0, 4)) in exact_words and (1, (5, 4)) in exact_words
+    assert (1, (0, cycle_label)) in exact_words and (1, (alias_label, cycle_label)) in exact_words
     assert _records(window) == exact_words
 
 
