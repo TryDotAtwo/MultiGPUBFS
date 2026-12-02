@@ -1546,6 +1546,7 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     assert selected == pull and evidence["status"] == "DORMANT_POLICY_UNVERIFIED"
     assert evidence["speed_status"] == "UNVERIFIED"
     assert evidence["selected_external_trial"] == plans.index(pull)
+    assert evidence["product_rank_domains"][pull] == domain
     assert evidence["mixed_pull_dormant_prefix"]["committed_depth"] == (32 if proof == "screening" else 36)
     assert evidence["balanced_reference"] == push
     assert pull not in evidence["compared_seconds"]

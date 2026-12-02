@@ -656,6 +656,7 @@ def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
                                               "hybrid_seconds": hybrid_seconds,
                                               "committed_depth": len(layers) - 1,
                                               "policy": hybrid["dense_mixed_tail_policy"], "push_shape": shape})
+    evidence["product_rank_domains"] = {**evidence.get("product_rank_domains", {}), _MIXED_PULL_ARM: shape[0]["domain"]}
     _bind_selected_pilot(evidence, hybrid)
     return _MIXED_PULL_ARM, evidence
 
