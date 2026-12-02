@@ -28,6 +28,7 @@ class NativeGraphAdmissionError(RuntimeError):
  def __init__(self, message, native_code=None):
   super().__init__(message)
   self.native_code=native_code
+  self.drained_rank_output=None
 
 def check_graph_admission(process):
  if not process.returncode:return

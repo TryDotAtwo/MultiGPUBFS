@@ -44,4 +44,17 @@ class FailureSupervisorTests(unittest.TestCase):
   try:
    with self.assertRaisesRegex(RuntimeError,'FAILED_GROUP_NO_RESTART'):pool.select('unused',[0],{})
   finally:pool.close()
+ def test_preseed_refusal_retires_generation_before_allowing_retry(self):
+  from unittest.mock import Mock,patch
+  from multigpubfs import generic_session
+  for stop_result,returncode in (([],1),([10],None),([],None)):
+   with self.subTest(survivors=stop_result,returncode=returncode), tempfile.TemporaryDirectory() as d:
+    worker=SimpleNamespace(root=Path(d),process=SimpleNamespace(pid=10,poll=lambda:returncode))
+    pool=SimpleNamespace(generation=3,workers=[worker],poisoned=False,close_workers=Mock())
+    selection=(pool,3,(worker,),'native',(0,))
+    expected=[] if returncode is not None else [10]
+    with patch.object(generic_session,'_active',pool), patch('multigpubfs.launch._stop_rank_jobs',return_value=stop_result):
+     self.assertEqual(generic_session.invalidate_launch_group(selection,recover_preseed=True),expected)
+    self.assertEqual(pool.poisoned,returncode is None)
+    self.assertEqual(pool.close_workers.call_count,int(not expected))
 if __name__=='__main__':unittest.main()

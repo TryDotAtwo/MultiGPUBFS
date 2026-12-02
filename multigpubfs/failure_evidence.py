@@ -1,5 +1,5 @@
 """Bounded failed-job metadata capture. Never copy job env, GPU states or retry work."""
-import hashlib,json,os,time
+import hashlib,json,os,tempfile,time
 from pathlib import Path
 
 def _copy(source,destination,limit,offset=0):
@@ -32,3 +32,20 @@ def preserve_native_failure(jobs,output,error,*,when,max_bytes=2*1024*1024):
   temporary=summary.with_suffix('.tmp');temporary.write_text(json.dumps(old,indent=2));os.replace(temporary,summary)
  except Exception as failure:report.update(status='CAPTURE_INCOMPLETE',capture_error=str(failure))
  return report
+
+
+def prepare_admission_retry(output, error):
+ """Move a drained, pre-seed attempt aside before a local fallback."""
+ output=Path(output).absolute()
+ if not output.exists():return True
+ if error.drained_rank_output!=output or (output/'report.json').exists():return False
+ try:
+  retained=Path(tempfile.mkdtemp(prefix='mgbfs-admission-',dir=output.parent))/'attempt'
+  output.rename(retained)
+ except OSError:
+  return False
+ old=str(output/'failure-evidence')
+ evidence=str(retained/'failure-evidence')
+ message=str(error)
+ error.args=(message.replace(old,evidence) if old in message else message+'; evidence='+evidence,)
+ return True

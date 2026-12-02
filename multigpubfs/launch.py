@@ -22,6 +22,9 @@ _PACKET_BIND = 'MGBFS_SEGMENT_PACKET_BIND_ADDR'
 _PACKET_RING = 'MGBFS_SEGMENT_PACKET_RING_SLOTS'
 _PACKET_RX = 'MGBFS_SEGMENT_PACKET_RX_SLOTS'
 _PACKET_ENV = (_PACKET_ADDR,_PACKET_BIND,_PACKET_RING,_PACKET_RX)
+_RANK_MEMORY_REFUSALS = frozenset((
+ 'SEGMENTED_BATCH_ROUTE_ADMISSION', 'SEGMENTED_LANE_ADMISSION_FAILED', 'BITMAP_DOMAIN_NO_VRAM',
+))
 _COLD_HISTORY_ENV = ('MGBFS_SEGMENT_HISTORY_DIRECTORY', 'MGBFS_SEGMENT_HISTORY_RAM_BYTES',
                      'MGBFS_SEGMENT_HISTORY_DISK_BYTES')
 _COLD_HISTORY_RANK_BUDGET = '_MGBFS_EXACT_HISTORY_RANK_BUDGET_CAPABLE'
@@ -243,7 +246,7 @@ def _raise_native_rank_failure(failed,faults):
          for _,fault in faults if fault.get('phase')=='segmented-host-memory'}
   if len(codes)==1 and all(fault.get('phase')=='segmented-host-memory' for _,fault in faults):
    code=codes.pop()
-   if code in ('SEGMENTED_BATCH_ROUTE_ADMISSION','SEGMENTED_LANE_ADMISSION_FAILED','BITMAP_DOMAIN_NO_VRAM'):
+   if code in _RANK_MEMORY_REFUSALS:
     raise NativeGraphAdmissionError(message,code)
   raise RuntimeError(message)
  raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
@@ -871,6 +874,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
    raise
   finally:
+   preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
+                   and _profile_layers is None and _path_targets is None)
    if failure is not None and selection is not None and jobs:
     from .generic_session import invalidate_launch_group
     if _resident_owner_pilot is not None:
@@ -879,7 +884,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
       # A resident pilot that did not acknowledge cancellation invalidated
       # the production group; the selector must not continue with cyclic.
       failure.args=('OWNER_LAYOUT_RESIDENT_PILOT_DRAIN_FAILED',)
-    else:survivors=invalidate_launch_group(selection)
+    else:survivors=invalidate_launch_group(selection,recover_preseed=preseed_refusal)
     for job in jobs:
      try:job.poll() # Flush the last resident response and log to the failed receipt.
      except Exception:pass # Keep the reported failure if its response is unreadable.
@@ -894,6 +899,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     from .failure_evidence import preserve_native_failure
     preserve_native_failure(jobs,output,failure,when='after_cleanup')
    for log in logs:log.close()
+   if (preseed_refusal and jobs and not survivors
+       and (selection is None or
+            (not selection[0].poisoned and all(w.process.poll() is not None for w in selection[2])))):
+    failure.drained_rank_output=output
    if cleanup_error is not None:raise cleanup_error
   try:
    if _path_targets is not None:

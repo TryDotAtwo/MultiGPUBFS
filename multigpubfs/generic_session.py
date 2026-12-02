@@ -192,13 +192,13 @@ class Pool:
   if self.special is not None:self.special.close()
   self.close_nearest();self.close_workers();self.temporary.cleanup()
 
-def invalidate_launch_group(selection,deadline=None):
+def invalidate_launch_group(selection,deadline=None,*,recover_preseed=False):
  """Retire every worker when a native job or its receipt invalidates the group."""
  if selection is None:return []
  pool,generation,workers,_,_=selection
- return _invalidate_generation(pool,generation,workers,deadline=deadline)
+ return _invalidate_generation(pool,generation,workers,deadline=deadline,recover_preseed=recover_preseed)
 
-def _invalidate_generation(pool,generation,workers,*,deadline=None):
+def _invalidate_generation(pool,generation,workers,*,deadline=None,recover_preseed=False):
  if pool is not _active or generation!=pool.generation or tuple(pool.workers)!=workers:return []
  pool.poisoned=True
  getattr(pool,'communication_profiles',{}).clear()
@@ -215,7 +215,13 @@ def _invalidate_generation(pool,generation,workers,*,deadline=None):
   else:
    grace=min(.10,max(0,deadline-time.monotonic())/2)
    survivors=_stop_rank_jobs(processes,grace=grace,kill_grace=max(0,deadline-time.monotonic()-grace))
-  if not survivors:pool.close_workers()
+  if recover_preseed and not survivors:
+   survivors=[process.pid for process in processes if process.poll() is None]
+  if not survivors:
+   pool.close_workers()
+   # A known allocation refusal preceded seeding. The failed generation
+   # stays retired, and the caller may start a new exact plan.
+   if recover_preseed:pool.poisoned=False
   return survivors
  except Exception as error:
   print('GENERIC_SESSION_POISON_CLEANUP_FAILED '+str(error),flush=True)

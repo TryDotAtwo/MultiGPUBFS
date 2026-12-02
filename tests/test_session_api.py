@@ -42,7 +42,8 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     assert json.loads((first.output / "report.json").read_text()) == first.report
 
 
-def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dense_start", ["admitted", "drained_refusal", "unsafe_refusal"])
+def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, dense_start):
     from multigpubfs import _topspin, distributed_launch, profile_selection
     from multigpubfs.memory_admission import TraversalMemory
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -54,6 +55,8 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
     inventory = [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
                   "cold_additional_reserve_bytes": 0, "additional_reserve_bytes": 0}]
     planned = []
+    launched = []
+    attempted_outputs = []
 
     def graph_plan(_native, env, *_args, **_options):
         planned.append(env["backend"])
@@ -67,8 +70,17 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
     def launch(actual, output, *, memory_backend, **options):
         if options.get("_prepare_execution_env"):
             return {"backend": memory_backend}
-        assert memory_backend == "permutation_bitmap"
+        launched.append(memory_backend)
+        attempted_outputs.append(output)
         output.mkdir()
+        if memory_backend == "permutation_bitmap" and dense_start != "admitted":
+            logs = output / "failure-evidence"
+            logs.mkdir()
+            (logs / "summary.json").write_text('{"phase":"allocation"}')
+            error = NativeGraphAdmissionError("dense allocation refused", "BITMAP_DOMAIN_NO_VRAM")
+            if dense_start == "drained_refusal":
+                error.drained_rank_output = output
+            raise error
         layers = actual.exact_layers(6)
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1]), "previous_small": sorted(layers[-2])}))
         return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": actual.digest()}
@@ -84,11 +96,25 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch):
     monkeypatch.setattr(_topspin, "admit_frontier", admit_orbit)
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
+        if dense_start == "unsafe_refusal":
+            with pytest.raises(NativeGraphAdmissionError, match="dense allocation refused"):
+                session.bfs(graph)
+            assert launched == ["permutation_bitmap"]
+            assert (attempted_outputs[0] / "failure-evidence" / "summary.json").exists()
+            return
         result = session.bfs(graph)
     assert result.bfs_completed and planned == ["permutation_bitmap", "segmented24", "segmented24"]
     selection = result.report["execution_selection"]
-    assert selection["selected"] == "ranked_dense"
-    assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
+    if dense_start == "drained_refusal":
+        assert launched == ["permutation_bitmap", "segmented24"] and attempted_outputs == [result.output] * 2
+        assert selection["status"] == "LIVE_ADMISSION_FALLBACK"
+        assert selection["selected"] == "current"
+        evidence = Path(selection["admission"].split("; evidence=", maxsplit=1)[1])
+        assert evidence != result.output / "failure-evidence"
+        assert (evidence / "summary.json").read_text() == '{"phase":"allocation"}'
+    else:
+        assert selection["selected"] == "ranked_dense"
+        assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
     assert selection["excluded"]["dihedral_dense"]["reason"] == "DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE"
 
 

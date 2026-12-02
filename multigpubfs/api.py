@@ -1061,7 +1061,9 @@ class BfsSession:
                 try:
                     report = launch(memory, capabilities, preset_override=execution_preset)
                 except NativeGraphAdmissionError as error:
-                    if memory is baseline or output.exists():
+                    from .failure_evidence import prepare_admission_retry
+
+                    if memory is baseline or not prepare_admission_retry(output, error):
                         raise
                     memory = baseline
                     if execution_selection is not None:
