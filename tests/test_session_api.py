@@ -77,7 +77,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
             logs = output / "failure-evidence"
             logs.mkdir()
             (logs / "summary.json").write_text('{"phase":"allocation"}')
-            error = NativeGraphAdmissionError("dense allocation refused", "BITMAP_DOMAIN_NO_VRAM")
+            error = NativeGraphAdmissionError("dense allocation refused", "DENSE_BITMAP_NO_VRAM")
             if dense_start == "drained_refusal":
                 error.drained_rank_output = output
             raise error

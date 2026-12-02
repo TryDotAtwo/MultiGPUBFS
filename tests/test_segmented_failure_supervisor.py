@@ -1,7 +1,8 @@
 import tempfile,unittest
 from pathlib import Path
 from types import SimpleNamespace
-from multigpubfs.launch import _native_log_faults, _stop_rank_jobs
+from multigpubfs.launch import _native_log_faults, _raise_native_rank_failure, _stop_rank_jobs
+from multigpubfs.process_control import NativeGraphAdmissionError
 from multigpubfs.generic_session import Pool
 class FailureSupervisorTests(unittest.TestCase):
  def test_log_is_independent_of_phase_and_ignores_previous_job(self):
@@ -57,4 +58,12 @@ class FailureSupervisorTests(unittest.TestCase):
      self.assertEqual(generic_session.invalidate_launch_group(selection,recover_preseed=True),expected)
     self.assertEqual(pool.poisoned,returncode is None)
     self.assertEqual(pool.close_workers.call_count,int(not expected))
+ def test_dense_allocation_refusal_is_typed_only_before_seed(self):
+  message='peer readiness failed error=DENSE_BITMAP_NO_VRAM'
+  with self.assertRaises(NativeGraphAdmissionError) as caught:
+   _raise_native_rank_failure([(0,1)],[(0,dict(phase='segmented-host-memory',message=message))])
+  self.assertEqual(caught.exception.native_code,'DENSE_BITMAP_NO_VRAM')
+  with self.assertRaises(RuntimeError) as caught:
+   _raise_native_rank_failure([(0,1)],[(0,dict(phase='segmented-host-seed',message=message))])
+  self.assertNotIsInstance(caught.exception,NativeGraphAdmissionError)
 if __name__=='__main__':unittest.main()
