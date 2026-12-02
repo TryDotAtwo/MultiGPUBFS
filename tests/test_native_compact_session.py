@@ -48,6 +48,7 @@ def test_singleton_direct_xor_archive_decodes_the_exact_compressed_domain(tmp_pa
             report = run_graph(graph, output, _native_env={**env, STATE_ARCHIVE_DISK_ENV: str(quota)}, **options)
             rank, = report["segment_memory_by_rank"]
             assert rank["bitmap_domain"] == 32 and rank["dense_local_direct_action"] == "product"
+            assert rank["dense_rank_domain_exhausted"] is complete
             assert rank["packet_transport"] is None and rank["remote_records_sent"] == 0
             archive = report["state_archive"]
             assert archive["completed_through_depth"] == (len(expected) - 1 if complete else 0)
@@ -176,6 +177,7 @@ def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_
             packets = [rank["packet_transport"] for rank in ranks]
             assert len(packets) == 2
             assert all(packet["mixed_rank_action"] for packet in packets)
+            assert all(rank["dense_rank_domain_exhausted"] for rank in ranks)
             assert all(packet["rank_prefilter_policy"] == policy for packet in packets)
             adaptive = [packet["rank_prefilter_auto"] for packet in packets]
             if policy == "auto":
@@ -207,7 +209,9 @@ def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_
             assert sum(visited) == total
 
     control, filtered = receipts
-    assert control[0] == filtered[0] == total * len(generators)
+    final_component_states = sum(steps == width - 1 for _, steps in digits.values())
+    expanded = total - final_component_states ** components
+    assert control[0] == filtered[0] == expanded * len(generators)
     assert control[1] == 0
     assert control[2] == filtered[2] + filtered[1]
 

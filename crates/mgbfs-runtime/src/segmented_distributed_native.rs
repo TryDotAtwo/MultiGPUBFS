@@ -4617,6 +4617,11 @@ impl SegmentedDistributedBfs {
     pub fn global_frontier(&self) -> u64 {
         self.counts.iter().sum()
     }
+    pub(crate) fn dense_rank_domain(&self) -> Option<u64> {
+        let bitmap = self.bitmap.as_ref()?;
+        bitmap.dense.as_ref()?;
+        Some(bitmap.domain.total)
+    }
     pub fn frontier_bucket(&self) -> u32 {
         63 - self
             .counts

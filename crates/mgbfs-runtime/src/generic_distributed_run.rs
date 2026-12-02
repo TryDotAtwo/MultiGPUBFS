@@ -1915,6 +1915,8 @@ fn run_segmented(
     };
     let mut archive_committed = Vec::new();
     let mut visited_count = 1u64;
+    let dense_rank_domain = bfs.dense_rank_domain();
+    let mut exhausted_rank_domain = false;
     let packet = bfs.uses_packet_transport();
     let mut next_stop = 0;
     let mut terminal_bytes = None;
@@ -2006,6 +2008,12 @@ fn run_segmented(
                 terminal_bytes = Some(captured?);
             }
         }
+        // Every committed Dense state claims a unique rank in the retained
+        // visited bitmap. Keep both banks intact for final receipt sampling.
+        if dense_rank_domain == Some(visited_count) {
+            exhausted_rank_domain = true;
+            break ("COMPLETE", "FRONTIER_EXHAUSTED".to_owned());
+        }
         if let Some(p) = launch
             .size_profiles
             .iter()
@@ -2033,7 +2041,12 @@ fn run_segmented(
         match bfs.advance_with_stop(|| stop_reason(sizes.len() + 1), &mut next_stop)? {
             DistributedAdvance::Layer { global, .. } => {
                 let commit = Instant::now();
-                visited_count = visited_count.saturating_add(global);
+                visited_count = visited_count
+                    .checked_add(global)
+                    .ok_or("SEGMENTED_VISITED_COUNT_OVERFLOW")?;
+                if dense_rank_domain.is_some_and(|domain| visited_count > domain) {
+                    return Err("DENSE_VISITED_COUNT_EXCEEDS_DOMAIN".into());
+                }
                 sizes.push(global);
                 committed.push(commit.duration_since(start).as_secs_f64());
                 if let Some(counts) = &mut route_counts {
@@ -2096,6 +2109,9 @@ fn run_segmented(
         std::fs::write(output.join("states.json.tmp"), state_bytes)
             .map_err(|e| format!("SEGMENTED_FINISH_STATES rank={rank} {e}"))?;
         let mut memory = bfs.memory_geometry();
+        if dense_rank_domain.is_some() {
+            memory["dense_rank_domain_exhausted"] = exhausted_rank_domain.into();
+        }
         if let Some(counts) = &route_counts {
             memory["exact_batch_committed_candidates"] = serde_json::json!(counts);
         }
