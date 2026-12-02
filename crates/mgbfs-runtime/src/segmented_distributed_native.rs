@@ -2820,7 +2820,8 @@ impl SegmentedDistributedBfs {
                 Err(std::env::VarError::NotPresent) | Ok("3") => None,
                 Ok("2") => {
                     if mixed_rank_interval
-                        && !crate::segmented_strategy::bitmap_dense_mixed_interval_colors_abi_ready()
+                        && !crate::segmented_strategy::bitmap_dense_mixed_interval_colors_abi_ready(
+                        )
                     {
                         return Err("DENSE_COLOR_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
                     }
