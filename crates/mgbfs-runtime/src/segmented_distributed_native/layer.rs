@@ -110,11 +110,15 @@ impl SegmentedDistributedBfs {
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
         // Leave the full stop word intact. The low timing half encodes
-        // generation ns per parent; staging owns the high half.
+        // generation ns per parent. The high half belongs to generation
+        // staging or, without staging, the opt-in owner link calibration.
         let rate = u64::from(generation_rate.div_ceil(16).min(u32::from(u16::MAX)));
-        let sample = self.generation_staging.as_ref().map_or(0u16, |staging| {
-            staging.boundary_sample(self.rank as usize, self.depth, generation_transfer_ns)
-        });
+        let sample = self.generation_staging.as_ref().map_or_else(
+            || self.owner_link_boundary_sample(),
+            |staging| {
+                staging.boundary_sample(self.rank as usize, self.depth, generation_transfer_ns)
+            },
+        );
         let boundary = [
             local,
             if packet {
@@ -167,6 +171,8 @@ impl SegmentedDistributedBfs {
         if packet {
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
+            } else {
+                self.record_owner_link_boundary(&counts);
             }
             for rank in 0..world {
                 let status_and_rate = counts[2 * rank + 1];

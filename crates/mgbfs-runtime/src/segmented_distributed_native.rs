@@ -2908,6 +2908,8 @@ impl SegmentedDistributedBfs {
             }
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
+            descriptor["dense_owner_link_calibration_v1"] =
+                serde_json::json!(dense::owner_link_calibration_requested(p.world));
             descriptor["dense_owner_adapt"] = serde_json::json!(dense::adaptive_owner_swap());
             descriptor["dense_active_index"] = serde_json::json!(dense_fns
                 .is_some()
@@ -4344,6 +4346,10 @@ impl SegmentedDistributedBfs {
                     && bitmap.dense_pull.is_none()
             })
             && packet_config.is_some_and(PacketConfig::supports_dense_owner_swap);
+        let calibrate_dense_owner_link = measure_dense_owner
+            && generation_staging.is_none()
+            && !save_all_states
+            && dense::owner_link_calibration_requested(p.world);
         let counts = (0..p.world)
             .map(|rank| u64::from(rank == root))
             .collect::<Vec<_>>();
@@ -4468,7 +4474,7 @@ impl SegmentedDistributedBfs {
             control,
             map,
             host_owner_map: owner_map,
-            dense_owner_migrations: dense::OwnerMigrations::new(),
+            dense_owner_migrations: dense::OwnerMigrations::new(calibrate_dense_owner_link),
             dense_pull_layers: 0,
             dense_first_pull_depth: None,
             dense_pull_visited_by_rank,
@@ -4977,6 +4983,9 @@ impl SegmentedDistributedBfs {
             &mut out,
             self.dense_owner_adaptation_enabled,
             &self.host_owner_map,
+            self.packet
+                .as_ref()
+                .and_then(packet::PacketRuntime::owner_link_sampling_counts),
         );
         if let Some(bitmap) = &self.bitmap {
             if bitmap.owner_page == MIXED_RANK_INTERVAL_LAYOUT {

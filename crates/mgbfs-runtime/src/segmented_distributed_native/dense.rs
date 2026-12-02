@@ -44,13 +44,58 @@ pub(super) fn active_index_requested() -> bool {
 
 /// Startup nanoseconds and nanoseconds per transferred bitmap word.
 pub(super) fn owner_swap_link_cost() -> (u64, u64) {
+    owner_swap_link_override().unwrap_or((OWNER_LINK_STARTUP_NS, 8))
+}
+
+fn owner_swap_link_override() -> Option<(u64, u64)> {
     std::env::var("MGBFS_SEGMENT_DENSE_OWNER_LINK_NS")
         .ok()
         .and_then(|value| {
             let (startup, word) = value.split_once(',')?;
             Some((startup.parse().ok()?, word.parse::<u64>().ok()?.max(1)))
         })
-        .unwrap_or((100_000, 8))
+}
+
+pub(super) fn owner_link_calibration_requested(world: u32) -> bool {
+    world == 2
+        && adaptive_owner_swap()
+        && std::env::var("MGBFS_SEGMENT_DENSE_OWNER_LINK_SAMPLE_V1").as_deref() == Ok("1")
+        && owner_swap_link_override().is_none()
+        && owner_swap_depths().is_empty()
+}
+
+const OWNER_LINK_PROBE_LAYERS: u64 = 4;
+const OWNER_LINK_QUOTE_LAYERS: u64 = 16;
+const OWNER_LINK_STARTUP_NS: u64 = 100_000;
+
+#[derive(Default, serde::Serialize)]
+struct OwnerLinkCalibration {
+    enabled: bool,
+    active: bool,
+    probe_depth: Option<u64>,
+    quote_depth: Option<u64>,
+    slope_ns_per_kib_by_rank: Option<[u16; 2]>,
+    attempted_packets: usize,
+    timed_packets: usize,
+}
+
+impl OwnerLinkCalibration {
+    fn variable_cost(&self, depth: u64, words: &[u64]) -> Option<u128> {
+        if depth.saturating_sub(self.quote_depth?) > OWNER_LINK_QUOTE_LAYERS {
+            return None;
+        }
+        let slopes = self.slope_ns_per_kib_by_rank?;
+        if slopes.contains(&u16::MAX) {
+            return Some(u128::MAX);
+        }
+        Some(
+            words
+                .iter()
+                .zip(slopes)
+                .map(|(&words, ns)| (24 * u128::from(words) * u128::from(ns)).div_ceil(1024))
+                .sum(),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +113,7 @@ pub(super) struct OwnerMigrations {
     seconds: f64,
     critical_ns: u64,
     first_estimate: Option<(u64, u64)>,
+    link_calibration: OwnerLinkCalibration,
 }
 
 #[derive(serde::Serialize)]
@@ -80,16 +126,34 @@ struct ForcedOwnerPreparation {
 }
 
 impl OwnerMigrations {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(link_calibration_enabled: bool) -> Self {
         Self {
             forced_depths: owner_swap_depths(),
+            link_calibration: OwnerLinkCalibration {
+                enabled: link_calibration_enabled,
+                ..Default::default()
+            },
             ..Self::default()
         }
     }
 
-    pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
+    pub(super) fn report(
+        &self,
+        report: &mut serde_json::Value,
+        enabled: bool,
+        map: &[u32],
+        probing_counts: Option<(usize, usize)>,
+    ) {
         if enabled {
             report["dense_owner_adaptation_enabled"] = true.into();
+        }
+        if self.link_calibration.enabled {
+            let mut calibration = serde_json::json!(&self.link_calibration);
+            if let Some((attempts, timed)) = probing_counts {
+                calibration["attempted_packets"] = attempts.into();
+                calibration["timed_packets"] = timed.into();
+            }
+            report["dense_owner_link_calibration_v1"] = calibration;
         }
         if enabled || !self.forced_preparations.is_empty() {
             report["dense_owner_migration_memory_rejections"] = self.memory_rejections.into();
@@ -115,6 +179,29 @@ impl OwnerMigrations {
             }
         }
     }
+}
+
+fn substantial_owner_skew(counts: &[u64]) -> bool {
+    let [left, right] = counts else {
+        return false;
+    };
+    u128::from(*left.max(right)) * 8 > u128::from(*left.min(right)) * 9
+}
+
+#[cfg(test)]
+#[test]
+fn owner_link_quotes_price_directions_and_expire() {
+    let mut link = OwnerLinkCalibration {
+        quote_depth: Some(6),
+        slope_ns_per_kib_by_rank: Some([200, 400]),
+        ..Default::default()
+    };
+    assert_eq!(link.variable_cost(6, &[128, 256]), Some(3000));
+    assert_eq!(link.variable_cost(23, &[128, 256]), None);
+    link.slope_ns_per_kib_by_rank = Some([u16::MAX, 400]);
+    assert_eq!(link.variable_cost(6, &[128, 256]), Some(u128::MAX));
+    assert!(!substantial_owner_skew(&[80, 90]));
+    assert!(substantial_owner_skew(&[80, 91]));
 }
 
 fn next_owner_decision(depth: u64, cost: u128, saving_per_layer: u128) -> u64 {
@@ -1918,6 +2005,55 @@ impl SegmentedDistributedBfs {
         Ok(true)
     }
 
+    pub(super) fn owner_link_boundary_sample(&self) -> u16 {
+        if !self.dense_owner_migrations.link_calibration.active {
+            return 0;
+        }
+        self.packet
+            .as_ref()
+            .map_or(0, |packet| packet.owner_link_sample(OWNER_LINK_STARTUP_NS))
+    }
+
+    pub(super) fn record_owner_link_boundary(&mut self, boundary: &[u64]) {
+        let link = &mut self.dense_owner_migrations.link_calibration;
+        if !link.active {
+            return;
+        }
+        let [_, left, _, right] = boundary else {
+            return;
+        };
+        let slopes = [(*left >> 48) as u16, (*right >> 48) as u16];
+        if !slopes.contains(&0) {
+            link.slope_ns_per_kib_by_rank = Some(slopes);
+            link.quote_depth = Some(self.depth.saturating_add(1));
+        }
+    }
+
+    fn advance_owner_link_probe(&mut self, eligible: bool) -> bool {
+        let link = &mut self.dense_owner_migrations.link_calibration;
+        if link.active {
+            let finished = !eligible
+                || link.quote_depth.is_some()
+                || self.depth.saturating_sub(link.probe_depth.unwrap()) >= OWNER_LINK_PROBE_LAYERS;
+            if finished {
+                link.active = false;
+                if let Some(packet) = self.packet.as_mut() {
+                    (link.attempted_packets, link.timed_packets) =
+                        packet.finish_owner_link_sampling();
+                }
+            }
+        } else if eligible && link.probe_depth.is_none() {
+            // All ranks arm from the same prior commits, even if event
+            // allocation fails locally. The missing sample follows expiry.
+            link.active = true;
+            link.probe_depth = Some(self.depth);
+            if let Some(packet) = self.packet.as_mut() {
+                packet.arm_owner_link_sampling(self.base.device);
+            }
+        }
+        link.active
+    }
+
     /// Reassign a pair of logical owners at a drained boundary.
     /// Archive and path consumers keep their original rank-local ownership.
     pub(crate) fn maybe_swap_dense_owners(
@@ -1957,8 +2093,8 @@ impl SegmentedDistributedBfs {
         {
             return Ok(0);
         }
-        let partition =
-            crate::permutation_bitmap::BitmapPartition::new(bitmap.domain.total, self.plan.world)?;
+        let domain = bitmap.domain.total;
+        let partition = crate::permutation_bitmap::BitmapPartition::new(domain, self.plan.world)?;
         let before: Vec<_> = self
             .host_owner_map
             .iter()
@@ -2001,12 +2137,52 @@ impl SegmentedDistributedBfs {
                 .unwrap();
             let (startup_ns, word_ns) = owner_swap_link_cost();
             let horizon = crate::segmented_strategy::dense_owner_swap_horizon(
-                bitmap.domain.total,
+                domain,
                 visited_count,
                 self.depth,
                 profile_max_layers,
             );
-            let unseen_ranks = bitmap.domain.total.saturating_sub(visited_count);
+            let unseen_ranks = domain.saturating_sub(visited_count);
+            let nonwire_cost = |words: u128| {
+                // Rebuild visits up to two banks per rank at a modeled 4 GB/s,
+                // plus launch costs. Both directions send three planes.
+                let rebuild = if indexed {
+                    4 * 20_000 + 2 * words * 2
+                } else {
+                    0
+                };
+                6 * u128::from(startup_ns) + rebuild
+            };
+            if world == 2 && self.dense_owner_migrations.link_calibration.enabled {
+                let peer = 1 - critical;
+                let saving = crate::segmented_strategy::dense_owner_swap_saving(
+                    &self.counts,
+                    &self.dense_owner_previous_counts,
+                    &self.generation_rates,
+                    (critical, peer),
+                );
+                let rate_difference =
+                    self.generation_rates[critical].abs_diff(self.generation_rates[peer]);
+                let forecast =
+                    owner_swap_generation_forecast(saving, horizon, unseen_ranks, rate_difference);
+                let words = words_by_rank.iter().map(|&words| u128::from(words)).sum();
+                let eligible = horizon >= 3
+                    && !self.dense_owner_migrations.rejected_pairs.contains(&(0, 1))
+                    && !self
+                        .dense_owner_migrations
+                        .observed_cost_ns
+                        .contains_key(&(0, 1))
+                    && substantial_owner_skew(&self.counts)
+                    && substantial_owner_skew(&self.dense_owner_previous_counts)
+                    && forecast > nonwire_cost(words);
+                if self.advance_owner_link_probe(eligible) {
+                    return Ok(0);
+                }
+            }
+            let migrations = &self.dense_owner_migrations;
+            let measured_wire_cost = migrations
+                .link_calibration
+                .variable_cost(self.depth, &words_by_rank);
             let best = (0..world)
                 .filter(|&rank| rank != critical)
                 .filter_map(|rank| {
@@ -2024,15 +2200,8 @@ impl SegmentedDistributedBfs {
                     // serialized cost as a conservative estimate even when links overlap.
                     let words =
                         u128::from(words_by_rank[critical]) + u128::from(words_by_rank[rank]);
-                    let rebuild = if indexed {
-                        // Two read-only local plane scans per rank at 4 GB/s,
-                        // plus one kernel startup per nonempty bank (at most four).
-                        4 * 20_000 + 2 * words * 2
-                    } else {
-                        0
-                    };
-                    let model_cost =
-                        6 * u128::from(startup_ns) + 3 * words * u128::from(word_ns) + rebuild;
+                    let wire_cost = measured_wire_cost.unwrap_or(3 * words * u128::from(word_ns));
+                    let model_cost = nonwire_cost(words).saturating_add(wire_cost);
                     let observed_cost =
                         migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
                     let cost = model_cost.max(u128::from(observed_cost));

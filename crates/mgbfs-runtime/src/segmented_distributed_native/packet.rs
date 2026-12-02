@@ -1654,6 +1654,15 @@ struct PrefilterLinkSampler {
 }
 
 impl PrefilterLinkSampler {
+    fn new(device: i32) -> Option<Self> {
+        Some(Self {
+            timing: RouteTiming::new(device).ok()?,
+            pending: None,
+            samples: Vec::with_capacity(PREFILTER_MAX_LINK_SAMPLES),
+            attempts: 0,
+        })
+    }
+
     fn begin(&mut self, packet: Packet, bytes: u64, stream: *mut c_void) {
         if bytes < 8 * 1024 || self.attempts >= PREFILTER_MAX_LINK_SAMPLES || self.pending.is_some()
         {
@@ -1698,6 +1707,80 @@ impl PrefilterLinkSampler {
             }
         }
     }
+}
+
+/// Conservative empirical slope for the owner-copy model. Require repeated
+/// observations in two separated size bins on the same outgoing link.
+fn owner_wire_slope(samples: &[PrefilterWireSample], startup_ns: u64) -> u16 {
+    let mut slope = 0u128;
+    for small in samples {
+        let small_bin = small.bytes.ilog2();
+        let small_rows = samples
+            .iter()
+            .filter(|sample| sample.peer == small.peer && sample.bytes.ilog2() == small_bin);
+        if small_rows.clone().count() < 2 {
+            continue;
+        }
+        let small_max = small_rows.clone().map(|row| row.bytes).max().unwrap();
+        let small_fast = small_rows.map(|row| row.ns).min().unwrap();
+        for large in samples.iter().filter(|row| row.peer == small.peer) {
+            let large_bin = large.bytes.ilog2();
+            let large_rows = samples
+                .iter()
+                .filter(|sample| sample.peer == large.peer && sample.bytes.ilog2() == large_bin);
+            if large_rows.clone().count() < 2 {
+                continue;
+            }
+            let large_min = large_rows.clone().map(|row| row.bytes).min().unwrap();
+            if large_min / 2 < small_max {
+                continue;
+            }
+            let large_slow = large_rows.map(|row| row.ns).max().unwrap();
+            let ns = u128::from(large_slow.saturating_sub(small_fast)) * 1024;
+            slope = slope.max(ns.div_ceil(u128::from(large_min - small_max)));
+        }
+    }
+    if slope == 0 {
+        return 0;
+    }
+    // The unchanged startup allowance must also cover the actual samples at
+    // their observed sizes before using this slope for larger transfers.
+    for sample in samples {
+        let ns = u128::from(sample.ns.saturating_sub(startup_ns)) * 1024;
+        slope = slope.max(ns.div_ceil(u128::from(sample.bytes)));
+    }
+    u16::try_from(slope).unwrap_or(u16::MAX)
+}
+
+#[cfg(test)]
+#[test]
+fn owner_wire_slope_uses_the_slower_repeated_same_peer_transfers() {
+    let small = PrefilterWireSample {
+        peer: 1,
+        bytes: 16 << 10,
+        ns: 9_000,
+    };
+    let large = PrefilterWireSample {
+        peer: 1,
+        bytes: 64 << 10,
+        ns: 15_000,
+    };
+    let mut samples = [
+        small,
+        PrefilterWireSample {
+            ns: 10_000,
+            ..small
+        },
+        large,
+        PrefilterWireSample {
+            ns: 18_000,
+            ..large
+        },
+    ];
+    assert_eq!(owner_wire_slope(&samples, 100_000), 188);
+    assert_eq!(owner_wire_slope(&samples[..3], 100_000), 0);
+    samples[3].peer = 0;
+    assert_eq!(owner_wire_slope(&samples, 100_000), 0);
 }
 
 #[derive(Clone, Copy)]
@@ -1781,14 +1864,7 @@ struct AutoRankPrefilter {
 impl AutoRankPrefilter {
     fn new(device: i32, link_override_ns_per_kib: Option<u64>) -> Result<Self> {
         let link_sampler = if link_override_ns_per_kib.is_none() {
-            RouteTiming::new(device)
-                .ok()
-                .map(|timing| PrefilterLinkSampler {
-                    timing,
-                    pending: None,
-                    samples: Vec::with_capacity(PREFILTER_MAX_LINK_SAMPLES),
-                    attempts: 0,
-                })
+            PrefilterLinkSampler::new(device)
         } else {
             None
         };
@@ -1971,6 +2047,7 @@ pub(super) struct PacketRuntime {
     rank_route_candidates: u64,
     rank_prefilter_removed: u64,
     auto_rank_prefilter: Option<AutoRankPrefilter>,
+    owner_link_sampler: Option<PrefilterLinkSampler>,
     source_scratch: PacketSourceScratch,
     generation_route_timing: Option<RouteTiming>,
     route_metadata: Option<PinnedStatus>,
@@ -2163,6 +2240,7 @@ impl PacketRuntime {
             incoming_owner: Vec::with_capacity(descriptors as usize),
             source_scratch: Default::default(),
             generation_route_timing: None,
+            owner_link_sampler: None,
             sent_packets: 0,
             sent_rows: 0,
             received_packets: 0,
@@ -2524,38 +2602,59 @@ impl PacketRuntime {
         Some(&self.auto_rank_prefilter.as_ref()?.timing[leg?])
     }
 
-    fn start_rank_link_sample(&mut self, packet: Packet, bytes: u64) {
-        let Some(stream) = &self.stream else {
-            return;
-        };
-        if let Some(sampler) = self
-            .auto_rank_prefilter
+    pub(super) fn arm_owner_link_sampling(&mut self, device: i32) {
+        if self.auto_rank_prefilter.is_none() {
+            self.owner_link_sampler = PrefilterLinkSampler::new(device);
+        }
+    }
+
+    pub(super) fn owner_link_sample(&self, startup_ns: u64) -> u16 {
+        self.owner_link_sampler
+            .as_ref()
+            .map_or(0, |sampler| owner_wire_slope(&sampler.samples, startup_ns))
+    }
+
+    pub(super) fn finish_owner_link_sampling(&mut self) -> (usize, usize) {
+        // Called at a completed-layer boundary with no wire references left.
+        self.owner_link_sampler.take().map_or((0, 0), |sampler| {
+            debug_assert!(sampler.pending.is_none());
+            (sampler.attempts, sampler.samples.len())
+        })
+    }
+
+    pub(super) fn owner_link_sampling_counts(&self) -> Option<(usize, usize)> {
+        self.owner_link_sampler
+            .as_ref()
+            .map(|sampler| (sampler.attempts, sampler.samples.len()))
+    }
+
+    fn wire_link_sampler(&mut self) -> Option<&mut PrefilterLinkSampler> {
+        self.auto_rank_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
-        {
-            sampler.begin(packet, bytes, stream.ptr);
+            .or(self.owner_link_sampler.as_mut())
+    }
+
+    fn start_rank_link_sample(&mut self, packet: Packet, bytes: u64) {
+        let Some(stream) = self.stream.as_ref().map(|stream| stream.ptr) else {
+            return;
+        };
+        if let Some(sampler) = self.wire_link_sampler() {
+            sampler.begin(packet, bytes, stream);
         }
     }
 
     fn end_rank_link_sample(&mut self, packet: Packet) {
-        let Some(stream) = &self.stream else {
+        let Some(stream) = self.stream.as_ref().map(|stream| stream.ptr) else {
             return;
         };
-        if let Some(sampler) = self
-            .auto_rank_prefilter
-            .as_mut()
-            .and_then(|auto| auto.link_sampler.as_mut())
-        {
-            sampler.end(packet, stream.ptr);
+        if let Some(sampler) = self.wire_link_sampler() {
+            sampler.end(packet, stream);
         }
     }
 
     fn finish_rank_link_sample(&mut self, packet: Packet) {
-        if let Some(sampler) = self
-            .auto_rank_prefilter
-            .as_mut()
-            .and_then(|auto| auto.link_sampler.as_mut())
-        {
+        if let Some(sampler) = self.wire_link_sampler() {
             sampler.complete(packet);
         }
     }
