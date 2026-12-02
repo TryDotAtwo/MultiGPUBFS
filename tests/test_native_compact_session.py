@@ -18,6 +18,48 @@ from multigpubfs.traversal_receipt import iter_archived_states
 
 @pytest.mark.skipif(
     not os.environ.get("MGBFS_TEST_NATIVE_COMPACT_BINARY"),
+    reason="requires a rebuilt native CUDA executable and one GPU",
+)
+def test_singleton_direct_xor_archive_decodes_the_exact_compressed_domain(tmp_path):
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve
+
+    start = list(range(32, 44))
+    moves = []
+    for left in range(2, len(start), 2):
+        move = list(range(len(start)))
+        move[0], move[1] = 1, 0
+        move[left], move[left + 1] = left + 1, left
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    expected = list(graph.exact_layers(32))
+    executable, env = native_runtime(os.environ["MGBFS_TEST_NATIVE_COMPACT_BINARY"])
+    env.update(MGBFS_DENSE_LOCAL_DIRECT_RANK="1", MGBFS_DENSE_PRODUCT_RANK="1",
+               MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_DENSE_XOR_SPAN="1")
+    options = dict(devices=(0,), shards=1, executable=executable, autotune=False,
+                   memory_backend="permutation_bitmap", segment_strategy="atomic",
+                   bitmap_frontier="dense", bitmap_owner_layout="cyclic",
+                   bitmap_pack4=False, save_all_states=True)
+    with persistent_graph_workers():
+        for name, quota, complete in (
+            ("limited", archive_finalization_reserve(len(start)) + 400, False),
+            ("full", archive_finalization_reserve(len(start)) + (1 << 20), True),
+        ):
+            output = tmp_path / name
+            report = run_graph(graph, output, _native_env={**env, STATE_ARCHIVE_DISK_ENV: str(quota)}, **options)
+            rank, = report["segment_memory_by_rank"]
+            assert rank["bitmap_domain"] == 32 and rank["dense_local_direct_action"] == "product"
+            assert rank["packet_transport"] is None and rank["remote_records_sent"] == 0
+            archive = report["state_archive"]
+            assert archive["completed_through_depth"] == (len(expected) - 1 if complete else 0)
+            assert report["status"] == ("COMPLETE" if complete else "INCOMPLETE")
+            if not complete:
+                assert report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
+            for depth, layer in enumerate(expected[:archive["completed_through_depth"] + 1]):
+                assert sorted(map(tuple, iter_archived_states(output, archive, depth))) == sorted(map(tuple, layer))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGBFS_TEST_NATIVE_COMPACT_BINARY"),
     reason="requires rebuilt native CUDA executable and two GPUs",
 )
 def test_exact_cold_history_keeps_directed_layers_and_stops_at_disk_limit(tmp_path, monkeypatch):

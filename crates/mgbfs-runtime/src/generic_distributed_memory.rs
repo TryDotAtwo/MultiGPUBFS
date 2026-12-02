@@ -709,17 +709,18 @@ impl GenericDistributedMemoryPlan {
             self.compact_receive_slots,
         )
         .unwrap_or(u64::MAX)
-        .saturating_add(if !self.dense_local_direct_rank
-            && (self.packed_candidates() || self.parent_transport)
-        {
-            if self.world == 1 {
-                2
+        .saturating_add(
+            if !self.dense_local_direct_rank && (self.packed_candidates() || self.parent_transport)
+            {
+                if self.world == 1 {
+                    2
+                } else {
+                    3
+                }
             } else {
-                3
-            }
-        } else {
-            0
-        })
+                0
+            },
+        )
         .saturating_add(self.parent_cache_bytes())
         .saturating_add(self.sort_cache_bytes())
         .saturating_add(self.alternate_producer_bytes())
@@ -1541,14 +1542,16 @@ mod packet_plan_tests {
 
     #[test]
     fn singleton_direct_route_charges_only_the_local_rank_producer() {
-        let local =
-            Plan::with_storage_layout(64, 1, 4, 4096, 1024, 16, 0, 8, false, true).unwrap();
+        let local = Plan::with_storage_layout(64, 1, 4, 4096, 1024, 16, 0, 8, false, true).unwrap();
         assert_eq!(local.queue_capacity, 1024 * 16);
         assert_eq!(local.transport_bytes(), 32 * 1024 * 16 + 4 * 4 + 8 + 7);
         assert!(!local.compact_transport);
         let wire = serde_json::to_value(&local).unwrap();
         assert_eq!(wire["dense_local_direct_rank"], true);
-        serde_json::from_value::<Plan>(wire).unwrap().validate(16).unwrap();
+        serde_json::from_value::<Plan>(wire)
+            .unwrap()
+            .validate(16)
+            .unwrap();
         assert!(Plan::with_storage_layout(64, 2, 4, 4096, 1024, 16, 0, 8, false, true).is_err());
     }
 

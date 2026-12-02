@@ -2062,7 +2062,11 @@ impl PacketRuntime {
     ) -> Result<Self> {
         let [tx_slots, rx_slots] = slots;
         let local_rank = config.is_local_rank();
-        let descriptors = if local_rank { 0 } else { shards.min(queue_capacity) };
+        let descriptors = if local_rank {
+            0
+        } else {
+            shards.min(queue_capacity)
+        };
         let wire_payload_bytes = match config.codec {
             Some(PacketCodec::Binary(..)) => 8,
             Some(PacketCodec::Range16(..)) => state_bytes / 4,
@@ -2182,7 +2186,10 @@ impl PacketRuntime {
     ) -> Result<()> {
         let pack_stream = match &self.carousel {
             Some(ring) => &ring.pack,
-            None => self.stream.as_ref().ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?,
+            None => self
+                .stream
+                .as_ref()
+                .ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?,
         };
         let st = pack_stream.ptr;
         let transmit = &self.tx[slot];

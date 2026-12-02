@@ -2311,7 +2311,6 @@ impl SegmentedDistributedBfs {
             if local_rank
                 && (p.world != 1
                     || route_provenance
-                    || save_all_states
                     || dense_fns.is_none()
                     || matches!(
                         std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
@@ -2727,7 +2726,9 @@ impl SegmentedDistributedBfs {
                 );
             }
             if local_rank && rank_packet.is_none() {
-                return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into());
+                return Err(
+                    "DENSE_LOCAL_DIRECT_RANK_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into(),
+                );
             }
             let packet_config = PacketConfig::configure_rank_prefilter(
                 rank_packet.or(packet_config),
@@ -2748,8 +2749,9 @@ impl SegmentedDistributedBfs {
             let descriptor = serde_json::json!({"path_parent_abi":nearest_fns.is_some(),"window_abi":window,"target_roots":target_roots,"world":p.world,"shards":p.shards,"elements":p.elements,"state_bytes":p.state_bytes,"batch":p.batch,"queue_capacity":p.queue_capacity,"bitmap":bitmap_mode,"bitmap_banks":bitmap_banks,"bitmap_dense":dense_fns.is_some(),"bitmap_relative_order":relative_order,"bitmap_owner_suffix":owner_suffix,"bitmap_pack4_symbols":pack4.map(|v|v.dictionary.symbols[..v.dictionary.distinct as usize].to_vec()),"strategy":strategy_advertisement,"compact_positions":compact_positions,"hash_bits":bits,"owner_cuts":cuts,"packet_route_lookahead":p.compact_route_lookahead,"packet_ring_slots":p.compact_packet_slots,"packet_receive_slots":p.compact_receive_slots,"packet_control":packet_config.and_then(|config|config.endpoint).map(|endpoint|endpoint.advertised.to_string()),"packet_pack4":packet_config.is_some_and(|config|matches!(config.codec,Some(PacketCodec::Pack4(_)))),"packet_pack4_direct":packet_config.is_some_and(|config|config.pack4_wire_owner.is_some()),"packet_binary":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Binary(bits,_))=>Some(bits+1),_=>None}),"packet_range16_base":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Range16(base,_))=>Some(base),_=>None}),"loop_free_route":loop_free.as_ref().map(LoopFreeRouteSpec::kind),"boundary_moves":loop_free.as_ref().and_then(LoopFreeRouteSpec::moves)});
             let mut descriptor = descriptor;
             if local_rank {
-                descriptor["dense_local_direct_action"] =
-                    packet_config.and_then(PacketConfig::direct_rank_action).into();
+                descriptor["dense_local_direct_action"] = packet_config
+                    .and_then(PacketConfig::direct_rank_action)
+                    .into();
             }
             let generation_transfer_rows = packet::generation_transfer_cap();
             let generation_parent_format = packet_config
@@ -4965,7 +4967,11 @@ impl SegmentedDistributedBfs {
             && self.strategy == SegmentStrategy::Batch
             && std::env::var("MGBFS_SEGMENT_HASH_PREFIX_PROBE").as_deref() == Ok("1"))
         .into();
-        if let Some(local) = self.packet.as_ref().filter(|_| self.plan.dense_local_direct_rank) {
+        if let Some(local) = self
+            .packet
+            .as_ref()
+            .filter(|_| self.plan.dense_local_direct_rank)
+        {
             out["dense_local_direct_rank"] = true.into();
             out["dense_local_direct_action"] = local.direct_rank_action().into();
             out["dense_local_direct_candidates"] = local.direct_rank_candidates().into();

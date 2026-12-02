@@ -334,7 +334,10 @@ impl PacketRuntime {
             .ok_or("SEGMENT_PACKET_RX_CREDIT_EXHAUSTED")?;
 
         self.submit_wire(ctx, packet, None, index)?;
-        let stream = self.stream.as_ref().ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?;
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?;
         let ring = self.receive.as_mut().ok_or("SEGMENT_PACKET_RX_MISSING")?;
         let slot = &mut self.rx[index];
         let (wire, _) = slot.events()?;

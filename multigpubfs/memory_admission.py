@@ -20,6 +20,7 @@ BITMAP_OWNER_LAYOUT_ENV = (
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
+LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
@@ -223,8 +224,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     # Keep the ordinary candidate and its A/B geometry when it can pass
     # the plane screen. A capacity-only candidate must pin the cyclic layout
     # that the native compressed route actually supports.
-    local_direct = (len(budgets) == 1 and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True
-                    and _local_rank_options_compatible(env, save_all_states))
+    local_direct = len(budgets) == 1 and _local_rank_options_compatible(capabilities, env, save_all_states)
     remote_direct = (compact_allowed and len(budgets) > 1
                      and capabilities.get("segmented_packet_transport_v1") is True
                      and (not save_all_states or capabilities.get("bitmap_dense_product_archive_v1") is True))
@@ -288,7 +288,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
 def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
                             local=False):
     """Compile a direct rank arm independently of the ordinary Dense layout."""
-    if ((save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True)
+    archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
+    if ((save_all_states and capabilities.get(archive_abi) is not True)
             or candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
             or not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True)
             or capabilities.get("bitmap_dense_product_rank_v1") is not True
@@ -330,19 +331,19 @@ CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
 DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
 
 
-def _local_rank_options_compatible(env, save_all_states):
-    return not save_all_states and not explicit_frontier_environment(env) and env.get(
-        "MGBFS_DENSE_XOR_PULL",
-    ) in (None, "0")
+def _local_rank_options_compatible(capabilities, env, save_all_states):
+    return (capabilities.get(LOCAL_DIRECT_RANK_ABI) is True
+            and (not save_all_states or capabilities.get(LOCAL_DIRECT_ARCHIVE_ABI) is True)
+            and not explicit_frontier_environment(env)
+            and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0"))
 
 
 def _local_rank_candidate(graph, memory, domain, capabilities, env, *, save_all_states):
     """Compile the singleton owner-only route without requesting network exchange."""
-    if (capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True
-            or not _local_rank_options_compatible(env, save_all_states)):
+    if not _local_rank_options_compatible(capabilities, env, save_all_states):
         return None
     product = dense_product_candidate(
-        graph, memory, domain, capabilities, env, compact_allowed=False, save_all_states=False, local=True,
+        graph, memory, domain, capabilities, env, compact_allowed=False, save_all_states=save_all_states, local=True,
     )
     if product is not None:
         return product

@@ -1104,10 +1104,7 @@ pub fn run(args: &[String]) -> Result<()> {
         if launch.plan.dense_local_direct_rank
             != crate::generic_distributed_memory::dense_local_direct_rank_requested()?
             || (launch.plan.dense_local_direct_rank
-                && (!segmented
-                    || launch.plan.world != 1
-                    || launch.path_targets.is_some()
-                    || launch.save_all_states))
+                && (!segmented || launch.plan.world != 1 || launch.path_targets.is_some()))
         {
             return Err("DENSE_LOCAL_DIRECT_RANK_LAUNCH_MISMATCH".into());
         }

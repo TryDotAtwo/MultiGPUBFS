@@ -523,7 +523,9 @@ def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
 
 
 def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
-    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV
+    from multigpubfs.memory_admission import (
+        LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+    )
 
     start = list(range(24))
     generators = []
@@ -559,6 +561,9 @@ def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain(
     assert env == {"MGBFS_DENSE_PRODUCT_RANK": "1", LOCAL_DIRECT_RANK_ENV: "1"}
     assert not compile_arms(1024, features={**capabilities, LOCAL_DIRECT_RANK_ABI: False})
     assert not compile_arms(1024, archive=True)
+    archive_features = {**capabilities, LOCAL_DIRECT_ARCHIVE_ABI: True}
+    assert compile_arms(1024, archive=True, features=archive_features) == compressed
+    assert compile_arms(1 << 20, archive=True, features=archive_features) == normal
     assert LOCAL_DIRECT_RANK_ARM not in compile_arms(1 << 20, {"MGBFS_DENSE_PRODUCT_RANK": "0"})
 
 

@@ -188,7 +188,8 @@ jobs:
                   'graph_path_segmented_window_bidirectional_v1',
               )
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
-                  required += ('bitmap_dense_generation_transfer_v1', 'bitmap_dense_local_direct_rank_v1')
+                  required += ('bitmap_dense_generation_transfer_v1', 'bitmap_dense_local_direct_rank_v1',
+                               'bitmap_dense_local_direct_archive_v1')
               missing=[key for key in required if capabilities.get(key) is not True]
               assert not missing, (missing, capabilities)
           if os.environ['FRESH_TARGET'] in {'sm70', 'universal'}:
