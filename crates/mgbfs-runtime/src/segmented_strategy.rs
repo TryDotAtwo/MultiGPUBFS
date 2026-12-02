@@ -760,22 +760,25 @@ pub fn bitmap_dense_xor_pull_abi_ready() -> bool {
     }
 }
 
-pub fn bitmap_dense_xor_sparse_pull_abi_ready() -> bool {
+fn dense_pull_peer_exchange_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        bitmap_dense_xor_pull_abi_ready()
-            && !unsafe {
-                libc::dlsym(
-                    libc::RTLD_DEFAULT,
-                    b"mgbfs_nccl_exchange_peer_words_v1\0".as_ptr().cast(),
-                )
-            }
-            .is_null()
+        !unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_nccl_exchange_peer_words_v1\0".as_ptr().cast(),
+            )
+        }
+        .is_null()
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     {
         false
     }
+}
+
+pub fn bitmap_dense_xor_sparse_pull_abi_ready() -> bool {
+    bitmap_dense_xor_pull_abi_ready() && dense_pull_peer_exchange_abi_ready()
 }
 
 pub fn bitmap_dense_mixed_pull_abi_ready() -> bool {
@@ -794,6 +797,10 @@ pub fn bitmap_dense_mixed_pull_abi_ready() -> bool {
     {
         false
     }
+}
+
+pub fn bitmap_dense_mixed_sparse_pull_abi_ready() -> bool {
+    bitmap_dense_mixed_pull_abi_ready() && dense_pull_peer_exchange_abi_ready()
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]

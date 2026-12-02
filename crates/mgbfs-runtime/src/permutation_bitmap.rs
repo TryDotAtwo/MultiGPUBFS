@@ -202,6 +202,66 @@ pub(crate) fn permutation_position_roots(
         .collect())
 }
 
+/// For a closed mixed-radix domain, predecessor digits vary independently.
+/// Return the number of moves that can change the cyclic owner and the
+/// symmetric closure of their additive owner deltas for paired sends/receives.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn mixed_predecessor_peers(
+    program: &[u64],
+    moves: u32,
+    world: u32,
+) -> Option<(u32, Vec<u32>)> {
+    if !(1..=128).contains(&world) {
+        return None;
+    }
+    let mask = u128::MAX >> (128 - world);
+    let modulus = u64::from(world);
+    let mut remaining_work = 262_144usize;
+    let mut remote_moves = 0;
+    let mut peers = 0u128;
+    for index in 0..moves as usize {
+        let start = usize::try_from(*program.get(index)?).ok()?;
+        let end = usize::try_from(*program.get(index + 1)?).ok()?;
+        let ops = program.get(start..end)?;
+        if ops.len() % 3 != 0 {
+            return None;
+        }
+        let mut deltas = 1u128;
+        for op in ops.chunks_exact(3) {
+            let stride = op[0] % modulus;
+            if stride == 0 {
+                continue;
+            }
+            let radix = usize::try_from(op[1]).ok()?;
+            let offset = usize::try_from(op[2]).ok()?;
+            let table = program.get(offset..offset.checked_add(radix)?)?;
+            remaining_work = remaining_work.checked_sub(radix)?;
+            let mut shifts = 0u128;
+            for (digit, &replacement) in table.iter().enumerate() {
+                let change = (replacement % modulus + modulus - digit as u64 % modulus) % modulus;
+                shifts |= 1u128 << ((change * stride) % modulus);
+            }
+            let mut next = 0;
+            while shifts != 0 {
+                let shift = shifts.trailing_zeros();
+                next |= if shift == 0 {
+                    deltas
+                } else {
+                    ((deltas << shift) | (deltas >> (world - shift))) & mask
+                };
+                shifts &= shifts - 1;
+            }
+            deltas = next;
+        }
+        remote_moves += u32::from(deltas & !1 != 0);
+        peers |= deltas;
+    }
+    let deltas = (1..world)
+        .filter(|&delta| peers & ((1u128 << delta) | (1u128 << (world - delta))) != 0)
+        .collect();
+    Some((remote_moves, deltas))
+}
+
 /// Exact closed product of multiset domains on position components. The
 /// generator action may couple components; this is a closed superdomain, not
 /// a claim that every combination is reachable from the starting state.
@@ -638,7 +698,46 @@ mod page_map_tests {
 
 #[cfg(test)]
 mod position_orbit_tests {
-    use super::{BitmapPartition, PositionOrbitDomain};
+    use super::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
+
+    #[test]
+    fn mixed_predecessor_peers_match_exact_edges_and_their_reciprocals() {
+        let start = [0, 0, 1, 0, 0, 0, 0, 0, 1];
+        let generators = vec![
+            vec![1, 2, 0, 3, 4, 5, 6, 7, 8],
+            vec![0, 1, 2, 4, 5, 6, 7, 8, 3],
+            vec![1, 2, 0, 4, 5, 6, 7, 8, 3],
+        ];
+        let domain = PositionOrbitDomain::new(&start, &generators).unwrap();
+        let predecessors = domain.predecessor_transition_program(&generators).unwrap();
+        assert_eq!(
+            mixed_predecessor_peers(&predecessors, 3, 6),
+            Some((2, vec![1, 5]))
+        );
+        for world in [1u32, 2, 3, 6, 9, 18, 127, 128] {
+            let modulus = u64::from(world);
+            let mut remote_moves = 0;
+            let mut expected = std::collections::BTreeSet::new();
+            for generator in &generators {
+                let mut crosses = false;
+                for source in 0..domain.size() {
+                    let parent = domain.unrank(source).unwrap();
+                    let child: Vec<_> = generator.iter().map(|&p| parent[p as usize]).collect();
+                    let target = domain.rank(&child).unwrap();
+                    let delta = (source % modulus + modulus - target % modulus) % modulus;
+                    if delta != 0 {
+                        crosses = true;
+                        expected.extend([delta as u32, (modulus - delta) as u32]);
+                    }
+                }
+                remote_moves += u32::from(crosses);
+            }
+            assert_eq!(
+                mixed_predecessor_peers(&predecessors, generators.len() as u32, world),
+                Some((remote_moves, expected.into_iter().collect::<Vec<_>>()))
+            );
+        }
+    }
 
     #[test]
     fn mixed_rank_program_matches_permutations_on_every_product_digit() {

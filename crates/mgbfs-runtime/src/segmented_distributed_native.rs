@@ -2694,18 +2694,12 @@ impl SegmentedDistributedBfs {
                         }) {
                             rank_packet = Some(config);
                             if !local_rank && mixed && storage_domain % u64::from(world) == 0 {
-                                if let Some(plan) = dense::DensePullPlan::load_mixed(
-                                    program.len(),
+                                dense_pull = dense::DensePullPlan::load_mixed(
+                                    &mut program,
                                     world,
-                                    generators.len() as u32,
-                                ) {
-                                    if let Some(predecessors) =
-                                        domain.predecessor_transition_program(generators)
-                                    {
-                                        program.extend(predecessors);
-                                        dense_pull = Some(plan);
-                                    }
-                                }
+                                    &domain,
+                                    generators,
+                                )?;
                             }
                             let generators = if mixed {
                                 generators.len() as u32

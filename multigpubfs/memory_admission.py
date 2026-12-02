@@ -25,6 +25,7 @@ LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
+MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
 
 
 def bitmap_owner_interval_kind(graph) -> Literal["ordinal", "multiset"] | None:
@@ -441,7 +442,27 @@ def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
                 deltas.add(delta)
         if exchange == "1" or len(deltas) <= world // 2:
             slices = len(deltas)
-    return ((domain // world + 63) // 64) * 8 * slices <= 32 << 20
+    return ((domain // world + 63) // 64) * 8 * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
+
+
+def _mixed_pull_workspace_fits(graph, domain, world, capabilities, env):
+    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
+    if exchange not in ("0", "1", "auto"):
+        return False
+    slice_bytes = ((domain // world + 63) // 64) * 8
+    if slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES:
+        return True
+    if exchange == "0" or capabilities.get("bitmap_dense_mixed_sparse_pull_v1") is not True:
+        return False
+    from .permutation_coordinates import PermutationCoordinates
+
+    coordinates = PermutationCoordinates.compile(graph)
+    if coordinates.domain != domain:
+        return False
+    peers = coordinates.predecessor_owner_peers(world)
+    return (peers is not None
+            and (exchange == "1" or len(peers) <= world // 2)
+            and slice_bytes * len(peers) <= MAX_DENSE_PULL_WORKSPACE_BYTES)
 
 
 def _cyclic_adjacent_prefilter(graph, memory, capabilities, env, world):
@@ -579,10 +600,10 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms["ranked_dense_xor_pull"] = RankedDenseArm(hybrid, product.domain)
     if (product is not None and compact_allowed and 1 < world <= 128
             and product.domain % world == 0
-            and ((product.domain // world + 63) // 64) * 8 * world <= 32 << 20
             and capabilities.get("bitmap_dense_mixed_pull_v1") is True
             and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
-            and graph.xor_orbit() is None):
+            and graph.xor_orbit() is None
+            and _mixed_pull_workspace_fits(graph, product.domain, world, capabilities, env)):
         push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
         hybrid = replace(push, workers=replace(push.workers, xor_pull="mixed-auto"))
         if push != product.memory:

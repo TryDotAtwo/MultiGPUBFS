@@ -5,6 +5,7 @@ use super::{
     SegmentedDistributedBfs, SEGMENT_COUNTER_BYTES,
 };
 use crate::generic_native::Buffer;
+use crate::permutation_bitmap::{mixed_predecessor_peers, PositionOrbitDomain};
 use crate::segmented_strategy::BitmapOwnerCopy;
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
@@ -1327,6 +1328,34 @@ enum PullFrontiers {
     Gather(PullGather),
 }
 
+impl PullFrontiers {
+    fn load(world: u32, deltas: Option<&[u32]>) -> Result<Option<Self>> {
+        let prefer_sparse = match std::env::var("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            Ok("auto") | Err(std::env::VarError::NotPresent) => {
+                deltas.is_some_and(|deltas| deltas.len() <= (world / 2) as usize)
+            }
+            _ => return Err("XOR_PULL_SPARSE_EXCHANGE_OPTION".into()),
+        };
+        if let Some(deltas) = deltas.filter(|_| prefer_sparse) {
+            if deltas.is_empty() {
+                return Ok(Some(Self::Local));
+            }
+            let exchange = symbol(b"mgbfs_nccl_exchange_peer_words_v1\0");
+            if !exchange.is_null() {
+                return Ok(Some(Self::Peers(unsafe {
+                    std::mem::transmute::<*mut c_void, PullExchange>(exchange)
+                })));
+            }
+        }
+        let gather = symbol(b"mgbfs_nccl_all_gather_words_v1\0");
+        Ok((!gather.is_null()).then(|| {
+            Self::Gather(unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
+        }))
+    }
+}
+
 pub(super) struct DensePullPlan {
     exchange: PullFrontiers,
     pull: PullWords,
@@ -1352,8 +1381,12 @@ fn xor_pull_peers(masks: &[u64], world: u32) -> (u32, Vec<u32>) {
     (remote_generators, deltas)
 }
 
-fn xor_pull_peer(owner: u32, delta: u32, owner_map: &[u32]) -> (usize, u32) {
-    let peer_owner = (owner ^ delta) as usize;
+fn pull_peer(owner: u32, delta: u32, owner_map: &[u32], mixed: bool) -> (usize, u32) {
+    let peer_owner = if mixed {
+        (owner + delta) % owner_map.len() as u32
+    } else {
+        owner ^ delta
+    } as usize;
     (peer_owner, owner_map[peer_owner])
 }
 
@@ -1372,29 +1405,8 @@ impl DensePullPlan {
             return Ok(None);
         }
         let (remote_generators, peer_deltas) = xor_pull_peers(masks, world);
-        let use_sparse = match std::env::var("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            Ok("auto") | Err(std::env::VarError::NotPresent) => {
-                peer_deltas.len() <= (world / 2) as usize
-            }
-            _ => return Err("XOR_PULL_SPARSE_EXCHANGE_OPTION".into()),
-        };
-        let peers = if use_sparse {
-            symbol(b"mgbfs_nccl_exchange_peer_words_v1\0")
-        } else {
-            std::ptr::null_mut()
-        };
-        let exchange = if use_sparse && peer_deltas.is_empty() {
-            PullFrontiers::Local
-        } else if !peers.is_null() {
-            PullFrontiers::Peers(unsafe { std::mem::transmute::<*mut c_void, PullExchange>(peers) })
-        } else {
-            let gather = symbol(b"mgbfs_nccl_all_gather_words_v1\0");
-            if gather.is_null() {
-                return Ok(None);
-            }
-            PullFrontiers::Gather(unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
+        let Some(exchange) = PullFrontiers::load(world, Some(&peer_deltas))? else {
+            return Ok(None);
         };
         Ok(Some(Self {
             exchange,
@@ -1406,36 +1418,49 @@ impl DensePullPlan {
         }))
     }
 
-    pub(super) fn load_mixed(program_offset: usize, world: u32, moves: u32) -> Option<Self> {
+    pub(super) fn load_mixed(
+        program: &mut Vec<u64>,
+        world: u32,
+        domain: &PositionOrbitDomain,
+        generators: &[Vec<u32>],
+    ) -> Result<Option<Self>> {
         let forced = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
             Ok("mixed") => true,
             Ok("mixed-auto") => false,
-            _ => return None,
+            _ => return Ok(None),
         };
         if !(1..=128).contains(&world) {
-            return None;
+            return Ok(None);
         }
         let pull = symbol(b"mgbfs_dense_bitmap_mixed_pull_v1\0");
         if pull.is_null() {
-            return None;
+            return Ok(None);
         }
+        let Some(predecessors) = domain.predecessor_transition_program(generators) else {
+            return Ok(None);
+        };
+        let moves = generators.len() as u32;
+        let proof = mixed_predecessor_peers(&predecessors, moves, world);
+        let certified_deltas = proof.as_ref().map(|(_, deltas)| deltas.as_slice());
         let exchange = if world == 1 {
             PullFrontiers::Local
         } else {
-            let gather = symbol(b"mgbfs_nccl_all_gather_words_v1\0");
-            if gather.is_null() {
-                return None;
-            }
-            PullFrontiers::Gather(unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
+            let Some(exchange) = PullFrontiers::load(world, certified_deltas)? else {
+                return Ok(None);
+            };
+            exchange
         };
-        Some(Self {
+        let (remote_generators, peer_deltas) = proof.unwrap_or((moves, Vec::new()));
+        let program_offset = program.len();
+        program.extend(predecessors);
+        Ok(Some(Self {
             exchange,
             pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
             forced,
             program_offset,
-            remote_generators: moves,
-            peer_deltas: Vec::new(),
-        })
+            remote_generators,
+            peer_deltas,
+        }))
     }
 
     pub(super) fn mixed(&self) -> bool {
@@ -1568,7 +1593,8 @@ impl SegmentedDistributedBfs {
             PullFrontiers::Peers(_) => {
                 let frontiers = frontiers.as_ref().ok_or("XOR_PULL_PEER_FRONTIERS")?;
                 for (slot, &delta) in plan.peer_deltas.iter().enumerate() {
-                    let (owner, peer) = xor_pull_peer(bitmap.owner, delta, &self.host_owner_map);
+                    let (owner, peer) =
+                        pull_peer(bitmap.owner, delta, &self.host_owner_map, plan.mixed());
                     peers[slot] = peer;
                     pointers[owner] = frontiers.at(slot * words * 8);
                 }
@@ -2348,7 +2374,7 @@ impl SegmentedDistributedBfs {
 
 #[cfg(test)]
 mod xor_pull_peer_tests {
-    use super::{xor_pull_peer, xor_pull_peers};
+    use super::{pull_peer, xor_pull_peers};
     use std::collections::BTreeSet;
 
     #[test]
@@ -2377,10 +2403,10 @@ mod xor_pull_peer_tests {
                 let mut planes = [None; WORLD as usize];
                 planes[owner as usize] = Some(by_rank[owner_map[owner as usize] as usize]);
                 for &delta in &deltas {
-                    let (peer_owner, peer_rank) = xor_pull_peer(owner, delta, &owner_map);
+                    let (peer_owner, peer_rank) = pull_peer(owner, delta, &owner_map, false);
                     planes[peer_owner] = Some(by_rank[peer_rank as usize]);
                     assert_eq!(
-                        xor_pull_peer(peer_owner as u32, delta, &owner_map).1,
+                        pull_peer(peer_owner as u32, delta, &owner_map, false).1,
                         owner_map[owner as usize]
                     );
                 }

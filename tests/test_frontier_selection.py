@@ -750,6 +750,23 @@ def test_mixed_rank_candidate_checks_native_table_budget():
                      pull_arms(pull_capabilities, archive=True)):
         assert "ranked_dense_mixed_pull" not in rejected
 
+    # Only the last factor changes rank parity. A two-rank peer exchange needs
+    # one slice while all-gather reserves two, even though the remote peer is the same.
+    start = list(range(24))
+    moves = []
+    left = 0
+    for length in (6, 4, 4, 4, 4, 2):
+        right = left + length
+        moves.append(start[:left] + start[left + 1:right] + start[left:left + 1] + start[right:])
+        left = right
+    graph = GraphDefinition.permutation(moves, start)
+    candidate, (domain, _) = automatic_dense(graph, capabilities, {}, {}, inventory)
+    assert domain == 477_757_440
+    assert "ranked_dense_mixed_pull" not in pull_arms(pull_capabilities)
+    sparse = dict(pull_capabilities, bitmap_dense_mixed_sparse_pull_v1=True)
+    assert pull_arms(sparse)["ranked_dense_mixed_pull"].domain == domain
+    assert "ranked_dense_mixed_pull" not in pull_arms(sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "0"})
+
     wide = list(range(8))
     graph = GraphDefinition.permutation([wide[1:] + wide[:1]], wide)
     candidate, (domain, _) = automatic_dense(graph, capabilities, {}, {}, inventory)

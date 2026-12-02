@@ -278,6 +278,40 @@ class PermutationCoordinates:
         """Find the source of the original labeled edge ending at rank."""
         return self._apply(rank, generator_id, self.inverse_moves)
 
+    def predecessor_owner_peers(self, world):
+        """Certify reciprocal peer offsets for cyclic ownership on the full rank domain."""
+        if not 1 <= world <= 128:
+            return None
+        # Match the native mixed-predecessor certificate's digit work limit.
+        remaining_digits = 262_144
+        mask = (1 << world) - 1
+        peers = 0
+        for move in self.inverse_moves:
+            deltas = 1
+            for component, sources in move:
+                stride = component.weight % world
+                if not stride or component.radix == 1:
+                    continue
+                remaining_digits -= component.radix
+                if remaining_digits < 0:
+                    return None
+                shifts = 0
+                for digit in range(component.radix):
+                    state = component.decode(digit)
+                    replacement = component.encode(state[i] for i in sources)
+                    shifts |= 1 << ((replacement - digit) * stride % world)
+                # Every digit combination exists in the closed product domain.
+                # Circularly shift the bitset to add each possible residue.
+                combined = 0
+                while shifts:
+                    shift = (shifts & -shifts).bit_length() - 1
+                    combined |= ((deltas << shift) | (deltas >> (world - shift))) & mask
+                    shifts &= shifts - 1
+                deltas = combined
+            peers |= deltas
+        return tuple(delta for delta in range(1, world)
+                     if peers & ((1 << delta) | (1 << (world - delta))))
+
     def _apply(self, rank, generator_id, program):
         self._check_rank(rank)
         if not 0 <= generator_id < len(program):
