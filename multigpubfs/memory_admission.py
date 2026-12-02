@@ -208,7 +208,7 @@ def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
 
 def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
                     certified_only=False, save_all_states=False, diagnostics=None):
-    """Propose ranked Dense when its three mandatory planes could fit."""
+    """Screen mandatory storage for ranked Dense before native admission."""
     def reject(reason, **details):
         if diagnostics is not None:
             diagnostics.update(status="EXCLUDED", reason=reason, **details)
@@ -258,11 +258,6 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             if 3 * max(compressed) <= min(budgets):
                 domain, bitmap = orbit.domain, compressed
     xor_span = domain != ambient_domain
-    # This is only a necessary capacity test. The native plan applies per-rank
-    # arenas, counters, routes, scratch and the current runtime's reserves.
-    if min(budgets) < 3 * min(bitmap):
-        return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
-                      minimum_plane_bytes=3 * min(bitmap), available_bytes_by_rank=budgets)
     packed = (_pack4_supported(graph, capabilities) and graph.state_elements <= 16
               and sorted(set(graph.start)) == list(range(len(set(graph.start)))))
     launch_options = {"bitmap_frontier": "dense", "bitmap_pack4": packed}
@@ -274,6 +269,22 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             and capabilities.get("bitmap_dense_rank_interval_v1") is True
             and capabilities.get("segmented_packet_transport_v1") is True):
         launch_options["transport"] = "compact"
+    # Even the smallest logical owner needs this much. Check compressed XOR
+    # above first so a fitting ordinary three-plane recipe keeps its priority.
+    if min(budgets) < 3 * min(bitmap):
+        if (not certified_only and not save_all_states and remote_direct
+                and capabilities.get(DENSE_COLOR_ABI) is True):
+            base = TraversalMemory("permutation_bitmap", "atomic", "DENSE_COLOR_ONLY_CAPACITY", launch_options)
+            colors = _dense_color_capacity(graph, base, domain, capabilities, env, budgets)
+            if colors is not None:
+                arm, arena_bytes, storage_floor = colors
+                if diagnostics is not None:
+                    diagnostics.update(status="CANDIDATE", reason=base.reason, rank_domain=arm.domain,
+                                       ambient_domain=ambient_domain, color_arena_bytes_by_rank=arena_bytes,
+                                       minimum_storage_bytes_by_rank=storage_floor, native_admission_required=True)
+                return arm.memory, (arm.domain, False)
+        return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
+                      minimum_plane_bytes=3 * min(bitmap), available_bytes_by_rank=budgets)
     certified = False
     if geometry is not None and geometry["rank_domain"] == domain:
         row_bytes = bitmap_frontier_row_bytes(
@@ -379,6 +390,8 @@ def _local_rank_candidate(graph, memory, domain, capabilities, env, *, save_all_
 
 def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
     """Compile the qualified owner layouts for the same exact Dense workload."""
+    if candidate.workers.dense_color_bits == "2":
+        return {}, None
     kind = bitmap_owner_interval_kind(graph)
     if (candidate.workers.direct_rank == "1"
             or capabilities.get("bitmap_dense_rank_interval_v1") is not True
@@ -561,7 +574,7 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
     if (not 2 <= world <= 128 or capabilities.get(DENSE_COLOR_ABI) is not True
             or capabilities.get("segmented_packet_transport_v1") is not True
             or any(key in env for key in (*BITMAP_OWNER_LAYOUT_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV,
-                                          "MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"))
+                                          "MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH", "MGBFS_SEGMENT_MAX_RANK_STATES"))
             or env.get("MGBFS_BITMAP_DENSE_PREFIX", "flat") != "flat"
             or any(env.get(key, "0") != "0" for key in (
                 "MGBFS_BITMAP_DENSE_ACTIVE_INDEX", "MGBFS_DENSE_XOR_PULL", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
@@ -602,8 +615,42 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
     }
 
 
+def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
+    """Screen compulsory storage on the pinned physical owners, without CUB scratch."""
+    from .permutation_coordinates import PermutationCoordinates
+
+    world = len(budgets)
+    product = dense_product_candidate(
+        graph, candidate, domain, capabilities, env, compact_allowed=True, save_all_states=False,
+    )
+    colors = _dense_color_arms(
+        graph, candidate, domain, RankedDenseArm(*product) if product is not None else None, capabilities, env, world,
+    ).get(DENSE_COLOR_ARM)
+    if colors is None:
+        return None
+    # Compressed XOR starts at zero. The other cyclic codecs use the exact
+    # ordinal of the declared start and swap its logical owner to rank zero.
+    root = 0 if colors.domain != domain else PermutationCoordinates.compile(graph).encode(graph.start) % world
+    owners = list(range(world))
+    owners[0], owners[root] = owners[root], owners[0]
+    whole, extra = divmod(colors.domain, world)
+    owner_rows = [whole + (owner < extra) for owner in owners]
+    ordinary = [24 * max(1, (rows + 63) // 64) for rows in owner_rows]
+    if all(budget >= size for budget, size in zip(budgets, ordinary)):
+        return None
+    arena = [8 * max(1, (rows + 31) // 32) for rows in owner_rows]
+    floor = [size + 8 * ((rows + 511) // 512 + 1) for size, rows in zip(arena, owner_rows)]
+    if any(budget < size for budget, size in zip(budgets, floor)):
+        return None
+    return colors, arena, floor
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
+    if candidate.workers.dense_color_bits == "2":
+        if compact_allowed and not save_all_states:
+            return {DENSE_COLOR_ARM: RankedDenseArm(candidate, domain)}
+        return {}
     if candidate.workers.local_direct_rank == "1":
         return {LOCAL_DIRECT_RANK_ARM: RankedDenseArm(candidate, domain)}
     pinned = candidate.workers.direct_rank == "1"

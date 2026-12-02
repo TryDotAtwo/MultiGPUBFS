@@ -473,6 +473,8 @@ def test_multiset_owner_interval_prices_full_domain_and_uses_suffix_coordinate_o
 
 
 def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
+    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM
+
     start = list(range(24))
     generators = []
     for pair in range(1, 12):
@@ -520,6 +522,16 @@ def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
     assert archived_geometry == geometry
     assert automatic_dense(graph, dict(capabilities, bitmap_dense_xor_span_v1=False), {}, {}, inventory,
                            compact_allowed=True) == (None, None)
+    colors_caps = dict(capabilities, **{DENSE_COLOR_ABI: True})
+    assert automatic_dense(graph, colors_caps, {}, {}, inventory, compact_allowed=True) == (candidate, geometry)
+    colors, color_geometry = automatic_dense(
+        graph, colors_caps, {}, {}, lambda: [{"free_bytes": 300}] * 2, compact_allowed=True,
+    )
+    assert color_geometry == geometry
+    arms = ranked_dense_arms(graph, colors, color_geometry[0], colors_caps, {}, world=2,
+                            compact_allowed=True, save_all_states=False)
+    assert list(arms) == [DENSE_COLOR_ARM]
+    assert colors.workers.dense_color_bits == "2" and colors.workers.direct_rank == "1"
 
 
 def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
@@ -796,18 +808,20 @@ def test_signed_mixed_rank_uses_unpacked_capability_and_keeps_materialized_contr
 
 @pytest.mark.parametrize("adjacent", [False, True])
 def test_ranked_dense_colors_uses_matched_push_control(adjacent):
-    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL
+    from multigpubfs.memory_admission import (DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV,
+                                             DENSE_COLOR_CONTROL, ranked_dense_owner_arms)
 
-    if adjacent:
-        order = list(range(8))
+    def adjacent_graph(width):
+        order = list(range(width))
         generators = []
         for i in range(len(order) - 1):
             move = order.copy()
             move[i], move[i + 1] = move[i + 1], move[i]
             generators.append(move)
-        graph = GraphDefinition.permutation(generators, order)
-    else:
-        graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)))
+        return GraphDefinition.permutation(generators, order)
+
+    graph = (adjacent_graph(8) if adjacent else
+             GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6))))
     capabilities = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
         "bitmap_pack4_experimental_v1", "bitmap_dense_rank_interval_v1", "bitmap_dense_relative_adjacent_rank_v1",
@@ -853,6 +867,65 @@ def test_ranked_dense_colors_uses_matched_push_control(adjacent):
                      compile_arms(capabilities, env={"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"})):
         assert DENSE_COLOR_ARM not in rejected and DENSE_COLOR_CONTROL not in rejected
         assert "ranked_dense" in rejected
+    if adjacent:
+        inventory = [{"free_bytes": 6000}] * 2
+        pinned, geometry = automatic_dense(graph, capabilities, {}, {}, lambda: inventory, compact_allowed=True)
+        assert geometry == (40320, False)
+        assert pinned.workers.adjacent_rank == "1" and pinned.workers.dense_color_bits == "2"
+        assert ranked_dense_owner_arms(graph, pinned, geometry[0], capabilities, inventory, [0, 0],
+                                       deadline=None) == ({}, None)
+        large = adjacent_graph(16)
+        ordinary, geometry = automatic_dense(
+            large, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 60}] * 2, compact_allowed=True,
+        )
+        arms = ranked_dense_arms(large, ordinary, geometry[0], capabilities, {}, world=2,
+                                compact_allowed=True, save_all_states=False)
+        assert "ranked_dense" in arms and DENSE_COLOR_ARM not in arms and DENSE_COLOR_CONTROL not in arms
+        # 3 TiB would hold the mandatory color storage but exceed the flat CUB tile ceiling.
+        assert automatic_dense(large, capabilities, {}, {}, lambda: [{"free_bytes": 3 << 40}] * 2,
+                               compact_allowed=True) == (None, None)
+
+
+def test_ranked_dense_colors_only_uses_physical_owner_storage_floor():
+    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL
+
+    # Eight radix-three components give 6561 ranks. Among 34 GPUs only
+    # logical owner 33 has 192 rows. The seed in that owner swaps it to GPU 0.
+    identity = list(range(24))
+    digits = [(0, 0, 1)] * 4 + [(0, 1, 0), (0, 0, 1), (1, 0, 0), (0, 0, 1)]
+    moves = [identity[:i] + [i + 1, i + 2, i] + identity[i + 3:] for i in range(0, len(identity), 3)]
+    graph = GraphDefinition.permutation(moves, [value for digit in digits for value in digit])
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        DENSE_COLOR_ABI,
+    ), True)
+    tight = [64] + [72] * 33
+    diagnostics = {}
+
+    def candidate(budgets, **kwargs):
+        return automatic_dense(graph, capabilities, {}, {},
+                               lambda: [{"free_bytes": available + 17, "additional_reserve_bytes": 17}
+                                        for available in budgets], compact_allowed=True, **kwargs)
+
+    memory, geometry = candidate(tight, diagnostics=diagnostics)
+    assert geometry == (6561, False)
+    assert diagnostics["native_admission_required"] is True
+    assert diagnostics["minimum_storage_bytes_by_rank"] == tight
+    assert diagnostics["status"] == "CANDIDATE"
+    arms = ranked_dense_arms(graph, memory, geometry[0], capabilities, {}, world=34,
+                            compact_allowed=True, save_all_states=False)
+    assert list(arms) == [DENSE_COLOR_ARM]
+    assert (arms[DENSE_COLOR_ARM].memory.workers.dense_color_bits, arms[DENSE_COLOR_ARM].domain) == ("2", 6561)
+    assert candidate([63, *tight[1:]]) == (None, None)
+    assert candidate(tight[::-1]) == (None, None)
+    assert candidate(tight, save_all_states=True) == (None, None)
+    assert candidate(tight, certified_only=True) == (None, None)
+
+    regular, geometry = candidate([72] + [96] * 33)
+    arms = ranked_dense_arms(graph, regular, geometry[0], capabilities, {}, world=34,
+                            compact_allowed=True, save_all_states=False)
+    assert DENSE_COLOR_CONTROL in arms and "ranked_dense" in arms
 
 
 def test_mixed_rank_candidate_checks_native_table_budget():
