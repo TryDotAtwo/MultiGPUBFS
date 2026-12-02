@@ -622,6 +622,24 @@ def test_maxmemory_requires_mapped_index_usage(mapped, installations, mapped_pea
         assert attempt["comparison_excluded"] == "MAPPED_HASH_INDEX_NOT_EXERCISED"
 
 
+@pytest.mark.parametrize("later_layer_failed", [False, True])
+def test_archived_production_must_cover_matched_pilot_prefix(later_layer_failed):
+    matched = [1, 4, 6]
+    computed = [*matched, 4] if later_layer_failed else matched
+    archived = computed[:-1]
+    evidence = dict(selected="hash_index_hybrid", status="MEASURED", scope="MATCHED_PREFIX",
+                    matched_layer_sizes=matched, pilot_result_contract="STATE_ARCHIVE")
+    production = dict(
+        status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=computed,
+        state_archive_failed_depth=len(archived), state_archive={"layer_sizes": archived},
+        segment_memory_by_rank=[{"hash_snapshot_mapped_host_installations": 0,
+                                 "hash_snapshot_mapped_peak_bytes": 32 << 20}],
+    )
+    assert confirms_execution(evidence, production) is later_layer_failed
+    assert evidence["production_archive_prefix_confirmed"] is later_layer_failed
+    assert evidence["archive_performance_status"] == ("MATCHED_PREFIX" if later_layer_failed else "UNVERIFIED")
+
+
 @pytest.mark.parametrize("drift", [0, 65 << 20])
 def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
     def launch(candidate, target, depth, phase_end):

@@ -780,10 +780,6 @@ class Cluster:
 
             if save_all_states:
                 execution["pilot_result_contract"] = "STATE_ARCHIVE" if archive_pilots else "LAYER_COUNTS"
-                execution["archive_performance_status"] = (
-                    execution["scope"] if archive_pilots
-                    and execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"} else "UNVERIFIED"
-                )
             execution["production_prefix_confirmed"] = confirms_execution(execution, report)
             report["execution_selection"] = execution
         report["cluster_memory_backend"] = memory.backend

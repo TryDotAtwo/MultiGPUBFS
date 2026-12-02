@@ -443,6 +443,33 @@ def test_session_composes_formula_with_directed_factor(tmp_path, monkeypatch, sh
     assert _records(window) == exact_words
 
 
+def test_independent_certificate_counts_a_factor_beyond_the_real_enumeration_budget(monkeypatch):
+    from multigpubfs import workload_geometry
+
+    width = 13
+    start = list(range(width))
+    moves = []
+    for right in range(1, 10):
+        move = start.copy()
+        move[right - 1], move[right] = move[right], move[right - 1]
+        moves.append(move)
+    moves.append([*range(10), 11, 12, 10])
+    graph = GraphDefinition.permutation(moves, start)
+    enumerate_factor = workload_geometry._local_permutation_layers
+
+    def enumerate_small_factor(seed, *args):
+        assert len(seed) == 3
+        return enumerate_factor(seed, *args)
+
+    monkeypatch.setattr(workload_geometry, "_local_permutation_layers", enumerate_small_factor)
+    plan = workload_geometry.IndependentPermutationLayers.compile(graph)
+
+    assert plan.domain == 10_886_400
+    assert plan.layer_sizes()[:2] == (1, 10)
+    assert len(plan.layer_sizes()) == 48 and plan.layer_sizes()[-1] == 1
+    assert list(plan.iter_layer_states(47)) == [(*range(9, -1, -1), 12, 10, 11)]
+
+
 @pytest.mark.parametrize("goal_mode", ["nearest", "window"])
 def test_session_analytic_product_preflight_obeys_request_deadline(tmp_path, monkeypatch, goal_mode):
     from multigpubfs import api, workload_geometry

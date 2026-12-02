@@ -499,12 +499,15 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         assert options.get("save_all_states", False) == archive
         production[device] = (limits, options.get("_external_admission"))
         layers = [1] * 4
-        return {"status": "COMPLETE", "layer_sizes": layers, "world": 2, "segment_memory_by_rank": [
+        report = {"status": "COMPLETE", "layer_sizes": layers, "world": 2, "segment_memory_by_rank": [
             {"banks": 3, "segment_strategy": "batch", "exact_exchange": True,
              "exact_cold_history": history_stats(budget),
              **({"state_archive_disk_budget_bytes": budget.archive_disk_bytes} if archive else {})}
             for budget in budgets
         ] if enabled else []}
+        if archive:
+            report["state_archive"] = {"layer_sizes": layers}
+        return report
 
     def admit(_graph, _native, prepare, *_args, **_kwargs):
         assert (arm in prepare) == enabled
@@ -570,6 +573,9 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             assert report["execution_selection"]["speed_status"] == "UNVERIFIED"
         if measured:
             assert report["execution_selection"]["production_prefix_confirmed"]
+            if archive:
+                assert report["execution_selection"]["production_archive_prefix_confirmed"]
+                assert report["execution_selection"]["archive_performance_status"] == "FULL_BFS"
         if enabled:
             binding = {"plan": rank_plan, "artifacts": {"native": "bin", "cuda": "lib"}} if measured else None
             assert prepared == {rank: expected_budget(rank) for rank in range(2)}

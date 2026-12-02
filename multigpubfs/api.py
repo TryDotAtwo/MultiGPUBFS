@@ -661,13 +661,8 @@ class BfsSession:
                 from .execution_selection import confirms_execution
 
                 if save_all_states:
-                    measured_archive = (capabilities.get("graph_profile_state_archive_v1") is True
-                                        and execution_selection["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"})
                     execution_selection["pilot_result_contract"] = (
                         "STATE_ARCHIVE" if capabilities.get("graph_profile_state_archive_v1") is True else "LAYER_COUNTS"
-                    )
-                    execution_selection["archive_performance_status"] = (
-                        execution_selection["scope"] if measured_archive else "UNVERIFIED"
                     )
                 report["execution_selection"] = execution_selection
                 confirmed = confirms_execution(execution_selection, report)
@@ -688,6 +683,7 @@ class BfsSession:
                     self._execution_profiles[execution_cache_key] = deepcopy(execution_selection)
                 elif (execution_selection["status"] == "LIVE_ADMISSION_FALLBACK"
                       or execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
+                      or execution_selection.get("production_archive_prefix_confirmed") is False
                       or execution_selection.get("production_geometry_confirmed") is False
                       or execution_selection.get("production_adaptation_confirmed") is False
                       or execution_selection.get("production_direct_rank_confirmed") is False

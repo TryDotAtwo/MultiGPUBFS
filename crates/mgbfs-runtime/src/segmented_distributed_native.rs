@@ -1824,6 +1824,11 @@ impl Comm {
             }
         }
     }
+
+    fn abort_and_drain(&self, stream: *mut c_void) {
+        self.abort_once();
+        let _ = unsafe { cudaStreamSynchronize(stream) };
+    }
 }
 impl Drop for Comm {
     fn drop(&mut self) {
@@ -3922,14 +3927,26 @@ impl SegmentedDistributedBfs {
                 )?;
                 remaining_bytes = remaining_bytes.saturating_sub(staging.bytes());
                 let advertisement = staging.advertisement();
-                crate::generic_native::checked!(cudaMemcpy, unsafe {
-                    cudaMemcpy(
+                let upload = crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                    cudaMemcpyAsync(
                         control.at::<c_void>(32),
                         (&advertisement as *const u64).cast(),
                         8,
                         1,
+                        stream,
                     )
-                })?;
+                })
+                .and_then(|()| {
+                    crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                        cudaStreamSynchronize(stream)
+                    })
+                });
+                // This value is stack-owned here. Complete the transfer before
+                // agreeing admission and entering the NCCL gather on all ranks.
+                if let Err(error) = upload {
+                    comm.abort_and_drain(stream);
+                    return Err(error);
+                }
                 Some(staging)
             } else {
                 None
@@ -3976,22 +3993,28 @@ impl SegmentedDistributedBfs {
             mut generation_staging,
         ) = prepared?;
         if let Some(staging) = generation_staging.as_mut() {
-            crate::generic_native::checked!(mgbfs_nccl_all_gather_u64, unsafe {
-                mgbfs_nccl_all_gather_u64(comm.ptr, control.at(32), control.at(64), stream)
-            })?;
             let mut advertisements = vec![0u64; p.world as usize];
-            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                cudaMemcpyAsync(
-                    advertisements.as_mut_ptr().cast(),
-                    control.at::<c_void>(64),
-                    advertisements.len() * 8,
-                    2,
-                    stream,
-                )
-            })?;
-            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-                cudaStreamSynchronize(stream)
-            })?;
+            let gather = (|| -> Result<()> {
+                crate::generic_native::checked!(mgbfs_nccl_all_gather_u64, unsafe {
+                    mgbfs_nccl_all_gather_u64(comm.ptr, control.at(32), control.at(64), stream)
+                })?;
+                crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                    cudaMemcpyAsync(
+                        advertisements.as_mut_ptr().cast(),
+                        control.at::<c_void>(64),
+                        advertisements.len() * 8,
+                        2,
+                        stream,
+                    )
+                })?;
+                crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                    cudaStreamSynchronize(stream)
+                })
+            })();
+            if let Err(error) = gather {
+                comm.abort_and_drain(stream);
+                return Err(error);
+            }
             staging.set_peers(advertisements);
         }
         // For wide rows, the admitted maximum can be a GiB-sized extent even
@@ -4406,60 +4429,60 @@ impl SegmentedDistributedBfs {
             self.global_sync.set(counters);
         }
     }
-    fn vote(&mut self, value: u32) -> Result<u32> {
+    fn reduce_vote<const N: usize>(
+        &mut self,
+        local: [u32; N],
+        reduce: impl FnOnce(*mut c_void, *const u32, *mut u32, *mut c_void) -> Result<()>,
+    ) -> Result<[u32; N]> {
         if self.plan.world == 1 {
-            return Ok(value);
+            return Ok(local);
         }
-        let s = self.base.stream.ptr;
-        self.control.upload(&[value])?;
-        self.note_sync(|counts| counts.nccl_reduce_votes += 1);
-        crate::generic_native::checked!(mgbfs_nccl_all_reduce_max_u32, unsafe {
-            mgbfs_nccl_all_reduce_max_u32(self.comm.ptr, self.control.at(0), self.control.at(4), s)
+        let stream = self.base.stream.ptr;
+        let bytes = std::mem::size_of_val(&local);
+        let mut global = [0u32; N];
+        // Ordering on this nonblocking stream covers the pageable H2D copy,
+        // the collective and the copy back with one completion wait.
+        let submitted = (|| -> Result<()> {
+            let input = self.control.at::<u32>(0);
+            let output = self.control.at::<u32>(bytes);
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(input.cast(), local.as_ptr().cast(), bytes, 1, stream)
+            })?;
+            self.note_sync(|counts| counts.nccl_reduce_votes += 1);
+            reduce(self.comm.ptr, input, output, stream)?;
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(global.as_mut_ptr().cast(), output.cast(), bytes, 2, stream)
+            })
+        })();
+        if let Err(error) = submitted.and_then(|()| self.wait_boundary_stream()) {
+            if !self.comm.aborted.get() {
+                self.signal_packet_failure();
+            }
+            // Keep both host arrays alive until the stream drains, including
+            // on a submission error before the normal boundary wait begins.
+            self.comm.abort_and_drain(stream);
+            return Err(error);
+        }
+        Ok(global)
+    }
+    fn vote(&mut self, value: u32) -> Result<u32> {
+        let [global] = self.reduce_vote([value], |comm, input, output, stream| {
+            crate::generic_native::checked!(mgbfs_nccl_all_reduce_max_u32, unsafe {
+                mgbfs_nccl_all_reduce_max_u32(comm, input, output, stream)
+            })
         })?;
-        let mut v = 0u32;
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                (&mut v as *mut u32).cast(),
-                self.control.at::<c_void>(4),
-                4,
-                2,
-                s,
-            )
-        })?;
-        self.wait_boundary_stream()?;
-        Ok(v)
+        Ok(global)
     }
     // One collective independently reduces the error vote and the actual
     // maximum queue size, so every rank uses identical bounded NCCL messages.
-    fn vote_route_and_max(&self, value: u32, local_max: u32) -> Result<(u32, u32)> {
-        if self.plan.world == 1 {
-            return Ok((value, local_max));
-        }
-        let st = self.base.stream.ptr;
-        self.control.upload(&[value, local_max])?;
-        self.note_sync(|counts| counts.nccl_reduce_votes += 1);
-        crate::generic_native::checked!(mgbfs_nccl_all_reduce_max_pair_u32, unsafe {
-            mgbfs_nccl_all_reduce_max_pair_u32(
-                self.comm.ptr,
-                self.control.at(0),
-                self.control.at(8),
-                st,
-            )
-        })?;
-        let mut values = [0u32; 2];
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                values.as_mut_ptr().cast(),
-                self.control.at::<c_void>(8),
-                8,
-                2,
-                st,
-            )
-        })?;
-        crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-            cudaStreamSynchronize(st)
-        })?;
-        Ok((values[0], values[1]))
+    fn vote_route_and_max(&mut self, value: u32, local_max: u32) -> Result<(u32, u32)> {
+        let [global_value, global_max] =
+            self.reduce_vote([value, local_max], |comm, input, output, stream| {
+                crate::generic_native::checked!(mgbfs_nccl_all_reduce_max_pair_u32, unsafe {
+                    mgbfs_nccl_all_reduce_max_pair_u32(comm, input, output, stream)
+                })
+            })?;
+        Ok((global_value, global_max))
     }
     // Agree on a bounded number of source chunks once per layer, instead of
     // voting for remaining work after every chunk. A queue retry recomputes it.

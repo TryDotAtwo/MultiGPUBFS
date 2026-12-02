@@ -753,6 +753,9 @@ def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
+    pilot_contract = selection.get("pilot_result_contract")
+    if pilot_contract is not None:
+        selection["archive_performance_status"] = "UNVERIFIED"
     # Exact reference layers still apply if a runtime detail prevents a
     # performance comparison.
     oracle = selection.get("cpu_prefix", {})
@@ -831,6 +834,13 @@ def confirms_execution(selection, report):
             return False
     pilot_complete = selection["scope"] == "FULL_BFS"
     _check_prefix(actual, complete, expected, pilot_complete)
+    if pilot_contract == "STATE_ARCHIVE":
+        archive = report.get("state_archive")
+        archived = archive.get("layer_sizes") if isinstance(archive, dict) else None
+        covers_pilot = isinstance(archived, list) and tuple(archived[:len(expected)]) == expected
+        selection["production_archive_prefix_confirmed"] = covers_pilot
+        if not covers_pilot:
+            return False
     geometry = selection.get("selected_rank_geometry")
     if geometry is not None:
         batches = selection.get("selected_admitted_batches")
@@ -894,7 +904,10 @@ def confirms_execution(selection, report):
         selection["production_adaptation_confirmed"] = in_window
         if not in_window:
             return False
-    return len(actual) >= len(expected) and (not pilot_complete or complete)
+    confirmed = len(actual) >= len(expected) and (not pilot_complete or complete)
+    if confirmed and pilot_contract == "STATE_ARCHIVE":
+        selection["archive_performance_status"] = selection["scope"]
+    return confirmed
 
 
 def prefer_admitted_orbit(preset, selection, orbit, world):
