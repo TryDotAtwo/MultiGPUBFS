@@ -1972,6 +1972,7 @@ pub(super) struct PacketRuntime {
     rank_prefilter_removed: u64,
     auto_rank_prefilter: Option<AutoRankPrefilter>,
     source_scratch: PacketSourceScratch,
+    generation_route_timing: Option<RouteTiming>,
     route_metadata: Option<PinnedStatus>,
     route_prefetch: Option<RoutePrefetch>,
     route_receive_progress: bool,
@@ -2161,6 +2162,7 @@ impl PacketRuntime {
             incoming_runs: Vec::with_capacity(descriptors as usize),
             incoming_owner: Vec::with_capacity(descriptors as usize),
             source_scratch: Default::default(),
+            generation_route_timing: None,
             sent_packets: 0,
             sent_rows: 0,
             received_packets: 0,
@@ -3588,6 +3590,7 @@ impl SegmentedDistributedBfs {
         batch: &mut u32,
         stats_on: bool,
         scratch: &mut PacketSourceScratch,
+        generation_route_timing: &mut Option<RouteTiming>,
         borrowed: Option<&RawBuffer>,
         incoming: Option<BorrowedRange>,
         stop: &impl Fn() -> u32,
@@ -3626,8 +3629,11 @@ impl SegmentedDistributedBfs {
         {
             None
         } else {
-            let device = self.send[0].states.device;
-            Some(RouteTiming::new(device)?)
+            if generation_route_timing.is_none() {
+                let device = self.send[0].states.device;
+                *generation_route_timing = Some(RouteTiming::new(device)?);
+            }
+            generation_route_timing.as_ref()
         };
         let longest_range = if timing.is_some() {
             work.iter()
@@ -3715,7 +3721,7 @@ impl SegmentedDistributedBfs {
                     && previous_prefetch.is_none()
                     && range.end - cursor >= longest_range.min(u64::from(*batch))
                 {
-                    timing.as_ref()
+                    timing
                 } else {
                     None
                 };
@@ -4101,6 +4107,7 @@ impl SegmentedDistributedBfs {
             return Err("SEGMENT_PACKET_CONFIG_MISSING".into());
         };
         let mut scratch = std::mem::take(&mut transport.source_scratch);
+        let mut generation_route_timing = transport.generation_route_timing.take();
         let execution = transfer.map_err(PacketError::Failure).and_then(|transfer| {
             let (retained, incoming) = transfer
                 .as_ref()
@@ -4115,6 +4122,7 @@ impl SegmentedDistributedBfs {
                 batch,
                 stats,
                 &mut scratch,
+                &mut generation_route_timing,
                 borrowed,
                 incoming,
                 stop,
@@ -4130,6 +4138,9 @@ impl SegmentedDistributedBfs {
             Ok(layer)
         });
         transport.source_scratch = scratch;
+        // The sampled tile is timed after route readiness. Retain the events
+        // until the packet runtime has drained any outstanding work on failure.
+        transport.generation_route_timing = generation_route_timing;
         self.remote_records_sent = transport.sent_rows;
         if execution.is_ok() {
             transport.epoch += 1;
