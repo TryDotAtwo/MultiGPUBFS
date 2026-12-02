@@ -284,9 +284,15 @@ class Assets(unittest.TestCase):
   except ImportError:self.skipTest("CayleyPy API runs in full CPU and installed GPU acceptance")
   backend.disable_native();original=CayleyGraph.bfs;package=Path(self.tmp.name)/"activation-package";package.mkdir();(package/"native_assets.json").write_text(json.dumps(self.index));manager=self.manager()
   try:
-   def prepare(path,*,universal=False,devices=None):
-    return manager.prepare(hardware(75),universal=universal,devices=devices)
-   with patch.object(d,"__file__",str(package/"native_distribution.py")),patch.object(d.os.path,"exists",return_value=True),patch.object(self.module,"ensure_runtime",side_effect=prepare),patch.dict(os.environ,{},clear=True):backend.enable_native()
+   real_exists=d.os.path.exists
+   with (patch.object(d,"__file__",str(package/"native_distribution.py")),
+         patch.object(d.os.path,"exists",side_effect=lambda path:path=="/dev/nvidiactl" or real_exists(path)),
+         patch.object(self.module.platform,"system",return_value="Linux"),
+         patch.object(self.module.platform,"machine",return_value="x86_64"),
+         patch.object(self.module,"AssetManager",return_value=manager),
+         patch.object(self.module,"run_hardware_probe",return_value=hardware(75)),
+         patch.dict(self.module._roots,{},clear=True),patch.dict(os.environ,{},clear=True)):
+    backend.enable_native()
    self.assertIsNot(CayleyGraph.bfs,original);self.assertEqual({p[0] for p in self.calls},{"common.tar.gz","cuda-sm75.tar.gz"})
   finally:backend.disable_native()
  def test_activation_download_failure_leaves_original_api_intact(self):
