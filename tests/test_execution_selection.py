@@ -8,8 +8,9 @@ from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudget
 
 
 def _binary_graph(bits=30):
-    # Its first coordinate follows x -> 2*x or 2*x+1 mod 2**bits.
-    modulus = 1 << bits
+    # Its first coordinate follows x -> 2*x or 2*x+1. The optional
+    # modulus limits the orbit earlier than the default i64 wrap.
+    modulus = 0 if bits is None else 1 << bits
     return GraphDefinition.matrix(
         2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1]
     )
@@ -188,7 +189,7 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
 
     candidates = ("resident", mapped, "dense", "other") if screening else ("resident", mapped)
     selected, evidence = choose_execution(
-        _binary_graph(40), candidates, "maxmemory", monotonic() + (15 if screening else 3),
+        _binary_graph(None), candidates, "maxmemory", monotonic() + (15 if screening else 3),
         launch, pilot_depth=42 if screening else cap,
     )
     assert selected == (mapped if recover else "resident")
