@@ -10,10 +10,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .memory_admission import (BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available,
+from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_BITS_ENV,
+                               LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
+from .profile_registry import _MIXED_INTERVAL_LAYOUT
 
 
 @dataclass(frozen=True)
@@ -137,9 +139,12 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
     retention = "1" if full_history else "0"
     interval = profile.get("dense_interval")
     product = profile.get("dense_product")
+    mixed_interval = product is not None and product.get("owner_layout") == _MIXED_INTERVAL_LAYOUT
+    interval_setting = "1" if mixed_interval else "0"
     dense = product if product is not None else interval
     frontier = "dense" if dense is not None else "queue"
     if (env.get("MGBFS_BITMAP_FRONTIER", frontier) != frontier or env.get(DENSE_COLOR_BITS_ENV) not in (None, "3")
+        or env.get(MIXED_INTERVAL_ENV, interval_setting) != interval_setting
         or dense is None and (env.get("MGBFS_DENSE_ADJACENT_RANK") == "1" or any(key in env for key in (
             "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX", "MGBFS_BITMAP_DENSE_PREFIX",
         )))
@@ -190,6 +195,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         if (graph is None or any(capabilities.get(key) is not True for key in (
                 "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
                 "permutation_bitmap_position_orbits_v1"))
+                or mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True
                 or mixed_rank_requires_wide_abi(graph) and capabilities.get(BITMAP_MIXED_WIDE_ABI) is not True
                 or not _dense_product_graph(graph, product, profile["state_bytes"])):
             return None
@@ -226,7 +232,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
     if interval is not None:
         settings["MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX"] = interval["suffix"]
     if product is not None:
-        settings["MGBFS_DENSE_XOR_PULL"] = "0"
+        settings.update({"MGBFS_DENSE_XOR_PULL": "0", MIXED_INTERVAL_ENV: interval_setting})
     if full_history:
         settings["MGBFS_SEGMENT_FULL_HISTORY"] = "1"
     if backend == "segmented24" and strategy == "batch":
@@ -273,7 +279,11 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         if interval is not None:
             suffix = interval["suffix"]
             layout = {"suffix_length": suffix} if suffix else "lex-rank-interval"
-        options.update(bitmap_frontier="dense", bitmap_owner_layout=layout)
+        options["bitmap_frontier"] = "dense"
+        if mixed_interval:
+            options["bitmap_owner_page"] = 0
+        else:
+            options["bitmap_owner_layout"] = layout
     return TraversalMemory(backend, strategy, "LIVE_ADMITTED_REGISTRY_PROFILE", options), settings
 
 

@@ -220,17 +220,23 @@ def test_registry_exports_full_hash_history_with_explicit_rank_geometry(tmp_path
         export()
 
 
-@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed", "mixed-wide", "mixed-signed"])
+@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed", "mixed-wide", "mixed-signed", "mixed-interval"])
 def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monkeypatch, mode):
     wide = mode == "mixed-wide"
     signed = mode == "mixed-signed"
-    if wide or signed:
+    mixed_interval = mode == "mixed-interval"
+    if wide or signed or mixed_interval:
         mode = "mixed"
     adjacent, mixed = mode == "adjacent", mode == "mixed"
     if mixed:
         width, block_size = 21, 3
         start = list(range(width))
-        start[-2], start[-1] = start[-1], start[-2]
+        if mixed_interval:
+            # The high digit is 4 of 6, and the rank is even. Interval and
+            # cyclic ownership therefore put the start on opposite sides.
+            start[:3] = [2, 0, 1]
+        else:
+            start[-2], start[-1] = start[-1], start[-2]
         generators, final, sizes = [], [], [1]
         for offset in range(0, width, block_size):
             final.extend(reversed(start[offset:offset + block_size]))
@@ -274,7 +280,7 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
     mode_layout = {"suffix": "suffix-interval", "adjacent": "lex-rank-interval", "mixed": "cyclic"}
     for rank in report["segment_memory_by_rank"]:
         rank.update(resident_codec="dense-ranked-v1", bitmap_frontier="dense",
-                    bitmap_owner_layout=mode_layout[mode],
+                    bitmap_owner_layout="mixed-rank-interval" if mixed_interval else mode_layout[mode],
                     bitmap_owner_suffix=suffix, bitmap_xor_route=False,
                     bitmap_bytes=8, frontier_bitmap_bytes=16, frontier_workspace_bytes=2048,
                     transport_device_peak_bytes=1024,
@@ -290,6 +296,8 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
                         product_route_generators=graph.generator_count, bitmap_bytes=bitmap_bytes,
                         frontier_bitmap_bytes=2 * bitmap_bytes)
             rank["packet_transport"]["destination_local_rank_bytes"] = 4
+            if mixed_interval:
+                rank["packet_transport"]["destination_rank_logical_owner"] = rank["bitmap_logical_owner"]
     if mixed:
         for plan in [report["plan"], *report["rank_plans"]]:
             plan["state_bytes"] = 8 if signed else 1
@@ -321,26 +329,37 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
     else:
         capabilities.update(bitmap_pack4_experimental_v1=True, bitmap_dense_rank_interval_v1=True)
 
-    def select(caps):
+    def select(caps, overrides=None):
         return select_registry_recipe(
             {"source": str(catalog), "sha256": None}, graph, "balanced", "test-native",
-            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, caps,
+            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom", **(overrides or {})}, caps,
             time.monotonic() + 5, hardware=lambda: (rows, INVENTORY["devices"], TOPOLOGY, "535.14"),
             inventory=lambda: rows, packet_address=lambda: "127.0.0.1:10100",
         )
 
-    if signed:
+    if signed or mixed_interval:
         legacy, _ = select(capabilities)
         assert legacy is None or "dense_product" not in legacy.evidence
         assert all(row.get("MGBFS_DENSE_PRODUCT_RANK") != "1" for row in settings)
         settings.clear()
     if wide or signed:
         capabilities["bitmap_dense_mixed_wide_states_v1"] = True
+    if mixed_interval:
+        capabilities["bitmap_dense_mixed_rank_interval_v1"] = True
+        explicit, _ = select(capabilities, {"MGBFS_SEGMENT_DENSE_MIXED_INTERVAL": "0"})
+        assert explicit is None or "dense_product" not in explicit.evidence
+        settings.clear()
     recipe, receipt = select(capabilities)
     assert recipe is not None, receipt
     assert recipe.evidence == preferred["profiles"]["balanced"]
     layout = {"suffix": {"suffix_length": 1}, "adjacent": "lex-rank-interval", "mixed": "cyclic"}[mode]
-    assert recipe.memory.launch_options["bitmap_owner_layout"] == layout
+    if mixed_interval:
+        assert recipe.memory.launch_options["bitmap_owner_page"] == 0
+        assert "bitmap_owner_layout" not in recipe.memory.launch_options
+        assert recipe.evidence["dense_product"]["owner_layout"] == "mixed-rank-interval"
+        assert settings[0]["MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"] == "1"
+    else:
+        assert recipe.memory.launch_options["bitmap_owner_layout"] == layout
     assert recipe.memory.launch_options["bitmap_pack4"] is (not mixed)
     assert settings[0]["MGBFS_BITMAP_FRONTIER"] == "dense"
     assert settings[0]["MGBFS_BITMAP_DENSE_PREFIX"] == "grouped"
@@ -360,7 +379,9 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
         report["plan"]["state_bytes"] = 8
     report["segment_memory_by_rank"][-1]["frontier_tile_index"]["capacity_tiles"] = 0
     assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "CHANGED"
-    if mixed:
+    if mixed_interval:
+        report["segment_memory_by_rank"][-1]["packet_transport"]["destination_rank_logical_owner"] ^= 1
+    elif mixed:
         report["segment_memory_by_rank"][-1]["bitmap_owner_rows"] += 1
     else:
         report["segment_memory_by_rank"][-1]["packet_transport"]["product_rank_action"] = True

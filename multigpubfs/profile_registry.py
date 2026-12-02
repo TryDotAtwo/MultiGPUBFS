@@ -47,13 +47,14 @@ _WIRE = ("protocol", "wire_record_bytes_per_row", "wire_state_bytes_per_row",
          "pack4_direct_owner", "byte_direct_owner", "route_receive_progress",
          "pinned_route_metadata")
 _DENSE_WORKSPACE = "prefix active_tiles_by_rank workspace_bytes_by_rank"
+_MIXED_INTERVAL_LAYOUT = "mixed-rank-interval"
 _UNREPLAYABLE_WORKER_SELECTIONS = frozenset({
     "hash_index_mapped", "hash_index_hybrid", "hash_generation_adaptive", "hash_generator_reduced",
     "hash_generator_reduced_exact", "hash_generator_reduced_compact",
     "ranked_dense_adaptive", "ranked_dense_xor_pull", "ranked_dense_mixed_pull", "ranked_dense_product_prefilter",
     "ranked_dense_adjacent_prefilter", "ranked_dense_generation_adaptive", "ranked_dense_local_rank",
     "ranked_dense_direct_owner_adaptive", "ranked_dense_direct_owner_control",
-    "ranked_dense_product_interval",
+    "ranked_dense_product_interval_generation",
 })
 _MAPPED_HASH_COUNTERS = (
     "hash_snapshot_mapped_peak_bytes", "hash_snapshot_mapped_host_installations",
@@ -270,7 +271,10 @@ def _valid_dense_workspace(profile, dense, nranks):
 def _valid_dense_product(profile, nranks):
     dense = profile.get("dense_product")
     wire = profile.get("packet_wire")
-    if (not _mapping(dense, _DENSE_WORKSPACE + " domain generators logical_owners")
+    fields = _DENSE_WORKSPACE + " domain generators logical_owners"
+    if isinstance(dense, dict) and dense.get("owner_layout") == _MIXED_INTERVAL_LAYOUT:
+        fields += " owner_layout"
+    if (not _mapping(dense, fields)
             or not _valid_dense_workspace(profile, dense, nranks)
             or profile["state_bytes"] not in (1, 8)
             or not _int(dense["domain"], nranks) or not _int(dense["generators"], 1, 8191)
@@ -283,6 +287,7 @@ def _valid_dense_product(profile, nranks):
 
 def _dense_product_graph(graph, dense, state_bytes):
     from .memory_admission import permutation_state_bytes
+    from .owner_layout_evidence import _balanced_interval_owner
     from .permutation_coordinates import PermutationCoordinates
 
     # A short byte-state recipe can also use Pack4. Keep the existing
@@ -298,7 +303,11 @@ def _dense_product_graph(graph, dense, state_bytes):
                    for c in coordinates.components)):
         return False
     owners = list(range(len(dense["logical_owners"])))
-    root = coordinates.encode(graph.start) % len(owners)
+    rank = coordinates.encode(graph.start)
+    if dense.get("owner_layout") == _MIXED_INTERVAL_LAYOUT:
+        root = _balanced_interval_owner(rank, coordinates.domain, len(owners))
+    else:
+        root = rank % len(owners)
     owners[0], owners[root] = owners[root], owners[0]
     return owners == dense["logical_owners"]
 
@@ -795,6 +804,8 @@ def _dense_plan(ranks):
            and packet.get("adjacent_rank_action") is False for packet in packets):
         domain, generators = ranks[0].get("bitmap_domain"), ranks[0].get("product_route_generators")
         owners = [rank.get("bitmap_logical_owner") for rank in ranks]
+        interval = ranks[0].get("bitmap_owner_layout") == _MIXED_INTERVAL_LAYOUT
+        layouts = (_MIXED_INTERVAL_LAYOUT,) if interval else (None, "cyclic")
         nranks = len(ranks)
         if (not _int(domain, nranks) or not _int(generators, 1, 8191)
                 or not _rank_values(owners, nranks) or sorted(owners) != list(range(nranks))):
@@ -802,15 +813,19 @@ def _dense_plan(ranks):
         whole, extra = divmod(domain, nranks)
         id_bytes = 4 if (domain - 1) // nranks < 1 << 32 else 8
         if any(rank.get("bitmap_owner_suffix") is not None
-               or rank.get("bitmap_owner_layout") not in (None, "cyclic")
+               or rank.get("bitmap_owner_layout") not in layouts
                or rank.get("bitmap_owner_page") != 0
                or rank.get("bitmap_domain") != domain
                or rank.get("product_route_generators") != generators
                or rank.get("bitmap_owner_rows") != whole + int(owner < extra)
                or packet.get("destination_local_rank_bytes") != id_bytes
+               or interval and packet.get("destination_rank_logical_owner") != owner
                for rank, owner, packet in zip(ranks, owners, packets)):
             return None, None
-        return "dense_product", dict(workspace, domain=domain, generators=generators, logical_owners=owners)
+        product = dict(workspace, domain=domain, generators=generators, logical_owners=owners)
+        if interval:
+            product["owner_layout"] = _MIXED_INTERVAL_LAYOUT
+        return "dense_product", product
     suffix = ranks[0].get("bitmap_owner_suffix")
     layout = "lex-rank-interval" if suffix == 0 else "suffix-interval"
     adjacent = packets[0].get("adjacent_rank_action")
@@ -1056,6 +1071,8 @@ def _case(directory, *, cluster=False, graph=None):
         if dense_kind == "dense_product":
             rank_fields += ("bitmap_domain", "bitmap_owner_rows", "bitmap_logical_owner", "product_route_generators")
             packet_fields += ("destination_local_rank_bytes",)
+            if dense.get("owner_layout") == _MIXED_INTERVAL_LAYOUT:
+                packet_fields += ("destination_rank_logical_owner",)
     projected["segment_memory_by_rank"] = [
         {**{key: rank[key] for key in rank_fields if key in rank},
          "packet_transport": None if rank.get("packet_transport") is None else
