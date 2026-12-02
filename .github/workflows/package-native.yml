@@ -126,6 +126,9 @@ jobs:
             if ! git cat-file -e "$cuda_source^{commit}"; then
               git fetch --no-tags --depth=1 origin "$cuda_source"
             fi
+            if git diff --quiet "$cuda_source" HEAD -- cuda crates/mgbfs-cuda; then
+              echo "REUSE_MATCHING_CUDA=1" >> "$GITHUB_ENV"
+            fi
             flags+=(--rebuild-cli)
           fi
           python3 scripts/reuse_portable_native.py --artifact-dir "$artifact" \
@@ -190,8 +193,8 @@ jobs:
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
                   required += ('bitmap_dense_generation_transfer_v1', 'bitmap_dense_local_direct_rank_v1',
                                'bitmap_dense_local_direct_archive_v1', 'bitmap_dense_direct_owner_adaptation_v1')
-              if os.environ['REBUILD_CLI'] != 'true':
-                  required += ('bitmap_dense_ranked_colors_v1',)
+              if os.environ['REBUILD_CLI'] != 'true' or os.environ.get('REUSE_MATCHING_CUDA') == '1':
+                  required += ('bitmap_dense_ranked_colors_v1', 'bitmap_dense_xor_constant_orbits_v1')
               missing=[key for key in required if capabilities.get(key) is not True]
               assert not missing, (missing, capabilities)
           if os.environ['FRESH_TARGET'] in {'sm70', 'universal'}:
