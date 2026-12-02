@@ -58,7 +58,9 @@ struct GenerationPeer {
     lanes: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const DENSE_GENERATION_RECEIPT_SOURCE_LAYERS: u64 = 65;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 struct GenerationTransfer {
     source: usize,
     helper: usize,
@@ -126,6 +128,7 @@ struct CommittedGeneration {
     sent: u64,
     received: u64,
     first_received_depth: Option<u64>,
+    dense_transfers: Vec<(u64, GenerationTransfer)>,
 }
 
 #[derive(serde::Serialize)]
@@ -296,6 +299,10 @@ impl GenerationStaging {
         out["generation_staging_rows"] = self.rows().into();
         out["generation_max_pairs_per_layer"] = self.max_pairs_per_layer().into();
         out["generation_staging_bytes"] = self.bytes().into();
+        if matches!(self.format, GenerationParentFormat::DenseLocalRanks) {
+            out["generation_transfer_depth_limit"] = DENSE_GENERATION_RECEIPT_SOURCE_LAYERS.into();
+            out["generation_committed_transfers"] = serde_json::json!(&self.committed.dense_transfers);
+        }
         if let Some(depth) = self.committed.first_received_depth {
             out["generation_first_delegated_depth"] = depth.into();
         }
@@ -377,6 +384,12 @@ impl GenerationStaging {
                 self.committed.received = self.committed.received.saturating_add(u64::from(rows));
                 self.committed.first_received_depth.get_or_insert(depth);
                 self.committed.last = Some((depth, transfer));
+            }
+            if matches!(self.format, GenerationParentFormat::DenseLocalRanks)
+                && depth < DENSE_GENERATION_RECEIPT_SOURCE_LAYERS
+                && (source == rank as usize || helper == rank as usize)
+            {
+                self.committed.dense_transfers.push((depth, transfer));
             }
             let sample = (boundary[source * 2 + 1] >> 48) as u16;
             if sample & GENERATION_LINK_SAMPLE_BIT != 0 {
@@ -685,6 +698,17 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     assert_eq!(staging.committed.received, 10);
     assert_eq!(staging.committed.sent, 0);
     assert_eq!(staging.committed.first_received_depth, Some(4));
+    assert_eq!(
+        staging.committed.dense_transfers,
+        vec![(
+            4,
+            GenerationTransfer {
+                source: 0,
+                helper: 1,
+                rows: 10,
+            },
+        )]
+    );
     assert_eq!(staging.max_pairs_per_layer(), 1);
     assert_eq!(staging.link_cost(5, 0, 1, defaults), (100_000, 20_000));
     assert_eq!(staging.link_cost(5, 1, 0, defaults), defaults);

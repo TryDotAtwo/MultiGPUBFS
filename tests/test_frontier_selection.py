@@ -562,9 +562,12 @@ def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
     capabilities["bitmap_dense_product_archive_v1"] = True
     assert compile_direct(archive=True) == (direct, compressed_domain)
 
+    from multigpubfs.memory_admission import DENSE_GENERATION_ARM
+
     arms = ranked_dense_arms(
         graph, candidate, domain, {**capabilities, "bitmap_dense_xor_pull_v1": True,
-                                   "bitmap_dense_rank_prefilter_auto_v1": True}, {},
+                                   "bitmap_dense_rank_prefilter_auto_v1": True,
+                                   "bitmap_dense_generation_transfer_v1": True}, {},
         compact_allowed=True, save_all_states=False, world=2,
     )
     assert arms["ranked_dense_product"].memory == direct
@@ -580,6 +583,52 @@ def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
     assert prefilter.memory.compile_launch({}) == (
         direct.launch_options, {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "auto"},
     )
+    assert arms[DENSE_GENERATION_ARM].domain == compressed_domain
+    assert arms[DENSE_GENERATION_ARM].memory.compile_launch({}) == (
+        direct.launch_options, {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"},
+    )
+
+
+def test_dense_delegation_reuses_the_certified_adjacent_control():
+    from dataclasses import replace
+
+    from multigpubfs.memory_admission import BITMAP_RELATIVE_ADJACENT_ABI, DENSE_GENERATION_ARM
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
+    capabilities = dict.fromkeys((
+        "bitmap_dense_generation_transfer_v1", "bitmap_dense_rank_interval_v1",
+        "segmented_packet_transport_v1", BITMAP_RELATIVE_ADJACENT_ABI,
+    ), True)
+    options = dict(transport="compact", bitmap_frontier="dense", bitmap_pack4=True,
+                   bitmap_owner_layout="lex-rank-interval")
+    dense = TraversalMemory("permutation_bitmap", "atomic", "MEASURED_DENSE_PREFIX", options)
+
+    def compile_arms(env=None, *, save=False, candidate=dense):
+        return ranked_dense_arms(
+            graph, candidate, 6, capabilities, env or {}, compact_allowed=True, save_all_states=save, world=2,
+        )
+
+    arms = compile_arms()
+    assert set(arms) == {"ranked_dense", DENSE_GENERATION_ARM}
+    assert arms[DENSE_GENERATION_ARM].memory.compile_launch({}) == (
+        options, {"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"},
+    )
+    assert arms[DENSE_GENERATION_ARM].domain == arms["ranked_dense"].domain == 6
+    assert DENSE_GENERATION_ARM not in compile_arms(save=True)
+    assert DENSE_GENERATION_ARM not in compile_arms(candidate=replace(
+        dense, launch_options=dict(options, bitmap_owner_layout={"suffix_length": 1}),
+    ))
+    for override in (
+        {"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0"},
+        {"MGBFS_DENSE_XOR_PULL": "auto"},
+        {"MGBFS_DENSE_ADJACENT_RANK": "0"},
+        {"MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "auto"},
+        {"MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "1"},
+    ):
+        assert DENSE_GENERATION_ARM not in compile_arms(override)
+    capabilities["bitmap_dense_generation_transfer_v1"] = False
+    assert DENSE_GENERATION_ARM not in compile_arms()
+
 
 def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
     start = list(range(58))

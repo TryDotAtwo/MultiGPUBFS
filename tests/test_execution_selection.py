@@ -345,6 +345,79 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
     assert choose()[0] == direct
 
 
+@pytest.mark.parametrize("preset,control", [
+    ("balanced", "ranked_dense"),
+    ("maxmemory", "ranked_dense_product"),
+])
+def test_dense_generation_requires_matched_direct_work_and_committed_parent_bytes(preset, control):
+    from multigpubfs.memory_admission import DENSE_GENERATION_ARM
+
+    domain = 1 << 20
+    plan = dict(world=3, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+    product = control == "ranked_dense_product"
+    proof = "active"
+
+    def launch(candidate, _target, depth, _deadline):
+        adaptive = candidate == DENSE_GENERATION_ARM
+        seconds = 2.0 if not adaptive or proof == "equal" else 1.0
+        report = _prefix_report(depth, seconds, [3 << 30] * 3)
+        ranks = []
+        for owner in range(3):
+            slot = 16 if owner < 2 else 0
+            packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                          wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                          tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=512,
+                          tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                          adjacent_rank_action=not product, product_rank_action=product, mixed_rank_action=False,
+                          rank_prefilter_policy="off", rank_prefilter_enabled=False)
+            rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                        bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
+                        bitmap_owner_rows=(domain + 2 - owner) // 3, admitted_batch=512,
+                        frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet)
+            if product:
+                rank["product_route_generators"] = 2
+            if adaptive:
+                activated = proof != "idle" and owner < 2
+                sent = 8 if activated and owner == 0 else 0
+                received = 8 if activated and owner == 1 else 0
+                rank.update(
+                    generation_parent_format="dense-local-rank-u64", generation_parent_row_bytes=8,
+                    generation_staging_rows=slot, generation_staging_bytes=8 * (slot + 1) if slot else 0,
+                    generation_transfer_depth_limit=65, generation_delegated_parents_sent=sent,
+                    generation_delegated_parents_received=received,
+                    generation_parent_payload_bytes_sent=sent * (7 if proof == "wrong-bytes" else 8),
+                    generation_parent_payload_bytes_received=received * 8,
+                    generation_committed_transfers=(
+                        [[depth - 1, dict(source=0, helper=1, rows=8)]]
+                        if activated and not (proof == "missing-peer" and received) else []
+                    ),
+                )
+                if received:
+                    rank["generation_first_delegated_depth"] = depth - 1
+                if proof == "different-control":
+                    packet["producer_rows"] //= 2
+            ranks.append(rank)
+        return dict(report, world=3, rank_plans=[plan] * 3, segment_memory_by_rank=ranks)
+
+    def choose():
+        return choose_execution(
+            _binary_graph(), (control, DENSE_GENERATION_ARM), preset, monotonic() + 3, launch, pilot_depth=16,
+            dense_domains={control: domain, DENSE_GENERATION_ARM: domain},
+        )
+
+    selected, evidence = choose()
+    assert selected == DENSE_GENERATION_ARM
+    assert evidence["dense_generation_comparison"]["parents"] == 8
+    assert confirms_execution(evidence, launch(selected, None, 16, None))
+    assert evidence["production_dense_generation_parents"] == 8
+    for proof in ("idle", "wrong-bytes", "missing-peer", "different-control"):
+        assert choose()[0] == control
+        assert not confirms_execution(evidence, launch(selected, None, 16, None))
+        assert "production_dense_generation_parents" not in evidence
+    proof = "equal"
+    assert choose()[0] == control
+
+
 @pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
 def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
     alternative = f"segmented_exchange_{transport}"

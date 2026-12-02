@@ -313,6 +313,7 @@ class RankedDenseArm:
 
 
 CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
+DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
 
 
 def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
@@ -424,6 +425,56 @@ def _cyclic_adjacent_prefilter(graph, memory, capabilities, env, world):
     return replace(memory, workers=replace(memory.workers, adjacent_rank="1", rank_prefilter="auto"))
 
 
+def _dense_generation_arms(graph, materialized, domain, product, capabilities, env, world):
+    """Offer one direct Push recipe with matched generation ownership."""
+    if (not 2 <= world <= 128 or capabilities.get("bitmap_dense_generation_transfer_v1") is not True
+            or capabilities.get("segmented_packet_transport_v1") is not True
+            or any(key in env for key in (*BITMAP_OWNER_LAYOUT_ENV,
+                                          "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS",
+                                          "MGBFS_SEGMENT_GENERATION_LINK_NS",
+                                          "MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"))
+            or any(env.get(key) not in (None, "0") for key in (
+                "MGBFS_DENSE_XOR_PULL", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
+                "MGBFS_SEGMENT_DENSE_OWNER_ADAPT",
+            ))):
+        return {}
+    if product is not None:
+        # The existing direct product arm is already Push: the native Pull
+        # loaders opt in only for explicit active modes.
+        memory, domain = product.memory, product.domain
+    else:
+        from .owner_layout_evidence import has_relative_order_certificate
+
+        options = materialized.launch_options
+        layout = options.get("bitmap_owner_layout")
+        if (options.get("transport") != "compact" or not options.get("bitmap_pack4")
+                or layout not in (None, "cyclic", "lex-rank-interval")
+                or options.get("bitmap_owner_page") not in (None, 0)
+                or capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is not True
+                or layout == "lex-rank-interval" and capabilities.get("bitmap_dense_rank_interval_v1") is not True
+                or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") not in ("auto", "1")
+                or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "0")
+                or graph.generator_count != graph.state_elements - 1
+                or not has_relative_order_certificate(graph)):
+            return {}
+        memory = materialized
+    workers = memory.workers
+    if (memory.launch_options.get("transport") != "compact"
+            or memory.launch_options.get("_owner_layout_plan") is not None
+            or product is not None and (
+                memory.launch_options.get("bitmap_owner_layout") != "cyclic"
+                or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "1")
+                or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") not in ("auto", "0")
+                or workers.adjacent_rank is not None
+            )
+            or workers.xor_pull not in (None, "0") or workers.rank_prefilter is not None
+            or workers.dense_owner_adaptation not in (None, "0")
+            or workers.generation_transfer is not None):
+        return {}
+    adaptive = replace(memory, workers=replace(workers, generation_transfer="auto"))
+    return {DENSE_GENERATION_ARM: RankedDenseArm(adaptive, domain)}
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
     pinned = candidate.workers.direct_rank == "1"
@@ -439,6 +490,8 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         materialized = replace(candidate, workers=replace(candidate.workers, direct_rank="0"))
         arms["ranked_dense_product"] = RankedDenseArm(*direct)
     product = arms.get("ranked_dense_product")
+    if compact_allowed and not save_all_states:
+        arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
     if (compact_allowed and world > 1
             and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
             and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env
@@ -928,7 +981,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
                 fallback = key
                 break
     if admitted.get(fallback) is False:
-        in_memory = next((key for key in candidates if key not in rotations and key != COLD_HISTORY_ARM), None)
+        in_memory = next((key for key in candidates
+                          if key not in rotations and key not in (COLD_HISTORY_ARM, DENSE_GENERATION_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
         elif (COLD_HISTORY_ARM in candidates and not any(
