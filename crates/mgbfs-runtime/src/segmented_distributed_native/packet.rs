@@ -2534,18 +2534,20 @@ impl PacketRuntime {
         })
     }
 
-    pub(super) fn finish_owner_link_sampling(&mut self) -> (usize, usize) {
+    pub(super) fn finish_owner_link_sampling(&mut self) -> (usize, Vec<WireTimingSample>) {
         // Called at a completed-layer boundary with no wire references left.
-        self.owner_link_sampler.take().map_or((0, 0), |sampler| {
-            debug_assert!(sampler.pending.is_none());
-            (sampler.attempts, sampler.samples.len())
-        })
+        self.owner_link_sampler
+            .take()
+            .map_or_else(Default::default, |sampler| {
+                debug_assert!(sampler.pending.is_none());
+                (sampler.attempts, sampler.samples)
+            })
     }
 
-    pub(super) fn owner_link_sampling_counts(&self) -> Option<(usize, usize)> {
+    pub(super) fn owner_link_sampling_evidence(&self) -> Option<(usize, &[WireTimingSample])> {
         self.owner_link_sampler
             .as_ref()
-            .map(|sampler| (sampler.attempts, sampler.samples.len()))
+            .map(|sampler| (sampler.attempts, sampler.samples.as_slice()))
     }
 
     fn wire_link_sampler(&mut self) -> Option<&mut PrefilterLinkSampler> {

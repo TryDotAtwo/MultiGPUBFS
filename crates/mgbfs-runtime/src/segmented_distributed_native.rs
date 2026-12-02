@@ -4985,7 +4985,7 @@ impl SegmentedDistributedBfs {
             &self.host_owner_map,
             self.packet
                 .as_ref()
-                .and_then(packet::PacketRuntime::owner_link_sampling_counts),
+                .and_then(packet::PacketRuntime::owner_link_sampling_evidence),
         );
         if let Some(bitmap) = &self.bitmap {
             if bitmap.owner_page == MIXED_RANK_INTERVAL_LAYOUT {

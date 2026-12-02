@@ -6,7 +6,9 @@ use super::{
 };
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, PositionOrbitDomain};
-use crate::segmented_strategy::{dense_owner_wire_cost, substantial_owner_skew, BitmapOwnerCopy};
+use crate::segmented_strategy::{
+    dense_owner_wire_cost, substantial_owner_skew, BitmapOwnerCopy, WireTimingSample,
+};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
 use std::cell::Cell;
@@ -75,7 +77,20 @@ struct OwnerLinkCalibration {
     quote_depth: Option<u64>,
     slope_ns_per_kib_by_rank: Option<[u16; 2]>,
     attempted_packets: usize,
-    timed_packets: usize,
+    #[serde(skip)]
+    samples: Vec<WireTimingSample>,
+    first_quote_decision: Option<OwnerLinkQuoteDecision>,
+}
+
+#[derive(serde::Serialize)]
+struct OwnerLinkQuoteDecision {
+    depth: u64,
+    // Decimal strings also preserve u128::MAX for a saturated fitted price.
+    forecast_ns: String,
+    default_cost_ns: String,
+    fitted_cost_ns: String,
+    default_model_allows_move: bool,
+    fitted_model_allows_move: bool,
 }
 
 #[derive(Default)]
@@ -122,17 +137,31 @@ impl OwnerMigrations {
         report: &mut serde_json::Value,
         enabled: bool,
         map: &[u32],
-        probing_counts: Option<(usize, usize)>,
+        probing_evidence: Option<(usize, &[WireTimingSample])>,
     ) {
         if enabled {
             report["dense_owner_adaptation_enabled"] = true.into();
         }
         if self.link_calibration.enabled {
-            let mut calibration = serde_json::json!(&self.link_calibration);
-            if let Some((attempts, timed)) = probing_counts {
-                calibration["attempted_packets"] = attempts.into();
-                calibration["timed_packets"] = timed.into();
-            }
+            let link = &self.link_calibration;
+            let (attempts, samples) =
+                probing_evidence.unwrap_or((link.attempted_packets, link.samples.as_slice()));
+            let mut calibration = serde_json::json!(link);
+            calibration["attempted_packets"] = attempts.into();
+            calibration["timed_packets"] = samples.len().into();
+            calibration["samples"] = serde_json::Value::Array(
+                samples
+                    .iter()
+                    .map(|sample| {
+                        serde_json::json!({
+                            "peer": sample.peer,
+                            "size_bin": sample.bytes.ilog2(),
+                            "bytes": sample.bytes,
+                            "ns": sample.ns,
+                        })
+                    })
+                    .collect(),
+            );
             report["dense_owner_link_calibration_v1"] = calibration;
         }
         if enabled || !self.forced_preparations.is_empty() {
@@ -1995,8 +2024,7 @@ impl SegmentedDistributedBfs {
             if finished {
                 link.active = false;
                 if let Some(packet) = self.packet.as_mut() {
-                    (link.attempted_packets, link.timed_packets) =
-                        packet.finish_owner_link_sampling();
+                    (link.attempted_packets, link.samples) = packet.finish_owner_link_sampling();
                 }
             }
         } else if eligible && link.probe_depth.is_none() {
@@ -2144,6 +2172,8 @@ impl SegmentedDistributedBfs {
                 link.slope_ns_per_kib_by_rank,
                 &words_by_rank,
             );
+            let capture_quote = measured_wire_cost.is_some() && link.first_quote_decision.is_none();
+            let mut quote_decision = None;
             let best = (0..world)
                 .filter(|&rank| rank != critical)
                 .filter_map(|rank| {
@@ -2161,11 +2191,12 @@ impl SegmentedDistributedBfs {
                     // serialized cost as a conservative estimate even when links overlap.
                     let words =
                         u128::from(words_by_rank[critical]) + u128::from(words_by_rank[rank]);
-                    let wire_cost = measured_wire_cost.unwrap_or(3 * words * u128::from(word_ns));
-                    let model_cost = nonwire_cost(words).saturating_add(wire_cost);
+                    let default_wire_cost = 3 * words * u128::from(word_ns);
+                    let wire_cost = measured_wire_cost.unwrap_or(default_wire_cost);
+                    let fixed_cost = nonwire_cost(words);
                     let observed_cost =
-                        migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
-                    let cost = model_cost.max(u128::from(observed_cost));
+                        u128::from(migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0));
+                    let cost = fixed_cost.saturating_add(wire_cost).max(observed_cost);
                     let rate_difference =
                         self.generation_rates[critical].abs_diff(self.generation_rates[rank]);
                     let forecast = owner_swap_generation_forecast(
@@ -2174,10 +2205,27 @@ impl SegmentedDistributedBfs {
                         unseen_ranks,
                         rate_difference,
                     );
+                    if capture_quote {
+                        let default_cost = fixed_cost
+                            .saturating_add(default_wire_cost)
+                            .max(observed_cost);
+                        quote_decision = Some(OwnerLinkQuoteDecision {
+                            depth: self.depth,
+                            forecast_ns: forecast.to_string(),
+                            default_cost_ns: default_cost.to_string(),
+                            fitted_cost_ns: cost.to_string(),
+                            default_model_allows_move: forecast > default_cost,
+                            fitted_model_allows_move: forecast > cost,
+                        });
+                    }
                     let gain = forecast.checked_sub(cost)?;
                     (gain != 0).then_some((gain, rank, saving, cost))
                 })
                 .max_by_key(|&(gain, rank, _, _)| (gain, rank));
+            if quote_decision.is_some() {
+                let link = &mut self.dense_owner_migrations.link_calibration;
+                link.first_quote_decision = quote_decision;
+            }
             let Some((_, candidate, saving, cost)) = best else {
                 return Ok(0);
             };
