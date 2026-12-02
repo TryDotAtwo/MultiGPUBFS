@@ -143,8 +143,10 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     assert selection["speed_status"] == "UNVERIFIED"
 
 
-def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, monkeypatch):
+@pytest.mark.parametrize("basis_times_out", [False, True])
+def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, monkeypatch, basis_times_out):
     from contextlib import nullcontext
+    from subprocess import CompletedProcess
 
     from multigpubfs import _topspin, distributed_launch, gpu_memory, profile_selection
     from multigpubfs.memory_admission import TraversalMemory
@@ -159,11 +161,17 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
     alternatives = {(1, 512), (2, 512), (1, 256), (2, 256)}
     winner = (2, 256)
 
-    def graph_plan(_native, _env, _definition, _directory, _inventory, shards, batch=None, **_options):
+    def native_query(command, **_options):
+        assert command[1] == "graph-plan"
+        shards = int(command[4])
+        batch = int(command[6]) if len(command) > 6 else None
         planned.append((shards, batch))
+        if basis_times_out and len(planned) == 1:
+            raise RuntimeError("NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated by subprocess timeout")
         plan = {"world": 2, "shards": shards, "batch": batch or 1024,
                 "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8, "elements": 2}
-        return {"devices": [0, 1], "inventory": inventory, "plan": plan, "rank_plans": [plan, plan]}
+        admission = {"devices": [0, 1], "inventory": inventory, "plan": plan, "rank_plans": [plan, plan]}
+        return CompletedProcess(command, 0, json.dumps(admission), "")
 
     def run_graph(actual, output, *, autotune, **options):
         assert not autotune
@@ -184,7 +192,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, {}))
     monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
-    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+    monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
@@ -192,10 +200,13 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
         result = session.bfs(graph)
-    assert alternatives <= set(planned) and alternatives <= set(pilots)
-    assert launched == [winner]
     selection = result.report["execution_selection"]
-    assert selection["selected"] == "hash_geometry_2_256"
+    if basis_times_out:
+        assert alternatives.isdisjoint(planned) and alternatives.isdisjoint(pilots)
+        assert launched == [(1, 1024)] and selection["selected"] == "current"
+    else:
+        assert alternatives <= set(planned) and alternatives <= set(pilots)
+        assert launched == [winner] and selection["selected"] == "hash_geometry_2_256"
     assert selection["production_geometry_confirmed"] and selection["production_prefix_confirmed"]
 
 

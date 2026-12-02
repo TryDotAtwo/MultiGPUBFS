@@ -119,8 +119,17 @@ def _execution_graph_plan(native, env, graph_path, directory, inventory, shards,
     command = [str(native), 'graph-plan', str(graph_path), str(inventory_path), str(shards), 'auto']
     if batch is not None:
         command.append(str(batch))
-    query = native_query(command, env=_match_resident_reserve(env, inventory),
-                         capture_output=True, text=True, resident=False)
+    try:
+        query = native_query(command, env=_match_resident_reserve(env, inventory),
+                             capture_output=True, text=True, resident=False)
+    except RuntimeError as error:
+        if not str(error).startswith('NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated'):
+            raise
+        if raise_refusal:
+            from .process_control import ProfileBudgetExpired
+
+            raise ProfileBudgetExpired('EXECUTION_GRAPH_PLAN_QUERY_TIMEOUT') from error
+        return None
     if raise_refusal:
         from .process_control import check_graph_admission
 
