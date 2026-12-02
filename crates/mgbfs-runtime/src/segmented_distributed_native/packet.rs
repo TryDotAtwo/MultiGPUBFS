@@ -979,12 +979,12 @@ type DenseRankPrefilterFn = unsafe extern "C" fn(
     u32,
     *mut c_void,
 ) -> i32;
-type DenseRankPrefilterScratchFn = unsafe extern "C" fn(u32, u32, *mut usize) -> i32;
+type PrefilterScratchFn = unsafe extern "C" fn(u32, u32, *mut usize) -> i32;
 
 #[derive(Clone, Copy)]
 struct DenseRankPrefilter {
     route: DenseRankPrefilterFn,
-    scratch: DenseRankPrefilterScratchFn,
+    scratch: PrefilterScratchFn,
     action: DenseRankAction,
     adaptive: bool,
     link_override_ns_per_kib: Option<u64>,
@@ -1059,6 +1059,7 @@ pub(super) struct PacketConfig {
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
+    wide_sender_filter_scratch: Option<PrefilterScratchFn>,
     pub(super) codec: Option<PacketCodec>,
 }
 
@@ -1073,6 +1074,34 @@ pub(crate) fn compact_route_kernel() -> Result<CompactRouteFn> {
         return Err("SEGMENT_PACKET_COMPACT_ROUTE_ABI_UNAVAILABLE".into());
     }
     Ok(unsafe { std::mem::transmute::<*mut c_void, CompactRouteFn>(symbol) })
+}
+
+pub(super) fn wide_sender_filter_kernels() -> Result<(CompactRouteFn, PrefilterScratchFn)> {
+    let (route, scratch) = unsafe {
+        (
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_compact_wide_sender_filter_v1\0"
+                    .as_ptr()
+                    .cast(),
+            ),
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_compact_wide_sender_filter_scratch_v1\0"
+                    .as_ptr()
+                    .cast(),
+            ),
+        )
+    };
+    if route.is_null() || scratch.is_null() {
+        return Err("SEGMENT_WIDE_SENDER_FILTER_ABI_UNAVAILABLE".into());
+    }
+    Ok(unsafe {
+        (
+            std::mem::transmute::<*mut c_void, CompactRouteFn>(route),
+            std::mem::transmute::<*mut c_void, PrefilterScratchFn>(scratch),
+        )
+    })
 }
 
 impl PacketConfig {
@@ -1100,6 +1129,7 @@ impl PacketConfig {
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
+            wide_sender_filter_scratch: None,
             codec: None,
         }
     }
@@ -1253,7 +1283,7 @@ impl PacketConfig {
                         std::mem::transmute::<*mut c_void, DenseRankPrefilterFn>(route)
                     },
                     scratch: unsafe {
-                        std::mem::transmute::<*mut c_void, DenseRankPrefilterScratchFn>(scratch)
+                        std::mem::transmute::<*mut c_void, PrefilterScratchFn>(scratch)
                     },
                     action,
                     adaptive,
@@ -1268,6 +1298,30 @@ impl PacketConfig {
         self.rank_prefilter.is_some()
     }
 
+    pub(super) fn configure_wide_sender_filter(
+        config: Option<Self>,
+        eligible: bool,
+    ) -> Result<Option<Self>> {
+        match std::env::var("MGBFS_SEGMENT_WIDE_SENDER_FILTER").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(config),
+            Ok("1") => {}
+            _ => return Err("SEGMENT_WIDE_SENDER_FILTER_OPTION".into()),
+        }
+        let mut config = config
+            .filter(|config| {
+                eligible && config.endpoint.is_some() && config.compact_route.is_some()
+            })
+            .ok_or("SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL")?;
+        let (route, scratch) = wide_sender_filter_kernels()?;
+        config.compact_route = Some(route);
+        config.wide_sender_filter_scratch = Some(scratch);
+        Ok(Some(config))
+    }
+
+    pub(super) fn wide_sender_filter_enabled(self) -> bool {
+        self.wide_sender_filter_scratch.is_some()
+    }
+
     pub(super) fn rank_prefilter_policy(self) -> (&'static str, Option<u64>) {
         match self.rank_prefilter {
             None => ("off", None),
@@ -1276,17 +1330,21 @@ impl PacketConfig {
         }
     }
 
-    pub(super) fn rank_prefilter_scratch_bytes(
+    pub(super) fn prefilter_scratch_bytes(
         self,
         children: u32,
         buckets: u32,
     ) -> Result<Option<usize>> {
-        let Some(prefilter) = self.rank_prefilter else {
+        let Some(scratch) = self
+            .rank_prefilter
+            .map(|prefilter| prefilter.scratch)
+            .or(self.wide_sender_filter_scratch)
+        else {
             return Ok(None);
         };
         let mut bytes = 0usize;
         crate::generic_native::checked!(rank_prefilter_scratch_bytes, unsafe {
-            (prefilter.scratch)(children, buckets, &mut bytes)
+            scratch(children, buckets, &mut bytes)
         })?;
         Ok(Some(bytes))
     }
@@ -1468,6 +1526,7 @@ impl PacketConfig {
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
+            wide_sender_filter_scratch: None,
             codec,
         }))
     }
@@ -1970,6 +2029,7 @@ pub(super) struct PacketRuntime {
     split_destination_windows: u64,
     rank_route_candidates: u64,
     rank_prefilter_removed: u64,
+    wide_sender_filter_removed: u64,
     auto_rank_prefilter: Option<AutoRankPrefilter>,
     source_scratch: PacketSourceScratch,
     route_metadata: Option<PinnedStatus>,
@@ -2169,6 +2229,7 @@ impl PacketRuntime {
             split_destination_windows: 0,
             rank_route_candidates: 0,
             rank_prefilter_removed: 0,
+            wide_sender_filter_removed: 0,
             auto_rank_prefilter: config
                 .rank_prefilter
                 .filter(|prefilter| prefilter.adaptive)
@@ -2408,6 +2469,8 @@ impl PacketRuntime {
             "rank_prefilter_auto": rank_prefilter_auto,
             "rank_route_candidates": self.rank_route_candidates,
             "rank_prefilter_removed_remote_rows": self.rank_prefilter_removed,
+            "wide_sender_filter_enabled": self.config.wide_sender_filter_enabled(),
+            "wide_sender_filter_removed_remote_rows": self.wide_sender_filter_removed,
             "destination_local_rank_bytes": self.config.rank_id_bytes(),
             "destination_rank_logical_owner": match self.config.codec {
                 Some(PacketCodec::RankLocal { owner, .. }) => Some(owner),
@@ -3654,6 +3717,7 @@ impl SegmentedDistributedBfs {
             self.base.generators
         };
         let auto = transport.auto_rank_prefilter.is_some();
+        let wide_sender_filter = transport.config.wide_sender_filter_enabled();
         let fixed_filter = transport.config.rank_prefilter_enabled() && !auto;
         let auto_filter = transport
             .auto_rank_prefilter
@@ -3772,7 +3836,7 @@ impl SegmentedDistributedBfs {
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
-                let (regeneration_error, removed) = if filtered {
+                let (regeneration_error, removed) = if filtered || wide_sender_filter {
                     (0, errors[1])
                 } else {
                     (errors[1], 0)
@@ -3816,6 +3880,12 @@ impl SegmentedDistributedBfs {
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                     transport.rank_prefilter_removed = transport
                         .rank_prefilter_removed
+                        .checked_add(u64::from(removed))
+                        .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                }
+                if wide_sender_filter {
+                    transport.wide_sender_filter_removed = transport
+                        .wide_sender_filter_removed
                         .checked_add(u64::from(removed))
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                 }

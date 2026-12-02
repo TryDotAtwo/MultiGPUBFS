@@ -1516,6 +1516,9 @@ pub(crate) fn pack4_capability() -> bool {
 pub(crate) fn nearest_abi_ready() -> bool {
     NearestFns::load().is_some()
 }
+pub(crate) fn wide_sender_filter_abi_ready() -> bool {
+    packet::wide_sender_filter_kernels().is_ok()
+}
 pub(crate) fn bidirectional_nearest_abi_ready() -> bool {
     nearest::bidirectional_abi_ready()
 }
@@ -2809,6 +2812,19 @@ impl SegmentedDistributedBfs {
                 rank_packet.or(packet_config),
                 route_provenance,
             )?;
+            let generation_transfer_rows = packet::generation_transfer_cap();
+            packet_config = PacketConfig::configure_wide_sender_filter(
+                packet_config,
+                !route_provenance
+                    && !bitmap_mode
+                    && p.world > 1
+                    && p.state_bytes == 8
+                    && generation_transfer_rows == 0
+                    && matches!(
+                        &g.action,
+                        mgbfs_core::graph_definition::GraphAction::Permutation { .. }
+                    ),
+            )?;
             if !local_rank && !mixed_rank_action {
                 dense_pull = product_program
                     .as_ref()
@@ -2879,7 +2895,9 @@ impl SegmentedDistributedBfs {
                     .and_then(PacketConfig::direct_rank_action)
                     .into();
             }
-            let generation_transfer_rows = packet::generation_transfer_cap();
+            descriptor["wide_sender_filter"] = packet_config
+                .is_some_and(PacketConfig::wide_sender_filter_enabled)
+                .into();
             let generation_parent_format = packet_config
                 .filter(|_| p.world > 1 && !route_provenance && generation_transfer_rows != 0)
                 .and_then(|config| {
@@ -3775,7 +3793,7 @@ impl SegmentedDistributedBfs {
                     let bytes = if let Some(spec) = &loop_free {
                         spec.scratch_bytes(children, buckets)?
                     } else if let Some(bytes) = packet_config
-                        .map(|config| config.rank_prefilter_scratch_bytes(children, buckets))
+                        .map(|config| config.prefilter_scratch_bytes(children, buckets))
                         .transpose()?
                         .flatten()
                     {

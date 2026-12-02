@@ -221,11 +221,41 @@ __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint
   }
  }
 }
-template<class T,bool Bitmap,bool Packed,bool Immutable,bool Compact,bool Interval=false,bool Sparse=false,bool SkipLoops=Sparse,class Action>
+// Each slot is installed once. A different state sharing a slot, even with
+// the same routing hash, passes through to the exact owner.
+__global__ void prefilter_wide_remote_states(ActionT<int64_t> action, uint32_t rows,
+ uint32_t source, uint32_t shards, uint32_t buckets, uint32_t cache_mask,
+ uint32_t* cache, uint32_t* keys, const uint64_t* hashes, uint32_t* status) {
+ if (status[0]) return;
+ uint32_t removed = 0;
+ for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+      row += blockDim.x * gridDim.x) {
+  if (keys[row] / shards == source) continue;
+  const uint64_t hash = hashes[row];
+  const uint32_t first = atomicCAS(cache + (mix64(hash) & cache_mask), UINT32_MAX, row);
+  // Equal hashes imply the same destination and shard. The slot winner always
+  // survives and its immutable action origin identifies the exact row.
+  if (first == UINT32_MAX || hashes[first] != hash) continue;
+  uint32_t element = 0;
+  while (element < action.elements && action.value(row, element) == action.value(first, element))
+   ++element;
+  if (element == action.elements) {
+   keys[row] = buckets;
+   ++removed;
+  }
+ }
+ using Reduce = cub::BlockReduce<uint32_t, 256>;
+ __shared__ Reduce::TempStorage shared;
+ const uint32_t block_removed = Reduce(shared).Sum(removed);
+ if (threadIdx.x == 0 && block_removed) atomicAdd(status + 1, block_removed);
+}
+
+template<class T,bool Bitmap,bool Packed,bool Immutable,bool Compact,bool Interval=false,bool Sparse=false,bool SkipLoops=Sparse,bool FilterWide=false,class Action>
 int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
  uint64_t begin,const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,
  uint32_t* counts,uint32_t* error,void* states,void* scratch,const BatchWorkspace& w,cudaStream_t stream,uint32_t layout_page,uint64_t layout_boundary,const uint64_t* xor_masks=nullptr,const uint32_t* edge_to_generator=nullptr,uint32_t moves=0){
+ static_assert(!FilterWide || (!Bitmap && !Packed && Compact && !Sparse && !SkipLoops));
  uint32_t n=action.count*(Sparse?moves:action.generators),buckets=world*shards;
  cudaError_t rc=cudaMemsetAsync(counts,0,size_t(buckets)*4,stream);if(rc!=cudaSuccess)return int(rc);
  if(!n)return int(cudaSuccess);
@@ -254,15 +284,28 @@ int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  }
  prepare<Action,Bitmap,Immutable,Interval,Sparse,SkipLoops><<<blocks,256,0,stream>>>(action,domain,word_shard,seed,bits,world,shards,map,cuts,ki,oi,ids,error,layout_page,layout_boundary,parent_ranks,xor_masks,active,n);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
+ if constexpr (FilterWide) {
+  if (n >= 2) {
+   // Radix owns keys_out only after this kernel. The cache uses at most one
+   // entry per route row, bounded independently by 64K entries.
+   const uint32_t usable = std::min(n, 1u << 16);
+   const uint32_t slots = 1u << (bits_needed(usable + 1) - 1);
+   rc = cudaMemsetAsync(ko, 0xff, size_t(slots) * sizeof(*ko), stream);
+   if (rc != cudaSuccess) return int(rc);
+   prefilter_wide_remote_states<<<blocks, 256, 0, stream>>>(
+    action, n, source, shards, buckets, slots - 1, ko, ki, ids, error);
+   if ((rc = cudaGetLastError()) != cudaSuccess) return int(rc);
+  }
+ }
  size_t temp_bytes=w.temp_bytes;
- rc=cub::DeviceRadixSort::SortPairs(base+w.temp,temp_bytes,ki,ko,oi,oo,int(n),0,bits_needed(buckets+uint32_t(SkipLoops)),stream);
+ rc=cub::DeviceRadixSort::SortPairs(base+w.temp,temp_bytes,ki,ko,oi,oo,int(n),0,bits_needed(buckets+uint32_t(SkipLoops || FilterWide)),stream);
  if(rc!=cudaSuccess)return int(rc);
  mark_bounds<<<blocks,256,0,stream>>>(ko,n,buckets,first,last,error);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  uint32_t qblocks=(buckets+255)/256;if(qblocks>65535)qblocks=65535;
  finish_counts<<<qblocks,256,0,stream>>>(first,last,buckets,capacity,counts,error);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
- scatter_exact<T,Packed,Compact,Sparse,SkipLoops><<<blocks,256,0,stream>>>(action,source,shards,capacity,begin,ko,oo,ids,first,last,n,queues,static_cast<T*>(states),error,active,buckets);
+ scatter_exact<T,Packed,Compact,Sparse,SkipLoops || FilterWide><<<blocks,256,0,stream>>>(action,source,shards,capacity,begin,ko,oo,ids,first,last,n,queues,static_cast<T*>(states),error,active,buckets);
  return int(cudaGetLastError());
 }
 }
@@ -315,7 +358,7 @@ extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t 
  ActionT<int64_t> action{0,elements,elements,1,generators,count,stride,static_cast<const int64_t*>(parents),permutations,nullptr,nullptr};
  return launch_loop_free<int64_t,false>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
 }
-template<bool Immutable,bool Compact=false>
+template<bool Immutable,bool Compact=false,bool FilterWide=false>
 static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,BitmapDeviceDomain domain,
  uint32_t state_bytes,uint32_t kind,uint32_t elements,uint32_t n,uint32_t m,uint32_t generators,
  const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,const int64_t* matrices,
@@ -334,7 +377,7 @@ static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,
   (kind==1&&(!matrices||!moduli||uint64_t(n)*m!=elements))||
   (bitmap&&(kind!=0||domain.elements!=elements||!domain.symbols||!domain.counts||!domain.total))||
   uint64_t(world)*shards>SIZE_MAX/sizeof(GenericRouteRecord)/capacity)return int(cudaErrorInvalidValue);
- uint32_t children=count*generators;BatchWorkspace w{};cudaError_t rc=layout(children,world*shards,&w);
+ uint32_t children=count*generators;BatchWorkspace w{};cudaError_t rc=layout(children,world*shards,&w,false,FilterWide);
  if(rc!=cudaSuccess)return int(rc);
  if(children&&(!scratch||uintptr_t(scratch)%kAlignment||scratch_bytes<w.total))return int(cudaErrorInvalidValue);
  cudaStream_t st=static_cast<cudaStream_t>(opaque_stream);
@@ -349,7 +392,7 @@ static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,
  }
  ActionT<int64_t> a{kind,elements,n,m,generators,count,stride,static_cast<const int64_t*>(parents),permutations,matrices,moduli};
  if(bitmap)return launch<int64_t,true,false,Immutable,Compact>(a,domain,word_shard,seed,bits,world,source,shards,capacity,begin,map,cuts,queues,counts,error,states,scratch,w,st,layout_page,layout_boundary,xor_masks);
- return launch<int64_t,false,false,Immutable,Compact>(a,domain,word_shard,seed,bits,world,source,shards,capacity,begin,map,cuts,queues,counts,error,states,scratch,w,st,layout_page,layout_boundary,xor_masks);
+ return launch<int64_t,false,false,Immutable,Compact,false,false,false,FilterWide>(a,domain,word_shard,seed,bits,world,source,shards,capacity,begin,map,cuts,queues,counts,error,states,scratch,w,st,layout_page,layout_boundary,xor_masks);
 }
 extern "C" int mgbfs_segmented_batch_route(uint32_t bitmap,uint32_t word_shard,BitmapDeviceDomain domain,
  uint32_t state_bytes,uint32_t kind,uint32_t elements,uint32_t n,uint32_t m,uint32_t generators,
@@ -378,6 +421,34 @@ extern "C" int mgbfs_segmented_compact_route_v1(uint32_t bitmap,uint32_t word_sh
  return mgbfs_segmented_batch_route_impl<true,true>(bitmap,word_shard,domain,state_bytes,kind,elements,n,m,generators,
   parents,count,stride,permutations,matrices,moduli,seed,bits,world,source,shards,capacity,begin,map,cuts,queues,
   counts,error,states,scratch,scratch_bytes,opaque_stream,layout_page,layout_boundary);
+}
+
+// Same shape as the ordinary compact route, with two zero-initialized status
+// words supplied by the caller. status[1] returns omitted remote rows.
+extern "C" int mgbfs_segmented_compact_wide_sender_filter_v1(
+ uint32_t bitmap, uint32_t word_shard, BitmapDeviceDomain domain, uint32_t state_bytes, uint32_t kind,
+ uint32_t elements, uint32_t n, uint32_t m, uint32_t generators, const void* parents, uint32_t count,
+ uint64_t stride, const uint32_t* permutations, const int64_t* matrices, const uint32_t* moduli,
+ uint64_t seed, uint32_t bits, uint32_t world, uint32_t source, uint32_t shards, uint32_t capacity,
+ uint64_t begin, const uint32_t* map, const uint64_t* cuts, GenericRouteRecord* queues, uint32_t* counts,
+ uint32_t* status, void* states, void* scratch, size_t scratch_bytes, void* stream,
+ uint32_t layout_page, uint64_t layout_boundary, uint32_t max_output_rows) {
+ if (bitmap || word_shard || state_bytes != sizeof(int64_t) || kind || world < 2 ||
+     layout_page || layout_boundary || uint64_t(count) * generators > max_output_rows)
+  return int(cudaErrorInvalidValue);
+ return mgbfs_segmented_batch_route_impl<true, true, true>(bitmap, word_shard, domain, state_bytes,
+  kind, elements, n, m, generators, parents, count, stride, permutations, matrices, moduli, seed,
+  bits, world, source, shards, capacity, begin, map, cuts, queues, counts, status, states, scratch,
+  scratch_bytes, stream, layout_page, layout_boundary);
+}
+
+extern "C" int mgbfs_segmented_compact_wide_sender_filter_scratch_v1(
+ uint32_t children, uint32_t buckets, size_t* bytes) {
+ if (!bytes) return int(cudaErrorInvalidValue);
+ BatchWorkspace workspace{};
+ const auto status = layout(children, buckets, &workspace, false, true);
+ if (status == cudaSuccess) *bytes = workspace.total;
+ return int(status);
 }
 
 extern "C" int mgbfs_segmented_compact_route_xor_v1(uint32_t bitmap,uint32_t word_shard,BitmapDeviceDomain domain,

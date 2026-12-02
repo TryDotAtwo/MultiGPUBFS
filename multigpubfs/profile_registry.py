@@ -880,6 +880,7 @@ def _require_replayable_worker_plan(report, ranks, *, graph=None):
                 or rank.get("exact_cold_history") is not None
                 or rank.get("candidate_route") == "permutation-self-loop"
                 or (isinstance(packet, dict) and packet.get("rank_prefilter_enabled") is True)
+                or (isinstance(packet, dict) and packet.get("wide_sender_filter_enabled") is True)
                 or "generation_delegated_parents_received" in rank
                 or rank.get("traversal_input_generators") != rank.get("traversal_active_generators")
                 or dense is None and (rank.get("bitmap_owner_layout") not in (None, "cyclic")

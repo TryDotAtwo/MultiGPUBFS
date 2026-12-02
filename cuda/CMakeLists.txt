@@ -313,6 +313,13 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+ add_executable(mgbfs-segmented-batch-route-test ../tests/segmented_batch_route_gpu.cu)
+ target_include_directories(mgbfs-segmented-batch-route-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+ target_compile_features(mgbfs-segmented-batch-route-test PRIVATE cxx_std_17 cuda_std_17)
+ target_link_libraries(mgbfs-segmented-batch-route-test PRIVATE mgbfs_cuda)
+ add_test(NAME segmented-wide-sender-filter COMMAND mgbfs-segmented-batch-route-test --wide-collision-only)
+ set_tests_properties(segmented-wide-sender-filter PROPERTIES SKIP_RETURN_CODE 77)
+
  add_executable(mgbfs-segmented-bitmap-boundary-test ../tests/segmented_bitmap_boundary_gpu.cu)
  target_include_directories(mgbfs-segmented-bitmap-boundary-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
  target_compile_features(mgbfs-segmented-bitmap-boundary-test PRIVATE cxx_std_17 cuda_std_17)
