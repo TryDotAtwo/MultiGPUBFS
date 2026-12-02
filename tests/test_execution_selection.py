@@ -153,6 +153,71 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
         assert evidence["status"] == "INCONCLUSIVE"
 
 
+@pytest.mark.parametrize("capacity,stop,placement,screening,recover", [
+    ("hash_lookup_series_limit", "PROFILE_LAYER_LIMIT", True, False, True),
+    ("segment_budget", "TIME_LIMIT", True, False, True),
+    ("hash_lookup_series_limit", "TIME_LIMIT", True, True, True),
+    ("hash_lookup_series_limit", "SAME_DEPTH", True, False, False),
+    ("hash_lookup_series_limit", "RESOURCE_10", True, False, False),
+    ("hash_lookup_series_limit", "PROFILE_LAYER_LIMIT", False, False, False),
+    (None, "TIME_LIMIT", True, False, False),
+])
+def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop, placement, screening, recover):
+    mapped = "hash_index_hybrid"
+    cap = 32 if screening else 15
+    target_depth = cap if stop == "PROFILE_LAYER_LIMIT" else cap - 1
+    failed_depth = target_depth if stop == "SAME_DEPTH" else cap - 2
+    geometry = dict(world=1, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
+    rank = dict(admitted_batch=384, hash_snapshot_mapped_host_installations=int(placement),
+                hash_snapshot_mapped_peak_bytes=(32 << 20) if placement else 0)
+
+    def launch(candidate, _output, depth, _deadline):
+        if depth != cap or candidate not in {"resident", mapped}:
+            raise ProfileBudgetExpired("pilot deadline")
+        if candidate == "resident":
+            report = _prefix_report(failed_depth, 1.0)
+            if capacity is None:
+                return dict(report, reason="TIME_LIMIT")
+            return dict(report, reason="RESOURCE_10", segment_memory_by_rank=[
+                {"resource_detail": {"reason": capacity}},
+            ])
+        report = _prefix_report(target_depth, 3.0)
+        receipt = dict(rank, resource_detail={"reason": "segment_budget"}) if stop == "RESOURCE_10" else rank
+        return dict(report, reason="TIME_LIMIT" if stop == "SAME_DEPTH" else stop,
+                    rank_plans=[geometry], segment_memory_by_rank=[receipt])
+
+    candidates = ("resident", mapped, "dense", "other") if screening else ("resident", mapped)
+    selected, evidence = choose_execution(
+        _binary_graph(40), candidates, "maxmemory", monotonic() + (15 if screening else 3),
+        launch, pilot_depth=42 if screening else cap,
+    )
+    assert selected == (mapped if recover else "resident")
+    if not recover:
+        assert "capacity_recovery" not in evidence
+        return
+    assert evidence["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+    assert evidence["speed_status"] == "UNVERIFIED"
+    if screening:
+        assert evidence["screening"]["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+        assert evidence["final_round"]["status"] == "INCONCLUSIVE"
+    assert evidence["selected_rank_geometry"] == [geometry]
+    assert evidence["selected_admitted_batches"] == [384]
+    refusal = "HASH_SERIES_LIMIT" if capacity == "hash_lookup_series_limit" else "SEGMENT_MEMORY_BUDGET"
+    assert evidence["capacity_recovery"] == {
+        "failed_candidate": "resident", "reason": refusal, "failed_depth": failed_depth, "candidate": mapped,
+        "layer_sizes": _layers(target_depth), "complete": False,
+    }
+    attempt = next(row for row in evidence["attempts"] if row["candidate"] == mapped)
+    assert attempt["mapped_hash_index_installations_by_rank"] == [1]
+    assert attempt["mapped_hash_index_peak_bytes_by_rank"] == [32 << 20]
+    production = launch(mapped, None, cap, None)
+    assert not confirms_execution(evidence, production)  # Coverage does not certify speed.
+    assert evidence["production_mapped_hash_index_installations_by_rank"] == [1]
+    production["layer_sizes"][-1] += 1
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(evidence, production)
+
+
 @pytest.mark.parametrize("seconds,active,transport,winner", [
     (1.0, 9, None, True), (3.0, 9, None, False), (1.0, 20, None, False),
     (1.0, 9, "compact", True), (1.0, 9, "exact", False), (1.0, 20, "compact", False),

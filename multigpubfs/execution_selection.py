@@ -1259,7 +1259,7 @@ def confirms_execution(selection, report):
     recovery = selection.get("capacity_recovery")
     if recovery is not None and selection["selected"] == recovery["candidate"]:
         _check_prefix(actual, complete, tuple(recovery["layer_sizes"]), recovery["complete"])
-        earlier, earlier_complete = _screening_reference(selection["screening"])
+        earlier, earlier_complete = _screening_reference(selection.get("screening", {}))
         if earlier:
             _check_prefix(actual, complete, earlier, earlier_complete)
     if selection.get("selected") == "hash_dedup_alternate":
@@ -1338,6 +1338,13 @@ def confirms_execution(selection, report):
         selection["production_dense_color_confirmed"] = layout is not None and (
             expected_color_layout is None or layout == expected_color_layout
         )
+    mapped_index = selected in {"hash_index_mapped", "hash_index_hybrid"}
+    mapped = None
+    if mapped_index:
+        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
+        installations, peaks = mapped if mapped is not None else (None, None)
+        selection["production_mapped_hash_index_installations_by_rank"] = installations
+        selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
     expected = tuple(selection.get("matched_layer_sizes", ()))
     dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
     if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
@@ -1415,13 +1422,8 @@ def confirms_execution(selection, report):
         selection["production_adaptation_confirmed"] = confirmed
         if not confirmed:
             return False
-    if selected in {"hash_index_mapped", "hash_index_hybrid"}:
-        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
-        installations, peaks = mapped if mapped is not None else (None, None)
-        selection["production_mapped_hash_index_installations_by_rank"] = installations
-        selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
-        if mapped is None:
-            return False
+    if mapped_index and mapped is None:
+        return False
     if selected in _DENSE_PULL_CONTROLS:
         counts = _dense_pull_layers_by_rank(report, selected)
         selection["production_pull_layers_by_rank"] = counts
@@ -1794,9 +1796,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["capacity_stop"] = "EXACT_HISTORY_DISK_LIMIT"
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
-            if report.get("status") == "INCOMPLETE" and reason in _TIME_REASONS:
-                # A validated prefix can prove coverage even without timing.
-                # A timeout peak may include work beyond this checkpoint.
+            capped = reason in _PREFIX_REASONS and len(sizes) == depth + 1
+            if report.get("status") == "INCOMPLETE" and (capped or reason in _TIME_REASONS):
+                # A committed prefix can prove coverage even without comparable timing.
                 attempt["checkpoint_layer_sizes"] = list(sizes)
             geometry = _rank_geometry(report)
             if geometry is not None:
@@ -1818,7 +1820,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 commit = _seconds(committed[-1] - committed[0])
                 if commit is not None:
                     stamps[candidate] = committed
-            capped = reason in _PREFIX_REASONS and len(sizes) == depth + 1
             timed = reason in _TIME_REASONS and commit is not None and preset == "balanced"
             if not complete and (report.get("status") != "INCOMPLETE" or not (capped or timed)):
                 continue
@@ -1921,6 +1922,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 cold_history_layer_sizes=cold["cold_history_layer_sizes"],
                                 selected_cold_history_by_rank=cold["cold_history_by_rank"])
                 return finish(COLD_HISTORY_ARM)
+            if baseline_stop is not None and baseline_stop.get("capacity_stop") in {
+                "HASH_SERIES_LIMIT", "SEGMENT_MEMORY_BUDGET",
+            }:
+                # Retain the recipe only when a live exact checkpoint goes
+                # beyond the refused arm. Timing and physical peak remain unranked.
+                alternatives = [row for row in evidence["attempts"] if row["candidate"] in runnable
+                                and row["candidate"] not in {COLD_HISTORY_ARM, "hash_generation_adaptive",
+                                                             "ranked_dense_adaptive", *_DENSE_PULL_CONTROLS}]
+                recovery = _recover_capacity(baseline_stop, alternatives, preferred=fallback)
+                if recovery is not None:
+                    alternative, coverage = recovery
+                    evidence.update(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                                    unmeasured_baseline=unmeasured, capacity_recovery=coverage)
+                    _bind_selected_pilot(evidence, alternative)
+                    return finish(coverage["candidate"])
         if baseline_refusal:
             evidence["baseline_refusal"] = baseline_refusal
             admitted_runnable = runnable - _ADAPTATION_REQUIRES_CONTROL
@@ -2073,10 +2089,7 @@ def _screening_reference(screening):
     return tuple(screening.get("matched_layer_sizes", ())), screening.get("scope") == "FULL_BFS"
 
 
-def _recover_screening_capacity(winner, screening, final):
-    failed = next((row for row in final["attempts"] if row["candidate"] == winner), None)
-    if failed is None:
-        return None
+def _recover_capacity(failed, alternatives, *, preferred):
     refusal = failed.get("capacity_stop")
     if refusal is None and failed.get("admission") in EXECUTION_MEMORY_REFUSALS:
         refusal = failed["admission"]
@@ -2084,7 +2097,7 @@ def _recover_screening_capacity(winner, screening, final):
         return None
     failed_depth = failed.get("last_depth", -1)
     viable = []
-    for row in final["attempts"]:
+    for row in alternatives:
         if (row is failed or row["candidate"] in _ADAPTATION_REQUIRES_CONTROL
                 or row.get("capacity_stop") or row.get("comparison_excluded")
                 or row.get("admission") in EXECUTION_MEMORY_REFUSALS):
@@ -2092,15 +2105,24 @@ def _recover_screening_capacity(winner, screening, final):
         complete = row.get("scope") == "FULL_BFS"
         layers = row.get("layer_sizes") or row.get("checkpoint_layer_sizes")
         if layers and (len(layers) - 1 > failed_depth or complete and len(layers) - 1 == failed_depth):
-            viable.append((complete, len(layers), row["candidate"] == final["selected"], row, layers))
+            viable.append((complete, len(layers), row["candidate"] == preferred, row, layers))
     if not viable:
         return None
     complete, _, _, alternative, layers = max(viable, key=lambda entry: entry[:3])
+    return alternative, {"failed_candidate": failed["candidate"], "reason": refusal, "failed_depth": failed_depth,
+                         "candidate": alternative["candidate"], "layer_sizes": layers, "complete": complete}
+
+
+def _recover_screening_capacity(winner, screening, final):
+    failed = next((row for row in final["attempts"] if row["candidate"] == winner), None)
+    recovery = None if failed is None else _recover_capacity(failed, final["attempts"], preferred=final["selected"])
+    if recovery is None:
+        return None
+    _, coverage = recovery
     earlier, earlier_complete = _screening_reference(screening)
     if earlier:
-        _check_prefix(tuple(layers), complete, earlier, earlier_complete)
-    return alternative, {"failed_candidate": winner, "reason": refusal, "failed_depth": failed_depth,
-                         "candidate": alternative["candidate"], "layer_sizes": layers, "complete": complete}
+        _check_prefix(tuple(coverage["layer_sizes"]), coverage["complete"], earlier, earlier_complete)
+    return recovery
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
