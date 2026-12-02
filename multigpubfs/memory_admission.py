@@ -19,6 +19,7 @@ BITMAP_OWNER_LAYOUT_ENV = (
 )
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
+BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
 LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
@@ -299,14 +300,15 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
             or not all(0 <= value <= 255 for value in graph.start)):
         return None
     wide = graph.state_elements > 24
-    if wide and capabilities.get("bitmap_dense_xor_wide_states_v1") is not True:
-        return None
     orbit = graph.xor_orbit()
     mixed = orbit is None
+    wide_abi = BITMAP_MIXED_WIDE_ABI if mixed else "bitmap_dense_xor_wide_states_v1"
+    if wide and capabilities.get(wide_abi) is not True:
+        return None
     if mixed:
         from .permutation_coordinates import PermutationCoordinates
 
-        if wide or capabilities.get("bitmap_dense_mixed_rank_v1") is not True:
+        if capabilities.get("bitmap_dense_mixed_rank_v1") is not True:
             return None
         coordinates = PermutationCoordinates.compile(graph)
         if coordinates.domain != domain or coordinates.rank_transition_words() is None:

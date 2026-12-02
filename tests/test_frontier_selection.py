@@ -715,6 +715,49 @@ def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
     assert "ranked_dense_xor_pull" not in arms(sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "0"})
 
 
+def test_wide_mixed_rank_offers_live_candidates_only_with_matching_abi():
+    cycles = 15
+    start = [1, 0, 0] * cycles + [0, 1]
+    identity = list(range(len(start)))
+    moves = []
+    for left in range(0, 3 * cycles, 3):
+        a, b, c = identity[left:left + 3]
+        for cycle in ([b, c, a], [c, a, b]):
+            move = identity.copy()
+            move[left:left + 3] = cycle
+            moves.append(move)
+    moves.append(identity[:-2] + identity[-2:][::-1])
+    graph = GraphDefinition.permutation(moves, start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", "bitmap_dense_mixed_pull_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_local_direct_rank_v1",
+        "bitmap_dense_xor_wide_states_v1",
+    ), True)
+    inventory = lambda: [{"free_bytes": 1 << 30}] * 2
+    candidate, (domain, _) = automatic_dense(graph, capabilities, {}, {}, inventory)
+    assert domain == 2 * 3 ** cycles
+
+    def compile_arms(caps, world):
+        return ranked_dense_arms(
+            graph, candidate, domain, caps, {}, world=world, compact_allowed=world > 1, save_all_states=False,
+        )
+
+    assert set(compile_arms(capabilities, 2)) == {"ranked_dense"}
+    assert set(compile_arms(capabilities, 1)) == {"ranked_dense"}
+    capabilities.pop("bitmap_dense_xor_wide_states_v1")
+    capabilities["bitmap_dense_mixed_wide_states_v1"] = True
+    arms = compile_arms(capabilities, 2)
+    for name in ("ranked_dense_product", "ranked_dense_mixed_pull"):
+        assert arms[name].domain == domain
+        options, env = arms[name].memory.compile_launch({})
+        assert options["bitmap_pack4"] is False and options["bitmap_owner_layout"] == "cyclic"
+        assert options["transport"] == "compact" and env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+    singleton = compile_arms(capabilities, 1)["ranked_dense_local_rank"]
+    assert singleton.domain == domain and singleton.memory.workers.local_direct_rank == "1"
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)

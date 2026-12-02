@@ -220,8 +220,11 @@ def test_registry_exports_full_hash_history_with_explicit_rank_geometry(tmp_path
         export()
 
 
-@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed"])
+@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed", "mixed-wide"])
 def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monkeypatch, mode):
+    wide = mode == "mixed-wide"
+    if wide:
+        mode = "mixed"
     adjacent, mixed = mode == "adjacent", mode == "mixed"
     if mixed:
         width, block_size = 21, 3
@@ -239,6 +242,12 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
                 for shift, local in enumerate((1, 2, 2, 1)):
                     following[depth + shift] += count * local
             sizes = following
+        if wide:
+            extension = list(range(width, 48))
+            start.extend(extension)
+            final.extend(extension)
+            for move in generators:
+                move.extend(extension)
         graph = GraphDefinition.permutation(generators, start)
         layers = [[graph.successor(final, label) for label in range(len(generators))], [final]]
         assert sum(sizes) == 6 ** 7 > 32768
@@ -304,6 +313,8 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
     if mixed:
         capabilities.update(bitmap_dense_product_rank_v1=True, bitmap_dense_mixed_rank_v1=True,
                             permutation_bitmap_position_orbits_v1=True)
+        if wide:
+            capabilities["bitmap_dense_mixed_wide_states_v1"] = True
     else:
         capabilities.update(bitmap_pack4_experimental_v1=True, bitmap_dense_rank_interval_v1=True)
     recipe, receipt = select_registry_recipe(
@@ -324,6 +335,7 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
     assert settings[0]["MGBFS_DENSE_PRODUCT_RANK"] == str(int(mixed))
     if mixed:
         assert recipe.evidence["dense_product"]["logical_owners"] == [1, 0]
+        assert settings[0]["MGBFS_DENSE_XOR_PULL"] == "0"
     assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "MATCHED"
     report["segment_memory_by_rank"][-1]["frontier_tile_index"]["capacity_tiles"] = 0
     assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "CHANGED"

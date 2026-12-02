@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .memory_admission import LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available
+from .memory_admission import BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
 
@@ -189,6 +189,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         if (graph is None or any(capabilities.get(key) is not True for key in (
                 "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
                 "permutation_bitmap_position_orbits_v1"))
+                or graph.state_elements > 24 and capabilities.get(BITMAP_MIXED_WIDE_ABI) is not True
                 or not _dense_product_graph(graph, product)):
             return None
     if backend == "segmented24":
@@ -223,6 +224,8 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         )
     if interval is not None:
         settings["MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX"] = interval["suffix"]
+    if product is not None:
+        settings["MGBFS_DENSE_XOR_PULL"] = "0"
     if full_history:
         settings["MGBFS_SEGMENT_FULL_HISTORY"] = "1"
     if backend == "segmented24" and strategy == "batch":

@@ -284,7 +284,7 @@ def _dense_product_graph(graph, dense):
 
     # This geometry has no Pack4 and product ranks cannot select XOR storage
     # or pull. The receipt therefore identifies the underlying execution path.
-    if (not 17 <= graph.state_elements <= 24 or graph.action["kind"] != "permutation"
+    if (not 17 <= graph.state_elements <= 64 or graph.action["kind"] != "permutation"
             or graph.generator_count != dense["generators"]
             or any(not 0 <= symbol <= 255 for symbol in graph.start)):
         return False
