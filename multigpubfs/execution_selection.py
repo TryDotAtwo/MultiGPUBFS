@@ -10,12 +10,14 @@ from ._topspin import FrontierUnavailable
 from .memory_admission import (
     COLD_HISTORY_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
-    DENSE_COLOR_ARM,
-    DENSE_COLOR_CONTROL,
+    DENSE_COLOR_ARMS,
+    DENSE_COLOR_CONTROLS,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
     DENSE_GENERATION_ARMS,
+    DENSE_INTERVAL_COLOR_ARM,
+    DENSE_INTERVAL_COLOR_CONTROL,
     DENSE_INTERVAL_GENERATION_ARM,
     DENSE_MIXED_INTERVAL_ARM,
     DENSE_MIXED_INTERVAL_CONTROL,
@@ -44,7 +46,7 @@ _RANK_PREFILTER_CONTROLS = {
     CYCLIC_ADJACENT_PREFILTER_ARM: "ranked_dense",
 }
 _MATCHED_CONTROLS = (
-    (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL),
+    *DENSE_COLOR_CONTROLS.items(),
     (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL),
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
@@ -95,6 +97,11 @@ def _dense_generation_control(candidate, candidates):
 def _dense_generation_comparison_key(candidate):
     return ("dense_mixed_interval_generation_comparison" if candidate == DENSE_INTERVAL_GENERATION_ARM
             else "dense_generation_comparison")
+
+
+def _dense_color_comparison_key(candidate):
+    return ("dense_mixed_interval_color_comparison" if candidate == DENSE_INTERVAL_COLOR_ARM
+            else "dense_color_comparison")
 
 
 def _matched_controls(candidates):
@@ -258,19 +265,22 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         return base["candidate"], evidence
     comparable = [base, *compatible]
 
-    color = next((row for row in compatible if row["candidate"] == DENSE_COLOR_ARM), None)
-    if color is not None:
-        control = next((row for row in comparable if row["candidate"] == DENSE_COLOR_CONTROL), None)
+    for arm, control_arm in DENSE_COLOR_CONTROLS.items():
+        color = next((row for row in compatible if row["candidate"] == arm), None)
+        if color is None:
+            continue
+        control = next((row for row in comparable if row["candidate"] == control_arm), None)
         candidate = color["dense_color_layout"]
+        comparison_key = _dense_color_comparison_key(arm)
         if (not _matched_rank_geometry(color, control)
                 or color.get("admitted_batches") is None
                 or color["admitted_batches"] != control.get("admitted_batches")
                 or candidate["shape"] != control["dense_color_layout"]["shape"]
                 or candidate["workspace_bytes_by_rank"] != control["dense_color_layout"]["workspace_bytes_by_rank"]):
-            evidence["dense_color_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+            evidence[comparison_key] = "MATCHED_CONTROL_UNAVAILABLE"
             comparable.remove(color)
         else:
-            evidence["dense_color_comparison"] = {
+            evidence[comparison_key] = {
                 "control_bytes_by_rank": control["dense_color_layout"]["storage_bytes_by_rank"],
                 "candidate_bytes_by_rank": candidate["storage_bytes_by_rank"],
             }
@@ -1004,9 +1014,13 @@ def _mixed_interval_work_shape(attempt):
             for rank in attempt["dense_mixed_interval_shape"]]
 
 
-def _dense_color_layout(report, domain, bits):
+def _dense_color_layout(report, domain, candidate):
+    bits = 2 if candidate in DENSE_COLOR_CONTROLS else 3
+    interval = candidate in (DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL)
     local = report.get("world") == 1
-    if local:
+    if interval:
+        shape = _mixed_interval_shape(report, domain, candidate)
+    elif local:
         action = _local_direct_rank_evidence(report, domain)
         if type(domain) is not int or domain <= 0 or action is None:
             return None
@@ -1026,11 +1040,12 @@ def _dense_color_layout(report, domain, bits):
     if not shape:
         return None
     storage, workspace = [], []
+    expected_layout = "mixed-rank-interval" if interval else "cyclic"
     for rank, layout in zip(report["segment_memory_by_rank"], shape):
         rows = layout["rows"]
         expected = 8 * (max(1, (rows + 31) // 32) if bits == 2 else 3 * max(1, (rows + 63) // 64))
         scratch = rank.get("frontier_workspace_bytes")
-        if (layout["layout"] != "cyclic" or layout["prefix_layout"] != "flat"
+        if (layout["layout"] != expected_layout or layout["prefix_layout"] != "flat"
                 or rank["frontier_tile_index"].get("capacity_tiles") != 0
                 or "generation_parent_format" in rank
                 or not local and rank["packet_transport"].get("destination_rank_logical_owner") != layout["owner"]
@@ -1315,12 +1330,11 @@ def confirms_execution(selection, report):
             return False
     selected = selection.get("selected")
     expected_color_layout = None
-    if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+    if selected in DENSE_COLOR_ARMS:
         expected_color_layout = selection.get("selected_dense_color_layout")
         color_domain = (expected_color_layout["shape"][0]["domain"] if expected_color_layout
                         else selection.get("dense_color_rank_domain"))
-        bits = 2 if selected == DENSE_COLOR_ARM else 3
-        layout = _dense_color_layout(report, color_domain, bits)
+        layout = _dense_color_layout(report, color_domain, selected)
         selection["production_dense_color_confirmed"] = layout is not None and (
             expected_color_layout is None or layout == expected_color_layout
         )
@@ -1362,7 +1376,7 @@ def confirms_execution(selection, report):
             return False
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
-    if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+    if selected in DENSE_COLOR_ARMS:
         if expected_color_layout is None or not selection["production_dense_color_confirmed"]:
             return False
     if dormant_pull:
@@ -1529,7 +1543,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = control if control in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
-        if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+        if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
             _bind_selected_pilot(result, reports.get(selected, {}))
@@ -1694,8 +1708,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if peaks is not None:
                     attempt["mapped_hash_index_peak_bytes_by_rank"] = peaks
             product_domain = product_domains.get(candidate)
-            if candidate in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
-                layout = _dense_color_layout(report, dense_domains.get(candidate), 2 if candidate == DENSE_COLOR_ARM else 3)
+            if candidate in DENSE_COLOR_ARMS:
+                layout = _dense_color_layout(report, dense_domains.get(candidate), candidate)
                 if layout is None:
                     attempt["comparison_excluded"] = "DENSE_COLOR_PLAN_NOT_VERIFIED"
                     continue
@@ -1988,7 +2002,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             "hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
             DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
         )
-        priority = [DENSE_COLOR_CONTROL, DENSE_COLOR_ARM, *(key for key in priority if key not in generation_arms)]
+        colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
+        priority = [*colors, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
         return list(dict.fromkeys([
@@ -2257,6 +2272,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     }
     rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
                              if isinstance(final.get(_dense_generation_comparison_key(arm)), str))
+    rejected_in_final.update(arm for arm in DENSE_COLOR_CONTROLS
+                             if isinstance(final.get(_dense_color_comparison_key(arm)), str))
     if isinstance(final.get("dense_direct_owner_comparison"), str):
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
     if isinstance(final.get("dense_mixed_interval_comparison"), str):

@@ -22,6 +22,7 @@ BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
+BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
 MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
@@ -374,6 +375,13 @@ DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
 DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
 DENSE_COLOR_ARM = "ranked_dense_colors"
 DENSE_COLOR_CONTROL = "ranked_dense_colors_control"
+DENSE_INTERVAL_COLOR_ARM = "ranked_dense_product_interval_colors"
+DENSE_INTERVAL_COLOR_CONTROL = "ranked_dense_product_interval_colors_control"
+DENSE_COLOR_CONTROLS = {
+    DENSE_COLOR_ARM: DENSE_COLOR_CONTROL,
+    DENSE_INTERVAL_COLOR_ARM: DENSE_INTERVAL_COLOR_CONTROL,
+}
+DENSE_COLOR_ARMS = frozenset((*DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.values()))
 DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
 DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
 DENSE_INTERVAL_GENERATION_ARM = "ranked_dense_product_interval_generation"
@@ -699,6 +707,14 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
         DENSE_MIXED_INTERVAL_CONTROL: RankedDenseArm(control, product.domain),
         DENSE_MIXED_INTERVAL_ARM: RankedDenseArm(interval, product.domain),
     }
+    if (capabilities.get(DENSE_COLOR_ABI) is True
+            and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is True
+            and product.domain <= world * 512 * ((1 << 31) - 1)):
+        # Use the same flat prefix on both arms. The colored kernel cannot
+        # consume the active-tile index used by ordinary Dense.
+        flat = replace(interval.workers, dense_prefix="flat", dense_active_index="0")
+        for name, bits in ((DENSE_INTERVAL_COLOR_CONTROL, "3"), (DENSE_INTERVAL_COLOR_ARM, "2")):
+            arms[name] = RankedDenseArm(replace(interval, workers=replace(flat, dense_color_bits=bits)), product.domain)
     if same_host and world == 2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True:
         delegated = replace(interval, workers=replace(interval.workers, generation_transfer="auto"))
         arms[DENSE_INTERVAL_GENERATION_ARM] = RankedDenseArm(delegated, product.domain)

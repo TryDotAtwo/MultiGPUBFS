@@ -283,7 +283,7 @@ class Cluster:
         )
         from .memory_admission import (BITMAP_MIXED_INTERVAL_GENERATION_ABI, BITMAP_OWNER_LAYOUT_ENV,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
-                                       DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, LOCAL_DIRECT_RANK_ARM,
+                                       DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        explicit_frontier_environment, mapped_hash_index_available,
@@ -813,7 +813,7 @@ class Cluster:
                     arm = configs[selected]
                     if selected == LOCAL_DIRECT_RANK_ARM:
                         execution["local_direct_rank_domain"] = arm.rank_domain
-                    if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+                    if selected in DENSE_COLOR_ARMS:
                         execution["dense_color_rank_domain"] = arm.rank_domain
                     memory, launch_preset = arm.memory, arm.preset
                     # The execution portfolio owns this job's optional startup budget.

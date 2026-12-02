@@ -22,7 +22,7 @@ from .launch import (
     _supports_segmented_path, run_graph,
 )
 from .memory_admission import (
-    DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, LOCAL_DIRECT_RANK_ARM, automatic_dense,
+    DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, automatic_dense,
     configure_bitmap_owner_layout, explicit_frontier_environment,
     resolve_traversal_memory,
 )
@@ -1040,7 +1040,7 @@ class BfsSession:
                         arm = configurations[selected]
                         if selected == LOCAL_DIRECT_RANK_ARM:
                             execution_selection["local_direct_rank_domain"] = arm.rank_domain
-                        if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+                        if selected in DENSE_COLOR_ARMS:
                             execution_selection["dense_color_rank_domain"] = arm.rank_domain
                         memory, execution_preset = arm.memory, arm.preset
                         geometry = execution_selection.get("selected_rank_geometry")

@@ -1637,11 +1637,23 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     assert not confirms_execution(evidence, production)
 
 
-@pytest.mark.parametrize("issue", [None, "same-physical-peak", "different-geometry", "wrong-storage"])
-def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue):
-    compact, control = "ranked_dense_colors", "ranked_dense_colors_control"
-    domain = 1 << 16
+@pytest.mark.parametrize(("issue", "interval"), [
+    (None, False), ("same-physical-peak", False), ("different-geometry", False), ("wrong-storage", False),
+    (None, True), ("wrong-decoder-owner", True),
+])
+def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, interval):
+    compact = "ranked_dense_product_interval_colors" if interval else "ranked_dense_colors"
+    control = f"{compact}_control"
+    domain = (1 << 16) + int(interval)
+    owners = (1, 0) if interval else (0, 1)
     plans = ("base", control, compact)
+
+    def rows(owner):
+        return domain // 2 + int(owner < domain % 2)
+
+    def bytes_by_owner(owner, bits):
+        count = rows(owner)
+        return 8 * ((count + 31) // 32 if bits == 2 else 3 * ((count + 63) // 64))
 
     def launch(key, _target, depth, _deadline):
         compact_arm = key == compact
@@ -1653,20 +1665,24 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue):
         batch = 256 if compact_arm and issue == "different-geometry" else 512
         layout = dict(world=2, shards=1, batch=batch, queue_capacity=16384, capacity=domain, state_bytes=1)
         ranks = []
-        for owner in range(2):
+        for owner in owners:
             packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
                           wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
                           tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=batch,
                           tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
-                          adjacent_rank_action=True, product_rank_action=False, mixed_rank_action=False,
+                          adjacent_rank_action=not interval, product_rank_action=interval, mixed_rank_action=interval,
                           rank_prefilter_policy="off", rank_prefilter_enabled=False,
                           destination_rank_logical_owner=owner)
-            storage = color_bits * (domain // 16)
+            storage = bytes_by_owner(owner, color_bits)
             if compact_arm and issue == "wrong-storage":
                 storage += 8
+            if compact_arm and issue == "wrong-decoder-owner":
+                packet["destination_rank_logical_owner"] ^= 1
             ranks.append(dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                               bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
-                              bitmap_owner_rows=domain // 2, admitted_batch=batch,
+                              bitmap_owner_layout="mixed-rank-interval" if interval else "cyclic",
+                              bitmap_owner_rows=rows(owner), admitted_batch=batch,
+                              product_route_generators=2 if interval else None,
                               frontier_tile_index={"prefix_layout": "flat", "capacity_tiles": 0},
                               frontier_workspace_bytes=4096, bitmap_storage_bits_per_state=color_bits,
                               bitmap_storage_bytes=storage, packet_transport=packet))
@@ -1680,9 +1696,10 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue):
         assert selected != compact
         return
     assert selected == compact and evidence["status"] == "MEASURED"
-    assert evidence["dense_color_comparison"] == {
-        "control_bytes_by_rank": [3 * (domain // 16)] * 2,
-        "candidate_bytes_by_rank": [2 * (domain // 16)] * 2,
+    comparison = "dense_mixed_interval_color_comparison" if interval else "dense_color_comparison"
+    assert evidence[comparison] == {
+        "control_bytes_by_rank": [bytes_by_owner(owner, 3) for owner in owners],
+        "candidate_bytes_by_rank": [bytes_by_owner(owner, 2) for owner in owners],
     }
     production = launch(compact, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)

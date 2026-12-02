@@ -1125,7 +1125,9 @@ def test_grouped_dense_prefix_uses_live_budget_and_native_capability():
 
 def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
     from multigpubfs.memory_admission import (
-        BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
+        BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, DENSE_COLOR_ABI, DENSE_COLOR_BITS_ENV,
+        DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL, DENSE_MIXED_INTERVAL_ARM,
+        DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
     )
     from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
     from multigpubfs.permutation_coordinates import PermutationCoordinates
@@ -1172,6 +1174,7 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
         if not supported or archive:
             assert DENSE_MIXED_INTERVAL_ARM not in arms
             continue
+        assert DENSE_INTERVAL_COLOR_ARM not in arms
         control = arms[DENSE_MIXED_INTERVAL_CONTROL]
         candidate = arms[DENSE_MIXED_INTERVAL_ARM]
         control_args, control_env = control.memory.compile_launch({})
@@ -1181,6 +1184,15 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
         assert control_args["shards"] == 1 and control_args["bitmap_owner_page"] == 0
         assert "bitmap_owner_layout" not in control_args
         assert interval_env == {**control_env, MIXED_INTERVAL_ENV: "1"}
+        capabilities.update({DENSE_COLOR_ABI: True, BITMAP_MIXED_INTERVAL_COLOR_ABI: True})
+        variants = ranked_dense_arms(
+            graph, memory, geometry[0], capabilities, {}, world=2, compact_allowed=True, save_all_states=False,
+        )
+        for key, bits in ((DENSE_INTERVAL_COLOR_ARM, "2"), (DENSE_INTERVAL_COLOR_CONTROL, "3")):
+            args, env = variants[key].memory.compile_launch({})
+            assert args == interval_args and variants[key].domain == 54
+            assert env == {**interval_env, DENSE_COLOR_BITS_ENV: bits,
+                           "MGBFS_BITMAP_DENSE_PREFIX": "flat", "MGBFS_BITMAP_DENSE_ACTIVE_INDEX": "0"}
 
         from multigpubfs import launch
 
@@ -1190,7 +1202,7 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
         packet = "MGBFS_SEGMENT_PACKET_CONTROL_ADDR"
         settings = dict(interval_args, devices=[0, 1], autotune=False, _prepare_execution_env=True,
                         memory_backend=candidate.memory.backend, segment_strategy=candidate.memory.strategy,
-                        _native_env={**interval_env, packet: "127.0.0.1:10000"})
+                        _native_env={**interval_env, DENSE_COLOR_BITS_ENV: "2", packet: "127.0.0.1:10000"})
         settings.pop("transport")
         lowered = launch.run_graph(graph, None, **settings)
         assert lowered[MIXED_INTERVAL_ENV] == "1"
@@ -1201,6 +1213,9 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
         with pytest.raises(RuntimeError, match="BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING"):
             launch.run_graph(graph, None, **settings)
         capabilities[BITMAP_MIXED_INTERVAL_ABI] = True
+        capabilities[BITMAP_MIXED_INTERVAL_COLOR_ABI] = False
+        with pytest.raises(RuntimeError, match="BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING"):
+            launch.run_graph(graph, None, **settings)
 
     triangle = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [1, 0, 0])
     assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
