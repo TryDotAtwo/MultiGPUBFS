@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ._topspin import FrontierUnavailable
-from .memory_admission import COLD_HISTORY_ARM, LOOP_FREE_HASH_ARM
+from .memory_admission import COLD_HISTORY_ARM, CYCLIC_ADJACENT_PREFILTER_ARM, LOOP_FREE_HASH_ARM
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
 
@@ -22,10 +22,14 @@ _DENSE_PULL_CONTROLS = {
     "ranked_dense_xor_pull": ("ranked_dense_xor_push", "xor"),
     "ranked_dense_mixed_pull": ("ranked_dense_mixed_push", "mixed-radix"),
 }
+_RANK_PREFILTER_CONTROLS = {
+    "ranked_dense_product_prefilter": "ranked_dense_product",
+    CYCLIC_ADJACENT_PREFILTER_ARM: "ranked_dense",
+}
 _MATCHED_CONTROLS = (
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
     ("hash_generation_adaptive", "hash_generation_control"),
-    ("ranked_dense_product_prefilter", "ranked_dense_product"),
+    *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
 _SEGMENTED_EXCHANGE_ARMS = {
@@ -328,22 +332,31 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         else:
             evidence["loop_route_comparison"] = "NO_CANDIDATE_REDUCTION"
             comparable.remove(loop_free)
-    prefilter = next((row for row in comparable if row["candidate"] == "ranked_dense_product_prefilter"), None)
-    if prefilter is not None:
-        control = next((row for row in comparable if row["candidate"] == "ranked_dense_product"), None)
+    for prefilter in tuple(comparable):
+        candidate = prefilter["candidate"]
+        control_key = _RANK_PREFILTER_CONTROLS.get(candidate)
+        if control_key is None:
+            continue
+        control = next((row for row in comparable if row["candidate"] == control_key), None)
         end = prefilter["last_depth"] + int(prefilter["scope"] == "FULL_BFS")
         exercised = prefilter.get("rank_prefilter_first_policy_depth", end) < end
         matched = (_matched_rank_geometry(prefilter, control)
+                   and prefilter.get("admitted_batches") is not None
                    and prefilter.get("admitted_batches") == control.get("admitted_batches"))
+        if matched and candidate == CYCLIC_ADJACENT_PREFILTER_ARM:
+            matched = control.get("cyclic_adjacent_without_prefilter") is True
         if not exercised:
-            evidence["rank_prefilter_comparison"] = "POLICY_NOT_EXERCISED_IN_PREFIX"
+            comparison = "POLICY_NOT_EXERCISED_IN_PREFIX"
         elif not matched:
-            evidence["rank_prefilter_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+            comparison = "MATCHED_CONTROL_UNAVAILABLE"
         else:
-            evidence["rank_prefilter_comparison"] = {
+            comparison = {
                 "first_filtered_depth": prefilter["rank_prefilter_first_policy_depth"],
                 "timing_basis": timing, "adaptive_seconds": prefilter[timing], "control_seconds": control[timing],
             }
+        evidence.setdefault("rank_prefilter_comparisons", {})[candidate] = comparison
+        if candidate == "ranked_dense_product_prefilter":
+            evidence["rank_prefilter_comparison"] = comparison
         if prefilter is not base and (not exercised or not matched or prefilter[timing] >= control[timing]):
             comparable.remove(prefilter)
     delegation = next((row for row in comparable if row["candidate"] == "hash_generation_adaptive"), None)
@@ -667,6 +680,22 @@ def _rank_prefilter_evidence(report):
     return (min(depths), removed) if depths and any(removed) else None
 
 
+def _observed_cyclic_adjacent_rank(report, domain, prefilter_policy):
+    ranks = report.get("segment_memory_by_rank") or ()
+    if domain is None or not ranks or len(ranks) != report.get("world", len(ranks)):
+        return False
+    for rank in ranks:
+        packet = rank.get("packet_transport") if isinstance(rank, dict) else None
+        if (not isinstance(packet, dict) or rank.get("bitmap_domain") != domain
+                or rank.get("bitmap_owner_page") != 0
+                or rank.get("bitmap_owner_layout") not in (None, "cyclic")
+                or packet.get("adjacent_rank_action") is not True
+                or packet.get("destination_local_rank_bytes") not in (4, 8)
+                or packet.get("rank_prefilter_policy") != prefilter_policy):
+            return False
+    return True
+
+
 def _hash_full_history_executed(report):
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
@@ -859,9 +888,11 @@ def confirms_execution(selection, report):
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
     selected = selection.get("selected")
-    if selected == "ranked_dense_product_prefilter":
+    if selected in _RANK_PREFILTER_CONTROLS:
         prefilter = _rank_prefilter_evidence(report)
         confirmed = prefilter is not None and first <= prefilter[0] < last
+        if confirmed and selected == CYCLIC_ADJACENT_PREFILTER_ARM:
+            confirmed = _observed_cyclic_adjacent_rank(report, selection.get("cyclic_adjacent_rank_domain"), "auto")
         selection["production_adaptation_confirmed"] = confirmed
         if not confirmed:
             return False
@@ -1008,6 +1039,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     }
     if product_domains:
         evidence["product_rank_domains"] = product_domains
+    adjacent_domain = dense_domains.get(CYCLIC_ADJACENT_PREFILTER_ARM)
+    if adjacent_domain is not None and CYCLIC_ADJACENT_PREFILTER_ARM in candidates:
+        evidence["cyclic_adjacent_rank_domain"] = adjacent_domain
     observed = []
     reports = {}
     stamps = {}
@@ -1131,7 +1165,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["product_route_generators_by_rank"] = generators
-            if candidate == "ranked_dense_product_prefilter":
+            if candidate == "ranked_dense" and adjacent_domain is not None:
+                attempt["cyclic_adjacent_without_prefilter"] = _observed_cyclic_adjacent_rank(
+                    report, adjacent_domain, "off",
+                )
+            if candidate in _RANK_PREFILTER_CONTROLS:
+                if (candidate == CYCLIC_ADJACENT_PREFILTER_ARM
+                        and not _observed_cyclic_adjacent_rank(report, adjacent_domain, "auto")):
+                    attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
+                    continue
                 prefilter = _rank_prefilter_evidence(report)
                 if prefilter is None:
                     attempt["comparison_excluded"] = "SENDER_PREFILTER_NOT_EXERCISED"
@@ -1326,7 +1368,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", "ranked_dense", "ranked_dense_product", "ranked_dense_grouped",
+    structural = ["dihedral_dense", "ranked_dense", CYCLIC_ADJACENT_PREFILTER_ARM,
+                  "ranked_dense_product", "ranked_dense_grouped",
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",

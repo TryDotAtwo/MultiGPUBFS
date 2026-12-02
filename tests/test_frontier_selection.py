@@ -278,7 +278,8 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
 
     from multigpubfs import cluster, distributed_launch, launch, owner_layout
     from multigpubfs.memory_admission import (
-        BITMAP_OWNER_LAYOUT_ENV, BITMAP_RELATIVE_ADJACENT_ABI, ranked_dense_owner_arms,
+        BITMAP_OWNER_LAYOUT_ENV, BITMAP_RELATIVE_ADJACENT_ABI, CYCLIC_ADJACENT_PREFILTER_ARM,
+        ranked_dense_owner_arms,
     )
 
     moves = [[1, 0, 2], [0, 2, 1]]
@@ -295,8 +296,8 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
 
     monkeypatch.setattr(owner_layout, "rank_layout_candidates", screen)
 
-    def owner_arms(**kwargs):
-        arms, _ = ranked_dense_owner_arms(graph, candidate, domain, caps, inventory, [0, 0],
+    def owner_arms(definition=graph, **kwargs):
+        arms, _ = ranked_dense_owner_arms(definition, candidate, domain, caps, inventory, [0, 0],
                                          deadline=monotonic() + 1, **kwargs)
         return arms
 
@@ -310,6 +311,10 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     materialized = layouts["ranked_dense_owner"]
     assert direct.domain == materialized.domain
     assert direct.memory.launch_options == materialized.memory.launch_options
+    duplicate_moves = GraphDefinition.permutation([*moves, moves[0]], graph.start)
+    duplicate_owner = owner_arms(duplicate_moves, relative_env={})
+    assert duplicate_owner["ranked_dense_owner"].domain == domain
+    assert "ranked_dense_owner_adjacent" not in duplicate_owner
     assert "ranked_dense_owner_adjacent" not in owner_arms(relative_env={"MGBFS_DENSE_ADJACENT_RANK": "0"})
     assert "ranked_dense_owner_adjacent" not in owner_arms(relative_env={"MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "1"})
     arm = dict(materialized.memory.launch_options)
@@ -332,6 +337,32 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     assert lowered_direct == dict(lowered, MGBFS_DENSE_ADJACENT_RANK="1")
 
     other_start = GraphDefinition.permutation(moves, [0, 1, 2])
+    prefilter_key = "MGBFS_SEGMENT_DENSE_RANK_PREFILTER"
+
+    def traversal_arms(definition=graph, env=None):
+        return ranked_dense_arms(definition, candidate, domain, caps, env or {},
+                                 compact_allowed=True, save_all_states=False, world=2)
+
+    assert CYCLIC_ADJACENT_PREFILTER_ARM not in traversal_arms()
+    caps["bitmap_dense_rank_prefilter_auto_v1"] = True
+    assert CYCLIC_ADJACENT_PREFILTER_ARM not in traversal_arms(other_start)
+    assert CYCLIC_ADJACENT_PREFILTER_ARM not in traversal_arms(duplicate_moves)
+    assert CYCLIC_ADJACENT_PREFILTER_ARM not in traversal_arms(env={prefilter_key: "0"})
+    assert CYCLIC_ADJACENT_PREFILTER_ARM not in owner_arms(relative_env={})
+    traversal = traversal_arms()
+    filtered = traversal[CYCLIC_ADJACENT_PREFILTER_ARM]
+    control = traversal["ranked_dense"]
+    assert filtered.domain == control.domain
+    filtered_options, filtered_env = filtered.memory.compile_launch(packet)
+    control_options, control_env = control.memory.compile_launch(packet)
+    assert filtered_options == control_options
+    assert filtered_env == dict(control_env, MGBFS_DENSE_ADJACENT_RANK="1", **{prefilter_key: "auto"})
+    filtered_options.pop("transport")
+    filtered_settings = dict(settings, _native_env=filtered_env)
+    filtered_settings.pop("_owner_layout_plan")
+    filtered_settings.update(filtered_options)
+    assert launch.run_graph(graph, None, **filtered_settings)[prefilter_key] == "auto"
+
     with pytest.raises(ValueError, match="BITMAP_OWNER_RELATIVE_ORDER_PLAN_IDENTITY"):
         launch.run_graph(other_start, None, **settings)
 
@@ -354,6 +385,11 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     lowered_direct = launch.run_graph(graph, None, **dict(external, _native_env=direct_env))
     assert lowered_direct == dict(lowered, MGBFS_DENSE_ADJACENT_RANK="1")
     assert distributed_launch._checked_owner_environment(graph, lowered_direct, selection, 2) == lowered_direct
+    external_filtered = launch.run_graph(graph, None, **dict(
+        filtered_settings, devices=[0], _prepare_execution_env=False, _prepare_external_env=True,
+    ))
+    assert external_filtered["MGBFS_SEGMENT_EXTERNAL_LINK"] == "1"
+    assert external_filtered[prefilter_key] == "auto" and external_filtered["MGBFS_DENSE_ADJACENT_RANK"] == "1"
     with pytest.raises(ValueError, match="INVALID_BITMAP_OWNER_RELATIVE_ORDER_ARM"):
         launch.run_graph(graph, None, **dict(external, _native_env=dict(direct_env, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1")))
     caps[BITMAP_RELATIVE_ADJACENT_ABI] = False

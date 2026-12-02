@@ -312,6 +312,9 @@ class RankedDenseArm:
     domain: int
 
 
+CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
+
+
 def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
     """Compile the qualified owner layouts for the same exact Dense workload."""
     kind = bitmap_owner_interval_kind(graph)
@@ -353,6 +356,7 @@ def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, n
         memory = replace(candidate, launch_options=options)
         arms[name] = RankedDenseArm(memory, arm_domain)
         if (layout == RELATIVE_ORDER
+                and graph.generator_count == graph.state_elements - 1
                 and capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is True
                 and relative_env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "auto"
                 and relative_env.get("MGBFS_SEGMENT_DENSE_OWNER_ADAPT") != "1"
@@ -394,6 +398,32 @@ def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
     return ((domain // world + 63) // 64) * 8 * slices <= 32 << 20
 
 
+def _cyclic_adjacent_prefilter(graph, memory, capabilities, env, world):
+    if (memory.launch_options.get("transport") != "compact"
+            or not memory.launch_options.get("bitmap_pack4")
+            or memory.launch_options.get("bitmap_owner_layout") not in (None, "cyclic")
+            or memory.launch_options.get("bitmap_owner_page") not in (None, 0)
+            or any(key in env for key in BITMAP_OWNER_LAYOUT_ENV)
+            or memory.workers.direct_rank == "1"
+            or capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is not True
+            or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "auto"
+            or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "0")
+            or graph.state_elements < 3 or graph.generator_count != graph.state_elements - 1):
+        return None
+    from .owner_layout_evidence import has_relative_order_certificate
+
+    if not has_relative_order_certificate(graph):
+        return None
+    if world == 2:
+        # Only swaps touching the last rank digit can cross this owner
+        # boundary. With monotone starts any two crossing parents of
+        # a destination are on opposite sides of its BFS depth.
+        ordinal = tuple(range(graph.state_elements))
+        if tuple(graph.start) in (ordinal, ordinal[::-1]):
+            return None
+    return replace(memory, workers=replace(memory.workers, adjacent_rank="1", rank_prefilter="auto"))
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
     pinned = candidate.workers.direct_rank == "1"
@@ -409,14 +439,18 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         materialized = replace(candidate, workers=replace(candidate.workers, direct_rank="0"))
         arms["ranked_dense_product"] = RankedDenseArm(*direct)
     product = arms.get("ranked_dense_product")
-    if (product is not None and compact_allowed and world > 1
+    if (compact_allowed and world > 1
             and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
             and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env
             and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
-        workers = replace(product.memory.workers, rank_prefilter="auto")
-        arms["ranked_dense_product_prefilter"] = RankedDenseArm(
-            replace(product.memory, workers=workers), product.domain,
-        )
+        if product is not None:
+            workers = replace(product.memory.workers, rank_prefilter="auto")
+            arms["ranked_dense_product_prefilter"] = RankedDenseArm(
+                replace(product.memory, workers=workers), product.domain,
+            )
+        adjacent = _cyclic_adjacent_prefilter(graph, materialized, capabilities, env, world)
+        if adjacent is not None:
+            arms[CYCLIC_ADJACENT_PREFILTER_ARM] = RankedDenseArm(adjacent, domain)
     if (product is not None and compact_allowed and 1 < world <= 128 and world & (world - 1) == 0
             and product.domain >= world and product.domain & (product.domain - 1) == 0
             and capabilities.get("bitmap_dense_xor_pull_v1") is True

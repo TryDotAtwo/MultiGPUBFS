@@ -296,32 +296,53 @@ def test_dense_pull_must_run_before_it_can_win_a_comparison(candidate, action, p
         assert pull["comparison_excluded"] == "PULL_NOT_EXERCISED"
 
 
-def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank():
-    direct, prefilter = "ranked_dense_product", "ranked_dense_product_prefilter"
+@pytest.mark.parametrize(("direct", "prefilter"), [
+    ("ranked_dense_product", "ranked_dense_product_prefilter"),
+    ("ranked_dense", "ranked_dense_adjacent_prefilter"),
+])
+def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(direct, prefilter):
     plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
     domain = 1 << 20
+    removed = 256
+    control_matches = True
 
     def launch(candidate, _target, depth, _end):
         adaptive = candidate == prefilter
         report = _prefix_report(depth, 1.0 if adaptive else 2.0)
         packet = {"rank_prefilter_policy": "auto" if adaptive else "off",
-                  "rank_prefilter_removed_remote_rows": 256 if adaptive else 0,
+                  "rank_prefilter_removed_remote_rows": removed if adaptive else 0,
+                  "adjacent_rank_action": adaptive or control_matches,
+                  "destination_local_rank_bytes": 4,
                   "rank_prefilter_auto": {"first_committed_policy_depth": depth - 1}}
         return dict(report, world=2, rank_plans=[plan, plan], segment_memory_by_rank=[
-            dict(bitmap_domain=domain, product_route_generators=2, admitted_batch=512, packet_transport=packet)
+            dict(bitmap_domain=domain, bitmap_owner_page=0, product_route_generators=2, admitted_batch=512,
+                 packet_transport=dict(packet))
             for _ in range(2)
         ])
 
-    selected, evidence = choose_execution(
-        _binary_graph(), (direct, prefilter), "balanced", monotonic() + 3, launch,
-        dense_domains={direct: domain, prefilter: domain},
-    )
+    def choose():
+        return choose_execution(
+            _binary_graph(), (direct, prefilter), "balanced", monotonic() + 3, launch,
+            dense_domains={direct: domain, prefilter: domain},
+        )
+
+    selected, evidence = choose()
     assert selected == prefilter and evidence["status"] == "MEASURED"
     production = launch(prefilter, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
+    if direct == "ranked_dense":
+        packet = production["segment_memory_by_rank"][1]["packet_transport"]
+        packet["adjacent_rank_action"] = False
+        assert not confirms_execution(evidence, production)
+        packet["adjacent_rank_action"] = True
+        control_matches = False
+        assert choose()[0] == direct
+        control_matches = True
     for rank in production["segment_memory_by_rank"]:
         rank["packet_transport"]["rank_prefilter_auto"]["first_committed_policy_depth"] = None
     assert not confirms_execution(evidence, production)
+    removed = 0
+    assert choose()[0] == direct
 
 
 @pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
