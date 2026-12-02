@@ -572,7 +572,12 @@ class BfsSession:
                         if paths is not None:
                             backend = paths.backend
                     if paths is None and (deadline is None or time.perf_counter() < deadline):
-                        paths = IndependentPermutationLayers.compile(graph)
+                        try:
+                            paths = IndependentPermutationLayers.compile(
+                                graph, check=check_analysis if deadline is not None else None,
+                            )
+                        except ProfileBudgetExpired:
+                            paths = None
                         backend = "analytic_independent_permutation"
                     if paths is None and (deadline is None or time.perf_counter() < deadline):
                         try:

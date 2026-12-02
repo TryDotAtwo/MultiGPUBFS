@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import combinations, permutations, product
 from math import comb, factorial, gcd, isqrt, lcm, prod
@@ -625,18 +626,150 @@ class StarTranspositionLayers:
 
 
 @dataclass(frozen=True)
+class _EnumeratedPermutationFactor:
+    positions: tuple
+    seed: tuple
+    layers: tuple
+    moves: tuple
+
+    def layer_sizes(self):
+        return tuple(map(len, self.layers))
+
+    def iter_layer_states(self, depth):
+        return iter(self.layers[depth])
+
+    def start_distances(self, _check):
+        return {state: depth for depth, layer in enumerate(self.layers) for state in layer}
+
+    def target_distances(self, target, check):
+        from .permutation_coordinates import _inverse_sources
+
+        inverses = tuple(_inverse_sources(move) for move, _ in self.moves)
+        # In this finite orbit every inverse is a positive power of its move.
+        distances = {target: 0}
+        pending = deque([target])
+        period = 0
+        while pending:
+            check()
+            state = pending.popleft()
+            depth = distances[state] + 1
+            for move in inverses:
+                parent = tuple(state[index] for index in move)
+                if parent not in distances:
+                    distances[parent] = depth
+                    pending.append(parent)
+                elif period != 1:
+                    # The distance differences telescope along any walk.
+                    period = gcd(period, depth - distances[parent])
+        if len(distances) != sum(map(len, self.layers)):
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distances, period
+
+    def shortest_word(self, state, lookup, check):
+        from .permutation_coordinates import _inverse_sources
+
+        inverses = tuple((_inverse_sources(move), label) for move, label in self.moves)
+        reversed_word = []
+        for previous_depth in range(lookup[state] - 1, -1, -1):
+            check()
+            for inverse, label in inverses:
+                parent = tuple(state[index] for index in inverse)
+                if lookup.get(parent) == previous_depth:
+                    reversed_word.append(label)
+                    state = parent
+                    break
+            else:
+                raise RuntimeError("ANALYTIC_PRODUCT_PREDECESSOR_MISMATCH")
+        yield from reversed(reversed_word)
+
+
+@dataclass(frozen=True)
+class _AnalyticPermutationDistances:
+    plan: tuple | StarTranspositionPaths
+    target: tuple
+    check: Callable[[], None]
+
+    def get(self, state):
+        if isinstance(self.plan, StarTranspositionPaths):
+            plan = replace(self.plan, start=state)
+            relative = plan.project(self.target, self.check)
+            return None if relative is None else plan.distance(relative, self.check)
+        return transposition_path_distance(self.plan, state, self.target, self.check)
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _AnalyticPermutationFactor:
+    positions: tuple
+    seed: tuple
+    layers: TranspositionPathLayers | StarTranspositionLayers
+    distance_plan: tuple | StarTranspositionPaths
+    labels: tuple
+
+    @classmethod
+    def compile(cls, positions, seed, moves, check):
+        from .graph_definition import GraphDefinition
+
+        check = check if check is not None else lambda: None
+        check()
+        graph = GraphDefinition.permutation([list(move) for move, _ in moves], list(seed))
+        paths = transposition_path_components(graph)
+        if paths is not None:
+            layers = TranspositionPathLayers.compile(graph)
+            plan = paths
+        else:
+            plan = StarTranspositionPaths.compile(graph, check)
+            layers = None if plan is None else StarTranspositionLayers.compile(graph, check=check)
+        check()
+        if layers is None:
+            return None
+        return cls(positions, seed, layers, plan, tuple(label for _, label in moves))
+
+    def layer_sizes(self):
+        return self.layers.layer_sizes()
+
+    def iter_layer_states(self, depth):
+        return self.layers.iter_layer_states(depth)
+
+    def start_distances(self, check):
+        # Both certified action sets are undirected.
+        return _AnalyticPermutationDistances(self.distance_plan, self.seed, check)
+
+    def target_distances(self, target, check):
+        # Distinct tokens give parity and every edge can be reversed in one
+        # step. A path with repeated tokens has an adjacent-equal self-loop.
+        period = 2 if len(set(self.seed)) == len(self.seed) else 1
+        return _AnalyticPermutationDistances(self.distance_plan, target, check), period
+
+    def shortest_word(self, state, _lookup, check):
+        if isinstance(self.distance_plan, StarTranspositionPaths):
+            relative = self.distance_plan.project(state, check)
+            labels = self.distance_plan.shortest_word(relative, check)
+        else:
+            labels = transposition_path_witness(self.distance_plan, self.seed, state, check)
+        yield from (self.labels[label] for label in labels)
+
+
+@dataclass(frozen=True)
 class IndependentPermutationLayers:
-    """Cartesian sums of exact directed layers on independent position blocks."""
+    """Cartesian sums of enumerated and certified local distance layers."""
 
     backend = "analytic_independent_permutation"
     start: tuple
-    components: tuple
+    components: tuple[_EnumeratedPermutationFactor | _AnalyticPermutationFactor, ...]
     sizes: tuple
     domain: int
     moves_by_label: tuple
 
     @classmethod
     def compile(cls, graph, *, check=None):
+        from .permutation_coordinates import multiset_domain
+
         width = graph.state_elements
         if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
             return None
@@ -656,24 +789,30 @@ class IndependentPermutationLayers:
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
         for positions, labels_by_move in projected:
+            if check is not None:
+                check()
             if not labels_by_move:
                 continue
             moves = tuple((move, labels[0]) for move, labels in labels_by_move.items())
             width = len(positions)
             expansion_work = width * len(moves)
             # Each discovered state must be expanded to prove exhaustion.
-            # Refuse before retaining a state that cannot fit these budgets.
             state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
             seed = tuple(start[position] for position in positions)
-            layers = _local_permutation_layers(seed, moves, state_limit, check)
-            if layers is None:
-                return None
-            counts = tuple(map(len, layers))
-            local_states = sum(counts)
-            remaining_states -= local_states
-            remaining_elements -= width * local_states
-            remaining_work -= expansion_work * local_states
-            if len(layers) < 2:
+            factor = None
+            if multiset_domain(Counter(seed).values()) > state_limit:
+                factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
+            if factor is None:
+                layers = _local_permutation_layers(seed, moves, state_limit, check)
+                if layers is None:
+                    return None
+                local_states = sum(map(len, layers))
+                remaining_states -= local_states
+                remaining_elements -= width * local_states
+                remaining_work -= expansion_work * local_states
+                factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
+            counts = factor.layer_sizes()
+            if len(counts) < 2:
                 continue
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
@@ -682,121 +821,78 @@ class IndependentPermutationLayers:
             for move, labels in labels_by_move.items():
                 for label in labels:
                     moves_by_label[label] = len(components), move
-            components.append((positions, layers, moves))
+            components.append(factor)
 
         if len(components) < 2:
             return None
-        # An edge can spend a move in only one changing block. Project any
-        # path for the distance lower bound, then concatenate local witnesses
-        # for the matching upper bound. Local reachable tuples multiply.
+        # Projecting a path gives the sum lower bound. Concatenating local
+        # words attains it because each original move affects only one factor.
         return cls(start, tuple(components), tuple(sizes), sum(sizes), tuple(moves_by_label))
 
     def layer_sizes(self):
         return self.sizes
 
     def nearest(self, targets, check):
-        depths = self._depths()
+        depths = self._depths(check)
         best = min(self._path_targets(targets, depths, check), key=lambda item: item[:2], default=None)
         if best is None:
             return None
         distance, index, target, local_targets = best
         return distance, index, target, self._shortest_word(local_targets, depths, check)
 
-    def _depths(self):
-        return tuple(
-            {state: depth for depth, layer in enumerate(layers) for state in layer}
-            for _, layers, _ in self.components
-        )
+    def _depths(self, check):
+        return tuple(factor.start_distances(check) for factor in self.components)
 
     def _path_targets(self, targets, depths, check):
-        active = {position for positions, _, _ in self.components for position in positions}
+        active = {position for factor in self.components for position in factor.positions}
         fixed = tuple((i, value) for i, value in enumerate(self.start) if i not in active)
         for index, target in targets:
             check()
             if any(target[i] != value for i, value in fixed):
                 continue
             local_targets = tuple(
-                tuple(target[position] for position in positions) for positions, _, _ in self.components
+                tuple(target[position] for position in factor.positions) for factor in self.components
             )
-            local_depths = tuple(lookup.get(state, -1) for lookup, state in zip(depths, local_targets))
-            if -1 not in local_depths:
+            local_depths = tuple(lookup.get(state) for lookup, state in zip(depths, local_targets))
+            if None not in local_depths:
                 yield sum(local_depths), index, target, local_targets
 
     def path_targets(self, targets, check):
-        return self._path_targets(targets, self._depths(), check)
+        return self._path_targets(targets, self._depths(check), check)
 
     def window_start(self):
-        return tuple(layers[0][0] for _, layers, _ in self.components)
+        return tuple(factor.seed for factor in self.components)
 
     def window_step(self, state, move):
         return tuple(state[index] for index in move)
 
     def window_reverse_distances(self, component, target, check):
-        from .permutation_coordinates import _inverse_sources
-
-        _, layers, moves = self.components[component]
-        inverses = tuple(_inverse_sources(move) for move, _ in moves)
-        # A finite orbit under permutations is closed under the inverse moves:
-        # each inverse is a positive power of its forward permutation.
-        distances = {target: 0}
-        pending = deque([target])
-        period = 0
-        while pending:
-            check()
-            state = pending.popleft()
-            depth = distances[state] + 1
-            for move in inverses:
-                parent = self.window_step(state, move)
-                if parent not in distances:
-                    distances[parent] = depth
-                    pending.append(parent)
-                elif period != 1:
-                    # The distance differences telescope along any walk.
-                    period = gcd(period, depth - distances[parent])
-        if len(distances) != sum(map(len, layers)):
-            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
-        return distances, period
+        return self.components[component].target_distances(target, check)
 
     def _shortest_word(self, states, depths, check):
-        from .permutation_coordinates import _inverse_sources
-
-        for (_, _, moves), state, lookup in zip(self.components, states, depths):
+        for factor, state, lookup in zip(self.components, states, depths):
             check()
-            depth = lookup[state]
-            if depth == 0:
-                continue
-            inverses = tuple((_inverse_sources(move), label) for move, label in moves)
-            reversed_word = []
-            for previous_depth in range(depth - 1, -1, -1):
-                check()
-                for inverse, label in inverses:
-                    parent = tuple(state[index] for index in inverse)
-                    if lookup.get(parent) == previous_depth:
-                        reversed_word.append(label)
-                        state = parent
-                        break
-                else:
-                    raise RuntimeError("ANALYTIC_PRODUCT_PREDECESSOR_MISMATCH")
-            yield from reversed(reversed_word)
+            yield from factor.shortest_word(state, lookup, check)
 
     def iter_layer_states(self, depth):
         if not 0 <= depth < len(self.sizes):
             return
         state = list(self.start)
+        component_depths = tuple(len(factor.layer_sizes()) - 1 for factor in self.components)
         suffix_depth = [0] * (len(self.components) + 1)
         for i in range(len(self.components) - 1, -1, -1):
-            suffix_depth[i] = suffix_depth[i + 1] + len(self.components[i][1]) - 1
+            suffix_depth[i] = suffix_depth[i + 1] + component_depths[i]
 
         def visit(index, remaining):
             if index == len(self.components):
                 yield tuple(state)
                 return
-            positions, layers, _ = self.components[index]
+            factor = self.components[index]
             lower = max(0, remaining - suffix_depth[index + 1])
-            upper = min(remaining, len(layers) - 1)
+            upper = min(remaining, component_depths[index])
             for local_depth in range(lower, upper + 1):
-                for local_state in layers[local_depth]:
-                    for position, value in zip(positions, local_state):
+                for local_state in factor.iter_layer_states(local_depth):
+                    for position, value in zip(factor.positions, local_state):
                         state[position] = value
                     yield from visit(index + 1, remaining - local_depth)
 

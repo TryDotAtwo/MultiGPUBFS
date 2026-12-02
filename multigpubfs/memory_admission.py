@@ -658,11 +658,19 @@ def mapped_hash_index_budget(rank_hosts):
                default=0)
 
 
-def mapped_hash_index(memory, capabilities, env, host_budget):
+def mapped_hash_index_available(capabilities, env, *, save_all_states):
+    return (bounded_hash_available(capabilities, env)
+            and "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
+            and (not save_all_states or (
+                capabilities.get("graph_save_all_states_v1") is True
+                and capabilities.get("graph_profile_state_archive_v1") is True
+            )))
+
+
+def mapped_hash_index(memory, capabilities, env, host_budget, *, save_all_states=False):
     """Compare mapped RAM snapshots with the same exact Batch owner in VRAM."""
     if (memory.backend != "segmented24" or memory.strategy != "batch"
-            or not bounded_hash_available(capabilities, env)
-            or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env
+            or not mapped_hash_index_available(capabilities, env, save_all_states=save_all_states)
             or host_budget <= 0):
         return None
     explicit_host = env.get("MGBFS_SEGMENT_HASH_HOST_BYTES")
@@ -835,8 +843,9 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             arms[key] = TraversalArm(memory, preset)
 
     batch = alternate if alternate is not None and alternate.strategy == "batch" else baseline
-    if preset == "maxmemory" and not save_all_states and batch.strategy == "batch" and host_budget is not None:
-        mapped = mapped_hash_index(batch, capabilities, env, host_budget())
+    if (preset == "maxmemory" and batch.backend == "segmented24" and batch.strategy == "batch"
+            and host_budget is not None):
+        mapped = mapped_hash_index(batch, capabilities, env, host_budget(), save_all_states=save_all_states)
         if mapped is not None:
             arms["hash_index_mapped"] = TraversalArm(mapped, preset)
             if "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env:

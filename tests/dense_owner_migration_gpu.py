@@ -4,8 +4,122 @@ import argparse
 import json
 import os
 from pathlib import Path
+import time
 
 from multigpubfs import GraphDefinition, open_session
+
+
+def dihedral_graph(width):
+    start = list(range(width))
+    return GraphDefinition.permutation([start[1:] + start[:1], start[::-1]], start)
+
+
+def full_traversal(session, graph, output, options, oracle):
+    started = time.monotonic()
+    result = session.bfs(graph, output=output, native_options=options, max_seconds=180)
+    wall_seconds = time.monotonic() - started
+    assert result.bfs_completed, result.report
+    assert result.layer_sizes == list(map(len, oracle)), result.layer_sizes
+    assert sorted(result.layers[result.completed_depth - 1]) == oracle[-2]
+    assert sorted(result.layers[result.completed_depth]) == oracle[-1]
+    return result.report, wall_seconds
+
+
+def arena_bytes(rank):
+    return sum(rank[key] for key in ("bitmap_bytes", "frontier_bitmap_bytes", "frontier_workspace_bytes"))
+
+
+def run_capacity_refusal(output, executable):
+    # Run the script with the checkout's scripts/ on PYTHONPATH to reuse the CUDA holder.
+    from segmented_benchmark_gpu import BenchmarkGpus
+
+    devices = (0, 1)
+    pressured_rank, depth = 0, 4
+    graph = dihedral_graph(13)
+    oracle = graph.exact_layers(26)
+    assert sum(map(len, oracle)) == 26 and depth < len(oracle) - 1
+    runtime_options = dict(
+        memory_backend="permutation_bitmap", segment_strategy="atomic",
+        bitmap_frontier="dense", bitmap_owner_layout="cyclic", bitmap_pack4=False,
+        transport="compact", queue_capacity=512, batch=64, shards=1,
+    )
+    os.environ.update(
+        MGBFS_DENSE_ADJACENT_RANK="0",
+        MGBFS_DENSE_PRODUCT_RANK="0",
+        MGBFS_SEGMENT_DENSE_OWNER_ADAPT="0",
+        MGBFS_BITMAP_DENSE_ACTIVE_INDEX="1",
+        MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH="0",
+    )
+    hardware = BenchmarkGpus(devices).snapshot()
+    with open_session(devices=devices, tune="off", executable=executable) as session:
+        warm, _ = full_traversal(session, graph, output / "warm", runtime_options, oracle)
+        pids = warm["rank_worker_pids"]
+        assert len(pids) == len(set(pids)) == 2, pids
+        warm_ranks = warm["segment_memory_by_rank"]
+        assert all(rank["bitmap_domain"] == 6_227_020_800 for rank in warm_ranks), warm_ranks
+        assert arena_bytes(warm_ranks[0]) == arena_bytes(warm_ranks[1])
+        rank = warm_ranks[pressured_rank]
+        # Warm free bytes were observed with the original arena still allocated.
+        # Leave 60% of a second arena after reserve, giving the control enough
+        # headroom for context and setup differences while refusing migration.
+        target_available = arena_bytes(rank) * 3 // 5
+        held = rank["device_free_bytes"] - rank["reserve_bytes"] - target_available
+        assert held > 0, (held, rank)
+        pair = {}
+        reports = {}
+        with BenchmarkGpus((devices[pressured_rank],)).pressure(held):
+            for name, swap in (("control", 0), ("capacity_refusal", depth)):
+                os.environ["MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"] = str(swap)
+                report, wall_seconds = full_traversal(session, graph, output / name, runtime_options, oracle)
+                assert report["rank_worker_pids"] == pids
+                memory = report["production_gpu_memory"]
+                assert memory["samples"] >= 3 and not memory.get("error"), memory
+                assert memory["pci_bus_ids_by_rank"] == [gpu["pci_bus_id"] for gpu in hardware["devices"]], memory
+                pair[name] = dict(
+                    native_seconds=report["bfs_seconds"], wall_seconds=wall_seconds,
+                    layer_sizes=report["layer_sizes"], nvml=memory,
+                )
+                reports[name] = report
+
+            original = reports["control"]["segment_memory_by_rank"]
+            candidate = reports["capacity_refusal"]["segment_memory_by_rank"]
+            owners = [rank["bitmap_logical_owner"] for rank in original]
+            owner_map = [owners.index(owner) for owner in range(len(devices))]
+            arena_fields = ("bitmap_logical_owner", "bitmap_owner_rows", "bitmap_bytes", "frontier_bitmap_bytes",
+                            "frontier_workspace_bytes", "live_rows_by_bank")
+            preparations = []
+            for index, (before, after) in enumerate(zip(original, candidate, strict=True)):
+                assert "dense_owner_migration_forced_preparations" not in before
+                assert "dense_owner_migrated_at" not in after
+                assert after["dense_owner_map"] == owner_map
+                assert after["dense_owner_migration_sent_bytes"] == 0
+                assert after["dense_owner_migration_memory_rejections"] == 1
+                assert after["frontier_tile_index"]["migration_rebuilt_banks"] == 0
+                assert all(after[key] == before[key] for key in arena_fields), (index, arena_fields)
+                preparation, = after["dense_owner_migration_forced_preparations"]
+                assert (preparation["depth"], preparation["collective_outcome"]) == (depth, "NO_VRAM"), preparation
+                required, available = preparation["required_bytes"], preparation["available_bytes"]
+                assert required > 0
+                refused = index == pressured_rank
+                assert (available < required) == refused, preparation
+                assert preparation["local_outcome"] == ("NO_VRAM" if refused else "PREPARED"), preparation
+                preparations.append(preparation)
+
+            os.environ["MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"] = "0"
+            followup_graph = dihedral_graph(6)
+            followup, _ = full_traversal(session, followup_graph, output / "next", runtime_options,
+                                         followup_graph.exact_layers(12))
+            assert followup["rank_worker_pids"] == pids
+
+    summary = dict(
+        hardware=hardware, graph_digest=graph.digest(), forced_depth=depth,
+        pressure_bytes_by_rank=[held, 0], held_rank=pressured_rank, worker_pids=pids,
+        owner_map=owner_map, preparation_by_rank=preparations, attempts=pair,
+        next_graph_digest=followup_graph.digest(), next_layer_sizes=followup["layer_sizes"],
+        exact_layer_counts_and_terminal_sets=True,
+    )
+    (output / "capacity-refusal.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary))
 
 
 def main():
@@ -14,8 +128,15 @@ def main():
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--uneven", action="store_true")
     workload.add_argument("--active-index", action="store_true")
+    workload.add_argument("--capacity-refusal", action="store_true")
+    parser.add_argument("--executable", type=Path)
     parser.add_argument("--repeat", action="store_true", help="exercise a second change of the owner map")
     args = parser.parse_args()
+    if args.capacity_refusal:
+        if args.repeat:
+            parser.error("--capacity-refusal exercises a single rejected migration")
+        run_capacity_refusal(args.output, args.executable)
+        return
     if args.active_index:
         # A transitive action on positions declares the full 9! rank domain,
         # even though rotation and reflection reach only 18 states from here.
@@ -48,7 +169,7 @@ def main():
     for name, swaps in (("control", []), ("migration", swap_depths)):
         os.environ["MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"] = ",".join(map(str, swaps)) or "0"
         output = args.output / name
-        with open_session(devices=(0, 1), tune="off") as session:
+        with open_session(devices=(0, 1), tune="off", executable=args.executable) as session:
             report = session.bfs(graph, output=output, native_options=options, max_seconds=90).report
         assert report["status"] == "COMPLETE", report
         assert report["layer_sizes"] == list(map(len, oracle)), report["layer_sizes"]

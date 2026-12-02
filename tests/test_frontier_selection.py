@@ -181,6 +181,41 @@ def test_disk_recipe_uses_the_same_exact_codec_for_quotas_and_worker(byte_abi, s
     assert env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"] == str(budget.disk_bytes)
 
 
+@pytest.mark.parametrize("missing_feature", [None, "graph_save_all_states_v1", "graph_profile_state_archive_v1"])
+def test_full_archive_can_use_mapped_batch_when_pilots_also_archive(missing_feature):
+    from multigpubfs.memory_admission import mapped_hash_index_budget
+
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 4, "transport": "exact"})
+    capabilities = {"segmented_strategies_v1": {"batch": True}, "segmented_hash_series_v1": True,
+                    "graph_save_all_states_v1": True, "graph_profile_state_archive_v1": True}
+    if missing_feature is not None:
+        del capabilities[missing_feature]
+
+    def compile_arms(env):
+        return compile_traversal_arms(
+            graph, "maxmemory", baseline, lambda _: baseline, capabilities, env,
+            balanced_key="current", automatic=True, compact_allowed=False, save_all_states=True, world=3,
+            host_budget=lambda: mapped_hash_index_budget([("first", 8 << 30), ("first", 2 << 30), ("second", 4 << 30)]),
+        )
+
+    candidates = compile_arms({})
+    keys = {"hash_index_mapped", "hash_index_hybrid"}
+    assert not keys.intersection(compile_arms({"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "1"}))
+    assert candidates["capacity_default"].memory.compile_launch({})[1]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == "0"
+    if missing_feature is not None:
+        assert not keys.intersection(candidates)
+        return
+
+    for key in keys:
+        recipe = candidates[key].memory
+        assert (recipe.backend, recipe.strategy) == (baseline.backend, baseline.strategy)
+        options, env = recipe.compile_launch({})
+        assert options == baseline.launch_options
+        assert env["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(256 << 20)
+        assert env.get("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES") == ("0" if key == "hash_index_mapped" else None)
+
+
 @pytest.mark.parametrize("preset,base_transport", [("balanced", "compact"), ("maxmemory", "exact")])
 @pytest.mark.parametrize("kind", ["permutation", "matrix"])
 def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):

@@ -54,6 +54,7 @@ pub(super) fn owner_swap_link_cost() -> (u64, u64) {
 #[derive(Default)]
 pub(super) struct OwnerMigrations {
     forced_depths: Vec<u64>,
+    forced_preparations: Vec<ForcedOwnerPreparation>,
     next_decision_depth: u64,
     observed_cost_ns: BTreeMap<(usize, usize), u64>,
     rejected_pairs: BTreeSet<(usize, usize)>,
@@ -64,6 +65,15 @@ pub(super) struct OwnerMigrations {
     seconds: f64,
     critical_ns: u64,
     first_estimate: Option<(u64, u64)>,
+}
+
+#[derive(serde::Serialize)]
+struct ForcedOwnerPreparation {
+    depth: u64,
+    required_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+    local_outcome: &'static str,
+    collective_outcome: &'static str,
 }
 
 impl OwnerMigrations {
@@ -77,13 +87,21 @@ impl OwnerMigrations {
     pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
         if enabled {
             report["dense_owner_adaptation_enabled"] = true.into();
+        }
+        if enabled || !self.forced_preparations.is_empty() {
             report["dense_owner_migration_memory_rejections"] = self.memory_rejections.into();
+        }
+        if !self.forced_preparations.is_empty() {
+            report["dense_owner_migration_forced_preparations"] =
+                serde_json::json!(self.forced_preparations);
+        }
+        if !self.depths.is_empty() || !self.forced_preparations.is_empty() {
+            report["dense_owner_map"] = serde_json::json!(map);
+            report["dense_owner_migration_sent_bytes"] = self.sent_bytes.into();
         }
         if let Some(&depth) = self.depths.first() {
             report["dense_owner_migrated_at"] = depth.into();
             report["dense_owner_migration_depths"] = serde_json::json!(self.depths);
-            report["dense_owner_map"] = serde_json::json!(map);
-            report["dense_owner_migration_sent_bytes"] = self.sent_bytes.into();
             report["dense_owner_migration_staged_allocation_bytes"] = self.peak_staged_bytes.into();
             report["dense_owner_migration_seconds"] = self.seconds.into();
             report["dense_owner_migration_observed_critical_ns"] = self.critical_ns.into();
@@ -1821,6 +1839,7 @@ impl SegmentedDistributedBfs {
         )?;
         copies.retain(|copy| copy.source != copy.destination);
         let stream = self.base.stream.ptr;
+        let mut forced_budget = None;
         let allocation = (|| -> Result<_> {
             let device = bitmap.bits.device;
             if moving && self.segments[0].len() != 1 {
@@ -1839,7 +1858,11 @@ impl SegmentedDistributedBfs {
             let staged_bytes = u64::try_from(needed).map_err(|_| "BITMAP_MIGRATION_OFFSET")?;
             let planes = if let Some(workspace) = workspace {
                 let (free, _) = super::segment_sizing_memory_info()?;
-                if needed > u128::from((free as u64).saturating_sub(self.reserve_bytes)) {
+                let available = (free as u64).saturating_sub(self.reserve_bytes);
+                if forced {
+                    forced_budget = Some((staged_bytes, available));
+                }
+                if needed > u128::from(available) {
                     return Err("BITMAP_MIGRATION_NO_VRAM".into());
                 }
                 let bits = RawBuffer::try_new(new_bank_bytes, device)?
@@ -1867,7 +1890,28 @@ impl SegmentedDistributedBfs {
             }
             Err(_) => 2,
         };
-        match self.vote(local_status)? {
+        let decision = self.vote(local_status)?;
+        if forced {
+            self.dense_owner_migrations
+                .forced_preparations
+                .push(ForcedOwnerPreparation {
+                    depth: self.depth,
+                    required_bytes: forced_budget.map(|(required, _)| required),
+                    available_bytes: forced_budget.map(|(_, available)| available),
+                    local_outcome: match local_status {
+                        0 if !moving => "NO_LOCAL_ALLOCATION",
+                        0 => "PREPARED",
+                        1 => "NO_VRAM",
+                        _ => "ERROR",
+                    },
+                    collective_outcome: match decision {
+                        0 => "ACCEPTED",
+                        1 => "NO_VRAM",
+                        _ => "ERROR",
+                    },
+                });
+        }
+        match decision {
             0 => {}
             1 => {
                 // This map assigns the same replacement extents at the next

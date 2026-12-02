@@ -280,7 +280,7 @@ class Cluster:
         )
         from .memory_admission import (BITMAP_OWNER_LAYOUT_ENV, automatic_dense, cold_history_available,
                                        cold_history_coordinate_bytes, explicit_frontier_environment,
-                                       resolve_traversal_memory)
+                                       mapped_hash_index_available, resolve_traversal_memory)
         from .native_distribution import native_runtime
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -355,7 +355,8 @@ class Cluster:
         if (orbit is not None or rotations) and not save_all_states:
             orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
         host_memory = None
-        if automatic_execution and job["preset"] == "maxmemory" and not save_all_states:
+        if (automatic_execution and job["preset"] == "maxmemory"
+                and mapped_hash_index_available(capabilities, env, save_all_states=save_all_states)):
             from .host_memory import inventory as host_inventory
 
             host_memory = (socket.gethostname(), host_inventory()["available_bytes"])
