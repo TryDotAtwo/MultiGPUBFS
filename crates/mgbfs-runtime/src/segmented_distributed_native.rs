@@ -51,6 +51,10 @@ pub(crate) fn dense_bitmap_capability() -> bool {
     DenseFns::load().is_some()
 }
 
+pub(crate) fn dense_colors_capability() -> bool {
+    dense_bitmap_capability() && dense::DenseColorFns::load().is_some()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SegmentDescriptor {
@@ -735,6 +739,15 @@ struct RawBuffer {
     host: *mut c_void,
 }
 impl RawBuffer {
+    fn empty(device: i32) -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            bytes: 0,
+            device,
+            host: ptr::null_mut(),
+        }
+    }
+
     fn try_new(bytes: usize, device: i32) -> Result<Option<Self>> {
         let mut p = ptr::null_mut();
         let bytes = bytes.max(1);
@@ -801,6 +814,9 @@ impl RawBuffer {
 }
 impl Drop for RawBuffer {
     fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
         unsafe {
             mgbfs_cuda::native_owner::cudaSetDevice(self.device);
             if self.host.is_null() {
@@ -2727,7 +2743,7 @@ impl SegmentedDistributedBfs {
                     "DENSE_LOCAL_DIRECT_RANK_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into(),
                 );
             }
-            let packet_config = PacketConfig::configure_rank_prefilter(
+            let mut packet_config = PacketConfig::configure_rank_prefilter(
                 rank_packet.or(packet_config),
                 route_provenance,
             )?;
@@ -2738,6 +2754,43 @@ impl SegmentedDistributedBfs {
                     .transpose()?
                     .flatten();
             }
+            let color_fns = match std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("3") => None,
+                Ok("2") => {
+                    let fns =
+                        dense::DenseColorFns::load().ok_or("DENSE_COLOR_NATIVE_ABI_MISSING")?;
+                    if dense_fns.is_none()
+                        || route_provenance
+                        || save_all_states
+                        || cold.is_some()
+                        || p.shards != 1
+                        || p.world < 2
+                        || !p.compact_transport
+                        || strategy_code != SegmentStrategy::Atomic.code()
+                        || relative_order
+                        || owner_suffix.is_some()
+                        || page_code != 0
+                        || dense_pull.is_some()
+                        || dense::adaptive_owner_swap()
+                        || !dense::owner_swap_depths().is_empty()
+                        || packet::generation_transfer_cap() != 0
+                        || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
+                        || std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() == Ok("grouped")
+                    {
+                        return Err("DENSE_COLOR_REQUIRES_COMPACT_CYCLIC_RANK_PUSH".into());
+                    }
+                    let config = packet_config
+                        .as_mut()
+                        .filter(|config| {
+                            config.rank_id_bytes().is_some()
+                                && config.rank_prefilter_policy().0 == "off"
+                        })
+                        .ok_or("DENSE_COLOR_REQUIRES_COMPACT_CYCLIC_RANK_PUSH")?;
+                    config.bitmap_owner = Some(fns.owner);
+                    Some(fns)
+                }
+                _ => return Err("DENSE_COLOR_BITS_OPTION".into()),
+            };
             let nearest_fns = if path {
                 Some(NearestFns::load().ok_or("SEGMENTED_NEAREST_CUDA_ABI_UNAVAILABLE")?)
             } else {
@@ -2780,8 +2833,10 @@ impl SegmentedDistributedBfs {
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
             descriptor["dense_owner_adapt"] = serde_json::json!(dense::adaptive_owner_swap());
-            descriptor["dense_active_index"] =
-                serde_json::json!(dense_fns.is_some().then(dense::active_index_requested));
+            descriptor["dense_active_index"] = serde_json::json!(dense_fns
+                .is_some()
+                .then(|| color_fns.is_none() && dense::active_index_requested()));
+            descriptor["dense_color_bits"] = serde_json::json!(color_fns.is_some().then_some(2));
             descriptor["packet_rank_id_bytes"] =
                 serde_json::json!(packet_config.and_then(PacketConfig::rank_id_bytes));
             descriptor["packet_rank_prefilter"] =
@@ -2828,6 +2883,7 @@ impl SegmentedDistributedBfs {
                 dense_pull,
                 cold,
                 generation_parent_format,
+                color_fns,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -2856,6 +2912,7 @@ impl SegmentedDistributedBfs {
             dense_pull,
             cold,
             generation_parent_format,
+            color_fns,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3463,26 +3520,47 @@ impl SegmentedDistributedBfs {
                 );
                 let active_index = dense::active_index_requested();
                 let dense_workspace = dense_fns
-                    .map(|fns| fns.admitted_workspace(owner_len, active_index, bytes, available))
+                    .map(|fns| {
+                        if color_fns.is_some() {
+                            fns.color_workspace(owner_len)
+                        } else {
+                            fns.admitted_workspace(owner_len, active_index, bytes, available)
+                        }
+                    })
                     .transpose()?;
-                if dense_workspace.map_or(u128::from(bytes), |workspace| workspace.required(bytes))
-                    > available
-                {
+                let color_bytes = owner_len.div_ceil(32).max(1) * 8;
+                let required = dense_workspace.map_or(u128::from(bytes), |workspace| {
+                    if color_fns.is_some() {
+                        workspace.required_with_storage(u128::from(color_bytes))
+                    } else {
+                        workspace.required(bytes)
+                    }
+                });
+                if required > available {
                     return Err("BITMAP_DOMAIN_NO_VRAM".into());
                 }
                 let dense = if let (Some(fns), Some(workspace)) = (dense_fns, dense_workspace) {
-                    Some(DenseBitmap::new(fns, bank_bytes, workspace, d, stream)?)
+                    let bank_bytes = if color_fns.is_some() {
+                        usize::try_from(color_bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?
+                    } else {
+                        bank_bytes
+                    };
+                    Some(DenseBitmap::new(
+                        fns, bank_bytes, workspace, color_fns, d, stream,
+                    )?)
                 } else {
                     None
                 };
-                let bit_storage = RawBuffer::try_new(
-                    usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?,
-                    d,
-                )?
-                .ok_or("BITMAP_DOMAIN_NO_VRAM")?;
-                crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-                    cudaMemsetAsync(bit_storage.ptr, 0, bit_storage.bytes, stream)
-                })?;
+                let bit_storage = if color_fns.is_some() {
+                    RawBuffer::empty(d)
+                } else {
+                    let storage =
+                        RawBuffer::try_new(bank_bytes, d)?.ok_or("BITMAP_DOMAIN_NO_VRAM")?;
+                    crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+                        cudaMemsetAsync(storage.ptr, 0, storage.bytes, stream)
+                    })?;
+                    storage
+                };
                 let xor = if !p.dense_local_direct_rank
                     && xor_span_layout.is_none()
                     && packet_config.is_some()
@@ -4842,6 +4920,10 @@ impl SegmentedDistributedBfs {
             out["bitmap_frontier"] = "dense".into();
             out["resident_codec"] = "dense-ranked-v1".into();
             out["frontier_bitmap_bytes"] = banks.into();
+            out["bitmap_storage_bits_per_state"] =
+                (if dense.colored() { 2u32 } else { 3u32 }).into();
+            out["bitmap_storage_bytes"] =
+                (banks + self.bitmap.as_ref().map_or(0, |bitmap| bitmap.bits.bytes)).into();
             out["frontier_workspace_bytes"] = workspace.into();
             out["frontier_tile_index"] = dense.index_stats();
         } else if self.bitmap.is_some() {

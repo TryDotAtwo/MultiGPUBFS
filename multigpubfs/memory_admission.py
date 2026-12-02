@@ -20,6 +20,8 @@ BITMAP_OWNER_LAYOUT_ENV = (
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
+DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
+DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
 LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
 LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
@@ -181,7 +183,7 @@ def _bitmap_fits(bitmap_bytes, budgets):
 def explicit_frontier_environment(env):
     infrastructure = {"MGBFS_GENERIC_SESSION_LOG_ROOT", "MGBFS_SEGMENT_PACKET_BIND_ADDR"}
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
-               or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV)
+               or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV)
                for key in env if key not in infrastructure)
 
 
@@ -343,6 +345,8 @@ CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
 DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
 DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
 DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
+DENSE_COLOR_ARM = "ranked_dense_colors"
+DENSE_COLOR_CONTROL = "ranked_dense_colors_control"
 
 
 def _local_rank_options_compatible(capabilities, env, save_all_states):
@@ -552,6 +556,52 @@ def _dense_generation_arms(graph, materialized, domain, product, capabilities, e
     return {DENSE_GENERATION_ARM: RankedDenseArm(adaptive, domain)}
 
 
+def _dense_color_arms(graph, materialized, domain, product, capabilities, env, world):
+    """Use the same direct Push recipe for both exact frontier representations."""
+    if (not 2 <= world <= 128 or capabilities.get(DENSE_COLOR_ABI) is not True
+            or capabilities.get("segmented_packet_transport_v1") is not True
+            or any(key in env for key in (*BITMAP_OWNER_LAYOUT_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV,
+                                          "MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH"))
+            or env.get("MGBFS_BITMAP_DENSE_PREFIX", "flat") != "flat"
+            or any(env.get(key, "0") != "0" for key in (
+                "MGBFS_BITMAP_DENSE_ACTIVE_INDEX", "MGBFS_DENSE_XOR_PULL", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
+                "MGBFS_SEGMENT_DENSE_OWNER_ADAPT", "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS",
+            ))):
+        return {}
+    if product is None:
+        from .owner_layout_evidence import has_relative_order_certificate
+
+        if (capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is not True
+                or not materialized.launch_options.get("bitmap_pack4")
+                or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") not in ("auto", "1")
+                or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "0")
+                or graph.generator_count != graph.state_elements - 1
+                or not has_relative_order_certificate(graph)):
+            return {}
+        memory, direct, adjacent = materialized, "0", "1"
+    else:
+        if (env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") not in ("auto", "0")
+                or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "1")):
+            return {}
+        memory, domain, direct, adjacent = product.memory, product.domain, "1", "0"
+    options = memory.launch_options
+    # The flat CUDA prefix scans 512 ranks per tile and CUB accepts int items.
+    if (not world <= domain <= world * 512 * ((1 << 31) - 1)
+            or options.get("transport") != "compact"
+            or options.get("bitmap_owner_layout") not in (None, "cyclic")
+            or options.get("bitmap_owner_page", 0) != 0
+            or options.get("_owner_layout_plan") is not None):
+        return {}
+    options = dict(options, shards=1, bitmap_owner_layout="cyclic")
+    workers = replace(memory.workers, direct_rank=direct, adjacent_rank=adjacent, xor_pull="0",
+                      dense_prefix="flat", dense_active_index="0")
+    return {
+        name: RankedDenseArm(replace(memory, launch_options=options, workers=replace(workers, dense_color_bits=bits)),
+                             domain)
+        for name, bits in ((DENSE_COLOR_CONTROL, "3"), (DENSE_COLOR_ARM, "2"))
+    }
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.workers.local_direct_rank == "1":
@@ -574,6 +624,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             arms[LOCAL_DIRECT_RANK_ARM] = RankedDenseArm(*local)
     product = arms.get("ranked_dense_product")
     if compact_allowed and not save_all_states:
+        arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
         if (world > 1 and product is not None and product.domain >= world
                 and capabilities.get("bitmap_dense_direct_owner_adaptation_v1") is True
@@ -696,7 +747,7 @@ class WorkerPlan:
 
     direct_rank: Literal["0", "1"] | None = None
     local_direct_rank: Literal["1"] | None = None
-    adjacent_rank: Literal["1"] | None = None
+    adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
@@ -706,7 +757,9 @@ class WorkerPlan:
     hash_index_host_bytes: str | None = None
     rank_prefilter: Literal["auto"] | None = None
     hash_full_history: Literal["1"] | None = None
-    dense_prefix: Literal["auto", "grouped"] | None = None
+    dense_prefix: Literal["auto", "flat", "grouped"] | None = None
+    dense_active_index: Literal["0"] | None = None
+    dense_color_bits: Literal["2", "3"] | None = None
     cold_history: ColdHistoryBudget | None = None
 
     def apply(self, env: dict[str, str]) -> dict[str, str]:
@@ -725,6 +778,8 @@ class WorkerPlan:
             ("MGBFS_SEGMENT_DENSE_RANK_PREFILTER", self.rank_prefilter),
             ("MGBFS_SEGMENT_FULL_HISTORY", self.hash_full_history),
             ("MGBFS_BITMAP_DENSE_PREFIX", self.dense_prefix),
+            ("MGBFS_BITMAP_DENSE_ACTIVE_INDEX", self.dense_active_index),
+            (DENSE_COLOR_BITS_ENV, self.dense_color_bits),
         ):
             if value is not None:
                 worker_env[setting] = value

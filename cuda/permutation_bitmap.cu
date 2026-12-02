@@ -280,6 +280,84 @@ extern "C" int mgbfs_bitmap_accept_packet_v1(const MgbfsBitmapPacketOwnerArgs* a
  if(a.state_bytes==8&&!a.packed)return grouped?launch_packet_owner<int64_t,false,true>(a,stream):launch_packet_owner<int64_t,false,false>(a,stream);
  return int(cudaErrorInvalidValue);
 }
+
+namespace {
+
+using ColorPacketInput = MgbfsBoundedIncomingAction<uint8_t, false>;
+
+__global__ void accept_color_packet(ColorPacketInput input, uint32_t world, uint32_t owner,
+                                    uint64_t total, uint64_t owner_len, uint64_t* colors,
+                                    uint32_t bank, uint64_t* accepted, const uint32_t* selection,
+                                    uint32_t selected, uint32_t* error) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < selected;
+         i += blockDim.x * gridDim.x) {
+        const uint32_t child = selection ? selection[i] : i;
+        if (!input.valid(child, error)) continue;
+        if (cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(*error).load(cuda::memory_order_relaxed))
+            return;
+
+        const uint64_t id = input.route(child).hash;
+        const uint64_t local = id / world;
+        if (id >= total || id % world != owner || local >= owner_len) {
+            atomicOr(error, uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));
+            continue;
+        }
+
+        const uint32_t shift = 2 * (local % 32);
+        const uint64_t pair = uint64_t{3} << shift;
+        const uint64_t color = uint64_t{1} << (shift + bank);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> word(colors[local / 32]);
+        uint64_t previous = word.load(cuda::memory_order_relaxed);
+        bool claimed = false;
+        // A failed CAS can reflect a different position in this word. Retry
+        // only while this position itself is still unseen.
+        while (!(previous & pair)) {
+            if (word.compare_exchange_weak(previous, previous | color, cuda::memory_order_relaxed)) {
+                claimed = true;
+                break;
+            }
+        }
+        if (!claimed) continue;
+
+        const unsigned winners = __activemask();
+        if ((threadIdx.x & 31u) == unsigned(__ffs(int(winners)) - 1))
+            atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
+    }
+}
+
+}  // namespace
+
+extern "C" int mgbfs_bitmap_accept_color_packet_v1(const MgbfsBitmapPacketOwnerArgs* args,
+                                                  uint32_t grouped, void* stream) {
+    if (!args || grouped) return int(cudaErrorInvalidValue);
+    const auto& a = *args;
+    if (!a.elements || a.elements > 64 || (a.state_bytes != 1 && a.state_bytes != 8)
+        || a.packed > 1 || (a.packed && (a.state_bytes != 1 || a.elements > packed_route_max_elements))
+        || !a.world || a.world > 128 || a.owner >= a.world || !a.total
+        || a.shards != 1 || a.shard || a.raw_begin || a.bank > 1 || a.global_count || a.limit
+        || !a.capacity || a.capacity >= 0x80000000u || a.visible > a.capacity || a.selected > a.capacity
+        || (!a.selection && a.selected != a.visible) || !a.records || !a.counts
+        || !a.active.states || a.active.banks || !a.active.capacity || a.active.capacity < a.owner_len
+        || !a.accepted || !a.error)
+        return int(cudaErrorInvalidValue);
+    const uint64_t owner_len = a.owner < a.total ? 1 + (a.total - 1 - a.owner) / a.world : 0;
+    if (a.owner_len != owner_len) return int(cudaErrorInvalidValue);
+    if (!a.selected) return 0;
+
+    // Both local and received packets have already been rebased to one
+    // queue. The original owner is used only to validate the decoded rank.
+    const ColorPacketInput input{{
+        a.elements, a.capacity, a.capacity, 1, 0, 1, 0, 1,
+        nullptr, nullptr, a.records, a.records, a.counts, a.counts, nullptr,
+    }, a.visible};
+    uint32_t blocks = (a.selected + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    accept_color_packet<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        input, a.world, a.owner, a.total, owner_len, static_cast<uint64_t*>(a.active.states),
+        a.bank, a.accepted, a.selection, a.selected, a.error);
+    return int(cudaGetLastError());
+}
+
 extern "C" int mgbfs_bitmap_accept(uint32_t state_bytes,uint32_t packed,uint32_t elements,const void* local,const void* remote,
  const GenericRouteRecord* lm,const GenericRouteRecord* rm,const uint32_t* lc,const uint32_t* rc,uint32_t rank,uint32_t world,
  uint32_t owner,uint64_t total,uint64_t owner_len,uint64_t* bits,uint32_t shard,uint32_t shards,uint32_t q,uint32_t visible,

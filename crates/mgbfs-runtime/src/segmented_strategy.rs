@@ -554,6 +554,16 @@ pub fn bitmap_dense_generation_transfer_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_ranked_colors_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        crate::segmented_distributed_native::dense_colors_capability()
+            && packet_transport_abi_ready()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_local_direct_rank_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

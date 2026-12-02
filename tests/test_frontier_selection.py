@@ -794,6 +794,67 @@ def test_signed_mixed_rank_uses_unpacked_capability_and_keeps_materialized_contr
     assert "ranked_dense_product" not in compile_arms(capable, 2, env={"MGBFS_DENSE_PRODUCT_RANK": "0"})
 
 
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_ranked_dense_colors_uses_matched_push_control(adjacent):
+    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL
+
+    if adjacent:
+        order = list(range(8))
+        generators = []
+        for i in range(len(order) - 1):
+            move = order.copy()
+            move[i], move[i + 1] = move[i + 1], move[i]
+            generators.append(move)
+        graph = GraphDefinition.permutation(generators, order)
+    else:
+        graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)))
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_pack4_experimental_v1", "bitmap_dense_rank_interval_v1", "bitmap_dense_relative_adjacent_rank_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        DENSE_COLOR_ABI,
+    ), True)
+    candidate, geometry = automatic_dense(
+        graph, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 2, compact_allowed=True,
+    )
+    baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
+
+    def compile_arms(caps, *, env=None, world=2, archive=False):
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, caps, env or {},
+            balanced_key="current", automatic=True, world=world, compact_allowed=world > 1,
+            save_all_states=archive, dense=candidate, dense_geometry=geometry,
+        )
+
+    arms = compile_arms(capabilities)
+    control, colors = arms[DENSE_COLOR_CONTROL], arms[DENSE_COLOR_ARM]
+    assert control.rank_domain == colors.rank_domain == geometry[0]
+    control_options, control_env = control.memory.compile_launch({})
+    color_options, color_env = colors.memory.compile_launch({})
+    assert color_options == control_options == {
+        "bitmap_frontier": "dense", "bitmap_pack4": True, "bitmap_owner_layout": "cyclic",
+        "transport": "compact", "shards": 1,
+    }
+    assert color_env == dict(control_env, **{DENSE_COLOR_BITS_ENV: "2"})
+    assert control_env == {
+        "MGBFS_DENSE_PRODUCT_RANK": "0" if adjacent else "1",
+        "MGBFS_DENSE_ADJACENT_RANK": "1" if adjacent else "0",
+        "MGBFS_DENSE_XOR_PULL": "0", "MGBFS_BITMAP_DENSE_PREFIX": "flat",
+        "MGBFS_BITMAP_DENSE_ACTIVE_INDEX": "0", DENSE_COLOR_BITS_ENV: "3",
+    }
+    for rejected in (compile_arms(dict(capabilities, **{DENSE_COLOR_ABI: False})),
+                     compile_arms(capabilities, world=1), compile_arms(capabilities, archive=True),
+                     compile_arms(capabilities, env={DENSE_COLOR_BITS_ENV: "3"}),
+                     compile_arms(capabilities, env={"MGBFS_DENSE_XOR_PULL": "mixed-auto"}),
+                     compile_arms(capabilities, env={"MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "auto"}),
+                     compile_arms(capabilities, env={"MGBFS_BITMAP_DENSE_ACTIVE_INDEX": "1"}),
+                     compile_arms(capabilities, env={"MGBFS_BITMAP_DENSE_PREFIX": "grouped"}),
+                     compile_arms(capabilities, env={"MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "1"}),
+                     compile_arms(capabilities, env={"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"})):
+        assert DENSE_COLOR_ARM not in rejected and DENSE_COLOR_CONTROL not in rejected
+        assert "ranked_dense" in rejected
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)

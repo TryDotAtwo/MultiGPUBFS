@@ -10,6 +10,8 @@ from ._topspin import FrontierUnavailable
 from .memory_admission import (
     COLD_HISTORY_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
+    DENSE_COLOR_ARM,
+    DENSE_COLOR_CONTROL,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
@@ -38,6 +40,7 @@ _RANK_PREFILTER_CONTROLS = {
     CYCLIC_ADJACENT_PREFILTER_ARM: "ranked_dense",
 }
 _MATCHED_CONTROLS = (
+    (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL),
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
@@ -239,6 +242,23 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if not compatible:
         return base["candidate"], evidence
     comparable = [base, *compatible]
+
+    color = next((row for row in compatible if row["candidate"] == DENSE_COLOR_ARM), None)
+    if color is not None:
+        control = next((row for row in comparable if row["candidate"] == DENSE_COLOR_CONTROL), None)
+        candidate = color["dense_color_layout"]
+        if (not _matched_rank_geometry(color, control)
+                or color.get("admitted_batches") is None
+                or color["admitted_batches"] != control.get("admitted_batches")
+                or candidate["shape"] != control["dense_color_layout"]["shape"]
+                or candidate["workspace_bytes_by_rank"] != control["dense_color_layout"]["workspace_bytes_by_rank"]):
+            evidence["dense_color_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+            comparable.remove(color)
+        else:
+            evidence["dense_color_comparison"] = {
+                "control_bytes_by_rank": control["dense_color_layout"]["storage_bytes_by_rank"],
+                "candidate_bytes_by_rank": candidate["storage_bytes_by_rank"],
+            }
 
     loop_free = next((row for row in compatible if row["candidate"] == LOOP_FREE_HASH_ARM), None)
     if loop_free is not None:
@@ -618,7 +638,8 @@ def _dense_owner_swap_pairs(ranks, depths):
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
-                  "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs"):
+                  "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
+                  "dense_color_layout"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -928,6 +949,28 @@ def _mixed_push_shape(report, domain, *, allow_pull=False):
     return shape
 
 
+def _dense_color_layout(report, domain, bits):
+    shape = _dense_generation_shape(report, domain)
+    if not shape:
+        return None
+    storage, workspace = [], []
+    for rank, layout in zip(report["segment_memory_by_rank"], shape):
+        rows = layout["rows"]
+        expected = 8 * (max(1, (rows + 31) // 32) if bits == 2 else 3 * max(1, (rows + 63) // 64))
+        scratch = rank.get("frontier_workspace_bytes")
+        if (layout["layout"] != "cyclic" or layout["prefix_layout"] != "flat"
+                or rank["frontier_tile_index"].get("capacity_tiles") != 0
+                or "generation_parent_format" in rank
+                or rank["packet_transport"].get("destination_rank_logical_owner") != layout["owner"]
+                or rank.get("bitmap_storage_bits_per_state") != bits
+                or rank.get("bitmap_storage_bytes") != expected
+                or type(scratch) is not int or scratch <= 0):
+            return None
+        storage.append(expected)
+        workspace.append(scratch)
+    return {"shape": shape, "storage_bytes_by_rank": storage, "workspace_bytes_by_rank": workspace}
+
+
 def _dense_mixed_tail_policy(ranks):
     policy = ranks[0].get("dense_mixed_tail_policy") if ranks else None
     if (not isinstance(policy, dict) or policy.get("exchange") not in ("local", "sparse_peers", "all_gather")
@@ -1234,6 +1277,14 @@ def confirms_execution(selection, report):
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
     selected = selection.get("selected")
+    if selected in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+        expected_layout = selection.get("selected_dense_color_layout")
+        color_domain = expected_layout["shape"][0]["domain"] if expected_layout else None
+        bits = 2 if selected == DENSE_COLOR_ARM else 3
+        layout_verified = expected_layout is not None and _dense_color_layout(report, color_domain, bits) == expected_layout
+        selection["production_dense_color_confirmed"] = layout_verified
+        if not layout_verified:
+            return False
     if dormant_pull:
         witness = selection["mixed_pull_dormant_prefix"]
         ranks = report.get("segment_memory_by_rank", ())
@@ -1556,6 +1607,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if peaks is not None:
                     attempt["mapped_hash_index_peak_bytes_by_rank"] = peaks
             product_domain = product_domains.get(candidate)
+            if candidate in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL):
+                layout = _dense_color_layout(report, dense_domains.get(candidate), 2 if candidate == DENSE_COLOR_ARM else 3)
+                if layout is None:
+                    attempt["comparison_excluded"] = "DENSE_COLOR_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["dense_color_layout"] = layout
             if product_domain is not None:
                 generators = _product_rank_evidence(report, product_domain)
                 if generators is None:
@@ -1825,7 +1882,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         # that actually change hash storage or the owner index first.
         generation_arms = ("hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
                            DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
-        priority = [key for key in priority if key not in generation_arms]
+        priority = [DENSE_COLOR_CONTROL, DENSE_COLOR_ARM, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
         return list(dict.fromkeys([
@@ -2087,7 +2144,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         attempt["candidate"] for attempt in final["attempts"]
         if attempt.get("comparison_excluded") in {
             "DIRECT_RANK_PLAN_NOT_VERIFIED", "SEGMENTED_EXCHANGE_NOT_VERIFIED", "HASH_FULL_HISTORY_NOT_VERIFIED",
-            "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED",
+            "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED", "DENSE_COLOR_PLAN_NOT_VERIFIED",
             "LOOP_FREE_ROUTE_NOT_VERIFIED", "DENSE_GENERATION_PLAN_NOT_VERIFIED",
         }
     }

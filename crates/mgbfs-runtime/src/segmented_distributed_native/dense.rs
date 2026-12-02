@@ -1,8 +1,8 @@
 //! Two ranked frontier bitmaps and bounded expansion scratch for the stock scheduler.
 
 use super::{
-    BitmapDeviceDomain, BitmapState, PinnedStatus, Range, RawBuffer, SegmentLayout,
-    SegmentedDistributedBfs, SEGMENT_COUNTER_BYTES,
+    BitmapDeviceDomain, BitmapPacketOwnerFn, BitmapState, PinnedStatus, Range, RawBuffer,
+    SegmentLayout, SegmentedDistributedBfs, SEGMENT_COUNTER_BYTES,
 };
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, PositionOrbitDomain};
@@ -308,6 +308,68 @@ type SelectLocals = unsafe extern "C" fn(
     *mut c_void,
 ) -> i32;
 type ActiveScratch = unsafe extern "C" fn(u32, *mut usize, *mut usize) -> i32;
+type ColorPrefix =
+    unsafe extern "C" fn(*const u64, u64, u32, *mut u64, *mut c_void, usize, *mut c_void) -> i32;
+type ColorSelect = unsafe extern "C" fn(
+    *const u64,
+    u64,
+    u32,
+    *const u64,
+    u64,
+    u32,
+    *mut u64,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type ColorMaterialize = unsafe extern "C" fn(
+    *const u64,
+    u64,
+    u32,
+    *const u64,
+    u64,
+    u32,
+    BitmapDeviceDomain,
+    u32,
+    u32,
+    u32,
+    u64,
+    u32,
+    *mut c_void,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type ColorRetire = unsafe extern "C" fn(*mut u64, u64, u32, *mut c_void) -> i32;
+
+#[derive(Clone, Copy)]
+pub(super) struct DenseColorFns {
+    prefix: ColorPrefix,
+    select: ColorSelect,
+    materialize: ColorMaterialize,
+    retire: ColorRetire,
+    pub(super) owner: BitmapPacketOwnerFn,
+}
+
+impl DenseColorFns {
+    pub(super) fn load() -> Option<Self> {
+        macro_rules! load {
+            ($name:literal, $ty:ty) => {{
+                let address = symbol(concat!($name, "\0").as_bytes());
+                if address.is_null() {
+                    return None;
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(address) }
+            }};
+        }
+        Some(Self {
+            prefix: load!("mgbfs_dense_color_prefix_v1", ColorPrefix),
+            select: load!("mgbfs_dense_color_select_local_v1", ColorSelect),
+            materialize: load!("mgbfs_dense_color_materialize_v1", ColorMaterialize),
+            retire: load!("mgbfs_dense_color_retire_v1", ColorRetire),
+            owner: load!("mgbfs_bitmap_accept_color_packet_v1", BitmapPacketOwnerFn),
+        })
+    }
+}
+
 type ActiveInit = unsafe extern "C" fn(*mut u64, *mut u64, *mut u32, u32, *mut c_void) -> i32;
 type ActiveSeed = unsafe extern "C" fn(*mut u64, u64, *mut c_void) -> i32;
 type ActiveRebuild = unsafe extern "C" fn(*mut u64, u64, *mut c_void) -> i32;
@@ -506,6 +568,13 @@ impl DenseFns {
         })
     }
 
+    pub(super) fn color_workspace(self, owner_len: u64) -> Result<DenseWorkspace> {
+        if owner_len.div_ceil(512) > i32::MAX as u64 {
+            return Err("DENSE_COLOR_INDEX_RANGE".into());
+        }
+        self.workspace(owner_len, false, self.standard)
+    }
+
     fn workspace(
         self,
         owner_len: u64,
@@ -595,10 +664,14 @@ impl DenseWorkspace {
     }
 
     pub(super) fn required(self, bitmap_plane: u64) -> u128 {
+        self.required_with_storage(3 * bitmap_plane as u128)
+    }
+
+    pub(super) fn required_with_storage(self, storage: u128) -> u128 {
         let extra = self
             .active
             .map_or(0, |active| active.arena_bytes() + 2 * active.header);
-        3 * u128::from(bitmap_plane) + self.prefix as u128 + self.scratch() as u128 + extra as u128
+        storage + self.prefix as u128 + self.scratch() as u128 + extra as u128
     }
 }
 
@@ -624,6 +697,7 @@ pub(super) struct DenseBitmap {
     prefix_fns: DensePrefixFns,
     grouped_prefix: bool,
     banks: RawBuffer,
+    colors: Option<DenseColorFns>,
     bank_bytes: usize,
     prefix: RawBuffer,
     scan_scratch: RawBuffer,
@@ -641,16 +715,22 @@ impl DenseBitmap {
         fns: DenseFns,
         bank_bytes: usize,
         workspace: DenseWorkspace,
+        colors: Option<DenseColorFns>,
         device: i32,
         stream: *mut c_void,
     ) -> Result<Self> {
-        if let Some(result) = Self::try_new(fns, bank_bytes, workspace, device, stream)? {
+        if let Some(result) = Self::try_new(fns, bank_bytes, workspace, colors, device, stream)? {
             return Ok(result);
         }
         if workspace.active.is_some() {
-            if let Some(result) =
-                Self::try_new(fns, bank_bytes, workspace.sequential(), device, stream)?
-            {
+            if let Some(result) = Self::try_new(
+                fns,
+                bank_bytes,
+                workspace.sequential(),
+                None,
+                device,
+                stream,
+            )? {
                 return Ok(result);
             }
         }
@@ -661,13 +741,19 @@ impl DenseBitmap {
         fns: DenseFns,
         bank_bytes: usize,
         workspace: DenseWorkspace,
+        colors: Option<DenseColorFns>,
         device: i32,
         stream: *mut c_void,
     ) -> Result<Option<Self>> {
         let stride = bank_bytes
             .checked_add(workspace.active.map_or(0, |layout| layout.header))
             .ok_or("DENSE_BITMAP_SIZE_OVERFLOW")?;
-        let buffers = stride.checked_mul(2).ok_or("DENSE_BITMAP_SIZE_OVERFLOW")?;
+        let buffers = if colors.is_some() {
+            debug_assert!(workspace.active.is_none() && !workspace.grouped);
+            bank_bytes
+        } else {
+            stride.checked_mul(2).ok_or("DENSE_BITMAP_SIZE_OVERFLOW")?
+        };
         let Some(banks) = RawBuffer::try_new(buffers, device)? else {
             return Ok(None);
         };
@@ -698,6 +784,7 @@ impl DenseBitmap {
             prefix_fns: workspace.prefix_fns,
             grouped_prefix: workspace.grouped,
             banks,
+            colors,
             bank_bytes,
             prefix,
             scan_scratch,
@@ -753,7 +840,11 @@ impl DenseBitmap {
 
     pub(super) fn bytes(&self) -> (usize, usize) {
         (
-            2 * self.bank_bytes,
+            if self.colored() {
+                self.bank_bytes
+            } else {
+                2 * self.bank_bytes
+            },
             self.prefix.bytes
                 + self.scan_scratch.bytes
                 + self
@@ -765,12 +856,19 @@ impl DenseBitmap {
     }
 
     pub(super) fn bank(&self, bank: u32) -> *mut u64 {
+        if self.colored() {
+            return self.banks.ptr.cast();
+        }
         let header = self
             .active
             .as_ref()
             .map_or(0, |active| active.layout.header);
         self.banks
             .at((self.bank_bytes + header) * bank as usize + header)
+    }
+
+    pub(super) fn colored(&self) -> bool {
+        self.colors.is_some()
     }
 
     pub(super) fn destination_kind(&self) -> u32 {
@@ -833,6 +931,19 @@ impl DenseBitmap {
         if id >= owner_len {
             return Err("DENSE_BITMAP_SEED_RANGE".into());
         }
+        if self.colored() {
+            let offset = usize::try_from(id / 32).map_err(|_| "DENSE_BITMAP_SEED_RANGE")?;
+            let color = 1u64 << (2 * (id % 32));
+            let one = 1u64;
+            for (target, value) in [(unsafe { self.bank(0).add(offset) }, &color), (count, &one)] {
+                crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                    cudaMemcpyAsync(target.cast(), (value as *const u64).cast(), 8, 1, stream)
+                })?;
+            }
+            return crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(stream)
+            });
+        }
         let offset = usize::try_from(id / 64).map_err(|_| "DENSE_BITMAP_SEED_RANGE")?;
         let bit = 1u64 << (id % 64);
         let one = 1u64;
@@ -869,6 +980,14 @@ impl DenseBitmap {
         retired_rows: u64,
         stream: *mut c_void,
     ) -> Result<()> {
+        if let Some(colors) = self.colors {
+            if retired_rows != 0 {
+                crate::generic_native::checked!(mgbfs_dense_color_retire_v1, unsafe {
+                    (colors.retire)(self.bank(bank), owner_len, bank, stream)
+                })?;
+            }
+            return Ok(());
+        }
         if let Some(active) = &self.active {
             // The retired bank has at most one active tile per live row.
             // Keep full launch geometry for a potentially saturated list.
@@ -963,16 +1082,30 @@ impl DenseBitmap {
             }
         }
         if indexed == 0 {
-            crate::generic_native::checked!(dense_bitmap_prefix, unsafe {
-                (self.prefix_fns.prefix)(
-                    self.bank(range.bank),
-                    owner_len,
-                    self.prefix.ptr.cast(),
-                    self.scan_scratch.ptr,
-                    self.scan_scratch.bytes,
-                    stream,
-                )
-            })?;
+            let bits = self.bank(range.bank);
+            let code = unsafe {
+                if let Some(colors) = self.colors {
+                    (colors.prefix)(
+                        bits,
+                        owner_len,
+                        range.bank,
+                        self.prefix.ptr.cast(),
+                        self.scan_scratch.ptr,
+                        self.scan_scratch.bytes,
+                        stream,
+                    )
+                } else {
+                    (self.prefix_fns.prefix)(
+                        bits,
+                        owner_len,
+                        self.prefix.ptr.cast(),
+                        self.scan_scratch.ptr,
+                        self.scan_scratch.bytes,
+                        stream,
+                    )
+                }
+            };
+            crate::generic_native::checked!(dense_bitmap_prefix, code)?;
         }
         self.index.set(Some((range.bank, indexed)));
         if staged {
@@ -1024,6 +1157,28 @@ impl DenseBitmap {
         error: *mut u32,
         stream: *mut c_void,
     ) -> Result<()> {
+        if let Some(colors) = self.colors {
+            self.indexed_tiles(bank)?;
+            return crate::generic_native::checked!(mgbfs_dense_color_materialize_v1, unsafe {
+                (colors.materialize)(
+                    self.bank(bank),
+                    bitmap.owner_len,
+                    bank,
+                    self.prefix.ptr.cast(),
+                    start,
+                    rows,
+                    bitmap.domain,
+                    world,
+                    bitmap.owner,
+                    bitmap.owner_page,
+                    bitmap.owner_boundary,
+                    state_bytes,
+                    target,
+                    error,
+                    stream,
+                )
+            });
+        }
         match self.indexed_tiles(bank)? {
             Some((active, count)) => {
                 crate::generic_native::checked!(
@@ -1105,6 +1260,22 @@ impl DenseBitmap {
         error: *mut u32,
         stream: *mut c_void,
     ) -> Result<()> {
+        if let Some(colors) = self.colors {
+            self.indexed_tiles(bank)?;
+            return crate::generic_native::checked!(mgbfs_dense_color_select_local_v1, unsafe {
+                (colors.select)(
+                    self.bank(bank),
+                    bitmap.owner_len,
+                    bank,
+                    self.prefix.ptr.cast(),
+                    start,
+                    rows,
+                    locals,
+                    error,
+                    stream,
+                )
+            });
+        }
         match self.indexed_tiles(bank)? {
             Some((active, count)) => {
                 crate::generic_native::checked!(
@@ -1966,9 +2137,15 @@ impl SegmentedDistributedBfs {
                 }
                 let bits = RawBuffer::try_new(new_bank_bytes, device)?
                     .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
-                let next =
-                    DenseBitmap::try_new(dense.fns, new_bank_bytes, workspace, device, stream)?
-                        .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
+                let next = DenseBitmap::try_new(
+                    dense.fns,
+                    new_bank_bytes,
+                    workspace,
+                    None,
+                    device,
+                    stream,
+                )?
+                .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
                 Some((bits, next))
             } else {
                 None

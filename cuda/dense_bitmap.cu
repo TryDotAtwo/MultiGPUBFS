@@ -18,8 +18,11 @@ constexpr uint32_t block_size = 256;
 constexpr uint32_t wide_group_tiles = 128;
 constexpr uint32_t small_active_tiles = 128;
 constexpr uint32_t wide_scan_chunk = 1u << 20;
+constexpr uint32_t states_per_color_word = 32;
+constexpr uint64_t color_low_bits = 0x5555555555555555ull;
 static_assert(block_size % words_per_tile == 0);
 static_assert((wide_group_tiles - 1) * bits_per_tile <= UINT16_MAX);
+static_assert(bits_per_tile == words_per_tile * 64);
 
 uint64_t tiles_for(uint64_t bits) {
     return bits / bits_per_tile + (bits % bits_per_tile != 0);
@@ -44,20 +47,60 @@ __device__ uint64_t bitmap_word(const uint64_t* bits, uint64_t index, uint64_t o
     return remain >= 64 ? word : word & ((uint64_t{1} << remain) - 1);
 }
 
-__device__ uint32_t tile_population(const uint64_t* bits, uint64_t tile, uint64_t owner_len) {
+__device__ uint64_t color_matches(uint64_t word, uint32_t bank, uint64_t remaining) {
+    const uint64_t low = word & color_low_bits;
+    const uint64_t high = (word >> 1) & color_low_bits;
+    const uint64_t active = bank == 0 ? low & ~high : high & ~low;
+    return remaining >= states_per_color_word ? active : active & ((uint64_t{1} << (2 * remaining)) - 1);
+}
+
+template<bool Colored>
+constexpr uint32_t states_per_frontier_word = Colored ? states_per_color_word : 64;
+
+template<bool Colored>
+__device__ uint64_t frontier_word(const uint64_t* bits, uint64_t index,
+                                 uint64_t owner_len, uint32_t bank) {
+    if constexpr (Colored) {
+        const uint64_t first = index * states_per_color_word;
+        if (first >= owner_len) return 0;
+        // The current color is stable, but the owner may claim a different
+        // field of the same word while this stream enumerates the frontier.
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> word(
+            const_cast<uint64_t&>(bits[index]));
+        return color_matches(word.load(cuda::memory_order_relaxed), bank, owner_len - first);
+    } else {
+        return bitmap_word(bits, index, owner_len);
+    }
+}
+
+template<bool Colored = false>
+__device__ uint32_t tile_population(const uint64_t* bits, uint64_t tile,
+                                    uint64_t owner_len, uint32_t bank = 0) {
+    constexpr uint32_t tile_words = bits_per_tile / states_per_frontier_word<Colored>;
     uint32_t count = 0;
     #pragma unroll
-    for (uint32_t word = 0; word < words_per_tile; ++word)
-        count += __popcll(bitmap_word(bits, tile * words_per_tile + word, owner_len));
+    for (uint32_t word = 0; word < tile_words; ++word)
+        count += __popcll(frontier_word<Colored>(bits, tile * tile_words + word, owner_len, bank));
     return count;
 }
 
+template<bool Colored>
 __global__ void count_tiles(const uint64_t* bits, uint64_t owner_len, const uint32_t* active_tiles,
-                            uint64_t count_tiles, uint64_t* prefix) {
+                            uint64_t count_tiles, uint64_t* prefix, uint32_t bank) {
     for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < count_tiles;
          index += uint64_t(blockDim.x) * gridDim.x) {
         const uint64_t tile = active_tiles ? active_tiles[index] : index;
-        prefix[index + 1] = tile_population(bits, tile, owner_len);
+        prefix[index + 1] = tile_population<Colored>(bits, tile, owner_len, bank);
+    }
+}
+
+__global__ void retire_color(uint64_t* state, uint64_t owner_len, uint64_t words, uint32_t bank) {
+    for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; index < words;
+         index += uint64_t(blockDim.x) * gridDim.x) {
+        const uint64_t word = state[index];
+        const uint64_t active = color_matches(word, bank, owner_len - index * states_per_color_word);
+        // The layer boundary has drained every arena user; each thread owns one word.
+        state[index] = word | (bank == 0 ? active << 1 : active);
     }
 }
 
@@ -229,11 +272,12 @@ __device__ uint64_t find_prefix(const Offset* prefix, uint64_t count, uint64_t o
     return low;
 }
 
+template<bool Colored>
 __device__ uint64_t select_local(const uint64_t* bits, uint64_t owner_len,
                                  const uint64_t* prefix, const uint32_t* active_tiles,
-                                 uint64_t tiles, uint64_t ordinal, bool wide) {
+                                 uint64_t tiles, uint64_t ordinal, bool wide, uint32_t bank) {
     uint64_t tile;
-    if (wide) {
+    if (!Colored && wide) {
         const uint64_t groups = groups_for(tiles);
         if (ordinal >= prefix[groups]) return owner_len;
         const uint64_t group = find_prefix(prefix, groups, ordinal);
@@ -251,25 +295,29 @@ __device__ uint64_t select_local(const uint64_t* bits, uint64_t owner_len,
         ordinal -= prefix[slot];
         tile = active_tiles ? active_tiles[slot] : slot;
     }
-    const uint64_t word_start = tile * words_per_tile;
+    constexpr uint32_t word_states = states_per_frontier_word<Colored>;
+    constexpr uint32_t tile_words = bits_per_tile / word_states;
+    const uint64_t word_start = tile * tile_words;
     #pragma unroll
-    for (uint32_t within = 0; within < words_per_tile; ++within) {
+    for (uint32_t within = 0; within < tile_words; ++within) {
         const uint64_t index = word_start + within;
-        const uint64_t word = bitmap_word(bits, index, owner_len);
+        const uint64_t word = frontier_word<Colored>(bits, index, owner_len, bank);
         const uint32_t count = __popcll(word);
-        if (ordinal < count) return index * 64 + select_bit(word, uint32_t(ordinal));
+        if (ordinal < count)
+            return index * word_states + select_bit(word, uint32_t(ordinal)) / (Colored ? 2 : 1);
         ordinal -= count;
     }
     return owner_len;
 }
 
+template<bool Colored>
 __global__ void materialize_locals(const uint64_t* bits, uint64_t owner_len,
                                    const uint64_t* prefix, const uint32_t* active_tiles,
                                    uint64_t tiles, uint64_t start, uint32_t rows, bool wide,
-                                   uint64_t* locals, uint32_t* error) {
+                                   uint64_t* locals, uint32_t* error, uint32_t bank) {
     for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
          row += uint64_t(blockDim.x) * gridDim.x) {
-        const auto local = select_local(bits, owner_len, prefix, active_tiles, tiles, start + row, wide);
+        const auto local = select_local<Colored>(bits, owner_len, prefix, active_tiles, tiles, start + row, wide, bank);
         if (local == owner_len) atomicOr(error, 8u);
         locals[row] = local;
     }
@@ -439,16 +487,16 @@ __device__ bool unrank_relative_order(BitmapDeviceDomain domain, uint64_t rank,
     return rank == 0;
 }
 
-template<uint32_t StateBytes>
+template<uint32_t StateBytes, bool Colored>
 __global__ void materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
                             const uint32_t* active_tiles, uint64_t tiles,
                             uint64_t start, uint32_t rows, BitmapDeviceDomain domain, uint32_t world,
                             uint32_t owner, uint32_t page, uint64_t boundary,
-                            bool wide, void* soa, uint32_t* error) {
+                            bool wide, void* soa, uint32_t* error, uint32_t bank) {
     for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
          row += uint64_t(blockDim.x) * gridDim.x) {
         const uint64_t ordinal = start + row;
-        const uint64_t local = select_local(bits, owner_len, prefix, active_tiles, tiles, ordinal, wide);
+        const uint64_t local = select_local<Colored>(bits, owner_len, prefix, active_tiles, tiles, ordinal, wide, bank);
         Output<StateBytes> output{soa, rows, uint32_t(row)};
         bool valid = false;
         if (local != owner_len) {
@@ -499,16 +547,20 @@ extern "C" int mgbfs_dense_bitmap_grouped_prefix_scratch_v1(uint64_t owner_len, 
     return prefix_scratch(owner_len, prefix_bytes, scratch_bytes, true);
 }
 
+template<bool Colored = false>
 static int build_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t* prefix,
-                        void* scratch, size_t scratch_bytes, void* stream, bool grouped) {
+                        void* scratch, size_t scratch_bytes, void* stream, bool grouped,
+                        uint32_t bank = 0) {
     const uint64_t tiles = tiles_for(owner_len);
+    if (Colored && (bank > 1 || grouped || uses_wide_prefix(tiles))) return int(cudaErrorInvalidValue);
     if (!prefix || (tiles && (!bits || !scratch))) return int(cudaErrorInvalidValue);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const cudaError_t initialized = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
     if (initialized != cudaSuccess || !tiles) return int(initialized);
-    if (grouped || uses_wide_prefix(tiles))
+    if (!Colored && (grouped || uses_wide_prefix(tiles)))
         return int(build_wide_prefix(bits, owner_len, tiles, prefix, scratch, scratch_bytes, cuda_stream));
-    count_tiles<<<blocks_for(tiles), block_size, 0, cuda_stream>>>(bits, owner_len, nullptr, tiles, prefix);
+    count_tiles<Colored><<<blocks_for(tiles), block_size, 0, cuda_stream>>>(
+        bits, owner_len, nullptr, tiles, prefix, bank);
     const cudaError_t counted = cudaGetLastError();
     if (counted != cudaSuccess) return int(counted);
     return int(cub::DeviceScan::InclusiveSum(scratch, scratch_bytes, prefix + 1, prefix + 1, int(tiles), cuda_stream));
@@ -525,16 +577,37 @@ extern "C" int mgbfs_dense_bitmap_grouped_prefix_v1(const uint64_t* bits, uint64
     return build_prefix(bits, owner_len, prefix, scratch, scratch_bytes, stream, true);
 }
 
+extern "C" int mgbfs_dense_color_prefix_v1(const uint64_t* state, uint64_t owner_len, uint32_t bank,
+                                           uint64_t* prefix, void* scratch, size_t scratch_bytes,
+                                           void* stream) {
+    return build_prefix<true>(state, owner_len, prefix, scratch, scratch_bytes, stream, false, bank);
+}
+
+extern "C" int mgbfs_dense_color_retire_v1(uint64_t* state, uint64_t owner_len, uint32_t bank,
+                                           void* stream) {
+    if (bank > 1 || uses_wide_prefix(tiles_for(owner_len)) || (owner_len && !state))
+        return int(cudaErrorInvalidValue);
+    if (!owner_len) return 0;
+    const uint64_t words = owner_len / states_per_color_word + (owner_len % states_per_color_word != 0);
+    retire_color<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        state, owner_len, words, bank);
+    return int(cudaGetLastError());
+}
+
 // The materializer in this translation unit decodes exact rank-interval tags.
 extern "C" int mgbfs_dense_bitmap_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_multiset_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_wide_index_abi_v1() { return 1; }
 
+template<bool Colored = false>
 static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
                               const uint32_t* active_tiles, uint64_t tiles, uint64_t start,
                               uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
                               uint32_t page, uint64_t boundary, uint32_t state_bytes,
-                              void* soa, uint32_t* error, void* stream, bool grouped = false) {
+                              void* soa, uint32_t* error, void* stream, bool grouped = false,
+                              uint32_t bank = 0) {
+    if (Colored && (bank > 1 || grouped || active_tiles || uses_wide_prefix(tiles)))
+        return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
         || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64 || domain.total <= owner
@@ -558,13 +631,16 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     }
     const uint32_t blocks = blocks_for(rows);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-    const bool wide = !active_tiles && (grouped || uses_wide_prefix(tiles));
+    const bool wide = !Colored && !active_tiles && (grouped || uses_wide_prefix(tiles));
     if (state_bytes == 0 && domain.elements <= 16) {
-        materialize<0><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+        materialize<0, Colored><<<blocks, block_size, 0, cuda_stream>>>(
+            bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error, bank);
     } else if (state_bytes == 1) {
-        materialize<1><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+        materialize<1, Colored><<<blocks, block_size, 0, cuda_stream>>>(
+            bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error, bank);
     } else if (state_bytes == 8) {
-        materialize<8><<<blocks, block_size, 0, cuda_stream>>>(bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error);
+        materialize<8, Colored><<<blocks, block_size, 0, cuda_stream>>>(
+            bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error, bank);
     } else {
         return int(cudaErrorInvalidValue);
     }
@@ -586,6 +662,15 @@ extern "C" int mgbfs_dense_bitmap_grouped_materialize_v1(
     uint32_t page, uint64_t boundary, uint32_t state_bytes, void* soa, uint32_t* error, void* stream) {
     return launch_materialize(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
                               domain, world, owner, page, boundary, state_bytes, soa, error, stream, true);
+}
+
+extern "C" int mgbfs_dense_color_materialize_v1(
+    const uint64_t* state, uint64_t owner_len, uint32_t bank, const uint64_t* prefix,
+    uint64_t start, uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
+    uint32_t page, uint64_t boundary, uint32_t state_bytes, void* soa, uint32_t* error,
+    void* stream) {
+    return launch_materialize<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                                     domain, world, owner, page, boundary, state_bytes, soa, error, stream, false, bank);
 }
 
 extern "C" int mgbfs_dense_bitmap_active_scratch_v2(uint32_t capacity, size_t* header, size_t* scratch) {
@@ -661,7 +746,8 @@ extern "C" int mgbfs_dense_bitmap_active_prefix_v2(const uint64_t* bits, uint64_
     if (status != cudaSuccess) return int(status);
     status = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
     if (status != cudaSuccess) return int(status);
-    count_tiles<<<blocks_for(count), block_size, 0, cuda_stream>>>(bits, owner_len, sorted_tiles, count, prefix);
+    count_tiles<false><<<blocks_for(count), block_size, 0, cuda_stream>>>(
+        bits, owner_len, sorted_tiles, count, prefix, 0);
     status = cudaGetLastError();
     if (status != cudaSuccess) return int(status);
     return int(cub::DeviceScan::InclusiveSum(scratch, scratch_bytes, prefix + 1, prefix + 1,
@@ -678,15 +764,19 @@ extern "C" int mgbfs_dense_bitmap_active_materialize_v2(
                              owner, page, boundary, state_bytes, soa, error, stream);
 }
 
+template<bool Colored = false>
 static int launch_locals(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
                          const uint32_t* active_tiles, uint64_t count, uint64_t start, uint32_t rows,
-                         uint64_t* locals, uint32_t* error, void* stream, bool grouped = false) {
+                         uint64_t* locals, uint32_t* error, void* stream, bool grouped = false,
+                         uint32_t bank = 0) {
+    if (Colored && (bank > 1 || grouped || active_tiles || uses_wide_prefix(count)))
+        return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     if (!bits || !prefix || !locals || !error || !count || count > tiles_for(owner_len) ||
         start > UINT64_MAX - (rows - 1)) return int(cudaErrorInvalidValue);
-    const bool wide = !active_tiles && (grouped || uses_wide_prefix(count));
-    materialize_locals<<<blocks_for(rows), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
-        bits, owner_len, prefix, active_tiles, count, start, rows, wide, locals, error);
+    const bool wide = !Colored && !active_tiles && (grouped || uses_wide_prefix(count));
+    materialize_locals<Colored><<<blocks_for(rows), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        bits, owner_len, prefix, active_tiles, count, start, rows, wide, locals, error, bank);
     return int(cudaGetLastError());
 }
 
@@ -702,6 +792,13 @@ extern "C" int mgbfs_dense_bitmap_grouped_select_local_v1(
     uint64_t* locals, uint32_t* error, void* stream) {
     return launch_locals(bits, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
                          locals, error, stream, true);
+}
+
+extern "C" int mgbfs_dense_color_select_local_v1(
+    const uint64_t* state, uint64_t owner_len, uint32_t bank, const uint64_t* prefix,
+    uint64_t start, uint32_t rows, uint64_t* locals, uint32_t* error, void* stream) {
+    return launch_locals<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                               locals, error, stream, false, bank);
 }
 
 extern "C" int mgbfs_dense_bitmap_active_select_local_v2(

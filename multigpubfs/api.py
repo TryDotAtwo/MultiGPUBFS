@@ -688,6 +688,7 @@ class BfsSession:
                       or execution_selection.get("production_geometry_confirmed") is False
                       or execution_selection.get("production_adaptation_confirmed") is False
                       or execution_selection.get("production_direct_rank_confirmed") is False
+                      or execution_selection.get("production_dense_color_confirmed") is False
                       or execution_selection.get("production_transport_confirmed") is False
                       or execution_selection.get("production_loop_free_confirmed") is False
                       or ("production_mapped_hash_index_installations_by_rank" in execution_selection

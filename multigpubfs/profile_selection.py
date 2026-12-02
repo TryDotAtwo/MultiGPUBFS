@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .memory_admission import (BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available,
+from .memory_admission import (BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
@@ -139,7 +139,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
     product = profile.get("dense_product")
     dense = product if product is not None else interval
     frontier = "dense" if dense is not None else "queue"
-    if (env.get("MGBFS_BITMAP_FRONTIER", frontier) != frontier
+    if (env.get("MGBFS_BITMAP_FRONTIER", frontier) != frontier or env.get(DENSE_COLOR_BITS_ENV) not in (None, "3")
         or dense is None and (env.get("MGBFS_DENSE_ADJACENT_RANK") == "1" or any(key in env for key in (
             "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX", "MGBFS_BITMAP_DENSE_PREFIX",
         )))

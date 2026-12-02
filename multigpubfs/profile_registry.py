@@ -829,6 +829,7 @@ def _require_replayable_worker_plan(report, ranks, *, graph=None):
     selection = report.get("execution_selection")
     selected = selection.get("selected") if isinstance(selection, dict) else None
     if ((isinstance(selected, str) and selected in _UNREPLAYABLE_WORKER_SELECTIONS)
+            or any(rank.get("bitmap_storage_bits_per_state") == 2 for rank in ranks)
             or any(rank.get("dense_pull_action") == "mixed-radix" and rank.get("dense_pull_layers")
                    for rank in ranks)):
         raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")

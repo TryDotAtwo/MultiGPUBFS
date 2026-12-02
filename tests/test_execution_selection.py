@@ -1566,6 +1566,59 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     assert not confirms_execution(evidence, production)
 
 
+@pytest.mark.parametrize("issue", [None, "same-physical-peak", "different-geometry", "wrong-storage"])
+def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue):
+    compact, control = "ranked_dense_colors", "ranked_dense_colors_control"
+    domain = 1 << 16
+    plans = ("base", control, compact)
+
+    def launch(key, _target, depth, _deadline):
+        compact_arm = key == compact
+        peak = 768 if compact_arm and issue != "same-physical-peak" else 1024
+        report = _prefix_report(depth, 1.5 if compact_arm else 1.0, [peak << 20] * 2)
+        if key == "base":
+            return report
+        color_bits = 2 if compact_arm else 3
+        batch = 256 if compact_arm and issue == "different-geometry" else 512
+        layout = dict(world=2, shards=1, batch=batch, queue_capacity=16384, capacity=domain, state_bytes=1)
+        ranks = []
+        for owner in range(2):
+            packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                          wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                          tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=batch,
+                          tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                          adjacent_rank_action=True, product_rank_action=False, mixed_rank_action=False,
+                          rank_prefilter_policy="off", rank_prefilter_enabled=False,
+                          destination_rank_logical_owner=owner)
+            storage = color_bits * (domain // 16)
+            if compact_arm and issue == "wrong-storage":
+                storage += 8
+            ranks.append(dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                              bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
+                              bitmap_owner_rows=domain // 2, admitted_batch=batch,
+                              frontier_tile_index={"prefix_layout": "flat", "capacity_tiles": 0},
+                              frontier_workspace_bytes=4096, bitmap_storage_bits_per_state=color_bits,
+                              bitmap_storage_bytes=storage, packet_transport=packet))
+        return dict(report, world=2, rank_plans=[layout] * 2, segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), plans, "maxmemory", monotonic() + 3, launch, pilot_depth=14,
+        dense_domains={compact: domain, control: domain},
+    )
+    if issue is not None:
+        assert selected != compact
+        return
+    assert selected == compact and evidence["status"] == "MEASURED"
+    assert evidence["dense_color_comparison"] == {
+        "control_bytes_by_rank": [3 * (domain // 16)] * 2,
+        "candidate_bytes_by_rank": [2 * (domain // 16)] * 2,
+    }
+    production = launch(compact, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][1]["bitmap_storage_bits_per_state"] = 3
+    assert not confirms_execution(evidence, production)
+
+
 def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     plans = {"base": (1.0, 1000), "packed": (2.0, 400),
              "other": (2.0, 800), "alternate": (3.0, 900)}
