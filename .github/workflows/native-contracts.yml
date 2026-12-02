@@ -120,3 +120,5 @@ jobs:
           tests/test_profile_registry.py tests/test_profile_selection.py tests/test_atlas.py
           tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py
           tests/test_host_memory.py tests/test_external_pilots.py
+          tests/test_selective_build_diagnostics.py tests/test_fatbinary_inventory.py
+          tests/test_native_assets_diagnostics.py tests/test_universal_architecture_diagnostics.py

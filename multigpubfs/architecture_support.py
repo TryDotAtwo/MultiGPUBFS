@@ -1,5 +1,5 @@
 """Build-time code coverage and driver evidence; never execution acceptance."""
-NATIVE_ARCHITECTURES=[75,80,86,89,90,100,103,120]
+NATIVE_ARCHITECTURES=[70,75,80,86,89,90,100,103,120]
 PTX_ARCHITECTURES=[80]
 
 def coverage(manifest,devices):

@@ -11,6 +11,7 @@ BASELINE='baseline-static-legacy'
 PRODUCTION='shared-sm120'
 UNIVERSAL='shared-universal'
 SPECS={BASELINE:('Static',[75,86]),'shared-legacy':('Shared',[75,86]),'static-sm120':('Static',list(NATIVE_ARCHITECTURES)),'shared-sm120':('Shared',list(NATIVE_ARCHITECTURES))}
+_PRE_VOLTA_UNIVERSAL_ARCHITECTURES = [75, 80, 86, 89, 90, 100, 103, 120]
 
 def digest(path):
  value=hashlib.sha256()
@@ -48,6 +49,14 @@ def inventory(root=None,*,environ=None):
  unavailable=data.get('unavailable_variants',[])
  if not isinstance(unavailable,list) or any(not isinstance(x,str) for x in unavailable) or len(set(unavailable))!=len(unavailable) or not set(unavailable)<=set(expected_specs)-{PRODUCTION,UNIVERSAL}:raise RuntimeError('DIAGNOSTIC_VARIANT_MATRIX')
  if len(entries)!=len(expected_specs)-len(unavailable) or {x.get('id') for x in entries}!=set(expected_specs)-set(unavailable):raise RuntimeError('DIAGNOSTIC_VARIANT_MATRIX')
+ # The verified metadata can belong to a release published before Volta
+ # was part of the universal build. Its controls must still match that build.
+ universal_variant = UNIVERSAL if lazy else PRODUCTION
+ universal_architectures = next(row.get('architectures') for row in entries if row['id'] == universal_variant)
+ if universal_architectures == _PRE_VOLTA_UNIVERSAL_ARCHITECTURES:
+  for identifier in (universal_variant, 'static-sm120'):
+   runtime, _ = expected_specs[identifier]
+   expected_specs[identifier] = (runtime, _PRE_VOLTA_UNIVERSAL_ARCHITECTURES)
  sources=set();verified=[]
  fingerprints=any('cuda_kernel_source_sha256' in row for row in entries)
  for row in entries:

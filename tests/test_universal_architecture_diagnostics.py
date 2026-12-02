@@ -12,9 +12,9 @@ def driver_step(count=2,runtime=2):
  return {'status':'PASS','result':{'status':'PASS','data':{'classification':'DRIVER_RUNTIME_READY','driver':{'visible_devices':count,'devices':[{'logical_id':i,'compute_capability':[10,0]} for i in range(count)]},'runtime':{'visible_devices':runtime}}}}
 
 class UniversalArchitectureRegression(unittest.TestCase):
- def test_production_and_runtime_control_cover_a100_h100_b200_b300_rtx(self):
+ def test_production_and_runtime_control_cover_volta_a100_h100_b200_b300_rtx(self):
   for name in ('shared-sm120','static-sm120'):
-   self.assertTrue({75,80,86,89,90,100,103,120}.issubset(runtime_variants.SPECS[name][1]))
+   self.assertTrue({70,75,80,86,89,90,100,103,120}.issubset(runtime_variants.SPECS[name][1]))
  def coverage(self,manifest,devices):
   self.assertIsNotNone(arch,'Missing explicit native/PTX compatibility evidence')
   return arch.coverage(manifest,devices)

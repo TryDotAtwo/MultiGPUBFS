@@ -7,9 +7,8 @@ def targets(variant=None,target=None):
         requested = target.split(',')
         supported = {str(arch) for arch in NATIVE_ARCHITECTURES}
         if variant is None:
-            # Opt-in source builds for Pascal and Volta. The pinned assets
-            # and selective diagnostic release use the published inventory.
-            supported.update(('61', '70'))
+            # Pascal remains an opt-in source target.
+            supported.add('61')
         elif variant != 'shared-sm120' or len(requested) != 1:
             raise ValueError('UNPUBLISHED_NATIVE_TARGET')
         if len(set(requested)) != len(requested) or not set(requested) <= supported:

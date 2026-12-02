@@ -3,7 +3,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 BASE='https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-components-fixture/'
-ARCHES=[75,80,86,89,90,100,103,120]
+PRE_VOLTA_ARCHES=[75,80,86,89,90,100,103,120]
+ARCHES=[70,*PRE_VOLTA_ARCHES]
 def h(b):return hashlib.sha256(b).hexdigest()
 def hardware(*sm,driver=13020):return {'driver_api':driver,'devices':[{'logical_id':i,'compute_capability':[x//10,x%10]} for i,x in enumerate(sm)]}
 def archive(files,extra=None):
@@ -13,7 +14,7 @@ def archive(files,extra=None):
    item=tarfile.TarInfo(name);item.size=len(data);item.mode=0o755 if name=='bin/mgbfs' else 0o644;tar.addfile(item,io.BytesIO(data))
   if extra:tar.addfile(extra[0],io.BytesIO(extra[1]))
  return out.getvalue()
-def fixture():
+def fixture(architectures=ARCHES):
  index={'schema':1,'id':'native-components-fixture','platform':'linux_x86_64','driver_minimum':12000,'common':'common','components':{},'production':{},'diagnostics':{},'native_metadata':{'cuda_toolkit':'12.9.86','native_binary_source_commit':'a'*40,'bundled_runtime':[{'scope':'fixture'}]}}
  payload={}
  def add(name,files,runtime=None,arches=None,ptx=None):
@@ -22,10 +23,10 @@ def fixture():
   if runtime:c['build']={'source_commit':'b'*40,'cuda_source_tree':'c'*40,'cuda_kernel_source_sha256':'d'*64,'runtime':runtime,'architectures':arches,'ptx_architectures':ptx or []}
   index['components'][name]=c
  add('common',{'bin/mgbfs':b'fixture executable','lib/libcudart.so.12':b'private runtime','lib/libnccl.so.2':b'private nccl','licenses/notice.txt':b'fixture'})
- for sm in ARCHES:
+ for sm in architectures:
   key='cuda-sm'+str(sm);add(key,{'libmgbfs_cuda.so':('cuda '+str(sm)).encode()},'Shared',[sm]);index['production'][str(sm)]=key
- add('cuda-universal',{'libmgbfs_cuda.so':b'universal'},'Shared',ARCHES,[80]);index['production']['universal']='cuda-universal'
- for identifier,runtime,arches in [('static-sm120','Static',ARCHES),('shared-legacy','Shared',[75,86]),('baseline-static-legacy','Static',[75,86])]:
+ add('cuda-universal',{'libmgbfs_cuda.so':b'universal'},'Shared',architectures,[80]);index['production']['universal']='cuda-universal'
+ for identifier,runtime,arches in [('static-sm120','Static',architectures),('shared-legacy','Shared',[75,86]),('baseline-static-legacy','Static',[75,86])]:
   key='contrast-'+identifier;add(key,{'libmgbfs_cuda.so':identifier.encode()},runtime,arches);index['diagnostics'][identifier]=key
  return index,payload
 
@@ -55,13 +56,31 @@ class Assets(unittest.TestCase):
  def manager(self,index=None,opener=None):return self.module.AssetManager(index or self.index,self.cache,opener=opener or self.opener,timeout=15)
  def test_exact_and_same_major_compatible_native_selection(self):
   m=self.manager()
+  self.assertEqual(m.select(hardware(70)),'cuda-sm70')
   self.assertEqual(m.select(hardware(100)),'cuda-sm100');self.assertEqual(m.select(hardware(102)),'cuda-sm100');self.assertEqual(m.select(hardware(103)),'cuda-sm103');self.assertEqual(m.select(hardware(80,86)),'cuda-sm80')
  def test_mixed_major_and_future_gpu_use_verified_universal(self):
   self.assertEqual(self.manager().select(hardware(75,100)),'cuda-universal');self.assertEqual(self.manager().select(hardware(130)),'cuda-universal')
  def test_unsupported_gpu_old_driver_or_no_visible_gpu_fails_before_download(self):
-  for hw in (hardware(70),hardware(75,driver=11000),hardware()):
+  for hw in (hardware(61),hardware(75,driver=11000),hardware()):
    with self.assertRaises(self.module.AssetError):self.manager().prepare(hw)
   self.assertEqual(self.calls,[])
+ def test_pre_volta_index_keeps_published_support_and_rejects_volta_without_download(self):
+  from multigpubfs import runtime_variants
+
+  index,self.payload=fixture(PRE_VOLTA_ARCHES)
+  manager=self.manager(index)
+  with self.assertRaisesRegex(self.module.AssetError,'NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED'):
+   manager.prepare(hardware(70))
+  with self.assertRaisesRegex(self.module.AssetError,'NATIVE_ASSET_CLUSTER_UNIVERSAL_UNSUPPORTED'):
+   manager.prepare(hardware(70),universal=True)
+  self.assertEqual(self.calls,[])
+  root=manager.prepare(hardware(75))
+  receipt=runtime_variants.inventory(root,environ={})
+  self.assertEqual(receipt['status'],'AVAILABLE')
+  variants={row['id']:row for row in receipt['variants']}
+  self.assertEqual(variants[runtime_variants.PRODUCTION]['architectures'],[75])
+  self.assertEqual(variants[runtime_variants.UNIVERSAL]['architectures'],PRE_VOLTA_ARCHES)
+  self.assertEqual(variants['static-sm120']['architectures'],PRE_VOLTA_ARCHES)
  def test_cold_download_has_only_common_and_matching_native(self):
   root=self.manager().prepare(hardware(75,75));manifest=json.loads((root/'manifest.json').read_text())
   self.assertEqual({p[0] for p in self.calls},{'common.tar.gz','cuda-sm75.tar.gz'});self.assertEqual(manifest['architectures'],[75]);self.assertEqual((root/'lib/libmgbfs_cuda.so').read_bytes(),b'cuda 75')
@@ -148,14 +167,14 @@ class Assets(unittest.TestCase):
         patch.object(self.module.platform, "machine", return_value="x86_64"),
         patch.object(self.module, "AssetManager", side_effect=lambda index, cache:
                      manager(index, cache, opener=self.opener, timeout=15)),
-        patch.object(self.module, "run_hardware_probe", return_value=hardware(75)) as discovery,
+         patch.object(self.module, "run_hardware_probe", return_value=hardware(70)) as discovery,
         patch.dict(self.module._roots, {}, clear=True),
         patch.dict(os.environ, {"MGBFS_NATIVE_CACHE": str(directory / "a"),
                                "LD_LIBRARY_PATH": "system-test-lib"}, clear=True)):
    local_binary, local_env = distribution.native_runtime()
    local = Path(local_binary).parent.parent / "lib/libmgbfs_cuda.so"
    self.assertTrue(local_env["LD_LIBRARY_PATH"].startswith(str(local.parent) + ":"))
-   self.assertEqual(local.read_bytes(), b"cuda 75")
+    self.assertEqual(local.read_bytes(), b"cuda 70")
    with patch.dict(os.environ, {"WORLD_SIZE": "2", "RANK": "0"}):
     first_binary, first_env = distribution.native_runtime()
     first = Path(first_binary).parent.parent / "lib/libmgbfs_cuda.so"
@@ -164,7 +183,7 @@ class Assets(unittest.TestCase):
     self.assertEqual(first.read_bytes(), b"universal")
    with patch.dict(os.environ, {"WORLD_SIZE": "2", "RANK": "1",
                                "MGBFS_NATIVE_CACHE": str(directory / "b")}):
-    discovery.return_value = hardware(120)
+     discovery.return_value = hardware(103)
     second_binary, second_env = distribution.native_runtime()
     second = Path(second_binary).parent.parent / "lib/libmgbfs_cuda.so"
     self.assertTrue(second_env["LD_LIBRARY_PATH"].startswith(str(second.parent) + ":"))
@@ -174,7 +193,7 @@ class Assets(unittest.TestCase):
     self.assertEqual(discovery.call_count, 3)
    self.assertEqual(distribution.native_root(), Path(local_binary).parent.parent)
    self.assertEqual([name for name, _ in self.calls].count("cuda-universal.tar.gz"), 2)
-   self.assertNotIn("cuda-sm120.tar.gz", {name for name, _ in self.calls})
+    self.assertNotIn("cuda-sm103.tar.gz", {name for name, _ in self.calls})
 
  def test_external_selection_requires_a_published_compatible_universal_component(self):
   index = copy.deepcopy(self.index)

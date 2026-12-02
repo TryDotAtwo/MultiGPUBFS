@@ -6,6 +6,11 @@ on:
         description: GitHub release tag for the verified packaging candidate
         required: true
         default: native-pip-20261013
+      target_arch:
+        description: CUDA library for a fresh build
+        type: choice
+        options: [sm86, sm70, universal]
+        default: sm86
       reuse_release:
         description: Optional immutable portable native release (Python-only repack)
         required: false
@@ -75,8 +80,15 @@ jobs:
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
         env:
-          MGBFS_TARGET_ARCH: "86"
-        run: python3 scripts/build_portable_native.py
+          NATIVE_TARGET: ${{ inputs.target_arch }}
+        run: |
+          case "$NATIVE_TARGET" in
+            sm86) export MGBFS_TARGET_ARCH=86 ;;
+            sm70) export MGBFS_TARGET_ARCH=70 ;;
+            universal) unset MGBFS_TARGET_ARCH ;;
+            *) exit 2 ;;
+          esac
+          python3 scripts/build_portable_native.py
       - name: Reuse checked portable native artifacts for Python-only updates
         if: inputs.reuse_release != ''
         env:
@@ -129,6 +141,7 @@ jobs:
         env:
           REQUIRE_SEGMENTED_ABI: ${{ inputs.reuse_release == '' && '1' || '0' }}
           REBUILD_CLI: ${{ inputs.rebuild_cli }}
+          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && inputs.target_arch || '' }}
         run: |
           python3 -m venv /tmp/pip-native-clean
           /tmp/pip-native-clean/bin/python -m pip install dist-native/*.whl
@@ -176,6 +189,17 @@ jobs:
               )
               missing=[key for key in required if capabilities.get(key) is not True]
               assert not missing, (missing, capabilities)
+          if os.environ['FRESH_TARGET'] in {'sm70', 'universal'}:
+              import re
+              from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
+              universal = os.environ['FRESH_TARGET'] == 'universal'
+              assert manifest['architectures'] == (NATIVE_ARCHITECTURES if universal else [70]), manifest
+              assert manifest['ptx_architectures'] == (PTX_ARCHITECTURES if universal else []), manifest
+              nccl_images = subprocess.check_output(
+                  ['/tmp/mgbfs-portable/cuda/bin/cuobjdump','--list-elf', root/'lib/libnccl.so.2'], text=True
+              )
+              assert re.search(r'\bsm_70\b', nccl_images), 'Bundled NCCL lacks a native Volta image'
+              print('VERIFIED_VOLTA_CUDA_AND_NCCL_IMAGES_NO_GPU')
           print(result.stdout)
           print('VERIFIED_CLEAN_LINUX_PIP_INSTALL_NO_GPU')
           PY
