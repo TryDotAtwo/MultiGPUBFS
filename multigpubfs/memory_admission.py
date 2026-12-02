@@ -705,7 +705,11 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             return {DENSE_COLOR_ARM: RankedDenseArm(candidate, domain)}
         return {}
     if candidate.workers.local_direct_rank == "1":
-        return {LOCAL_DIRECT_RANK_ARM: RankedDenseArm(candidate, domain)}
+        local = RankedDenseArm(candidate, domain)
+        arms = {LOCAL_DIRECT_RANK_ARM: local}
+        if world == 1 and not save_all_states:
+            arms.update(_dense_color_arms(graph, candidate, domain, local, capabilities, env, world))
+        return arms
     pinned = candidate.workers.direct_rank == "1"
     direct = dense_product_candidate(
         graph, candidate, domain, capabilities, env,

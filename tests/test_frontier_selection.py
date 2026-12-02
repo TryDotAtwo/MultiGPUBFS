@@ -614,7 +614,8 @@ def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain(
 def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
     from multigpubfs.memory_admission import (
         BITMAP_XOR_I64_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL,
-        DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+        DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI,
+        LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
     )
 
     identity = list(range(24))
@@ -661,6 +662,19 @@ def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
     assert control_env[LOCAL_DIRECT_RANK_ENV] == "1"
     assert compact_env == {**control_env, "MGBFS_DENSE_COLOR_BITS": "2"}
     assert control_env["MGBFS_DENSE_COLOR_BITS"] == "3"
+
+    compressed = compile_arms(colored, 1024)
+    assert list(compressed) == [LOCAL_DIRECT_RANK_ARM, DENSE_COLOR_CONTROL, DENSE_COLOR_ARM]
+    assert compressed[LOCAL_DIRECT_RANK_ARM].memory.workers.dense_color_bits is None
+    assert compressed[DENSE_COLOR_CONTROL].memory.compile_launch({}) == (control_args, control_env)
+    assert compressed[DENSE_COLOR_ARM].memory.compile_launch({}) == (compact_args, compact_env)
+
+    archive_caps = {**colored, LOCAL_DIRECT_ARCHIVE_ABI: True}
+    assert list(compile_arms(archive_caps, 1024, archive=True)) == [LOCAL_DIRECT_RANK_ARM]
+    distributed = compile_arms(colored, 512, world=2)
+    assert all(distributed[key].domain == compact.domain
+               for key in ("ranked_dense_product", DENSE_COLOR_CONTROL, DENSE_COLOR_ARM))
+
     tight = compile_arms(colored, 600)
     assert list(tight) == [DENSE_COLOR_ARM]
     assert tight[DENSE_COLOR_ARM].domain == compact.domain
