@@ -1074,6 +1074,51 @@ def test_final_prefix_does_not_replace_a_measured_full_traversal():
     assert evidence["final_round"]["selected"] == "generic"
 
 
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+@pytest.mark.parametrize("capacity_stop,contender_depth,stamps", [
+    (True, 44, True), (True, 44, False), (True, 38, True), (False, 44, True),
+])
+def test_final_capacity_refusal_requires_deeper_exact_recovery(preset, capacity_stop, contender_depth, stamps):
+    candidates = ("reference", "packed", "dense", "other")
+    geometry = dict(world=1, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
+
+    def launch(candidate, target, depth, phase_end):
+        if depth == 32:
+            seconds, peak = (1.0, 400) if candidate == "packed" else (2.0, 1000)
+            return _prefix_report(depth, seconds, [peak << 20])
+        if candidate == "packed" and capacity_stop:
+            return dict(_prefix_report(40, 1.0), reason="RESOURCE_10", segment_memory_by_rank=[
+                {"resource_detail": {"reason": "segment_budget"}},
+            ])
+        if candidate == "reference":
+            return dict(_prefix_report(contender_depth, 2.0), reason="TIME_LIMIT",
+                        rank_plans=[geometry], segment_memory_by_rank=[{"admitted_batch": 384}],
+                        layer_committed_seconds=list(range(contender_depth + 1)) if stamps else None)
+        raise ProfileBudgetExpired("pilot deadline")
+
+    chosen, report = choose_execution(
+        _binary_graph(52), candidates, preset, monotonic() + 15, launch, pilot_depth=50,
+    )
+    assert report["screening"]["selected"] == "packed"
+    if not capacity_stop or contender_depth <= 40:
+        assert chosen == "packed"
+        assert "capacity_recovery" not in report
+        return
+    assert chosen == "reference"
+    assert report["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+    assert report["speed_status"] == "UNVERIFIED"
+    assert report["selected_rank_geometry"] == [geometry]
+    assert report["selected_admitted_batches"] == [384]
+    assert report["capacity_recovery"] == {
+        "failed_candidate": "packed", "reason": "SEGMENT_MEMORY_BUDGET", "failed_depth": 40,
+        "candidate": "reference", "layer_sizes": _layers(44), "complete": False,
+    }
+    wrong = _prefix_report(44, 1.0)
+    wrong["layer_sizes"][-1] -= 1
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(report, wrong)
+
+
 def test_production_checks_certified_layers_beyond_the_timing_window():
     selection = {
         "status": "MEASURED", "scope": "MATCHED_PREFIX", "matched_layer_sizes": [1, 2],

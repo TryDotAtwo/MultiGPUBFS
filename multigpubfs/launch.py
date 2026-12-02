@@ -5,7 +5,7 @@ from .process_control import check_graph_admission, query as native_query, run a
 from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
- BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV, BitmapOwnerLayout,
+ BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV, BITMAP_RELATIVE_ADJACENT_ABI, BitmapOwnerLayout,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability,
 )
@@ -456,7 +456,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if (autotune or _registry_recipe is not None or bitmap_owner_layout is not None
       or bitmap_owner_page is not None or frontier_format!='dense' or packed!='1'
       or not native_env.get(_PACKET_ADDR)
-      or not relative_owner_rank_routes_compatible(native_env,allow_direct_adjacent=not external)):
+      or not relative_owner_rank_routes_compatible(native_env,allow_direct_adjacent=True)):
    raise ValueError('INVALID_BITMAP_OWNER_RELATIVE_ORDER_ARM')
   if external:
    from .cluster import current_cluster
@@ -513,7 +513,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if _owner_layout_plan is not None and capabilities.get('bitmap_dense_rank_interval_v1') is not True:
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ORDER_NATIVE_ABI_MISSING')
   if (_owner_layout_plan is not None and native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1'
-      and capabilities.get('bitmap_dense_relative_adjacent_rank_v1') is not True):
+      and capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is not True):
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ADJACENT_RANK_NATIVE_ABI_MISSING')
   if frontier_format=='dense' and capabilities.get('bitmap_dense_frontier_v1') is not True:
    raise RuntimeError('DENSE_BITMAP_NATIVE_ABI_MISSING: rebuild the native executable and CUDA library')
@@ -648,7 +648,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     raise RuntimeError('BITMAP_OWNER_INTERVAL_RECEIPT_MISMATCH')
   elif owner_layout_selection is not None and bitmap_owner_layout=='relative-order-high-pair':
    from .owner_layout import check_relative_owner_receipts
-   check_relative_owner_receipts(ranks,owner_layout_selection['plan'])
+   check_relative_owner_receipts(ranks,owner_layout_selection['plan'],
+                                 direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
   elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
    if not isinstance(ranks,list) or not ranks or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')

@@ -300,8 +300,9 @@ def certified_relative_owner_plan(graph, world):
 
 
 def relative_owner_rank_routes_compatible(env, *, allow_direct_adjacent=False):
-    adjacent_options = ("auto", "0", "1") if allow_direct_adjacent else ("auto", "0")
-    return (env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") in adjacent_options
+    adjacent = env.get("MGBFS_DENSE_ADJACENT_RANK", "auto")
+    return ((adjacent in ("auto", "0") or adjacent == "1" and allow_direct_adjacent
+             and env.get("MGBFS_SEGMENT_DENSE_OWNER_ADAPT") != "1")
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "0"))
 
 
@@ -388,10 +389,17 @@ def _admit_local_query(command, env, deadline):
     return json.loads(response.stdout)
 
 
-def relative_owner_receipt_matches(memory, rank, plan=None):
+def relative_owner_receipt_matches(memory, rank, plan=None, *, direct_adjacent=False):
     if (not isinstance(memory, dict) or memory.get("bitmap_owner_layout") != RELATIVE_ORDER
             or memory.get("bitmap_owner_page") != 0 or memory.get("bitmap_owner_suffix") is not None):
         return False
+    if direct_adjacent:
+        packet = memory.get("packet_transport")
+        if plan is None or not isinstance(packet, dict):
+            return False
+        id_bytes = 4 if plan["owner_rows_by_rank"][rank] <= (1 << 32) else 8
+        if packet.get("adjacent_rank_action") is not True or packet.get("destination_local_rank_bytes") != id_bytes:
+            return False
     return plan is None or (
         memory.get("resident_codec") == "dense-ranked-v1"
         and memory.get("bitmap_domain") == plan["rank_domain"]
@@ -400,9 +408,10 @@ def relative_owner_receipt_matches(memory, rank, plan=None):
     )
 
 
-def check_relative_owner_receipts(ranks, plan=None):
+def check_relative_owner_receipts(ranks, plan=None, *, direct_adjacent=False):
     if not isinstance(ranks, list) or len(ranks) != 2 or any(
-        not relative_owner_receipt_matches(memory, rank, plan) for rank, memory in enumerate(ranks)
+        not relative_owner_receipt_matches(memory, rank, plan, direct_adjacent=direct_adjacent)
+        for rank, memory in enumerate(ranks)
     ):
         raise RuntimeError("BITMAP_OWNER_RELATIVE_ORDER_RECEIPT_MISMATCH")
 

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from multigpubfs.host_memory import (
     ColdHistoryBudget, admit, archive_finalization_reserve, cold_history_budgets, cold_history_inventory, inventory,
+    mapped_hash_inventory,
 )
 from multigpubfs.graph_definition import GraphDefinition
 class HostMemoryTests(unittest.TestCase):
@@ -35,6 +36,17 @@ class HostMemoryTests(unittest.TestCase):
    self.assertEqual(inventory(p/'proc')['available_bytes'],112<<20)
  def test_unknown(self):
   with tempfile.TemporaryDirectory() as p:self.assertIsNone(inventory(Path(p))['available_bytes'])
+ def test_mapped_hash_requires_a_valid_kernel_id(self):
+  tmp,p,m=self.fixture()
+  with tmp:
+   proc=p/'proc'
+   path=proc/'sys/kernel/random/boot_id'
+   path.parent.mkdir(parents=True)
+   self.assertIsNone(mapped_hash_inventory(proc))
+   path.write_text('not a UUID\n')
+   self.assertIsNone(mapped_hash_inventory(proc))
+   path.write_text('3CA424C5-1F01-42F9-9D7B-79FA1166F7F8\n')
+   self.assertEqual(mapped_hash_inventory(proc), ('3ca424c51f0142f99d7b79fa1166f7f8', 1<<30))
  def test_insufficient_memory_rejected(self):
   graph=GraphDefinition.permutation([[0]],[0])
   with patch('multigpubfs.host_memory.inventory',return_value={'available_bytes':100,'sources':[]}):
@@ -77,7 +89,8 @@ class ColdHistoryBudgetTests(unittest.TestCase):
             scratch.mkdir()
             (proc / "self").mkdir(parents=True)
             (proc / "sys/kernel/random").mkdir(parents=True)
-            (proc / "sys/kernel/random/boot_id").write_text("node-a\n")
+            boot = "3ca424c5-1f01-42f9-9d7b-79fa1166f7f8"
+            (proc / "sys/kernel/random/boot_id").write_text(boot + "\n")
             (proc / "meminfo").write_text("MemAvailable: 262144 kB\n")
             mount = str(scratch).replace(" ", r"\040")
             device = scratch.stat().st_dev
@@ -88,7 +101,7 @@ class ColdHistoryBudgetTests(unittest.TestCase):
             volume = SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=1 << 19)
             with patch("multigpubfs.host_memory.os.statvfs", return_value=volume):
                 first = cold_history_inventory(scratch / "future-output", proc)
-                self.assertEqual(first, {"node": "node-a", "directory": str(scratch),
+                self.assertEqual(first, {"node": boot.replace("-", ""), "directory": str(scratch),
                                          "ram_bytes": 256 << 20, "disk_bytes": 2 << 30})
                 mountinfo.write_text(mounts + " - tmpfs tmpfs rw\n")
                 self.assertIsNone(cold_history_inventory(scratch, proc))

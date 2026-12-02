@@ -427,8 +427,11 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
             store.close()
 
 
-@pytest.mark.parametrize("case", ["fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-old"])
-def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize("case", [
+    "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-old",
+    "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
+])
+def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
 
     from multigpubfs import artifact_paths, distributed_launch, host_memory, launch, memory_admission, native_distribution
@@ -440,6 +443,8 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         path.mkdir()
     archive = case in {"archive", "archive-old"}
     measured = case in {"pilot", "archive"}
+    mapped = case.startswith("mapped-")
+    mapped_quota = {"mapped-shared-kernel": 256 << 20, "mapped-separate-kernels": 512 << 20}.get(case)
     history_paths = [tmp_path, tmp_path / "state-archives" / ("b" * 32)] if archive else paths
     for path in history_paths:
         path.mkdir(parents=True, exist_ok=True)
@@ -461,11 +466,19 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             "graph_save_all_states_v1": True,
             "graph_profile_state_archive_v1": True,
             "graph_state_archive_rank_budget_v1": case != "archive-old" or current_thread() is coordinator,
+            "segmented_hash_series_v1": mapped,
             "segmented_strategies_v1": {"batch": True},
         }
 
     def observe(path):
-        return None if case == "missing-disk" and path == paths[1] else {"directory": str(path)}
+        return None if mapped or (case == "missing-disk" and path == paths[1]) else {"directory": str(path)}
+
+    def boot_id(_proc):
+        if current_thread() is coordinator or case == "mapped-shared-kernel":
+            return "3ca424c51f0142f99d7b79fa1166f7f8"
+        if case == "mapped-separate-kernels":
+            return "aa8c81d749614ae296d7ec25f0e2056b"
+        return None
 
     def plan_budgets(observations, *, archive_state_elements=None, history_coordinate_bytes):
         assert [row["directory"] for row in observations] == [str(path) for path in history_paths]
@@ -515,6 +528,14 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     def profile(_graph, _native, environments, _preset, fallback, inventory, cluster, *_args, **_kwargs):
         assert (arm in environments) == enabled
+        if mapped:
+            mapped_arms = {key for key in environments if key in ("hash_index_mapped", "hash_index_hybrid")}
+            assert mapped_arms == (
+                {"hash_index_mapped", "hash_index_hybrid"} if mapped_quota is not None else set()
+            )
+            for key in mapped_arms:
+                assert environments[key]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(mapped_quota)
+            assert environments[fallback]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == "0"
         if not measured:
             return {"selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback}}
         assert tuple(environments[arm].get(key) for key in keys) == expected_budget(cluster.placement.rank)
@@ -540,6 +561,12 @@ def test_cluster_auto_cold_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     monkeypatch.setattr(launch, "run_graph", run_graph)
     monkeypatch.setattr(host_memory, "cold_history_inventory", observe)
     monkeypatch.setattr(host_memory, "cold_history_budgets", plan_budgets)
+    if mapped:
+        monkeypatch.setattr(host_memory, "kernel_boot_id", boot_id)
+        monkeypatch.setattr(host_memory, "inventory", lambda _proc=None: {"available_bytes": 2 << 30})
+        monkeypatch.setattr(socket, "gethostname", lambda: (
+            "container-a" if current_thread() is coordinator or case != "mapped-shared-kernel" else "container-b"
+        ))
     if archive:
         monkeypatch.setattr("multigpubfs.cluster.secrets.token_hex", lambda _: "b" * 32)
         monkeypatch.setattr(artifact_paths, "artifact_path", lambda path: tmp_path / path)

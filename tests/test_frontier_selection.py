@@ -277,7 +277,9 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     from types import SimpleNamespace
 
     from multigpubfs import cluster, distributed_launch, launch, owner_layout
-    from multigpubfs.memory_admission import BITMAP_OWNER_LAYOUT_ENV, ranked_dense_owner_arms
+    from multigpubfs.memory_admission import (
+        BITMAP_OWNER_LAYOUT_ENV, BITMAP_RELATIVE_ADJACENT_ABI, ranked_dense_owner_arms,
+    )
 
     moves = [[1, 0, 2], [0, 2, 1]]
     graph = GraphDefinition.permutation(moves, [0, 2, 1])
@@ -293,14 +295,24 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
 
     monkeypatch.setattr(owner_layout, "rank_layout_candidates", screen)
 
-    def options(**kwargs):
+    def owner_arms(**kwargs):
         arms, _ = ranked_dense_owner_arms(graph, candidate, domain, caps, inventory, [0, 0],
                                          deadline=monotonic() + 1, **kwargs)
-        return arms["ranked_dense_owner"].memory.launch_options.copy()
+        return arms
 
-    assert options()["bitmap_owner_layout"] == "lex-rank-interval"
-    assert options(relative_env={"MGBFS_DENSE_ADJACENT_RANK": "1"})["bitmap_owner_layout"] == "lex-rank-interval"
-    arm = options(relative_env={})
+    assert owner_arms()["ranked_dense_owner"].memory.launch_options["bitmap_owner_layout"] == "lex-rank-interval"
+    explicit = owner_arms(relative_env={"MGBFS_DENSE_ADJACENT_RANK": "1"})
+    assert explicit["ranked_dense_owner"].memory.launch_options["bitmap_owner_layout"] == "lex-rank-interval"
+    assert "ranked_dense_owner_adjacent" not in owner_arms(relative_env={})
+    caps[BITMAP_RELATIVE_ADJACENT_ABI] = True
+    layouts = owner_arms(relative_env={})
+    direct = layouts["ranked_dense_owner_adjacent"]
+    materialized = layouts["ranked_dense_owner"]
+    assert direct.domain == materialized.domain
+    assert direct.memory.launch_options == materialized.memory.launch_options
+    assert "ranked_dense_owner_adjacent" not in owner_arms(relative_env={"MGBFS_DENSE_ADJACENT_RANK": "0"})
+    assert "ranked_dense_owner_adjacent" not in owner_arms(relative_env={"MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "1"})
+    arm = dict(materialized.memory.launch_options)
     assert arm.pop("transport") == "compact"
     plan = arm["_owner_layout_plan"]["plan"]
     assert plan["graph_digest"] == graph.digest()
@@ -315,6 +327,9 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     lowered = launch.run_graph(graph, None, **settings)
     assert tuple(lowered.get(key) for key in BITMAP_OWNER_LAYOUT_ENV) == ("0", "1", None)
     assert set(packet).isdisjoint(BITMAP_OWNER_LAYOUT_ENV)
+    _, direct_env = direct.memory.compile_launch(packet)
+    lowered_direct = launch.run_graph(graph, None, **dict(settings, _native_env=direct_env))
+    assert lowered_direct == dict(lowered, MGBFS_DENSE_ADJACENT_RANK="1")
 
     other_start = GraphDefinition.permutation(moves, [0, 1, 2])
     with pytest.raises(ValueError, match="BITMAP_OWNER_RELATIVE_ORDER_PLAN_IDENTITY"):
@@ -336,8 +351,14 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
     with pytest.raises(ValueError, match="SEGMENTED_EXTERNAL_RANK_NOT_VERIFIED"):
         launch.run_graph(graph, None, **external)
     placement.world = 2
+    lowered_direct = launch.run_graph(graph, None, **dict(external, _native_env=direct_env))
+    assert lowered_direct == dict(lowered, MGBFS_DENSE_ADJACENT_RANK="1")
+    assert distributed_launch._checked_owner_environment(graph, lowered_direct, selection, 2) == lowered_direct
     with pytest.raises(ValueError, match="INVALID_BITMAP_OWNER_RELATIVE_ORDER_ARM"):
-        launch.run_graph(graph, None, **dict(external, _native_env=dict(packet, MGBFS_DENSE_ADJACENT_RANK="1")))
+        launch.run_graph(graph, None, **dict(external, _native_env=dict(direct_env, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1")))
+    caps[BITMAP_RELATIVE_ADJACENT_ABI] = False
+    with pytest.raises(RuntimeError, match="BITMAP_OWNER_RELATIVE_ADJACENT_RANK_NATIVE_ABI_MISSING"):
+        launch.run_graph(graph, None, **dict(external, _native_env=direct_env))
 
     memory = {"resident_codec": "dense-ranked-v1", "bitmap_owner_page": 0,
               "bitmap_owner_layout": owner_layout.RELATIVE_ORDER, "bitmap_domain": 6, "bitmap_owner_rows": 3}
@@ -350,6 +371,12 @@ def test_certified_relative_owner_arm_binds_native_launch(monkeypatch):
                    "segment_memory": dict(memory, bitmap_logical_owner=1-rank)}
         distributed_launch._check_owner_rank_receipt(config, receipt, rank)
         assert receipt["owner_layout_selection"] == selection
+        with pytest.raises(RuntimeError, match="EXTERNAL_OWNER_LAYOUT_RANK_RECEIPT_MISMATCH"):
+            distributed_launch._check_owner_rank_receipt(config, receipt, rank, direct_adjacent=True)
+        receipt["segment_memory"]["packet_transport"] = {
+            "adjacent_rank_action": True, "destination_local_rank_bytes": 4,
+        }
+        distributed_launch._check_owner_rank_receipt(config, receipt, rank, direct_adjacent=True)
     receipt["segment_memory"] = dict(memory, bitmap_logical_owner=1)
     with pytest.raises(RuntimeError, match="EXTERNAL_OWNER_LAYOUT_RANK_RECEIPT_MISMATCH"):
         distributed_launch._check_owner_rank_receipt(config, receipt, 1)

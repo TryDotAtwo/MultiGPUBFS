@@ -18,6 +18,7 @@ BITMAP_OWNER_LAYOUT_ENV = (
     "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX",
 )
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
+BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 COLD_HISTORY_ARM = "hash_cold_history"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 
@@ -351,6 +352,13 @@ def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, n
             arm_domain = forecast["rank_domain"] if forecast is not None else domain
         memory = replace(candidate, launch_options=options)
         arms[name] = RankedDenseArm(memory, arm_domain)
+        if (layout == RELATIVE_ORDER
+                and capabilities.get(BITMAP_RELATIVE_ADJACENT_ABI) is True
+                and relative_env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "auto"
+                and relative_env.get("MGBFS_SEGMENT_DENSE_OWNER_ADAPT") != "1"
+                and memory.workers.dense_owner_adaptation != "1"):
+            direct = replace(memory, workers=replace(memory.workers, adjacent_rank="1"))
+            arms["ranked_dense_owner_adjacent"] = RankedDenseArm(direct, arm_domain)
     return arms, evidence
 
 
@@ -505,6 +513,7 @@ class WorkerPlan:
     """Execution switches and rank-local resources lowered into the native environment."""
 
     direct_rank: Literal["0", "1"] | None = None
+    adjacent_rank: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
@@ -521,6 +530,7 @@ class WorkerPlan:
         worker_env = dict(env)
         for setting, value in (
             ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
+            ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
             ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),

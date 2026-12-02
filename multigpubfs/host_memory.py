@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 import re,shutil,tempfile
+from uuid import UUID
 
 
 def _mountinfo_path(value):
@@ -46,6 +47,24 @@ def inventory(proc=Path('/proc')):
  except (OSError,ValueError):pass
  return {'available_bytes':min(limits) if limits else None,'sources':sources}
 
+
+def kernel_boot_id(proc=Path("/proc")):
+    """Identify ranks sharing a Linux kernel, including separate UTS namespaces."""
+    try:
+        boot = UUID((proc / "sys/kernel/random/boot_id").read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    return boot.hex if boot.int else None
+
+
+def mapped_hash_inventory(proc=Path("/proc")):
+    node = kernel_boot_id(proc)
+    if node is None:
+        return None
+    available = inventory(proc)["available_bytes"]
+    return (node, available) if available is not None else None
+
+
 _LOCAL_DISK_FILESYSTEMS = frozenset({
     "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay", "xfs", "zfs",
 })
@@ -73,8 +92,8 @@ def cold_history_inventory(scratch, proc=Path("/proc")):
             path = path.parent
         if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
             return None
-        node = (proc / "sys/kernel/random/boot_id").read_text().strip()
-        if not node:
+        node = kernel_boot_id(proc)
+        if node is None:
             return None
         # Use the actual mount for this directory, including a deeper bind
         # or volume mount inside a writable container overlay.

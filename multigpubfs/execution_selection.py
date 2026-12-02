@@ -765,6 +765,12 @@ def confirms_execution(selection, report):
     completed_sizes = tuple(selection.get("completed_candidate_layer_sizes", ()))
     if completed_sizes and selection["selected"] == selection.get("completed_candidate"):
         _check_prefix(actual, complete, completed_sizes, True)
+    recovery = selection.get("capacity_recovery")
+    if recovery is not None and selection["selected"] == recovery["candidate"]:
+        _check_prefix(actual, complete, tuple(recovery["layer_sizes"]), recovery["complete"])
+        earlier, earlier_complete = _screening_reference(selection["screening"])
+        if earlier:
+            _check_prefix(actual, complete, earlier, earlier_complete)
     if selection.get("selected") == "hash_dedup_alternate":
         check_hash_dedup_receipt(report, selection.get("launch_segment_strategy"))
     if selection.get("selected") in _REDUCED_GENERATOR_ARMS:
@@ -1155,10 +1161,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["capacity_stop"] = "EXACT_HISTORY_DISK_LIMIT"
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
-            if preset == "maxmemory" and report.get("status") == "INCOMPLETE" and reason in _TIME_REASONS:
-                # A timed-out arm can locate a later matched checkpoint. Its
-                # peak is unusable here because it may include the next layer.
+            if report.get("status") == "INCOMPLETE" and reason in _TIME_REASONS:
+                # A validated prefix can prove coverage even without timing.
+                # A timeout peak may include work beyond this checkpoint.
                 attempt["checkpoint_layer_sizes"] = list(sizes)
+            geometry = _rank_geometry(report)
+            if geometry is not None:
+                attempt["rank_geometry"] = geometry
+                batches = _admitted_batches(report)
+                if batches is not None and len(batches) == len(geometry):
+                    attempt["admitted_batches"] = batches
+            if "external_trial" in report:
+                attempt["external_trial"] = report["external_trial"]
             if not complete and max(sizes) * 64 < dense_domains.get(candidate, 0):
                 attempt["density_estimate"] = "SPARSE_PREFIX"
             if states < _MIN_WORK or monotonic() > deadline:
@@ -1182,14 +1196,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                            commit_seconds=commit, layer_sizes=list(sizes))
             if "loop_route" in attempt and not timed:
                 attempt["loop_route_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
-            geometry = _rank_geometry(report)
-            if geometry is not None:
-                attempt["rank_geometry"] = geometry
-                batches = _admitted_batches(report)
-                if batches is not None and len(batches) == len(geometry):
-                    attempt["admitted_batches"] = batches
-            if "external_trial" in report:
-                attempt["external_trial"] = report["external_trial"]
             rank_memory = report.get("segment_memory_by_rank", ())
             if rank_memory and all(isinstance(rank, dict) for rank in rank_memory):
                 if all(rank.get("dense_owner_adaptation_enabled") is True for rank in rank_memory):
@@ -1324,7 +1330,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",
-                  "ranked_dense_owner", "segmented_exchange_compact", LOOP_FREE_HASH_ARM, "hash_generator_reduced",
+                  "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
+                  LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
                   "hash_generation_control", "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
@@ -1393,6 +1400,42 @@ def _memory_retry_checkpoint(attempts, reference, screen_depth):
         if retry is None or priority > retry[0]:
             retry = priority, arm["candidate"]
     return None if retry is None else (retry[0][0], retry[1])
+
+
+def _screening_reference(screening):
+    completed = screening.get("completed_candidate_layer_sizes")
+    if completed:
+        return tuple(completed), True
+    return tuple(screening.get("matched_layer_sizes", ())), screening.get("scope") == "FULL_BFS"
+
+
+def _recover_screening_capacity(winner, screening, final):
+    failed = next((row for row in final["attempts"] if row["candidate"] == winner), None)
+    if failed is None:
+        return None
+    refusal = failed.get("capacity_stop")
+    if refusal is None and failed.get("admission") in EXECUTION_MEMORY_REFUSALS:
+        refusal = failed["admission"]
+    if refusal is None:
+        return None
+    failed_depth = failed.get("last_depth", -1)
+    viable = []
+    for row in final["attempts"]:
+        if (row is failed or row.get("capacity_stop") or row.get("comparison_excluded")
+                or row.get("admission") in EXECUTION_MEMORY_REFUSALS):
+            continue
+        complete = row.get("scope") == "FULL_BFS"
+        layers = row.get("layer_sizes") or row.get("checkpoint_layer_sizes")
+        if layers and (len(layers) - 1 > failed_depth or complete and len(layers) - 1 == failed_depth):
+            viable.append((complete, len(layers), row["candidate"] == final["selected"], row, layers))
+    if not viable:
+        return None
+    complete, _, _, alternative, layers = max(viable, key=lambda entry: entry[:3])
+    earlier, earlier_complete = _screening_reference(screening)
+    if earlier:
+        _check_prefix(tuple(layers), complete, earlier, earlier_complete)
+    return alternative, {"failed_candidate": winner, "reason": refusal, "failed_depth": failed_depth,
+                         "candidate": alternative["candidate"], "layer_sizes": layers, "complete": complete}
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -1560,8 +1603,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "LOOP_FREE_ROUTE_NOT_VERIFIED",
         }
     }
-    if (final_inconclusive or (screening_proved_full and not final_proved_full)
-            or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full)):
+    retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
+                        or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
+    recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
+    if recovery is not None:
+        alternative, coverage = recovery
+        selected = coverage["candidate"]
+        evidence = {key: final[key] for key in ("cpu_prefix", "pilot_depth", "excluded") if key in final}
+        evidence.update(selected=selected, status="CAPACITY_FALLBACK_UNVERIFIED",
+                        speed_status="UNVERIFIED", capacity_recovery=coverage)
+        _bind_selected_pilot(evidence, alternative)
+    elif retain_screening:
         if winner in rejected_in_final:
             selected = next((key for key in (fallback, *candidates)
                              if key is not None and key not in rejected_in_final), None)

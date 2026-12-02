@@ -119,3 +119,4 @@ jobs:
           tests/test_segment_strategy.py tests/test_segmented_capacity_policy.py
           tests/test_profile_registry.py tests/test_profile_selection.py tests/test_atlas.py
           tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py
+          tests/test_host_memory.py tests/test_external_pilots.py

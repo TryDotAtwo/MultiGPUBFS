@@ -264,7 +264,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     receipt = certified_relative_owner_plan(graph, world)
                     if receipt is None:
                         raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY')
-                    check_relative_owner_receipts(result.get('segment_memory_by_rank'), receipt['plan'])
+                    check_relative_owner_receipts(
+                        result.get('segment_memory_by_rank'), receipt['plan'],
+                        direct_adjacent=environments[key].get('MGBFS_DENSE_ADJACENT_RANK') == '1',
+                    )
                 suffix = environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX')
                 if suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset':
                     check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
@@ -329,7 +332,8 @@ def _checked_owner_environment(graph, env, receipt, world):
         raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_MISSING')
     option = receipt['chosen']
     if option == RELATIVE_ORDER:
-        if receipt != certified_relative_owner_plan(graph, world) or not relative_owner_rank_routes_compatible(env):
+        if (receipt != certified_relative_owner_plan(graph, world)
+                or not relative_owner_rank_routes_compatible(env, allow_direct_adjacent=True)):
             raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PLAN_IDENTITY')
         return owner_layout_env(env, option)
     suffix = bitmap_owner_interval_suffix(graph, option)
@@ -343,7 +347,7 @@ def _checked_owner_environment(graph, env, receipt, world):
     return owner_layout_env(env, option)
 
 
-def _check_owner_rank_receipt(config, report, rank):
+def _check_owner_rank_receipt(config, report, rank, *, direct_adjacent=False):
     from .owner_layout import RELATIVE_ORDER, relative_owner_receipt_matches
     from .memory_admission import BITMAP_MULTISET_INTERVAL_ABI
 
@@ -363,7 +367,9 @@ def _check_owner_rank_receipt(config, report, rank):
             or report.get('backend') != 'EXPERIMENTAL_PERMUTATION_BITMAP'
             or memory.get('resident_codec') != 'dense-ranked-v1' or memory.get('bitmap_owner_page') != 0
             or memory.get('bitmap_owner_layout') != layout or memory.get('bitmap_owner_suffix') != suffix
-            or option == RELATIVE_ORDER and not relative_owner_receipt_matches(memory, rank, plan)
+            or option == RELATIVE_ORDER and not relative_owner_receipt_matches(
+                memory, rank, plan, direct_adjacent=direct_adjacent,
+            )
             or plan['abi'] == BITMAP_MULTISET_INTERVAL_ABI
             and (memory.get('bitmap_domain') != plan['rank_domain']
                  or memory.get('bitmap_owner_rows') != plan['owner_rows_by_rank'][rank]
@@ -830,7 +836,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                    write_state_archive, write_terminal_evidence)
     rank_output=folder/f'rank-{rank}'
     report=_receipt(rank_output,digest);states=json.loads((rank_output/'states.json').read_text())
-    if owner_selection is not None:_check_owner_rank_receipt(config,report,rank)
+    if owner_selection is not None:
+     _check_owner_rank_receipt(config,report,rank,direct_adjacent=phase_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
     evidence=read_terminal_evidence(rank_output,report)
     payload={'report':report,'states':states,'pid':job.pid,
              'hostname':socket.gethostname(),'terminal_evidence':evidence,'production_peak':_rank_peak(sample)}

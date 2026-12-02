@@ -357,9 +357,9 @@ class Cluster:
         host_memory = None
         if (automatic_execution and job["preset"] == "maxmemory"
                 and mapped_hash_index_available(capabilities, env, save_all_states=save_all_states)):
-            from .host_memory import inventory as host_inventory
+            from .host_memory import mapped_hash_inventory
 
-            host_memory = (socket.gethostname(), host_inventory()["available_bytes"])
+            host_memory = mapped_hash_inventory()
         cold_history_storage = None
         if (world > 1 and automatic_execution
                 and capabilities.get("segmented_exact_cold_history_rank_budget_v1") is True
@@ -617,14 +617,16 @@ class Cluster:
                                 [row["hostname"] for row in ranks], deadline=deadline, relative_env=policy_env,
                             )
                             self.store.put(owner_label, {
-                                "arms": {key: {"options": arm.memory.launch_options, "domain": arm.domain}
+                                "arms": {key: {"options": arm.memory.launch_options, "domain": arm.domain,
+                                               "adjacent_rank": arm.memory.workers.adjacent_rank}
                                          for key, arm in owner_arms.items()},
                                 "evidence": owner_evidence,
                             })
                         owner_choice = self.store.get(owner_label)
                         owner_evidence = owner_choice["evidence"]
                         for key, arm in owner_choice["arms"].items():
-                            memory_option = replace(candidate, launch_options=arm["options"])
+                            workers = replace(candidate.workers, adjacent_rank=arm["adjacent_rank"])
+                            memory_option = replace(candidate, launch_options=arm["options"], workers=workers)
                             configs[key] = TraversalArm(memory_option, dense_preset, arm["domain"])
                     dense_domains = {key: arm.rank_domain for key, arm in configs.items() if arm.rank_domain is not None}
                     arm_envs = {
