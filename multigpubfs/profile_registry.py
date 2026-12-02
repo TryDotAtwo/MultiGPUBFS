@@ -271,6 +271,7 @@ def _valid_dense_product(profile, nranks):
     wire = profile.get("packet_wire")
     if (not _mapping(dense, _DENSE_WORKSPACE + " domain generators logical_owners")
             or not _valid_dense_workspace(profile, dense, nranks)
+            or profile["state_bytes"] not in (1, 8)
             or not _int(dense["domain"], nranks) or not _int(dense["generators"], 1, 8191)
             or not _rank_values(dense["logical_owners"], nranks)
             or sorted(dense["logical_owners"]) != list(range(nranks))):
@@ -279,14 +280,16 @@ def _valid_dense_product(profile, nranks):
     return wire.get("wire_record_bytes_per_row") == id_bytes and wire.get("pack4_direct_owner") is False
 
 
-def _dense_product_graph(graph, dense):
+def _dense_product_graph(graph, dense, state_bytes):
+    from .memory_admission import permutation_state_bytes
     from .permutation_coordinates import PermutationCoordinates
 
-    # This geometry has no Pack4 and product ranks cannot select XOR storage
-    # or pull. The receipt therefore identifies the underlying execution path.
-    if (not 17 <= graph.state_elements <= 64 or graph.action["kind"] != "permutation"
+    # A short byte-state recipe can also use Pack4. Keep the existing
+    # replay restriction there. Nonbyte states use unpacked signed rows.
+    if (not 2 <= graph.state_elements <= 64 or graph.action["kind"] != "permutation"
             or graph.generator_count != dense["generators"]
-            or any(not 0 <= symbol <= 255 for symbol in graph.start)):
+            or state_bytes != permutation_state_bytes(graph)
+            or state_bytes == 1 and graph.state_elements < 17):
         return False
     coordinates = PermutationCoordinates.compile(graph)
     if (coordinates.domain != dense["domain"] or coordinates.rank_transition_words() is None
@@ -843,8 +846,11 @@ def _require_replayable_worker_plan(report, ranks, *, graph=None):
         if dense is None or report.get("state_archive") is not None:
             raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
         if graph is not None:
-            eligible = (_dense_product_graph(graph, dense) if dense_kind == "dense_product"
-                        else _dense_interval_kind(graph, dense) is not None)
+            if dense_kind == "dense_product":
+                plan = report.get("plan")
+                eligible = isinstance(plan, dict) and _dense_product_graph(graph, dense, plan.get("state_bytes"))
+            else:
+                eligible = _dense_interval_kind(graph, dense) is not None
             if not eligible:
                 raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
     for rank in ranks:

@@ -220,10 +220,11 @@ def test_registry_exports_full_hash_history_with_explicit_rank_geometry(tmp_path
         export()
 
 
-@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed", "mixed-wide"])
+@pytest.mark.parametrize("mode", ["suffix", "adjacent", "mixed", "mixed-wide", "mixed-signed"])
 def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monkeypatch, mode):
     wide = mode == "mixed-wide"
-    if wide:
+    signed = mode == "mixed-signed"
+    if wide or signed:
         mode = "mixed"
     adjacent, mixed = mode == "adjacent", mode == "mixed"
     if mixed:
@@ -248,6 +249,10 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
             final.extend(extension)
             for move in generators:
                 move.extend(extension)
+        if signed:
+            symbols = [-(1 << 63), *range(-7, 0), *range(256, 268), (1 << 63) - 1]
+            start = [symbols[index] for index in start]
+            final = [symbols[index] for index in final]
         graph = GraphDefinition.permutation(generators, start)
         layers = [[graph.successor(final, label) for label in range(len(generators))], [final]]
         assert sum(sizes) == 6 ** 7 > 32768
@@ -287,7 +292,7 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
             rank["packet_transport"]["destination_local_rank_bytes"] = 4
     if mixed:
         for plan in [report["plan"], *report["rank_plans"]]:
-            plan["state_bytes"] = 1
+            plan["state_bytes"] = 8 if signed else 1
     _write(report_path, report)
     preferred = export(dense)
     assert read_profile_registry(catalog)["schema"] == 3
@@ -313,16 +318,25 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
     if mixed:
         capabilities.update(bitmap_dense_product_rank_v1=True, bitmap_dense_mixed_rank_v1=True,
                             permutation_bitmap_position_orbits_v1=True)
-        if wide:
-            capabilities["bitmap_dense_mixed_wide_states_v1"] = True
     else:
         capabilities.update(bitmap_pack4_experimental_v1=True, bitmap_dense_rank_interval_v1=True)
-    recipe, receipt = select_registry_recipe(
-        {"source": str(catalog), "sha256": None}, graph, "balanced", "test-native",
-        {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, capabilities,
-        time.monotonic() + 5, hardware=lambda: (rows, INVENTORY["devices"], TOPOLOGY, "535.14"),
-        inventory=lambda: rows, packet_address=lambda: "127.0.0.1:10100",
-    )
+
+    def select(caps):
+        return select_registry_recipe(
+            {"source": str(catalog), "sha256": None}, graph, "balanced", "test-native",
+            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, caps,
+            time.monotonic() + 5, hardware=lambda: (rows, INVENTORY["devices"], TOPOLOGY, "535.14"),
+            inventory=lambda: rows, packet_address=lambda: "127.0.0.1:10100",
+        )
+
+    if signed:
+        legacy, _ = select(capabilities)
+        assert legacy is None or "dense_product" not in legacy.evidence
+        assert all(row.get("MGBFS_DENSE_PRODUCT_RANK") != "1" for row in settings)
+        settings.clear()
+    if wide or signed:
+        capabilities["bitmap_dense_mixed_wide_states_v1"] = True
+    recipe, receipt = select(capabilities)
     assert recipe is not None, receipt
     assert recipe.evidence == preferred["profiles"]["balanced"]
     layout = {"suffix": {"suffix_length": 1}, "adjacent": "lex-rank-interval", "mixed": "cyclic"}[mode]
@@ -337,6 +351,13 @@ def test_registry_replays_measured_dense_under_its_exact_geometry(tmp_path, monk
         assert recipe.evidence["dense_product"]["logical_owners"] == [1, 0]
         assert settings[0]["MGBFS_DENSE_XOR_PULL"] == "0"
     assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "MATCHED"
+    if signed:
+        assert recipe.evidence["state_bytes"] == 8
+        report["plan"]["state_bytes"] = 1
+        _write(report_path, report)
+        with pytest.raises(ValueError, match="PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN"):
+            export(dense)
+        report["plan"]["state_bytes"] = 8
     report["segment_memory_by_rank"][-1]["frontier_tile_index"]["capacity_tiles"] = 0
     assert registry_run_receipt(receipt, recipe.evidence, report)["runtime_geometry"] == "CHANGED"
     if mixed:

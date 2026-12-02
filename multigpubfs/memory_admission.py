@@ -122,6 +122,17 @@ def bitmap_frontier_row_bytes(elements, state_bytes, pack4):
     return 8 if pack4 else elements * state_bytes
 
 
+def permutation_state_bytes(graph):
+    # Match Rust's preferred_state_bytes. A permutation preserves the input alphabet.
+    return 1 if all(0 <= value <= 255 for value in graph.start) else 8
+
+
+def mixed_rank_requires_wide_abi(graph):
+    # The wide mixed ABI covers unpacked states, including short signed rows.
+    # Candidate routing and deduplication operate on ranks of either row format.
+    return graph.state_elements > 24 or permutation_state_bytes(graph) == 8
+
+
 def bitmap_frontier_banks(env, *, maxmemory=False):
     if env.get("MGBFS_BITMAP_FRONTIER") == "dense":
         return 2
@@ -238,7 +249,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "1"
             and env.get("MGBFS_DENSE_XOR_SPAN") != "0"
             and (graph.state_elements <= 24 or capabilities.get("bitmap_dense_xor_wide_states_v1") is True)
-            and all(0 <= value < 256 for value in graph.start)):
+            and permutation_state_bytes(graph) == 1):
         orbit = graph.xor_orbit()
         if orbit is not None and orbit.domain < domain:
             compressed = bitmap_bytes_by_rank(orbit.domain, len(budgets))
@@ -264,7 +275,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     certified = False
     if geometry is not None and geometry["rank_domain"] == domain:
         row_bytes = bitmap_frontier_row_bytes(
-            graph.state_elements, 1 if all(0 <= value < 256 for value in graph.start) else 8, packed)
+            graph.state_elements, permutation_state_bytes(graph), packed)
         # A provably reached layer alone would occupy at least as much
         # payload as all three Dense planes. This favors dense storage even
         # before queue scratch and the hash-table index are accounted for.
@@ -296,23 +307,21 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
             or not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True)
             or capabilities.get("bitmap_dense_product_rank_v1") is not True
             or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") != "auto"
-            or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "1"
-            or not all(0 <= value <= 255 for value in graph.start)):
+            or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "1"):
         return None
-    wide = graph.state_elements > 24
     orbit = graph.xor_orbit()
-    mixed = orbit is None
-    wide_abi = BITMAP_MIXED_WIDE_ABI if mixed else "bitmap_dense_xor_wide_states_v1"
-    if wide and capabilities.get(wide_abi) is not True:
-        return None
-    if mixed:
+    if orbit is None:
         from .permutation_coordinates import PermutationCoordinates
 
-        if capabilities.get("bitmap_dense_mixed_rank_v1") is not True:
+        if (capabilities.get("bitmap_dense_mixed_rank_v1") is not True
+                or mixed_rank_requires_wide_abi(graph) and capabilities.get(BITMAP_MIXED_WIDE_ABI) is not True):
             return None
         coordinates = PermutationCoordinates.compile(graph)
         if coordinates.domain != domain or coordinates.rank_transition_words() is None:
             return None
+    elif (permutation_state_bytes(graph) != 1 or graph.state_elements > 24
+            and capabilities.get("bitmap_dense_xor_wide_states_v1") is not True):
+        return None
     compressed = (orbit is not None and orbit.domain < domain
                   and capabilities.get("bitmap_dense_xor_span_v1") is True
                   and env.get("MGBFS_DENSE_XOR_SPAN") != "0")

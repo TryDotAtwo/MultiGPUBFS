@@ -758,6 +758,42 @@ def test_wide_mixed_rank_offers_live_candidates_only_with_matching_abi():
     assert singleton.domain == domain and singleton.memory.workers.local_direct_rank == "1"
 
 
+def test_signed_mixed_rank_uses_unpacked_capability_and_keeps_materialized_control():
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]],
+        [256, -7, 1, -(1 << 63), 0, (1 << 63) - 1],
+    )
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        "bitmap_dense_local_direct_rank_v1",
+    ), True)
+    candidate, (domain, _) = automatic_dense(
+        graph, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 2,
+    )
+
+    def compile_arms(caps, world, *, archive=False, env=None):
+        return ranked_dense_arms(
+            graph, candidate, domain, caps, env or {},
+            world=world, compact_allowed=world > 1, save_all_states=archive,
+        )
+
+    assert domain == 36
+    assert set(compile_arms(capabilities, 2)) == {"ranked_dense"}
+    assert set(compile_arms(capabilities, 1)) == {"ranked_dense"}
+    capable = dict(capabilities, bitmap_dense_mixed_wide_states_v1=True)
+    arms = compile_arms(capable, 2)
+    assert arms["ranked_dense"].memory.workers.direct_rank == "0"
+    options, env = arms["ranked_dense_product"].memory.compile_launch({})
+    assert options == {"bitmap_frontier": "dense", "bitmap_pack4": False,
+                       "bitmap_owner_layout": "cyclic", "transport": "compact"}
+    assert env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+    assert compile_arms(capable, 1)["ranked_dense_local_rank"].domain == domain
+    assert set(compile_arms(capable, 2, archive=True)) == {"ranked_dense"}
+    assert "ranked_dense_product" in compile_arms(dict(capable, bitmap_dense_product_archive_v1=True), 2, archive=True)
+    assert "ranked_dense_product" not in compile_arms(capable, 2, env={"MGBFS_DENSE_PRODUCT_RANK": "0"})
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)

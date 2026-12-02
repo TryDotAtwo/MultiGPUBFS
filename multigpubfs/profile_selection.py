@@ -10,7 +10,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .memory_admission import BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available
+from .memory_admission import (BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available,
+                               mixed_rank_requires_wide_abi)
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
 
@@ -189,8 +190,8 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         if (graph is None or any(capabilities.get(key) is not True for key in (
                 "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
                 "permutation_bitmap_position_orbits_v1"))
-                or graph.state_elements > 24 and capabilities.get(BITMAP_MIXED_WIDE_ABI) is not True
-                or not _dense_product_graph(graph, product)):
+                or mixed_rank_requires_wide_abi(graph) and capabilities.get(BITMAP_MIXED_WIDE_ABI) is not True
+                or not _dense_product_graph(graph, product, profile["state_bytes"])):
             return None
     if backend == "segmented24":
         bounded = bounded_hash_available(capabilities, env)
