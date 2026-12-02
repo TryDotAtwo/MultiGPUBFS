@@ -203,6 +203,7 @@ def main():
         if swaps:
             assert all(rank["dense_owner_migrated_at"] == depth for rank in ranks)
             assert all(rank["dense_owner_migration_depths"] == swaps for rank in ranks)
+            assert all(rank["dense_owner_migration_pairs"] == [[0, 1]] * len(swaps) for rank in ranks)
             critical = [rank["dense_owner_migration_observed_critical_ns"] for rank in ranks]
             assert min(critical) > 0 and len(set(critical)) == 1, critical
             inverse_map = [owners[-1].index(owner) for owner in (0, 1)]

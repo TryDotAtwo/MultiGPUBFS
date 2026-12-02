@@ -448,6 +448,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         else:
             comparison = {
                 "depths": list(depths), "expansion_checkpoints": [first, last],
+                "pairs": [pair for depth, pair in zip(depths, direct_owner["dense_direct_owner_pairs"])
+                          if first <= depth < last],
                 "timing_basis": timing, "adaptive_seconds": direct_owner[timing],
                 "control_seconds": control[timing],
             }
@@ -599,10 +601,21 @@ def _dense_prefix_indexes(report):
     return [{key: index[key] for key in ("prefix_layout", *fields)} for index in indexes]
 
 
+def _dense_owner_swap_pairs(ranks, depths):
+    world = len(ranks)
+    pairs = ranks[0].get("dense_owner_migration_pairs", [])
+    if (not isinstance(pairs, list) or len(pairs) != len(depths)
+            or any(not isinstance(pair, list) or len(pair) != 2 or any(type(rank) is not int for rank in pair)
+                   or not 0 <= pair[0] < pair[1] < world for pair in pairs)
+            or any(rank.get("dense_owner_migration_pairs", []) != pairs for rank in ranks)):
+        return None
+    return pairs
+
+
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
-                  "dense_local_direct_action", "dense_direct_owner_codec"):
+                  "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1214,6 +1227,14 @@ def confirms_execution(selection, report):
                     if measured is not None:
                         matching_migrations = ([item for item in depths if item < last]
                                                == [item for item in measured if item < last])
+                    if selected == DENSE_DIRECT_OWNER_ARM:
+                        pairs = _dense_owner_swap_pairs(ranks, depths)
+                        measured_pairs = selection.get("selected_dense_direct_owner_pairs")
+                        matching_migrations = (matching_migrations and pairs is not None
+                                               and measured is not None and measured_pairs is not None
+                                               and [pair for layer, pair in zip(depths, pairs) if layer < last]
+                                               == [pair for layer, pair in zip(measured, measured_pairs) if layer < last])
+                        selection["production_dense_direct_owner_pairs"] = pairs
             else:
                 delegated = [rank.get("generation_delegated_parents_received") for rank in ranks]
                 depths = [rank.get("generation_first_delegated_depth") for rank in ranks]
@@ -1573,6 +1594,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if depths:
                     attempt["dense_owner_migrated_at"] = depths[0]
                     attempt["dense_owner_migration_depths"] = depths
+                if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+                    pairs = _dense_owner_swap_pairs(rank_memory, depths)
+                    if pairs is None or (candidate == DENSE_DIRECT_OWNER_CONTROL and pairs):
+                        attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
+                        continue
+                    attempt["dense_direct_owner_pairs"] = pairs
                 pull_layers = _dense_pull_layers_by_rank(report, candidate)
                 if pull_layers is not None:
                     attempt["dense_pull_layers_by_rank"] = pull_layers

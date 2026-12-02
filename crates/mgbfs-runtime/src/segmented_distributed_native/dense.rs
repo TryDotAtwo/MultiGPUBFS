@@ -60,6 +60,7 @@ pub(super) struct OwnerMigrations {
     rejected_pairs: BTreeSet<(usize, usize)>,
     memory_rejections: u64,
     depths: Vec<u64>,
+    swap_pairs: Vec<(usize, usize)>,
     sent_bytes: u64,
     peak_staged_bytes: u64,
     seconds: f64,
@@ -102,6 +103,7 @@ impl OwnerMigrations {
         if let Some(&depth) = self.depths.first() {
             report["dense_owner_migrated_at"] = depth.into();
             report["dense_owner_migration_depths"] = serde_json::json!(self.depths);
+            report["dense_owner_migration_pairs"] = serde_json::json!(self.swap_pairs);
             report["dense_owner_migration_staged_allocation_bytes"] = self.peak_staged_bytes.into();
             report["dense_owner_migration_seconds"] = self.seconds.into();
             report["dense_owner_migration_observed_critical_ns"] = self.critical_ns.into();
@@ -2148,6 +2150,7 @@ impl SegmentedDistributedBfs {
         let observed_ns = u64::from(observed_micros) * 1_000;
         let migrations = &mut self.dense_owner_migrations;
         migrations.depths.push(self.depth);
+        migrations.swap_pairs.push(pair);
         migrations.sent_bytes = migrations.sent_bytes.saturating_add(sent_bytes);
         migrations.peak_staged_bytes = migrations.peak_staged_bytes.max(staged_bytes);
         migrations.seconds += migration_started.elapsed().as_secs_f64();

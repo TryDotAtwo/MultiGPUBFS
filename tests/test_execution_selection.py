@@ -1662,14 +1662,18 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
     from multigpubfs.memory_admission import DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL
 
     domain = 1 << 20
-    geometry = dict(world=2, shards=1, batch=512, capacity=8192, queue_capacity=2048, state_bytes=8)
+    geometry = dict(world=3, shards=1, batch=512, capacity=8192, queue_capacity=2048, state_bytes=8)
 
-    def launch(candidate, target, depth, deadline, *, migrate=True):
+    def launch(candidate, target, depth, deadline, *, migrate=True, pair=(0, 1)):
         adaptive = candidate == DENSE_DIRECT_OWNER_ARM
         migrated = adaptive and migrate
+        owners = [1, 0, 2]
+        if migrated:
+            left, right = pair
+            owners[left], owners[right] = owners[right], owners[left]
+        owner_map = sorted(range(len(owners)), key=owners.__getitem__)
         ranks = []
-        for physical in range(2):
-            owner = physical if migrated else 1 - physical
+        for owner in owners:
             packet = dict(protocol="nccl_compact_credit_v2", destination_rank_logical_owner=owner,
                           destination_local_rank_bytes=4, wire_record_bytes_per_row=4,
                           wire_state_bytes_per_row=0, product_rank_action=True, mixed_rank_action=True,
@@ -1680,10 +1684,10 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
                         dense_owner_adaptation_enabled=adaptive)
             if migrated:
                 rank.update(dense_owner_migration_depths=[4], dense_owner_migrated_at=4,
-                            dense_owner_map=[0, 1])
+                            dense_owner_map=owner_map, dense_owner_migration_pairs=[list(pair)])
             ranks.append(rank)
-        return dict(_prefix_report(depth, 1.0 if adaptive else 2.0), world=2,
-                    rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+        return dict(_prefix_report(depth, 1.0 if adaptive else 2.0), world=len(owners),
+                    rank_plans=[geometry] * len(owners), segment_memory_by_rank=ranks)
 
     def choose(launch_arm):
         pair = (DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM)
@@ -1693,11 +1697,16 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
     chosen, evidence = choose(launch)
     assert chosen == DENSE_DIRECT_OWNER_ARM
     assert evidence["dense_direct_owner_comparison"]["depths"] == [4]
+    assert evidence["dense_direct_owner_comparison"]["pairs"] == [[0, 1]]
     production = launch(chosen, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
     production["segment_memory_by_rank"][0]["packet_transport"]["destination_rank_logical_owner"] = 1
     assert not confirms_execution(evidence, production)
     assert evidence["production_direct_rank_confirmed"] is False
+    different_pair = launch(chosen, None, evidence["matched_depth"], None, pair=(0, 2))
+    assert not confirms_execution(evidence, different_pair)
+    assert evidence["production_direct_rank_confirmed"] is True
+    assert evidence["production_adaptation_confirmed"] is False
     selected, no_migration = choose(lambda *args: launch(*args, migrate=False))
     assert selected == DENSE_DIRECT_OWNER_CONTROL
     assert no_migration["dense_direct_owner_comparison"] == "MIGRATION_NOT_EXERCISED"
