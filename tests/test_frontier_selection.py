@@ -608,15 +608,25 @@ def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
     capabilities["bitmap_dense_product_archive_v1"] = True
     assert compile_direct(archive=True) == (direct, compressed_domain)
 
-    from multigpubfs.memory_admission import DENSE_GENERATION_ARM
+    from multigpubfs.memory_admission import DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_GENERATION_ARM
 
     arms = ranked_dense_arms(
         graph, candidate, domain, {**capabilities, "bitmap_dense_xor_pull_v1": True,
                                    "bitmap_dense_rank_prefilter_auto_v1": True,
-                                   "bitmap_dense_generation_transfer_v1": True}, {},
+                                   "bitmap_dense_generation_transfer_v1": True,
+                                   "bitmap_dense_owner_adaptation_v1": True,
+                                   "bitmap_dense_direct_owner_adaptation_v1": True}, {},
         compact_allowed=True, save_all_states=False, world=2,
     )
     assert arms["ranked_dense_product"].memory == direct
+    owner_swap = arms[DENSE_DIRECT_OWNER_ARM]
+    owner_control = arms[DENSE_DIRECT_OWNER_CONTROL]
+    assert owner_swap.domain == owner_control.domain == compressed_domain
+    assert owner_swap.memory.launch_options == owner_control.memory.launch_options == {
+        **direct.launch_options, "shards": 1, "bitmap_pack4": False,
+    }
+    assert owner_swap.memory.workers.dense_owner_adaptation == "1"
+    assert owner_control.memory.workers.dense_owner_adaptation == "0"
     push = arms["ranked_dense_xor_push"]
     pull = arms["ranked_dense_xor_pull"]
     assert push.domain == pull.domain == compressed_domain

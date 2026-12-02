@@ -10,6 +10,8 @@ from ._topspin import FrontierUnavailable
 from .memory_admission import (
     COLD_HISTORY_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
+    DENSE_DIRECT_OWNER_ARM,
+    DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
     LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
@@ -34,16 +36,20 @@ _RANK_PREFILTER_CONTROLS = {
 }
 _MATCHED_CONTROLS = (
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
+    (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
+_ADAPTATION_REQUIRES_CONTROL = frozenset((DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM))
 _SEGMENTED_EXCHANGE_ARMS = {
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
     "hash_generation_control": "compact",
     "hash_generator_reduced_compact": "compact",
     "hash_generator_reduced_exact": "exact",
+    DENSE_DIRECT_OWNER_ARM: "compact",
+    DENSE_DIRECT_OWNER_CONTROL: "compact",
 }
 _REDUCED_GENERATOR_ARMS = frozenset({
     "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
@@ -424,6 +430,30 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         evidence["dense_generation_comparison"] = comparison
         if isinstance(comparison, str):
             comparable.remove(dense_delegation)
+    direct_owner = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_ARM), None)
+    if direct_owner is not None:
+        control = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_CONTROL), None)
+        end = direct_owner["last_depth"] + int(direct_owner["scope"] == "FULL_BFS")
+        first, last = evidence.get("heavy_window_checkpoints", (0, end))
+        depths = direct_owner.get("dense_owner_migration_depths", ())
+        if not any(first <= depth < last for depth in depths):
+            comparison = "MIGRATION_NOT_EXERCISED"
+        elif (not _matched_rank_geometry(direct_owner, control)
+              or direct_owner.get("admitted_batches") is None
+              or direct_owner["admitted_batches"] != control.get("admitted_batches")
+              or direct_owner["dense_direct_owner_codec"] != control["dense_direct_owner_codec"]):
+            comparison = "MATCHED_DIRECT_CONTROL_UNAVAILABLE"
+        elif direct_owner[timing] >= control[timing]:
+            comparison = "MATCHED_CONTROL_FASTER_OR_EQUAL"
+        else:
+            comparison = {
+                "depths": list(depths), "expansion_checkpoints": [first, last],
+                "timing_basis": timing, "adaptive_seconds": direct_owner[timing],
+                "control_seconds": control[timing],
+            }
+        evidence["dense_direct_owner_comparison"] = comparison
+        if isinstance(comparison, str):
+            comparable.remove(direct_owner)
     adaptive = next((row for row in comparable if row["candidate"] == "ranked_dense_adaptive"), None)
     if adaptive is not None:
         control = next((row for row in comparable
@@ -572,7 +602,7 @@ def _dense_prefix_indexes(report):
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
-                  "dense_local_direct_action"):
+                  "dense_local_direct_action", "dense_direct_owner_codec"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -699,6 +729,52 @@ def _product_rank_evidence(report, domain):
             return None
         generators.append(count)
     return generators if all(count == generators[0] for count in generators) else None
+
+
+def _dense_direct_owner_codec(report, domain, *, active):
+    """Bind each packet decoder to the rank's committed bitmap owner."""
+    if type(domain) is not int or domain <= 0:
+        return None
+    generators = _product_rank_evidence(report, domain)
+    if generators is None or _segmented_exchange(report) != "compact":
+        return None
+    ranks = report["segment_memory_by_rank"]
+    world = len(ranks)
+    owners, maps, signatures, routed = [], [], [], 0
+    for physical, rank in enumerate(ranks):
+        packet = rank["packet_transport"]
+        owner = rank.get("bitmap_logical_owner")
+        width = packet.get("destination_local_rank_bytes")
+        mixed = packet.get("mixed_rank_action")
+        candidates = packet.get("rank_route_candidates")
+        if (type(owner) is not int or not 0 <= owner < world or rank.get("bitmap_owner_page") != 0
+                or packet.get("destination_rank_logical_owner") != owner
+                or packet.get("product_rank_action") is not True or type(mixed) is not bool
+                or width not in (4, 8) or packet.get("wire_record_bytes_per_row") != width
+                or type(candidates) is not int or candidates < 0
+                or packet.get("wire_state_bytes_per_row") != 0
+                or packet.get("rank_prefilter_policy") != "off"
+                or rank.get("resident_codec") != "dense-ranked-v1" or rank.get("bitmap_frontier") != "dense"
+                or rank.get("dense_pull_action") is not None
+                or (rank.get("dense_owner_adaptation_enabled") is True) != active):
+            return None
+        owner_map = rank.get("dense_owner_map")
+        if owner_map is None:
+            if owner != physical:
+                return None
+        elif not isinstance(owner_map, list) or len(owner_map) != world or owner_map[owner] != physical:
+            return None
+        owners.append(owner)
+        maps.append(owner_map)
+        routed += candidates
+        signatures.append([mixed, width, generators[physical], packet.get("protocol")])
+    if not routed or sorted(owners) != list(range(world)):
+        return None
+    mapping = sorted(range(world), key=owners.__getitem__)
+    identity = list(range(world))
+    if any((identity if owner_map is None else owner_map) != mapping for owner_map in maps):
+        return None
+    return signatures
 
 
 def _rank_prefilter_evidence(report):
@@ -1053,7 +1129,12 @@ def confirms_execution(selection, report):
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
     if domain is not None:
-        confirmed = _product_rank_evidence(report, domain) is not None
+        selected = selection["selected"]
+        if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+            signature = _dense_direct_owner_codec(report, domain, active=selected == DENSE_DIRECT_OWNER_ARM)
+            confirmed = signature is not None and signature == selection.get("selected_dense_direct_owner_codec")
+        else:
+            confirmed = _product_rank_evidence(report, domain) is not None
         selection["production_direct_rank_confirmed"] = confirmed
         if not confirmed:
             return False
@@ -1118,12 +1199,12 @@ def confirms_execution(selection, report):
             selection["production_adaptation_confirmed"] = in_window
             if not in_window:
                 return False
-    elif selected in {"ranked_dense_adaptive", "hash_generation_adaptive"}:
+    elif selected in {"ranked_dense_adaptive", "hash_generation_adaptive", DENSE_DIRECT_OWNER_ARM}:
         ranks = report.get("segment_memory_by_rank") or ()
         depth = None
         matching_migrations = True
         if ranks and all(isinstance(rank, dict) for rank in ranks):
-            if selected == "ranked_dense_adaptive":
+            if selected in ("ranked_dense_adaptive", DENSE_DIRECT_OWNER_ARM):
                 depths = _dense_owner_migration_depths(ranks, len(actual) - 1)
                 if depths:
                     depth = depths[0]
@@ -1194,7 +1275,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         raise ValueError("EXECUTION_PRESET_INVALID")
     if pilot_depth is not None and (type(pilot_depth) is not int or not 1 <= pilot_depth <= _PILOT_DEPTH):
         raise ValueError("EXECUTION_PILOT_DEPTH_INVALID")
-    base = next((candidate for candidate in candidates if candidate != DENSE_GENERATION_ARM), None)
+    base = next((candidate for candidate in candidates if candidate not in _ADAPTATION_REQUIRES_CONTROL), None)
     if base is None:
         raise ValueError("EXECUTION_DENSE_GENERATION_REQUIRES_REFERENCE")
     fallback = base if fallback is None else fallback
@@ -1215,6 +1296,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         ):
             control = _dense_generation_control(candidates)
             selected = result["selected"] = control if control in candidates else base
+        if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
+            selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
             _bind_selected_pilot(result, reports.get(selected, {}))
         return selected, result
@@ -1247,7 +1330,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         candidate: dense_domains[candidate]
         for candidate in ("ranked_dense_product", "ranked_dense_product_prefilter",
                           "ranked_dense_xor_push", "ranked_dense_xor_pull",
-                          "ranked_dense_mixed_push", "ranked_dense_mixed_pull")
+                          "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
+                          DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
     if product_domains:
@@ -1380,6 +1464,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["product_route_generators_by_rank"] = generators
+            if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+                codec = _dense_direct_owner_codec(report, product_domain, active=candidate == DENSE_DIRECT_OWNER_ARM)
+                if codec is None:
+                    attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["dense_direct_owner_codec"] = codec
             if candidate == LOCAL_DIRECT_RANK_ARM:
                 action = _local_direct_rank_evidence(report, local_domain)
                 if action is None:
@@ -1532,12 +1622,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and (key != COLD_HISTORY_ARM or hard_capacity)]
             if len(finished) >= 2:
                 # The first argument is the ordinary comparison reference.
-                finished.sort(key=lambda row: row["candidate"] == DENSE_GENERATION_ARM)
+                finished.sort(key=lambda row: row["candidate"] in _ADAPTATION_REQUIRES_CONTROL)
                 selected, decision = _choose_measured(preset, finished, evidence, stamps)
                 if decision["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}:
                     decision["unmeasured_baseline"] = unmeasured
                     return finish(selected, decision)
-            finished = [row for row in finished if row["candidate"] != DENSE_GENERATION_ARM]
+            finished = [row for row in finished if row["candidate"] not in _ADAPTATION_REQUIRES_CONTROL]
             if finished:
                 fastest = min(finished, key=lambda row: row["native_seconds"] or float("inf"))
                 return finish_completed(fastest, unmeasured)
@@ -1554,7 +1644,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 return finish(COLD_HISTORY_ARM)
         if baseline_refusal:
             evidence["baseline_refusal"] = baseline_refusal
-            admitted_runnable = runnable - {DENSE_GENERATION_ARM}
+            admitted_runnable = runnable - _ADAPTATION_REQUIRES_CONTROL
             if not (admitted_fallback and fallback == COLD_HISTORY_ARM):
                 admitted_runnable.discard(COLD_HISTORY_ARM)
             if admitted_runnable or admitted_fallback:
@@ -1598,6 +1688,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     candidates = list(dict.fromkeys(candidates))
     if DENSE_GENERATION_ARM in candidates and _dense_generation_control(candidates) not in candidates:
         candidates.remove(DENSE_GENERATION_ARM)
+    if DENSE_DIRECT_OWNER_ARM in candidates and DENSE_DIRECT_OWNER_CONTROL not in candidates:
+        candidates.remove(DENSE_DIRECT_OWNER_ARM)
     rotations = {key: request for key, request in rotations.items() if key in candidates}
     first_rotation = next(iter(rotations), None)
     action_variants = []
@@ -1612,6 +1704,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",
+                  DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM,
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
@@ -1620,7 +1713,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     if preset == "maxmemory":
         # Generation delegation varies the expansion schedule. Try the plans
         # that actually change hash storage or the owner index first.
-        generation_arms = ("hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM)
+        generation_arms = ("hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
+                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         priority = [key for key in priority if key not in generation_arms]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
@@ -1703,7 +1797,7 @@ def _recover_screening_capacity(winner, screening, final):
     failed_depth = failed.get("last_depth", -1)
     viable = []
     for row in final["attempts"]:
-        if (row is failed or row["candidate"] == DENSE_GENERATION_ARM
+        if (row is failed or row["candidate"] in _ADAPTATION_REQUIRES_CONTROL
                 or row.get("capacity_stop") or row.get("comparison_excluded")
                 or row.get("admission") in EXECUTION_MEMORY_REFUSALS):
             continue
@@ -1888,6 +1982,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     }
     if isinstance(final.get("dense_generation_comparison"), str):
         rejected_in_final.add(DENSE_GENERATION_ARM)
+    if isinstance(final.get("dense_direct_owner_comparison"), str):
+        rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
     recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
@@ -1901,7 +1997,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     elif retain_screening:
         if winner in rejected_in_final:
             selected = next((key for key in (fallback, *candidates)
-                             if key not in (None, DENSE_GENERATION_ARM) and key not in rejected_in_final), None)
+                             if key is not None and key not in _ADAPTATION_REQUIRES_CONTROL
+                             and key not in rejected_in_final), None)
             if selected is None:
                 raise RuntimeError("EXECUTION_NO_VERIFIED_CANDIDATE")
             evidence = dict(final, selected=selected, status="INCONCLUSIVE",

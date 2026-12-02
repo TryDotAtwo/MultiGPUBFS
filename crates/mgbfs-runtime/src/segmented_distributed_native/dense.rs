@@ -1671,8 +1671,7 @@ impl SegmentedDistributedBfs {
     }
 
     /// Reassign a pair of logical owners at a drained boundary.
-    /// Workloads with archived rank-local state or owner-bound wire codecs are
-    /// outside this initial path.
+    /// Archive and path consumers keep their original rank-local ownership.
     pub(crate) fn maybe_swap_dense_owners(
         &mut self,
         visited_count: u64,
@@ -1691,6 +1690,7 @@ impl SegmentedDistributedBfs {
             || self.ownership.is_some()
             || self.capacity_limit.is_some()
             || self.pack4.is_some()
+            || self.generation_staging.is_some()
             || !self.packet_supports_dense_owner_swap()
         {
             return Ok(0);
@@ -1702,7 +1702,11 @@ impl SegmentedDistributedBfs {
         let Some(dense) = &bitmap.dense else {
             return Ok(0);
         };
-        if bitmap.domain.total < world as u64 || bitmap.owner_page != 0 || bitmap.xor.is_some() {
+        if bitmap.domain.total < world as u64
+            || bitmap.owner_page != 0
+            || bitmap.xor.is_some()
+            || bitmap.dense_pull.is_some()
+        {
             return Ok(0);
         }
         let partition =
@@ -1855,6 +1859,20 @@ impl SegmentedDistributedBfs {
         let stream = self.base.stream.ptr;
         let mut forced_budget = None;
         let allocation = (|| -> Result<_> {
+            if before.get(bitmap.owner as usize) != Some(&rank) {
+                return Err("BITMAP_MIGRATION_OWNER_MAP".into());
+            }
+            let packet = self
+                .packet
+                .as_ref()
+                .ok_or("BITMAP_MIGRATION_PACKET_LAYOUT")?
+                .prepare_dense_owner_swap(
+                    self.depth,
+                    bitmap.domain.total,
+                    self.plan.world,
+                    bitmap.owner,
+                    new_owner,
+                )?;
             let device = bitmap.bits.device;
             if moving && self.segments[0].len() != 1 {
                 return Err("BITMAP_MIGRATION_COUNTER_LAYOUT".into());
@@ -1888,7 +1906,7 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
-            Ok((planes, staged_bytes))
+            Ok((planes, staged_bytes, packet))
         })();
         let local_status = match allocation.as_ref() {
             Ok(_) => 0,
@@ -1942,7 +1960,7 @@ impl SegmentedDistributedBfs {
                 return Err("BITMAP_MIGRATION_PEER_PREPARE".into());
             }
         }
-        let (planes, staged_bytes) = allocation?;
+        let (planes, staged_bytes, packet) = allocation?;
 
         // The preparation vote drains this stream before the gather. A
         // pageable copy on the default stream would not order either operation.
@@ -2079,6 +2097,13 @@ impl SegmentedDistributedBfs {
                 .into_iter()
                 .collect()
         };
+        // Every rank has drained the source epoch and published device counts
+        // and routing map. Resume neither generation nor receive with the old
+        // logical owner encoded in the packet binding.
+        self.packet
+            .as_mut()
+            .expect("packet runtime prepared before owner publication")
+            .publish_dense_owner_swap(packet);
         self.host_owner_map = updated_map;
         self.counts.swap(left, right);
         if self.dense_owner_previous_counts.len() == world {

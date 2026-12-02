@@ -329,6 +329,8 @@ class RankedDenseArm:
 
 CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
 DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
+DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
+DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
 
 
 def _local_rank_options_compatible(capabilities, env, save_all_states):
@@ -541,6 +543,18 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
     product = arms.get("ranked_dense_product")
     if compact_allowed and not save_all_states:
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
+        if (world > 1 and product is not None and product.domain >= world
+                and capabilities.get("bitmap_dense_direct_owner_adaptation_v1") is True
+                and capabilities.get("bitmap_dense_owner_adaptation_v1") is True
+                and not explicit_frontier_environment(env)
+                and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
+            # Keep the same cyclic Push code and one-shard packet geometry
+            # on both arms. Migration does not yet move Pack4 or Pull arenas.
+            memory = product.memory
+            options = dict(memory.launch_options, shards=1, bitmap_pack4=False)
+            for name, enabled in ((DENSE_DIRECT_OWNER_CONTROL, "0"), (DENSE_DIRECT_OWNER_ARM, "1")):
+                workers = replace(memory.workers, xor_pull="0", dense_owner_adaptation=enabled)
+                arms[name] = RankedDenseArm(replace(memory, launch_options=options, workers=workers), product.domain)
     if (compact_allowed and world > 1
             and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
             and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env
@@ -1033,7 +1047,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
                 break
     if admitted.get(fallback) is False:
         in_memory = next((key for key in candidates
-                          if key not in rotations and key not in (COLD_HISTORY_ARM, DENSE_GENERATION_ARM)), None)
+                          if key not in rotations
+                          and key not in (COLD_HISTORY_ARM, DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
         elif (COLD_HISTORY_ARM in candidates and not any(

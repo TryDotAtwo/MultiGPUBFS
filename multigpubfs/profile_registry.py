@@ -52,6 +52,7 @@ _UNREPLAYABLE_WORKER_SELECTIONS = frozenset({
     "hash_generator_reduced_exact", "hash_generator_reduced_compact",
     "ranked_dense_adaptive", "ranked_dense_xor_pull", "ranked_dense_mixed_pull", "ranked_dense_product_prefilter",
     "ranked_dense_adjacent_prefilter", "ranked_dense_generation_adaptive", "ranked_dense_local_rank",
+    "ranked_dense_direct_owner_adaptive", "ranked_dense_direct_owner_control",
 })
 _MAPPED_HASH_COUNTERS = (
     "hash_snapshot_mapped_peak_bytes", "hash_snapshot_mapped_host_installations",

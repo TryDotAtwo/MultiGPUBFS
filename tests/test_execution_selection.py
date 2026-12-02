@@ -1658,6 +1658,51 @@ def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exch
     assert evidence["production_direct_rank_confirmed"] is False
 
 
+def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
+    from multigpubfs.memory_admission import DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL
+
+    domain = 1 << 20
+    geometry = dict(world=2, shards=1, batch=512, capacity=8192, queue_capacity=2048, state_bytes=8)
+
+    def launch(candidate, target, depth, deadline, *, migrate=True):
+        adaptive = candidate == DENSE_DIRECT_OWNER_ARM
+        migrated = adaptive and migrate
+        ranks = []
+        for physical in range(2):
+            owner = 1 - physical if migrated else physical
+            packet = dict(protocol="nccl_compact_credit_v2", destination_rank_logical_owner=owner,
+                          destination_local_rank_bytes=4, wire_record_bytes_per_row=4,
+                          wire_state_bytes_per_row=0, product_rank_action=True, mixed_rank_action=True,
+                          rank_prefilter_policy="off", rank_route_candidates=1000)
+            rank = dict(bitmap_domain=domain, bitmap_logical_owner=owner, bitmap_owner_page=0,
+                        product_route_generators=2, exact_exchange=True, packet_transport=packet,
+                        bitmap_frontier="dense", resident_codec="dense-ranked-v1", admitted_batch=512,
+                        dense_owner_adaptation_enabled=adaptive)
+            if migrated:
+                rank.update(dense_owner_migration_depths=[4], dense_owner_migrated_at=4,
+                            dense_owner_map=[1, 0])
+            ranks.append(rank)
+        return dict(_prefix_report(depth, 1.0 if adaptive else 2.0), world=2,
+                    rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    def choose(launch_arm):
+        pair = (DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM)
+        return choose_execution(_binary_graph(), pair, "balanced", monotonic() + 3, launch_arm,
+                                dense_domains=dict.fromkeys(pair, domain), pilot_depth=32)
+
+    chosen, evidence = choose(launch)
+    assert chosen == DENSE_DIRECT_OWNER_ARM
+    assert evidence["dense_direct_owner_comparison"]["depths"] == [4]
+    production = launch(chosen, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][0]["packet_transport"]["destination_rank_logical_owner"] = 0
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_direct_rank_confirmed"] is False
+    selected, no_migration = choose(lambda *args: launch(*args, migrate=False))
+    assert selected == DENSE_DIRECT_OWNER_CONTROL
+    assert no_migration["dense_direct_owner_comparison"] == "MIGRATION_NOT_EXERCISED"
+
+
 @pytest.mark.parametrize("control_layout,sequential,expected", [
     ("flat", 4, "ranked_dense_grouped"),
     ("flat", 0, "ranked_dense"),

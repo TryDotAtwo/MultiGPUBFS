@@ -129,6 +129,7 @@ def main():
     workload.add_argument("--uneven", action="store_true")
     workload.add_argument("--active-index", action="store_true")
     workload.add_argument("--capacity-refusal", action="store_true")
+    workload.add_argument("--direct", action="store_true")
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--repeat", action="store_true", help="exercise a second change of the owner map")
     args = parser.parse_args()
@@ -137,7 +138,11 @@ def main():
             parser.error("--capacity-refusal exercises a single rejected migration")
         run_capacity_refusal(args.output, args.executable)
         return
-    if args.active_index:
+    if args.direct:
+        root = [0, 0, 1, 0, 0, 1]
+        moves = [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]]
+        expected_states, depth = 9, 2
+    elif args.active_index:
         # A transitive action on positions declares the full 9! rank domain,
         # even though rotation and reflection reach only 18 states from here.
         root = list(range(9))
@@ -149,7 +154,9 @@ def main():
         other = [1, 0, *range(2, len(root))]
         expected_states, depth = (35 if args.uneven else 720), 6
     width = len(root)
-    graph = GraphDefinition.permutation([list(range(1, width)) + [0], other], root)
+    if not args.direct:
+        moves = [list(range(1, width)) + [0], other]
+    graph = GraphDefinition.permutation(moves, root)
     oracle = graph.exact_layers(expected_states)
     assert sum(map(len, oracle)) == expected_states
     swap_depths = [depth]
@@ -162,8 +169,9 @@ def main():
         bitmap_frontier="dense", bitmap_owner_layout="cyclic", bitmap_pack4=False,
         transport="compact", queue_capacity=512, batch=8 if args.uneven else 64, shards=1,
     )
-    for setting in ("MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_PRODUCT_RANK"):
-        os.environ[setting] = "0"
+    os.environ.update(MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_DENSE_PRODUCT_RANK=str(int(args.direct)),
+                      MGBFS_DENSE_XOR_PULL="0", MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0",
+                      MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS="0")
 
     owners = []
     for name, swaps in (("control", []), ("migration", swap_depths)):
@@ -180,6 +188,10 @@ def main():
         assert len(ranks) == 2
         bitmap_domain = ranks[0]["bitmap_domain"]
         owners.append([rank["bitmap_logical_owner"] for rank in ranks])
+        if args.direct:
+            assert bitmap_domain == 9 and report["layer_sizes"] == [1, 2, 3, 2, 1]
+            assert all(rank["packet_transport"]["mixed_rank_action"] for rank in ranks)
+            assert [rank["packet_transport"]["destination_rank_logical_owner"] for rank in ranks] == owners[-1]
         if args.active_index:
             assert bitmap_domain == 362880
             indices = [rank["frontier_tile_index"] for rank in ranks]

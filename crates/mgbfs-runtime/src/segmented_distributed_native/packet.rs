@@ -1298,6 +1298,12 @@ impl PacketConfig {
         }
     }
 
+    pub(super) fn supports_dense_owner_swap(self) -> bool {
+        !self.is_local_rank()
+            && (self.rank_id_bytes().is_none()
+                || (self.product_rank_route.is_some() && self.rank_prefilter.is_none()))
+    }
+
     pub(super) fn load(
         world: u32,
         rank: u32,
@@ -2269,6 +2275,49 @@ impl PacketRuntime {
     pub(super) fn direct_rank_candidates(&self) -> u64 {
         self.rank_route_candidates
     }
+
+    pub(super) fn prepare_dense_owner_swap(
+        &self,
+        depth: u64,
+        domain: u64,
+        world: u32,
+        before: u32,
+        after: u32,
+    ) -> Result<PacketConfig> {
+        let mut next = self.config;
+        if !next.supports_dense_owner_swap() {
+            return Err("BITMAP_MIGRATION_PACKET_LAYOUT".into());
+        }
+        if let Some(PacketCodec::RankLocal {
+            domain: codec_domain,
+            world: codec_world,
+            owner,
+            ..
+        }) = next.codec.as_mut()
+        {
+            // A successful advance increments the source epoch only after
+            // Commit. In particular no receive or local owner lease survives.
+            if self.client.is_none() || self.epoch != depth {
+                return Err("BITMAP_MIGRATION_PACKET_EPOCH".into());
+            }
+            if *codec_domain != domain
+                || *codec_world != world
+                || *owner != before
+                || before >= world
+                || after >= world
+            {
+                return Err("BITMAP_MIGRATION_PACKET_OWNER".into());
+            }
+            // Encode strips the owner residue. Decode must restore the new
+            // logical owner on this physical worker, including its row bound.
+            *owner = after;
+        }
+        Ok(next)
+    }
+
+    pub(super) fn publish_dense_owner_swap(&mut self, config: PacketConfig) {
+        self.config = config;
+    }
     fn exchange_stream(&self) -> Result<&Stream> {
         self.stream
             .as_ref()
@@ -2360,6 +2409,10 @@ impl PacketRuntime {
             "rank_route_candidates": self.rank_route_candidates,
             "rank_prefilter_removed_remote_rows": self.rank_prefilter_removed,
             "destination_local_rank_bytes": self.config.rank_id_bytes(),
+            "destination_rank_logical_owner": match self.config.codec {
+                Some(PacketCodec::RankLocal { owner, .. }) => Some(owner),
+                _ => None,
+            },
             "wire_record_bytes_per_row": self.wire_record_bytes,
             "wire_state_bytes_per_row": self.wire_payload_bytes,
         });
@@ -2632,7 +2685,7 @@ impl SegmentedDistributedBfs {
     pub(super) fn packet_supports_dense_owner_swap(&self) -> bool {
         self.packet
             .as_ref()
-            .is_some_and(|packet| packet.config.rank_id_bytes().is_none())
+            .is_some_and(|packet| packet.config.supports_dense_owner_swap())
     }
 
     pub(crate) fn signal_packet_failure(&mut self) {

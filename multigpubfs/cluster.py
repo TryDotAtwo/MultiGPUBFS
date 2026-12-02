@@ -599,8 +599,10 @@ class Cluster:
                     portfolio = (cold_inventory is not None or candidate is not None
                                  or bool(orbit_devices) or cold_budget is not None)
                 if portfolio:
-                    from .memory_admission import (DENSE_GENERATION_ARM, TraversalArm, choose_traversal_fallback,
-                                                   compile_traversal_arms, ranked_dense_owner_arms)
+                    from .memory_admission import (
+                        DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARM, TraversalArm,
+                        choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
+                    )
 
                     # The preset arms use the same graph, ranks and full assignment.
                     # Dense may also challenge the baseline on a bounded sampled prefix.
@@ -719,7 +721,8 @@ class Cluster:
                         if report is not None:
                             return report
                         selected = next((key for key in (fallback, default, *configs)
-                                         if key != DENSE_GENERATION_ARM and admitted.get(key)), default)
+                                         if key not in (DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM)
+                                         and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
                     balanced_dense_env = None

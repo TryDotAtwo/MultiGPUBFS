@@ -4176,12 +4176,13 @@ impl SegmentedDistributedBfs {
             && ownership.is_none()
             && capacity_limit.is_none()
             && pack4.is_none()
-            && bitmap
-                .as_ref()
-                .is_some_and(|b| b.dense.is_some() && b.owner_page == 0 && b.xor.is_none())
-            && packet_config
-                .and_then(PacketConfig::rank_id_bytes)
-                .is_none();
+            && bitmap.as_ref().is_some_and(|bitmap| {
+                bitmap.dense.is_some()
+                    && bitmap.owner_page == 0
+                    && bitmap.xor.is_none()
+                    && bitmap.dense_pull.is_none()
+            })
+            && packet_config.is_some_and(PacketConfig::supports_dense_owner_swap);
         let mut result = Self {
             nearest,
             ownership,
