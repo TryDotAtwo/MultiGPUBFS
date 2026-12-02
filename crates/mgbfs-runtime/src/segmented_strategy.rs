@@ -770,7 +770,9 @@ pub fn bitmap_dense_mixed_rank_interval_abi_ready() -> bool {
             && !unsafe {
                 libc::dlsym(
                     libc::RTLD_DEFAULT,
-                    b"mgbfs_dense_bitmap_mixed_rank_interval_abi_v1\0".as_ptr().cast(),
+                    b"mgbfs_dense_bitmap_mixed_rank_interval_abi_v1\0"
+                        .as_ptr()
+                        .cast(),
                 )
             }
             .is_null()

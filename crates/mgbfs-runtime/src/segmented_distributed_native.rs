@@ -2556,7 +2556,9 @@ impl SegmentedDistributedBfs {
                 }
                 Err(_) => return Err("BITMAP_OWNER_SUFFIX_INVALID".into()),
             };
-            let mixed_rank_interval = match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL").as_deref() {
+            let mixed_rank_interval = match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
+                .as_deref()
+            {
                 Err(std::env::VarError::NotPresent) | Ok("0") => false,
                 Ok("1") => {
                     if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
@@ -2586,7 +2588,9 @@ impl SegmentedDistributedBfs {
                             Err(std::env::VarError::NotPresent) | Ok("0")
                         )
                     {
-                        return Err("BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+                        return Err(
+                            "BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()
+                        );
                     }
                     true
                 }
@@ -2740,7 +2744,9 @@ impl SegmentedDistributedBfs {
                         };
                         let root = if mixed_rank_interval {
                             if !mixed || storage_domain < u64::from(world) {
-                                return Err("BITMAP_MIXED_INTERVAL_REQUIRES_NONEMPTY_MIXED_OWNERS".into());
+                                return Err(
+                                    "BITMAP_MIXED_INTERVAL_REQUIRES_NONEMPTY_MIXED_OWNERS".into()
+                                );
                             }
                             balanced_interval_owner_id(root, world, storage_domain)?
                         } else {
