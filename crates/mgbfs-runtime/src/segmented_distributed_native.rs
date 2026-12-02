@@ -2564,6 +2564,10 @@ impl SegmentedDistributedBfs {
                     if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
                         return Err("BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
                     }
+                    // The combined policy uses the two-rank locality estimate.
+                    let generation_supported = packet::generation_transfer_cap() == 0
+                        || (p.world == 2
+                            && crate::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready());
                     if !bitmap_mode
                         || dense_fns.is_none()
                         || strategy_code != SegmentStrategy::Atomic.code()
@@ -2578,7 +2582,7 @@ impl SegmentedDistributedBfs {
                         || matches!(std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref(), Ok("2"))
                         || dense::adaptive_owner_swap()
                         || !dense::owner_swap_depths().is_empty()
-                        || packet::generation_transfer_cap() != 0
+                        || !generation_supported
                         || !matches!(
                             std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
                             Err(std::env::VarError::NotPresent) | Ok("0")

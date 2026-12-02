@@ -281,7 +281,8 @@ class Cluster:
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
             _require_memory_backend, run_graph,
         )
-        from .memory_admission import (BITMAP_OWNER_LAYOUT_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
+        from .memory_admission import (BITMAP_MIXED_INTERVAL_GENERATION_ABI, BITMAP_OWNER_LAYOUT_ENV,
+                                       DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, LOCAL_DIRECT_RANK_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
@@ -361,7 +362,12 @@ class Cluster:
         selection_deadline = (time.monotonic() + automatic_selection_seconds(job["max_seconds"])
                               if automatic_execution else None)
         orbit_identity = None
-        if (orbit is not None or rotations) and not save_all_states:
+        two_way_interval_generation = (
+            automatic_execution and not save_all_states and world == 2
+            and graph.state_elements <= 64 and graph.action["kind"] == "permutation"
+            and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True
+        )
+        if (orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
             orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
         host_memory = None
         if (automatic_execution and job["preset"] == "maxmemory"
@@ -416,6 +422,12 @@ class Cluster:
                 for peer in peers[1:]:
                     modes &= int(peer.get("dihedral_modes", 0))
             agreement["dihedral_modes"] = modes
+            if two_way_interval_generation and BITMAP_MIXED_INTERVAL_GENERATION_ABI in features:
+                identities = [peer["orbit_identity"] for peer in peers]
+                agreement["interval_generation_same_host"] = (
+                    all(identities) and identities[0]["boot"] == identities[1]["boot"]
+                    and identities[0]["pci"] != identities[1]["pci"]
+                )
             if host_memory is not None:
                 from .memory_admission import mapped_hash_index_budget
 
@@ -603,7 +615,7 @@ class Cluster:
                                  or bool(orbit_devices) or cold_budget is not None)
                 if portfolio:
                     from .memory_admission import (
-                        DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARM, TraversalArm,
+                        DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARMS, TraversalArm,
                         choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
                     )
 
@@ -617,7 +629,7 @@ class Cluster:
                         automatic=True, compact_allowed=compact_allowed, save_all_states=save_all_states,
                         world=world, dense=candidate, dense_geometry=geometry,
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
-                        cold_budget=cold_budget,
+                        cold_budget=cold_budget, same_host=preflight.get("interval_generation_same_host", False),
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     owner_evidence = None
@@ -757,7 +769,7 @@ class Cluster:
                         if report is not None:
                             return report
                         selected = next((key for key in (fallback, default, *configs)
-                                         if key not in (DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM)
+                                         if key not in DENSE_GENERATION_ARMS and key != DENSE_DIRECT_OWNER_ARM
                                          and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None

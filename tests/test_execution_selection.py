@@ -348,38 +348,56 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 @pytest.mark.parametrize("preset,control", [
     ("balanced", "ranked_dense"),
     ("maxmemory", "ranked_dense_product"),
+    ("balanced", "ranked_dense_product_interval"),
 ])
 def test_dense_generation_requires_matched_direct_work_and_committed_parent_bytes(preset, control):
-    from multigpubfs.memory_admission import DENSE_GENERATION_ARM
+    from multigpubfs.memory_admission import (
+        DENSE_GENERATION_ARM, DENSE_INTERVAL_GENERATION_ARM, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
+    )
 
     domain = 1 << 20
-    plan = dict(world=3, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
-    product = control == "ranked_dense_product"
+    interval = control == DENSE_MIXED_INTERVAL_ARM
+    adaptive_key = DENSE_INTERVAL_GENERATION_ARM if interval else DENSE_GENERATION_ARM
+    comparison = "dense_mixed_interval_generation_comparison" if interval else "dense_generation_comparison"
+    candidates = ((DENSE_MIXED_INTERVAL_CONTROL, control, adaptive_key) if interval else (control, adaptive_key))
+    world = 2 if interval else 3
+    plan = dict(world=world, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+    product = control != "ranked_dense"
     proof = "active"
 
     def launch(candidate, _target, depth, _deadline):
-        adaptive = candidate == DENSE_GENERATION_ARM
+        adaptive = candidate == adaptive_key
         seconds = 2.0 if not adaptive or proof == "equal" else 1.0
-        report = _prefix_report(depth, seconds, [3 << 30] * 3)
+        if candidate == DENSE_MIXED_INTERVAL_CONTROL:
+            seconds = 3.0
+        report = _prefix_report(depth, seconds, [3 << 30] * world)
         ranks = []
-        for owner in range(3):
-            slot = 16 if owner < 2 else 0
+        for physical in range(world):
+            slot = 16 if physical < 2 else 0
+            interval_layout = interval and candidate != DENSE_MIXED_INTERVAL_CONTROL
+            owner = 1 - physical if interval_layout else physical
             packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
                           wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
                           tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=512,
                           tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
-                          adjacent_rank_action=not product, product_rank_action=product, mixed_rank_action=False,
+                          adjacent_rank_action=not product, product_rank_action=product, mixed_rank_action=interval,
                           rank_prefilter_policy="off", rank_prefilter_enabled=False)
             rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                         bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
-                        bitmap_owner_rows=(domain + 2 - owner) // 3, admitted_batch=512,
+                        bitmap_owner_rows=(domain + world - 1 - owner) // world, admitted_batch=512,
                         frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet)
             if product:
                 rank["product_route_generators"] = 2
+            if interval:
+                packet["destination_rank_logical_owner"] = (
+                    physical if adaptive and proof == "wrong-decoder" else owner
+                )
+                if interval_layout and not (adaptive and proof == "wrong-layout"):
+                    rank["bitmap_owner_layout"] = "mixed-rank-interval"
             if adaptive:
-                activated = proof != "idle" and owner < 2
-                sent = 8 if activated and owner == 0 else 0
-                received = 8 if activated and owner == 1 else 0
+                activated = proof != "idle" and physical < 2
+                sent = 8 if activated and physical == 0 else 0
+                received = 8 if activated and physical == 1 else 0
                 rank.update(
                     generation_parent_format="dense-local-rank-u64", generation_parent_row_bytes=8,
                     generation_staging_rows=slot, generation_staging_bytes=8 * (slot + 1) if slot else 0,
@@ -397,20 +415,24 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
                 if proof == "different-control":
                     packet["producer_rows"] //= 2
             ranks.append(rank)
-        return dict(report, world=3, rank_plans=[plan] * 3, segment_memory_by_rank=ranks)
+        return dict(report, world=world, rank_plans=[plan] * world, segment_memory_by_rank=ranks)
 
     def choose():
         return choose_execution(
-            _binary_graph(), (control, DENSE_GENERATION_ARM), preset, monotonic() + 3, launch, pilot_depth=16,
-            dense_domains={control: domain, DENSE_GENERATION_ARM: domain},
+            _binary_graph(), candidates, preset, monotonic() + 3, launch, pilot_depth=16,
+            dense_domains=dict.fromkeys(candidates, domain),
         )
 
     selected, evidence = choose()
-    assert selected == DENSE_GENERATION_ARM
-    assert evidence["dense_generation_comparison"]["parents"] == 8
+    assert selected == adaptive_key
+    assert evidence[comparison]["parents"] == 8
+    assert evidence[comparison]["control"] == control
     assert confirms_execution(evidence, launch(selected, None, 16, None))
     assert evidence["production_dense_generation_parents"] == 8
-    for proof in ("idle", "wrong-bytes", "missing-peer", "different-control"):
+    invalid = ("idle", "wrong-bytes", "missing-peer", "different-control")
+    if interval:
+        invalid += ("wrong-layout", "wrong-decoder")
+    for proof in invalid:
         assert choose()[0] == control
         assert not confirms_execution(evidence, launch(selected, None, 16, None))
         assert "production_dense_generation_parents" not in evidence
@@ -1716,6 +1738,10 @@ def test_maxmemory_reuses_finished_reference_while_retrying_a_timeout():
 
 def test_maxmemory_prioritizes_storage_before_generation_delegation():
     from multigpubfs.execution_selection import order_execution_candidates
+    from multigpubfs.memory_admission import (
+        DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_GENERATION_ARM,
+        DENSE_INTERVAL_GENERATION_ARM, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
+    )
 
     candidates = ("balanced_default", "hash_generation_adaptive", "hash_generation_control",
                   "capacity_default", "hash_dedup_alternate")
@@ -1725,6 +1751,11 @@ def test_maxmemory_prioritizes_storage_before_generation_delegation():
         "balanced_default", "hash_generation_control", "hash_generation_adaptive",
         "capacity_default", "hash_dedup_alternate",
     ]
+    tail = (*candidates[1:3], DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM,
+            DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM)
+    with_composite = (candidates[0], *reversed(tail), *candidates[3:], "ranked_dense_product",
+                      DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL)
+    assert order_execution_candidates(with_composite, {}, preset="maxmemory")[-len(tail):] == list(tail)
 
 
 def test_external_trial_bound_includes_finalist_controls_only_on_external_ranks():

@@ -15,6 +15,8 @@ from .memory_admission import (
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
+    DENSE_GENERATION_ARMS,
+    DENSE_INTERVAL_GENERATION_ARM,
     DENSE_MIXED_INTERVAL_ARM,
     DENSE_MIXED_INTERVAL_CONTROL,
     LOCAL_DIRECT_RANK_ARM,
@@ -50,7 +52,7 @@ _MATCHED_CONTROLS = (
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
-_ADAPTATION_REQUIRES_CONTROL = frozenset((DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM))
+_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {DENSE_DIRECT_OWNER_ARM}
 _SEGMENTED_EXCHANGE_ARMS = {
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
@@ -84,12 +86,22 @@ def _dense_pull_control(candidate, candidates):
     return control if control in candidates else "ranked_dense_product"
 
 
-def _dense_generation_control(candidates):
+def _dense_generation_control(candidate, candidates):
+    if candidate == DENSE_INTERVAL_GENERATION_ARM:
+        return DENSE_MIXED_INTERVAL_ARM
     return "ranked_dense_product" if "ranked_dense_product" in candidates else "ranked_dense"
 
 
+def _dense_generation_comparison_key(candidate):
+    return ("dense_mixed_interval_generation_comparison" if candidate == DENSE_INTERVAL_GENERATION_ARM
+            else "dense_generation_comparison")
+
+
 def _matched_controls(candidates):
-    return (*_MATCHED_CONTROLS, (DENSE_GENERATION_ARM, _dense_generation_control(candidates)))
+    generation = tuple((arm, _dense_generation_control(arm, candidates)) for arm in candidates
+                       if arm in DENSE_GENERATION_ARMS)
+    # The interval delegation control can itself require its cyclic control.
+    return (*generation, *_MATCHED_CONTROLS)
 
 
 def automatic_selection_seconds(max_seconds):
@@ -429,9 +441,9 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         if (preset == "balanced" and delegation is not base
                 and (not exercised or not matched or delegation[timing] >= control[timing])):
             comparable.remove(delegation)
-    dense_delegation = next((row for row in comparable if row["candidate"] == DENSE_GENERATION_ARM), None)
-    if dense_delegation is not None:
-        control_name = _dense_generation_control(evidence["candidates"])
+    for dense_delegation in tuple(row for row in comparable if row["candidate"] in DENSE_GENERATION_ARMS):
+        candidate = dense_delegation["candidate"]
+        control_name = _dense_generation_control(candidate, evidence["candidates"])
         control = next((row for row in comparable if row["candidate"] == control_name), None)
         end = dense_delegation["last_depth"] + int(dense_delegation["scope"] == "FULL_BFS")
         first, last = evidence.get("heavy_window_checkpoints", (0, end))
@@ -453,7 +465,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 "timing_basis": timing, "adaptive_seconds": dense_delegation[timing],
                 "control_seconds": control[timing],
             }
-        evidence["dense_generation_comparison"] = comparison
+        evidence[_dense_generation_comparison_key(candidate)] = comparison
         if isinstance(comparison, str):
             comparable.remove(dense_delegation)
     direct_owner = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_ARM), None)
@@ -491,6 +503,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 or _mixed_interval_work_shape(interval) != _mixed_interval_work_shape(control)):
             evidence["dense_mixed_interval_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
             comparable.remove(interval)
+            composite = next((row for row in comparable
+                              if row["candidate"] == DENSE_INTERVAL_GENERATION_ARM), None)
+            if composite is not None:
+                evidence[_dense_generation_comparison_key(DENSE_INTERVAL_GENERATION_ARM)] = "INTERVAL_CONTROL_UNVERIFIED"
+                comparable.remove(composite)
         else:
             evidence["dense_mixed_interval_comparison"] = {
                 "timing_basis": timing, "interval_seconds": interval[timing], "cyclic_seconds": control[timing],
@@ -956,12 +973,12 @@ def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_int
     return shape
 
 
-def _mixed_push_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False):
+def _mixed_push_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False, allow_generation=False):
     shape = _dense_generation_shape(report, domain, allow_pull=allow_pull, allow_mixed_interval=allow_mixed_interval)
     if not shape or shape[0]["action"] != "mixed-radix":
         return None
     ranks = report["segment_memory_by_rank"]
-    if any("generation_parent_format" in rank
+    if any((not allow_generation and "generation_parent_format" in rank)
            or rank["packet_transport"].get("destination_rank_logical_owner") != info["owner"]
            for rank, info in zip(ranks, shape)):
         return None
@@ -969,9 +986,10 @@ def _mixed_push_shape(report, domain, *, allow_pull=False, allow_mixed_interval=
 
 
 def _mixed_interval_shape(report, domain, candidate):
-    layout = "mixed-rank-interval" if candidate == DENSE_MIXED_INTERVAL_ARM else "cyclic"
-    shape = _mixed_push_shape(report, domain, allow_mixed_interval=True)
-    if not shape:
+    layout = "cyclic" if candidate == DENSE_MIXED_INTERVAL_CONTROL else "mixed-rank-interval"
+    generation = candidate == DENSE_INTERVAL_GENERATION_ARM
+    shape = _mixed_push_shape(report, domain, allow_mixed_interval=True, allow_generation=generation)
+    if not shape or (generation and len(shape) != 2):
         return None
     rows, extra = divmod(domain, len(shape))
     if any(rank["layout"] != layout or rank["rows"] != rows + (rank["owner"] < extra) for rank in shape):
@@ -1208,7 +1226,7 @@ def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
-    if selection.get("selected") == DENSE_GENERATION_ARM:
+    if selection.get("selected") in DENSE_GENERATION_ARMS:
         selection["production_adaptation_confirmed"] = False
         selection.pop("production_dense_generation_parents", None)
     pilot_contract = selection.get("pilot_result_contract")
@@ -1361,13 +1379,15 @@ def confirms_execution(selection, report):
         depth = ranks[0].get("dense_first_pull_depth") if counts is not None else None
         selection["production_pull_committed"] = depth is not None and 0 <= depth < len(actual) - 1
         return len(actual) >= len(expected)
-    if selected == DENSE_GENERATION_ARM:
-        comparison = selection.get("dense_generation_comparison")
+    if selected in DENSE_GENERATION_ARMS:
+        comparison = selection.get(_dense_generation_comparison_key(selected))
         shape = selection.get("selected_dense_generation_shape")
         domain = shape[0]["domain"] if shape else None
+        actual_shape = (_mixed_interval_shape(report, domain, selected) if selected == DENSE_INTERVAL_GENERATION_ARM
+                        else _dense_generation_shape(report, domain))
         transfers = None
         if (isinstance(comparison, dict) and comparison.get("expansion_checkpoints") == [first, last]
-                and shape is not None and _dense_generation_shape(report, domain) == shape):
+                and shape is not None and actual_shape == shape):
             transfers = _dense_generation_window(_dense_generation_transfers(report, actual, complete), first, last)
         selection["production_adaptation_confirmed"] = bool(transfers)
         if not transfers:
@@ -1501,11 +1521,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     def finish(selected=None, decision=None):
         selected = fallback if selected is None else selected
         result = dict(evidence if decision is None else decision, selected=selected, seconds=monotonic() - started)
-        if selected == DENSE_GENERATION_ARM and (
+        if selected in DENSE_GENERATION_ARMS and (
             result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
-            or not isinstance(result.get("dense_generation_comparison"), dict)
+            or not isinstance(result.get(_dense_generation_comparison_key(selected)), dict)
         ):
-            control = _dense_generation_control(candidates)
+            control = _dense_generation_control(selected, candidates)
             selected = result["selected"] = control if control in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
@@ -1553,8 +1573,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     adjacent_domain = dense_domains.get(CYCLIC_ADJACENT_PREFILTER_ARM)
     if adjacent_domain is not None and CYCLIC_ADJACENT_PREFILTER_ARM in candidates:
         evidence["cyclic_adjacent_rank_domain"] = adjacent_domain
-    generation_domain = dense_domains.get(DENSE_GENERATION_ARM)
-    generation_control = _dense_generation_control(candidates)
+    generation_arms = {
+        key: adaptive for adaptive in candidates if adaptive in DENSE_GENERATION_ARMS
+        for key in (adaptive, _dense_generation_control(adaptive, candidates))
+    }
     observed = []
     reports = {}
     stamps = {}
@@ -1702,9 +1724,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_local_direct_action"] = action
-            if DENSE_GENERATION_ARM in candidates and candidate in (DENSE_GENERATION_ARM, generation_control):
-                shape = _dense_generation_shape(report, generation_domain)
-                if candidate == DENSE_GENERATION_ARM:
+            if candidate in generation_arms:
+                adaptive = generation_arms[candidate]
+                generation_domain = dense_domains.get(adaptive)
+                if adaptive == DENSE_INTERVAL_GENERATION_ARM:
+                    shape = _mixed_interval_shape(report, generation_domain, candidate)
+                else:
+                    shape = _dense_generation_shape(report, generation_domain)
+                if candidate == adaptive:
                     transfers = _dense_generation_transfers(report, sizes, complete) if shape is not None else None
                     if transfers is None:
                         attempt["comparison_excluded"] = "DENSE_GENERATION_PLAN_NOT_VERIFIED"
@@ -1924,12 +1951,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     """Keep the comparison reference and give different execution strategies pilot time."""
     candidates = list(dict.fromkeys(candidates))
-    if DENSE_GENERATION_ARM in candidates and _dense_generation_control(candidates) not in candidates:
-        candidates.remove(DENSE_GENERATION_ARM)
+    for adaptive in DENSE_GENERATION_ARMS:
+        if adaptive in candidates and _dense_generation_control(adaptive, candidates) not in candidates:
+            candidates.remove(adaptive)
     if DENSE_DIRECT_OWNER_ARM in candidates and DENSE_DIRECT_OWNER_CONTROL not in candidates:
         candidates.remove(DENSE_DIRECT_OWNER_ARM)
     if DENSE_MIXED_INTERVAL_ARM in candidates and DENSE_MIXED_INTERVAL_CONTROL not in candidates:
         candidates.remove(DENSE_MIXED_INTERVAL_ARM)
+        if DENSE_INTERVAL_GENERATION_ARM in candidates:
+            candidates.remove(DENSE_INTERVAL_GENERATION_ARM)
     rotations = {key: request for key, request in rotations.items() if key in candidates}
     first_rotation = next(iter(rotations), None)
     action_variants = []
@@ -1941,7 +1971,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         ]
     structural = ["dihedral_dense", "ranked_dense", CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, DENSE_GENERATION_ARM, "ranked_dense_grouped",
-                  DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM,
+                  DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",
@@ -1954,8 +1984,10 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     if preset == "maxmemory":
         # Generation delegation varies the expansion schedule. Try the plans
         # that actually change hash storage or the owner index first.
-        generation_arms = ("hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
-                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
+        generation_arms = (
+            "hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
+            DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
+        )
         priority = [DENSE_COLOR_CONTROL, DENSE_COLOR_ARM, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
@@ -2223,8 +2255,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "MIXED_INTERVAL_PLAN_NOT_VERIFIED",
         }
     }
-    if isinstance(final.get("dense_generation_comparison"), str):
-        rejected_in_final.add(DENSE_GENERATION_ARM)
+    rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
+                             if isinstance(final.get(_dense_generation_comparison_key(arm)), str))
     if isinstance(final.get("dense_direct_owner_comparison"), str):
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
     if isinstance(final.get("dense_mixed_interval_comparison"), str):

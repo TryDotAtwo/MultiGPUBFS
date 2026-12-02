@@ -781,6 +781,10 @@ pub fn bitmap_dense_mixed_rank_interval_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {
+    bitmap_dense_mixed_rank_interval_abi_ready() && bitmap_dense_generation_transfer_abi_ready()
+}
+
 pub fn bitmap_dense_xor_span_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
