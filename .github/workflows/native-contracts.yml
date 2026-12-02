@@ -118,3 +118,4 @@ jobs:
           tests/test_cayleypy_backend.py tests/test_bitmap_pack4_option.py tests/test_segmented_shard_policy.py
           tests/test_segment_strategy.py tests/test_segmented_capacity_policy.py
           tests/test_profile_registry.py tests/test_profile_selection.py tests/test_atlas.py
+          tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py

@@ -19,8 +19,11 @@ pub(super) fn owner_swap_depths() -> Vec<u64> {
     let mut depths = std::env::var("MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH")
         .ok()
         .and_then(|value| {
-            value.split(',').map(str::parse::<u64>)
-                .collect::<std::result::Result<Vec<_>, _>>().ok()
+            value
+                .split(',')
+                .map(str::parse::<u64>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
         })
         .unwrap_or_default();
     depths.retain(|&depth| depth != 0);
@@ -65,7 +68,10 @@ pub(super) struct OwnerMigrations {
 
 impl OwnerMigrations {
     pub(super) fn new() -> Self {
-        Self { forced_depths: owner_swap_depths(), ..Self::default() }
+        Self {
+            forced_depths: owner_swap_depths(),
+            ..Self::default()
+        }
     }
 
     pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
@@ -129,11 +135,23 @@ fn owner_swap_forecast_cannot_reuse_a_large_frontier_near_exhaustion() {
     let transfer = 2_000_000;
     let horizon = 8;
     assert!(saving_per_layer * u128::from(horizon) > transfer);
-    assert_eq!(owner_swap_generation_forecast(saving_per_layer, horizon, 7, 10), 1_000_070);
+    assert_eq!(
+        owner_swap_generation_forecast(saving_per_layer, horizon, 7, 10),
+        1_000_070
+    );
     assert!(owner_swap_generation_forecast(saving_per_layer, horizon, 7, 10) < transfer);
-    assert_eq!(owner_swap_generation_forecast(saving_per_layer, horizon, 700_000, 10), 8_000_000);
-    assert_eq!(owner_swap_generation_forecast(saving_per_layer, 1, 0, 10), saving_per_layer);
-    assert_eq!(owner_swap_generation_forecast(saving_per_layer, 0, 700_000, 10), 0);
+    assert_eq!(
+        owner_swap_generation_forecast(saving_per_layer, horizon, 700_000, 10),
+        8_000_000
+    );
+    assert_eq!(
+        owner_swap_generation_forecast(saving_per_layer, 1, 0, 10),
+        saving_per_layer
+    );
+    assert_eq!(
+        owner_swap_generation_forecast(saving_per_layer, 0, 700_000, 10),
+        0
+    );
 }
 
 pub(super) fn ordinal_permutation(graph: &mgbfs_core::graph_definition::GraphDefinitionV2) -> bool {
@@ -354,9 +372,8 @@ impl DenseActiveFns {
             scratch: load!("mgbfs_dense_bitmap_active_scratch_v2", ActiveScratch),
             init: load!("mgbfs_dense_bitmap_active_init_v2", ActiveInit),
             seed: load!("mgbfs_dense_bitmap_active_seed_v2", ActiveSeed),
-            rebuild: (!rebuild.is_null()).then(|| unsafe {
-                std::mem::transmute::<*mut c_void, ActiveRebuild>(rebuild)
-            }),
+            rebuild: (!rebuild.is_null())
+                .then(|| unsafe { std::mem::transmute::<*mut c_void, ActiveRebuild>(rebuild) }),
             clear: load!("mgbfs_dense_bitmap_active_clear_v2", ActiveClear),
             prefix: load!("mgbfs_dense_bitmap_active_prefix_v2", ActivePrefix),
             materialize: load!(
@@ -397,7 +414,9 @@ impl DensePrefixFns {
                 symbol(b"mgbfs_dense_bitmap_select_local_v1\0"),
             ]
         };
-        if [scratch, prefix, materialize].iter().any(|symbol| symbol.is_null())
+        if [scratch, prefix, materialize]
+            .iter()
+            .any(|symbol| symbol.is_null())
             || (grouped && select_locals.is_null())
         {
             return None;
@@ -434,11 +453,19 @@ impl DenseFns {
     }
 
     pub(super) fn admitted_workspace(
-        self, owner_len: u64, active: bool, plane_bytes: u64, available: u128,
+        self,
+        owner_len: u64,
+        active: bool,
+        plane_bytes: u64,
+        available: u128,
     ) -> Result<DenseWorkspace> {
         let (preferred, alternative) = match std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() {
             Ok("flat") => (self.standard, None),
-            Ok("grouped") => (self.grouped.ok_or("DENSE_BITMAP_GROUPED_PREFIX_ABI_MISSING")?, None),
+            Ok("grouped") => (
+                self.grouped
+                    .ok_or("DENSE_BITMAP_GROUPED_PREFIX_ABI_MISSING")?,
+                None,
+            ),
             Ok("auto") | Err(std::env::VarError::NotPresent) => (self.standard, self.grouped),
             _ => return Err("DENSE_BITMAP_PREFIX_OPTION".into()),
         };
@@ -451,10 +478,19 @@ impl DenseFns {
                 }
             }
         }
-        Ok(if workspace.required(plane_bytes) > available { workspace.sequential() } else { workspace })
+        Ok(if workspace.required(plane_bytes) > available {
+            workspace.sequential()
+        } else {
+            workspace
+        })
     }
 
-    fn workspace(self, owner_len: u64, active: bool, prefix_fns: DensePrefixFns) -> Result<DenseWorkspace> {
+    fn workspace(
+        self,
+        owner_len: u64,
+        active: bool,
+        prefix_fns: DensePrefixFns,
+    ) -> Result<DenseWorkspace> {
         let tiles = owner_len.div_ceil(512);
         let grouped = prefix_fns.grouped || tiles > i32::MAX as u64;
         if tiles > i32::MAX as u64 && !self.wide_index && !prefix_fns.grouped {
@@ -743,8 +779,14 @@ impl DenseBitmap {
         counts: [u64; 2],
         stream: *mut c_void,
     ) -> Result<()> {
-        let Some(active) = &self.active else { return Ok(()); };
-        let rebuild = active.layout.fns.rebuild.ok_or("BITMAP_MIGRATION_ACTIVE_REBUILD_ABI")?;
+        let Some(active) = &self.active else {
+            return Ok(());
+        };
+        let rebuild = active
+            .layout
+            .fns
+            .rebuild
+            .ok_or("BITMAP_MIGRATION_ACTIVE_REBUILD_ABI")?;
         let mut rebuilt = 0;
         for (bank, count) in counts.into_iter().enumerate() {
             if count == 0 {
@@ -799,7 +841,13 @@ impl DenseBitmap {
         Ok(())
     }
 
-    pub(super) fn clear(&self, bank: u32, owner_len: u64, retired_rows: u64, stream: *mut c_void) -> Result<()> {
+    pub(super) fn clear(
+        &self,
+        bank: u32,
+        owner_len: u64,
+        retired_rows: u64,
+        stream: *mut c_void,
+    ) -> Result<()> {
         if let Some(active) = &self.active {
             // The retired bank has at most one active tile per live row.
             // Keep full launch geometry for a potentially saturated list.
@@ -811,12 +859,7 @@ impl DenseBitmap {
                 capacity
             };
             crate::generic_native::checked!(mgbfs_dense_bitmap_active_clear_v2, unsafe {
-                (active.layout.fns.clear)(
-                    self.bank(bank),
-                    owner_len,
-                    launch_items,
-                    stream,
-                )
+                (active.layout.fns.clear)(self.bank(bank), owner_len, launch_items, stream)
             })?;
             return Ok(());
         }
@@ -1209,7 +1252,8 @@ impl DenseBitmap {
         let mut cursor = range;
         while cursor.begin < cursor.end {
             let count = (cursor.end - cursor.begin).min(chunk_rows) as u32;
-            let states = self.sample_indexed(bitmap, world, cursor, count, &output, &error, stream)?;
+            let states =
+                self.sample_indexed(bitmap, world, cursor, count, &output, &error, stream)?;
             emit(&states)?;
             cursor.begin += u64::from(count);
         }
@@ -1217,12 +1261,29 @@ impl DenseBitmap {
     }
 }
 
-type PullGather = unsafe extern "C" fn(*mut c_void, *const u64, *mut u64, usize, *mut c_void) -> i32;
+type PullGather =
+    unsafe extern "C" fn(*mut c_void, *const u64, *mut u64, usize, *mut c_void) -> i32;
 type PullExchange = unsafe extern "C" fn(
-    *mut c_void, *const u64, *mut u64, usize, *const u32, u32, *mut c_void,
+    *mut c_void,
+    *const u64,
+    *mut u64,
+    usize,
+    *const u32,
+    u32,
+    *mut c_void,
 ) -> i32;
 type PullWords = unsafe extern "C" fn(
-    *const *mut u64, *mut u64, *mut u64, *const u64, u32, u64, u32, u32, u32, *mut u64, *mut c_void,
+    *const *mut u64,
+    *mut u64,
+    *mut u64,
+    *const u64,
+    u32,
+    u64,
+    u32,
+    u32,
+    u32,
+    *mut u64,
+    *mut c_void,
 ) -> i32;
 
 #[derive(Clone, Copy)]
@@ -1251,7 +1312,9 @@ fn xor_pull_peers(masks: &[u64], world: u32) -> (u32, Vec<u32>) {
             remote_generators += 1;
         }
     }
-    let deltas = (1..world).filter(|&delta| (present >> delta) & 1 != 0).collect();
+    let deltas = (1..world)
+        .filter(|&delta| (present >> delta) & 1 != 0)
+        .collect();
     (remote_generators, deltas)
 }
 
@@ -1278,7 +1341,9 @@ impl DensePullPlan {
         let use_sparse = match std::env::var("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            Ok("auto") | Err(std::env::VarError::NotPresent) => peer_deltas.len() <= (world / 2) as usize,
+            Ok("auto") | Err(std::env::VarError::NotPresent) => {
+                peer_deltas.len() <= (world / 2) as usize
+            }
             _ => return Err("XOR_PULL_SPARSE_EXCHANGE_OPTION".into()),
         };
         let peers = if use_sparse {
@@ -1298,8 +1363,12 @@ impl DensePullPlan {
             PullFrontiers::Gather(unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
         };
         Ok(Some(Self {
-            exchange, pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
-            forced, program_offset: 0, remote_generators, peer_deltas,
+            exchange,
+            pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
+            forced,
+            program_offset: 0,
+            remote_generators,
+            peer_deltas,
         }))
     }
 
@@ -1326,8 +1395,12 @@ impl DensePullPlan {
             PullFrontiers::Gather(unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
         };
         Some(Self {
-            exchange, pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
-            forced, program_offset, remote_generators: moves, peer_deltas: Vec::new(),
+            exchange,
+            pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
+            forced,
+            program_offset,
+            remote_generators: moves,
+            peer_deltas: Vec::new(),
         })
     }
 
@@ -1370,10 +1443,16 @@ impl SegmentedDistributedBfs {
         if self.capacity_limit.is_some() || self.plan.shards != 1 {
             return Ok(false);
         }
-        let Some((bitmap, plan)) = self.bitmap.as_ref()
+        let Some((bitmap, plan)) = self
+            .bitmap
+            .as_ref()
             .and_then(|bitmap| bitmap.dense_pull.as_ref().map(|plan| (bitmap, plan)))
-        else { return Ok(false) };
-        let Some(row_bytes) = self.product_packet_rank_bytes(plan.mixed()) else { return Ok(false) };
+        else {
+            return Ok(false);
+        };
+        let Some(row_bytes) = self.product_packet_rank_bytes(plan.mixed()) else {
+            return Ok(false);
+        };
         let global = self.counts.iter().copied().sum::<u64>();
         let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
         if !plan.forced && global < bitmap.domain.total.div_ceil(minimum_density_divisor) {
@@ -1381,18 +1460,23 @@ impl SegmentedDistributedBfs {
         }
         let world = self.plan.world as usize;
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
-        let bytes = words.checked_mul(8 * plan.workspace_slices(world)).ok_or("XOR_PULL_SIZE")?;
+        let bytes = words
+            .checked_mul(8 * plan.workspace_slices(world))
+            .ok_or("XOR_PULL_SIZE")?;
         // Replicate only the current layer, with an independent hard cap.
-        if bytes > 32 * 1024 * 1024 || bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total) {
+        if bytes > 32 * 1024 * 1024
+            || bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total)
+        {
             return Ok(false);
         }
         if !plan.forced && !matches!(plan.exchange, PullFrontiers::Local) {
             // Compare logical payload delivered across ranks. Push is an
             // upper bound before dedup; pull receives just the selected slices.
             // A low cut alone must not trigger an all-gather on dense layers.
-            let push_bytes = u128::from(global) * u128::from(plan.remote_generators)
-                * u128::from(row_bytes);
-            let pull_bytes = words as u128 * 8 * plan.received_slices(world) as u128 * world as u128;
+            let push_bytes =
+                u128::from(global) * u128::from(plan.remote_generators) * u128::from(row_bytes);
+            let pull_bytes =
+                words as u128 * 8 * plan.received_slices(world) as u128 * world as u128;
             if push_bytes <= pull_bytes {
                 return Ok(false);
             }
@@ -1407,27 +1491,39 @@ impl SegmentedDistributedBfs {
             let frontiers = if bytes == 0 {
                 None
             } else {
-                let Some(storage) = RawBuffer::try_new(bytes, device)? else { return Ok(None) };
+                let Some(storage) = RawBuffer::try_new(bytes, device)? else {
+                    return Ok(None);
+                };
                 Some(storage)
             };
-            let Some(table) = RawBuffer::try_new(pointers, device)? else { return Ok(None) };
+            let Some(table) = RawBuffer::try_new(pointers, device)? else {
+                return Ok(None);
+            };
             if self.segments[0].is_empty() && self.make_segment_prepared(0, false, 0)?.is_none() {
                 return Ok(None);
             }
             Ok(Some((frontiers, table)))
         })();
         match self.vote(match workspace.as_ref() {
-            Ok(Some(_)) => 0, Ok(None) => 1, Err(_) => 2,
+            Ok(Some(_)) => 0,
+            Ok(None) => 1,
+            Err(_) => 2,
         })? {
             0 => {}
             1 => return Ok(false),
-            _ => { workspace?; return Err("XOR_PULL_PEER_WORKSPACE".into()); }
+            _ => {
+                workspace?;
+                return Err("XOR_PULL_PEER_WORKSPACE".into());
+            }
         }
         let (frontiers, table) = workspace?.ok_or("XOR_PULL_WORKSPACE")?;
         let bitmap = self.bitmap.as_ref().ok_or("XOR_PULL_BITMAP")?;
         let plan = bitmap.dense_pull.as_ref().ok_or("DENSE_PULL_PLAN")?;
         let dense = bitmap.dense.as_ref().ok_or("XOR_PULL_FRONTIER")?;
-        let (program, moves) = bitmap.product_program.as_ref().ok_or("DENSE_PULL_PROGRAM")?;
+        let (program, moves) = bitmap
+            .product_program
+            .as_ref()
+            .ok_or("DENSE_PULL_PROGRAM")?;
         let input = dense.bank(1 - future);
         let output = dense.bank(future);
         let mut pointers = [std::ptr::null_mut(); 128];
@@ -1455,14 +1551,27 @@ impl SegmentedDistributedBfs {
         let mut accepted = 0u64;
         let submit = (|| -> Result<()> {
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                cudaMemcpyAsync(table.ptr, pointers.as_ptr().cast(), world * size_of::<usize>(), 1, stream)
+                cudaMemcpyAsync(
+                    table.ptr,
+                    pointers.as_ptr().cast(),
+                    world * size_of::<usize>(),
+                    1,
+                    stream,
+                )
             })?;
             match (plan.exchange, frontiers.as_ref()) {
                 (PullFrontiers::Local, None) => {}
                 (PullFrontiers::Peers(exchange), Some(frontiers)) => {
                     crate::generic_native::checked!(mgbfs_nccl_exchange_peer_words_v1, unsafe {
-                        exchange(self.comm.ptr, input, frontiers.ptr.cast(), words,
-                                 peers.as_ptr(), plan.peer_deltas.len() as u32, stream)
+                        exchange(
+                            self.comm.ptr,
+                            input,
+                            frontiers.ptr.cast(),
+                            words,
+                            peers.as_ptr(),
+                            plan.peer_deltas.len() as u32,
+                            stream,
+                        )
                     })?;
                 }
                 (PullFrontiers::Gather(gather), Some(frontiers)) => {
@@ -1477,11 +1586,28 @@ impl SegmentedDistributedBfs {
             })?;
             crate::generic_native::checked!(dense_bitmap_pull, unsafe {
                 let moves_program = program.ptr.cast::<u64>().add(plan.program_offset);
-                (plan.pull)(table.ptr.cast(), bitmap.bits.ptr.cast(), output, moves_program, *moves,
-                    bitmap.owner_len, world as u32, bitmap.owner, dense.destination_kind(), count, stream)
+                (plan.pull)(
+                    table.ptr.cast(),
+                    bitmap.bits.ptr.cast(),
+                    output,
+                    moves_program,
+                    *moves,
+                    bitmap.owner_len,
+                    world as u32,
+                    bitmap.owner,
+                    dense.destination_kind(),
+                    count,
+                    stream,
+                )
             })?;
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                cudaMemcpyAsync((&mut accepted as *mut u64).cast(), count.cast(), 8, 2, stream)
+                cudaMemcpyAsync(
+                    (&mut accepted as *mut u64).cast(),
+                    count.cast(),
+                    8,
+                    2,
+                    stream,
+                )
             })
         })();
         if let Err(error) = submit {
@@ -1489,13 +1615,20 @@ impl SegmentedDistributedBfs {
             // communicator and its stream before releasing either scratch buffer.
             self.signal_packet_failure();
             self.comm.abort_once();
-            unsafe { cudaStreamSynchronize(stream); }
+            unsafe {
+                cudaStreamSynchronize(stream);
+            }
             return Err(error);
         }
         self.wait_boundary_stream()?;
         let segment = self.segments[0].first_mut().ok_or("XOR_PULL_COUNTERS")?;
         crate::generic_native::checked!(cudaMemcpy, unsafe {
-            cudaMemcpy(segment.counts.at(future as usize * 8), (&accepted as *const u64).cast(), 8, 1)
+            cudaMemcpy(
+                segment.counts.at(future as usize * 8),
+                (&accepted as *const u64).cast(),
+                8,
+                1,
+            )
         })?;
         segment.banks[future as usize] = accepted;
         self.bank_totals[future as usize] = accepted;
@@ -1518,24 +1651,35 @@ impl SegmentedDistributedBfs {
 
         let migrations = &self.dense_owner_migrations;
         let forced = migrations.forced_depths.binary_search(&self.depth).is_ok();
-        if (!forced && (!self.dense_owner_adaptation_enabled || self.depth < migrations.next_decision_depth))
-            || self.plan.world < 2 || self.plan.shards != 1
-            || self.ownership.is_some() || self.capacity_limit.is_some()
-            || self.pack4.is_some() || !self.packet_supports_dense_owner_swap()
+        if (!forced
+            && (!self.dense_owner_adaptation_enabled
+                || self.depth < migrations.next_decision_depth))
+            || self.plan.world < 2
+            || self.plan.shards != 1
+            || self.ownership.is_some()
+            || self.capacity_limit.is_some()
+            || self.pack4.is_some()
+            || !self.packet_supports_dense_owner_swap()
         {
             return Ok(0);
         }
-        let Some(bitmap) = &self.bitmap else { return Ok(0); };
+        let Some(bitmap) = &self.bitmap else {
+            return Ok(0);
+        };
         let world = self.plan.world as usize;
-        let Some(dense) = &bitmap.dense else { return Ok(0); };
-        if bitmap.domain.total < world as u64 || bitmap.owner_page != 0 || bitmap.xor.is_some()
-        {
+        let Some(dense) = &bitmap.dense else {
+            return Ok(0);
+        };
+        if bitmap.domain.total < world as u64 || bitmap.owner_page != 0 || bitmap.xor.is_some() {
             return Ok(0);
         }
-        let partition = crate::permutation_bitmap::BitmapPartition::new(
-            bitmap.domain.total, self.plan.world,
-        )?;
-        let before: Vec<_> = self.host_owner_map.iter().map(|&owner| owner as usize).collect();
+        let partition =
+            crate::permutation_bitmap::BitmapPartition::new(bitmap.domain.total, self.plan.world)?;
+        let before: Vec<_> = self
+            .host_owner_map
+            .iter()
+            .map(|&owner| owner as usize)
+            .collect();
         if before.len() != world {
             return Err("BITMAP_MIGRATION_OWNER_MAP".into());
         }
@@ -1548,7 +1692,9 @@ impl SegmentedDistributedBfs {
         }
         let indexed = active_index_requested()
             && dense.fns.active.is_some()
-            && words_by_rank.iter().any(|words| active_tile_capacity(words.div_ceil(8)).is_some());
+            && words_by_rank
+                .iter()
+                .any(|words| active_tile_capacity(words.div_ceil(8)).is_some());
         if indexed && dense.fns.active.and_then(|fns| fns.rebuild).is_none() {
             // An older CUDA library can keep using its original sparse arena.
             // It cannot migrate this layout without dropping that optimization.
@@ -1560,42 +1706,67 @@ impl SegmentedDistributedBfs {
             if self.depth < 2 || self.generation_rates.len() != world {
                 return Ok(0);
             }
-            let (critical, _) = (0..world).map(|rank| {
-                (rank, u128::from(self.counts[rank]) * u128::from(self.generation_rates[rank]))
-            }).max_by_key(|&(_, time)| time).unwrap();
+            let (critical, _) = (0..world)
+                .map(|rank| {
+                    (
+                        rank,
+                        u128::from(self.counts[rank]) * u128::from(self.generation_rates[rank]),
+                    )
+                })
+                .max_by_key(|&(_, time)| time)
+                .unwrap();
             let (startup_ns, word_ns) = owner_swap_link_cost();
             let horizon = crate::segmented_strategy::dense_owner_swap_horizon(
-                bitmap.domain.total, visited_count, self.depth, profile_max_layers,
+                bitmap.domain.total,
+                visited_count,
+                self.depth,
+                profile_max_layers,
             );
             let unseen_ranks = bitmap.domain.total.saturating_sub(visited_count);
-            let best = (0..world).filter(|&rank| rank != critical).filter_map(|rank| {
-                let pair = (critical.min(rank), critical.max(rank));
-                if migrations.rejected_pairs.contains(&pair) {
-                    return None;
-                }
-                let saving = crate::segmented_strategy::dense_owner_swap_saving(
-                    &self.counts, &self.dense_owner_previous_counts, &self.generation_rates,
-                    (critical, rank),
-                );
-                // Each direction copies visited and both frontier banks. Use
-                // serialized cost as a conservative estimate even when links overlap.
-                let words = u128::from(words_by_rank[critical]) + u128::from(words_by_rank[rank]);
-                let rebuild = if indexed {
-                    // Two read-only local plane scans per rank at 4 GB/s,
-                    // plus one kernel startup per nonempty bank (at most four).
-                    4 * 20_000 + 2 * words * 2
-                } else {
-                    0
-                };
-                let model_cost = 6 * u128::from(startup_ns) + 3 * words * u128::from(word_ns) + rebuild;
-                let observed_cost = migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
-                let cost = model_cost.max(u128::from(observed_cost));
-                let rate_difference = self.generation_rates[critical].abs_diff(self.generation_rates[rank]);
-                let forecast = owner_swap_generation_forecast(saving, horizon, unseen_ranks, rate_difference);
-                let gain = forecast.checked_sub(cost)?;
-                (gain != 0).then_some((gain, rank, saving, cost))
-            }).max_by_key(|&(gain, rank, _, _)| (gain, rank));
-            let Some((_, candidate, saving, cost)) = best else { return Ok(0); };
+            let best = (0..world)
+                .filter(|&rank| rank != critical)
+                .filter_map(|rank| {
+                    let pair = (critical.min(rank), critical.max(rank));
+                    if migrations.rejected_pairs.contains(&pair) {
+                        return None;
+                    }
+                    let saving = crate::segmented_strategy::dense_owner_swap_saving(
+                        &self.counts,
+                        &self.dense_owner_previous_counts,
+                        &self.generation_rates,
+                        (critical, rank),
+                    );
+                    // Each direction copies visited and both frontier banks. Use
+                    // serialized cost as a conservative estimate even when links overlap.
+                    let words =
+                        u128::from(words_by_rank[critical]) + u128::from(words_by_rank[rank]);
+                    let rebuild = if indexed {
+                        // Two read-only local plane scans per rank at 4 GB/s,
+                        // plus one kernel startup per nonempty bank (at most four).
+                        4 * 20_000 + 2 * words * 2
+                    } else {
+                        0
+                    };
+                    let model_cost =
+                        6 * u128::from(startup_ns) + 3 * words * u128::from(word_ns) + rebuild;
+                    let observed_cost =
+                        migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
+                    let cost = model_cost.max(u128::from(observed_cost));
+                    let rate_difference =
+                        self.generation_rates[critical].abs_diff(self.generation_rates[rank]);
+                    let forecast = owner_swap_generation_forecast(
+                        saving,
+                        horizon,
+                        unseen_ranks,
+                        rate_difference,
+                    );
+                    let gain = forecast.checked_sub(cost)?;
+                    (gain != 0).then_some((gain, rank, saving, cost))
+                })
+                .max_by_key(|&(gain, rank, _, _)| (gain, rank));
+            let Some((_, candidate, saving, cost)) = best else {
+                return Ok(0);
+            };
             (critical, candidate, Some((saving, cost)))
         };
         let pair = (left.min(right), left.max(right));
@@ -1608,12 +1779,22 @@ impl SegmentedDistributedBfs {
         let bitmap = self.bitmap.as_ref().ok_or("BITMAP_MIGRATION_LAYOUT")?;
         let dense = bitmap.dense.as_ref().ok_or("BITMAP_MIGRATION_LAYOUT")?;
         let rank = self.rank as usize;
-        let donor = if rank == left { right } else if rank == right { left } else { rank };
+        let donor = if rank == left {
+            right
+        } else if rank == right {
+            left
+        } else {
+            rank
+        };
         let moving = donor != rank;
         let migration_started = std::time::Instant::now();
         let mut after = before.clone();
         for owner in &mut after {
-            if *owner == left { *owner = right; } else if *owner == right { *owner = left; }
+            if *owner == left {
+                *owner = right;
+            } else if *owner == right {
+                *owner = left;
+            }
         }
         let mut logical_words = Vec::with_capacity(world);
         let mut destination_words = vec![0; world];
@@ -1624,13 +1805,19 @@ impl SegmentedDistributedBfs {
             logical_words.push(words);
             destination_words[destination] = words;
         }
-        let new_owner = before.iter().position(|&owner| owner == donor)
+        let new_owner = before
+            .iter()
+            .position(|&owner| owner == donor)
             .ok_or("BITMAP_MIGRATION_OWNER_MAP")? as u32;
         let new_owner_len = partition.owner_len(new_owner)?;
         let new_bank_bytes = usize::try_from(partition.owner_bytes(new_owner)?.max(8))
             .map_err(|_| "BITMAP_MIGRATION_OFFSET")?;
         let mut copies = crate::segmented_strategy::bitmap_owner_copies(
-            &before, &after, &logical_words, &words_by_rank, &destination_words,
+            &before,
+            &after,
+            &logical_words,
+            &words_by_rank,
+            &destination_words,
         )?;
         copies.retain(|copy| copy.source != copy.destination);
         let stream = self.base.stream.ptr;
@@ -1640,14 +1827,18 @@ impl SegmentedDistributedBfs {
             if moving && self.segments[0].len() != 1 {
                 return Err("BITMAP_MIGRATION_COUNTER_LAYOUT".into());
             }
-            let workspace = moving.then(|| dense.fns.workspace(new_owner_len, indexed, dense.prefix_fns))
+            let workspace = moving
+                .then(|| {
+                    dense
+                        .fns
+                        .workspace(new_owner_len, indexed, dense.prefix_fns)
+                })
                 .transpose()?;
             // Free memory already excludes the entire old arena. Parent
             // staging belongs to the physical worker and moves at publication.
             let needed = map_bytes as u128
                 + workspace.map_or(0, |layout| layout.required(new_bank_bytes as u64));
-            let staged_bytes = u64::try_from(needed)
-                .map_err(|_| "BITMAP_MIGRATION_OFFSET")?;
+            let staged_bytes = u64::try_from(needed).map_err(|_| "BITMAP_MIGRATION_OFFSET")?;
             let (free, _) = super::segment_sizing_memory_info()?;
             if needed > u128::from((free as u64).saturating_sub(self.reserve_bytes)) {
                 return Err("BITMAP_MIGRATION_NO_VRAM".into());
@@ -1655,8 +1846,9 @@ impl SegmentedDistributedBfs {
             let planes = if let Some(workspace) = workspace {
                 let bits = RawBuffer::try_new(new_bank_bytes, device)?
                     .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
-                let next = DenseBitmap::try_new(dense.fns, new_bank_bytes, workspace, device, stream)?
-                    .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
+                let next =
+                    DenseBitmap::try_new(dense.fns, new_bank_bytes, workspace, device, stream)?
+                        .ok_or("BITMAP_MIGRATION_NO_VRAM")?;
                 Some((bits, next))
             } else {
                 None
@@ -1667,10 +1859,16 @@ impl SegmentedDistributedBfs {
         })();
         let local_status = match allocation.as_ref() {
             Ok(_) => 0,
-            Err(error) if matches!(
-                error.as_str(),
-                "BITMAP_MIGRATION_NO_VRAM" | "DENSE_BITMAP_NO_VRAM" | "DENSE_BITMAP_PARENT_NO_VRAM"
-            ) => 1,
+            Err(error)
+                if matches!(
+                    error.as_str(),
+                    "BITMAP_MIGRATION_NO_VRAM"
+                        | "DENSE_BITMAP_NO_VRAM"
+                        | "DENSE_BITMAP_PARENT_NO_VRAM"
+                ) =>
+            {
+                1
+            }
             Err(_) => 2,
         };
         match self.vote(local_status)? {
@@ -1679,8 +1877,10 @@ impl SegmentedDistributedBfs {
                 // This map assigns the same replacement extents at the next
                 // layer. A successful change can make a different map feasible.
                 self.dense_owner_migrations.rejected_pairs.insert(pair);
-                self.dense_owner_migrations.memory_rejections =
-                    self.dense_owner_migrations.memory_rejections.saturating_add(1);
+                self.dense_owner_migrations.memory_rejections = self
+                    .dense_owner_migrations
+                    .memory_rejections
+                    .saturating_add(1);
                 return Ok(0);
             }
             _ => {
@@ -1692,7 +1892,12 @@ impl SegmentedDistributedBfs {
 
         // Validate both bank cardinalities before sending any bitmap payload.
         let counters_staged = crate::generic_native::checked!(cudaMemcpy, unsafe {
-            cudaMemcpy(self.control.at(32), self.bank_totals.as_ptr().cast(), 2 * size_of::<u64>(), 1)
+            cudaMemcpy(
+                self.control.at(32),
+                self.bank_totals.as_ptr().cast(),
+                2 * size_of::<u64>(),
+                1,
+            )
         });
         if self.vote(u32::from(counters_staged.is_err()))? != 0 {
             counters_staged?;
@@ -1701,37 +1906,66 @@ impl SegmentedDistributedBfs {
         counters_staged?;
         crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
             mgbfs_nccl_all_gather_pair_u64(
-                self.comm.ptr, self.control.at(32), self.control.at(64), stream,
+                self.comm.ptr,
+                self.control.at(32),
+                self.control.at(64),
+                stream,
             )
         })?;
         let mut bank_counts = vec![0u64; 2 * world];
         crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(bank_counts.as_mut_ptr().cast(), self.control.at(64),
-                            bank_counts.len() * size_of::<u64>(), 2, stream)
+            cudaMemcpyAsync(
+                bank_counts.as_mut_ptr().cast(),
+                self.control.at(64),
+                bank_counts.len() * size_of::<u64>(),
+                2,
+                stream,
+            )
         })?;
         self.wait_boundary_stream()?;
         let banks = [bank_counts[donor * 2], bank_counts[donor * 2 + 1], 0];
         let current_bank = (self.depth % 2) as usize;
-        if bank_counts.chunks_exact(2).enumerate().any(|(rank, counts)| {
-            counts[current_bank] != self.counts[rank]
-                || counts[0].saturating_add(counts[1]) > source_rows[rank]
-        }) {
+        if bank_counts
+            .chunks_exact(2)
+            .enumerate()
+            .any(|(rank, counts)| {
+                counts[current_bank] != self.counts[rank]
+                    || counts[0].saturating_add(counts[1]) > source_rows[rank]
+            })
+        {
             return Err("BITMAP_MIGRATION_FRONTIER_COUNT".into());
         }
-        self.copy_dense_owner_planes(planes.as_ref(), &copies, new_owner_len, [banks[0], banks[1]])?;
+        self.copy_dense_owner_planes(
+            planes.as_ref(),
+            &copies,
+            new_owner_len,
+            [banks[0], banks[1]],
+        )?;
         let uploaded = if moving {
             let segment = &self.segments[0][0];
             crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(segment.counts.ptr, banks.as_ptr().cast(), 2 * size_of::<u64>(), 1)
+                cudaMemcpy(
+                    segment.counts.ptr,
+                    banks.as_ptr().cast(),
+                    2 * size_of::<u64>(),
+                    1,
+                )
             })
         } else {
             Ok(())
         };
         // The counter publication vote already synchronizes this boundary.
         // Use the max vote to agree on the observed critical transfer time.
-        let elapsed_micros = migration_started.elapsed().as_nanos().div_ceil(1_000)
+        let elapsed_micros = migration_started
+            .elapsed()
+            .as_nanos()
+            .div_ceil(1_000)
             .min(u128::from(u32::MAX - 1)) as u32;
-        let observed_micros = self.vote(if uploaded.is_err() { u32::MAX } else { elapsed_micros })?;
+        let observed_micros = self.vote(if uploaded.is_err() {
+            u32::MAX
+        } else {
+            elapsed_micros
+        })?;
         if observed_micros == u32::MAX {
             uploaded?;
             return Err("BITMAP_MIGRATION_COUNTER_UPLOAD".into());
@@ -1739,10 +1973,17 @@ impl SegmentedDistributedBfs {
         uploaded?;
 
         let range = |bank: usize| {
-            (banks[bank] != 0).then_some(Range {
-                shard: 0, segment: 0, bank: bank as u32, begin: 0,
-                end: banks[bank], logical_start: 0,
-            }).into_iter().collect()
+            (banks[bank] != 0)
+                .then_some(Range {
+                    shard: 0,
+                    segment: 0,
+                    bank: bank as u32,
+                    begin: 0,
+                    end: banks[bank],
+                    logical_start: 0,
+                })
+                .into_iter()
+                .collect()
         };
         self.map = map;
         self.host_owner_map = after.into_iter().map(|rank| rank as u32).collect();
@@ -1754,11 +1995,19 @@ impl SegmentedDistributedBfs {
         if let Some((bits, mut dense)) = planes {
             let previous = bitmap.dense.as_mut().unwrap();
             dense.parents = previous.parents.take();
-            dense.sparse_layers_indexed.set(previous.sparse_layers_indexed.get());
-            dense.sequential_layers_indexed.set(previous.sequential_layers_indexed.get());
+            dense
+                .sparse_layers_indexed
+                .set(previous.sparse_layers_indexed.get());
+            dense
+                .sequential_layers_indexed
+                .set(previous.sequential_layers_indexed.get());
             dense.scanned_tiles.set(previous.scanned_tiles.get());
-            dense.migration_rebuilt_banks.set(dense.migration_rebuilt_banks.get()
-                .saturating_add(previous.migration_rebuilt_banks.get()));
+            dense.migration_rebuilt_banks.set(
+                dense
+                    .migration_rebuilt_banks
+                    .get()
+                    .saturating_add(previous.migration_rebuilt_banks.get()),
+            );
             bitmap.bits = bits;
             bitmap.dense = Some(dense);
             bitmap.owner = new_owner;
@@ -1773,7 +2022,11 @@ impl SegmentedDistributedBfs {
             self.dense_previous_snapshot = None;
             self.previous_snapshot_valid = false;
         }
-        let sent_bytes = if moving { 3 * 8 * words_by_rank[rank] } else { 0 };
+        let sent_bytes = if moving {
+            3 * 8 * words_by_rank[rank]
+        } else {
+            0
+        };
         let observed_ns = u64::from(observed_micros) * 1_000;
         let migrations = &mut self.dense_owner_migrations;
         migrations.depths.push(self.depth);
@@ -1786,14 +2039,18 @@ impl SegmentedDistributedBfs {
         *pair_cost = (*pair_cost).max(observed_ns);
         if let Some((saving, cost)) = estimate {
             migrations.first_estimate.get_or_insert((
-                saving.min(u128::from(u64::MAX)) as u64, cost.min(u128::from(u64::MAX)) as u64,
+                saving.min(u128::from(u64::MAX)) as u64,
+                cost.min(u128::from(u64::MAX)) as u64,
             ));
             migrations.next_decision_depth =
                 next_owner_decision(self.depth, cost.max(u128::from(observed_ns)), saving);
         } else {
             migrations.next_decision_depth = self.depth.saturating_add(2);
         }
-        eprintln!("DENSE_OWNER_SWAP rank={} depth={} bitmap_owner={}", self.rank, self.depth, bitmap.owner);
+        eprintln!(
+            "DENSE_OWNER_SWAP rank={} depth={} bitmap_owner={}",
+            self.rank, self.depth, bitmap.owner
+        );
         Ok(0)
     }
 
@@ -1813,15 +2070,23 @@ impl SegmentedDistributedBfs {
         let prepared = (|| -> Result<_> {
             let wire = crate::segmented_packet_transport::packet_wire_kernel()?;
             let Some((staged_bits, new_dense)) = staged else {
-                if copies.iter().any(|copy| copy.source == rank || copy.destination == rank) {
+                if copies
+                    .iter()
+                    .any(|copy| copy.source == rank || copy.destination == rank)
+                {
                     return Err("BITMAP_MIGRATION_PLANES".into());
                 }
                 return Ok((Vec::new(), wire));
             };
-            let old = self.bitmap.as_ref().ok_or("BITMAP_MIGRATION_REQUIRES_DENSE")?;
-            let old_dense = old.dense.as_ref().ok_or("BITMAP_MIGRATION_REQUIRES_DENSE")?;
-            if old.bits.ptr == staged_bits.ptr || old_dense.banks.ptr == new_dense.banks.ptr
-            {
+            let old = self
+                .bitmap
+                .as_ref()
+                .ok_or("BITMAP_MIGRATION_REQUIRES_DENSE")?;
+            let old_dense = old
+                .dense
+                .as_ref()
+                .ok_or("BITMAP_MIGRATION_REQUIRES_DENSE")?;
+            if old.bits.ptr == staged_bits.ptr || old_dense.banks.ptr == new_dense.banks.ptr {
                 return Err("BITMAP_MIGRATION_PLANES".into());
             }
             let source = [
@@ -1835,7 +2100,9 @@ impl SegmentedDistributedBfs {
                 (new_dense.bank(1).cast(), new_dense.bank_bytes),
             ];
             let bytes = |offset: u64| {
-                usize::try_from(offset).ok().and_then(|n| n.checked_mul(size_of::<u64>()))
+                usize::try_from(offset)
+                    .ok()
+                    .and_then(|n| n.checked_mul(size_of::<u64>()))
                     .ok_or("BITMAP_MIGRATION_OFFSET")
             };
             let mut local = Vec::new();
@@ -1855,8 +2122,12 @@ impl SegmentedDistributedBfs {
                     Ok(unsafe { base.cast::<u8>().add(offset).cast::<c_void>() })
                 };
                 for plane in 0..3 {
-                    let from = (copy.source == rank).then(|| pointer(source[plane], copy.source_word)).transpose()?;
-                    let to = (copy.destination == rank).then(|| pointer(destination[plane], copy.destination_word)).transpose()?;
+                    let from = (copy.source == rank)
+                        .then(|| pointer(source[plane], copy.source_word))
+                        .transpose()?;
+                    let to = (copy.destination == rank)
+                        .then(|| pointer(destination[plane], copy.destination_word))
+                        .transpose()?;
                     local.push((copy, from, to, width));
                 }
             }
@@ -1970,13 +2241,15 @@ mod xor_pull_peer_tests {
         let mut frontier = BTreeSet::from([13u64]);
         let mut visited = frontier.clone();
         while !frontier.is_empty() {
-            let expected: BTreeSet<_> = frontier.iter()
+            let expected: BTreeSet<_> = frontier
+                .iter()
                 .flat_map(|&vertex| masks.iter().map(move |&mask| vertex ^ mask))
                 .filter(|vertex| !visited.contains(vertex))
                 .collect();
             let mut by_rank = [0u32; WORLD as usize];
             for &vertex in &frontier {
-                by_rank[owner_map[(vertex % u64::from(WORLD)) as usize] as usize] |= 1u32 << (vertex / u64::from(WORLD));
+                by_rank[owner_map[(vertex % u64::from(WORLD)) as usize] as usize] |=
+                    1u32 << (vertex / u64::from(WORLD));
             }
             let mut next = BTreeSet::new();
             for owner in 0..WORLD {
@@ -1985,15 +2258,21 @@ mod xor_pull_peer_tests {
                 for &delta in &deltas {
                     let (peer_owner, peer_rank) = xor_pull_peer(owner, delta, &owner_map);
                     planes[peer_owner] = Some(by_rank[peer_rank as usize]);
-                    assert_eq!(xor_pull_peer(peer_owner as u32, delta, &owner_map).1, owner_map[owner as usize]);
+                    assert_eq!(
+                        xor_pull_peer(peer_owner as u32, delta, &owner_map).1,
+                        owner_map[owner as usize]
+                    );
                 }
                 for local in 0u64..32 {
                     let vertex = local * u64::from(WORLD) + u64::from(owner);
-                    if !visited.contains(&vertex) && masks.iter().any(|&mask| {
-                        let predecessor = vertex ^ mask;
-                        let plane = planes[(predecessor % u64::from(WORLD)) as usize].expect("missing peer plane");
-                        plane & (1u32 << (predecessor / u64::from(WORLD))) != 0
-                    }) {
+                    if !visited.contains(&vertex)
+                        && masks.iter().any(|&mask| {
+                            let predecessor = vertex ^ mask;
+                            let plane = planes[(predecessor % u64::from(WORLD)) as usize]
+                                .expect("missing peer plane");
+                            plane & (1u32 << (predecessor / u64::from(WORLD))) != 0
+                        })
+                    {
                         next.insert(vertex);
                     }
                 }

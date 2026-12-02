@@ -572,7 +572,9 @@ impl ColdHistory {
         let stride = HASH_BYTES + self.state_bytes;
         let needs_sort = rows > self.chunk_rows as u64;
         let bound = self.history.peak_install_bytes(rows, needs_sort)?;
-        let layer_bytes = rows.checked_mul(stride as u64).ok_or("EXACT_HISTORY_SIZE")?;
+        let layer_bytes = rows
+            .checked_mul(stride as u64)
+            .ok_or("EXACT_HISTORY_SIZE")?;
         let mut input = self.directory.0.join("layer-a");
         let mut output = self.directory.0.join("layer-b");
         let mut result = (|| {
@@ -708,7 +710,9 @@ impl ColdHistory {
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_spill_row, key, ColdHistory, ColdHistorySpec, StateOrder, CANCELLED, HASH_BYTES};
+    use super::{
+        hash_spill_row, key, ColdHistory, ColdHistorySpec, StateOrder, CANCELLED, HASH_BYTES,
+    };
     use mgbfs_core::Result;
     use std::fs;
 
@@ -751,25 +755,27 @@ mod tests {
         };
         let mut cold = ColdHistory::new(&spec, 0, 1, 1).unwrap();
         cold.chunk_rows = 2;
-        let stage = |cold: &mut ColdHistory,
-                     values: &[u8],
-                     checkpoint: &mut dyn FnMut() -> Result<()>| {
-            let mut values_read = values.iter();
-            cold.spill(
-                values.len() as u64,
-                |want, chunk, _, _| {
-                    for row in chunk.chunks_exact_mut(HASH_BYTES + 1).take(want) {
-                        row[HASH_BYTES] = *values_read.next().unwrap();
-                    }
-                    Ok(())
-                },
-                |_| 7,
-                checkpoint,
-            )
-        };
+        let stage =
+            |cold: &mut ColdHistory, values: &[u8], checkpoint: &mut dyn FnMut() -> Result<()>| {
+                let mut values_read = values.iter();
+                cold.spill(
+                    values.len() as u64,
+                    |want, chunk, _, _| {
+                        for row in chunk.chunks_exact_mut(HASH_BYTES + 1).take(want) {
+                            row[HASH_BYTES] = *values_read.next().unwrap();
+                        }
+                        Ok(())
+                    },
+                    |_| 7,
+                    checkpoint,
+                )
+            };
         stage(&mut cold, &[255], &mut || Ok(())).unwrap();
         let values = [9, 0, 7, 2, 5, 4, 3, 1, 8];
-        let paths = [cold.directory.0.join("layer-a"), cold.directory.0.join("layer-b")];
+        let paths = [
+            cold.directory.0.join("layer-a"),
+            cold.directory.0.join("layer-b"),
+        ];
         let cancel_after_first_pass = &mut || {
             // The reservation alone has length zero. Unwritten disk space
             // must not look like completed output or advance the index.

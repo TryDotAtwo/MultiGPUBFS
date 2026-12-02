@@ -74,7 +74,8 @@ fn reduced_traversal_permutation(g: &GraphDefinitionV2) -> Option<GraphDefinitio
                         .collect(),
                 )
             };
-            (projection.as_ref() != positions.as_slice() && seen.insert(projection)).then_some(index)
+            (projection.as_ref() != positions.as_slice() && seen.insert(projection))
+                .then_some(index)
         })
         .collect();
     // The native route ABI requires at least one generator.
@@ -85,7 +86,11 @@ fn reduced_traversal_permutation(g: &GraphDefinitionV2) -> Option<GraphDefinitio
         return None;
     }
     let mut reduced = g.clone();
-    let GraphAction::Permutation { generators: reduced_generators, .. } = &mut reduced.action else {
+    let GraphAction::Permutation {
+        generators: reduced_generators,
+        ..
+    } = &mut reduced.action
+    else {
         unreachable!("permutation action was cloned");
     };
     *reduced_generators = retained
@@ -122,7 +127,9 @@ fn reduced_traversal_matrix(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> 
     let modulus = generators[0].modulo;
     let canonical_modulus = (modulus != 0
         && generators.iter().all(|action| action.modulo == modulus)
-        && g.start.iter().all(|&x| (0..i64::from(modulus)).contains(&x)))
+        && g.start
+            .iter()
+            .all(|&x| (0..i64::from(modulus)).contains(&x)))
     .then_some(modulus);
     let diagonal_stride = *rows as usize + 1;
     let mut seen = BTreeSet::new();
@@ -135,7 +142,13 @@ fn reduced_traversal_matrix(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> 
             // divides 2^64. Keep raw coefficients for other moduli.
             let coefficients = if action.modulo.is_power_of_two() {
                 let modulus = i64::from(action.modulo);
-                Cow::Owned(action.matrix.iter().map(|x| x.rem_euclid(modulus)).collect())
+                Cow::Owned(
+                    action
+                        .matrix
+                        .iter()
+                        .map(|x| x.rem_euclid(modulus))
+                        .collect(),
+                )
             } else {
                 Cow::Borrowed(action.matrix.as_slice())
             };
@@ -221,9 +234,15 @@ fn traversal_matrix_reduction_preserves_wrapping_layers_and_canonicalizers() {
         let expected = graph.exact_layers(5).unwrap();
         assert_eq!(
             reduced.generator_names,
-            active_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()
+            active_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
         );
-        assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), expected_sizes);
+        assert_eq!(
+            expected.iter().map(Vec::len).collect::<Vec<_>>(),
+            expected_sizes
+        );
         assert_eq!(reduced.exact_layers(5).unwrap(), expected);
     }
 }
@@ -276,7 +295,8 @@ fn traversal_reduction_preserves_inverse_closed_history() {
         schema: 2,
         name: "inverse representatives with frozen positions".into(),
         generator_names: ["combined", "inverse", "forward", "combined inverse"]
-            .map(String::from).to_vec(),
+            .map(String::from)
+            .to_vec(),
         action: GraphAction::Permutation {
             degree: 5,
             generators: vec![
@@ -293,7 +313,10 @@ fn traversal_reduction_preserves_inverse_closed_history() {
     let reduced = reduced_traversal_permutation(&graph).unwrap();
     assert_eq!(reduced.generator_names, ["combined", "inverse"]);
     assert!(reduced.inverse_closed().unwrap());
-    assert_eq!(graph.exact_layers(4).unwrap(), reduced.exact_layers(4).unwrap());
+    assert_eq!(
+        graph.exact_layers(4).unwrap(),
+        reduced.exact_layers(4).unwrap()
+    );
 }
 
 fn graph_bytes(g: &GraphDefinitionV2) -> u64 {
@@ -545,13 +568,12 @@ fn admit(
     // disk storage. This also applies to graphs without inverse generators.
     let cold_segment_history =
         segmented && std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY").is_some();
-    let history_layers = if !path_mode
-        && (cold_segment_history || (!full_segment_history && g.inverse_closed()?))
-    {
-        3
-    } else {
-        1
-    };
+    let history_layers =
+        if !path_mode && (cold_segment_history || (!full_segment_history && g.inverse_closed()?)) {
+            3
+        } else {
+            1
+        };
     // Byte states with more than 24 elements already use separate full
     // route metadata. Forward targets are compared as signed int64 and never
     // inserted in the byte arena. Recheck reverse roots at worker launch.
@@ -1070,10 +1092,7 @@ pub fn run(args: &[String]) -> Result<()> {
         {
             return Err("GRAPH_LAUNCH_IDENTITY_OR_GEOMETRY".into());
         }
-        if launch.save_all_states
-            && (!segmented
-                || launch.path_targets.is_some()
-                || segmented_path)
+        if launch.save_all_states && (!segmented || launch.path_targets.is_some() || segmented_path)
         {
             return Err("STATE_ARCHIVE_REQUIRES_SEGMENTED_TRAVERSAL".into());
         }
@@ -1650,7 +1669,8 @@ fn run_segmented(
     let alphabet = (!nearest && window.is_none() && rank_plan.state_bytes == 1)
         .then(|| segmented_byte_dictionary(g))
         .flatten();
-    let reduced = if !nearest && window.is_none()
+    let reduced = if !nearest
+        && window.is_none()
         && std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref() == Ok("1")
         && std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() != Ok("1")
     {
@@ -1911,10 +1931,12 @@ fn run_segmented(
             // Export only the committed frontier before an advance can reuse its bank.
             // Export is opt-in and uses one additional vote at the layer boundary.
             let depth = sizes.len() as u64 - 1;
-            let staged =
-                writer.stage(depth, bfs.archive_local_count(), alphabet.as_deref(), |emit| {
-                    bfs.visit_archive_states(emit)
-                });
+            let staged = writer.stage(
+                depth,
+                bfs.archive_local_count(),
+                alphabet.as_deref(),
+                |emit| bfs.visit_archive_states(emit),
+            );
             if let Err(error) = &staged {
                 eprintln!("STATE_ARCHIVE_LAYER rank={rank} depth={depth} {error}");
             }
@@ -1986,9 +2008,10 @@ fn run_segmented(
         }
         let layer = Instant::now();
         if !launch.save_all_states {
-            let stop = bfs.maybe_swap_dense_owners(visited_count, launch.profile_max_layers, || {
-                stop_reason(sizes.len())
-            })?;
+            let stop =
+                bfs.maybe_swap_dense_owners(visited_count, launch.profile_max_layers, || {
+                    stop_reason(sizes.len())
+                })?;
             if stop != 0 {
                 break ("INCOMPLETE", boundary_stop_reason(stop));
             }

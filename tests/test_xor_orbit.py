@@ -29,6 +29,34 @@ def swap_graph(width, masks, start=0):
     return GraphDefinition.permutation(moves, initial)
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_xor_analysis_is_reused_for_the_same_definition(monkeypatch, supported):
+    from multigpubfs.permutation_coordinates import XorOrbit
+
+    graph = (swap_graph(3, (1, 2, 5)) if supported
+             else GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2]))
+    updated = graph.to_dict()
+    updated["start"].reverse()
+    moved_start = GraphDefinition.from_dict(updated)
+    compile_orbit = XorOrbit.compile
+    calls = []
+
+    def compile_once(definition):
+        calls.append(definition)
+        return compile_orbit(definition)
+
+    monkeypatch.setattr(XorOrbit, "compile", compile_once)
+    first = graph.xor_orbit()
+    second = moved_start.xor_orbit()
+    assert (first is not None) == (second is not None) == supported
+    assert graph.xor_orbit() is first
+    assert moved_start.xor_orbit() is second
+    assert calls == [graph, moved_start]
+    if supported:
+        assert first.decode(0) == tuple(graph.start)
+        assert second.decode(0) == tuple(moved_start.start)
+
+
 def test_affine_orbit_matches_explicit_bfs():
     rng = Random(11)
     for n in range(1, 7):

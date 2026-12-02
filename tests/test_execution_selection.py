@@ -575,17 +575,25 @@ def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     assert evidence["cpu_prefix"]["layer_sizes"] == [1, 1]
 
 
-@pytest.mark.parametrize("installations", [0, 2])
-def test_maxmemory_requires_mapped_index_usage(installations):
-    mapped = "hash_index_mapped"
-
+@pytest.mark.parametrize("mapped,installations,mapped_peak,used", [
+    ("hash_index_mapped", 0, None, False),
+    ("hash_index_mapped", 2, None, True),
+    ("hash_index_mapped", 0, 32 << 20, False),
+    ("hash_index_hybrid", 0, 0, False),
+    ("hash_index_hybrid", 0, 32 << 20, True),
+])
+def test_maxmemory_requires_mapped_index_usage(mapped, installations, mapped_peak, used):
     def launch(candidate, target, depth, phase_end):
         if candidate == mapped:
             report = _prefix_report(depth, 2.0, [500 << 20])
-            report["segment_memory_by_rank"] = [{
+            rank = {
                 "hash_snapshot_mapped_host_installations": installations,
                 "hash_snapshot_mapped_host_bytes": 0,
-            }]
+                "hash_index_mapped_host_limit_bytes": 64 << 20,
+            }
+            if mapped_peak is not None:
+                rank["hash_snapshot_mapped_peak_bytes"] = mapped_peak
+            report["segment_memory_by_rank"] = [rank]
             return report
         return _prefix_report(depth, 1.0, [1200 << 20])
 
@@ -593,9 +601,22 @@ def test_maxmemory_requires_mapped_index_usage(installations):
         _binary_graph(), ("generic", mapped), "maxmemory", monotonic() + 2, launch,
     )
     attempt = next(row for row in evidence["attempts"] if row["candidate"] == mapped)
-    if installations:
+    if used:
         assert selected == mapped
         assert attempt["mapped_hash_index_installations_by_rank"] == [installations]
+        if mapped_peak is not None:
+            assert attempt["mapped_hash_index_peak_bytes_by_rank"] == [mapped_peak]
+        production = launch(mapped, None, evidence["matched_depth"], None)
+        assert confirms_execution(evidence, production)
+        assert evidence["production_mapped_hash_index_installations_by_rank"] == [installations]
+        assert evidence["production_mapped_hash_index_peak_bytes_by_rank"] == (
+            [mapped_peak] if mapped_peak is not None else None
+        )
+        production["segment_memory_by_rank"][0].update(
+            hash_snapshot_mapped_host_installations=0, hash_snapshot_mapped_peak_bytes=0,
+        )
+        assert not confirms_execution(evidence, production)
+        assert evidence["production_mapped_hash_index_installations_by_rank"] is None
     else:
         assert selected == "generic"
         assert attempt["comparison_excluded"] == "MAPPED_HASH_INDEX_NOT_EXERCISED"

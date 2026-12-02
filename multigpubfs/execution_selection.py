@@ -529,13 +529,20 @@ def _seconds(value):
     return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
 
 
-def _mapped_hash_index_evidence(report):
+def _mapped_hash_index_evidence(report, *, allow_mapped_scratch):
     ranks = report.get("segment_memory_by_rank") or ()
-    installations = [row.get("hash_snapshot_mapped_host_installations") for row in ranks]
-    if (not installations or not all(type(value) is int and value >= 0 for value in installations)
-            or not any(installations)):
+    if not ranks or any(not isinstance(row, dict) for row in ranks):
         return None
-    return installations
+    installations = [row.get("hash_snapshot_mapped_host_installations") for row in ranks]
+    if not all(type(value) is int and value >= 0 for value in installations):
+        return None
+    peaks = [row.get("hash_snapshot_mapped_peak_bytes") for row in ranks]
+    if not all(type(peak) is int and peak >= 0 for peak in peaks):
+        peaks = None
+    # Hybrid rebuilds can use mapped sort scratch and keep the index in VRAM.
+    if not any(installations) and not (allow_mapped_scratch and peaks and any(peaks)):
+        return None
+    return installations, peaks
 
 
 def _align_balanced_prefixes(reports, stamps):
@@ -843,9 +850,11 @@ def confirms_execution(selection, report):
         if not confirmed:
             return False
     if selected in {"hash_index_mapped", "hash_index_hybrid"}:
-        installations = _mapped_hash_index_evidence(report)
+        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
+        installations, peaks = mapped if mapped is not None else (None, None)
         selection["production_mapped_hash_index_installations_by_rank"] = installations
-        if installations is None:
+        selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
+        if mapped is None:
             return False
     if selected in _DENSE_PULL_CONTROLS:
         counts = _dense_pull_layers_by_rank(report, selected)
@@ -1088,14 +1097,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if not complete and reason in _TIME_REASONS:
                         attempt["dense_prefix_scope_unverified"] = True
             if candidate in {"hash_index_mapped", "hash_index_hybrid"}:
-                installations = _mapped_hash_index_evidence(report)
-                if installations is None:
+                mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=candidate == "hash_index_hybrid")
+                if mapped is None:
                     attempt["comparison_excluded"] = "MAPPED_HASH_INDEX_NOT_EXERCISED"
                     continue
+                installations, peaks = mapped
                 attempt["mapped_hash_index_installations_by_rank"] = installations
-                peaks = [rank.get("hash_snapshot_mapped_peak_bytes")
-                         for rank in report["segment_memory_by_rank"]]
-                if all(type(peak) is int and peak >= 0 for peak in peaks):
+                if peaks is not None:
                     attempt["mapped_hash_index_peak_bytes_by_rank"] = peaks
             product_domain = product_domains.get(candidate)
             if product_domain is not None:

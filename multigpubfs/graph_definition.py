@@ -1,5 +1,6 @@
 """Lossless CayleyPy graph contract. CPU successors are verification oracles only."""
 import copy,hashlib,json,os
+from functools import cached_property
 from pathlib import Path
 
 I64_MIN=-(1<<63);I64_MAX=(1<<63)-1
@@ -109,6 +110,9 @@ class GraphDefinition:
   return True
  def xor_orbit(self):
   """Compile exact reachable swap coordinates, when the action permits."""
+  return self._xor_orbit
+ @cached_property
+ def _xor_orbit(self):
   from .permutation_coordinates import XorOrbit
   return XorOrbit.compile(self)
  def exact_layer_sizes(self,maximum_states):

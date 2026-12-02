@@ -211,8 +211,9 @@ class PermutationCoordinates:
         if action["kind"] != "permutation":
             raise ValueError("PERMUTATION_COORDINATES_REQUIRED")
         generators = action["generators"]
+        start = graph.start
         blocks = position_components(graph.state_elements, generators)
-        descriptors = [tuple(sorted(Counter(graph.start[i] for i in block).items())) for block in blocks]
+        descriptors = [tuple(sorted(Counter(start[i] for i in block).items())) for block in blocks]
         domains = [multiset_domain(count for _, count in desc) for desc in descriptors]
         weight = 1
         reversed_components = []

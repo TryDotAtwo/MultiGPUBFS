@@ -43,8 +43,11 @@ pub fn dense_owner_swap_saving(
     pair: (usize, usize),
 ) -> u128 {
     let (left, right) = pair;
-    if current.len() != previous.len() || current.len() != rank_ns_per_parent.len()
-        || left >= current.len() || right >= current.len() || left == right
+    if current.len() != previous.len()
+        || current.len() != rank_ns_per_parent.len()
+        || left >= current.len()
+        || right >= current.len()
+        || left == right
         || rank_ns_per_parent.contains(&0)
     {
         return 0;
@@ -53,9 +56,14 @@ pub fn dense_owner_swap_saving(
         let time = |owner: usize, rank: usize| {
             u128::from(counts[owner]) * u128::from(rank_ns_per_parent[rank])
         };
-        let other = (0..counts.len()).filter(|&rank| rank != left && rank != right)
-            .map(|rank| time(rank, rank)).max().unwrap_or(0);
-        other.max(time(left, left)).max(time(right, right))
+        let other = (0..counts.len())
+            .filter(|&rank| rank != left && rank != right)
+            .map(|rank| time(rank, rank))
+            .max()
+            .unwrap_or(0);
+        other
+            .max(time(left, left))
+            .max(time(right, right))
             .saturating_sub(other.max(time(left, right)).max(time(right, left)))
     };
     layer_saving(current).min(layer_saving(previous))
@@ -63,12 +71,25 @@ pub fn dense_owner_swap_saving(
 
 #[test]
 fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
-    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 1], (0, 1)), 700);
-    assert_eq!(dense_owner_swap_saving(&[100, 10], &[10, 100], &[10, 1], (0, 1)), 0);
-    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 10], (0, 1)), 0);
-    assert_eq!(dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 0], (0, 1)), 0);
     assert_eq!(
-        dense_owner_swap_saving(&[100, 10, 100], &[90, 20, 95], &[10, 1, 10], (0, 1)), 0
+        dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 1], (0, 1)),
+        700
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10], &[10, 100], &[10, 1], (0, 1)),
+        0
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 10], (0, 1)),
+        0
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 0], (0, 1)),
+        0
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10, 100], &[90, 20, 95], &[10, 1, 10], (0, 1)),
+        0
     );
 }
 
@@ -91,9 +112,7 @@ pub fn bitmap_owner_copies(
     let mut source_end = vec![0u64; source_words.len()];
     let mut destination_end = vec![0u64; source_words.len()];
     let mut copies = Vec::<BitmapOwnerCopy>::new();
-    for ((&source, &destination), &words) in
-        owner_before.iter().zip(owner_after).zip(shard_words)
-    {
+    for ((&source, &destination), &words) in owner_before.iter().zip(owner_after).zip(shard_words) {
         if source >= source_words.len() || destination >= destination_words.len() {
             return Err("BITMAP_MIGRATION_RANK");
         }
@@ -102,18 +121,29 @@ pub fn bitmap_owner_copies(
         }
         let source_word = source_end[source];
         let destination_word = destination_end[destination];
-        source_end[source] = source_word.checked_add(words)
-            .filter(|&end| end <= source_words[source]).ok_or("BITMAP_MIGRATION_SOURCE")?;
-        destination_end[destination] = destination_word.checked_add(words)
-            .filter(|&end| end <= destination_words[destination]).ok_or("BITMAP_MIGRATION_CAPACITY")?;
+        source_end[source] = source_word
+            .checked_add(words)
+            .filter(|&end| end <= source_words[source])
+            .ok_or("BITMAP_MIGRATION_SOURCE")?;
+        destination_end[destination] = destination_word
+            .checked_add(words)
+            .filter(|&end| end <= destination_words[destination])
+            .ok_or("BITMAP_MIGRATION_CAPACITY")?;
         if let Some(last) = copies.last_mut().filter(|last| {
-            last.source == source && last.destination == destination
+            last.source == source
+                && last.destination == destination
                 && last.source_word + last.words == source_word
                 && last.destination_word + last.words == destination_word
         }) {
             last.words += words;
         } else {
-            copies.push(BitmapOwnerCopy { source, destination, source_word, destination_word, words });
+            copies.push(BitmapOwnerCopy {
+                source,
+                destination,
+                source_word,
+                destination_word,
+                words,
+            });
         }
     }
     Ok(copies)
@@ -138,8 +168,10 @@ fn bitmap_migration_copies_every_plane_without_overlap() {
         assert_eq!(dest[0], [1, 2, 5, 6, 7].map(|w| w + 10 * plane));
         assert_eq!(dest[1], [3, 4].map(|w| w + 10 * plane));
     }
-    assert_eq!(bitmap_owner_copies(&before, &after, &widths, &[4, 3], &[4, 3]),
-               Err("BITMAP_MIGRATION_CAPACITY"));
+    assert_eq!(
+        bitmap_owner_copies(&before, &after, &widths, &[4, 3], &[4, 3]),
+        Err("BITMAP_MIGRATION_CAPACITY")
+    );
 }
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
@@ -165,7 +197,10 @@ impl FrontierRange {
             return Ok(Vec::new());
         }
         for (index, range) in ranges.iter().copied().enumerate().rev() {
-            let len = range.end.checked_sub(range.begin).ok_or("FRONTIER_RANGE_INVALID")?;
+            let len = range
+                .end
+                .checked_sub(range.begin)
+                .ok_or("FRONTIER_RANGE_INVALID")?;
             if rows > len {
                 rows -= len;
                 continue;
@@ -174,12 +209,21 @@ impl FrontierRange {
                 return Ok(ranges.split_off(index));
             }
             let offset = len - rows;
-            let logical_start = range.logical_start.checked_add(offset)
+            let logical_start = range
+                .logical_start
+                .checked_add(offset)
                 .ok_or("FRONTIER_LOGICAL_ROW_OVERFLOW")?;
             let boundary = range.end - rows;
             let mut suffix = ranges.split_off(index);
-            ranges.push(Self { end: boundary, ..range });
-            suffix[0] = Self { begin: boundary, logical_start, ..range };
+            ranges.push(Self {
+                end: boundary,
+                ..range
+            });
+            suffix[0] = Self {
+                begin: boundary,
+                logical_start,
+                ..range
+            };
             return Ok(suffix);
         }
         Err("FRONTIER_TRANSFER_TOO_LARGE")
@@ -190,15 +234,36 @@ impl FrontierRange {
 #[test]
 fn frontier_transfer_preserves_bounds_and_identity() {
     let first = FrontierRange {
-        shard: 2, segment: 3, bank: 1, begin: 7, end: 12, logical_start: 90,
+        shard: 2,
+        segment: 3,
+        bank: 1,
+        begin: 7,
+        end: 12,
+        logical_start: 90,
     };
-    let last = FrontierRange { segment: 4, begin: 0, end: 2, logical_start: 95, ..first };
+    let last = FrontierRange {
+        segment: 4,
+        begin: 0,
+        end: 2,
+        logical_start: 95,
+        ..first
+    };
     let mut ranges = vec![first, last];
     assert!(FrontierRange::split_suffix(&mut ranges, 8).is_err());
     assert_eq!(ranges, [first, last]);
     let suffix = FrontierRange::split_suffix(&mut ranges, 4).unwrap();
     assert_eq!(ranges, [FrontierRange { end: 10, ..first }]);
-    assert_eq!(suffix, [FrontierRange { begin: 10, logical_start: 93, ..first }, last]);
+    assert_eq!(
+        suffix,
+        [
+            FrontierRange {
+                begin: 10,
+                logical_start: 93,
+                ..first
+            },
+            last
+        ]
+    );
 }
 
 /// Estimate a bounded transfer of frontier rows. Both route streams wait for
@@ -224,8 +289,7 @@ pub(crate) fn generation_transfer_rows(
     }
     // The common transfer delay cancels at the crossing. On either side,
     // the maximum is monotone because the wire slope is below the donor's.
-    let crossing = (original - worker_ns)
-        / (u128::from(donor_row_ns) + u128::from(worker_row_ns));
+    let crossing = (original - worker_ns) / (u128::from(donor_row_ns) + u128::from(worker_row_ns));
     let floor = crossing.min(u128::from(limit)) as u64;
     [floor, floor.saturating_add(1).min(limit)]
         .into_iter()
@@ -243,11 +307,20 @@ pub(crate) fn generation_transfer_rows(
 #[cfg(test)]
 #[test]
 fn generation_transfer_accounts_for_link_cost_on_both_streams() {
-    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 0, 100), Some((500, 0, 50)));
-    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 0, 12), Some((880, 0, 12)));
+    assert_eq!(
+        generation_transfer_rows(100, 10, 0, 10, 0, 0, 100),
+        Some((500, 0, 50))
+    );
+    assert_eq!(
+        generation_transfer_rows(100, 10, 0, 10, 0, 0, 12),
+        Some((880, 0, 12))
+    );
     assert_eq!(generation_transfer_rows(100, 10, 0, 10, 0, 10, 100), None);
     assert_eq!(generation_transfer_rows(100, 10, 0, 10, 480, 1, 100), None);
-    assert_eq!(generation_transfer_rows(100, 10, 0, 10, 100, 1, 100), Some((650, 150, 50)));
+    assert_eq!(
+        generation_transfer_rows(100, 10, 0, 10, 100, 1, 100),
+        Some((650, 150, 50))
+    );
     assert_eq!(
         generation_transfer_rows(u64::MAX, u64::MAX, 0, u64::MAX, 0, 0, 1),
         Some((u128::from(u64::MAX) * u128::from(u64::MAX - 1), 0, 1)),
@@ -641,9 +714,14 @@ pub fn bitmap_dense_xor_pull_abi_ready() -> bool {
 pub fn bitmap_dense_xor_sparse_pull_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        bitmap_dense_xor_pull_abi_ready() && !unsafe {
-            libc::dlsym(libc::RTLD_DEFAULT, b"mgbfs_nccl_exchange_peer_words_v1\0".as_ptr().cast())
-        }.is_null()
+        bitmap_dense_xor_pull_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_nccl_exchange_peer_words_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     {

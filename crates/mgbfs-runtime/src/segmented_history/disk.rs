@@ -155,7 +155,9 @@ impl ReadPage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            run.file.read_exact_at(&mut bytes, offset).map_err(io_error)?;
+            run.file
+                .read_exact_at(&mut bytes, offset)
+                .map_err(io_error)?;
         }
         #[cfg(not(unix))]
         {
@@ -520,7 +522,10 @@ impl DiskHistory {
     }
 
     pub fn compaction_work(&self) -> (u64, f64) {
-        (self.compaction_count, self.compaction_duration.as_secs_f64())
+        (
+            self.compaction_count,
+            self.compaction_duration.as_secs_f64(),
+        )
     }
 
     /// Rows and probes describe batches that returned answers. Read counters

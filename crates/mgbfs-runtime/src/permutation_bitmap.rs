@@ -134,15 +134,27 @@ pub(crate) fn xor_span(masks: &[u64]) -> Vec<u64> {
 #[cfg(test)]
 #[test]
 fn xor_span_matches_even_parity_orbit() {
-    let moves: Vec<u64> = (0..8).flat_map(|i| (0..i).map(move |j| (1 << i) | (1 << j))).collect();
+    let moves: Vec<u64> = (0..8)
+        .flat_map(|i| (0..i).map(move |j| (1 << i) | (1 << j)))
+        .collect();
     let basis = xor_span(&moves);
     assert_eq!(basis.len(), 7);
-    let mut decoded: Vec<u64> = (0..1 << basis.len()).map(|code| {
-        basis.iter().enumerate().filter(|(i, _)| code & (1 << i) != 0)
-            .fold(0, |state, (_, row)| state ^ row)
-    }).collect();
+    let mut decoded: Vec<u64> = (0..1 << basis.len())
+        .map(|code| {
+            basis
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| code & (1 << i) != 0)
+                .fold(0, |state, (_, row)| state ^ row)
+        })
+        .collect();
     decoded.sort_unstable();
-    assert_eq!(decoded, (0u64..256).filter(|n| n.count_ones() % 2 == 0).collect::<Vec<_>>());
+    assert_eq!(
+        decoded,
+        (0u64..256)
+            .filter(|n| n.count_ones() % 2 == 0)
+            .collect::<Vec<_>>()
+    );
 }
 
 /// Component roots of the undirected graph connecting each position to its
@@ -206,7 +218,10 @@ impl PositionOrbitDomain {
             return Err("BITMAP_ORBIT_SHAPE");
         }
         let mut groups = BTreeMap::<usize, Vec<u32>>::new();
-        for (position, root) in permutation_position_roots(n, generators)?.into_iter().enumerate() {
+        for (position, root) in permutation_position_roots(n, generators)?
+            .into_iter()
+            .enumerate()
+        {
             groups.entry(root).or_default().push(position as u32);
         }
         let mut positions: Vec<_> = groups.into_values().collect();
@@ -379,21 +394,27 @@ impl PositionOrbitDomain {
     /// Compile the predecessor for each forward action, even when its inverse
     /// is not among the graph's generators.
     #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
-    pub(crate) fn predecessor_transition_program(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
-        let inverse: Option<Vec<_>> = generators.iter().map(|generator| {
-            let mut inverse = vec![u32::MAX; self.elements];
-            if generator.len() != self.elements {
-                return None;
-            }
-            for (destination, &source) in generator.iter().enumerate() {
-                let position = inverse.get_mut(source as usize)?;
-                if *position != u32::MAX {
+    pub(crate) fn predecessor_transition_program(
+        &self,
+        generators: &[Vec<u32>],
+    ) -> Option<Vec<u64>> {
+        let inverse: Option<Vec<_>> = generators
+            .iter()
+            .map(|generator| {
+                let mut inverse = vec![u32::MAX; self.elements];
+                if generator.len() != self.elements {
                     return None;
                 }
-                *position = u32::try_from(destination).ok()?;
-            }
-            Some(inverse)
-        }).collect();
+                for (destination, &source) in generator.iter().enumerate() {
+                    let position = inverse.get_mut(source as usize)?;
+                    if *position != u32::MAX {
+                        return None;
+                    }
+                    *position = u32::try_from(destination).ok()?;
+                }
+                Some(inverse)
+            })
+            .collect();
         self.rank_transition_program(&inverse?)
     }
 
@@ -636,26 +657,31 @@ mod position_orbit_tests {
             let state = domain.unrank(parent).unwrap();
             for (index, generator) in generators.iter().enumerate() {
                 let mut child = parent;
-                for op in program[program[index] as usize..program[index + 1] as usize].chunks_exact(3) {
+                for op in
+                    program[program[index] as usize..program[index + 1] as usize].chunks_exact(3)
+                {
                     let digit = (parent / op[0]) % op[1];
                     child = child - digit * op[0] + program[(op[2] + digit) as usize] * op[0];
                 }
                 let reference: Vec<_> = generator.iter().map(|&p| state[p as usize]).collect();
                 assert_eq!(child, domain.rank(&reference).unwrap());
                 let mut recovered = child;
-                let ops = &predecessors[predecessors[index] as usize..predecessors[index + 1] as usize];
+                let ops =
+                    &predecessors[predecessors[index] as usize..predecessors[index + 1] as usize];
                 for op in ops.chunks_exact(3) {
                     let digit = (child / op[0]) % op[1];
-                    recovered = recovered - digit * op[0]
-                        + predecessors[(op[2] + digit) as usize] * op[0];
+                    recovered =
+                        recovered - digit * op[0] + predecessors[(op[2] + digit) as usize] * op[0];
                 }
                 assert_eq!(recovered, parent);
             }
         }
         let wide = [0, 1, 2, 3, 4, 5, 6, 7];
         let cycle = vec![vec![1, 2, 3, 4, 5, 6, 7, 0]];
-        assert!(PositionOrbitDomain::new(&wide, &cycle).unwrap()
-            .rank_transition_program(&cycle).is_none());
+        assert!(PositionOrbitDomain::new(&wide, &cycle)
+            .unwrap()
+            .rank_transition_program(&cycle)
+            .is_none());
     }
 
     fn check_closed(start: Vec<i64>, gens: Vec<Vec<u32>>, expected: u64) {

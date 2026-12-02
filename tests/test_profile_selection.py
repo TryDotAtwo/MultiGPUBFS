@@ -2,7 +2,9 @@ from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import socket
 from subprocess import CompletedProcess, TimeoutExpired
 import time
 
@@ -172,13 +174,16 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
 @pytest.mark.parametrize("catalog_schema", [2, 3])
 def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_paths(
         tmp_path, monkeypatch, registry_case, catalog_schema):
-    case = registry_case
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    case = dict(registry_case, graph=graph)
     catalog = json.loads(case["catalog"].read_bytes())
     catalog["schema"] = catalog_schema
+    catalog["entries"][0]["graph_digest"] = graph.digest()
     data = json.dumps(catalog).encode("utf-8")
     case["catalog"].write_bytes(data)
     case["pin"] = hashlib.sha256(data).hexdigest()
-    graph, devices, inventory = case["graph"], case["devices"], case["inventory"]
+    devices, inventory = case["devices"], case["inventory"]
     topology_calls, inventory_calls, plans, native_runs = [], [], [], []
 
     def smi(command):
@@ -210,20 +215,27 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
         native_runs.append(options)
         output.mkdir()
         (output / "states.json").write_text(
-            json.dumps({"current": [[1, 0]], "previous_small": [[0, 1]]}), encoding="utf-8",
+            json.dumps({"current": layers[-1], "previous_small": layers[-2]}), encoding="utf-8",
         )
-        return _native_receipt(case)
+        return dict(_native_receipt(case), layer_sizes=list(map(len, layers)))
 
     def native_runtime(executable=None, *, devices=None):
         assert devices == case["devices"]
-        return "test-native", {}
+        return "test-native", dict(os.environ)
+
+    def unavailable_preflight(definition, native, candidates, rows, deadline):
+        assert definition.digest() == graph.digest() and native == "test-native"
+        assert rows == inventory and "current" in candidates
+        return {key: None for key in candidates}, {}
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.setattr(api, "native_runtime", native_runtime)
     monkeypatch.setattr(api, "_require_memory_backend", lambda native, env, backend: case["capabilities"])
     monkeypatch.setattr(autotune, "_system_info", smi)
     monkeypatch.setattr(generic_session.Pool, "inventory", live_inventory)
+    monkeypatch.setattr(profile_selection, "_physical_gpu_slots", lambda *_: None)
     monkeypatch.setattr(profile_selection, "query", graph_plan)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", unavailable_preflight)
     live_runtime = case["runtime"].copy()
     monkeypatch.setattr(native_distribution, "runtime_identity", lambda native, env: live_runtime)
     monkeypatch.setattr(api, "run_graph", native_launch)
@@ -242,7 +254,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
         invalid_cache = session.bfs(graph)
 
     admitted, explicit, default, invalid = native_runs
-    assert selected.bfs_completed and selected.layer_sizes == [1, 1]
+    assert selected.bfs_completed and selected.layer_sizes == list(map(len, layers))
     receipt = selected.report["session_policy"]["profile_registry"]
     assert (receipt["status"], receipt["evidence_sha256"]) == ("LIVE_ADMITTED_REGISTRY_PROFILE", case["evidence"])
     assert receipt["runtime_geometry"] == "MATCHED"
@@ -268,7 +280,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
     assert "profile_registry" not in invalid_cache.report["session_policy"]
     assert invalid["autotune"] and invalid["_profile_options"]["startup_deadline"] is not None
     assert activation.read_bytes() == activation_bytes
-    assert (len(topology_calls), len(inventory_calls), len(plans)) == (4, 2, 1)
+    assert (len(topology_calls), len(inventory_calls), len(plans)) == (4, 3, 1)
 
 
 @pytest.mark.parametrize("capacity_seconds, drift", [
@@ -428,9 +440,10 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     capabilities = dict(case["capabilities"], segmented_network_agreement_v1=True,
                         segmented_hash_history_retention_v1=retained_history)
     by_device = {row["device"]: row for row in case["inventory"]}
+    cluster_inventory = [dict(row, hostname=socket.gethostname()) for row in case["inventory"]]
     plans, runs = [], {}
     native_admission = {
-        "graph_digest": case["graph"].digest(), "inventory": case["inventory"],
+        "graph_digest": case["graph"].digest(), "inventory": cluster_inventory,
         "devices": list(case["devices"]), "plan": dict(case["plan"], world=2),
         "rank_plans": [dict(case["plan"], world=2, rank=rank, capacity=measured["capacity"])
                        for rank, measured in enumerate(case["profile"]["rank_geometry"])],
@@ -438,7 +451,7 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     }
 
     def graph_plan(command, *, env, resident, **_):
-        assert json.loads(Path(command[3]).read_text(encoding="utf-8")) == case["inventory"]
+        assert json.loads(Path(command[3]).read_text(encoding="utf-8")) == cluster_inventory
         assert not resident and env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(case["reserve"])
         plans.append(env)
         return CompletedProcess(command, 0, stdout=json.dumps(native_admission))
@@ -476,7 +489,7 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         session = open_session(gpus=2)
     reports = peers[0].traverse(session, case["graph"], tmp_path / "cluster", "balanced", None)
     assert set(runs) == set(case["devices"])
-    assert all(run["_external_inventory"] == case["inventory"] for run in runs.values())
+    assert all(run["_external_inventory"] == cluster_inventory for run in runs.values())
     if metadata_timeout:
         assert not plans
         assert all(report["cluster_profile_registry"]["status"] == "REGISTRY_STARTUP_DEADLINE" for report in reports)

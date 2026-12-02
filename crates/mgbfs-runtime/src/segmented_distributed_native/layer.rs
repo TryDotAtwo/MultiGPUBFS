@@ -81,7 +81,13 @@ impl SegmentedDistributedBfs {
         let counts = if self.plan.world == 1 {
             vec![local]
         } else {
-            self.gather_layer_boundary(local, boundary_stop, next_stop, generation_rate, generation_transfer_ns)?
+            self.gather_layer_boundary(
+                local,
+                boundary_stop,
+                next_stop,
+                generation_rate,
+                generation_transfer_ns,
+            )?
         };
         let global = total(&counts)?;
         Ok(CompletedLayer {
