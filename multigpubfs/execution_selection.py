@@ -266,7 +266,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     comparable = [base, *compatible]
 
     for arm, control_arm in DENSE_COLOR_CONTROLS.items():
-        color = next((row for row in compatible if row["candidate"] == arm), None)
+        color = next((row for row in comparable if row["candidate"] == arm), None)
         if color is None:
             continue
         control = next((row for row in comparable if row["candidate"] == control_arm), None)
@@ -284,6 +284,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 "control_bytes_by_rank": control["dense_color_layout"]["storage_bytes_by_rank"],
                 "candidate_bytes_by_rank": candidate["storage_bytes_by_rank"],
             }
+    if base not in comparable:
+        return base["candidate"], evidence
 
     loop_free = next((row for row in compatible if row["candidate"] == LOOP_FREE_HASH_ARM), None)
     if loop_free is not None:
@@ -1902,7 +1904,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and (key != COLD_HISTORY_ARM or hard_capacity)]
             if len(finished) >= 2:
                 # The first argument is the ordinary comparison reference.
-                finished.sort(key=lambda row: row["candidate"] in _ADAPTATION_REQUIRES_CONTROL)
+                finished.sort(key=lambda row: row["candidate"] in _ADAPTATION_REQUIRES_CONTROL
+                              or row["candidate"] in DENSE_COLOR_CONTROLS)
                 selected, decision = _choose_measured(preset, finished, evidence, stamps)
                 if decision["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}:
                     decision["unmeasured_baseline"] = unmeasured

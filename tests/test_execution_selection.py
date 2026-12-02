@@ -1705,14 +1705,15 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
 
 @pytest.mark.parametrize(("issue", "interval"), [
     (None, False), ("same-physical-peak", False), ("different-geometry", False), ("wrong-storage", False),
-    (None, True), ("wrong-decoder-owner", True),
+    (None, True), ("wrong-decoder-owner", True), ("no-matching-control", True),
 ])
 def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, interval):
     compact = "ranked_dense_product_interval_colors" if interval else "ranked_dense_colors"
     control = f"{compact}_control"
     domain = (1 << 16) + int(interval)
     owners = (1, 0) if interval else (0, 1)
-    plans = ("base", control, compact)
+    missing_control = issue == "no-matching-control"
+    plans = ("base", compact, "other") if missing_control else ("base", control, compact)
 
     def rows(owner):
         return domain // 2 + int(owner < domain % 2)
@@ -1724,8 +1725,15 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
     def launch(key, _target, depth, _deadline):
         compact_arm = key == compact
         peak = 768 if compact_arm and issue != "same-physical-peak" else 1024
-        report = _prefix_report(depth, 1.5 if compact_arm else 1.0, [peak << 20] * 2)
-        if key == "base":
+        if key == "base" and missing_control:
+            raise ProfileBudgetExpired("pilot deadline")
+        seconds = 1.5 if compact_arm else 1.0
+        if missing_control:
+            seconds = 1.0 if compact_arm else 2.0
+        report = _prefix_report(depth, seconds, [peak << 20] * 2)
+        if missing_control:
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if key in ("base", "other"):
             return report
         color_bits = 2 if compact_arm else 3
         batch = 256 if compact_arm and issue == "different-geometry" else 512
@@ -1758,6 +1766,11 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
         _binary_graph(), plans, "maxmemory", monotonic() + 3, launch, pilot_depth=14,
         dense_domains={compact: domain, control: domain},
     )
+    if missing_control:
+        assert selected == compact and evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        assert evidence["speed_status"] == "UNVERIFIED"
+        assert evidence["dense_mixed_interval_color_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
+        return
     if issue is not None:
         assert selected != compact
         return
