@@ -840,6 +840,10 @@ def _dense_plan(ranks):
 
 
 def _require_replayable_worker_plan(report, ranks, *, graph=None):
+    # This evidence schema has no output mode. Disk-writing timings cannot
+    # certify the counts-only recipe that the registry can replay.
+    if report.get("state_archive") is not None:
+        raise ValueError("PROFILE_EVIDENCE_STATE_ARCHIVE_UNSUPPORTED")
     # The registry cannot pin these worker switches. Keeping their timings or
     # VRAM measurements while projecting out the mode would certify another run.
     selection = report.get("execution_selection")
@@ -853,14 +857,10 @@ def _require_replayable_worker_plan(report, ranks, *, graph=None):
     if full and (not _confirmed_hash_full_history(report, ranks)
                  or graph is not None and not _hash_full_history_graph(graph)):
         raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
-    if report.get("state_archive") is not None and (
-            full or graph is not None and _confirmed_hash_full_history(report, ranks)
-            and _hash_full_history_graph(graph)):
-        raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
     dense_kind, dense = None, None
     if any(rank.get("resident_codec") == "dense-ranked-v1" for rank in ranks):
         dense_kind, dense = _dense_plan(ranks)
-        if dense is None or report.get("state_archive") is not None:
+        if dense is None:
             raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
         if graph is not None:
             if dense_kind == "dense_product":

@@ -708,6 +708,10 @@ def test_registry_replays_one_bank_hash_only_on_comparable_full_history(
         hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
     )
+    if mode == "archive":
+        assert recipe is None and not calls
+        assert status == {"status": "RECIPE_UNAVAILABLE", "reason": "STATE_ARCHIVE_NOT_IN_PROFILE_SCHEMA"}
+        return
     assert recipe.evidence == (full if mode in ("full", "directed") else old)
     expected_calls = {"full": ["1"], "shrunk": ["1", None], "explicit-rolling": ["0"]}
     assert calls == expected_calls.get(mode, [None])

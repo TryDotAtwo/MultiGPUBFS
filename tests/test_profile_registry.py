@@ -83,6 +83,20 @@ def _case(path, graph, layers, *, seconds, pack4=False, full=False, compact=None
     return path
 
 
+def test_registry_cannot_export_archive_timings_as_counts(tmp_path):
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    layers = [[[0, 1]], [[1, 0]]]
+    baseline = _case(tmp_path / "balanced", graph, layers, seconds=2)
+    archive = _case(tmp_path / "archive", graph, layers, seconds=3)
+    report_path = archive / "report.json"
+    report = json.loads(report_path.read_bytes())
+    _write(report_path, dict(report, state_archive={"archived_through_depth": 1}))
+
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_STATE_ARCHIVE_UNSUPPORTED"):
+        export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, archive,
+                        tmp_path / "catalog.json", tmp_path / "evidence")
+
+
 def test_pair_export_pin_cache_and_exact_matching(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
     layers = [[[0, 1, 2]], [[0, 2, 1], [1, 0, 2]], [[1, 2, 0], [2, 0, 1]], [[2, 1, 0]]]

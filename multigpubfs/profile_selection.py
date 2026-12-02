@@ -476,6 +476,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
     status = {"status": "NO_COMPATIBLE_PROFILE"}
     if spec is None:
         return None, None
+    if save_all_states:
+        return None, {"status": "RECIPE_UNAVAILABLE", "reason": "STATE_ARCHIVE_NOT_IN_PROFILE_SCHEMA"}
     try:
         with profile_budget(deadline):
             if catalog is None:
@@ -548,14 +550,6 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     if certified_full_history is None:
                         certified_full_history = _hash_full_history_graph(graph)
                     full_history = certified_full_history
-                    if full_history and save_all_states:
-                        status = {"status": "RECIPE_UNAVAILABLE", "reason": "FULL_HISTORY_STATE_ARCHIVE"}
-                        return None
-                if save_all_states and any(key in profile for key in ("dense_interval", "dense_product")):
-                    reason = ("DENSE_PRODUCT_STATE_ARCHIVE" if "dense_product" in profile
-                              else "DENSE_INTERVAL_STATE_ARCHIVE")
-                    status = {"status": "RECIPE_UNAVAILABLE", "reason": reason}
-                    return None
                 candidate = _compatible_recipe(profile, env, capabilities, packet_address,
                                                graph=graph, full_history=full_history)
                 if candidate is None:
