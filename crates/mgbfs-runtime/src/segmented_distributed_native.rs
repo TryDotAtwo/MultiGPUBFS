@@ -4767,6 +4767,21 @@ impl SegmentedDistributedBfs {
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
         }
+        if self.dense_pull_visited_by_rank.is_some() && self.plan.shards == 1 {
+            if let Some((bitmap, pull)) = self
+                .bitmap
+                .as_ref()
+                .and_then(|bitmap| bitmap.dense_pull.as_ref().map(|pull| (bitmap, pull)))
+            {
+                let world = self.plan.world as usize;
+                if let Some(bytes) = pull.exchange_workspace_bytes(bitmap.owner_len, world) {
+                    out["dense_mixed_tail_policy"] = serde_json::json!({
+                        "exchange": pull.exchange_name(),
+                        "workspace_bytes_per_rank": bytes,
+                    });
+                }
+            }
+        }
         if self.dense_tail_pull_layers != 0 {
             out["dense_tail_pull_layers"] = self.dense_tail_pull_layers.into();
             out["dense_first_tail_pull_depth"] = self.dense_first_tail_pull_depth.into();

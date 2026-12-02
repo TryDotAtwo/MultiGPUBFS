@@ -1498,6 +1498,13 @@ impl DensePullPlan {
     pub(super) fn workspace_slices(&self, world: usize) -> usize {
         self.received_slices(world) + usize::from(matches!(self.exchange, PullFrontiers::Gather(_)))
     }
+
+    pub(super) fn exchange_workspace_bytes(&self, owner_len: u64, world: usize) -> Option<usize> {
+        let words = usize::try_from(owner_len.div_ceil(64)).ok()?;
+        words
+            .checked_mul(8 * self.workspace_slices(world))
+            .filter(|&bytes| bytes <= 32 * 1024 * 1024)
+    }
 }
 
 impl SegmentedDistributedBfs {
@@ -1549,13 +1556,11 @@ impl SegmentedDistributedBfs {
                 return Ok(false);
             }
         }
-        let bytes = words
-            .checked_mul(8 * plan.workspace_slices(world))
-            .ok_or("XOR_PULL_SIZE")?;
         // Replicate only the current layer, with an independent hard cap.
-        if bytes > 32 * 1024 * 1024
-            || bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total)
-        {
+        let Some(bytes) = plan.exchange_workspace_bytes(bitmap.owner_len, world) else {
+            return Ok(false);
+        };
+        if bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total) {
             return Ok(false);
         }
         if !forced && !matches!(plan.exchange, PullFrontiers::Local) {

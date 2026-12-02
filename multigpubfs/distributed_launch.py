@@ -261,7 +261,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
-    from .execution_selection import check_hash_dedup_receipt, choose_execution, execution_trial_bound
+    from .execution_selection import DORMANT_MIXED_PULL_STATUS, check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import _rank_launch_config, _with_packet_job_token
@@ -379,7 +379,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             selected_trial = evidence.get('selected_external_trial')
             selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
             if selected_plan is not None and evidence['status'] in {
-                'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN', 'COMPLETION_FALLBACK_UNVERIFIED',
+                'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN', 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
             }:
                 from .segmented_profile import batch_profile_geometry
 

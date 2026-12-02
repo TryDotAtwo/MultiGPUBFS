@@ -15,6 +15,7 @@ from .memory_admission import (
     DENSE_GENERATION_ARM,
     LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
+    MAX_DENSE_PULL_WORKSPACE_BYTES,
 )
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
@@ -26,6 +27,8 @@ _CPU_SECONDS = 0.18
 AUTO_SELECTION_SECONDS = 110
 _PILOT_DEPTH = 64
 _FINAL_PILOT_COUNT = 3
+_MIXED_PULL_ARM = "ranked_dense_mixed_pull"
+DORMANT_MIXED_PULL_STATUS = "DORMANT_POLICY_UNVERIFIED"
 _DENSE_PULL_CONTROLS = {
     "ranked_dense_xor_pull": ("ranked_dense_xor_push", "xor"),
     "ranked_dense_mixed_pull": ("ranked_dense_mixed_push", "mixed-radix"),
@@ -623,6 +626,40 @@ def _bind_selected_pilot(evidence, attempt):
             evidence.pop(key, None)
 
 
+def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
+    """Carry an installed policy past a measured Push-only prefix."""
+    if (preset != "balanced" or evidence.get("status") != "MEASURED"
+            or evidence.get("scope") != "MATCHED_PREFIX"
+            or selected != _dense_pull_control(_MIXED_PULL_ARM, evidence["candidates"])):
+        return selected, evidence
+    rows = evidence["attempts"] if attempts is None else attempts
+    control = next((row for row in rows if row["candidate"] == selected), {})
+    hybrid = next((row for row in rows if row["candidate"] == _MIXED_PULL_ARM), {})
+    layers = hybrid.get("layer_sizes")
+    control_seconds, hybrid_seconds = control.get("commit_seconds"), hybrid.get("commit_seconds")
+    shape = hybrid.get("mixed_push_shape")
+    batches = hybrid.get("admitted_batches")
+    if (control.get("comparison_excluded") is not None
+            or hybrid.get("comparison_excluded") != "PULL_NOT_EXERCISED"
+            or control.get("scope") != "MATCHED_PREFIX" or hybrid.get("scope") != "MATCHED_PREFIX"
+            or not layers or control.get("layer_sizes") != layers or evidence["matched_layer_sizes"][:len(layers)] != layers
+            or not _matched_rank_geometry(hybrid, control) or not batches or batches != control.get("admitted_batches")
+            or shape is None or shape != control.get("mixed_push_shape")
+            or len(hybrid["rank_geometry"]) != len(shape) or len(batches) != len(shape)
+            or hybrid["rank_geometry"] != evidence.get("selected_rank_geometry")
+            or batches != evidence.get("selected_admitted_batches")
+            or control.get("dense_mixed_tail_policy") is not None or hybrid.get("dense_mixed_tail_policy") is None
+            or control_seconds is None or hybrid_seconds is None or hybrid_seconds > 1.1 * control_seconds):
+        return selected, evidence
+    evidence.update(selected=_MIXED_PULL_ARM, status=DORMANT_MIXED_PULL_STATUS, speed_status="UNVERIFIED",
+                    mixed_pull_dormant_prefix={"control": selected, "push_seconds": control_seconds,
+                                              "hybrid_seconds": hybrid_seconds,
+                                              "committed_depth": len(layers) - 1,
+                                              "policy": hybrid["dense_mixed_tail_policy"], "push_shape": shape})
+    _bind_selected_pilot(evidence, hybrid)
+    return _MIXED_PULL_ARM, evidence
+
+
 def _seconds(value):
     return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
 
@@ -828,7 +865,7 @@ def _observed_cyclic_adjacent_rank(report, domain, prefilter_policy):
     return True
 
 
-def _dense_generation_shape(report, domain):
+def _dense_generation_shape(report, domain, *, allow_pull=False):
     """Identify the installed direct Push codec, owner map and packet geometry."""
     if type(domain) is not int or domain <= 0 or _segmented_exchange(report) != "compact":
         return None
@@ -857,7 +894,7 @@ def _dense_generation_shape(report, domain):
                 or packet.get("wire_record_bytes_per_row") != packet["destination_local_rank_bytes"]
                 or packet.get("wire_state_bytes_per_row") != 0
                 or any(key not in packet for key in fields)
-                or rank.get("dense_pull_action") is not None or rank.get("dense_pull_layers", 0) != 0
+                or not allow_pull and (rank.get("dense_pull_action") is not None or rank.get("dense_pull_layers", 0) != 0)
                 or rank.get("dense_owner_adaptation_enabled") is True
                 or rank.get("dense_owner_migration_depths") or rank.get("dense_owner_migrated_at") is not None
                 or not isinstance(index, dict) or index.get("prefix_layout") not in ("flat", "grouped")):
@@ -876,6 +913,28 @@ def _dense_generation_shape(report, domain):
         for rank, count in zip(shape, generators):
             rank["product_route_generators"] = count
     return shape
+
+
+def _mixed_push_shape(report, domain, *, allow_pull=False):
+    shape = _dense_generation_shape(report, domain, allow_pull=allow_pull)
+    if not shape or shape[0]["action"] != "mixed-radix":
+        return None
+    ranks = report["segment_memory_by_rank"]
+    if any("generation_parent_format" in rank
+           or rank["packet_transport"].get("destination_rank_logical_owner") != info["owner"]
+           for rank, info in zip(ranks, shape)):
+        return None
+    return shape
+
+
+def _dense_mixed_tail_policy(ranks):
+    policy = ranks[0].get("dense_mixed_tail_policy") if ranks else None
+    if (not isinstance(policy, dict) or policy.get("exchange") not in ("local", "sparse_peers", "all_gather")
+            or type(policy.get("workspace_bytes_per_rank")) is not int
+            or not 0 <= policy["workspace_bytes_per_rank"] <= MAX_DENSE_PULL_WORKSPACE_BYTES
+            or any(rank.get("dense_mixed_tail_policy") != policy for rank in ranks)):
+        return None
+    return policy
 
 
 def _dense_generation_transfers(report, sizes, complete):
@@ -1139,7 +1198,8 @@ def confirms_execution(selection, report):
         if not confirmed:
             return False
     expected = tuple(selection.get("matched_layer_sizes", ()))
-    if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"} or not expected:
+    dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
+    if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
     if domain is not None:
@@ -1173,6 +1233,20 @@ def confirms_execution(selection, report):
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
     selected = selection.get("selected")
+    if dormant_pull:
+        witness = selection["mixed_pull_dormant_prefix"]
+        ranks = report.get("segment_memory_by_rank", ())
+        policy = _dense_mixed_tail_policy(ranks)
+        installed = (policy == witness["policy"]
+                     and _mixed_push_shape(report, domain, allow_pull=True) == witness["push_shape"])
+        selection["production_mixed_tail_policy_confirmed"] = installed
+        selection["production_performance_status"] = "UNVERIFIED_DORMANT_POLICY"
+        if not installed:
+            return False
+        counts = _dense_pull_layers_by_rank(report, selected)
+        depth = ranks[0].get("dense_first_pull_depth") if counts is not None else None
+        selection["production_pull_committed"] = depth is not None and 0 <= depth < len(actual) - 1
+        return len(actual) >= len(expected)
     if selected == DENSE_GENERATION_ARM:
         comparison = selection.get("dense_generation_comparison")
         shape = selection.get("selected_dense_generation_shape")
@@ -1262,7 +1336,8 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
         and (attempt.get("admission") in EXECUTION_MEMORY_REFUSALS or attempt.get("capacity_stop"))
         for attempt in selection.get("attempts", ())
     )
-    if (preset != "balanced" or status not in {"INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "MEASURED"}
+    if (preset != "balanced" or status not in {"INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "MEASURED",
+                                              DORMANT_MIXED_PULL_STATUS}
             or orbit_compared or full_comparison or orbit_refused
             or orbit is None or world < 2 or not orbit.get("rotation_full_domain")
             or orbit["allocated_rank_domain"] < _MIN_WORK):
@@ -1586,6 +1661,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["loop_route_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
             rank_memory = report.get("segment_memory_by_rank", ())
             if rank_memory and all(isinstance(rank, dict) for rank in rank_memory):
+                if (_MIXED_PULL_ARM in candidates
+                        and candidate in (_MIXED_PULL_ARM, "ranked_dense_mixed_push", "ranked_dense_product")):
+                    mixed_shape = _mixed_push_shape(report, product_domain)
+                    if mixed_shape is not None:
+                        attempt["mixed_push_shape"] = mixed_shape
+                        attempt["dense_mixed_tail_policy"] = _dense_mixed_tail_policy(rank_memory)
                 if all(rank.get("dense_owner_adaptation_enabled") is True for rank in rank_memory):
                     attempt["dense_owner_adaptation_enabled"] = True
                 depths = _dense_owner_migration_depths(rank_memory, len(sizes) - 1)
@@ -1856,8 +1937,9 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if preset == "maxmemory" and len(candidates) > _FINAL_PILOT_COUNT and deadline - started >= 10:
         options["completed_pilots"] = {}
     if len(candidates) <= _FINAL_PILOT_COUNT or deadline - started < 10:
-        return _compare_execution(graph, candidates, preset, deadline, launch,
-                                  pilot_depth=pilot_depth, **options)
+        selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
+                                                pilot_depth=pilot_depth, **options)
+        return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
     winner, screening = _compare_execution(
@@ -2055,4 +2137,6 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                 _bind_selected_pilot(evidence, later[selected])
     evidence.update(candidates=list(candidates), screening=screening, final_round=final,
                     attempts=[*screening["attempts"], *final["attempts"]], seconds=monotonic() - started)
-    return selected, evidence
+    fresh = any(attempt["candidate"] == _MIXED_PULL_ARM for attempt in final["attempts"])
+    chosen_round = final if fresh else screening
+    return _keep_dormant_mixed_pull(preset, selected, evidence, chosen_round["attempts"])

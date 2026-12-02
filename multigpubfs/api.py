@@ -659,7 +659,7 @@ class BfsSession:
             pilot_attempted = False
 
             def record_execution(report):
-                from .execution_selection import confirms_execution
+                from .execution_selection import DORMANT_MIXED_PULL_STATUS, confirms_execution
 
                 if save_all_states:
                     execution_selection["pilot_result_contract"] = (
@@ -678,7 +678,7 @@ class BfsSession:
                     # its ranking can change when space becomes available.
                     self._execution_profiles.pop(execution_cache_key, None)
                     return
-                if confirmed:
+                if confirmed and execution_selection["status"] != DORMANT_MIXED_PULL_STATUS:
                     if len(self._execution_profiles) >= 32:
                         self._execution_profiles.pop(next(iter(self._execution_profiles)))
                     self._execution_profiles[execution_cache_key] = deepcopy(execution_selection)

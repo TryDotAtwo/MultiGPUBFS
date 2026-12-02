@@ -1495,6 +1495,76 @@ def test_xor_pull_finalist_keeps_geometry_control_in_final_round(push):
     assert evidence["final_round"]["compared_candidates"] == ["baseline", "other", pull, push]
 
 
+@pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
+                                   "slower", "full", "maxmemory"])
+def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):
+    push, pull = "ranked_dense_mixed_push", "ranked_dense_mixed_pull"
+    domain = 1 << 22
+    plans = ("current", push, "other", pull) if proof == "screening" else ("current", push, pull)
+    preset = "maxmemory" if proof == "maxmemory" else "balanced"
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+
+    def launch(candidate, _target, depth, _deadline):
+        seconds = {"current": 4.0, push: 1.0, pull: 1.2 if proof == "slower" else 1.02, "other": 2.0}[candidate]
+        report = _prefix_report(depth, seconds, [3 << 30] * 2)
+        if depth > 16:
+            report["layer_sizes"] = _layers(16) + [1 << 16] * (depth - 16)
+        report["layer_committed_seconds"] = [seconds * at / depth for at in range(depth + 1)]
+        report["external_trial"] = plans.index(candidate)
+        if proof == "full":
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if candidate not in (push, pull):
+            return report
+        ranks = []
+        for owner in range(2):
+            mapped = 1 - owner if candidate == pull and proof == "different-owner" else owner
+            packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                          wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                          tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=512,
+                          tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                          adjacent_rank_action=False, product_rank_action=True, mixed_rank_action=True,
+                          rank_prefilter_policy="off", rank_prefilter_enabled=False,
+                          destination_rank_logical_owner=mapped)
+            rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                        bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=mapped,
+                        bitmap_owner_rows=domain // 2, product_route_generators=2,
+                        admitted_batch=256 if candidate == pull and proof == "different-batch" else 512,
+                        frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet)
+            if candidate == pull and proof != "not-installed":
+                rank["dense_mixed_tail_policy"] = {"exchange": "sparse_peers", "workspace_bytes_per_rank": domain // 16}
+            ranks.append(rank)
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), plans, preset, monotonic() + (30 if proof == "screening" else 3), launch,
+        pilot_depth=36, dense_domains={push: domain, pull: domain},
+    )
+    if proof not in ("matched", "screening"):
+        assert selected != pull
+        assert "mixed_pull_dormant_prefix" not in evidence
+        return
+    assert selected == pull and evidence["status"] == "DORMANT_POLICY_UNVERIFIED"
+    assert evidence["speed_status"] == "UNVERIFIED"
+    assert evidence["selected_external_trial"] == plans.index(pull)
+    assert evidence["mixed_pull_dormant_prefix"]["committed_depth"] == (32 if proof == "screening" else 36)
+    assert evidence["balanced_reference"] == push
+    assert pull not in evidence["compared_seconds"]
+    depth = evidence["matched_depth"]
+    production = launch(pull, None, depth + 1, None)
+    for rank in production["segment_memory_by_rank"]:
+        rank.update(dense_pull_layers=1, dense_pull_action="mixed-radix", dense_first_pull_depth=depth + 1)
+    assert confirms_execution(evidence, production)
+    assert evidence["production_mixed_tail_policy_confirmed"]
+    assert not evidence["production_pull_committed"]
+    for rank in production["segment_memory_by_rank"]:
+        rank["dense_first_pull_depth"] -= 1
+    assert confirms_execution(evidence, production)
+    assert evidence["production_pull_committed"]
+    assert evidence["production_performance_status"] == "UNVERIFIED_DORMANT_POLICY"
+    production["segment_memory_by_rank"][1].pop("dense_mixed_tail_policy")
+    assert not confirms_execution(evidence, production)
+
+
 def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     plans = {"base": (1.0, 1000), "packed": (2.0, 400),
              "other": (2.0, 800), "alternate": (3.0, 900)}
