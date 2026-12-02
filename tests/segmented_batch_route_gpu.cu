@@ -27,6 +27,8 @@ extern "C" int mgbfs_segmented_compact_route_v1(uint32_t,uint32_t,BitmapDeviceDo
  const uint32_t*,const int64_t*,const uint32_t*,uint64_t,uint32_t,uint32_t,uint32_t,
  uint32_t,uint32_t,uint64_t,const uint32_t*,const uint64_t*,GenericRouteRecord*,
  uint32_t*,uint32_t*,void*,void*,size_t,void*,uint32_t,uint64_t,uint32_t);
+extern "C" decltype(mgbfs_segmented_compact_route_v1) mgbfs_segmented_compact_wide_sender_filter_v1;
+extern "C" int mgbfs_segmented_compact_wide_sender_filter_scratch_v1(uint32_t,uint32_t,size_t*);
 template<class T> static T* alloc(size_t n){T* x=nullptr;C(cudaMalloc((void**)&x,std::max<size_t>(n,1)*sizeof(T)));return x;}
 template<class T> static void upload(T* p,const std::vector<T>& h){if(!h.empty())C(cudaMemcpy(p,h.data(),h.size()*sizeof(T),cudaMemcpyHostToDevice));}
 using Bytes=std::array<unsigned char,sizeof(GenericRouteRecord)>;
@@ -126,7 +128,60 @@ static void retry(bool bitmap,uint32_t width,uint32_t world,uint32_t shards,int 
  }
  CHECK(retries>0);for(auto& q:received)std::sort(q.begin(),q.end());CHECK(received==reference.queues);
 }
-int main(){int devices=0;C(cudaGetDeviceCount(&devices));CHECK(devices>=2);
+static void wide_sender_filter_collision() {
+ constexpr uint32_t elements = 2, generators = 2, parent_count = 2;
+ constexpr uint32_t world = 2, shards = 1, rows = parent_count * generators;
+ const std::vector<int64_t> parents{-300, 70000, 70000, -300};
+ const std::vector<uint32_t> permutations{1, 0, 1, 0};
+ auto* device_parents = alloc<int64_t>(parents.size());
+ auto* device_permutations = alloc<uint32_t>(permutations.size());
+ auto* records = alloc<GenericRouteRecord>(rows);
+ auto* payload = alloc<int64_t>(rows * elements);
+ auto* counts = alloc<uint32_t>(world * shards);
+ auto* status = alloc<uint32_t>(2);
+ upload(device_parents, parents);
+ upload(device_permutations, permutations);
+ C(cudaMemset(status, 0, 2 * sizeof(*status)));
+ C(cudaMemset(payload, 0, rows * elements * sizeof(*payload)));
+ size_t bytes = 0;
+ C(static_cast<cudaError_t>(mgbfs_segmented_compact_wide_sender_filter_scratch_v1(rows, world * shards, &bytes)));
+ auto* scratch = alloc<uint8_t>(bytes);
+ // At zero hash bits owner 0 receives all four candidates from rank 1.
+ // Either distinct state can win the one cache slot. Its one repeat must be
+ // dropped and both copies of the other full state must pass through.
+ C(static_cast<cudaError_t>(mgbfs_segmented_compact_wide_sender_filter_v1(
+  0, 0, {}, 8, 0, elements, elements, 1, generators, device_parents, parent_count,
+  parent_count, device_permutations, nullptr, nullptr, 0, 0, world, 1, shards, rows, 0,
+  nullptr, nullptr, records, counts, status, payload, scratch, bytes, nullptr, 0, 0, rows)));
+ std::array<uint32_t, 2> counts_out{}, status_out{};
+ std::array<int64_t, rows * elements> states{};
+ C(cudaMemcpy(counts_out.data(), counts, sizeof(counts_out), cudaMemcpyDeviceToHost));
+ C(cudaMemcpy(status_out.data(), status, sizeof(status_out), cudaMemcpyDeviceToHost));
+ C(cudaMemcpy(states.data(), payload, sizeof(states), cudaMemcpyDeviceToHost));
+ CHECK(counts_out[0] == rows - 1 && counts_out[1] == 0);
+ CHECK(status_out[0] == 0 && status_out[1] == 1);
+ uint32_t first = 0, second = 0;
+ for (uint32_t i = 0; i < counts_out[0]; ++i) {
+  const int64_t x = states[i], y = states[counts_out[0] + i];
+  if (x == 70000 && y == -300) ++first;
+  if (x == -300 && y == 70000) ++second;
+ }
+ CHECK(first && second && first + second == counts_out[0]);
+ CHECK(states[(rows - 1) * elements] == 0 && states[rows * elements - 1] == 0);
+ C(cudaFree(scratch)); C(cudaFree(status)); C(cudaFree(counts)); C(cudaFree(payload));
+ C(cudaFree(records)); C(cudaFree(device_permutations)); C(cudaFree(device_parents));
+}
+
+int main(int argc, char** argv){int devices=0;const auto discovered=cudaGetDeviceCount(&devices);
+ if(argc==2&&std::strcmp(argv[1],"--wide-collision-only")==0){
+  if(discovered==cudaErrorNoDevice)return 77;
+  C(discovered);
+  if(!devices)return 77;
+  wide_sender_filter_collision();
+  puts("WIDE_SENDER_FILTER_COLLISION_PASS");return 0;
+ }
+ C(discovered);
+ CHECK(devices>=2);
  for(int device=0;device<2;device++){C(cudaSetDevice(device));for(bool bitmap:{false,true})for(uint32_t width:{1u,8u})for(uint32_t world:{1u,2u,8u})for(uint32_t shards:{1u,4u})for(uint32_t count:{0u,1u,31u,32u,33u,513u})for(uint32_t capacity:{1u,4096u}){
   Result a=call(bitmap,0,width,world,shards,capacity,count),b=call(bitmap,1,width,world,shards,capacity,count),c=call(bitmap,2,width,world,shards,capacity,count),d=call(bitmap,3,width,world,shards,capacity,count);
   CHECK(a.counts==b.counts&&a.counts==c.counts&&a.counts==d.counts);uint64_t total=0;for(auto n:a.counts)total+=n;CHECK(total==uint64_t(count)*4);

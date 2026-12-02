@@ -418,6 +418,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  host_memory=admit(graph,output=output) if not (external or _prepare_execution_env) else None
  native,native_env=native_selection or native_runtime(executable,devices=devices)
  if _native_env is not None:native_env=dict(_native_env)
+ wide_filter_option=native_env.get('MGBFS_SEGMENT_WIDE_SENDER_FILTER','0')
+ if wide_filter_option not in ('0','1'):raise ValueError('SEGMENT_WIDE_SENDER_FILTER_OPTION')
+ wide_sender_filter=wide_filter_option=='1'
+ if wide_sender_filter and (memory_backend!='segmented24' or _path_targets is not None
+                            or _PACKET_ADDR not in native_env or graph.action['kind']!='permutation'):
+  raise ValueError('SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL')
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
@@ -518,6 +524,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raise RuntimeError('SEGMENTED_RESIDENT_ALPHABET8_NATIVE_UNAVAILABLE')
   if 'MGBFS_SEGMENT_PACKET_CONTROL_ADDR' in native_env and capabilities.get('segmented_packet_transport_v1') is not True:
    raise RuntimeError('SEGMENT_PACKET_CUDA_ABI_UNAVAILABLE: rebuild the native executable and CUDA library')
+  if wide_sender_filter and capabilities.get('segmented_wide_sender_filter_v1') is not True:
+   raise RuntimeError('SEGMENT_WIDE_SENDER_FILTER_ABI_UNAVAILABLE')
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
@@ -641,6 +649,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  def finish(report):
   _check_memory_backend_receipt(report,memory_backend)
   ranks=report.get('segment_memory_by_rank')
+  if wide_sender_filter and (not isinstance(ranks,list) or not ranks or any(
+   not isinstance(rank,dict) or not isinstance(rank.get('packet_transport'),dict)
+   or rank['packet_transport'].get('wide_sender_filter_enabled') is not True for rank in ranks
+  )):
+   raise RuntimeError('SEGMENT_WIDE_SENDER_FILTER_RECEIPT_MISMATCH')
   if cold_history and (not isinstance(ranks,list) or not ranks
       or any(not isinstance(rank,dict) or not isinstance(rank.get('exact_cold_history'),dict)
              for rank in ranks)):

@@ -898,6 +898,18 @@ pub fn packet_transport_abi_ready() -> bool {
     false
 }
 
+pub fn segmented_wide_sender_filter_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        packet_transport_abi_ready()
+            && crate::segmented_distributed_native::wide_sender_filter_abi_ready()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub fn segmented_nearest_abi_ready() -> bool {
     batch_abi_ready()
