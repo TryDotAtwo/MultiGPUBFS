@@ -759,10 +759,10 @@ def _dense_direct_owner_codec(report, domain, *, active):
                 or (rank.get("dense_owner_adaptation_enabled") is True) != active):
             return None
         owner_map = rank.get("dense_owner_map")
-        if owner_map is None:
-            if owner != physical:
-                return None
-        elif not isinstance(owner_map, list) or len(owner_map) != world or owner_map[owner] != physical:
+        if owner_map is None and rank.get("dense_owner_migrated_at") is not None:
+            return None
+        if owner_map is not None and (not isinstance(owner_map, list) or len(owner_map) != world
+                                      or owner_map[owner] != physical):
             return None
         owners.append(owner)
         maps.append(owner_map)
@@ -771,8 +771,9 @@ def _dense_direct_owner_codec(report, domain, *, active):
     if not routed or sorted(owners) != list(range(world)):
         return None
     mapping = sorted(range(world), key=owners.__getitem__)
-    identity = list(range(world))
-    if any((identity if owner_map is None else owner_map) != mapping for owner_map in maps):
+    # The start owner is placed on physical rank zero. A static run can omit
+    # the map even when this permutes the initial logical owner assignment.
+    if any(owner_map is not None and owner_map != mapping for owner_map in maps):
         return None
     return signatures
 

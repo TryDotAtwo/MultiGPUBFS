@@ -76,7 +76,7 @@ jobs:
       - name: Check committed pilot work and exact plan selection
         run: |
           python3 -m pip install pytest
-          python3 -m pytest -q tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py -k "loop_filter or dense_pull or hash_hybrid or reused_for_the_same_definition"
+          python3 -m pytest -q tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py -k "loop_filter or dense_pull or hash_hybrid or reused_for_the_same_definition or direct_owner_adaptation"
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
         env:

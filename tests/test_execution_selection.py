@@ -1669,7 +1669,7 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
         migrated = adaptive and migrate
         ranks = []
         for physical in range(2):
-            owner = 1 - physical if migrated else physical
+            owner = physical if migrated else 1 - physical
             packet = dict(protocol="nccl_compact_credit_v2", destination_rank_logical_owner=owner,
                           destination_local_rank_bytes=4, wire_record_bytes_per_row=4,
                           wire_state_bytes_per_row=0, product_rank_action=True, mixed_rank_action=True,
@@ -1680,7 +1680,7 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
                         dense_owner_adaptation_enabled=adaptive)
             if migrated:
                 rank.update(dense_owner_migration_depths=[4], dense_owner_migrated_at=4,
-                            dense_owner_map=[1, 0])
+                            dense_owner_map=[0, 1])
             ranks.append(rank)
         return dict(_prefix_report(depth, 1.0 if adaptive else 2.0), world=2,
                     rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
@@ -1695,7 +1695,7 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
     assert evidence["dense_direct_owner_comparison"]["depths"] == [4]
     production = launch(chosen, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
-    production["segment_memory_by_rank"][0]["packet_transport"]["destination_rank_logical_owner"] = 0
+    production["segment_memory_by_rank"][0]["packet_transport"]["destination_rank_logical_owner"] = 1
     assert not confirms_execution(evidence, production)
     assert evidence["production_direct_rank_confirmed"] is False
     selected, no_migration = choose(lambda *args: launch(*args, migrate=False))

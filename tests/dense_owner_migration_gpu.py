@@ -139,7 +139,7 @@ def main():
         run_capacity_refusal(args.output, args.executable)
         return
     if args.direct:
-        root = [0, 0, 1, 0, 0, 1]
+        root = [0, 1, 0, 0, 0, 1]
         moves = [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]]
         expected_states, depth = 9, 2
     elif args.active_index:
