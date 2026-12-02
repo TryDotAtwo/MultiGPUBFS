@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 
+pub(super) const MIXED_RANK_INTERVAL_LAYOUT: u32 = 1 << 29;
 pub(super) const RANK_INTERVAL_LAYOUT: u32 = 1 << 30;
 
 pub(super) fn owner_swap_depths() -> Vec<u64> {
@@ -204,6 +205,15 @@ pub(super) fn interval_owner_id(state: &[i64], suffix: u32, world: u32, total: u
         .copied()
         .collect();
     let rank = domain.rank(&ordered).map_err(str::to_owned)?;
+    balanced_interval_owner_id(rank, world, total)
+}
+
+/// Preserve the compact packet convention `local * world + owner` while
+/// assigning contiguous ordinal ranges to logical owners.
+pub(super) fn balanced_interval_owner_id(rank: u64, world: u32, total: u64) -> Result<u64> {
+    if world == 0 || rank >= total {
+        return Err("BITMAP_OWNER_INTERVAL_RANK_RANGE".into());
+    }
     let world = u64::from(world);
     let rows = total / world;
     let extra = total % world;

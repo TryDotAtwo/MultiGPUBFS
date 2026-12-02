@@ -1,7 +1,8 @@
 #pragma once
 #include <stdint.h>
 
-// Internal layout tag reserved above the maximum ordinary owner page.
+// Internal layout tags reserved above the maximum ordinary owner page.
+constexpr uint32_t mgbfs_bitmap_mixed_rank_interval = 1u << 29;
 constexpr uint32_t mgbfs_bitmap_rank_interval = 1u << 30;
 constexpr uint32_t mgbfs_bitmap_suffix_mask = 31;
 
@@ -17,8 +18,9 @@ __device__ __forceinline__ uint64_t mgbfs_interval_owner_begin(uint32_t owner,
 
 __device__ __forceinline__ uint64_t mgbfs_interval_owner_id(uint64_t rank,
                                                            uint32_t world, uint64_t total) {
+    if (world == 1) return rank;
     if (world == 2) {
-        const uint64_t half = (total + 1) / 2;
+        const uint64_t half = total / 2 + total % 2;
         const uint32_t owner = rank >= half;
         return (rank - half * owner) * 2 + owner;
     }

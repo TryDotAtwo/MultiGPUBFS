@@ -549,15 +549,18 @@ static_assert(sizeof(DenseProductRankArgs) == 104);
 
 namespace {
 
-template<bool MixedRadix>
+template<bool MixedRadix, bool Interval = false>
 __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32_t* keys,
                                            uint32_t* origins, uint64_t* identities) {
     const auto args = product.base;
+    const uint64_t owner_begin = Interval
+        ? mgbfs_interval_owner_begin(args.owner, args.world, args.domain) : args.owner;
+    const uint32_t owner_stride = Interval ? 1 : args.world;
     for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
          parent += blockDim.x * gridDim.x) {
         const uint64_t local = args.parent_locals[parent];
         const bool valid_parent = local < args.owner_rows;
-        const uint64_t rank = valid_parent ? local * args.world + args.owner : 0;
+        const uint64_t rank = valid_parent ? owner_begin + local * owner_stride : 0;
         for (uint32_t gen = 0; gen < product.generators; ++gen) {
             const uint32_t index = gen * args.parents + parent;
             uint64_t id = rank;
@@ -566,9 +569,14 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
             } else {
                 id ^= product.program[gen];
             }
+            const bool valid_rank = id < args.domain;
+            if constexpr (Interval) {
+                // Rebase the coordinate rank to the existing owner-local wire ID.
+                if (valid_rank) id = mgbfs_interval_owner_id(id, args.world, args.domain);
+            }
             const uint32_t owner = uint32_t(id % args.world);
             const uint32_t target = args.owner_map ? args.owner_map[owner] : owner;
-            const bool valid = valid_parent && id < args.domain && target < args.world;
+            const bool valid = valid_parent && valid_rank && target < args.world;
             if (!valid) atomicOr(args.error, 8u);
             const uint32_t shard = uint32_t((uint64_t(uint32_t(mix64(id))) * args.shards) >> 32);
             keys[index] = valid ? target * args.shards + shard : 0;
@@ -585,6 +593,7 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
     if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
         (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval &&
+         args.rank_layout != mgbfs_bitmap_mixed_rank_interval &&
          args.rank_layout != mgbfs_bitmap_relative_order) ||
         !args.counts || !args.error)
         return int(cudaErrorInvalidValue);
@@ -673,12 +682,21 @@ template<bool Mixed>
 int route_dense_product(
     const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
     uint32_t max_output_rows, void* stream, DenseRoutePrefilter prefilter = {}) {
-    if (!input || !input->program || !input->base.domain || input->base.rank_layout ||
+    if (!input || !input->program || !input->base.domain ||
         (!Mixed && (input->base.domain & (input->base.domain - 1))))
         return int(cudaErrorInvalidValue);
+    const bool interval = input->base.rank_layout == mgbfs_bitmap_mixed_rank_interval;
+    if (input->base.rank_layout && (!Mixed || !interval)) return int(cudaErrorInvalidValue);
     return launch_dense_rank_route(input->base, input->generators, scratch, scratch_bytes,
         max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            if constexpr (Mixed) {
+                if (interval) {
+                    dense_prepare_product_ranks<true, true><<<blocks, 256, 0, route_stream>>>(
+                        *input, keys, origins, ids);
+                    return;
+                }
+            }
             dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(*input, keys, origins, ids);
         }, prefilter);
 }
@@ -708,6 +726,8 @@ extern "C" int mgbfs_segmented_compact_mixed_rank_v1(
     uint32_t max_output_rows, void* stream) {
     return route_dense_product<true>(input, scratch, scratch_bytes, max_output_rows, stream);
 }
+
+extern "C" int mgbfs_dense_bitmap_mixed_rank_interval_abi_v1() { return 1; }
 
 extern "C" int mgbfs_segmented_dense_prefilter_scratch_v1(uint32_t children, uint32_t buckets,
                                                         size_t* bytes) {

@@ -418,6 +418,55 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
     assert choose()[0] == control
 
 
+def test_mixed_interval_requires_a_matching_cyclic_control_and_installed_layout():
+    from multigpubfs.memory_admission import DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL
+
+    domain = (1 << 20) + 1
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+    control, interval = DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM
+    installed = True
+    match_geometry = True
+
+    def launch(candidate, _target, depth, _deadline):
+        changed = candidate == interval
+        report = _prefix_report(depth, 1.0 if changed else 2.0)
+        ranks = []
+        for physical in range(2):
+            owner = 1 - physical if changed else physical
+            packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                          wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                          destination_rank_logical_owner=owner, tx_exchange_slots=3, rx_exchange_slots=3,
+                          producer_slots=2, producer_rows=512 if match_geometry or not changed else 256,
+                          tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                          adjacent_rank_action=False, product_rank_action=True, mixed_rank_action=True,
+                          rank_prefilter_policy="off", rank_prefilter_enabled=False)
+            ranks.append(dict(
+                exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
+                bitmap_owner_layout="mixed-rank-interval" if changed and installed else "cyclic",
+                bitmap_owner_rows=(domain + 1 - owner) // 2, admitted_batch=512,
+                frontier_tile_index={"prefix_layout": "flat"}, product_route_generators=16, packet_transport=packet,
+            ))
+        return dict(report, world=2, rank_plans=[plan] * 2, segment_memory_by_rank=ranks)
+
+    def choose():
+        return choose_execution(
+            _binary_graph(), (control, interval), "balanced", monotonic() + 3, launch, pilot_depth=16,
+            dense_domains={control: domain, interval: domain},
+        )
+
+    selected, evidence = choose()
+    assert selected == interval
+    assert isinstance(evidence["dense_mixed_interval_comparison"], dict)
+    assert confirms_execution(evidence, launch(interval, None, 16, None))
+    match_geometry = False
+    assert choose()[0] == control
+    match_geometry = True
+    installed = False
+    assert choose()[0] == control
+    assert not confirms_execution(evidence, launch(interval, None, 16, None))
+
+
 @pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
 def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
     alternative = f"segmented_exchange_{transport}"

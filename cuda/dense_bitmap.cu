@@ -324,7 +324,9 @@ __global__ void materialize_locals(const uint64_t* bits, uint64_t owner_len,
 }
 
 __device__ uint64_t restore_rank(uint64_t local, uint32_t world, uint32_t owner,
-                                  uint32_t page, uint64_t boundary) {
+                                  uint32_t page, uint64_t boundary, uint64_t total) {
+    if (page == mgbfs_bitmap_mixed_rank_interval)
+        return mgbfs_interval_owner_begin(owner, world, total) + local;
     const uint64_t mapped = local * world + owner;
     if (!page || mapped >= boundary) return mapped;
     const uint64_t stripe = local / page;
@@ -506,7 +508,7 @@ __global__ void materialize(const uint64_t* bits, uint64_t owner_len, const uint
             } else if (page == mgbfs_bitmap_relative_order) {
                 valid = unrank_relative_order(domain, local, owner, output);
             } else {
-                valid = unrank(domain, restore_rank(local, world, owner, page, boundary), output);
+                valid = unrank(domain, restore_rank(local, world, owner, page, boundary, domain.total), output);
             }
         }
         if (!valid) {
@@ -618,6 +620,9 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
         if (world != 2 || boundary || domain.elements < 2 || domain.elements > 16 ||
             domain.elements != domain.distinct ||
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
+    } else if (page == mgbfs_bitmap_mixed_rank_interval) {
+        if (boundary || Colored || (domain.distinct & bitmap_xor_span_flag))
+            return int(cudaErrorInvalidValue);
     } else if (mgbfs_bitmap_has_rank_interval(page)) {
         if (boundary || domain.elements < 2 || domain.elements > 16 ||
             !domain.distinct || domain.distinct > domain.elements ||

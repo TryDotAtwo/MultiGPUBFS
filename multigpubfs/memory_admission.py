@@ -20,6 +20,8 @@ BITMAP_OWNER_LAYOUT_ENV = (
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
+BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
+MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
 DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
@@ -371,6 +373,8 @@ DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
 DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
 DENSE_COLOR_ARM = "ranked_dense_colors"
 DENSE_COLOR_CONTROL = "ranked_dense_colors_control"
+DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
+DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
 
 
 def _local_rank_options_compatible(capabilities, env, save_all_states):
@@ -667,6 +671,32 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
     return colors, arena, floor
 
 
+def _dense_mixed_interval_arms(graph, product, capabilities, env, world):
+    if (product is None or not 2 <= world <= min(128, product.domain)
+            or capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True
+            or _native_xor_orbit(graph, capabilities) is not None
+            or explicit_frontier_environment(env)
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return {}
+    from .owner_layout_evidence import mixed_rank_prefers_interval
+    from .permutation_coordinates import PermutationCoordinates
+
+    coordinates = PermutationCoordinates.compile(graph)
+    if coordinates.domain != product.domain or not mixed_rank_prefers_interval(coordinates, graph, world):
+        return {}
+    memory = product.memory
+    # Pin both arms to one shard. Changing owner IDs also changes the shard
+    # hash, which would mix two effects in a comparison with multiple shards.
+    options = dict(memory.launch_options, shards=1)
+    workers = replace(memory.workers, adjacent_rank="0", xor_pull="0")
+    control = replace(memory, launch_options=options, workers=workers)
+    interval = replace(control, workers=replace(workers, dense_mixed_interval="1"))
+    return {
+        DENSE_MIXED_INTERVAL_CONTROL: RankedDenseArm(control, product.domain),
+        DENSE_MIXED_INTERVAL_ARM: RankedDenseArm(interval, product.domain),
+    }
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.workers.dense_color_bits == "2":
@@ -697,6 +727,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             graph, materialized, domain, arms.get(LOCAL_DIRECT_RANK_ARM), capabilities, env, world,
         ))
     if compact_allowed and not save_all_states:
+        arms.update(_dense_mixed_interval_arms(graph, product, capabilities, env, world))
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
         if (world > 1 and product is not None and product.domain >= world
@@ -820,6 +851,7 @@ class WorkerPlan:
 
     direct_rank: Literal["0", "1"] | None = None
     local_direct_rank: Literal["1"] | None = None
+    dense_mixed_interval: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -840,6 +872,7 @@ class WorkerPlan:
         for setting, value in (
             ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
             (LOCAL_DIRECT_RANK_ENV, self.local_direct_rank),
+            (MIXED_INTERVAL_ENV, self.dense_mixed_interval),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),

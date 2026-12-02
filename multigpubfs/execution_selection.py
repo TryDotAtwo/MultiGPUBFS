@@ -15,6 +15,8 @@ from .memory_admission import (
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
+    DENSE_MIXED_INTERVAL_ARM,
+    DENSE_MIXED_INTERVAL_CONTROL,
     LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
@@ -41,6 +43,7 @@ _RANK_PREFILTER_CONTROLS = {
 }
 _MATCHED_CONTROLS = (
     (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL),
+    (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL),
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
@@ -479,6 +482,19 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         evidence["dense_direct_owner_comparison"] = comparison
         if isinstance(comparison, str):
             comparable.remove(direct_owner)
+    interval = next((row for row in comparable if row["candidate"] == DENSE_MIXED_INTERVAL_ARM), None)
+    if interval is not None:
+        control = next((row for row in comparable if row["candidate"] == DENSE_MIXED_INTERVAL_CONTROL), None)
+        if (not _matched_rank_geometry(interval, control)
+                or interval.get("admitted_batches") is None
+                or interval["admitted_batches"] != control.get("admitted_batches")
+                or _mixed_interval_work_shape(interval) != _mixed_interval_work_shape(control)):
+            evidence["dense_mixed_interval_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+            comparable.remove(interval)
+        else:
+            evidence["dense_mixed_interval_comparison"] = {
+                "timing_basis": timing, "interval_seconds": interval[timing], "cyclic_seconds": control[timing],
+            }
     adaptive = next((row for row in comparable if row["candidate"] == "ranked_dense_adaptive"), None)
     if adaptive is not None:
         control = next((row for row in comparable
@@ -639,7 +655,7 @@ def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
-                  "dense_color_layout"):
+                  "dense_color_layout", "dense_mixed_interval_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -887,7 +903,7 @@ def _observed_cyclic_adjacent_rank(report, domain, prefilter_policy):
     return True
 
 
-def _dense_generation_shape(report, domain, *, allow_pull=False):
+def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False):
     """Identify the installed direct Push codec, owner map and packet geometry."""
     if type(domain) is not int or domain <= 0 or _segmented_exchange(report) != "compact":
         return None
@@ -899,6 +915,7 @@ def _dense_generation_shape(report, domain, *, allow_pull=False):
         packet = rank["packet_transport"]
         owner, rows = rank.get("bitmap_logical_owner"), rank.get("bitmap_owner_rows")
         layout = rank.get("bitmap_owner_layout", "cyclic")
+        mixed_interval = allow_mixed_interval and layout == "mixed-rank-interval"
         adj, product = packet.get("adjacent_rank_action"), packet.get("product_rank_action")
         mixed = packet.get("mixed_rank_action")
         index = rank.get("frontier_tile_index")
@@ -906,10 +923,12 @@ def _dense_generation_shape(report, domain, *, allow_pull=False):
                 or rank.get("bitmap_domain") != domain or rank.get("bitmap_owner_page") != 0
                 or type(owner) is not int or not 0 <= owner < world
                 or type(rows) is not int or rows < 0
-                or layout not in ("cyclic", "lex-rank-interval")
+                or not mixed_interval and layout not in ("cyclic", "lex-rank-interval")
                 or (layout == "lex-rank-interval" and rank.get("bitmap_owner_suffix") != 0)
                 or type(adj) is not bool or type(product) is not bool or adj == product
-                or type(mixed) is not bool or mixed and not product or product and layout != "cyclic"
+                or type(mixed) is not bool or mixed and not product
+                or product and not (layout == "cyclic" or mixed and mixed_interval)
+                or mixed_interval and not mixed
                 or packet.get("rank_prefilter_policy") != "off"
                 or packet.get("rank_prefilter_enabled") is not False
                 or packet.get("destination_local_rank_bytes") not in (4, 8)
@@ -937,8 +956,8 @@ def _dense_generation_shape(report, domain, *, allow_pull=False):
     return shape
 
 
-def _mixed_push_shape(report, domain, *, allow_pull=False):
-    shape = _dense_generation_shape(report, domain, allow_pull=allow_pull)
+def _mixed_push_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False):
+    shape = _dense_generation_shape(report, domain, allow_pull=allow_pull, allow_mixed_interval=allow_mixed_interval)
     if not shape or shape[0]["action"] != "mixed-radix":
         return None
     ranks = report["segment_memory_by_rank"]
@@ -947,6 +966,24 @@ def _mixed_push_shape(report, domain, *, allow_pull=False):
            for rank, info in zip(ranks, shape)):
         return None
     return shape
+
+
+def _mixed_interval_shape(report, domain, candidate):
+    layout = "mixed-rank-interval" if candidate == DENSE_MIXED_INTERVAL_ARM else "cyclic"
+    shape = _mixed_push_shape(report, domain, allow_mixed_interval=True)
+    if not shape:
+        return None
+    rows, extra = divmod(domain, len(shape))
+    if any(rank["layout"] != layout or rank["rows"] != rows + (rank["owner"] < extra) for rank in shape):
+        return None
+    return shape
+
+
+def _mixed_interval_work_shape(attempt):
+    # Reassigning the logical start owner can move the larger blocks to
+    # different ranks. Transport, action and workspace policy still match.
+    return [{key: value for key, value in rank.items() if key not in ("layout", "owner", "rows")}
+            for rank in attempt["dense_mixed_interval_shape"]]
 
 
 def _dense_color_layout(report, domain, bits):
@@ -1279,6 +1316,9 @@ def confirms_execution(selection, report):
         if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
             signature = _dense_direct_owner_codec(report, domain, active=selected == DENSE_DIRECT_OWNER_ARM)
             confirmed = signature is not None and signature == selection.get("selected_dense_direct_owner_codec")
+        elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
+            shape = _mixed_interval_shape(report, domain, selected)
+            confirmed = shape is not None and shape == selection.get("selected_dense_mixed_interval_shape")
         else:
             confirmed = _product_rank_evidence(report, domain) is not None
         selection["production_direct_rank_confirmed"] = confirmed
@@ -1504,6 +1544,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         for candidate in ("ranked_dense_product", "ranked_dense_product_prefilter",
                           "ranked_dense_xor_push", "ranked_dense_xor_pull",
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
+                          DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
@@ -1649,6 +1690,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_direct_owner_codec"] = codec
+            if candidate in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
+                shape = _mixed_interval_shape(report, product_domain, candidate)
+                if shape is None:
+                    attempt["comparison_excluded"] = "MIXED_INTERVAL_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["dense_mixed_interval_shape"] = shape
             if candidate == LOCAL_DIRECT_RANK_ARM:
                 action = _local_direct_rank_evidence(report, local_domain)
                 if action is None:
@@ -1881,6 +1928,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         candidates.remove(DENSE_GENERATION_ARM)
     if DENSE_DIRECT_OWNER_ARM in candidates and DENSE_DIRECT_OWNER_CONTROL not in candidates:
         candidates.remove(DENSE_DIRECT_OWNER_ARM)
+    if DENSE_MIXED_INTERVAL_ARM in candidates and DENSE_MIXED_INTERVAL_CONTROL not in candidates:
+        candidates.remove(DENSE_MIXED_INTERVAL_ARM)
     rotations = {key: request for key, request in rotations.items() if key in candidates}
     first_rotation = next(iter(rotations), None)
     action_variants = []
@@ -1892,6 +1941,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         ]
     structural = ["dihedral_dense", "ranked_dense", CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, DENSE_GENERATION_ARM, "ranked_dense_grouped",
+                  DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM,
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",
@@ -2170,12 +2220,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "DIRECT_RANK_PLAN_NOT_VERIFIED", "SEGMENTED_EXCHANGE_NOT_VERIFIED", "HASH_FULL_HISTORY_NOT_VERIFIED",
             "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED", "DENSE_COLOR_PLAN_NOT_VERIFIED",
             "LOOP_FREE_ROUTE_NOT_VERIFIED", "DENSE_GENERATION_PLAN_NOT_VERIFIED",
+            "MIXED_INTERVAL_PLAN_NOT_VERIFIED",
         }
     }
     if isinstance(final.get("dense_generation_comparison"), str):
         rejected_in_final.add(DENSE_GENERATION_ARM)
     if isinstance(final.get("dense_direct_owner_comparison"), str):
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
+    if isinstance(final.get("dense_mixed_interval_comparison"), str):
+        rejected_in_final.add(DENSE_MIXED_INTERVAL_ARM)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
     recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
@@ -2207,7 +2260,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             final_times = final["compared_seconds"]
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
-            fields = ("rank_geometry", "admitted_batches", "dense_generation_shape")
+            fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape")
             if len(final_times) > 1 and all(
                 key in earlier and all(earlier[key].get(field) == later[key].get(field) for field in fields)
                 for key in final_times

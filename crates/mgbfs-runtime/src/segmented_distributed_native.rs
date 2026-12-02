@@ -36,8 +36,9 @@ use crate::segmented_packet_transport::{
 };
 use cold_history::{ColdHistory, ColdHistorySpec};
 use dense::{
-    adjacent_transpositions, interval_owner_id, ordinal_permutation, relative_order_id,
-    DenseBitmap, DenseFns, RANK_INTERVAL_LAYOUT, RELATIVE_ORDER_LAYOUT,
+    adjacent_transpositions, balanced_interval_owner_id, interval_owner_id, ordinal_permutation,
+    relative_order_id, DenseBitmap, DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT,
+    RELATIVE_ORDER_LAYOUT,
 };
 use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
 use nearest::{state_hash, NearestFns, NearestState, ParentLink, PathOwnership};
@@ -2555,6 +2556,42 @@ impl SegmentedDistributedBfs {
                 }
                 Err(_) => return Err("BITMAP_OWNER_SUFFIX_INVALID".into()),
             };
+            let mixed_rank_interval = match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Ok("1") => {
+                    if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
+                        return Err("BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
+                    }
+                    if !bitmap_mode
+                        || dense_fns.is_none()
+                        || strategy_code != SegmentStrategy::Atomic.code()
+                        || !p.compact_transport
+                        || !(2..=128).contains(&p.world)
+                        || local_rank
+                        || route_provenance
+                        || save_all_states
+                        || relative_order
+                        || owner_suffix.is_some()
+                        || page_code != 0
+                        || matches!(std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref(), Ok("2"))
+                        || dense::adaptive_owner_swap()
+                        || !dense::owner_swap_depths().is_empty()
+                        || packet::generation_transfer_cap() != 0
+                        || !matches!(
+                            std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
+                            Err(std::env::VarError::NotPresent) | Ok("0")
+                        )
+                        || !matches!(
+                            std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
+                            Err(std::env::VarError::NotPresent) | Ok("0")
+                        )
+                    {
+                        return Err("BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+                    }
+                    true
+                }
+                _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
+            };
             let rank_route_requested = match std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("auto") => None,
                 Ok("0") => Some(false),
@@ -2562,7 +2599,8 @@ impl SegmentedDistributedBfs {
                 _ => return Err("BITMAP_ADJACENT_RANK_INVALID".into()),
             };
             let mut rank_packet = None;
-            if rank_route_requested != Some(false)
+            if !mixed_rank_interval
+                && rank_route_requested != Some(false)
                 && !route_provenance
                 && dense_fns.is_some()
                 && (p.compact_transport || local_rank)
@@ -2700,6 +2738,14 @@ impl SegmentedDistributedBfs {
                         } else {
                             (domain.size(), origin)
                         };
+                        let root = if mixed_rank_interval {
+                            if !mixed || storage_domain < u64::from(world) {
+                                return Err("BITMAP_MIXED_INTERVAL_REQUIRES_NONEMPTY_MIXED_OWNERS".into());
+                            }
+                            balanced_interval_owner_id(root, world, storage_domain)?
+                        } else {
+                            root
+                        };
                         let root_owner = (root % u64::from(world)) as u32;
                         let logical_owner = if rank == 0 {
                             root_owner
@@ -2712,7 +2758,11 @@ impl SegmentedDistributedBfs {
                             config.enable_product_ranks(storage_domain, world, logical_owner, mixed)
                         }) {
                             rank_packet = Some(config);
-                            if !local_rank && mixed && storage_domain % u64::from(world) == 0 {
+                            if !local_rank
+                                && mixed
+                                && !mixed_rank_interval
+                                && storage_domain % u64::from(world) == 0
+                            {
                                 dense_pull = dense::DensePullPlan::load_mixed(
                                     &mut program,
                                     world,
@@ -2731,6 +2781,9 @@ impl SegmentedDistributedBfs {
                         }
                     }
                 }
+            }
+            if mixed_rank_interval && !mixed_rank_action {
+                return Err("BITMAP_MIXED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
             }
             if product_requested == Some(true) && product_program.is_none() {
                 return Err(
@@ -2867,6 +2920,7 @@ impl SegmentedDistributedBfs {
             // quota and lookup tile affect only the owner after exact exchange.
             descriptor["exact_cold_history"] = serde_json::json!(cold.is_some());
             descriptor["packet_mixed_rank_action"] = serde_json::json!(mixed_rank_action);
+            descriptor["bitmap_mixed_rank_interval"] = serde_json::json!(mixed_rank_interval);
             Ok((
                 p,
                 strategy_advertisement,
@@ -2892,6 +2946,7 @@ impl SegmentedDistributedBfs {
                 cold,
                 generation_parent_format,
                 color_fns,
+                mixed_rank_interval,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -2921,6 +2976,7 @@ impl SegmentedDistributedBfs {
             cold,
             generation_parent_format,
             color_fns,
+            mixed_rank_interval,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3229,6 +3285,8 @@ impl SegmentedDistributedBfs {
                     };
                     if relative_order {
                         relative_order_id(ordinal, &g.start)?
+                    } else if mixed_rank_interval {
+                        balanced_interval_owner_id(ordinal, p.world, domain.size())?
                     } else {
                         page_map
                             .ok_or("BITMAP_PAGE_MAP_MISSING")?
@@ -3642,7 +3700,9 @@ impl SegmentedDistributedBfs {
                     bits: bit_storage,
                     owner: logical,
                     owner_len,
-                    owner_page: if let Some(suffix) = owner_suffix {
+                    owner_page: if mixed_rank_interval {
+                        MIXED_RANK_INTERVAL_LAYOUT
+                    } else if let Some(suffix) = owner_suffix {
                         RANK_INTERVAL_LAYOUT | suffix
                     } else if relative_order {
                         RELATIVE_ORDER_LAYOUT
@@ -4904,7 +4964,10 @@ impl SegmentedDistributedBfs {
             &self.host_owner_map,
         );
         if let Some(bitmap) = &self.bitmap {
-            if bitmap.owner_page == RELATIVE_ORDER_LAYOUT {
+            if bitmap.owner_page == MIXED_RANK_INTERVAL_LAYOUT {
+                out["bitmap_owner_layout"] = "mixed-rank-interval".into();
+                out["bitmap_owner_page"] = 0.into();
+            } else if bitmap.owner_page == RELATIVE_ORDER_LAYOUT {
                 out["bitmap_owner_layout"] = "relative-order-high-pair".into();
                 out["bitmap_owner_page"] = 0.into();
             } else if bitmap.owner_page & !31 == RANK_INTERVAL_LAYOUT {

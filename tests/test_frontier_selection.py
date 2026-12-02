@@ -1107,3 +1107,99 @@ def test_grouped_dense_prefix_uses_live_budget_and_native_capability():
     assert automatic_dense(
         graph, capabilities, {"MGBFS_BITMAP_DENSE_PREFIX": "flat"}, {}, lambda: [],
     ) == (None, None)
+
+
+def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage():
+    from multigpubfs.memory_admission import (
+        BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
+    )
+    from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    start = [1, 0] + [1, 0, 0] * 3
+    identity = list(range(len(start)))
+    high = identity.copy()
+    high[0], high[1] = high[1], high[0]
+    coupled = identity.copy()
+    moves = [high]
+    for base in (2, 5, 8):
+        for offset in (1, 2):
+            move = identity.copy()
+            move[base:base + 3] = [base + (phase + offset) % 3 for phase in range(3)]
+            moves.append(move)
+        coupled[base], coupled[base + 1] = coupled[base + 1], coupled[base]
+    graph = GraphDefinition.permutation([*moves, coupled], start)
+    coordinates = PermutationCoordinates.compile(graph)
+    assert coordinates.domain == 54
+
+    # Independent cut counts use original state transitions, not rank step.
+    cyclic = interval = 0
+    for rank in range(coordinates.domain):
+        state = coordinates.decode(rank)
+        for label in range(graph.generator_count):
+            child = coordinates.encode(graph.successor(state, label))
+            cyclic += (rank % 2) != (child % 2)
+            interval += (rank // 27) != (child // 27)
+    assert (cyclic, interval) == (298, 54)
+    assert mixed_rank_prefers_interval(coordinates, graph, 2)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        BITMAP_MIXED_INTERVAL_ABI,
+    ), True)
+    memory, geometry = automatic_dense(
+        graph, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 2, compact_allowed=True,
+    )
+    for supported, archive in ((True, False), (False, False), (True, True)):
+        arms = ranked_dense_arms(
+            graph, memory, geometry[0], {**capabilities, BITMAP_MIXED_INTERVAL_ABI: supported}, {},
+            world=2, compact_allowed=True, save_all_states=archive,
+        )
+        if not supported or archive:
+            assert DENSE_MIXED_INTERVAL_ARM not in arms
+            continue
+        control = arms[DENSE_MIXED_INTERVAL_CONTROL]
+        candidate = arms[DENSE_MIXED_INTERVAL_ARM]
+        control_args, control_env = control.memory.compile_launch({})
+        interval_args, interval_env = candidate.memory.compile_launch({})
+        assert control.domain == candidate.domain == 54
+        assert control_args == interval_args and control_args["shards"] == 1
+        assert interval_env == {**control_env, MIXED_INTERVAL_ENV: "1"}
+
+    triangle = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [1, 0, 0])
+    assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
+
+
+def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch):
+    from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    width = 56
+    start = list(range(width))
+    start[1] = start[0]
+    moves = []
+    for base in range(0, width, 4):
+        for left in range(base, base + 3):
+            move = list(range(width))
+            move[left], move[left + 1] = move[left + 1], move[left]
+            moves.append(move)
+
+    graph = GraphDefinition.permutation(moves, start)
+    coordinates = PermutationCoordinates.compile(graph)
+    assert 1 << 63 < coordinates.domain == 12 * 24**13 < 1 << 64
+    step = PermutationCoordinates.step
+    calls = []
+
+    def record(self, rank, generator):
+        calls.append((rank, generator))
+        return step(self, rank, generator)
+
+    monkeypatch.setattr(PermutationCoordinates, "step", record)
+    preferred = mixed_rank_prefers_interval(coordinates, graph, 2)
+    first = calls.copy()
+    calls.clear()
+    assert mixed_rank_prefers_interval(coordinates, graph, 2) == preferred
+    assert calls == first
+    parents = {rank for rank, _ in calls}
+    assert len(parents) >= 32
+    assert len(calls) == len(parents) * graph.generator_count <= 4096

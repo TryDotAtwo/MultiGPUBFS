@@ -15,6 +15,8 @@ from .permutation_coordinates import multiset_domain, position_components
 
 _MAX_GENERATORS = 256
 _MAX_CANDIDATES = 65_536
+_MIXED_INTERVAL_EDGE_LIMIT = 4_096
+_MIXED_INTERVAL_MIN_SAMPLED_PARENTS = 32
 _PREFIX_LAYERS = 8
 _DEFAULT_SECONDS = 0.25
 _PROJECTED_CANDIDATE_BYTES = 16
@@ -72,6 +74,55 @@ def _rank_component(start, positions, alphabet, *, ordinal):
     return positions, multiplicities, multiset_domain(multiplicities)
 
 
+def _balanced_interval_owner(rank, domain, world):
+    rows, larger = divmod(domain, world)
+    boundary = larger * (rows + 1)
+    if rank < boundary:
+        return rank // (rows + 1)
+    return larger + (rank - boundary) // rows
+
+
+def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int) -> bool:
+    """Qualify interval ownership for a matched pilot over cyclic ownership.
+
+    Compare raw cross-rank edges on the same uniformly chosen ranks in the
+    allocatable product domain. This is neither a BFS layer forecast nor
+    evidence of runtime speed, bytes after deduplication, or load balance.
+    """
+    domain = coordinates.domain
+    generators = graph.generator_count
+    if type(world) is not int or not 2 <= world <= 128 or domain <= world or not generators:
+        return False
+    parent_count = min(domain, _MIXED_INTERVAL_EDGE_LIMIT // generators)
+    if parent_count == domain:
+        parents = range(domain)
+    elif parent_count >= _MIXED_INTERVAL_MIN_SAMPLED_PARENTS:
+        # Floyd sampling keeps draws uniform and distinct, including when
+        # the domain is too large for len(range(domain)) on this host.
+        rng = Random(0x6C76_5D0A_B73B_89B4)
+        selected = set()
+        for upper in range(domain - parent_count, domain):
+            rank = rng.randrange(upper + 1)
+            selected.add(upper if rank in selected else rank)
+        parents = sorted(selected)
+    else:
+        return False
+
+    cyclic_cut = interval_cut = 0
+    # Moving the start owner to physical rank zero only renames owners.
+    for parent in parents:
+        cyclic_source = parent % world
+        interval_source = _balanced_interval_owner(parent, domain, world)
+        for generator in range(generators):
+            child = coordinates.step(parent, generator)
+            cyclic_cut += child % world != cyclic_source
+            interval_cut += _balanced_interval_owner(child, domain, world) != interval_source
+
+    # Require both a 25% relative improvement and 6.25 percentage points.
+    saving = cyclic_cut - interval_cut
+    return 4 * saving >= cyclic_cut and 16 * saving >= parent_count * generators
+
+
 @dataclass(frozen=True)
 class _Layout:
     name: str
@@ -97,11 +148,7 @@ class _Layout:
             rank = rank * radix + digit
         if self.name == "cyclic":
             return rank % self.world
-        rows, larger = divmod(self.domain, self.world)
-        boundary = larger * (rows + 1)
-        if rank < boundary:
-            return rank // (rows + 1)
-        return larger + (rank - boundary) // rows
+        return _balanced_interval_owner(rank, self.domain, self.world)
 
     def _physical(self, logical):
         if logical == self.seed_owner:
