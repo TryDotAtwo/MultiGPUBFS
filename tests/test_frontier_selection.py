@@ -1135,7 +1135,7 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage():
     # Independent cut counts use original state transitions, not rank step.
     cyclic = interval = 0
     for rank in range(coordinates.domain):
-        state = coordinates.decode(rank)
+        state = list(coordinates.decode(rank))
         for label in range(graph.generator_count):
             child = coordinates.encode(graph.successor(state, label))
             cyclic += (rank % 2) != (child % 2)
