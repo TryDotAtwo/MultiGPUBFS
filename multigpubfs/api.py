@@ -22,7 +22,7 @@ from .launch import (
     _supports_segmented_path, run_graph,
 )
 from .memory_admission import (
-    DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, automatic_dense,
+    DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, TraversalOutput, automatic_dense,
     configure_bitmap_owner_layout, explicit_frontier_environment,
     resolve_traversal_memory,
 )
@@ -486,6 +486,7 @@ class BfsSession:
         with self._lock:
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
+            output_contract = TraversalOutput.requested(save_all_states)
             allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "bitmap_frontier", "shards",
                        "capacity", "batch", "segment_rows", "bitmap_owner_page", "bitmap_owner_layout",
                        "queue_capacity", "owner_lanes", "resident_alphabet8", "transport", "packet_slots",
@@ -663,9 +664,10 @@ class BfsSession:
                 from .execution_selection import DORMANT_MIXED_PULL_STATUS, confirms_execution
 
                 if save_all_states:
-                    execution_selection["pilot_result_contract"] = (
-                        "STATE_ARCHIVE" if capabilities.get("graph_profile_state_archive_v1") is True else "LAYER_COUNTS"
-                    )
+                    if output_contract.pilot_refusal(capabilities) is None:
+                        execution_selection["pilot_result_contract"] = output_contract.value
+                    else:
+                        execution_selection["archive_performance_status"] = "UNVERIFIED"
                 report["execution_selection"] = execution_selection
                 confirmed = confirms_execution(execution_selection, report)
                 execution_selection["production_prefix_confirmed"] = confirmed
@@ -702,11 +704,12 @@ class BfsSession:
                        probe_inventory=None, preset_override=None, prepare_execution=False):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
-                autotune = (self._tune != "off" and not manual and recipe is None and not probing
+                autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
+                            and not manual and recipe is None and not probing
                             and not pilot_attempted and not prepare_execution)
                 launch_env = env if recipe is None else dict(env, **recipe.settings)
                 options, launch_env = memory.compile_launch(launch_env)
-                if (self._tune == "auto" and recipe is None
+                if (output_contract.allows_layer_count_pilots and self._tune == "auto" and recipe is None
                         and not probing and not pilot_attempted
                         and options.get("bitmap_frontier", launch_env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
                     options.setdefault("bitmap_owner_layout", "auto")
@@ -715,8 +718,10 @@ class BfsSession:
                                                   "_profile_isolated": True}
                 if prepare_execution:
                     kwargs["_prepare_execution_env"] = True
-                if (save_all_states and not prepare_execution
-                        and (not probing or capabilities.get("graph_profile_state_archive_v1") is True)):
+                if save_all_states and not prepare_execution:
+                    refusal = output_contract.pilot_refusal(capabilities) if probing else None
+                    if refusal is not None:
+                        raise RuntimeError(refusal)
                     kwargs["save_all_states"] = True
                 if probing and probe_inventory is not None:
                     from .distributed_launch import _match_resident_reserve
@@ -843,7 +848,10 @@ class BfsSession:
                     )
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"
-                    time_for_probe = automatic and (max_seconds in (None, 0) or max_seconds >= 6)
+                    pilot_refusal = output_contract.pilot_refusal(capabilities)
+                    time_for_probe = (
+                        automatic and pilot_refusal is None and (max_seconds in (None, 0) or max_seconds >= 6)
+                    )
                     geometry_arms = {}
                     probe_inventory = None
                     if (time_for_probe and len(devices) > 1 and candidate is None and orbit is None and not rotations
@@ -951,7 +959,7 @@ class BfsSession:
                                             raise NativeGraphAdmissionError("EXECUTION_REQUESTED_GEOMETRY_MISMATCH")
                                         if key == "hash_dedup_alternate":
                                             check_hash_dedup_receipt(actual, arm.memory.strategy)
-                                        if save_all_states and capabilities.get("graph_profile_state_archive_v1") is True:
+                                        if save_all_states:
                                             actual["layer_committed_seconds"] = actual.get(
                                                 "archive_layer_committed_seconds",
                                             )
@@ -964,7 +972,7 @@ class BfsSession:
 
                             pilot_directory = None
                             archive_filesystem = None
-                            if save_all_states and capabilities.get("graph_profile_state_archive_v1") is True:
+                            if save_all_states:
                                 from shutil import disk_usage
 
                                 pilot_directory = output.parent.resolve()
@@ -1023,6 +1031,8 @@ class BfsSession:
                             if safe_fallback:
                                 pilot_attempted = True
                                 execution_selection["speed_status"] = "UNVERIFIED"
+                            if pilot_refusal is not None:
+                                execution_selection.update(pilot_skip_reason=pilot_refusal, speed_status="UNVERIFIED")
                         if owner_evidence is not None:
                             execution_selection["owner_layout_screening"] = owner_evidence
                         selected = prefer_admitted_orbit(preset, execution_selection, orbit, len(devices))

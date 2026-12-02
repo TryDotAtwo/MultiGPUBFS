@@ -535,6 +535,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
 
 @pytest.mark.parametrize("case", [
     "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-explicit", "archive-old",
+    "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
@@ -547,7 +548,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
     for path in paths:
         path.mkdir()
-    archive = case in {"archive", "archive-explicit", "archive-old"}
+    archive = case in {"archive", "archive-explicit", "archive-old", "archive-no-pilot"}
+    archive_without_pilots = case == "archive-no-pilot"
     explicit_archive = case == "archive-explicit"
     measured = case in {"pilot", "archive", "archive-explicit"}
     mapped = case.startswith("mapped-")
@@ -571,10 +573,11 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         return {
             "segmented_network_agreement_v1": True,
             "segmented_exact_exchange_v1": True,
+            "segmented_packet_transport_v1": archive_without_pilots,
             "segmented_exact_cold_history_v1": True,
             "segmented_exact_cold_history_rank_budget_v1": case != "missing-abi" or current_thread() is coordinator,
             "graph_save_all_states_v1": True,
-            "graph_profile_state_archive_v1": True,
+            "graph_profile_state_archive_v1": not archive_without_pilots or current_thread() is coordinator,
             "graph_state_archive_rank_budget_v1": case != "archive-old" or current_thread() is coordinator,
             "segmented_hash_series_v1": mapped,
             "segmented_strategies_v1": {"batch": True},
@@ -623,6 +626,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
                 prepared[device] = limits
             return _native_env
         assert options.get("save_all_states", False) == archive
+        if archive_without_pilots:
+            assert options["autotune"] is False
+            assert options["memory_preset"] == "balanced"
         production[device] = (limits, options.get("_external_admission"))
         layers = [1] * 4
         report = {"status": "COMPLETE", "layer_sizes": layers, "world": 2, "segment_memory_by_rank": [
@@ -637,9 +643,13 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     def admit(_graph, _native, prepare, *_args, **_kwargs):
         assert (arm in prepare) == enabled
+        if archive_without_pilots:
+            assert {"balanced_default", "capacity_default", "segmented_exchange_exact"} <= prepare.keys()
+            return {key: key != "capacity_default" for key in prepare}, {}
         return {key: case != "fallback" or key == arm for key in prepare}, {}
 
     def profile(_graph, _native, environments, _preset, fallback, inventory, cluster, *_args, **_kwargs):
+        assert not archive_without_pilots
         assert (arm in environments) == enabled
         if mapped:
             mapped_arms = {key for key in environments if key in ("hash_index_mapped", "hash_index_hybrid")}
@@ -718,6 +728,14 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         if case == "fallback":
             assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
             assert report["execution_selection"]["speed_status"] == "UNVERIFIED"
+        if archive_without_pilots:
+            selection = report["execution_selection"]
+            assert report["state_archive"]["layer_sizes"] == [1] * 4
+            assert selection["selected"] == "balanced_default"
+            assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED"
+            assert selection["pilot_skip_reason"] == "STATE_ARCHIVE_PILOT_UNAVAILABLE"
+            assert selection["archive_performance_status"] == selection["speed_status"] == "UNVERIFIED"
+            assert "pilot_result_contract" not in selection
         if measured:
             assert report["execution_selection"]["production_prefix_confirmed"]
             if archive:

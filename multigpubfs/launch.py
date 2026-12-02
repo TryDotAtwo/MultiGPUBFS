@@ -6,7 +6,7 @@ from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
- BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, BitmapOwnerLayout,
+ BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability,
 )
@@ -306,6 +306,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if type(save_all_states) is not bool:raise TypeError('save_all_states must be a bool')
  if save_all_states and (_path_targets is not None or _prepare_external_env or _prepare_execution_env):
   raise ValueError('STATE_ARCHIVE_REQUIRES_PRODUCTION_TRAVERSAL')
+ output_contract=TraversalOutput.requested(save_all_states)
+ autotune=autotune and output_contract.allows_layer_count_pilots
  if bitmap_pack4 is not None and type(bitmap_pack4) is not bool:raise ValueError('BITMAP_PACK4_INVALID')
  if segment_rows is not None and (type(segment_rows) is not int or not 1<=segment_rows<=1<<32):raise ValueError('INVALID_SEGMENT_ROWS')
  if bitmap_owner_page is not None and (type(bitmap_owner_page) is not int or bitmap_owner_page<0 or bitmap_owner_page>1<<20 or (bitmap_owner_page and bitmap_owner_page&(bitmap_owner_page-1))):raise ValueError('INVALID_BITMAP_OWNER_PAGE')
@@ -578,7 +580,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      bitmap_owner_layout is None and autotune and frontier_format=='dense' and _registry_recipe is None)
  owner_kind=bitmap_owner_interval_kind(graph) if owner_auto_requested or owner_suffix is not None else None
  owner_world=int(os.environ['WORLD_SIZE']) if external else len(selected or devices or ())
- owner_auto=(owner_auto_requested and _profile_layers is None and _path_targets is None
+ owner_auto=(owner_auto_requested and output_contract.allows_layer_count_pilots
+             and _profile_layers is None and _path_targets is None
              and _registry_recipe is None and _external_admission is None
              and segmented and owner_world>1 and frontier_format=='dense' and packed=='1'
              and _PACKET_ADDR in native_env and capabilities.get('bitmap_dense_rank_interval_v1') is True

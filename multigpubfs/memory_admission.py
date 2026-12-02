@@ -2,9 +2,30 @@
 
 from collections import Counter
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Literal, TypeAlias, TypedDict
 
 from .host_memory import ColdHistoryBudget, STATE_ARCHIVE_DISK_ENV
+
+
+class TraversalOutput(Enum):
+    LAYER_COUNTS = "LAYER_COUNTS"
+    STATE_ARCHIVE = "STATE_ARCHIVE"
+
+    @classmethod
+    def requested(cls, save_all_states: bool) -> "TraversalOutput":
+        return cls.STATE_ARCHIVE if save_all_states else cls.LAYER_COUNTS
+
+    @property
+    def allows_layer_count_pilots(self) -> bool:
+        return self is TraversalOutput.LAYER_COUNTS
+
+    def pilot_refusal(self, capabilities: dict) -> str | None:
+        if self.allows_layer_count_pilots or all(capabilities.get(feature) is True for feature in (
+            "graph_save_all_states_v1", "graph_profile_state_archive_v1",
+        )):
+            return None
+        return "STATE_ARCHIVE_PILOT_UNAVAILABLE"
 
 
 class BitmapSuffixInterval(TypedDict):

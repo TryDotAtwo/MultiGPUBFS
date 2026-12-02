@@ -284,7 +284,7 @@ class Cluster:
         from .memory_admission import (BITMAP_MIXED_INTERVAL_GENERATION_ABI, BITMAP_OWNER_LAYOUT_ENV,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM,
-                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV,
+                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory)
@@ -355,6 +355,7 @@ class Cluster:
         automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
                                and not policy_env["explicit_frontier_policy"])
         save_all_states = job.get("state_archive_id") is not None
+        output_contract = TraversalOutput.requested(save_all_states)
         if save_all_states:
             # The launch identity agrees on presence. Numeric limits are rank-local.
             policy_env[STATE_ARCHIVE_DISK_ENV] = STATE_ARCHIVE_DISK_ENV in env
@@ -475,7 +476,7 @@ class Cluster:
         if save_all_states and (capabilities.get("graph_save_all_states_v1") is not True or not network):
             raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")
         preset = job["preset"]
-        archive_pilots = save_all_states and capabilities.get("graph_profile_state_archive_v1") is True
+        pilot_refusal = output_contract.pilot_refusal(capabilities)
         cold_budget = None
         if preflight.get("cold_history_budgets") is not None:
             from .host_memory import ColdHistoryBudget
@@ -743,12 +744,13 @@ class Cluster:
                             return report
                     else:
                         local_probe = None
-                    if len(candidates) > 1 and enough_time and cold_inventory is not None:
+                    if (pilot_refusal is None and len(candidates) > 1 and enough_time
+                            and cold_inventory is not None):
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
-                            archive_directory=output.parent if archive_pilots else None,
+                            archive_directory=output.parent if save_all_states else None,
                             **geometry_options,
                         )
                     else:
@@ -758,7 +760,9 @@ class Cluster:
                         }}
                         if safe_fallback:
                             choice["evidence"]["speed_status"] = "UNVERIFIED"
-                        if len(candidates) > 1 and cold_inventory is None:
+                        if pilot_refusal is not None:
+                            choice["evidence"].update(pilot_skip_reason=pilot_refusal, speed_status="UNVERIFIED")
+                        elif len(candidates) > 1 and cold_inventory is None:
                             choice["evidence"]["pilot_skip_reason"] = "COLD_INVENTORY_UNAVAILABLE"
                     execution = choice["evidence"]
                     if owner_evidence is not None:
@@ -827,6 +831,7 @@ class Cluster:
             memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
             env = dict(env, **recipe.settings)
             autotune = False
+        autotune = autotune and output_contract.allows_layer_count_pilots
         prepared = {}
         if world > 1 and network:
             if rank == 0 and profile_deadline is None and discovery is not None and job["tune"] == "auto":
@@ -845,7 +850,8 @@ class Cluster:
         settings = launch_settings(memory, launch_preset, autotune, env)
         if save_all_states:
             settings["save_all_states"] = True
-        if (job["tune"] == "auto" and recipe is None and execution is None
+        if (output_contract.allows_layer_count_pilots and job["tune"] == "auto"
+                and recipe is None and execution is None
                 and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
             settings.setdefault("bitmap_owner_layout", "auto")
         settings.update(prepared)
@@ -856,7 +862,10 @@ class Cluster:
             from .execution_selection import confirms_execution
 
             if save_all_states:
-                execution["pilot_result_contract"] = "STATE_ARCHIVE" if archive_pilots else "LAYER_COUNTS"
+                if pilot_refusal is None:
+                    execution["pilot_result_contract"] = output_contract.value
+                else:
+                    execution["archive_performance_status"] = "UNVERIFIED"
             execution["production_prefix_confirmed"] = confirms_execution(execution, report)
             report["execution_selection"] = execution
         report["cluster_memory_backend"] = memory.backend

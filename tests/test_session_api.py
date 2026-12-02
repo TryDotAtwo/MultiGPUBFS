@@ -169,8 +169,12 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     assert selection["speed_status"] == "UNVERIFIED"
 
 
-@pytest.mark.parametrize("basis_times_out", [False, True])
-def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, monkeypatch, basis_times_out):
+@pytest.mark.parametrize("basis_times_out, archive_without_pilots", [
+    (False, False), (True, False), (False, True),
+])
+def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
+    tmp_path, monkeypatch, basis_times_out, archive_without_pilots,
+):
     from contextlib import nullcontext
     from subprocess import CompletedProcess
 
@@ -203,20 +207,27 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
         assert not autotune
         if options.get("_prepare_execution_env"):
             return {"MGBFS_EXPERIMENTAL_SEGMENTED24": "1"}
+        if archive_without_pilots:
+            assert "_profile_layers" not in options
+            assert options["save_all_states"] is True
         geometry = (options.get("shards", 1), options.get("_batch", 1024))
         (pilots if "_profile_layers" in options else launched).append(geometry)
         plan = {"world": 2, "shards": geometry[0], "batch": geometry[1],
                 "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8}
         output.mkdir()
         (output / "states.json").write_text(json.dumps({"current": [[modulus // 2, 1]]}))
-        return {"status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": sizes,
-                "bfs_seconds": 0.1 if geometry == winner else 1.0,
-                "rank_plans": [plan, plan], "graph_digest": actual.digest()}
+        report = {"status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": sizes,
+                  "bfs_seconds": 0.1 if geometry == winner else 1.0,
+                  "rank_plans": [plan, plan], "graph_digest": actual.digest()}
+        if archive_without_pilots:
+            report["state_archive"] = {"layer_sizes": sizes}
+        return report
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(api, "run_graph", run_graph)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
-    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, {}))
+    capabilities = {"graph_save_all_states_v1": True} if archive_without_pilots else {}
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
     monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
@@ -225,8 +236,16 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(tmp_path, mo
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
-        result = session.bfs(graph)
+        result = session.bfs(graph, save_all_states=archive_without_pilots)
     selection = result.report["execution_selection"]
+    if archive_without_pilots:
+        assert planned and not pilots and launched == [(1, 1024)]
+        assert result.bfs_completed and result.state_archive["layer_sizes"] == sizes
+        assert selection["selected"] == "current"
+        assert selection["pilot_skip_reason"] == "STATE_ARCHIVE_PILOT_UNAVAILABLE"
+        assert selection["archive_performance_status"] == selection["speed_status"] == "UNVERIFIED"
+        assert "pilot_result_contract" not in selection
+        return
     if basis_times_out:
         assert alternatives.isdisjoint(planned) and alternatives.isdisjoint(pilots)
         assert launched == [(1, 1024)] and selection["selected"] == "current"
@@ -559,7 +578,8 @@ def test_external_launcher_leaves_automatic_capacity_to_all_ranks(tmp_path, monk
     assert report["workload_geometry_bound"]["maximum_frontier"] == 9
 
 
-def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("archive", [False, True])
+def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch, archive):
     from multigpubfs import distributed_launch, launch
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
@@ -568,6 +588,7 @@ def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(launch, "native_runtime", lambda _, **_options: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *args: {
         "segmented_network_agreement_v1": True,
+        "graph_save_all_states_v1": True,
     })
     monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *args: {})
 
@@ -578,13 +599,15 @@ def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch):
         assert native_env["MGBFS_SEGMENT_QUEUE_CAP"] == "32768"
         assert native_env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         assert (shards, batch) == (4, 4096)
+        assert kwargs["autotune"] is False
+        assert kwargs.get("save_all_states", False) is archive
         path.mkdir()
         return {"backend": "EXPERIMENTAL_SEGMENTED24"}
 
     monkeypatch.setattr(distributed_launch, "run_external", run_external)
     launch.run_graph(graph, tmp_path / "result", backend="generic", memory_backend="segmented24",
-                     capacity=125000, shards=4, autotune=False, _batch=4096,
-                     queue_capacity=32768, owner_lanes=4)
+                     capacity=125000, shards=4, autotune=archive, _batch=4096,
+                     queue_capacity=32768, owner_lanes=4, save_all_states=archive)
 
 
 @pytest.mark.parametrize("pack4", [None, True, False])
