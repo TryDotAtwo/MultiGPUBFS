@@ -2579,7 +2579,6 @@ impl SegmentedDistributedBfs {
                         || relative_order
                         || owner_suffix.is_some()
                         || page_code != 0
-                        || matches!(std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref(), Ok("2"))
                         || dense::adaptive_owner_swap()
                         || !dense::owner_swap_depths().is_empty()
                         || !generation_supported
@@ -2820,6 +2819,11 @@ impl SegmentedDistributedBfs {
             let color_fns = match std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("3") => None,
                 Ok("2") => {
+                    if mixed_rank_interval
+                        && !crate::segmented_strategy::bitmap_dense_mixed_interval_colors_abi_ready()
+                    {
+                        return Err("DENSE_COLOR_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
+                    }
                     let fns =
                         dense::DenseColorFns::load().ok_or("DENSE_COLOR_NATIVE_ABI_MISSING")?;
                     if dense_fns.is_none()
@@ -2838,7 +2842,7 @@ impl SegmentedDistributedBfs {
                         || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
                         || std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() == Ok("grouped")
                     {
-                        return Err("DENSE_COLOR_REQUIRES_COMPACT_CYCLIC_RANK_PUSH".into());
+                        return Err("DENSE_COLOR_REQUIRES_DIRECT_RANK_PUSH".into());
                     }
                     let config = packet_config
                         .as_mut()
@@ -2856,7 +2860,7 @@ impl SegmentedDistributedBfs {
                             };
                             ranked_delivery && config.rank_prefilter_policy().0 == "off"
                         })
-                        .ok_or("DENSE_COLOR_REQUIRES_COMPACT_CYCLIC_RANK_PUSH")?;
+                        .ok_or("DENSE_COLOR_REQUIRES_DIRECT_RANK_PUSH")?;
                     config.bitmap_owner = Some(fns.owner);
                     Some(fns)
                 }

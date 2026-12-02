@@ -600,6 +600,7 @@ extern "C" int mgbfs_dense_color_retire_v1(uint64_t* state, uint64_t owner_len, 
 extern "C" int mgbfs_dense_bitmap_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_multiset_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_wide_index_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_color_mixed_interval_abi_v1() { return 1; }
 
 template<bool Colored = false>
 static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const uint64_t* prefix,
@@ -621,7 +622,7 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
             domain.elements != domain.distinct ||
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
     } else if (page == mgbfs_bitmap_mixed_rank_interval) {
-        if (boundary || Colored || (domain.distinct & bitmap_xor_span_flag))
+        if (boundary || (domain.distinct & bitmap_xor_span_flag))
             return int(cudaErrorInvalidValue);
     } else if (mgbfs_bitmap_has_rank_interval(page)) {
         if (boundary || domain.elements < 2 || domain.elements > 16 ||

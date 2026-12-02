@@ -785,6 +785,23 @@ pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {
     bitmap_dense_mixed_rank_interval_abi_ready() && bitmap_dense_generation_transfer_abi_ready()
 }
 
+pub fn bitmap_dense_mixed_interval_colors_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_mixed_rank_interval_abi_ready()
+            && bitmap_dense_ranked_colors_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_color_mixed_interval_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_xor_span_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
