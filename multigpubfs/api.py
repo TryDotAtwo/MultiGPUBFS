@@ -22,7 +22,8 @@ from .launch import (
     _supports_segmented_path, run_graph,
 )
 from .memory_admission import (
-    automatic_dense, configure_bitmap_owner_layout, explicit_frontier_environment, resolve_traversal_memory,
+    LOCAL_DIRECT_RANK_ARM, automatic_dense, configure_bitmap_owner_layout, explicit_frontier_environment,
+    resolve_traversal_memory,
 )
 from .native_distribution import native_runtime
 from .process_control import query as native_query
@@ -997,6 +998,8 @@ class BfsSession:
                                 record_execution(report)
                                 return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
+                        if selected == LOCAL_DIRECT_RANK_ARM:
+                            execution_selection["local_direct_rank_domain"] = arm.rank_domain
                         memory, execution_preset = arm.memory, arm.preset
                         geometry = execution_selection.get("selected_rank_geometry")
                         if selected == execution_selection.get("completed_candidate"):

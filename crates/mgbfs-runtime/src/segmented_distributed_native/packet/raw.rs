@@ -92,7 +92,8 @@ impl RawPacketTransport {
         if comm.is_null() || self.exchange.client.is_some() {
             return Err("SEGMENT_PACKET_RAW_CONNECT".into());
         }
-        let client = self.exchange.config.endpoint.connect(
+        let endpoint = self.exchange.config.endpoint.ok_or("SEGMENT_PACKET_ENDPOINT")?;
+        let client = endpoint.connect(
             self.ctx.rank,
             self.ctx.world,
             self.ctx.shards,

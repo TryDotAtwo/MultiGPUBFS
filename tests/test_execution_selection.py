@@ -1630,6 +1630,34 @@ def test_final_round_can_disqualify_direct_rank_screening_winner():
     assert evidence["speed_status"] == "UNVERIFIED"
 
 
+def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exchange():
+    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ARM
+
+    domain = 1 << 24
+    rank = {
+        "dense_local_direct_rank": True, "dense_local_direct_action": "mixed",
+        "bitmap_frontier": "dense", "resident_codec": "dense-ranked-v1",
+        "bitmap_logical_owner": 0, "bitmap_owner_page": 0, "bitmap_domain": domain,
+        "bitmap_owner_rows": domain, "remote_records_sent": 0,
+    }
+
+    def launch(candidate, target, depth, deadline):
+        local = candidate == LOCAL_DIRECT_RANK_ARM
+        return dict(_prefix_report(depth, 1.0 if local else 2.0), world=1,
+                    segment_memory_by_rank=[rank.copy()] if local else [{}])
+
+    winner, evidence = choose_execution(
+        _binary_graph(), ("ranked_dense", LOCAL_DIRECT_RANK_ARM), "balanced", monotonic() + 3, launch,
+        dense_domains={LOCAL_DIRECT_RANK_ARM: domain},
+    )
+    assert winner == LOCAL_DIRECT_RANK_ARM
+    production = launch(winner, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][0]["packet_transport"] = {"protocol": "hubs"}
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_direct_rank_confirmed"] is False
+
+
 @pytest.mark.parametrize("control_layout,sequential,expected", [
     ("flat", 4, "ranked_dense_grouped"),
     ("flat", 0, "ranked_dense"),

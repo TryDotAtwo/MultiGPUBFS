@@ -138,7 +138,7 @@ impl PacketRuntime {
             self.wire_record_bytes,
             self.wire_payload_bytes,
         )?;
-        let stream = self.stream.ptr;
+        let stream = self.exchange_stream()?.ptr;
         let peer = if source {
             packet.destination
         } else {
@@ -147,7 +147,7 @@ impl PacketRuntime {
         let (buffer_ptr, buffer_bytes) = if source {
             let slot = &self.tx[outgoing.ok_or("SEGMENT_PACKET_MISSING_SEND")?.slot];
             if let Some(packed) = &slot.packed {
-                packed.wait_on(&self.stream)?;
+                packed.wait_on(self.exchange_stream()?)?;
             }
             (slot.payload.ptr, slot.payload.bytes)
         } else {
@@ -160,9 +160,10 @@ impl PacketRuntime {
         if source {
             self.start_rank_link_sample(packet, layout.total as u64);
         }
+        let wire = self.config.wire.ok_or("SEGMENT_PACKET_WIRE")?;
         crate::native_fault::begin("mgbfs_nccl_segment_packet_v1", file!(), line!());
         let status = unsafe {
-            (self.config.wire)(
+            wire(
                 ctx.comm,
                 buffer_ptr,
                 layout.total as u64,
@@ -333,10 +334,11 @@ impl PacketRuntime {
             .ok_or("SEGMENT_PACKET_RX_CREDIT_EXHAUSTED")?;
 
         self.submit_wire(ctx, packet, None, index)?;
+        let stream = self.stream.as_ref().ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?;
         let ring = self.receive.as_mut().ok_or("SEGMENT_PACKET_RX_MISSING")?;
         let slot = &mut self.rx[index];
         let (wire, _) = slot.events()?;
-        wire.record(&self.stream)?;
+        wire.record(stream)?;
         wire.wait_on(&ring.unpack)?;
         slot.packet = Some(packet);
         slot.deadline = Some(Instant::now() + PACKET_TIMEOUT);

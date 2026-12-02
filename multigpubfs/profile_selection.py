@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .memory_admission import TraversalMemory, bounded_hash_available
+from .memory_admission import LOCAL_DIRECT_RANK_ENV, TraversalMemory, bounded_hash_available
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
 
@@ -151,7 +151,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
         )) or any(env.get(key, "0") != "0" for key in (
             "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_REDUCE_GENERATORS",
             "MGBFS_SEGMENT_BITMAP_OWNER_ORDER", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
-            "MGBFS_SEGMENT_DENSE_OWNER_ADAPT",
+            "MGBFS_SEGMENT_DENSE_OWNER_ADAPT", LOCAL_DIRECT_RANK_ENV,
         )) or env.get("MGBFS_SEGMENT_FULL_HISTORY", retention) != retention):
         return None
     backend = profile["memory_backend"]

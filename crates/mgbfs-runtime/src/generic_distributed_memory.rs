@@ -22,6 +22,8 @@ pub struct GenericDistributedMemoryPlan {
     #[serde(default, skip_serializing_if = "is_false")]
     pub compact_transport: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub dense_local_direct_rank: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub compact_route_lookahead: bool,
     #[serde(
         default = "one_packet_slot",
@@ -69,6 +71,13 @@ pub(crate) fn compact_path_requested() -> bool {
     std::env::var("MGBFS_GENERIC_PATH_COMPACT").as_deref() == Ok("1")
         && std::env::var("MGBFS_GENERIC_PATH_APPEND_ONLY").as_deref() == Ok("1")
 }
+pub(crate) fn dense_local_direct_rank_requested() -> Result<bool> {
+    match std::env::var("MGBFS_DENSE_LOCAL_DIRECT_RANK").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") => Ok(true),
+        _ => Err("DENSE_LOCAL_DIRECT_RANK_OPTION".into()),
+    }
+}
 pub(crate) fn compact_producer_factor(world: u32) -> u32 {
     world.clamp(2, 4)
 }
@@ -108,13 +117,18 @@ fn transport_queue_bytes(
     rows: u32,
     payload: u64,
     compact: bool,
+    local_rank: bool,
     tx_slots: u32,
     rx_slots: u32,
 ) -> Option<u64> {
     let boxes = u64::from(world) * u64::from(shards);
     let row_bytes = 32 + payload;
     let rows = u64::from(rows);
-    if compact {
+    if local_rank {
+        // One producer of compact rank records, one status entry per shard,
+        // and no exchange windows. Empty buffers still allocate one byte.
+        rows.checked_mul(32)?.checked_add(4 * boxes + 8 + 7)
+    } else if compact {
         compact_exchange_bytes(shards, rows, row_bytes, tx_slots, rx_slots)?
             .checked_add(compact_producer_bytes(world, shards, rows, row_bytes)?)?
             .checked_add(4 * u64::from(world))
@@ -269,6 +283,7 @@ impl GenericDistributedMemoryPlan {
             generator_bytes,
             state_bytes,
             compact_transport_requested(world),
+            dense_local_direct_rank_requested()?,
         )?
         .with_requested_compact_pipeline()
     }
@@ -282,7 +297,11 @@ impl GenericDistributedMemoryPlan {
         generator_bytes: u64,
         state_bytes: u32,
         compact_transport: bool,
+        dense_local_direct_rank: bool,
     ) -> Result<Self> {
+        if dense_local_direct_rank && (world != 1 || compact_transport) {
+            return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_SINGLE_RANK".into());
+        }
         if ![1, 8].contains(&state_bytes)
             || elements == 0
             || !(1..=128).contains(&world)
@@ -308,13 +327,16 @@ impl GenericDistributedMemoryPlan {
         let full = u64::from(full);
         // Compact queues hold a recipient's complete packet. Shards occupy
         // ranges inside that packet and do not divide its row capacity.
-        let queue_target = if compact_transport {
+        let queue_target = if compact_transport || dense_local_direct_rank {
             (full + u64::from(world) - 1) / u64::from(world)
         } else {
             ((full + boxes - 1) / boxes) * 4
         };
         let queue_capacity = full.min(queue_target.max(u64::from(generators))) as u32;
-        if !compact_transport && u64::from(queue_capacity) * boxes >= 0x7fffffff {
+        if !compact_transport
+            && !dense_local_direct_rank
+            && u64::from(queue_capacity) * boxes >= 0x7fffffff
+        {
             return Err("GENERIC_QUEUE_INDEX_RANGE".into());
         }
         // Logical shard hash regions share one exact table and overflow reserve.
@@ -345,6 +367,7 @@ impl GenericDistributedMemoryPlan {
                 queue_capacity,
                 payload,
                 compact_transport,
+                dense_local_direct_rank,
                 1,
                 1,
             )?;
@@ -354,7 +377,7 @@ impl GenericDistributedMemoryPlan {
                 .checked_add(generator_bytes)?
                 .checked_add(
                     98 + u64::from(world) * 20
-                        + if state_bytes == 1 && elements <= 24 {
+                        + if !dense_local_direct_rank && state_bytes == 1 && elements <= 24 {
                             if world == 1 {
                                 2
                             } else {
@@ -382,6 +405,7 @@ impl GenericDistributedMemoryPlan {
             parent_transport: false,
             sort_candidates: false,
             compact_transport,
+            dense_local_direct_rank,
             compact_route_lookahead: false,
             compact_packet_slots: 1,
             compact_receive_slots: 1,
@@ -586,6 +610,9 @@ impl GenericDistributedMemoryPlan {
         )
     }
     fn with_requested_compact_pipeline(self) -> Result<Self> {
+        if self.dense_local_direct_rank {
+            return Ok(self);
+        }
         let enabled = self.compact_transport
             && std::env::var("MGBFS_SEGMENT_PACKET_ROUTE_LOOKAHEAD").as_deref() == Ok("1");
         let slots = match std::env::var("MGBFS_SEGMENT_PACKET_RING_SLOTS") {
@@ -677,11 +704,14 @@ impl GenericDistributedMemoryPlan {
             self.queue_capacity,
             self.queue_payload_bytes() as u64,
             self.compact_transport,
+            self.dense_local_direct_rank,
             self.compact_packet_slots,
             self.compact_receive_slots,
         )
         .unwrap_or(u64::MAX)
-        .saturating_add(if self.packed_candidates() || self.parent_transport {
+        .saturating_add(if !self.dense_local_direct_rank
+            && (self.packed_candidates() || self.parent_transport)
+        {
             if self.world == 1 {
                 2
             } else {
@@ -815,6 +845,7 @@ impl GenericDistributedMemoryPlan {
             state_bytes,
             history_layers,
             compact_transport_requested(world),
+            dense_local_direct_rank_requested()?,
         )?
         .with_requested_compact_pipeline()
     }
@@ -829,6 +860,7 @@ impl GenericDistributedMemoryPlan {
         state_bytes: u32,
         history_layers: u32,
         compact_transport: bool,
+        dense_local_direct_rank: bool,
     ) -> Result<Self> {
         if history_layers == 3 && capacity > MAX_ROLLING_CAPACITY {
             return Err("GENERIC_ROLLING_ROW_RANGE".into());
@@ -846,6 +878,7 @@ impl GenericDistributedMemoryPlan {
             generator_bytes,
             state_bytes,
             compact_transport,
+            dense_local_direct_rank,
         )?;
         if history_layers == 3 {
             let old = p.table_slots;
@@ -1298,6 +1331,7 @@ impl GenericDistributedMemoryPlan {
             self.state_bytes,
             self.history_layers,
             self.compact_transport,
+            self.dense_local_direct_rank,
         )?
         .with_parent_transport(self.parent_transport)?
         .with_sort_candidates(self.sort_candidates)?
@@ -1493,9 +1527,10 @@ mod packet_plan_tests {
 
     #[test]
     fn compact_payload_does_not_require_dense_queue_indices() {
-        let legacy = Plan::with_storage_layout(12, 128, 4096, 1, 1, 4096, 0, 1, false);
+        let legacy = Plan::with_storage_layout(12, 128, 4096, 1, 1, 4096, 0, 1, false, false);
         assert_eq!(legacy.unwrap_err(), "GENERIC_QUEUE_INDEX_RANGE");
-        let compact = Plan::with_storage_layout(12, 128, 4096, 1, 1, 4096, 0, 1, true).unwrap();
+        let compact =
+            Plan::with_storage_layout(12, 128, 4096, 1, 1, 4096, 0, 1, true, false).unwrap();
         assert_eq!(compact.queue_capacity, 4096);
         assert_eq!(
             compact.transport_bytes(),
@@ -1505,8 +1540,22 @@ mod packet_plan_tests {
     }
 
     #[test]
+    fn singleton_direct_route_charges_only_the_local_rank_producer() {
+        let local =
+            Plan::with_storage_layout(64, 1, 4, 4096, 1024, 16, 0, 8, false, true).unwrap();
+        assert_eq!(local.queue_capacity, 1024 * 16);
+        assert_eq!(local.transport_bytes(), 32 * 1024 * 16 + 4 * 4 + 8 + 7);
+        assert!(!local.compact_transport);
+        let wire = serde_json::to_value(&local).unwrap();
+        assert_eq!(wire["dense_local_direct_rank"], true);
+        serde_json::from_value::<Plan>(wire).unwrap().validate(16).unwrap();
+        assert!(Plan::with_storage_layout(64, 2, 4, 4096, 1024, 16, 0, 8, false, true).is_err());
+    }
+
+    #[test]
     fn lookahead_reserves_an_alternate_producer_at_the_same_batch() {
-        let single = Plan::with_storage_layout(12, 8, 16, 65536, 8192, 11, 0, 1, true).unwrap();
+        let single =
+            Plan::with_storage_layout(12, 8, 16, 65536, 8192, 11, 0, 1, true, false).unwrap();
         let double = single.clone().with_compact_lookahead(true).unwrap();
         let slot_bytes =
             4 * u64::from(single.queue_capacity) * (32 + single.queue_payload_bytes() as u64)
@@ -1523,7 +1572,8 @@ mod packet_plan_tests {
 
     #[test]
     fn packet_ring_reserves_two_additional_tx_windows() {
-        let single = Plan::with_storage_layout(40, 8, 16, 65_536, 8_192, 11, 0, 8, true).unwrap();
+        let single =
+            Plan::with_storage_layout(40, 8, 16, 65_536, 8_192, 11, 0, 8, true, false).unwrap();
         let ring = single.clone().with_compact_packet_slots(3).unwrap();
         let window_bytes = u64::from(single.queue_capacity)
             * (32 + single.queue_payload_bytes() as u64)
@@ -1551,15 +1601,17 @@ mod packet_plan_tests {
         undercharged.device_bytes = single.device_bytes;
         assert!(undercharged.validate(11).is_err());
         assert!(single.clone().with_compact_packet_slots(2).is_err());
-        let dense = Plan::with_storage_layout(40, 8, 16, 65_536, 8_192, 11, 0, 8, false).unwrap();
+        let dense =
+            Plan::with_storage_layout(40, 8, 16, 65_536, 8_192, 11, 0, 8, false, false).unwrap();
         assert!(dense.with_compact_packet_slots(3).is_err());
     }
 
     #[test]
     fn packet_row_capacity_uses_recipient_count() {
-        let one_shard = Plan::with_storage_layout(12, 8, 1, 65536, 65536, 11, 0, 1, true).unwrap();
+        let one_shard =
+            Plan::with_storage_layout(12, 8, 1, 65536, 65536, 11, 0, 1, true, false).unwrap();
         let many_shards =
-            Plan::with_storage_layout(12, 8, 64, 65536, 65536, 11, 0, 1, true).unwrap();
+            Plan::with_storage_layout(12, 8, 64, 65536, 65536, 11, 0, 1, true, false).unwrap();
         assert_eq!(one_shard.queue_capacity, 90112);
         assert_eq!(many_shards.queue_capacity, one_shard.queue_capacity);
         assert!(many_shards.transport_bytes() - one_shard.transport_bytes() < 4096);
@@ -1573,7 +1625,8 @@ mod packet_plan_tests {
         };
         for world in [1, 2, 8] {
             let plan =
-                Plan::with_storage_layout(16, world, 8, 4096, 1024, 3, 4096, 8, false).unwrap();
+                Plan::with_storage_layout(16, world, 8, 4096, 1024, 3, 4096, 8, false, false)
+                    .unwrap();
             let [records, counts, states] = plan.dense_queue_bank_extents();
             let banks = if world == 1 { 2 } else { 3 };
             let queues = ((records + counts + states) * banks) as u64;
@@ -1617,7 +1670,7 @@ mod packet_plan_tests {
 
     #[test]
     fn bidirectional_compact_paths_reserve_producers_for_both_sides() {
-        let plan = Plan::with_storage_layout(64, 2, 16, 16384, 8192, 16, 4096, 8, true)
+        let plan = Plan::with_storage_layout(64, 2, 16, 16384, 8192, 16, 4096, 8, true, false)
             .unwrap()
             .with_compact_packet_slots(3)
             .unwrap()

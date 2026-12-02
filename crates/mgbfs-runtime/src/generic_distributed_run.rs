@@ -562,6 +562,11 @@ fn admit(
         0
     };
     let segmented = std::env::var("MGBFS_EXPERIMENTAL_SEGMENTED24").as_deref() == Ok("1");
+    if crate::generic_distributed_memory::dense_local_direct_rank_requested()?
+        && (!segmented || path_mode || devices.len() != 1)
+    {
+        return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_SINGLE_RANK_SEGMENTED_TRAVERSAL".into());
+    }
     let full_segment_history =
         segmented && std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref() == Ok("1");
     // The segmented worker retires the oldest of three GPU banks to exact
@@ -1096,6 +1101,16 @@ pub fn run(args: &[String]) -> Result<()> {
         {
             return Err("STATE_ARCHIVE_REQUIRES_SEGMENTED_TRAVERSAL".into());
         }
+        if launch.plan.dense_local_direct_rank
+            != crate::generic_distributed_memory::dense_local_direct_rank_requested()?
+            || (launch.plan.dense_local_direct_rank
+                && (!segmented
+                    || launch.plan.world != 1
+                    || launch.path_targets.is_some()
+                    || launch.save_all_states))
+        {
+            return Err("DENSE_LOCAL_DIRECT_RANK_LAUNCH_MISMATCH".into());
+        }
         let target_digest = if segmented_path {
             validate_segmented_path_options(
                 launch.devices.len(),
@@ -1206,6 +1221,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 || p.batch != launch.plan.batch
                 || p.queue_capacity != launch.plan.queue_capacity
                 || p.compact_transport != launch.plan.compact_transport
+                || p.dense_local_direct_rank != launch.plan.dense_local_direct_rank
                 || p.compact_packet_slots != launch.plan.compact_packet_slots
                 || p.compact_receive_slots != launch.plan.compact_receive_slots
                 || p.generator_bytes < graph_bytes(&g)

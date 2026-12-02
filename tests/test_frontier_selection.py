@@ -521,6 +521,47 @@ def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
     assert automatic_dense(graph, dict(capabilities, bitmap_dense_xor_span_v1=False), {}, {}, inventory,
                            compact_allowed=True) == (None, None)
 
+
+def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
+    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV
+
+    start = list(range(24))
+    generators = []
+    for left in range(2, len(start), 2):
+        move = start.copy()
+        move[0], move[1] = 1, 0
+        move[left], move[left + 1] = left + 1, left
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_xor_span_v1", LOCAL_DIRECT_RANK_ABI,
+    ), True)
+
+    def compile_arms(free_bytes, env=None, *, features=capabilities, archive=False):
+        env = {} if env is None else env
+        candidate, geometry = automatic_dense(
+            graph, features, env, {}, lambda: [{"free_bytes": free_bytes}], save_all_states=archive,
+        )
+        if candidate is None:
+            return {}
+        return ranked_dense_arms(
+            graph, candidate, geometry[0], features, env, compact_allowed=False, save_all_states=archive,
+        )
+
+    normal = compile_arms(1 << 20)
+    compressed = compile_arms(1024)
+    assert normal["ranked_dense"].domain == 4096
+    assert normal[LOCAL_DIRECT_RANK_ARM].domain == compressed[LOCAL_DIRECT_RANK_ARM].domain == 2048
+    assert list(compressed) == [LOCAL_DIRECT_RANK_ARM]
+    options, env = compressed[LOCAL_DIRECT_RANK_ARM].memory.compile_launch({})
+    assert options == {"bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic"}
+    assert env == {"MGBFS_DENSE_PRODUCT_RANK": "1", LOCAL_DIRECT_RANK_ENV: "1"}
+    assert not compile_arms(1024, features={**capabilities, LOCAL_DIRECT_RANK_ABI: False})
+    assert not compile_arms(1024, archive=True)
+    assert LOCAL_DIRECT_RANK_ARM not in compile_arms(1 << 20, {"MGBFS_DENSE_PRODUCT_RANK": "0"})
+
+
 def test_wide_xor_candidate_keeps_ordinary_dense_and_checks_runtime_support():
     start = list(range(32))
     generators = []

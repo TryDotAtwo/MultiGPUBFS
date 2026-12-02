@@ -11,6 +11,7 @@ from .memory_admission import (
     COLD_HISTORY_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_GENERATION_ARM,
+    LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
 )
 from .preset_policy import maxmemory_slowdown_limit
@@ -570,7 +571,8 @@ def _dense_prefix_indexes(report):
 
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
-                  "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape"):
+                  "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
+                  "dense_local_direct_action"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -855,6 +857,24 @@ def _dense_generation_window(transfers, first, last):
     return [row for row in transfers["rows"] if first <= row[0] < last]
 
 
+def _local_direct_rank_evidence(report, domain):
+    ranks = report.get("segment_memory_by_rank")
+    if (report.get("world") != 1 or not isinstance(ranks, list) or len(ranks) != 1
+            or not isinstance(ranks[0], dict)):
+        return None
+    rank = ranks[0]
+    route = rank.get("dense_local_direct_action")
+    actual_domain = rank.get("bitmap_domain")
+    if (rank.get("dense_local_direct_rank") is not True or route not in ("adjacent", "product", "mixed")
+            or rank.get("bitmap_frontier") != "dense" or rank.get("resident_codec") != "dense-ranked-v1"
+            or rank.get("bitmap_logical_owner") != 0 or rank.get("bitmap_owner_page") != 0
+            or type(actual_domain) is not int or actual_domain < 1
+            or domain is not None and actual_domain != domain or rank.get("bitmap_owner_rows") != actual_domain
+            or rank.get("packet_transport") is not None or rank.get("remote_records_sent") != 0):
+        return None
+    return route
+
+
 def _hash_full_history_executed(report):
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
@@ -999,6 +1019,14 @@ def confirms_execution(selection, report):
             if not same_quotas or (complete and not any(row["rows"] for row in history)):
                 selection["production_performance_status"] = "UNVERIFIED_COLD_HISTORY"
                 return False
+    if selection.get("selected") == LOCAL_DIRECT_RANK_ARM:
+        route = _local_direct_rank_evidence(report, selection.get("local_direct_rank_domain"))
+        expected_route = selection.get("selected_dense_local_direct_action")
+        confirmed = route is not None and (expected_route is None or expected_route == route)
+        selection["production_direct_rank_confirmed"] = confirmed
+        if not confirmed:
+            return False
+        selection["production_dense_local_direct_action"] = route
     exchange = _SEGMENTED_EXCHANGE_ARMS.get(selection.get("selected"))
     if exchange is not None:
         realized = _segmented_exchange(report)
@@ -1172,6 +1200,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     fallback = base if fallback is None else fallback
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
+    local_domain = (dense_domains or {}).get(LOCAL_DIRECT_RANK_ARM)
+    if local_domain is not None:
+        evidence["local_direct_rank_domain"] = local_domain
     if excluded is not None:
         evidence["excluded"] = excluded
 
@@ -1349,6 +1380,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["product_route_generators_by_rank"] = generators
+            if candidate == LOCAL_DIRECT_RANK_ARM:
+                action = _local_direct_rank_evidence(report, local_domain)
+                if action is None:
+                    attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["dense_local_direct_action"] = action
             if DENSE_GENERATION_ARM in candidates and candidate in (DENSE_GENERATION_ARM, generation_control):
                 shape = _dense_generation_shape(report, generation_domain)
                 if candidate == DENSE_GENERATION_ARM:
@@ -1571,7 +1608,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
     structural = ["dihedral_dense", "ranked_dense", CYCLIC_ADJACENT_PREFILTER_ARM,
-                  "ranked_dense_product", DENSE_GENERATION_ARM, "ranked_dense_grouped",
+                  "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, DENSE_GENERATION_ARM, "ranked_dense_grouped",
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",

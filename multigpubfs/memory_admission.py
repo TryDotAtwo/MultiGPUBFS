@@ -19,6 +19,9 @@ BITMAP_OWNER_LAYOUT_ENV = (
 )
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
+LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
+LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
+LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 
@@ -164,7 +167,8 @@ def _bitmap_fits(bitmap_bytes, budgets):
 def explicit_frontier_environment(env):
     infrastructure = {"MGBFS_GENERIC_SESSION_LOG_ROOT", "MGBFS_SEGMENT_PACKET_BIND_ADDR"}
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
-               or key == "MGBFS_MEMORY_PRESET" for key in env if key not in infrastructure)
+               or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV)
+               for key in env if key not in infrastructure)
 
 
 def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
@@ -219,12 +223,15 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     # Keep the ordinary candidate and its A/B geometry when it can pass
     # the plane screen. A capacity-only candidate must pin the cyclic layout
     # that the native compressed route actually supports.
-    if (min(budgets) < 3 * min(bitmap) and not certified_only
-            and (not save_all_states or capabilities.get("bitmap_dense_product_archive_v1") is True)
-            and compact_allowed and len(budgets) > 1 and position_orbits
+    local_direct = (len(budgets) == 1 and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True
+                    and _local_rank_options_compatible(env, save_all_states))
+    remote_direct = (compact_allowed and len(budgets) > 1
+                     and capabilities.get("segmented_packet_transport_v1") is True
+                     and (not save_all_states or capabilities.get("bitmap_dense_product_archive_v1") is True))
+    if (min(budgets) < 3 * min(bitmap) and not certified_only and (local_direct or remote_direct)
+            and position_orbits
             and capabilities.get("bitmap_dense_xor_span_v1") is True
             and capabilities.get("bitmap_dense_product_rank_v1") is True
-            and capabilities.get("segmented_packet_transport_v1") is True
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
             and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "1"
             and env.get("MGBFS_DENSE_XOR_SPAN") != "0"
@@ -245,7 +252,9 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
               and sorted(set(graph.start)) == list(range(len(set(graph.start)))))
     launch_options = {"bitmap_frontier": "dense", "bitmap_pack4": packed}
     if xor_span:
-        launch_options.update(transport="compact", bitmap_owner_layout="cyclic")
+        launch_options["bitmap_owner_layout"] = "cyclic"
+        if remote_direct:
+            launch_options["transport"] = "compact"
     elif (compact_allowed and len(budgets) > 1 and packed
             and capabilities.get("bitmap_dense_rank_interval_v1") is True
             and capabilities.get("segmented_packet_transport_v1") is True):
@@ -268,6 +277,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
                            plane_bytes_by_rank=[3 * size for size in bitmap])
     workers = WorkerPlan(
         direct_rank="1" if xor_span else None,
+        local_direct_rank="1" if xor_span and local_direct else None,
         dense_prefix="auto" if not xor_span and _grouped_dense_prefix_candidate(
             domain, budgets, capabilities,
         ) else None,
@@ -275,11 +285,12 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options, workers), (domain, certified)
 
 
-def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states):
+def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
+                            local=False):
     """Compile a direct rank arm independently of the ordinary Dense layout."""
     if ((save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True)
-            or not compact_allowed or candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
-            or capabilities.get("segmented_packet_transport_v1") is not True
+            or candidate.reason == "CERTIFIED_XOR_SPAN_STORAGE"
+            or not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True)
             or capabilities.get("bitmap_dense_product_rank_v1") is not True
             or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") != "auto"
             or env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") == "1"
@@ -301,8 +312,11 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
     compressed = (orbit is not None and orbit.domain < domain
                   and capabilities.get("bitmap_dense_xor_span_v1") is True
                   and env.get("MGBFS_DENSE_XOR_SPAN") != "0")
-    options = dict(candidate.launch_options, transport="compact", bitmap_owner_layout="cyclic")
-    direct = replace(candidate, launch_options=options, workers=replace(candidate.workers, direct_rank="1"))
+    options = dict(candidate.launch_options, bitmap_owner_layout="cyclic")
+    if not local:
+        options["transport"] = "compact"
+    workers = replace(candidate.workers, direct_rank="1", local_direct_rank="1" if local else None)
+    direct = replace(candidate, launch_options=options, workers=workers)
     return direct, orbit.domain if compressed else domain
 
 
@@ -314,6 +328,34 @@ class RankedDenseArm:
 
 CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
 DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
+
+
+def _local_rank_options_compatible(env, save_all_states):
+    return not save_all_states and not explicit_frontier_environment(env) and env.get(
+        "MGBFS_DENSE_XOR_PULL",
+    ) in (None, "0")
+
+
+def _local_rank_candidate(graph, memory, domain, capabilities, env, *, save_all_states):
+    """Compile the singleton owner-only route without requesting network exchange."""
+    if (capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True
+            or not _local_rank_options_compatible(env, save_all_states)):
+        return None
+    product = dense_product_candidate(
+        graph, memory, domain, capabilities, env, compact_allowed=False, save_all_states=False, local=True,
+    )
+    if product is not None:
+        return product
+    from .owner_layout_evidence import has_relative_order_certificate
+
+    if (env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") != "auto"
+            or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") == "1"
+            or graph.generator_count != graph.state_elements - 1
+            or not has_relative_order_certificate(graph)):
+        return None
+    options = dict(memory.launch_options, bitmap_owner_layout="cyclic")
+    workers = replace(memory.workers, direct_rank="0", adjacent_rank="1", local_direct_rank="1")
+    return replace(memory, launch_options=options, workers=workers), domain
 
 
 def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
@@ -477,6 +519,8 @@ def _dense_generation_arms(graph, materialized, domain, product, capabilities, e
 
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states, world=1):
     """Compile the paired materialized and direct execution arms for either launcher."""
+    if candidate.workers.local_direct_rank == "1":
+        return {LOCAL_DIRECT_RANK_ARM: RankedDenseArm(candidate, domain)}
     pinned = candidate.workers.direct_rank == "1"
     direct = dense_product_candidate(
         graph, candidate, domain, capabilities, env,
@@ -489,6 +533,10 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
     elif direct is not None:
         materialized = replace(candidate, workers=replace(candidate.workers, direct_rank="0"))
         arms["ranked_dense_product"] = RankedDenseArm(*direct)
+    elif world == 1:
+        local = _local_rank_candidate(graph, candidate, domain, capabilities, env, save_all_states=save_all_states)
+        if local is not None:
+            arms[LOCAL_DIRECT_RANK_ARM] = RankedDenseArm(*local)
     product = arms.get("ranked_dense_product")
     if compact_allowed and not save_all_states:
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
@@ -600,6 +648,7 @@ class WorkerPlan:
     """Execution switches and rank-local resources lowered into the native environment."""
 
     direct_rank: Literal["0", "1"] | None = None
+    local_direct_rank: Literal["1"] | None = None
     adjacent_rank: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -617,6 +666,7 @@ class WorkerPlan:
         worker_env = dict(env)
         for setting, value in (
             ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
+            (LOCAL_DIRECT_RANK_ENV, self.local_direct_rank),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -976,7 +1026,7 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
     """Choose an exact production fallback from the shared admission outcomes."""
     fallback = default
     if certified_dense:
-        for key in ("ranked_dense", "ranked_dense_product"):
+        for key in ("ranked_dense", "ranked_dense_product", LOCAL_DIRECT_RANK_ARM):
             if key in arms and admitted.get(key):
                 fallback = key
                 break

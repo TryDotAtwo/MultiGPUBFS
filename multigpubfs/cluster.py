@@ -279,9 +279,11 @@ class Cluster:
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
             _require_memory_backend, run_graph,
         )
-        from .memory_admission import (BITMAP_OWNER_LAYOUT_ENV, automatic_dense, cold_history_available,
-                                       cold_history_coordinate_bytes, explicit_frontier_environment,
-                                       mapped_hash_index_available, resolve_traversal_memory)
+        from .memory_admission import (BITMAP_OWNER_LAYOUT_ENV, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM,
+                                       LOCAL_DIRECT_RANK_ENV,
+                                       automatic_dense, cold_history_available, cold_history_coordinate_bytes,
+                                       explicit_frontier_environment, mapped_hash_index_available,
+                                       resolve_traversal_memory)
         from .native_distribution import native_runtime
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -302,7 +304,7 @@ class Cluster:
         packet_slots = manual.pop("packet_slots", None)
         policy_keys = (
             "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
-            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK",
+            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV,
             "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL",
             "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE",
             "MGBFS_SEGMENT_EXACT_EXCHANGE", "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY",
@@ -572,9 +574,10 @@ class Cluster:
                              and not policy_env["explicit_frontier_policy"])
             if dispatch_auto:
                 dense_status = {}
+                compact_allowed = world > 1 and packet_address is not None
                 candidate, geometry = automatic_dense(
                     graph, capabilities, policy_env, manual, load_inventory,
-                    compact_allowed=packet_address is not None, certified_only=job["tune"] != "auto",
+                    compact_allowed=compact_allowed, certified_only=job["tune"] != "auto",
                     save_all_states=save_all_states,
                     diagnostics=dense_status,
                 )
@@ -583,7 +586,9 @@ class Cluster:
                 if geometry is not None and geometry[1]:
                     memory = candidate
                 enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
-                portfolio = world > 1 and job["tune"] == "auto" and (
+                local_portfolio = (world == 1 and candidate is not None
+                                   and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
+                portfolio = (world > 1 or local_portfolio) and job["tune"] == "auto" and (
                     enough_time or candidate is not None or bool(orbit_devices) or cold_budget is not None
                 )
                 if portfolio:
@@ -602,7 +607,6 @@ class Cluster:
                     deadline = min(bound for bound in (selection_deadline, time.monotonic() + automatic_selection_seconds(job["max_seconds"]))
                                    if bound is not None)
                     certified = candidate if geometry is not None and geometry[1] else None
-                    compact_allowed = packet_address is not None
                     configs = compile_traversal_arms(
                         graph, preset, baseline, resolve, capabilities, policy_env, balanced_key="balanced_default",
                         automatic=True, compact_allowed=compact_allowed, save_all_states=save_all_states,
@@ -751,6 +755,8 @@ class Cluster:
                                 selected = default
                             execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     arm = configs[selected]
+                    if selected == LOCAL_DIRECT_RANK_ARM:
+                        execution["local_direct_rank_domain"] = arm.rank_domain
                     memory, launch_preset = arm.memory, arm.preset
                     # The execution portfolio owns this job's optional startup budget.
                     autotune = False
@@ -774,6 +780,8 @@ class Cluster:
                                 shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
             elif autotune and (selection_deadline is not None or profile_deadline is not None):
                 prepared["_external_profile_deadline"] = selection_deadline or profile_deadline
+        elif world == 1 and execution_admission is not None:
+            prepared.update(shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
         settings = launch_settings(memory, launch_preset, autotune, env)
         if save_all_states:
             settings["save_all_states"] = True

@@ -1045,8 +1045,8 @@ impl PacketCodec {
 
 #[derive(Clone, Copy)]
 pub(super) struct PacketConfig {
-    pub(super) endpoint: PacketEndpoint,
-    wire: PacketWireFn,
+    pub(super) endpoint: Option<PacketEndpoint>,
+    wire: Option<PacketWireFn>,
     pub(super) bitmap_owner: Option<BitmapPacketOwnerFn>,
     pub(super) bitmap_batch: Option<BitmapPacketBatchFn>,
     pub(super) pack4_owner: Option<Pack4PacketOwnerFn>,
@@ -1078,8 +1078,16 @@ pub(crate) fn compact_route_kernel() -> Result<CompactRouteFn> {
 impl PacketConfig {
     fn raw(endpoint: PacketEndpoint) -> Result<Self> {
         Ok(Self {
-            endpoint,
-            wire: packet_wire_kernel()?,
+            endpoint: Some(endpoint),
+            wire: Some(packet_wire_kernel()?),
+            ..Self::local_rank()
+        })
+    }
+
+    pub(super) fn local_rank() -> Self {
+        Self {
+            endpoint: None,
+            wire: None,
             bitmap_owner: None,
             bitmap_batch: None,
             pack4_owner: None,
@@ -1093,6 +1101,19 @@ impl PacketConfig {
             rank_action: None,
             rank_prefilter: None,
             codec: None,
+        }
+    }
+
+    pub(super) fn is_local_rank(self) -> bool {
+        self.endpoint.is_none()
+    }
+
+    pub(super) fn direct_rank_action(self) -> Option<&'static str> {
+        self.rank_action.map(|action| match action {
+            DenseRankAction::Adjacent => "adjacent",
+            DenseRankAction::RelativeAdjacent => "relative-adjacent",
+            DenseRankAction::Binary => "product",
+            DenseRankAction::Mixed => "mixed",
         })
     }
 
@@ -1146,9 +1167,10 @@ impl PacketConfig {
         let codec = get(b"mgbfs_segmented_dense_rank_packet_v1\0");
         let bitmap_owner = get(b"mgbfs_bitmap_accept_packet_v1\0");
         let select = get(b"mgbfs_dense_bitmap_select_local_v1\0");
-        if [route, codec, bitmap_owner, select]
+        if [route, bitmap_owner, select]
             .iter()
             .any(|symbol| symbol.is_null())
+            || (!self.is_local_rank() && codec.is_null())
         {
             return None;
         }
@@ -1164,17 +1186,19 @@ impl PacketConfig {
         self.pack4_wire_owner = None;
         self.bitmap_owner =
             Some(unsafe { std::mem::transmute::<*mut c_void, BitmapPacketOwnerFn>(bitmap_owner) });
-        self.codec = Some(PacketCodec::RankLocal {
-            domain,
-            world,
-            owner,
-            id_bytes: if (domain - 1) / u64::from(world) <= u64::from(u32::MAX) {
-                4
-            } else {
-                8
-            },
-            codec: unsafe { std::mem::transmute::<*mut c_void, PacketRankFn>(codec) },
-        });
+        if !self.is_local_rank() {
+            self.codec = Some(PacketCodec::RankLocal {
+                domain,
+                world,
+                owner,
+                id_bytes: if (domain - 1) / u64::from(world) <= u64::from(u32::MAX) {
+                    4
+                } else {
+                    8
+                },
+                codec: unsafe { std::mem::transmute::<*mut c_void, PacketRankFn>(codec) },
+            });
+        }
         Some(self)
     }
 
@@ -1182,7 +1206,7 @@ impl PacketConfig {
         config: Option<Self>,
         route_provenance: bool,
     ) -> Result<Option<Self>> {
-        if route_provenance {
+        if route_provenance || config.is_some_and(Self::is_local_rank) {
             return Ok(config);
         }
         let (adaptive, link_override_ns_per_kib) =
@@ -1424,8 +1448,8 @@ impl PacketConfig {
                 None
             };
         Ok(Some(Self {
-            endpoint,
-            wire,
+            endpoint: Some(endpoint),
+            wire: Some(wire),
             bitmap_owner,
             bitmap_batch,
             pack4_owner,
@@ -1922,7 +1946,7 @@ pub(super) struct PacketRuntime {
     pub(super) client: Option<PacketClient>,
     // Stream::drop drains outstanding copies before any packet buffer can
     // be returned to the session cache or freed.
-    pub(super) stream: Stream,
+    pub(super) stream: Option<Stream>,
     carousel: Option<TransmitCarousel>,
     tx: Vec<TransmitSlot>,
     receive: Option<ReceiveCarousel>,
@@ -1961,12 +1985,25 @@ impl PacketRuntime {
             return Err("SEGMENT_PACKET_GENERATOR_RANGE".into());
         }
         // Admission includes the bounded producer tile independently of TX/RX.
-        let factor = crate::generic_distributed_memory::compact_producer_factor(plan.world);
+        let local_rank = config.is_local_rank();
+        if local_rank != plan.dense_local_direct_rank
+            || (local_rank && (plan.world != 1 || config.direct_rank_action().is_none()))
+        {
+            return Err("DENSE_LOCAL_DIRECT_RANK_LAYOUT".into());
+        }
+        let factor = if local_rank {
+            1
+        } else {
+            crate::generic_distributed_memory::compact_producer_factor(plan.world)
+        };
         let row_budget = plan.queue_capacity.saturating_mul(factor).min(0x7fff_fffe);
         let producer_batch = (row_budget / generators).max(1).min(plan.batch);
         let producer_rows = producer_batch
             .checked_mul(generators)
             .ok_or("SEGMENT_PACKET_PRODUCER_SIZE")?;
+        if local_rank && producer_rows > plan.queue_capacity {
+            return Err("DENSE_LOCAL_DIRECT_RANK_QUEUE_CAPACITY".into());
+        }
         let metadata_words = (plan.world as usize)
             .checked_mul(plan.shards as usize)
             .and_then(|words| words.checked_add(PACKET_ROUTE_STATUS_WORDS))
@@ -1987,17 +2024,23 @@ impl PacketRuntime {
         } else {
             None
         };
-        let route_receive_progress = plan.compact_packet_slots == 3
-            || (route_metadata.is_some()
-                && (plan.compact_route_lookahead
-                    || std::env::var("MGBFS_SEGMENT_PACKET_ROUTE_PROGRESS").as_deref() == Ok("1")));
+        let route_receive_progress = !local_rank
+            && (plan.compact_packet_slots == 3
+                || (route_metadata.is_some()
+                    && (plan.compact_route_lookahead
+                        || std::env::var("MGBFS_SEGMENT_PACKET_ROUTE_PROGRESS").as_deref()
+                            == Ok("1"))));
         let mut transport = Self::new_exchange(
             config,
             id,
             plan.shards,
             plan.queue_capacity,
             plan.queue_payload_bytes(),
-            [plan.compact_packet_slots, plan.compact_receive_slots],
+            if local_rank {
+                [0, 0]
+            } else {
+                [plan.compact_packet_slots, plan.compact_receive_slots]
+            },
             device,
         )?;
         transport.route_metadata = route_metadata;
@@ -2018,18 +2061,21 @@ impl PacketRuntime {
         device: i32,
     ) -> Result<Self> {
         let [tx_slots, rx_slots] = slots;
-        let descriptors = shards.min(queue_capacity);
+        let local_rank = config.is_local_rank();
+        let descriptors = if local_rank { 0 } else { shards.min(queue_capacity) };
         let wire_payload_bytes = match config.codec {
             Some(PacketCodec::Binary(..)) => 8,
             Some(PacketCodec::Range16(..)) => state_bytes / 4,
             Some(PacketCodec::Pack4(_)) => 0,
             Some(PacketCodec::RankLocal { .. }) => 0,
+            None if local_rank => 0,
             None => state_bytes,
         };
         let wire_record_bytes = match config.codec {
             Some(PacketCodec::Pack4(_)) => 16,
             Some(PacketCodec::RankLocal { id_bytes, .. }) => id_bytes as usize,
             Some(_) => 8,
+            None if local_rank => 0,
             None => std::mem::size_of::<GenericRouteRecord>(),
         };
         let decoded_bytes = if config.codec.is_some()
@@ -2100,7 +2146,7 @@ impl PacketRuntime {
             rx,
             wire_payload_bytes,
             wire_record_bytes,
-            stream: Stream::new(device)?,
+            stream: (!local_rank).then(|| Stream::new(device)).transpose()?,
             header: Vec::with_capacity(packet.header),
             incoming_runs: Vec::with_capacity(descriptors as usize),
             incoming_owner: Vec::with_capacity(descriptors as usize),
@@ -2134,10 +2180,10 @@ impl PacketRuntime {
         width: usize,
         input: QueueSide,
     ) -> Result<()> {
-        let pack_stream = self
-            .carousel
-            .as_ref()
-            .map_or(&self.stream, |ring| &ring.pack);
+        let pack_stream = match &self.carousel {
+            Some(ring) => &ring.pack,
+            None => self.stream.as_ref().ok_or("SEGMENT_PACKET_EXCHANGE_STREAM")?,
+        };
         let st = pack_stream.ptr;
         let transmit = &self.tx[slot];
         let layout = PacketBytes::new(
@@ -2210,9 +2256,21 @@ impl PacketRuntime {
     fn tx_bytes(&self) -> usize {
         self.tx.iter().map(|slot| slot.payload.bytes).sum()
     }
+    pub(super) fn direct_rank_action(&self) -> Option<&'static str> {
+        self.config.direct_rank_action()
+    }
+    pub(super) fn direct_rank_candidates(&self) -> u64 {
+        self.rank_route_candidates
+    }
+    fn exchange_stream(&self) -> Result<&Stream> {
+        self.stream
+            .as_ref()
+            .ok_or_else(|| "SEGMENT_PACKET_EXCHANGE_STREAM".into())
+    }
     fn drain_after_abort(&self) -> Result<()> {
+        let stream = self.exchange_stream()?.ptr;
         let transfer = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-            cudaStreamSynchronize(self.stream.ptr)
+            cudaStreamSynchronize(stream)
         });
         let packing = if let Some(ring) = &self.carousel {
             crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
@@ -2369,7 +2427,7 @@ impl PacketRuntime {
                 Ok(TransmitPoll::PollHub(Some(entry)))
             }
             Some((entry, TransmitProgress::Submitted(deadline))) => {
-                match unsafe { cudaStreamQuery(self.stream.ptr) } {
+                match unsafe { cudaStreamQuery(self.exchange_stream()?.ptr) } {
                     0 => {
                         self.finish_rank_link_sample(entry.packet);
                         self.client()?.send(PacketFrame::Ack(entry.packet))?;
@@ -2405,22 +2463,28 @@ impl PacketRuntime {
     }
 
     fn start_rank_link_sample(&mut self, packet: Packet, bytes: u64) {
+        let Some(stream) = &self.stream else {
+            return;
+        };
         if let Some(sampler) = self
             .auto_rank_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
         {
-            sampler.begin(packet, bytes, self.stream.ptr);
+            sampler.begin(packet, bytes, stream.ptr);
         }
     }
 
     fn end_rank_link_sample(&mut self, packet: Packet) {
+        let Some(stream) = &self.stream else {
+            return;
+        };
         if let Some(sampler) = self
             .auto_rank_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
         {
-            sampler.end(packet, self.stream.ptr);
+            sampler.end(packet, stream.ptr);
         }
     }
 
@@ -3280,13 +3344,13 @@ impl SegmentedDistributedBfs {
             return Ok(());
         }
         if !source {
-            transport.queue_unpack(ctx, packet, 0, &transport.stream)?;
+            transport.queue_unpack(ctx, packet, 0, transport.exchange_stream()?)?;
         }
         // Local rows and the outgoing packet occupy independent buffers.
         if source && !source_owner.is_empty() {
             self.packet_owner(source_owner, future, transport.config)?;
         }
-        let stream = transport.stream.ptr;
+        let stream = transport.exchange_stream()?.ptr;
         wait_packet_stream(transport.client()?, stream, stop)?;
         if source {
             transport.finish_rank_link_sample(packet);
@@ -3307,10 +3371,11 @@ impl SegmentedDistributedBfs {
         if let Some(transport) = self
             .packet
             .as_mut()
-            .filter(|transport| transport.client.is_none())
+            .filter(|transport| !transport.config.is_local_rank() && transport.client.is_none())
         {
             let p = &self.plan;
-            let client = transport.config.endpoint.connect(
+            let endpoint = transport.config.endpoint.ok_or("SEGMENT_PACKET_ENDPOINT")?;
+            let client = endpoint.connect(
                 self.rank,
                 p.world,
                 p.shards,
@@ -3577,7 +3642,7 @@ impl SegmentedDistributedBfs {
                 // Only a source that has not sealed can stop a layer. Once the hub
                 // commits, every rank must complete its boundary collective.
                 check_packet_stop(stop)?;
-                if !progress_during_route {
+                if !transport.config.is_local_rank() && !progress_during_route {
                     while self.service_source_grant(transport, future, &mut stats, stop)? {}
                 }
                 let previous_prefetch = prefetched.take();
@@ -3815,6 +3880,9 @@ impl SegmentedDistributedBfs {
                     if destination == rank {
                         continue;
                     }
+                    if transport.config.is_local_rank() {
+                        return Err("DENSE_LOCAL_DIRECT_RANK_REMOTE_DESTINATION".into());
+                    }
                     let last = peer.last().ok_or("SEGMENT_PACKET_EMPTY_PEER")?;
                     let destination_rows = last.tile_begin + last.rows - first.tile_begin;
                     if destination_rows > p.queue_capacity {
@@ -3930,6 +3998,12 @@ impl SegmentedDistributedBfs {
                 cursor = next_cursor;
             }
         }
+        if transport.config.is_local_rank() {
+            // The local owner waves have drained. A stop before commit leaves
+            // the next bank private and does not invalidate a communicator.
+            check_packet_stop(stop)?;
+            return Ok(stats);
+        }
         self.wait_for_transmit_room(transport, 1, future, &mut stats, stop)?;
         let epoch = transport.epoch;
         transport.client()?.send(PacketFrame::Seal(epoch))?;
@@ -3999,6 +4073,19 @@ impl SegmentedDistributedBfs {
         self.remote_records_sent = transport.sent_rows;
         if execution.is_ok() {
             transport.epoch += 1;
+        }
+        if transport.config.is_local_rank() {
+            self.packet = Some(transport);
+            self.generation_staging = staging;
+            if execution.is_err() {
+                self.quiesce()?;
+            }
+            return match execution {
+                Ok(stats) => Ok(Ok(stats)),
+                Err(PacketError::Terminal(code)) if packet_prefix_stop(code) => Ok(Err(code)),
+                Err(PacketError::Terminal(code)) => Err(format!("SEGMENTED_OWNER_{code}")),
+                Err(PacketError::Failure(error)) => Err(error),
+            };
         }
         let mut terminal = transport
             .client
