@@ -373,6 +373,70 @@ def test_session_analytic_complete_binary_swaps_keep_exact_layers_and_words(tmp_
     assert (len(sizes), sizes[1], sizes[-1]) == (33, 1024, 1)
 
 
+def test_session_analytic_binary_tree_keeps_exact_layers_and_words(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in ("MGBFS_NATIVE_DISTRIBUTED_NEAREST", _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def graph_of(start, edges):
+        moves = []
+        for left, right in edges:
+            move = list(range(len(start)))
+            move[left], move[right] = right, left
+            moves.append(move)
+        return GraphDefinition.permutation(moves, start)
+
+    start = [0, 1, 0, 0, 1, 1, 0]
+    edges = [(0, 1), (1, 2), (1, 3), (3, 4), (3, 5), (5, 6), (1, 3)]
+    graph = graph_of(start, edges)
+    exact_layers = graph.exact_layers(35)
+    terminal = exact_layers[-1][0]
+    nearby = graph.successor(start, 2)
+    targets = [[0] * len(start), nearby]
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.bfs(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=[terminal])
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert all(result.report["backend"] == "analytic_independent_permutation"
+               for result in (traversal, nearest, window))
+    assert sum(traversal.layer_sizes) == 35
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert sorted(traversal.iter_states(depth)) == sorted(map(tuple, layer))
+
+    distance = len(exact_layers) - 1
+    assert distance > 2 and nearest.report["d_min"] == distance
+    assert nearest.report["path_count"] == 1
+    word = next(nearest.iter_paths())["generator_ids"]
+    state = start
+    for label in word:
+        state = graph.successor(state, label)
+    assert len(word) == distance and state == terminal
+
+    assert window.report["d_min"] == 1 and window.report["completed_through_length"] == 2
+    words = _records(window)
+    assert words == _oracle(graph, targets, 2)
+    assert all(graph.successor(start, label) != start for label in range(graph.generator_count))
+    assert words[1, (6,)] == words[1, (6, 0)] == 1
+
+    compile_layers = workload_geometry.IndependentPermutationLayers.compile
+    assert compile_layers(graph_of(start, [*edges, (2, 4)])) is None
+    wide_edges = [(0, 1), (1, 2), *((0, p) for p in range(3, 32))]
+    large = compile_layers(graph_of([7, -11] * 16, wide_edges))
+    assert large.domain == 601_080_390 and large.layer_sizes()[1] == 17
+
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 3)
+    assert compile_layers(graph) is None
+
+
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
 def test_session_analytic_product_nearest_preserves_directed_labels(tmp_path, monkeypatch, direction):
     from multigpubfs.api import BfsSession

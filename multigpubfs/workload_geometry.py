@@ -867,6 +867,178 @@ class _BinaryCompleteTranspositionFactor:
 
 
 @dataclass(frozen=True)
+class _BinaryTreeDistances:
+    """Sum the unit transport required across each unique tree edge."""
+
+    target: tuple
+    symbols: tuple
+    edges: tuple
+    check: Callable[[], None]
+
+    def balances(self, state):
+        self.check()
+        if len(state) != len(self.target):
+            return None
+        one = self.symbols[1]
+        if any(value not in self.symbols for value in state):
+            return None
+        balances = [int(source == one) - int(target == one) for source, target in zip(state, self.target)]
+        for child, parent, _ in self.edges:
+            balances[parent] += balances[child]
+        return balances if balances[0] == 0 else None
+
+    def get(self, state):
+        balances = self.balances(state)
+        return None if balances is None else sum(map(abs, balances))
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _BinaryTreeTranspositionFactor:
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    edges: tuple
+    children: tuple
+    initial_counts: tuple
+    prefixes: tuple
+    sizes: tuple
+
+    @classmethod
+    def compile(cls, positions, seed, moves, budget, check):
+        width = len(positions)
+        symbols = Counter(seed)
+        if width < 4 or len(symbols) != 2 or len(moves) != width - 1:
+            return None, budget
+        neighbors = [[] for _ in positions]
+        for move, label in moves:
+            if check is not None:
+                check()
+            changed = [index for index, source in enumerate(move) if index != source]
+            if len(changed) != 2:
+                return None, budget
+            left, right = changed
+            neighbors[left].append((right, label))
+            neighbors[right].append((left, label))
+        if max(map(len, neighbors)) <= 2:
+            return None, budget  # Paths have their own certificate.
+
+        children = [[] for _ in positions]
+        order = [0]
+        seen = {0}
+        edges = []
+        for parent in order:
+            for child, label in neighbors[parent]:
+                if child not in seen:
+                    seen.add(child)
+                    order.append(child)
+                    children[parent].append(child)
+                    edges.append((child, parent, label))
+        if len(order) != width:
+            return None, budget
+        edges.reverse()
+        # Track the less frequent symbol to reduce the count dimension.
+        zero, one = sorted(symbols, key=lambda value: (-symbols[value], value))
+        ones = symbols[one]
+        initial = [int(value == one) for value in seed]
+        for child, parent, _ in edges:
+            initial[parent] += initial[child]
+
+        # Prefix tables index (ones, internal edge cost) for each rooted
+        # subtree. Charge each convolution pair before allocating outputs.
+        prefixes = [None] * width
+        for node in reversed(order):
+            if check is not None:
+                check()
+            tables = [{(0, 0): 1, (1, 0): 1}]
+            for child in children[node]:
+                previous = tables[-1]
+                child_totals = prefixes[child][-1]
+                terms = len(previous) * len(child_totals)
+                if terms > budget:
+                    return None, budget
+                budget -= terms
+                following = Counter()
+                for (prior_count, prior_cost), prior_ways in previous.items():
+                    for i, ((count, cost), ways) in enumerate(child_totals.items()):
+                        if check is not None and i % 256 == 0:
+                            check()
+                        total = prior_count + count
+                        if total <= ones:
+                            following[total, prior_cost + cost + abs(count - initial[child])] += prior_ways * ways
+                tables.append(following)
+            prefixes[node] = tuple(tables)
+        root = {cost: ways for (count, cost), ways in prefixes[0][-1].items() if count == ones}
+        sizes = tuple(root.get(depth, 0) for depth in range(max(root) + 1))
+        children = tuple(map(tuple, children))
+        return cls(positions, seed, (zero, one), tuple(edges), children, tuple(initial), tuple(prefixes), sizes), budget
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.seed)
+
+        def visit(node, child_count, ones, cost):
+            if child_count == 0:
+                state[node] = self.symbols[ones]
+                yield None
+                return
+            child = self.children[node][child_count - 1]
+            previous = self.prefixes[node][child_count - 1]
+            for count, internal in self.prefixes[child][-1]:
+                rest = ones - count, cost - internal - abs(count - self.initial_counts[child])
+                if rest not in previous:
+                    continue
+                for _ in visit(child, len(self.children[child]), count, internal):
+                    yield from visit(node, child_count - 1, *rest)
+
+        for _ in visit(0, len(self.children[0]), self.initial_counts[0], depth):
+            yield tuple(state)
+
+    def start_distances(self, check):
+        return self.target_distances(self.seed, check)[0]
+
+    def target_distances(self, target, check):
+        # The connected orbit includes a state with an equal-edge loop,
+        # even when every edge changes the particular start state.
+        return _BinaryTreeDistances(target, self.symbols, self.edges, check), 1
+
+    def shortest_word(self, target, _lookup, check):
+        distances = self.target_distances(target, check)[0]
+        balances = distances.balances(self.seed)
+        if balances is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        state = list(self.seed)
+        one = self.symbols[1]
+        remaining = sum(map(abs, balances))
+        while remaining:
+            check()
+            for child, parent, label in self.edges:
+                balance = balances[child]
+                if not balance:
+                    continue
+                source, destination = (child, parent) if balance > 0 else (parent, child)
+                if state[source] == one and state[destination] != one:
+                    state[source], state[destination] = state[destination], state[source]
+                    balances[child] += -1 if balance > 0 else 1
+                    remaining -= 1
+                    yield label
+                    break
+            else:
+                # A nonzero flow has an occupied source and an empty sink,
+                # hence a legal forward swap on a path between them.
+                raise RuntimeError("ANALYTIC_BINARY_TREE_FLOW_MISMATCH")
+
+
+@dataclass(frozen=True)
 class _CompleteTranspositionFactor:
     positions: tuple
     seed: tuple
@@ -1031,7 +1203,7 @@ class IndependentPermutationLayers:
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
-        | _BinaryCompleteTranspositionFactor | _CyclicPermutationFactor, ...
+        | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor, ...
     ]
     sizes: tuple
     domain: int
@@ -1071,6 +1243,10 @@ class IndependentPermutationLayers:
             state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
             seed = tuple(start[position] for position in positions)
             factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
+            if factor is None and not complete_transpositions_only and not coupled:
+                factor, remaining_coefficients = _BinaryTreeTranspositionFactor.compile(
+                    positions, seed, moves, remaining_coefficients, check,
+                )
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
             if factor is None and (complete_transpositions_only or len(projected) == 1):
@@ -1112,8 +1288,9 @@ class IndependentPermutationLayers:
                     moves_by_label[label] = len(components), move
             components.append(factor)
 
-        complete_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor)
-        if not components or len(components) == 1 and not isinstance(components[0], complete_factors):
+        standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
+                              _BinaryTreeTranspositionFactor)
+        if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
             return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
