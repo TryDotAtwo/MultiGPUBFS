@@ -201,6 +201,10 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
                     entry["sha256"] = layer_hash.hexdigest()
                     line = (_JSON_ENCODER.encode(entry) + "\n").encode("utf-8")
                     write_all(index, line)
+                    # Delayed allocation can report a disk or quota error here,
+                    # after both writes succeeded. Accept only durable layers.
+                    os.fsync(states.fileno())
+                    os.fsync(index.fileno())
             except OSError as error:
                 if error.errno not in {errno.ENOSPC, errno.EDQUOT}:
                     raise
@@ -208,6 +212,8 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
             if disk_limited or line is None:
                 states.truncate(offset)
                 index.truncate(index_bytes)
+                os.fsync(states.fileno())
+                os.fsync(index.fileno())
                 break
             index_hash.update(line)
             index_bytes += len(line)
@@ -216,9 +222,6 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
             previous_small = current if len(current) < sample_limit else []
             current = sample
             state_hash = pending_hash
-        for stream in (states, index):
-            stream.flush()
-            os.fsync(stream.fileno())
     manifest = {
         "schema": 1, "rank": 0, "world": 1,
         "graph_digest": graph.digest(), "state_width": graph.state_elements,

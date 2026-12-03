@@ -1239,6 +1239,51 @@ def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, fil
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
 
 
+def test_analytic_archive_discards_layer_when_sync_reports_disk_full(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    graph = GraphDefinition.permutation(
+        [[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], [1, 0, 2, 3, 4, 5],
+    )
+    failed_depth = 2
+    exact = graph.exact_layers(4)
+    expected = exact[:failed_depth]
+    row_bytes = graph.state_elements * 8
+    output = tmp_path / "archive"
+    archive = output / "states-all"
+    layer_index = archive / "layers.jsonl"
+    fsync = os.fsync
+    failed = False
+
+    def fail_index_sync(fd):
+        nonlocal failed
+        if not failed and layer_index.is_file() and os.path.samestat(os.fstat(fd), layer_index.stat()):
+            lines = layer_index.read_bytes().splitlines()
+            if lines and json.loads(lines[-1])["depth"] == failed_depth:
+                # The complete layer reached the file handles before writeback failed.
+                assert (archive / "states.bin").stat().st_size == sum(map(len, exact[:failed_depth + 1])) * row_bytes
+                failed = True
+                raise OSError(errno.ENOSPC, "injected delayed allocation failure")
+        return fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_index_sync)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, output=output, save_all_states=True)
+
+    assert failed
+    assert (result.report["status"], result.report["reason"]) == ("INCOMPLETE", "STATE_ARCHIVE_DISK_BUDGET")
+    assert result.archived_through_depth == failed_depth - 1
+    assert result.layer_sizes == list(map(len, expected))
+    assert len(layer_index.read_bytes().splitlines()) == failed_depth
+    assert (archive / "states.bin").stat().st_size == sum(map(len, expected)) * row_bytes
+    for depth, layer in enumerate(expected):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+    with pytest.raises(IndexError, match="STATE_ARCHIVE_DEPTH_UNAVAILABLE"):
+        list(result.iter_states(failed_depth))
+
+
 def test_disk_budget_receipt_distinguishes_computed_and_archived_depths():
     from multigpubfs.traversal_receipt import _archive_prefix
 
