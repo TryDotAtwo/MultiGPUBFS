@@ -726,6 +726,79 @@ def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport, al
     assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
 
 
+@pytest.mark.parametrize("control_has_shape", [False, True])
+@pytest.mark.parametrize("generation_transfer", [False, True])
+def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, generation_transfer):
+    from dataclasses import replace
+
+    from multigpubfs.api import _traversal_exchange_env
+    from multigpubfs.execution_selection import order_execution_candidates
+    from multigpubfs.memory_admission import (
+        COMPACT_CAROUSEL_ARM, TraversalMemory, compact_carousel_control, compile_traversal_arms,
+    )
+
+    graph = _binary_graph()
+    base = TraversalMemory("segmented24", "warp", "DEFAULT", {"shards": 1})
+    caps = dict(segmented_exact_exchange_v1=True, segmented_packet_transport_v1=True,
+                segmented_generation_transfer_v1=generation_transfer)
+    tx_env = "MGBFS_SEGMENT_PACKET_RING_SLOTS"
+    rx_env = "MGBFS_SEGMENT_PACKET_RX_SLOTS"
+
+    def compile_arms(env, preset="balanced"):
+        return compile_traversal_arms(
+            graph, preset, base, lambda _: base, caps, env, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        )
+
+    arms = compile_arms({})
+    control = compact_carousel_control(arms)
+    assert control == ("hash_generation_control" if generation_transfer else "segmented_exchange_compact")
+    ordinary = arms[control].memory
+    carousel = arms[COMPACT_CAROUSEL_ARM].memory
+    assert carousel == replace(ordinary, workers=replace(ordinary.workers, compact_packet_slots="3"))
+    assert COMPACT_CAROUSEL_ARM not in compile_arms({tx_env: "1"})
+    assert COMPACT_CAROUSEL_ARM not in compile_arms({}, preset="maxmemory")
+    for external in (False, True):
+        options, env = carousel.compile_launch({})
+        launch_env = _traversal_exchange_env(env, caps, 2, options["transport"], "balanced", False,
+                                             lambda: "127.0.0.1:12345", external=external)
+        assert (launch_env[tx_env], launch_env[rx_env]) == ("3", "3")
+
+    def launch(candidate, _target, depth, _deadline):
+        ring = candidate == COMPACT_CAROUSEL_ARM
+        packet = None
+        plan = dict(world=2, shards=1, batch=128, queue_capacity=256, capacity=4096, state_bytes=8)
+        if candidate != "current":
+            plan["compact_transport"] = True
+            packet = dict(protocol="nccl_compact_credit_v2" if ring else "nccl_compact_credit_v1")
+            if ring or control_has_shape:
+                slots = 3 if ring else 1
+                packet.update(tx_exchange_slots=slots, rx_exchange_slots=slots, producer_slots=1,
+                              tx_pack_stream_separate=ring, rx_unpack_stream_separate=ring,
+                              producer_rows=256, wire_record_bytes_per_row=32, wire_state_bytes_per_row=16)
+                if ring:
+                    plan.update(compact_packet_slots=3, compact_receive_slots=3)
+        elapsed = 1.0 if ring else 2.0 if candidate == control else 3.0
+        return dict(_prefix_report(depth, elapsed), world=2, rank_plans=[plan.copy() for _ in range(2)],
+                    segment_memory_by_rank=[dict(exact_exchange=True, packet_transport=packet.copy() if packet else None,
+                                                 admitted_batch=128, segment_strategy="warp", resident_codec="unpacked-soa")
+                                            for _ in range(2)])
+
+    candidates = order_execution_candidates(("current", COMPACT_CAROUSEL_ARM, control), {})
+    assert candidates == ["current", control, COMPACT_CAROUSEL_ARM]
+    selected, evidence = choose_execution(graph, candidates, "balanced", monotonic() + 3, launch, pilot_depth=16)
+    if not control_has_shape:
+        assert selected == control
+        assert evidence["compact_carousel_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
+        return
+    assert selected == COMPACT_CAROUSEL_ARM
+    assert evidence["compact_carousel_comparison"]["control"] == control
+    production = launch(selected, None, 16, None)
+    assert confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][-1]["packet_transport"]["rx_exchange_slots"] = 1
+    assert not confirms_execution(evidence, production)
+
+
 @pytest.mark.parametrize("candidate", ["ranked_dense_adaptive", "hash_generation_adaptive", "ranked_dense_xor_pull"])
 @pytest.mark.parametrize("depth", [None, 1, 2, 3, 4])
 def test_production_adaptation_must_occur_in_measured_window(candidate, depth):

@@ -9,6 +9,7 @@ from time import monotonic
 from ._topspin import FrontierUnavailable
 from .memory_admission import (
     COLD_HISTORY_ARM,
+    COMPACT_CAROUSEL_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
     DENSE_COLOR_CONTROLS,
@@ -29,6 +30,7 @@ from .memory_admission import (
     MAX_DENSE_PULL_WORKSPACE_BYTES,
     WIDE_SENDER_FILTER_ARM,
     WIDE_SENDER_FILTER_CONTROL,
+    compact_carousel_control,
 )
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
@@ -60,11 +62,14 @@ _MATCHED_CONTROLS = (
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
-_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM}
+_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {
+    DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM,
+}
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_DEDUP_EXCHANGES,
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
+    COMPACT_CAROUSEL_ARM: "compact",
     "hash_generation_control": "compact",
     WIDE_SENDER_FILTER_ARM: "compact",
     "hash_generator_reduced_compact": "compact",
@@ -115,8 +120,10 @@ def _dense_color_comparison_key(candidate):
 def _matched_controls(candidates):
     generation = tuple((arm, _dense_generation_control(arm, candidates)) for arm in candidates
                        if arm in DENSE_GENERATION_ARMS)
+    control = compact_carousel_control(candidates)
+    carousel = ((COMPACT_CAROUSEL_ARM, control),) if COMPACT_CAROUSEL_ARM in candidates and control else ()
     # The interval delegation control can itself require its cyclic control.
-    return (*generation, *_MATCHED_CONTROLS)
+    return (*generation, *carousel, *_MATCHED_CONTROLS)
 
 
 def automatic_selection_seconds(max_seconds):
@@ -433,6 +440,28 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base[timing] is None:
         return base["candidate"], evidence
     comparable = [row for row in comparable if row[timing] is not None]
+    carousel = next((row for row in comparable if row["candidate"] == COMPACT_CAROUSEL_ARM), None)
+    if carousel is not None:
+        control_key = compact_carousel_control([row["candidate"] for row in comparable])
+        control = next((row for row in comparable if row["candidate"] == control_key), None)
+        if control is None:
+            evidence["compact_carousel_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+        elif (not _matched_rank_geometry(carousel, control)
+                or carousel.get("admitted_batches") is None
+                or carousel["admitted_batches"] != control.get("admitted_batches")
+                or carousel["compact_carousel_shape"] != control.get("compact_carousel_shape")):
+            evidence["compact_carousel_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+        elif carousel[timing] >= control[timing]:
+            evidence["compact_carousel_comparison"] = "MATCHED_CONTROL_FASTER_OR_EQUAL"
+        else:
+            evidence["compact_carousel_comparison"] = {
+                "control": control_key, "timing_basis": timing,
+                "carousel_seconds": carousel[timing], "control_seconds": control[timing],
+            }
+        if not isinstance(evidence["compact_carousel_comparison"], dict):
+            if carousel is base:
+                return base["candidate"], evidence
+            comparable.remove(carousel)
     if wide_filter is not None and wide_filter in comparable:
         if wide_control not in comparable or wide_filter[timing] >= wide_control[timing]:
             evidence["wide_sender_filter_comparison"] = "MATCHED_CONTROL_FASTER_OR_UNMEASURED"
@@ -757,7 +786,7 @@ def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
-                  "dense_color_layout", "dense_mixed_interval_shape"):
+                  "dense_color_layout", "dense_mixed_interval_shape", "compact_carousel_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1288,6 +1317,39 @@ def _segmented_exchange(report):
     return None
 
 
+def _compact_carousel_shape(report, slots):
+    if _segmented_exchange(report) != "compact":
+        return None
+    ranks = report["segment_memory_by_rank"]
+    plans = report.get("rank_plans") or ()
+    if len(plans) != len(ranks):
+        return None
+    # These are invariant across the two schedules. Protocol v2 and the
+    # dedicated pack/unpack streams are specific to TX3/RX3.
+    rank_fields = ("segment_strategy", "resident_codec", "owner_lanes", "banks", "actual_queue_capacity",
+                   "configured_segment_rows", "compact_positions", "admitted_owner_cuts", "bitmap_owner_page",
+                   "bitmap_logical_owner", "bitmap_owner_rows", "hash_lookup_series_limit", "batch_owner_tile",
+                   "batch_hash_merge_rows", "batch_hash_prefix_probe")
+    packet_fields = ("producer_rows", "wire_record_bytes_per_row", "wire_state_bytes_per_row", "pack4_direct_owner",
+                     "byte_direct_owner", "wide_sender_filter_policy", "rank_prefilter_policy")
+    ring = slots == 3
+    shape = []
+    for plan, rank in zip(plans, ranks):
+        packet = rank["packet_transport"]
+        if (not isinstance(plan, dict) or plan.get("compact_transport") is not True
+                or plan.get("compact_route_lookahead", False) is not False
+                or plan.get("compact_packet_slots", 1) != slots or plan.get("compact_receive_slots", 1) != slots
+                or packet.get("protocol") != ("nccl_compact_credit_v2" if ring else "nccl_compact_credit_v1")
+                or packet.get("tx_exchange_slots") != slots or packet.get("rx_exchange_slots") != slots
+                or packet.get("producer_slots") != 1
+                or packet.get("tx_pack_stream_separate") is not ring
+                or packet.get("rx_unpack_stream_separate") is not ring):
+            return None
+        shape.append(dict({key: rank.get(key) for key in rank_fields},
+                          **{key: packet.get(key) for key in packet_fields}))
+    return {"owner_cuts": report.get("owner_cuts"), "ranks": shape}
+
+
 def _wide_sender_checkpoints(checkpoints, expanded_depths, totals):
     if not isinstance(checkpoints, list) or len(checkpoints) != min(expanded_depths, _PILOT_DEPTH) + 1:
         return False
@@ -1455,6 +1517,13 @@ def confirms_execution(selection, report):
         selection["production_transport"] = realized
         selection["production_transport_confirmed"] = realized == exchange
         if realized != exchange:
+            return False
+    if selection.get("selected") == COMPACT_CAROUSEL_ARM:
+        shape = _compact_carousel_shape(report, 3)
+        selection["production_transport_confirmed"] = (
+            shape is not None and shape == selection.get("selected_compact_carousel_shape")
+        )
+        if not selection["production_transport_confirmed"]:
             return False
     if selection.get("selected") == "ranked_dense_grouped":
         indexes = _dense_prefix_indexes(report)
@@ -1677,6 +1746,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if base is None:
         raise ValueError("EXECUTION_DENSE_GENERATION_REQUIRES_REFERENCE")
     fallback = base if fallback is None else fallback
+    carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
     local_domain = (dense_domains or {}).get(LOCAL_DIRECT_RANK_ARM)
@@ -1701,6 +1771,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             or not isinstance(result.get("wide_sender_filter_comparison"), dict)
         ):
             selected = result["selected"] = WIDE_SENDER_FILTER_CONTROL if WIDE_SENDER_FILTER_CONTROL in candidates else fallback
+        if selected == COMPACT_CAROUSEL_ARM and (
+            result["status"] != "MEASURED" or not isinstance(result.get("compact_carousel_comparison"), dict)
+        ):
+            selected = result["selected"] = carousel_control or base
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
@@ -1845,6 +1919,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "SEGMENTED_EXCHANGE_NOT_VERIFIED"
                     continue
                 attempt["transport"] = realized
+            if candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
+                challenger = candidate == COMPACT_CAROUSEL_ARM
+                shape = _compact_carousel_shape(report, 3 if challenger else 1)
+                if challenger and shape is None:
+                    attempt["comparison_excluded"] = "COMPACT_CAROUSEL_NOT_VERIFIED"
+                    continue
+                if shape is not None:
+                    attempt["compact_carousel_shape"] = shape
             if WIDE_SENDER_FILTER_ARM in candidates and candidate in (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL):
                 adaptive = candidate == WIDE_SENDER_FILTER_ARM
                 sender = _wide_sender_evidence(report, adaptive=adaptive, expanded_depths=len(sizes) - int(not complete))
@@ -2156,6 +2238,9 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         candidates.remove(DENSE_DIRECT_OWNER_ARM)
     if WIDE_SENDER_FILTER_ARM in candidates and WIDE_SENDER_FILTER_CONTROL not in candidates:
         candidates.remove(WIDE_SENDER_FILTER_ARM)
+    carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
+    if carousel_control is None and COMPACT_CAROUSEL_ARM in candidates:
+        candidates.remove(COMPACT_CAROUSEL_ARM)
     if DENSE_MIXED_INTERVAL_ARM in candidates and DENSE_MIXED_INTERVAL_CONTROL not in candidates:
         candidates.remove(DENSE_MIXED_INTERVAL_ARM)
         if DENSE_INTERVAL_GENERATION_ARM in candidates:
@@ -2182,6 +2267,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
                   "hash_generation_control", WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
+    if carousel_control is not None:
+        priority.insert(priority.index(carousel_control) + 1, COMPACT_CAROUSEL_ARM)
     if preset == "maxmemory":
         # Try storage and index plans before changes to the generation or
         # packet processing schedule.
@@ -2498,7 +2585,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "DIRECT_RANK_PLAN_NOT_VERIFIED", "SEGMENTED_EXCHANGE_NOT_VERIFIED", "HASH_FULL_HISTORY_NOT_VERIFIED",
             "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED", "DENSE_COLOR_PLAN_NOT_VERIFIED",
             "LOOP_FREE_ROUTE_NOT_VERIFIED", "DENSE_GENERATION_PLAN_NOT_VERIFIED",
-            "MIXED_INTERVAL_PLAN_NOT_VERIFIED",
+            "MIXED_INTERVAL_PLAN_NOT_VERIFIED", "COMPACT_CAROUSEL_NOT_VERIFIED",
         }
     }
     rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
@@ -2509,6 +2596,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
     if isinstance(final.get("dense_mixed_interval_comparison"), str):
         rejected_in_final.add(DENSE_MIXED_INTERVAL_ARM)
+    if final.get("compact_carousel_comparison") in ("CONTROL_GEOMETRY_UNVERIFIED", "MATCHED_CONTROL_FASTER_OR_EQUAL"):
+        rejected_in_final.add(COMPACT_CAROUSEL_ARM)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
     recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
@@ -2540,7 +2629,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             final_times = final["compared_seconds"]
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
-            fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape")
+            fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
+                      "compact_carousel_shape")
             if len(final_times) > 1 and all(
                 key in earlier and all(earlier[key].get(field) == later[key].get(field) for field in fields)
                 for key in final_times

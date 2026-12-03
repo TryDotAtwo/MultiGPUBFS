@@ -64,6 +64,14 @@ WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
 WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
 WIDE_SENDER_FILTER_AUTO_ABI = "segmented_wide_sender_filter_auto_v1"
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
+COMPACT_CAROUSEL_ARM = "segmented_exchange_compact_carousel"
+
+
+def compact_carousel_control(candidates):
+    # A hash generation control replaces the ordinary compact recipe when
+    # both would execute the same work. Neither uses adaptive delegation.
+    return next((key for key in ("segmented_exchange_compact", WIDE_SENDER_FILTER_CONTROL)
+                 if key in candidates), None)
 
 
 def bitmap_owner_interval_kind(graph) -> Literal["ordinal", "multiset"] | None:
@@ -936,6 +944,7 @@ class WorkerPlan:
     dense_prefix: Literal["auto", "flat", "grouped"] | None = None
     dense_active_index: Literal["0"] | None = None
     dense_color_bits: Literal["2", "3"] | None = None
+    compact_packet_slots: Literal["3"] | None = None
     cold_history: ColdHistoryBudget | None = None
 
     def apply(self, env: dict[str, str]) -> dict[str, str]:
@@ -958,6 +967,8 @@ class WorkerPlan:
             ("MGBFS_BITMAP_DENSE_PREFIX", self.dense_prefix),
             ("MGBFS_BITMAP_DENSE_ACTIVE_INDEX", self.dense_active_index),
             (DENSE_COLOR_BITS_ENV, self.dense_color_bits),
+            ("MGBFS_SEGMENT_PACKET_RING_SLOTS", self.compact_packet_slots),
+            ("MGBFS_SEGMENT_PACKET_RX_SLOTS", self.compact_packet_slots),
         ):
             if value is not None:
                 worker_env[setting] = value
@@ -1312,6 +1323,18 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 workers = replace(memory.workers, hash_index_host_bytes="0")
                 arms[key] = replace(arm, memory=replace(memory, workers=workers))
 
+    if (automatic and preset == "balanced" and world > 1 and compact_allowed and not save_all_states
+            and capabilities.get("segmented_packet_transport_v1") is True
+            and capabilities.get("segmented_exact_exchange_v1") is True
+            and not explicit_frontier_environment(env)
+            and baseline.launch_options.get("transport") is None
+            and "packet_slots" not in baseline.launch_options):
+        control = arms.get(compact_carousel_control(arms))
+        if control is not None and control.memory.launch_options.get("transport") == "compact":
+            # Native admission charges the extra transport windows before launch.
+            workers = replace(control.memory.workers, compact_packet_slots="3")
+            arms[COMPACT_CAROUSEL_ARM] = replace(control, memory=replace(control.memory, workers=workers))
+
     if dense is not None:
         domain, certified = dense_geometry
         for key, candidate in ranked_dense_arms(
@@ -1340,7 +1363,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in DENSE_GENERATION_ARMS
-                          and key not in (COLD_HISTORY_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM)), None)
+                          and key not in (COLD_HISTORY_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
+                                          COMPACT_CAROUSEL_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
         elif (COLD_HISTORY_ARM in candidates and not any(
