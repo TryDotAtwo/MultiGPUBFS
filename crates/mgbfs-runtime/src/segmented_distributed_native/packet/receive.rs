@@ -79,6 +79,7 @@ pub(super) struct ReceiveCarousel {
     pub(super) peak_double: usize,
     pub(super) overlap_fills: u64,
     pub(super) overlap_wire: u64,
+    wire_received_packets: u64,
 }
 
 impl ReceiveCarousel {
@@ -98,6 +99,7 @@ impl ReceiveCarousel {
             peak_double: 0,
             overlap_fills: 0,
             overlap_wire: 0,
+            wire_received_packets: 0,
         })
     }
 
@@ -369,6 +371,7 @@ impl PacketRuntime {
                 self.client()?.send(PacketFrame::Received(packet))?;
                 let ring = self.receive.as_mut().ok_or("SEGMENT_PACKET_RX_MISSING")?;
                 ring.wire_slot = None;
+                ring.wire_received_packets = ring.wire_received_packets.saturating_add(1);
                 if owners.iter().any(|&(_, stream)| stream_pending(stream)) {
                     ring.overlap_wire += 1;
                 }
@@ -650,7 +653,7 @@ impl SegmentedDistributedBfs {
             for lease in &wave {
                 let source = transport.owner_source_rank(lease, self.rank)?;
                 let mut packet_error = None;
-                let recorded = self.window_record_edges(lease.span, source, |waiting_for_slot| {
+                let recorded = self.window_record_edges(lease.span, source, |wait_wire_packets| {
                     let peer_abort = transport.client()?.terminal_code();
                     if peer_abort != 0 {
                         packet_error = Some(PacketError::Terminal(peer_abort));
@@ -661,17 +664,27 @@ impl SegmentedDistributedBfs {
                         2 => return Err("TIME_LIMIT".into()),
                         _ => {}
                     }
-                    if !waiting_for_slot {
+                    let Some(wait_wire_packets) = wait_wire_packets else {
                         return Ok(false);
-                    }
+                    };
                     // The running wave still owns its source buffers. Only
                     // advance the carousel, without accepting another wave.
-                    transport
-                        .progress_carousel(ctx, stats, &transport_stop, &[], sealed)
-                        .map_err(|error| {
-                            packet_error = Some(error);
-                            "SEGMENTED_WINDOW_PACKET_PROGRESS".into()
-                        })
+                    let before = transport
+                        .receive
+                        .as_ref()
+                        .map_or(0, |ring| ring.wire_received_packets);
+                    let progress =
+                        transport.progress_carousel(ctx, stats, &transport_stop, &[], sealed);
+                    let after = transport
+                        .receive
+                        .as_ref()
+                        .map_or(0, |ring| ring.wire_received_packets);
+                    *wait_wire_packets =
+                        wait_wire_packets.saturating_add(after.saturating_sub(before));
+                    progress.map_err(|error| {
+                        packet_error = Some(error);
+                        "SEGMENTED_WINDOW_PACKET_PROGRESS".into()
+                    })
                 });
                 if let Some(error) = packet_error {
                     return Err(error);

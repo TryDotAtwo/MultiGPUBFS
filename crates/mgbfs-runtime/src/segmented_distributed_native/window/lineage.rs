@@ -180,6 +180,7 @@ pub(super) struct LineageTile {
     buffer_wait: Duration,
     buffer_waits: u64,
     buffer_wait_packet_progress_polls: u64,
+    buffer_wait_wire_received_packets: u64,
 }
 
 impl LineageTile {
@@ -218,6 +219,7 @@ impl LineageTile {
             buffer_wait: Duration::ZERO,
             buffer_waits: 0,
             buffer_wait_packet_progress_polls: 0,
+            buffer_wait_wire_received_packets: 0,
         })
     }
 
@@ -227,6 +229,7 @@ impl LineageTile {
             "device_slots": DEVICE_SLOTS, "buffer_wait_seconds": self.buffer_wait.as_secs_f64(),
             "buffer_waits": self.buffer_waits,
             "buffer_wait_packet_progress_polls": self.buffer_wait_packet_progress_polls,
+            "buffer_wait_wire_received_packets": self.buffer_wait_wire_received_packets,
         })
     }
 
@@ -252,7 +255,7 @@ impl LineageTile {
     fn acquire(
         &mut self,
         writer: &mut Writer,
-        checkpoint: &mut impl FnMut(bool) -> Result<bool>,
+        checkpoint: &mut impl FnMut(Option<&mut u64>) -> Result<bool>,
     ) -> Result<Slot> {
         self.dispatch_copies(writer)?;
         if let Some(slot) = self.free.pop() {
@@ -263,7 +266,7 @@ impl LineageTile {
         let result = (|| loop {
             // All pinned slots are leased. Progress packet transfers, but keep
             // the source lease until its last GPU lookup below has completed.
-            if checkpoint(true)? {
+            if checkpoint(Some(&mut self.buffer_wait_wire_received_packets))? {
                 self.buffer_wait_packet_progress_polls += 1;
             }
             if let Some(batch) = writer.reclaim_timeout(Duration::from_micros(100)) {
@@ -312,7 +315,7 @@ impl LineageTile {
         catalog: LineageCatalog<'_>,
         owner: &Stream,
         writer: &mut Writer,
-        mut checkpoint: impl FnMut(bool) -> Result<bool>,
+        mut checkpoint: impl FnMut(Option<&mut u64>) -> Result<bool>,
     ) -> Result<()> {
         let LineageSource {
             plan,
@@ -353,7 +356,7 @@ impl LineageTile {
         let submitted = (|| -> Result<()> {
             let mut begin = 0;
             while begin < span.rows {
-                checkpoint(false)?;
+                checkpoint(None)?;
                 let count = (span.rows - begin).min(TILE_ROWS);
                 let slot = self.acquire(writer, &mut checkpoint)?;
                 let tile = &self.device[self.next];
