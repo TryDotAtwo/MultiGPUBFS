@@ -1351,7 +1351,18 @@ def test_session_certifies_complete_cyclic_step_catalogue(tmp_path, monkeypatch)
     assert workload_geometry.MatrixTranslationProductLayers.compile(box(128)) is None
 
 
-def test_session_certifies_synchronized_modular_shifts(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "periods,modulus,shared_step,inconsistent,large_periods",
+    [
+        ((4,) * 3, 4, 2, (1, 1, 0), (3,) * 18),
+        ((4, 6) * 2, 12, 10, (1, 4, 1, 4), (2, 4) * 10 + (2,) * 6),
+    ],
+)
+def test_session_certifies_synchronized_modular_shifts(
+    tmp_path, monkeypatch, periods, modulus, shared_step, inconsistent, large_periods,
+):
+    from math import lcm, prod
+
     from multigpubfs import workload_geometry
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
@@ -1360,16 +1371,17 @@ def test_session_certifies_synchronized_modular_shifts(tmp_path, monkeypatch):
     for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
         monkeypatch.delenv(setting, raising=False)
 
-    def translations(axes, *, modulus=4, shared_step=2, extra=None):
+    def translations(periods, modulus, shared_step, extra=None):
+        axes = len(periods)
         width = axes + 1
         units = [tuple(int(row == axis) for row in range(axes)) for axis in range(axes)]
-        diagonal = (shared_step,) * axes
+        diagonal = tuple(shared_step % period for period in periods)
         shifts = [(0,) * axes, *units, diagonal, diagonal]
         if extra is not None:
             shifts.append(extra)
         matrices = [
             ([
-                int(row == col) + (shift[row] if row < axes and col == axes else 0)
+                int(row == col) + (shift[row] * (modulus // periods[row]) if row < axes and col == axes else 0)
                 for row in range(width) for col in range(width)
             ], modulus)
             for shift in shifts
@@ -1377,11 +1389,16 @@ def test_session_certifies_synchronized_modular_shifts(tmp_path, monkeypatch):
         start = [(i - 1) % modulus for i in range(axes)] + [1]
         return GraphDefinition.matrix(width, 1, matrices, start)
 
-    # Over Z/4 the shared move can only reach phases 0 and 2.
-    graph = translations(3)
+    # The shared quotient has a proper reachable subgroup. With unequal
+    # periods the label projects to 2 mod 4 and 4 mod 6.
+    graph = translations(periods, modulus, shared_step)
     assert workload_geometry.CyclicTranslationLayers.compile(graph) is None
-    exact = graph.exact_layers(4**3)
-    targets = [[2, 2, 3, 0], [2, 2, 3, 1]]
+    exact = graph.exact_layers(prod(periods))
+    end = [
+        (graph.start[axis] + (shared_step + int(axis == 0)) * (modulus // period)) % modulus
+        for axis, period in enumerate(periods)
+    ]
+    targets = [end + [0], end + [1]]
     expected = _oracle(graph, targets, 3)
     with open_session(gpus=2, output_root=tmp_path) as session:
         traversal = session.traverse(graph, save_all_states=True)
@@ -1398,18 +1415,29 @@ def test_session_certifies_synchronized_modular_shifts(tmp_path, monkeypatch):
     assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
     assert window.report["completed_through_length"] == 3
     assert _records(window) == expected
-    assert {(1, (1, 4)), (1, (1, 5)), (1, (0, 1, 5))} <= expected.keys()
+    shared_label = len(periods) + 1
+    assert {
+        (1, (1, shared_label)), (1, (1, shared_label + 1)), (1, (0, 1, shared_label + 1)),
+    } <= expected.keys()
 
-    # The extra partial shift invalidates the shared-shift formula.
-    different = translations(3, extra=(1, 1, 0))
+    # The extra move is consistent within individual period classes in the
+    # mixed case, but fails the common residue condition modulo gcd(4, 6).
+    different = translations(periods, modulus, shared_step, extra=inconsistent)
     assert workload_geometry.MatrixTranslationProductLayers.compile(different) is None
-    assert (0, (6,)) in _oracle(different, [[0, 1, 1, 1]], 1)
-    assert not _oracle(graph, [[0, 1, 1, 1]], 1)
+    extra_label = shared_label + 2
+    bad_target = different.successor(different.start, extra_label)
+    assert (0, (extra_label,)) in _oracle(different, [bad_target], 1)
+    assert not _oracle(graph, [bad_target], 1)
 
-    large = translations(18, modulus=3, shared_step=1)
+    large_modulus = lcm(*large_periods)
+    large = translations(large_periods, large_modulus, shared_step=large_modulus - 1)
     plan = workload_geometry.MatrixTranslationProductLayers.compile(large)
-    assert plan.domain == sum(plan.layer_sizes()) == 3**18
-    assert plan.layer_sizes()[1] == 19
+    assert plan.domain == sum(plan.layer_sizes()) == prod(large_periods)
+    assert plan.layer_sizes()[1] == len(large_periods) + 1
+    with monkeypatch.context() as budget:
+        # The common cycle table needs the lcm even if each period fits.
+        budget.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", lcm(*periods) - 1)
+        assert workload_geometry.MatrixTranslationProductLayers.compile(graph) is None
     monkeypatch.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 100)
     assert workload_geometry.MatrixTranslationProductLayers.compile(large) is None
 

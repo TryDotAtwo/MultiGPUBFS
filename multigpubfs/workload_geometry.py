@@ -1863,15 +1863,42 @@ def _best_synchronized_shift(counts, options):
                for shift, cost, offsets in options)
 
 
+def _common_cyclic_shift(phases, periods):
+    """Lift a move to one residue modulo lcm(periods), if consistent."""
+    shift, combined_period = 0, 1
+    for phase, period in zip(phases, periods):
+        overlap = gcd(combined_period, period)
+        quotient, remainder = divmod(phase - shift, overlap)
+        if remainder:
+            return None
+        reduced_period = period // overlap
+        if reduced_period > 1:
+            inverse = pow(combined_period // overlap, -1, reduced_period)
+            shift += combined_period * (quotient * inverse % reduced_period)
+            combined_period *= reduced_period
+    return shift
+
+
+def _phase_histograms(width, period, check):
+    factorials = tuple(factorial(n) for n in range(width + 1))
+    end = width + period - 1
+    for bars in combinations(range(end), period - 1):
+        if check is not None:
+            check()
+        counts = tuple(right - left - 1 for left, right in zip((-1, *bars), (*bars, end)))
+        yield counts, factorials[width] // prod(factorials[count] for count in counts)
+
+
 @dataclass(frozen=True)
 class _SynchronizedTranslationFactor:
-    """One-step coordinate moves plus uniform simultaneous modular shifts."""
+    """One-step coordinate moves plus shifts by a common cyclic parameter."""
 
     positions: tuple
     seed: tuple
     modulus: int
     strides: tuple
-    period: int
+    phase_ranges: tuple[range, ...]
+    phase_count: int
     unit_labels: tuple
     shared: "_CyclicFactor"
     options: tuple
@@ -1882,8 +1909,9 @@ class _SynchronizedTranslationFactor:
     def compile(cls, positions, seed, modulus, strides, moves, state_limit, work_limit,
                 coefficient_limit, layer_cost, check):
         width = len(positions)
-        period = modulus // strides[0]
-        if width < 2 or period > state_limit or any(modulus // stride != period for stride in strides):
+        periods = tuple(modulus // stride for stride in strides)
+        common_period = lcm(*periods)
+        if width < 2 or common_period > state_limit:
             return None
         labels, shared = {}, {}
         for shift, label in moves:
@@ -1893,44 +1921,54 @@ class _SynchronizedTranslationFactor:
             active = [i for i, step in enumerate(vector) if step]
             if len(active) == 1 and vector[active[0]] == 1:
                 labels[active[0]] = label
-            elif vector[0] and all(step == vector[0] for step in vector):
-                shared[vector[0]] = label
             else:
-                return None
+                parameter = _common_cyclic_shift(vector, periods)
+                if parameter is None:
+                    return None
+                shared[parameter] = label
         if len(labels) != width or not shared:
             return None
 
         # Shared shifts commute with local steps. For a net shared shift k,
-        # each remaining phase must advance (phase - k) modulo the period.
+        # each phase needs (phase - k) modulo its own period local steps.
         # The shortest word uses the best attainable k. Its cost depends
-        # only on how many coordinates have each target phase.
-        expansions = period * len(shared)
-        phase_options = period // gcd(period, *shared)
-        coefficient_work = comb(width + period - 1, width) * period * (1 + phase_options)
+        # only on the phase counts among coordinates of each period.
+        by_period = Counter(periods)
+        phase_count = sum(by_period)
+        expansions = common_period * len(shared)
+        phase_options = common_period // gcd(common_period, *shared)
+        histogram_count = prod(comb(count + period - 1, count) for period, count in by_period.items())
+        coefficient_work = histogram_count * phase_count * (1 + phase_options)
         if expansions > work_limit or coefficient_work > coefficient_limit:
             return None
-        cycle = _CyclicFactor.compile(period, shared, check)
-        options = tuple((shift, cost, tuple((phase - shift) % period for phase in range(period)))
-                        for shift, cost in enumerate(cycle.distances) if cost >= 0)
+        cycle = _CyclicFactor.compile(common_period, shared, check)
+        options = tuple(
+            (shift, cost, tuple((phase - shift) % period for period in by_period for phase in range(period)))
+            for shift, cost in enumerate(cycle.distances) if cost >= 0
+        )
 
         histograms, sizes = {}, Counter()
-        factorials = tuple(factorial(n) for n in range(width + 1))
-        end = width + period - 1
-        for bars in combinations(range(end), period - 1):
+        per_period = (_phase_histograms(count, period, check) for period, count in by_period.items())
+        for local_histograms in product(*per_period):
             if check is not None:
                 check()
-            counts = tuple(right - left - 1 for left, right in zip((-1, *bars), (*bars, end)))
+            counts = tuple(count for local_counts, _ in local_histograms for count in local_counts)
             depth, _ = _best_synchronized_shift(counts, options)
             histograms.setdefault(depth, []).append(counts)
-            sizes[depth] += factorials[width] // prod(factorials[count] for count in counts)
+            sizes[depth] += prod(multiplicity for _, multiplicity in local_histograms)
         layer_count = max(sizes) + 1
         if coefficient_work + layer_count * layer_cost > coefficient_limit:
             return None
         histograms = tuple(tuple(histograms.get(depth, ())) for depth in range(layer_count))
         sizes = tuple(sizes[depth] for depth in range(layer_count))
-        factor = cls(positions, seed, modulus, strides, period, tuple(labels[i] for i in range(width)),
-                     cycle, options, histograms, sizes)
-        return factor, period, expansions, coefficient_work
+        phase_ranges = {}
+        offset = 0
+        for period in by_period:
+            phase_ranges[period] = range(offset, offset + period)
+            offset += period
+        factor = cls(positions, seed, modulus, strides, tuple(phase_ranges[period] for period in periods),
+                     phase_count, tuple(labels[i] for i in range(width)), cycle, options, histograms, sizes)
+        return factor, common_period, expansions, coefficient_work
 
     def layer_sizes(self):
         return self.sizes
@@ -1942,20 +1980,22 @@ class _SynchronizedTranslationFactor:
             if axis == len(state):
                 yield tuple(state)
                 return
-            for phase, count in enumerate(counts):
-                if count:
-                    counts[phase] -= 1
+            phase_range = self.phase_ranges[axis]
+            for index in phase_range:
+                if counts[index]:
+                    counts[index] -= 1
+                    phase = index - phase_range.start
                     state[axis] = (self.seed[axis] + self.strides[axis] * phase) % self.modulus
                     yield from visit(axis + 1, counts)
-                    counts[phase] += 1
+                    counts[index] += 1
 
         for counts in self.histograms[depth]:
             yield from visit(0, list(counts))
 
     def best_shift(self, phases):
-        counts = [0] * self.period
-        for phase in phases:
-            counts[phase] += 1
+        counts = [0] * self.phase_count
+        for phase, phase_range in zip(phases, self.phase_ranges):
+            counts[phase_range.start + phase] += 1
         return _best_synchronized_shift(counts, self.options)
 
     def phase_distance(self, phases):
@@ -1977,8 +2017,8 @@ class _SynchronizedTranslationFactor:
             current, label = self.shared.parents[current]
             backward.append(label)
         yield from reversed(backward)
-        for phase, label in zip(phases, self.unit_labels):
-            for _ in range((phase - shift) % self.period):
+        for phase, label, phase_range in zip(phases, self.unit_labels, self.phase_ranges):
+            for _ in range((phase - shift) % len(phase_range)):
                 check()
                 yield label
 
