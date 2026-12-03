@@ -467,6 +467,12 @@ def load_activated_catalog(spec, env, graph):
     return catalog, max(0.0, deadline - time.monotonic())
 
 
+def registry_output_refusal(save_all_states):
+    if save_all_states:
+        return {"status": "RECIPE_UNAVAILABLE", "reason": "STATE_ARCHIVE_NOT_IN_PROFILE_SCHEMA"}
+    return None
+
+
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
                            hardware, inventory, packet_address, catalog=None, save_all_states=False):
     from .native_distribution import runtime_identity
@@ -476,8 +482,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
     status = {"status": "NO_COMPATIBLE_PROFILE"}
     if spec is None:
         return None, None
-    if save_all_states:
-        return None, {"status": "RECIPE_UNAVAILABLE", "reason": "STATE_ARCHIVE_NOT_IN_PROFILE_SCHEMA"}
+    refusal = registry_output_refusal(save_all_states)
+    if refusal is not None:
+        return None, refusal
     try:
         with profile_budget(deadline):
             if catalog is None:

@@ -620,9 +620,13 @@ class BfsSession:
                 env.pop(_PATH_SEGMENTED_WINDOW, None)
             devices = self._native_devices(native, env)
             from .profile_selection import (RegistryAdmissionRefused, load_activated_catalog, local_profile_hardware,
-                                            registry_run_receipt, registry_source, select_registry_recipe)
+                                            registry_output_refusal, registry_run_receipt, registry_source,
+                                            select_registry_recipe)
 
             registry = registry_source(self._profile_registry, self._profile_registry_sha256, env) if not manual else None
+            profile_status = registry_output_refusal(save_all_states) if registry is not None else None
+            if profile_status is not None:
+                registry = None
             catalog = discovery_budget = None
             if registry is not None and registry["source"] is None:
                 catalog, discovery_budget = load_activated_catalog(registry, env, graph)
@@ -630,7 +634,7 @@ class BfsSession:
                     registry = None
             deadline = None
             inventory = expected = None
-            recipe, profile_status = None, None
+            recipe = None
             if registry is not None:
                 capabilities = _require_memory_backend(native, env, "segmented24")
                 # The worker inventory is required for native memory admission.

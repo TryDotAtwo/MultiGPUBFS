@@ -400,6 +400,11 @@ class Cluster:
             "dihedral_modes": capabilities.get("dihedral_frontier_arena_modes", 0) or 0,
         })
         registry = job.get("profile_registry")
+        from .profile_selection import registry_output_refusal, registry_run_receipt
+
+        profile_status = registry_output_refusal(save_all_states) if registry is not None else None
+        if profile_status is not None:
+            registry = None
         active_catalog = None
         if rank == 0:
             peers = [self.store.get(prefix + f"preflight/{peer}") for peer in range(world)]
@@ -503,13 +508,13 @@ class Cluster:
             inventory = self.store.get(label)
             return inventory
 
-        recipe = profile_status = expected = profile_deadline = None
+        recipe = expected = profile_deadline = None
         discovery = preflight.get("profile_discovery")
         if discovery is not None and not discovery["matched"]:
             registry = None
         if registry is not None and network:
             from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
-            from .profile_selection import (RegistryRecipe, cluster_hardware, cluster_rank_hardware, registry_run_receipt,
+            from .profile_selection import (RegistryRecipe, cluster_hardware, cluster_rank_hardware,
                                             select_registry_recipe)
 
             # Inventory is required by either policy. Bound the optional phase separately.
