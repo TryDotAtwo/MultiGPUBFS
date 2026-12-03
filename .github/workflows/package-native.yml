@@ -198,7 +198,7 @@ jobs:
               if os.environ['REBUILD_CLI'] != 'true' or os.environ.get('REUSE_MATCHING_CUDA') == '1':
                   required += ('bitmap_dense_ranked_colors_v1', 'bitmap_dense_xor_constant_orbits_v1')
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
-                  required += ('bitmap_dense_xor_i64_states_v1',)
+                  required += ('bitmap_dense_xor_i64_states_v1', 'graph_profile_soft_deadline_v1')
                   if os.environ['FRESH_TARGET'] or os.environ.get('REUSE_MATCHING_CUDA') == '1':
                       required += ('bitmap_dense_local_ranked_colors_v1', 'bitmap_dense_mixed_uneven_pull_v1',
                                    'segmented_wide_sender_filter_auto_v1')
