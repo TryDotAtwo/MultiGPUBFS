@@ -16,6 +16,8 @@ const PREFERRED_PAGE_BYTES: usize = 64 << 10;
 const CHECKPOINT_ROWS: usize = 4096;
 const STAGING: &str = "history.pending";
 const LEVELS: usize = u64::BITS as usize;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) const MAX_INSTALL_FILES: u64 = LEVELS as u64 + 2;
 
 type Key<'a> = (u64, &'a [u8]);
 

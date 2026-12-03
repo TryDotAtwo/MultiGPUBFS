@@ -9,8 +9,8 @@ from uuid import UUID
 def _mountinfo_path(value):
     return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
 
-def inventory(proc=Path('/proc')):
- limits=[];sources=[]
+def inventory(proc=Path('/proc'), *, require_cgroup=False):
+ limits=[];sources=[];checked_cgroup=False;incomplete_cgroup=False
  try:
   for line in (proc/'meminfo').read_text().splitlines():
    if line.startswith('MemAvailable:'):limits.append(int(line.split()[1])*1024);sources.append('MemAvailable')
@@ -41,11 +41,19 @@ def inventory(proc=Path('/proc')):
       maximum=(node/('memory.max' if v2 else 'memory.limit_in_bytes')).read_text().strip()
       current=int((node/('memory.current' if v2 else 'memory.usage_in_bytes')).read_text())
       if maximum!='max' and int(maximum)<1<<60:limits.append(max(0,int(maximum)-current));sources.append(str(node))
-     except (OSError,ValueError):pass
+      checked_cgroup=True
+     except FileNotFoundError:
+      # The top-level cgroup v2 has no memory.max or memory.current files.
+      if v2 and node==mount and root==Path('/') and (mount/'cgroup.controllers').is_file():
+       checked_cgroup=True
+      else:incomplete_cgroup=True
+     except (OSError,ValueError):incomplete_cgroup=True
      if node==mount:break
      node=node.parent
  except (OSError,ValueError):pass
- return {'available_bytes':min(limits) if limits else None,'sources':sources}
+ available=min(limits) if limits else None
+ if require_cgroup and (not checked_cgroup or incomplete_cgroup or 'MemAvailable' not in sources):available=None
+ return {'available_bytes':available,'sources':sources}
 
 
 def kernel_boot_id(proc=Path("/proc")):
@@ -69,6 +77,7 @@ _LOCAL_DISK_FILESYSTEMS = frozenset({
     "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay", "xfs", "zfs",
 })
 STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
+HISTORY_TMPFS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
 
 
 def parse_archive_disk_budget(value):
@@ -93,10 +102,13 @@ class ColdHistoryBudget:
     ram_bytes: int
     disk_bytes: int
     archive_disk_bytes: int | None = None
+    tmpfs_bytes: int | None = None
 
 
-def cold_history_inventory(scratch, proc=Path("/proc")):
-    """Read Linux host and filesystem availability before proposing disk history."""
+def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
+    """Read the actual writable mount and host headroom for exact history."""
+    if medium not in {"disk", "tmpfs"}:
+        raise ValueError("unknown exact history medium")
     try:
         path = Path(scratch).resolve()
         while not path.exists():
@@ -119,17 +131,30 @@ def cold_history_inventory(scratch, proc=Path("/proc")):
             point = _mountinfo_path(fields[4])
             depth = len(point.parts)
             if path.is_relative_to(point) and (mount is None or depth >= mount[0]):
-                mount = (depth, right.split()[0], fields[5].split(","))
-        if mount is None or mount[1] not in _LOCAL_DISK_FILESYSTEMS or "rw" not in mount[2]:
+                kind, _, options = right.split()[:3]
+                mount = (depth, kind, fields[5].split(","), options.split(","))
+        kinds = {"tmpfs"} if medium == "tmpfs" else _LOCAL_DISK_FILESYSTEMS
+        if mount is None or mount[1] not in kinds or "rw" not in mount[2]:
             return None
         volume = os.statvfs(path)
         if volume.f_flag & os.ST_RDONLY:
             return None
-        ram = inventory(proc)["available_bytes"]
+        if medium == "tmpfs":
+            # Count actual memory, including the file pages, only on a host
+            # where the mount cannot swap and uses base pages by default.
+            swaps = (proc / "swaps").read_text().splitlines()
+            if (not swaps or len(swaps) != 1 or not swaps[0].startswith("Filename")
+                    or any(option.startswith("huge=") and option not in {"huge=never", "huge=0"}
+                           for option in mount[3])):
+                return None
+        ram = inventory(proc, require_cgroup=medium == "tmpfs")["available_bytes"]
         if ram is None:
             return None
-        return {"node": node, "directory": str(path), "ram_bytes": ram,
-                "disk_bytes": volume.f_frsize * volume.f_bavail}
+        result = {"node": node, "directory": str(path), "ram_bytes": ram}
+        space = volume.f_frsize * volume.f_bavail
+        if medium == "tmpfs":
+            return dict(result, tmpfs_bytes=space, tmpfs_device=device)
+        return dict(result, disk_bytes=space)
     except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
         return None
 
@@ -192,6 +217,30 @@ def cold_history_budgets(rank_observations, *, archive_state_elements=None, hist
         ram, disk, implicit_archive = limits[row["node"]]
         budgets.append(ColdHistoryBudget(row["directory"], ram, disk, cap or implicit_archive))
     return tuple(budgets)
+
+
+def tmpfs_history_budgets(rank_observations):
+    """Share one observed filesystem and one host/cgroup memory pool among local ranks."""
+    rows = tuple(rank_observations)
+    if not rows or any(
+        not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key]
+                                             for key in ("node", "directory", "tmpfs_device"))
+        or not all(type(row.get(key)) is int and row[key] > 0 for key in ("ram_bytes", "tmpfs_bytes"))
+        for row in rows
+    ):
+        return ()
+    if len({(row["node"], row["tmpfs_device"]) for row in rows}) != 1:
+        return ()
+    count = len(rows)
+    # The quarter of available host/cgroup memory includes both userspace
+    # scratch and tmpfs data pages. Leave additional room for file metadata.
+    per_rank = min(row["ram_bytes"] for row in rows) // (4 * count)
+    scratch = min(64 << 20, per_rank // 4)
+    volume_share = min(row["tmpfs_bytes"] for row in rows) // (2 * count)
+    files = min(volume_share, per_rank - scratch - (1 << 20)) // (1 << 20) * (1 << 20)
+    if scratch < 1 << 20 or files < 2 << 20:
+        return ()
+    return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files) for row in rows)
 
 
 def admit(graph,world=1,external=False,output=None):

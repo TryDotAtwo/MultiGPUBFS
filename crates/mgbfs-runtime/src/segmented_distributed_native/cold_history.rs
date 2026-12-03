@@ -1,14 +1,16 @@
 //! Bounded per-rank staging for moving an exact completed layer to disk.
 use super::{state_hash, GenericRouteRecord, OwnerProgress, QueueSide, SegmentedDistributedBfs};
 use crate::segmented_history::disk::{
-    io_error as io, reserve_file, DiskHistory, HashPrefixes, StateOrder,
+    io_error as io, reserve_file, DiskHistory, HashPrefixes, StateOrder, MAX_INSTALL_FILES,
 };
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaStreamSynchronize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    mem::{size_of, size_of_val},
+    mem::{size_of, size_of_val, MaybeUninit},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -19,6 +21,7 @@ const IO_BYTES: usize = 64 << 10;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const CANCELLED: &str = "EXACT_HISTORY_CANCELLED";
 const DEADLINE: &str = "EXACT_HISTORY_DEADLINE";
+const TMPFS_LIMIT: &str = "EXACT_HISTORY_TMPFS_LIMIT";
 pub(super) const OWNER_CANCELLED: u32 = u32::MAX - 1;
 pub(super) const OWNER_DEADLINE: u32 = u32::MAX;
 
@@ -39,14 +42,114 @@ pub(super) fn stop_reason(error: &str) -> u32 {
 }
 
 #[derive(Clone, Debug)]
+struct TmpfsHistory {
+    identity: String,
+    page_reserve: u64,
+}
+
+impl TmpfsHistory {
+    fn certify(path: &Path, ranks: u32, quota: u64) -> Result<Self> {
+        let file = File::open(path).map_err(|_| "EXACT_HISTORY_TMPFS_DIRECTORY")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "EXACT_HISTORY_TMPFS_DIRECTORY")?;
+        let mut filesystem = MaybeUninit::<libc::statfs>::uninit();
+        if !meta.is_dir()
+            || unsafe { libc::fstatfs(file.as_raw_fd(), filesystem.as_mut_ptr()) } != 0
+        {
+            return Err("EXACT_HISTORY_TMPFS_DIRECTORY".into());
+        }
+        let filesystem = unsafe { filesystem.assume_init() };
+        if filesystem.f_type as u32 != libc::TMPFS_MAGIC as u32 {
+            return Err("EXACT_HISTORY_TMPFS_REQUIRED".into());
+        }
+        let swaps = fs::read_to_string("/proc/swaps").map_err(|_| "EXACT_HISTORY_TMPFS_SWAP")?;
+        let mut lines = swaps.lines();
+        if !lines
+            .next()
+            .is_some_and(|line| line.starts_with("Filename"))
+            || lines.next().is_some()
+        {
+            return Err("EXACT_HISTORY_TMPFS_SWAP".into());
+        }
+        let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+            .map_err(|_| "EXACT_HISTORY_TMPFS_MOUNT")?;
+        let mount_id = fdinfo
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .map(str::trim)
+            .ok_or("EXACT_HISTORY_TMPFS_MOUNT")?;
+        let mountinfo =
+            fs::read_to_string("/proc/self/mountinfo").map_err(|_| "EXACT_HISTORY_TMPFS_MOUNT")?;
+        let options = mountinfo
+            .lines()
+            .filter_map(|line| line.split_once(" - "))
+            .find(|(fields, _)| fields.split_whitespace().next() == Some(mount_id))
+            .and_then(|(_, fields)| fields.split_whitespace().nth(2))
+            .ok_or("EXACT_HISTORY_TMPFS_MOUNT")?;
+        let shmem = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
+        let forced = match shmem {
+            Ok(policy) => policy
+                .split_whitespace()
+                .any(|word| matches!(word, "[force]" | "[-2]")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err("EXACT_HISTORY_TMPFS_PAGE_POLICY".into()),
+        };
+        if forced
+            || options.split(',').any(|option| {
+                option.starts_with("huge=") && !matches!(option, "huge=never" | "huge=0")
+            })
+        {
+            return Err("EXACT_HISTORY_TMPFS_PAGE_POLICY".into());
+        }
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 || filesystem.f_bsize <= 0 {
+            return Err("EXACT_HISTORY_TMPFS_PAGE_SIZE".into());
+        }
+        // One final-page rounding allowance per live run, plus the two
+        // sorting or compaction files which can coexist with those runs.
+        let page_reserve = (page as u64)
+            .checked_mul(MAX_INSTALL_FILES)
+            .ok_or(TMPFS_LIMIT)?;
+        let available = (filesystem.f_bavail as u128) * (filesystem.f_bsize as u128);
+        if quota <= page_reserve || u128::from(quota) * u128::from(ranks) > available {
+            return Err(TMPFS_LIMIT.into());
+        }
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
+        let group = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
+        let namespace =
+            fs::read_link("/proc/self/ns/cgroup").map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
+        use std::os::unix::fs::MetadataExt;
+        if boot.trim().is_empty() || group.trim().is_empty() {
+            return Err("EXACT_HISTORY_TMPFS_LOCAL_GROUP".into());
+        }
+        let identity = format!(
+            "{}:{}:{}:{}",
+            boot.trim(),
+            meta.dev(),
+            namespace.display(),
+            group.trim()
+        );
+        let identity = format!("{:x}", Sha256::digest(identity.as_bytes()));
+        Ok(Self {
+            identity,
+            page_reserve,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct ColdHistorySpec {
     parent: PathBuf,
     ram_bytes: usize,
-    disk_bytes: u64,
+    file_bytes: u64,
+    tmpfs: Option<TmpfsHistory>,
 }
 
 impl ColdHistorySpec {
-    pub(super) fn from_env() -> Result<Option<Self>> {
+    pub(super) fn from_env(ranks: u32) -> Result<Option<Self>> {
         let Some(parent) = std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY") else {
             return Ok(None);
         };
@@ -59,16 +162,34 @@ impl ColdHistorySpec {
         }
         let ram_bytes = usize::try_from(limit("MGBFS_SEGMENT_HISTORY_RAM_BYTES")?)
             .map_err(|_| "EXACT_HISTORY_RAM_LIMIT")?;
-        let disk_bytes = limit("MGBFS_SEGMENT_HISTORY_DISK_BYTES")?;
+        let parent = PathBuf::from(parent);
+        let tmpfs_requested = std::env::var_os("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES").is_some();
+        if tmpfs_requested && std::env::var_os("MGBFS_SEGMENT_HISTORY_DISK_BYTES").is_some() {
+            return Err("EXACT_HISTORY_MEDIUM_CONFLICT".into());
+        }
+        let (file_bytes, tmpfs) = if tmpfs_requested {
+            let quota = limit("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES")?;
+            let tmpfs = TmpfsHistory::certify(&parent, ranks, quota)?;
+            (quota - tmpfs.page_reserve, Some(tmpfs))
+        } else {
+            (limit("MGBFS_SEGMENT_HISTORY_DISK_BYTES")?, None)
+        };
         Ok(Some(Self {
-            parent: parent.into(),
+            parent,
             ram_bytes,
-            disk_bytes,
+            file_bytes,
+            tmpfs,
         }))
     }
 
-    fn limits(&self) -> (usize, u64) {
-        (self.ram_bytes, self.disk_bytes)
+    pub(super) fn tmpfs_agreement(&self) -> Option<(&str, usize, u64)> {
+        self.tmpfs.as_ref().map(|tmpfs| {
+            (
+                tmpfs.identity.as_str(),
+                self.ram_bytes,
+                self.file_bytes + tmpfs.page_reserve,
+            )
+        })
     }
 }
 
@@ -92,7 +213,8 @@ pub(super) struct ColdHistory {
     order: StateOrder,
     chunk_rows: usize,
     limits: (usize, u64),
-    scratch_disk_peak: u64,
+    tmpfs_page_reserve: Option<u64>,
+    scratch_file_peak: u64,
     last_io_seconds: f64,
     lookup_duration: Duration,
     owner_filter_duration: Duration,
@@ -110,6 +232,20 @@ fn create(path: &Path, bytes: u64) -> Result<File> {
         .map_err(io)?;
     reserve_file(&file, bytes)?;
     Ok(file)
+}
+
+fn storage_error(tmpfs: bool, error: String) -> String {
+    if !tmpfs {
+        return error;
+    }
+    match error.as_str() {
+        "EXACT_HISTORY_DISK_LIMIT" => TMPFS_LIMIT.into(),
+        "EXACT_HISTORY_DISK_FULL" => "EXACT_HISTORY_TMPFS_FULL".into(),
+        _ => match error.strip_prefix("EXACT_HISTORY_DISK_IO:") {
+            Some(detail) => format!("EXACT_HISTORY_TMPFS_IO:{detail}"),
+            None => error,
+        },
+    }
 }
 
 fn key(row: &[u8]) -> (u64, &[u8]) {
@@ -444,15 +580,17 @@ impl ColdHistory {
             "mgbfs-{}-r{rank}-{started}-{id}",
             std::process::id()
         ));
-        fs::create_dir(&directory).map_err(io)?;
+        let tmpfs = spec.tmpfs.is_some();
+        fs::create_dir(&directory).map_err(|error| storage_error(tmpfs, io(error)))?;
         let directory = JobDirectory(directory);
         let history = DiskHistory::new(
             directory.0.join("index"),
             order,
             state_bytes,
             directory_ram,
-            spec.disk_bytes,
-        )?;
+            spec.file_bytes,
+        )
+        .map_err(|error| storage_error(tmpfs, error))?;
         Ok(Self {
             history,
             directory,
@@ -461,8 +599,9 @@ impl ColdHistory {
             coordinate_bytes: width,
             order,
             chunk_rows,
-            limits: spec.limits(),
-            scratch_disk_peak: 0,
+            limits: (spec.ram_bytes, spec.file_bytes),
+            tmpfs_page_reserve: spec.tmpfs.as_ref().map(|tmpfs| tmpfs.page_reserve),
+            scratch_file_peak: 0,
             last_io_seconds: 0.0,
             lookup_duration: Duration::ZERO,
             owner_filter_duration: Duration::ZERO,
@@ -486,14 +625,11 @@ impl ColdHistory {
         let (compactions, compaction_seconds) = self.history.compaction_work();
         let compaction_bytes =
             self.history.rewritten_rows() * (HASH_BYTES + self.state_bytes) as u128;
-        serde_json::json!({
+        let mut stats = serde_json::json!({
             "rows": self.rows(),
-            "disk_bytes": self.history.bytes(),
             "ram_budget_bytes": self.limits.0,
-            "disk_budget_bytes": self.limits.1,
             "runs": self.history.run_count(),
             "compaction_rewritten_rows": self.history.rewritten_rows().to_string(),
-            "peak_disk_bytes_upper_bound": self.scratch_disk_peak,
             "last_spill_seconds": self.last_io_seconds,
             "lookup": {
                 "completed_batches": lookup.batches,
@@ -518,7 +654,25 @@ impl ColdHistory {
                 "compaction_read_bytes": compaction_bytes.to_string(),
                 "compaction_write_bytes": compaction_bytes.to_string()
             }
-        })
+        });
+        if let Some(page_reserve) = self.tmpfs_page_reserve {
+            stats["storage_medium"] = "tmpfs".into();
+            stats["storage_bytes"] = self.history.bytes().into();
+            let page_bound = self.scratch_file_peak
+                + if self.scratch_file_peak == 0 {
+                    0
+                } else {
+                    page_reserve
+                };
+            stats["peak_storage_bytes_upper_bound"] = page_bound.into();
+            stats["tmpfs_page_reserve_bytes"] = page_reserve.into();
+            stats["tmpfs_budget_bytes"] = (self.limits.1 + page_reserve).into();
+        } else {
+            stats["disk_bytes"] = self.history.bytes().into();
+            stats["peak_disk_bytes_upper_bound"] = self.scratch_file_peak.into();
+            stats["disk_budget_bytes"] = self.limits.1.into();
+        }
+        stats
     }
 
     pub(super) fn filter(
@@ -554,7 +708,7 @@ impl ColdHistory {
             &mut checkpoint,
         );
         self.lookup_duration = self.lookup_duration.saturating_add(started.elapsed());
-        result?;
+        result.map_err(|error| storage_error(self.tmpfs_page_reserve.is_some(), error))?;
         Ok(keep)
     }
 
@@ -571,7 +725,11 @@ impl ColdHistory {
         let started = Instant::now();
         let stride = HASH_BYTES + self.state_bytes;
         let needs_sort = rows > self.chunk_rows as u64;
-        let bound = self.history.peak_install_bytes(rows, needs_sort)?;
+        let tmpfs = self.tmpfs_page_reserve.is_some();
+        let bound = self
+            .history
+            .peak_install_bytes(rows, needs_sort)
+            .map_err(|error| storage_error(tmpfs, error))?;
         let layer_bytes = rows
             .checked_mul(stride as u64)
             .ok_or("EXACT_HISTORY_SIZE")?;
@@ -647,11 +805,11 @@ impl ColdHistory {
                 }
             }
         }
-        self.scratch_disk_peak = self.scratch_disk_peak.max(bound);
+        self.scratch_file_peak = self.scratch_file_peak.max(bound);
         let elapsed = started.elapsed();
         self.last_io_seconds = elapsed.as_secs_f64();
         self.spill_duration = self.spill_duration.saturating_add(elapsed);
-        result
+        result.map_err(|error| storage_error(tmpfs, error))
     }
 
     fn merge_pass(

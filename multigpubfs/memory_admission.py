@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal, TypeAlias, TypedDict
 
-from .host_memory import ColdHistoryBudget, STATE_ARCHIVE_DISK_ENV
+from .host_memory import ColdHistoryBudget, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
 
 
 class TraversalOutput(Enum):
@@ -1065,8 +1065,13 @@ class WorkerPlan:
             worker_env.update(
                 MGBFS_SEGMENT_HISTORY_DIRECTORY=self.cold_history.directory,
                 MGBFS_SEGMENT_HISTORY_RAM_BYTES=str(self.cold_history.ram_bytes),
-                MGBFS_SEGMENT_HISTORY_DISK_BYTES=str(self.cold_history.disk_bytes),
             )
+            if self.cold_history.tmpfs_bytes is None:
+                worker_env.pop(HISTORY_TMPFS_ENV, None)
+                worker_env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"] = str(self.cold_history.disk_bytes)
+            else:
+                worker_env.pop("MGBFS_SEGMENT_HISTORY_DISK_BYTES", None)
+                worker_env[HISTORY_TMPFS_ENV] = str(self.cold_history.tmpfs_bytes)
             if self.cold_history.archive_disk_bytes is not None:
                 worker_env[STATE_ARCHIVE_DISK_ENV] = str(self.cold_history.archive_disk_bytes)
         return worker_env

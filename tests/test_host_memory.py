@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from multigpubfs.host_memory import (
     ColdHistoryBudget, admit, archive_finalization_reserve, cold_history_budgets, cold_history_inventory, inventory,
-    mapped_hash_inventory,
+    mapped_hash_inventory, tmpfs_history_budgets,
 )
 from multigpubfs.graph_definition import GraphDefinition
 class HostMemoryTests(unittest.TestCase):
@@ -71,6 +71,49 @@ class HostMemoryTests(unittest.TestCase):
     self.assertEqual(len(admit(graph,world=2,external=True,output=output)['disk']),1)
 
 class ColdHistoryBudgetTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
+    def test_tmpfs_history_shares_cgroup_headroom_and_keeps_worker_media_exclusive(self):
+        from multigpubfs.memory_admission import WorkerPlan
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            proc, scratch, cgroup = root / "proc", root / "shmem", root / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (proc / "sys/kernel/random").mkdir(parents=True)
+            scratch.mkdir()
+            cgroup.mkdir()
+            (proc / "sys/kernel/random/boot_id").write_text("3ca424c5-1f01-42f9-9d7b-79fa1166f7f8\n")
+            (proc / "meminfo").write_text("MemAvailable: 2097152 kB\n")
+            (proc / "swaps").write_text("Filename\tType\tSize\tUsed\tPriority\n")
+            (proc / "self/cgroup").write_text("0::/group\n")
+            (cgroup / "memory.max").write_text(str(512 << 20))
+            (cgroup / "memory.current").write_text(str(256 << 20))
+            dev = scratch.stat().st_dev
+            (proc / "self/mountinfo").write_text(
+                f"1 0 0:1 /group {cgroup} rw - cgroup2 cgroup rw\n"
+                f"2 0 {os.major(dev)}:{os.minor(dev)} / {scratch} rw - tmpfs tmpfs rw\n"
+            )
+            volume = SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=1 << 19)
+            with patch("multigpubfs.host_memory.os.statvfs", return_value=volume):
+                observation = cold_history_inventory(scratch, proc, medium="tmpfs")
+                self.assertEqual(observation["ram_bytes"], 256 << 20)
+                self.assertIsNone(cold_history_inventory(scratch, proc))
+                (proc / "swaps").write_text("Filename\tType\tSize\tUsed\tPriority\n/dev/swap\tfile\t1\t0\t-2\n")
+                self.assertIsNone(cold_history_inventory(scratch, proc, medium="tmpfs"))
+
+            budgets = tmpfs_history_budgets([observation] * 2)
+            self.assertEqual(budgets, (ColdHistoryBudget(str(scratch), 8 << 20, 0, tmpfs_bytes=23 << 20),) * 2)
+            self.assertFalse(tmpfs_history_budgets([observation, dict(observation, node="another-kernel")]))
+            self.assertFalse(tmpfs_history_budgets([observation, dict(observation, tmpfs_device="0:42")]))
+            disk = "MGBFS_SEGMENT_HISTORY_DISK_BYTES"
+            tmpfs = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
+            worker = WorkerPlan(cold_history=budgets[0]).apply({disk: "1"})
+            self.assertEqual(worker[tmpfs], str(23 << 20))
+            self.assertNotIn(disk, worker)
+            worker = WorkerPlan(cold_history=ColdHistoryBudget(str(scratch), 1 << 20, 1 << 20)).apply(worker)
+            self.assertNotIn(tmpfs, worker)
+            self.assertEqual(worker[disk], str(1 << 20))
+
     def test_disk_quota_keeps_exact_joint_minimum(self):
         archive = archive_finalization_reserve(25) + 8 * 25 + 256
         disk = 2 * ((1 << 20) + archive)
