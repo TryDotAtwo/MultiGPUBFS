@@ -2029,6 +2029,57 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
+@pytest.mark.parametrize("budget", [25.0, 42.0])
+def test_wide_balanced_screen_budgets_a_complete_comparison_and_reuses_full_reports(monkeypatch, budget):
+    from multigpubfs import execution_selection
+    from multigpubfs.memory_admission import DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL
+
+    interval, control = DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL
+    current = "current"
+    others = [f"plan_{index}" for index in range(23)]
+    candidates = (current, *others[:4], control, interval, *others[4:])
+    domain = 1 << 14
+    sizes = _layers(14)
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+    clock, calls = [0.0], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _target, depth, cutoff):
+        calls.append((candidate, depth))
+        cost = 20.0 if candidate == current else 5.15
+        if clock[0] + cost >= cutoff:
+            clock[0] = cutoff
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+        clock[0] += cost
+        report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                      bfs_seconds={control: 1.0, interval: 0.7}.get(candidate, 2.0))
+        if candidate in (control, interval):
+            ranks = _mixed_pull_ranks(domain)
+            if candidate == interval:
+                for rank in ranks:
+                    rank["bitmap_owner_layout"] = "mixed-rank-interval"
+            report.update(world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(14), candidates, "balanced", budget, launch, dense_domains={control: domain, interval: domain},
+    )
+    assert [key for key, _ in calls[:3]] == [current, control, interval]
+    assert clock[0] <= budget and len(calls) < len(candidates)
+    assert selected == interval and evidence["status"] == "MEASURED"
+    assert evidence["scope"] == "FULL_BFS" and evidence["matched_layer_sizes"] == sizes
+    assert evidence["compared_seconds"][interval] < evidence["compared_seconds"][control]
+    screen = evidence.get("screening", evidence)
+    assert others[-1] in screen["screening_deferred_candidates"]
+    if budget == 42.0:
+        assert [key for key, _ in calls].count(interval) == [key for key, _ in calls].count(control) == 1
+        assert [row["candidate"] for row in evidence["final_round"]["attempts"] if row.get("reused_full_pilot")] == [
+            control, interval,
+        ]
+    else:
+        assert "final_round" not in evidence
+
+
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
                                    "slower", "full", "maxmemory"])
 def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):
