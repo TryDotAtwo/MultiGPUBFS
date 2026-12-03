@@ -461,10 +461,12 @@ fn symbol(name: &'static [u8]) -> *mut c_void {
     unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }
 }
 
+const ACTIVE_TILE_LIMIT: u32 = 65_536;
+
 fn active_tile_capacity(tiles: u64) -> Option<u32> {
     // Sorting only pays for sparse lists. Cap their storage and respect the
     // largest tile ID representable by the device active-index ABI.
-    let capacity = (tiles / 8).min(65_536) as u32;
+    let capacity = (tiles / 8).min(u64::from(ACTIVE_TILE_LIMIT)) as u32;
     (capacity >= 8 && tiles <= u64::from(u32::MAX) + 1).then_some(capacity)
 }
 
@@ -608,6 +610,9 @@ impl DenseFns {
                 }
             }
         }
+        if workspace.required(plane_bytes) > available {
+            workspace = workspace.without_pages();
+        }
         Ok(if workspace.required(plane_bytes) > available {
             workspace.sequential()
         } else {
@@ -648,7 +653,7 @@ impl DenseFns {
                 // The same arena also holds the flat offset list when a layer
                 // fits the active-tile fast path.
                 prefix = prefix.max((capacity as usize + 1) * size_of::<u64>());
-                let pages = self.page_workspace(owner_len, tiles, &mut prefix, &mut scratch)?;
+                let pages = self.page_workspace(owner_len, tiles)?;
                 Some(ActiveWorkspace {
                     fns,
                     header,
@@ -670,14 +675,15 @@ impl DenseFns {
         })
     }
 
-    fn page_workspace(
-        self,
-        owner_len: u64,
-        tiles: u64,
-        prefix: &mut usize,
-        scratch: &mut usize,
-    ) -> Result<Option<ActivePageWorkspace>> {
-        if std::env::var("MGBFS_BITMAP_DENSE_ACTIVE_PAGES").as_deref() != Ok("1") {
+    fn page_workspace(self, owner_len: u64, tiles: u64) -> Result<Option<ActivePageWorkspace>> {
+        // The extra level matters once the fixed list cap forces a scan
+        // even though fewer than one eighth of all tiles are occupied.
+        let requested = match std::env::var("MGBFS_BITMAP_DENSE_ACTIVE_PAGES").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => tiles / 8 > u64::from(ACTIVE_TILE_LIMIT),
+        };
+        if !requested {
             return Ok(None);
         }
         let (Some(fns), Some(grouped)) = (self.active_pages, self.grouped) else {
@@ -693,14 +699,14 @@ impl DenseFns {
         crate::generic_native::checked!(mgbfs_dense_bitmap_grouped_prefix_scratch_v1, unsafe {
             (grouped.scratch)(owner_len, &mut offsets, &mut scan)
         })?;
-        *prefix = (*prefix).max(offsets);
-        *scratch = (*scratch).max(scan);
         Ok(Some(ActivePageWorkspace {
             fns,
             grouped,
             capacity: (pages / 2) as u32,
             bytes: usize::try_from(pages.div_ceil(64) * 8)
                 .map_err(|_| "DENSE_BITMAP_SIZE_OVERFLOW")?,
+            prefix: offsets,
+            scan,
         }))
     }
 }
@@ -714,6 +720,8 @@ struct ActivePageWorkspace {
     grouped: DensePrefixFns,
     capacity: u32,
     bytes: usize,
+    prefix: usize,
+    scan: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -758,6 +766,13 @@ pub(super) struct DenseWorkspace {
 }
 
 impl DenseWorkspace {
+    fn without_pages(mut self) -> Self {
+        if let Some(active) = &mut self.active {
+            active.pages = None;
+        }
+        self
+    }
+
     pub(super) fn sequential(self) -> Self {
         Self {
             active: None,
@@ -765,9 +780,17 @@ impl DenseWorkspace {
         }
     }
 
+    fn prefix_bytes(self) -> usize {
+        let pages = self.active.and_then(|active| active.pages);
+        self.prefix.max(pages.map_or(0, |pages| pages.prefix))
+    }
+
     fn scratch(self) -> usize {
-        self.active
-            .map_or(self.scan, |active| active.sort.max(self.scan))
+        self.active.map_or(self.scan, |active| {
+            self.scan
+                .max(active.sort)
+                .max(active.pages.map_or(0, |pages| pages.scan))
+        })
     }
 
     pub(super) fn required(self, bitmap_plane: u64) -> u128 {
@@ -778,7 +801,7 @@ impl DenseWorkspace {
         let extra = self
             .active
             .map_or(0, |active| active.arena_bytes() + 2 * active.header);
-        storage + self.prefix as u128 + self.scratch() as u128 + extra as u128
+        storage + self.prefix_bytes() as u128 + self.scratch() as u128 + extra as u128
     }
 }
 
@@ -904,6 +927,16 @@ impl DenseBitmap {
             None
         };
         let mut dense = Self::try_new(fns, bank_bytes, workspace, colors, device, stream)?;
+        if dense.is_none() && workspace.active.and_then(|active| active.pages).is_some() {
+            dense = Self::try_new(
+                fns,
+                bank_bytes,
+                workspace.without_pages(),
+                None,
+                device,
+                stream,
+            )?;
+        }
         if dense.is_none() && workspace.active.is_some() {
             dense = Self::try_new(
                 fns,
@@ -939,7 +972,7 @@ impl DenseBitmap {
         let Some(banks) = RawBuffer::try_new(buffers, device)? else {
             return Ok(None);
         };
-        let Some(prefix) = RawBuffer::try_new(workspace.prefix, device)? else {
+        let Some(prefix) = RawBuffer::try_new(workspace.prefix_bytes(), device)? else {
             return Ok(None);
         };
         let Some(scan_scratch) = RawBuffer::try_new(workspace.scratch(), device)? else {
