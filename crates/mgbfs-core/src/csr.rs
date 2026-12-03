@@ -271,11 +271,11 @@ mod tests {
 
     fn shard_file(spec: CsrShardSpec, offsets: &[u64], edges: &[u64]) -> (Fixture, [u8; 32]) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let file = Fixture(std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "mgbfs-csr-shard-{}-{}.bin",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
-        )));
+        ));
         let mut bytes = MAGIC.to_vec();
         for word in [
             spec.vertex_count,
@@ -289,13 +289,15 @@ mod tests {
         {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
-        OpenOptions::new()
+        let mut writer = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&file.0)
-            .unwrap()
-            .write_all(&bytes)
+            .open(&path)
             .unwrap();
+        let file = Fixture(path);
+        let written = writer.write_all(&bytes);
+        drop(writer);
+        written.unwrap();
         (file, Sha256::digest(bytes).into())
     }
 
