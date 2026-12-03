@@ -2,7 +2,7 @@
 import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket
 from pathlib import Path
 from .process_control import NativeGraphAdmissionError, query as native_query
-from .network_control import ControlStore
+from .network_control import ControlStore, _deadline_remaining
 from .autotune import _dependency_identity,_transport_variants
 
 def _external_variants(graph,env,allow_gemm=False,hardware_shards=None):
@@ -848,15 +848,29 @@ def _retire_external_preseed_refusal(store, label, rank, world, job, cluster, co
         cluster._close_worker()
 
     prefix = f'{label}/preseed-refusal/'
-    store.put(prefix + f'retired/{rank}', code, deadline=deadline)
-    refusals = [store.get(prefix + f'retired/{peer}', deadline=deadline) for peer in range(world)]
-    if any(refusal != code for refusal in refusals):
-        raise RuntimeError('EXTERNAL_PRESEED_REFUSAL_CONSENSUS_MISMATCH')
-    store.put(prefix + f'consumed/{rank}', True, deadline=deadline)
+    retired = prefix + 'retired/'
+    verdict = prefix + 'verdict'
+    consumed = prefix + 'consumed/'
+
+    def collect(key):
+        while True:
+            values = store.try_get(key, ranks=world, deadline=deadline)
+            if values is not None:
+                return values
+            time.sleep(min(.05, _deadline_remaining(deadline)))
+
+    store.put(retired + str(rank), code, deadline=deadline)
+    if rank == 0:
+        refusals = collect(retired)
+        store.put(verdict, code if refusals == [code] * world else False, deadline=deadline)
+    accepted = store.get(verdict, deadline=deadline) == code
+    store.put(consumed + str(rank), True, deadline=deadline)
     if rank == 0:
         # Rank zero owns the store. Keep it alive until all peers read the verdict.
-        for peer in range(1, world):
-            store.get(prefix + f'consumed/{peer}', deadline=deadline)
+        if not all(value is True for value in collect(consumed)):
+            raise RuntimeError('EXTERNAL_PRESEED_REFUSAL_ACK_MISMATCH')
+    if not accepted:
+        raise RuntimeError('EXTERNAL_PRESEED_REFUSAL_CONSENSUS_MISMATCH')
     error = NativeGraphAdmissionError(f'EXTERNAL_NATIVE_ADMISSION_REFUSED: {code}', code)
     error.drained_rank_output = output
     return error

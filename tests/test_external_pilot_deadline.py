@@ -132,6 +132,24 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
     peer_waiting, peer_exit = Event(), Event()
     coordinator_exit = Event()
     coordinator_exit.set()
+    scalar_reads = [[], []]
+    rank_collections = [set(), set()]
+
+    class ObservedStore:
+        def __init__(self, store, rank):
+            self.store = store
+            self.rank = rank
+
+        def put(self, key, value, **kwargs):
+            return self.store.put(key, value, **kwargs)
+
+        def get(self, key, **kwargs):
+            scalar_reads[self.rank].append(key)
+            return self.store.get(key, **kwargs)
+
+        def try_get(self, key, *, ranks, **kwargs):
+            rank_collections[self.rank].add((key, ranks))
+            return self.store.try_get(key, ranks=ranks, **kwargs)
 
     class Process:
         returncode = None
@@ -158,7 +176,7 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
 
         cluster = SimpleNamespace(_close_worker=close_worker)
         return _retire_external_preseed_refusal(
-            store, "production", rank, 2, job, cluster, code, tmp_path / str(rank),
+            ObservedStore(store, rank), "production", rank, 2, job, cluster, code, tmp_path / str(rank),
         )
 
     code = "DENSE_BITMAP_NO_VRAM"
@@ -169,9 +187,10 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
                                  code if matching else "BITMAP_DOMAIN_NO_VRAM")
             try:
                 assert peer_waiting.wait(2)
-                prefix = "production/preseed-refusal/retired/"
-                assert coordinator.get(prefix + "0", timeout=2) == code
-                assert coordinator.try_get(prefix + "1") is None and not first.done()
+                prefix = "production/preseed-refusal/"
+                assert coordinator.get(prefix + "retired/0", timeout=2) == code
+                assert coordinator.try_get(prefix + "retired/1") is None
+                assert coordinator.try_get(prefix + "verdict") is None and not first.done()
             finally:
                 peer_exit.set()
             for rank, result in enumerate((first, second)):
@@ -182,6 +201,8 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
                 else:
                     with pytest.raises(RuntimeError, match="EXTERNAL_PRESEED_REFUSAL_CONSENSUS_MISMATCH"):
                         result.result(timeout=5)
+            assert scalar_reads == [[prefix + "verdict"], [prefix + "verdict"]]
+            assert rank_collections == [{(prefix + "retired/", 2), (prefix + "consumed/", 2)}, set()]
     finally:
         coordinator.close()
         peer.close()
