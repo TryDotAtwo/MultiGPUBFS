@@ -882,6 +882,40 @@ def test_dense_delegation_reuses_the_certified_adjacent_control():
     assert DENSE_GENERATION_ARM not in compile_arms()
 
 
+def test_mixed_interval_generation_compiles_supported_schedule_only_on_one_host(monkeypatch):
+    from multigpubfs import owner_layout_evidence
+    from multigpubfs.memory_admission import (
+        BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
+        BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI, DENSE_INTERVAL_GENERATION_ARM,
+        DENSE_MIXED_INTERVAL_ARM, RankedDenseArm, TraversalMemory, WorkerPlan, _dense_mixed_interval_arms,
+    )
+
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)),
+    )
+    capabilities = dict.fromkeys((BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
+                                  BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI), True)
+    product = RankedDenseArm(TraversalMemory(
+        "permutation_bitmap", "atomic", "TEST", {"transport": "compact"}, WorkerPlan(direct_rank="1"),
+    ), 9)
+    monkeypatch.setattr(owner_layout_evidence, "mixed_rank_prefers_interval", lambda *args, **kwargs: True)
+    flags = "MGBFS_SEGMENT_GENERATION_OVERLAP"
+
+    def arms(on_one_host, env=None):
+        return _dense_mixed_interval_arms(graph, product, capabilities, env or {}, 2, on_one_host, None)
+
+    built = arms(True)
+    control_options, control_env = built[DENSE_MIXED_INTERVAL_ARM].memory.compile_launch({})
+    delegated_options, delegated_env = built[DENSE_INTERVAL_GENERATION_ARM].memory.compile_launch({})
+    assert delegated_options == control_options
+    assert delegated_env == {**control_env, "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto", flags: "1"}
+    assert DENSE_INTERVAL_GENERATION_ARM not in arms(False)
+    assert DENSE_INTERVAL_GENERATION_ARM not in arms(True, {flags: "0"})
+    capabilities.pop(BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI)
+    older = arms(True)[DENSE_INTERVAL_GENERATION_ARM]
+    assert flags not in older.memory.compile_launch({})[1]
+
+
 def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
     start = list(range(58))
     moves = []

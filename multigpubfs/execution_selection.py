@@ -561,6 +561,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             comparison = "MATCHED_CONTROL_FASTER_OR_EQUAL"
         else:
             comparison = _compare_generation_work(dense_delegation, control, timing, stamps, evidence)
+            if isinstance(comparison, dict):
+                comparison["parent_overlap"] = dense_delegation["generation_parent_overlap"]
         evidence[_dense_generation_comparison_key(candidate)] = comparison
         if isinstance(comparison, str):
             comparable.remove(dense_delegation)
@@ -1254,6 +1256,14 @@ def _generation_window(transfers, first, last):
     return [row for row in transfers["rows"] if first <= row[0] < last]
 
 
+def _generation_parent_overlap(report):
+    # Earlier CLIs only ran the serialized schedule and omit this field.
+    modes = [rank.get("generation_parent_overlap", False) for rank in report["segment_memory_by_rank"]]
+    if modes and type(modes[0]) is bool and all(mode is modes[0] for mode in modes):
+        return modes[0]
+    return None
+
+
 def _compare_generation_work(adaptive, control, timing, stamps, evidence):
     sizes = adaptive["layer_sizes"]
     last_commit = len(sizes) - 1
@@ -1727,8 +1737,10 @@ def confirms_execution(selection, report):
         domain = shape[0]["domain"] if shape else None
         actual_shape = (_mixed_interval_shape(report, domain, selected) if selected == DENSE_INTERVAL_GENERATION_ARM
                         else _dense_generation_shape(report, domain))
+        matched_schedule = (isinstance(comparison, dict) and actual_shape is not None
+                            and _generation_parent_overlap(report) is comparison.get("parent_overlap", False))
         transfers = (_confirm_generation_work(comparison, report, actual, complete, first, last, dense=True)
-                     if shape is not None and actual_shape == shape else None)
+                     if shape is not None and actual_shape == shape and matched_schedule else None)
         selection["production_adaptation_confirmed"] = bool(transfers)
         if not transfers:
             return False
@@ -2103,10 +2115,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     shape = _dense_generation_shape(report, generation_domain)
                 if candidate == adaptive:
                     transfers = _generation_transfers(report, sizes, complete, dense=True) if shape is not None else None
-                    if transfers is None:
+                    overlap = _generation_parent_overlap(report) if transfers is not None else None
+                    if overlap is None:
                         attempt["comparison_excluded"] = "DENSE_GENERATION_PLAN_NOT_VERIFIED"
                         continue
                     attempt["generation_transfers"] = transfers
+                    attempt["generation_parent_overlap"] = overlap
                 elif shape is not None and any("generation_parent_format" in rank
                                                for rank in report["segment_memory_by_rank"]):
                     shape = None

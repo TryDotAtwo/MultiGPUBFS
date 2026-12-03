@@ -43,6 +43,7 @@ BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
+BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
 BITMAP_MIXED_UNEVEN_PULL_ABI = "bitmap_dense_mixed_uneven_pull_v1"
 MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
@@ -779,7 +780,10 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
         for name, bits in ((DENSE_INTERVAL_COLOR_CONTROL, "3"), (DENSE_INTERVAL_COLOR_ARM, "2")):
             arms[name] = RankedDenseArm(replace(interval, workers=replace(flat, dense_color_bits=bits)), product.domain)
     if same_host and world == 2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True:
-        delegated = replace(interval, workers=replace(interval.workers, generation_transfer="auto"))
+        overlap = capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI) is True
+        delegated = replace(interval, workers=replace(
+            interval.workers, generation_transfer="auto", generation_overlap="1" if overlap else None,
+        ))
         arms[DENSE_INTERVAL_GENERATION_ARM] = RankedDenseArm(delegated, product.domain)
     return arms
 
@@ -947,6 +951,7 @@ class WorkerPlan:
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
+    generation_overlap: Literal["1"] | None = None
     reduce_generators: Literal["1"] | None = None
     loop_free_route: Literal["1"] | None = None
     hash_index_vram_bytes: str | None = None
@@ -970,6 +975,7 @@ class WorkerPlan:
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
             ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),
+            ("MGBFS_SEGMENT_GENERATION_OVERLAP", self.generation_overlap),
             ("MGBFS_SEGMENT_REDUCE_GENERATORS", self.reduce_generators),
             ("MGBFS_SEGMENT_LOOP_FREE_ROUTE", self.loop_free_route),
             ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", self.hash_index_vram_bytes),

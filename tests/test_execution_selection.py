@@ -634,6 +634,10 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
                 )
                 if received:
                     rank["generation_first_delegated_depth"] = transfer_depth
+                if interval:
+                    rank["generation_parent_overlap"] = (
+                        proof != "serialized-schedule" and (proof != "mixed-schedule" or physical == 0)
+                    )
                 if proof == "different-control":
                     packet["producer_rows"] //= 2
             ranks.append(rank)
@@ -652,11 +656,12 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
     assert evidence[comparison]["transferred_source_depths"] == [15]
     assert evidence[comparison]["transfer_layer_seconds"] == [0.25, 1.0]
     assert evidence[comparison]["control"] == control
+    assert evidence[comparison]["parent_overlap"] is interval
     assert confirms_execution(evidence, launch(selected, None, 16, None))
     assert evidence["production_dense_generation_parents"] == 8
     invalid = ("idle", "startup-only", "wrong-bytes", "missing-peer", "different-control")
     if interval:
-        invalid += ("wrong-layout", "wrong-decoder")
+        invalid += ("wrong-layout", "wrong-decoder", "mixed-schedule")
     for proof in invalid:
         assert choose()[0] == control
         assert not confirms_execution(evidence, launch(selected, None, 16, None))
@@ -676,6 +681,10 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
         assert receipt[comparison] == reason
     for proof in ("fewer-transferred", "reverse-pair"):
         assert not confirms_execution(evidence, launch(selected, None, 16, None))
+    if interval:
+        proof = "serialized-schedule"
+        assert not confirms_execution(evidence, launch(selected, None, 16, None))
+        assert choose()[1][comparison]["parent_overlap"] is False
 
 
 def test_mixed_interval_requires_a_matching_cyclic_control_and_installed_layout():
