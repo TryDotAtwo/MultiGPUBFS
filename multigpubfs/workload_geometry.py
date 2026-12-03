@@ -3025,10 +3025,12 @@ def _matrix_translation_phases(start, action, check):
         coefficients = generator["matrix"]
         if any(coefficients[row * rows + source] % modulus != int(row == source)
                for row in variable for source in variable):
-            return None
+            # Binary matrices already have a separate affine-span compiler.
+            if modulus <= 2 or not _matrix_fixes_shift_span(generators, shifts, rows, cols, modulus, check):
+                return None
+            break
 
-    # The linear part on variable rows is identity. Their seed deltas are
-    # constant shifts on the whole invariant slice, for every column.
+    # The seed deltas are constant shifts on the certified invariant set.
     phases = []
     for position, start_value in enumerate(start):
         stride = gcd(modulus, *(vector[position] for vector in shifts))
@@ -3037,6 +3039,27 @@ def _matrix_translation_phases(start, action, check):
     cycles = tuple(((position,), values) for position, values in phases)
     vectors = tuple(tuple(vector[position] // values.stride for position, values in phases) for vector in shifts)
     return cycles, vectors
+
+
+def _matrix_fixes_shift_span(generators, shifts, rows, cols, modulus, check):
+    distinct = tuple(dict.fromkeys(tuple(shift) for shift in shifts if any(shift)))
+    if rows * rows * cols * len(generators) * len(distinct) > _INDEPENDENT_SCAN_WORK:
+        return False
+    # If A_g fixes every seed delta, it fixes their entire modular span.
+    # On start + delta, A_g then adds its own seed delta, even when its
+    # action away from that coset is singular.
+    for generator in generators:
+        matrix = generator["matrix"]
+        for row in range(rows):
+            coefficients = matrix[row * rows:(row + 1) * rows]
+            for shift in distinct:
+                if check is not None:
+                    check()
+                for col in range(cols):
+                    updated = sum(value * shift[source * cols + col] for source, value in enumerate(coefficients))
+                    if (updated - shift[row * cols + col]) % modulus:
+                        return False
+    return True
 
 
 def certified_frontier_bound(graph):

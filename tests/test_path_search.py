@@ -1168,6 +1168,49 @@ def test_session_analytic_cyclic_translation_factors_disjoint_supports(tmp_path,
     assert window.report["completed_through_length"] == 3
 
 
+def test_session_certifies_modular_matrix_affine_span(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers, MatrixTranslationProductLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    start = [9, 1, 1]
+    # These singular ambient actions copy the second row into the first.
+    # They act as equal translations on the two variable rows on the orbit.
+    matrices = [([0, 1, 8 + 2 * step, 0, 1, 2 * step, 0, 0, 1], 12) for step in (0, 1, 3, 3)]
+    graph = GraphDefinition.matrix(3, 1, matrices, start)
+    bad = GraphDefinition.matrix(3, 1, [*matrices[:3], ([0, 2, 13, 0, 1, 6, 0, 0, 1], 12)], start)
+    assert [graph.successor(start, label) for label in range(4)] == [
+        bad.successor(start, label) for label in range(4)
+    ]
+    assert graph.successor(graph.successor(start, 1), 3) != bad.successor(bad.successor(start, 1), 3)
+    assert CyclicTranslationLayers.compile(bad) is None
+    assert MatrixTranslationProductLayers.compile(bad) is None
+
+    exact = graph.exact_layers(6)
+    targets = [[5, 7, 1], [5, 9, 1]]
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    for result in (traversal, nearest, window):
+        assert result.report["backend"] == "analytic_matrix_translation"
+    assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert window.report["completed_through_length"] == 3
+    assert _records(window) == expected
+    assert {(1, (1, 2)), (1, (1, 3)), (1, (0, 1, 3))} <= expected.keys()
+
+
 def test_session_certifies_dependent_modular_product_layers_and_words(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
