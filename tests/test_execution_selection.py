@@ -112,6 +112,37 @@ def test_external_rotation_candidate_requires_real_codec_and_count_only(other, d
         assert distributed_rotation_arm(unsupported, "balanced", capabilities, {}, **scope) is None
 
 
+@pytest.mark.parametrize("degree, advertised, supported", (
+    (13, None, True), (14, None, False), (14, 13, False), (14, 16, True),
+    (16, 16, True), (16, "16", False), (13, True, False), (13, 0, False), (17, 16, False),
+))
+def test_external_rotation_rank_width_follows_native_capability(degree, advertised, supported):
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MAX_DEGREE,
+        distributed_rotation_arm, weighted_rotation_admitted,
+    )
+
+    cycle = [*range(1, degree), 0]
+    swap = [1, 0, *range(2, degree)]
+    graph = GraphDefinition.permutation([cycle, swap], list(range(degree)))
+    capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
+                                 "segmented_packet_transport_v1"), True)
+    if advertised is not None:
+        capabilities[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = advertised
+    arm = distributed_rotation_arm(graph, "balanced", capabilities, {}, world=2, compact_allowed=True,
+                                   save_all_states=False)
+    assert (arm is not None) == supported
+    if arm is not None:
+        assert arm.rank_domain == factorial(degree)
+        cuts = [arm.rank_domain // 2, arm.rank_domain]
+        rotation = {"codec": "cyclic-anchored-v1", "coordinates": list(range(degree)),
+                    "phases_per_orbit": degree, "even_domain": False, "orbit_count": factorial(degree - 1)}
+        plan = {"weighted_dense_owner_ends": cuts, "bitmap_rotation_rank": rotation}
+        assert weighted_rotation_admitted(plan, 2, degree)
+        assert not weighted_rotation_admitted(plan, 2, degree - 1)
+        assert not weighted_rotation_admitted(dict(plan, weighted_dense_owner_ends=[cuts[0] + 1, cuts[1]]), 2, degree)
+
+
 def _binary_graph(bits=30):
     # Its first coordinate follows x -> 2*x or 2*x+1. The optional
     # modulus limits the orbit earlier than the default i64 wrap.

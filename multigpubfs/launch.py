@@ -15,6 +15,7 @@ from .memory_admission import (
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability, weighted_interval_action, weighted_rotation_admitted,
+ weighted_rotation_max_degree,
 )
 from .native_distribution import native_runtime
 
@@ -621,6 +622,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    }[weighted_action]
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
+   if weighted_action=='rotation' and not 3<=graph.state_elements<=weighted_rotation_max_degree(capabilities):
+    raise RuntimeError('BITMAP_ROTATION_RANK_DEGREE_UNAVAILABLE')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
@@ -957,7 +960,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
    path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
-  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices)):
+  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices),graph.state_elements):
    raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
   if segmented:
    # Scale a known maximum frontier per bank to the admitted GPU and shard

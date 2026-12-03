@@ -299,6 +299,7 @@ class Cluster:
         )
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
+                                       BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MAX_DEGREE,
                                        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
                                        COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
@@ -308,7 +309,7 @@ class Cluster:
                                        WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
-                                       resolve_traversal_memory)
+                                       resolve_traversal_memory, weighted_rotation_max_degree)
         from .native_distribution import native_runtime
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -444,6 +445,7 @@ class Cluster:
             "cold_history_storage": cold_history_storage,
             "tmpfs_history_storage": tmpfs_history_storage,
             "dihedral_modes": capabilities.get("dihedral_frontier_arena_modes", 0) or 0,
+            BITMAP_WEIGHTED_ROTATION_MAX_DEGREE: weighted_rotation_max_degree(capabilities),
         })
         registry = job.get("profile_registry")
         from .profile_selection import registry_output_refusal, registry_run_receipt
@@ -477,6 +479,10 @@ class Cluster:
                 for peer in peers[1:]:
                     modes &= int(peer.get("dihedral_modes", 0))
             agreement["dihedral_modes"] = modes
+            if BITMAP_WEIGHTED_ROTATION_ABI in features:
+                agreement[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = min(
+                    peer.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13) for peer in peers
+                )
             owner_nodes = [peer.get("owner_node") for peer in peers]
             if all(owner_nodes):
                 node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
@@ -537,6 +543,8 @@ class Cluster:
         capabilities = dict.fromkeys(preflight["features"], True)
         capabilities["segmented_strategies_v1"] = dict.fromkeys(preflight["strategies"], True)
         capabilities["dihedral_frontier_arena_modes"] = preflight.get("dihedral_modes", 0)
+        if BITMAP_WEIGHTED_ROTATION_MAX_DEGREE in preflight:
+            capabilities[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = preflight[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE]
         network = capabilities.get("segmented_network_agreement_v1") is True
         if save_all_states and (capabilities.get("graph_save_all_states_v1") is not True or not network):
             raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")

@@ -49,6 +49,7 @@ BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
+BITMAP_WEIGHTED_ROTATION_MAX_DEGREE = "segmented_dense_weighted_rotation_max_degree"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
 WEIGHTED_ORDINAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ORDINAL"
 WEIGHTED_ROTATION_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION"
@@ -587,6 +588,13 @@ def weighted_interval_action(env):
     return "mixed"
 
 
+def weighted_rotation_max_degree(capabilities):
+    if capabilities.get(BITMAP_WEIGHTED_ROTATION_ABI) is not True:
+        return 0
+    degree = capabilities.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13)
+    return degree if type(degree) is int and 3 <= degree <= 16 else 0
+
+
 def valid_weighted_rotation_geometry(rotation, ends):
     """Validate the exact native codec and whole-orbit cuts before binding a plan."""
     if not isinstance(rotation, dict) or rotation.get("codec") != "cyclic-anchored-v1":
@@ -594,7 +602,7 @@ def valid_weighted_rotation_geometry(rotation, ends):
     degree = rotation.get("phases_per_orbit")
     even = rotation.get("even_domain")
     coordinates = rotation.get("coordinates")
-    if (type(degree) is not int or not 3 <= degree <= 13 or type(even) is not bool
+    if (type(degree) is not int or not 3 <= degree <= 16 or type(even) is not bool
             or (even and degree % 2 == 0) or not isinstance(coordinates, list)
             or len(coordinates) != degree or any(type(i) is not int for i in coordinates)
             or set(coordinates) != set(range(degree))):
@@ -607,10 +615,11 @@ def valid_weighted_rotation_geometry(rotation, ends):
             and ends[-1] == degree * rings)
 
 
-def weighted_rotation_admitted(plan, world):
+def weighted_rotation_admitted(plan, world, degree):
     ends = plan.get("weighted_dense_owner_ends")
+    rotation = plan.get("bitmap_rotation_rank")
     return (isinstance(ends, list) and len(ends) == world
-            and valid_weighted_rotation_geometry(plan.get("bitmap_rotation_rank"), ends))
+            and valid_weighted_rotation_geometry(rotation, ends) and rotation["phases_per_orbit"] == degree)
 
 
 @dataclass(frozen=True)
@@ -1494,9 +1503,9 @@ def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact
     action = graph.action
     if (not 2 <= world <= 128 or not compact_allowed or save_all_states
             or explicit_frontier_environment(env) or action["kind"] != "permutation"
-            or not 3 <= degree <= 13 or len(set(graph.start)) != degree
+            or not 3 <= degree <= weighted_rotation_max_degree(capabilities) or len(set(graph.start)) != degree
             or not all(capabilities.get(key) is True for key in (
-                BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1", "segmented_packet_transport_v1",
+                "bitmap_dense_frontier_v1", "segmented_packet_transport_v1",
             ))):
         return None
     from .orbit_actions import _product_cycle
