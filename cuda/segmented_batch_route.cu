@@ -723,12 +723,14 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
 }
 
 template<uint32_t Remaining>
-__device__ __forceinline__ uint64_t unpack_ordinal_rank(uint64_t rank, uint32_t available) {
+__device__ __forceinline__ uint64_t unpack_ordinal_rank(uint64_t rank, uint32_t available,
+                                                        uint32_t* parity = nullptr) {
     if constexpr (Remaining == 0) {
         return 0;
     } else {
         constexpr uint64_t weight = dense_adjacent_weight<Remaining - 1>;
         uint32_t digit = uint32_t(rank / weight);
+        if (parity) *parity ^= digit & 1u;
         uint32_t choices = available;
         while (digit) {
             choices &= choices - 1;
@@ -736,7 +738,7 @@ __device__ __forceinline__ uint64_t unpack_ordinal_rank(uint64_t rank, uint32_t 
         }
         const uint32_t value = uint32_t(__ffs(choices) - 1);
         return uint64_t(value) | (unpack_ordinal_rank<Remaining - 1>(
-            rank % weight, available ^ (1u << value)) << 4);
+            rank % weight, available ^ (1u << value), parity) << 4);
     }
 }
 
@@ -801,6 +803,102 @@ void launch_ordinal_prepare(DenseAdjacentRankArgs args, const uint32_t* permutat
     } else if constexpr (Degree < 16) {
         launch_ordinal_prepare<Degree + 1>(
             args, permutations, generators, owner_ends, blocks, stream, keys, origins, identities);
+    }
+}
+
+template<uint32_t Degree>
+__device__ __forceinline__ uint64_t decode_rotation_ring(uint64_t ring, bool even) {
+    uint32_t parity = 0;
+    uint64_t tokens = unpack_ordinal_rank<Degree - 1>(
+        even ? 2 * ring : ring, ((1u << Degree) - 1) & ~1u, &parity) << 4;
+    if (even && parity) {
+        // Consecutive lex ranks 2r and 2r+1 differ only in the final swap.
+        constexpr uint32_t penultimate = 4 * (Degree - 2);
+        const uint64_t swap = (tokens ^ (tokens >> 4)) & (15ull << penultimate);
+        tokens ^= swap | (swap << 4);
+    }
+    return tokens;
+}
+
+template<uint32_t Degree>
+__device__ __forceinline__ uint64_t rank_rotation_child(
+    uint64_t tokens, uint32_t phase, const uint32_t* sources, const uint32_t* inverse, bool even) {
+    const uint32_t next_phase = inverse[phase];
+    if (next_phase >= Degree || sources[next_phase] != phase) return UINT64_MAX;
+    uint32_t available = ((1u << Degree) - 1) & ~1u;
+    uint32_t parity = 0;
+    uint64_t lex = 0;
+#pragma unroll
+    for (uint32_t i = 1; i < Degree; ++i) {
+        const uint32_t source = sources[(i + next_phase) % Degree];
+        if (source >= Degree) return UINT64_MAX;
+        const uint32_t canonical = (Degree + source - phase) % Degree;
+        const uint32_t value = uint32_t(tokens >> (4 * canonical)) & 15u;
+        const uint32_t bit = 1u << value;
+        if (!(available & bit)) return UINT64_MAX;
+        const uint32_t digit = __popc(available & (bit - 1));
+        parity ^= digit & 1u;
+        lex = lex * (Degree - i) + digit;
+        available ^= bit;
+    }
+    if (even && parity) return UINT64_MAX;
+    return (even ? lex / 2 : lex) * Degree + next_phase;
+}
+
+template<uint32_t Degree>
+__global__ void dense_prepare_weighted_rotation_ranks(
+    DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators, bool even,
+    const uint64_t* owner_ends, uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
+    const uint64_t end = owner_ends[args.owner];
+    const bool valid_owner = end > begin && end <= args.domain && end - begin == args.owner_rows &&
+        begin % Degree == 0 && end % Degree == 0 && owner_ends[args.world - 1] == args.domain;
+    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
+         parent += blockDim.x * gridDim.x) {
+        const uint64_t local = args.parent_locals[parent];
+        const bool valid_parent = valid_owner && local < args.owner_rows;
+        const uint64_t id = valid_parent ? begin + local : 0;
+        const uint64_t ring = id / Degree;
+        const uint32_t phase = uint32_t(id % Degree);
+        uint64_t tokens = 0;
+        for (uint32_t generator = 0; generator < generators; ++generator) {
+            const uint32_t index = generator * args.parents + parent;
+            // One tag and the original action in both directions, in cycle coordinates.
+            const uint32_t* move = program + uint64_t(generator) * (2 * Degree + 1);
+            uint64_t rank = UINT64_MAX;
+            if (valid_parent) {
+                const uint32_t shift = move[0];
+                if (shift) {
+                    if (shift <= Degree)
+                        rank = id - phase + (Degree + phase - (shift - 1)) % Degree;
+                } else {
+                    if (!tokens) tokens = decode_rotation_ring<Degree>(ring, even);
+                    rank = rank_rotation_child<Degree>(tokens, phase, move + 1, move + 1 + Degree, even);
+                }
+            }
+            uint32_t target = args.world;
+            if (rank < args.domain) {
+                target = begin <= rank && rank < end ? args.owner
+                    : mgbfs_weighted_bitmap_owner(rank, owner_ends, args.world);
+            }
+            if (target >= args.world) atomicOr(args.error, 8u);
+            keys[index] = target < args.world ? target : 0;
+            origins[index] = index;
+            identities[index] = rank;
+        }
+    }
+}
+
+template<uint32_t Degree = 3>
+void launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators,
+                             bool even, const uint64_t* owner_ends, uint32_t blocks, cudaStream_t stream,
+                             uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    if (args.degree == Degree) {
+        dense_prepare_weighted_rotation_ranks<Degree><<<blocks, 256, 0, stream>>>(
+            args, program, generators, even, owner_ends, keys, origins, identities);
+    } else if constexpr (Degree < 13) {
+        launch_rotation_prepare<Degree + 1>(
+            args, program, generators, even, owner_ends, blocks, stream, keys, origins, identities);
     }
 }
 
@@ -992,6 +1090,23 @@ extern "C" int mgbfs_segmented_compact_ordinal_weighted_rank_v1(
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
             launch_ordinal_prepare(
                 *input, permutations, generators, owner_ends, blocks, route_stream, keys, origins, ids);
+        });
+}
+
+extern "C" int mgbfs_segmented_compact_rotation_weighted_rank_v1(
+    const DenseAdjacentRankArgs* input, const uint32_t* program, uint32_t generators,
+    uint32_t even_domain, const uint64_t* owner_ends, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !program || !owner_ends || input->degree < 3 || input->degree > 13 ||
+        even_domain > 1 || (even_domain && input->degree % 2 == 0) ||
+        input->domain != (mgbfs_bitmap_order_domain(input->degree) >> even_domain))
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            launch_rotation_prepare(
+                *input, program, generators, even_domain != 0, owner_ends, blocks,
+                route_stream, keys, origins, ids);
         });
 }
 
