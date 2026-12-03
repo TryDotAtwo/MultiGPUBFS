@@ -2,9 +2,9 @@
 use super::{
     cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamQuery, cudaStreamSynchronize,
     mgbfs_nccl_bind_cancel, BitmapDeviceDomain, BitmapPacketBatchFn, BitmapPacketOwnerArgs,
-    BitmapPacketOwnerFn, Buffer, ByteWireOwnerFn, GenericRouteRecord, OwnerInputs, Pack4PacketOwnerFn,
-    Pack4RouteArgs, PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer, SegmentStrategy,
-    SegmentedDistributedBfs, Stream,
+    BitmapPacketOwnerFn, Buffer, ByteWireOwnerFn, GenericRouteRecord, OwnerInputs,
+    Pack4PacketOwnerFn, Pack4RouteArgs, PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer,
+    SegmentStrategy, SegmentedDistributedBfs, Stream,
 };
 use crate::segmented_packet_transport::{
     decode_runs, encode_runs, packet_wire_kernel, Frame as PacketFrame, Packet, PacketBytes,
