@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from itertools import combinations, permutations, product
+from itertools import combinations, permutations, product, zip_longest
 from math import comb, factorial, gcd, isqrt, lcm, prod
 
 from .permutation_coordinates import StarTranspositionPaths, XorOrbit
@@ -1697,11 +1697,12 @@ def _add_modular_shift(state, shift, modulus):
 
 
 @dataclass(frozen=True)
-class _ForwardBoxDistances:
+class _ModularBoxDistances:
     origin: tuple
     modulus: int
     strides: tuple
     reverse: bool = False
+    axes: tuple = ()
 
     def phases(self, state):
         if len(state) != len(self.origin) or any(not 0 <= value < self.modulus for value in state):
@@ -1715,7 +1716,11 @@ class _ForwardBoxDistances:
 
     def get(self, state):
         phases = self.phases(state)
-        return None if phases is None else max(phases)
+        if phases is None:
+            return None
+        if not self.axes:
+            return max(phases)
+        return max(axis.distances[phase] for axis, phase in zip(self.axes, phases))
 
     def __getitem__(self, state):
         distance = self.get(state)
@@ -1725,8 +1730,8 @@ class _ForwardBoxDistances:
 
 
 @dataclass(frozen=True)
-class _ForwardBoxTranslationFactor:
-    """Every nonempty subset can advance by one phase in a single move."""
+class _ModularBoxTranslationFactor:
+    """Every combination of independent cyclic steps is a generator."""
 
     positions: tuple
     seed: tuple
@@ -1735,37 +1740,73 @@ class _ForwardBoxTranslationFactor:
     periods: tuple
     labels: dict
     sizes: tuple
+    axes: tuple
 
     @classmethod
-    def compile(cls, positions, seed, modulus, strides, moves, layer_limit, check):
-        if len(moves) != (1 << len(positions)) - 1:
-            return None
+    def compile(cls, positions, seed, modulus, strides, moves, layer_limit, state_limit, work_limit, check):
         periods = tuple(modulus // stride for stride in strides)
-        if max(periods) > layer_limit:
-            return None
-        labels = {}
+        labels, steps = {}, [{0} for _ in positions]
         for shift, label in moves:
             if check is not None:
                 check()
-            if any(delta not in (0, stride) for delta, stride in zip(shift, strides)):
-                return None
-            mask = sum(1 << axis for axis, delta in enumerate(shift) if delta)
-            labels[mask] = label
-        if 0 in labels or len(labels) != len(moves):
+            vector = tuple(delta // stride for delta, stride in zip(shift, strides))
+            labels[vector] = label
+            for values, value in zip(steps, vector):
+                values.add(value)
+        # Every vector belongs to the product of its projections. Filling
+        # its cardinality (except the optional identity) certifies equality.
+        identity = (0,) * len(positions)
+        if identity in labels or len(labels) + 1 != prod(map(len, steps)):
             return None
-        # A coordinate must advance at least its forward phase offset.
-        # Advancing all unfinished coordinates attains their maximum.
+        axes, local_states, expansions = (), 0, 0
+        if all(values == {0, 1} for values in steps):
+            # Forward unit cycles admit a formula without even local tables.
+            layer_count = max(periods)
+        else:
+            local_states = sum(periods)
+            expansions = sum(period * (len(values) - 1) for period, values in zip(periods, steps))
+            if local_states > state_limit or expansions > work_limit:
+                return None
+            # The gcd stride leaves steps that generate their entire cycle.
+            axes = tuple(_CyclicFactor.compile(period, {step: step for step in sorted(values - {0})}, check)
+                         for period, values in zip(periods, steps))
+            layer_count = max(len(axis.layers) for axis in axes)
+        if layer_count > layer_limit:
+            return None
+
+        # Projecting any word onto one axis gives a lower bound. Its local
+        # shortest words can be advanced together, with zeros after each ends.
         sizes, previous = [], 0
-        for depth in range(max(periods)):
+        local_ball_sizes = [0] * len(axes)
+        for depth in range(layer_count):
             if check is not None:
                 check()
-            ball = prod(min(period, depth + 1) for period in periods)
+            if axes:
+                for index, axis in enumerate(axes):
+                    if depth < len(axis.layers):
+                        local_ball_sizes[index] += len(axis.layers[depth])
+                ball = prod(local_ball_sizes)
+            else:
+                ball = prod(min(period, depth + 1) for period in periods)
             sizes.append(ball - previous)
             previous = ball
-        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes))
+        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes), axes), local_states, expansions
 
     def layer_sizes(self):
         return self.sizes
+
+    def _layer_phases(self, axis, depth, *, exact):
+        if self.axes:
+            layers = self.axes[axis].layers
+            if exact:
+                yield from layers[depth]
+            else:
+                for level in range(min(len(layers), depth + 1)):
+                    yield from layers[level]
+        elif exact:
+            yield depth
+        else:
+            yield from range(min(self.periods[axis], depth + 1))
 
     def iter_layer_states(self, depth):
         state = list(self.seed)
@@ -1774,32 +1815,46 @@ class _ForwardBoxTranslationFactor:
             if axis == len(state):
                 yield tuple(state)
                 return
-            # Split the shell into boxes by the first axis attaining depth.
-            phases = ((depth,) if axis == first_maximum else
-                      range(min(self.periods[axis], depth + (axis > first_maximum))))
-            for phase in phases:
+            local_depth = depth - (axis < first_maximum)
+            for phase in self._layer_phases(axis, local_depth, exact=axis == first_maximum):
                 state[axis] = (self.seed[axis] + phase * self.strides[axis]) % self.modulus
                 yield from visit(axis + 1, first_maximum)
 
-        for axis, period in enumerate(self.periods):
-            if depth < period:
+        # Split the shell into boxes by the first axis attaining depth.
+        phase_layer_counts = tuple(len(axis.layers) for axis in self.axes) if self.axes else self.periods
+        for axis, layer_count in enumerate(phase_layer_counts):
+            if depth < layer_count:
                 yield from visit(0, axis)
 
     def start_distances(self, _check):
-        return _ForwardBoxDistances(self.seed, self.modulus, self.strides)
+        return _ModularBoxDistances(self.seed, self.modulus, self.strides, axes=self.axes)
 
     def target_distances(self, target, _check):
         # Two single-axis moves and their joint move give equal endpoints
-        # with lengths differing by one. A singleton has its cycle period.
-        period = self.periods[0] if len(self.periods) == 1 else 1
-        return _ForwardBoxDistances(target, self.modulus, self.strides, reverse=True), period
+        # with lengths differing by one. A singleton keeps its own period.
+        period = 1
+        if len(self.periods) == 1:
+            period = self.axes[0].period if self.axes else self.periods[0]
+        return _ModularBoxDistances(target, self.modulus, self.strides, reverse=True, axes=self.axes), period
 
     def shortest_word(self, state, lookup, check):
         phases = lookup.phases(state)
-        for depth in range(max(phases)):
+        if not self.axes:
+            for depth in range(max(phases)):
+                check()
+                yield self.labels[tuple(int(phase > depth) for phase in phases)]
+            return
+        words = []
+        for axis, phase in zip(self.axes, phases):
+            backward = []
+            while phase:
+                check()
+                phase, step = axis.parents[phase]
+                backward.append(step)
+            words.append(reversed(backward))
+        for vector in zip_longest(*words, fillvalue=0):
             check()
-            mask = sum(1 << axis for axis, phase in enumerate(phases) if phase > depth)
-            yield self.labels[mask]
+            yield self.labels[vector]
 
 
 @dataclass(frozen=True)
@@ -1810,7 +1865,7 @@ class _IndependentProductPaths:
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
-        | _EnumeratedTranslationFactor | _ForwardBoxTranslationFactor, ...
+        | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor, ...
     ]
     moves_by_label: tuple
 
@@ -2662,12 +2717,17 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
                 moves_by_label[label] = len(components), shift
             local_width = len(positions)
             moves = tuple(first_label.items())
-            factor = _ForwardBoxTranslationFactor.compile(
+            certified_box = _ModularBoxTranslationFactor.compile(
                 positions, seed, modulus, strides, moves,
-                remaining_coefficients // (local_width + len(sizes)), check,
+                remaining_coefficients // (local_width + len(sizes)),
+                min(remaining_states, remaining_elements), remaining_work, check,
             )
-            if factor is not None:
+            if certified_box is not None:
+                factor, local_states, expansions = certified_box
                 remaining_coefficients -= local_width * len(factor.layer_sizes())
+                remaining_states -= local_states
+                remaining_elements -= local_states
+                remaining_work -= expansions
             else:
                 if len(groups) == 1:
                     return None
