@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations, permutations, product
 from math import comb, factorial, gcd, isqrt, lcm, prod
 
@@ -1104,6 +1104,20 @@ class _BinaryTransportDistances:
         return None if result is None else result[0]
 
 
+def _transposition_labels(moves, check):
+    labels = {}
+    for move, label in moves:
+        if check is not None:
+            check()
+        changed = tuple(index for index, source in enumerate(move) if index != source)
+        if not changed:
+            continue
+        if len(changed) != 2:
+            return None
+        labels.setdefault(changed, label)
+    return labels
+
+
 @dataclass(frozen=True)
 class _BinaryTransportFactor:
     """Exact nearest certificate for a connected position graph with two symbols."""
@@ -1121,18 +1135,11 @@ class _BinaryTransportFactor:
             return None, work
         width = len(positions)
         minority = min(counts.values())
-        labels = {}
+        labels = _transposition_labels(moves, check)
+        if labels is None:
+            return None, work
         neighbors = [[] for _ in positions]
-        for move, label in moves:
-            if check is not None:
-                check()
-            changed = tuple(index for index, source in enumerate(move) if index != source)
-            if not changed:
-                continue
-            if len(changed) != 2:
-                return None, work
-            left, right = changed
-            labels[left, right] = label
+        for left, right in labels:
             neighbors[left].append(right)
             neighbors[right].append(left)
         # Cumulative quote for all distances, one winning recomputation, a
@@ -1235,6 +1242,76 @@ class _BinaryTransportFactor:
                 raise RuntimeError("ANALYTIC_BINARY_TRANSPORT_FLOW_MISMATCH")
         if tuple(state) != target:
             raise RuntimeError("ANALYTIC_BINARY_TRANSPORT_TARGET_MISMATCH")
+
+
+@dataclass(frozen=True)
+class _BinaryTranspositionWindowFactor:
+    """Exact distances for an independently projected binary swap orbit."""
+
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    swap_masks: tuple
+    domain: int
+    table_limit: int
+    tables: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @classmethod
+    def from_edges(cls, positions, seed, edges, target_count):
+        counts = Counter(seed)
+        symbols = tuple(sorted(counts, key=lambda value: (-counts[value], value)))
+        domain = comb(len(seed), counts[symbols[1]])
+        masks = tuple((1 << left) | (1 << right) for left, right in edges)
+        return cls(positions, seed, symbols, masks, domain, min(target_count + 1, domain))
+
+    def table_cost(self):
+        # Charge one additional complete packed table during conversion to the
+        # tuple keys used by the shared product writer.
+        states = self.domain * (self.table_limit + 1)
+        elements = states * len(self.seed)
+        work = self.domain * self.table_limit * (len(self.swap_masks) + len(self.seed) + 1)
+        return states, elements, work
+
+    def _distances(self, target, check):
+        check()
+        cached = self.tables.get(target)
+        if cached is not None:
+            return cached
+        if len(self.tables) >= self.table_limit:
+            raise RuntimeError("ANALYTIC_BINARY_WINDOW_TARGET_BUDGET")
+        seed = sum(1 << position for position, symbol in enumerate(target) if symbol == self.symbols[1])
+        packed = {seed: 0}
+        order = [seed]
+        for state in order:
+            check()
+            depth = packed[state] + 1
+            for mask in self.swap_masks:
+                # Equal positions are labeled loops, which affect the word
+                # iterator but cannot decrease a shortest distance.
+                occupied = state & mask
+                if occupied and occupied != mask:
+                    child = state ^ mask
+                    if child not in packed:
+                        packed[child] = depth
+                        order.append(child)
+        if len(packed) != self.domain:
+            raise RuntimeError("ANALYTIC_BINARY_WINDOW_DOMAIN_MISMATCH")
+        distances = {}
+        for state, depth in packed.items():
+            check()
+            key = tuple(self.symbols[(state >> position) & 1] for position in range(len(self.seed)))
+            distances[key] = depth
+        self.tables[target] = distances
+        return distances
+
+    def start_distances(self, check):
+        return self._distances(self.seed, check)
+
+    def target_distances(self, target, check):
+        # Every swap is its own inverse. On a connected graph with at least
+        # three positions two equal symbols can occupy the same edge, giving
+        # a loop somewhere in the orbit. A two-position orbit alternates.
+        return self._distances(target, check), 1 if len(self.seed) > 2 else 2
 
 
 @dataclass(frozen=True)
@@ -1401,7 +1478,7 @@ class _IndependentPermutationPaths:
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
-        | _BinaryTransportFactor, ...
+        | _BinaryTransportFactor | _BinaryTranspositionWindowFactor, ...
     ]
     moves_by_label: tuple
 
@@ -1452,6 +1529,25 @@ class _BinaryTransportPaths(_IndependentPermutationPaths):
     backend = "analytic_binary_transposition_transport"
 
 
+class _BinaryTranspositionWindowPaths(_IndependentPermutationPaths):
+    backend = "analytic_binary_transposition_window"
+
+
+def _binary_window_edges(projected, start, check):
+    by_component = {}
+    for positions, labels_by_move, coupled in projected:
+        if not labels_by_move:
+            continue
+        # Projected noncoupled orbits are connected under their generating swaps.
+        if coupled or len({start[position] for position in positions}) != 2:
+            return {}
+        edges = _transposition_labels(((move, labels[0]) for move, labels in labels_by_move.items()), check)
+        if not edges:
+            return {}
+        by_component[positions] = edges
+    return by_component
+
+
 @dataclass(frozen=True)
 class IndependentPermutationLayers(_IndependentPermutationPaths):
     """Cartesian sums of enumerated and certified local distance layers."""
@@ -1464,12 +1560,15 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         return cls._compile(graph, check, complete_transpositions_only, paths_only=False)
 
     @classmethod
-    def compile_paths(cls, graph, *, check=None, nearest_targets=None):
-        """A known target-count bound allows the nearest-only transport factor."""
-        return cls._compile(graph, check, False, paths_only=True, nearest_targets=nearest_targets)
+    def compile_paths(cls, graph, *, check=None, nearest_targets=None, window_targets=None):
+        """A known target-count bound admits bounded binary distance algorithms."""
+        return cls._compile(
+            graph, check, False, paths_only=True, nearest_targets=nearest_targets, window_targets=window_targets,
+        )
 
     @classmethod
-    def _compile(cls, graph, check, complete_transpositions_only, *, paths_only, nearest_targets=None):
+    def _compile(cls, graph, check, complete_transpositions_only, *, paths_only, nearest_targets=None,
+                 window_targets=None):
         from .permutation_coordinates import multiset_domain
 
         width = graph.state_elements
@@ -1490,6 +1589,10 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         # Every target is checked against fixed coordinates and projected onto
         # the disjoint component positions before transport distances are used.
         transport_work = _BINARY_NEAREST_WORK - (nearest_targets or 0) * width
+        window_edges = (_binary_window_edges(projected, start, check)
+                        if paths_only and window_targets and window_targets * width <= remaining_work else {})
+        if window_edges:
+            remaining_work -= window_targets * width
         components = []
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
@@ -1516,6 +1619,16 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                         positions, seed, moves, check, target_count=nearest_targets,
                         graph_width=len(start), work=transport_work,
                     )
+                if factor is None and positions in window_edges:
+                    factor = _BinaryTranspositionWindowFactor.from_edges(
+                        positions, seed, window_edges[positions], window_targets,
+                    )
+                    states, elements, work = factor.table_cost()
+                    if states > remaining_states or elements > remaining_elements or work > remaining_work:
+                        return cls.compile_paths(graph, check=check)
+                    remaining_states -= states
+                    remaining_elements -= elements
+                    remaining_work -= work
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
             if factor is None and (complete_transpositions_only or len(projected) == 1):
@@ -1543,8 +1656,10 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                 remaining_elements -= width * local_states
                 remaining_work -= expansion_work * local_states
                 factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
-            # These factors certify distances directly without a layer table.
-            if not (paths_only and isinstance(factor, (_BinaryTreeTranspositionFactor, _BinaryTransportFactor))):
+            # These factors certify distances without providing a layer table.
+            if not (paths_only and isinstance(factor, (
+                _BinaryTreeTranspositionFactor, _BinaryTransportFactor, _BinaryTranspositionWindowFactor,
+            ))):
                 counts = factor.layer_sizes()
                 if len(counts) < 2:
                     continue
@@ -1561,7 +1676,7 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
             components.append(factor)
 
         standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
-                              _BinaryTreeTranspositionFactor, _BinaryTransportFactor)
+                              _BinaryTreeTranspositionFactor, _BinaryTransportFactor, _BinaryTranspositionWindowFactor)
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
@@ -1570,9 +1685,11 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         # words attains it because each original move affects only one factor.
         path_args = start, tuple(components), tuple(moves_by_label)
         if paths_only:
-            paths = (_BinaryTransportPaths if any(isinstance(factor, _BinaryTransportFactor) for factor in components)
-                     else _IndependentPermutationPaths)
-            return paths(*path_args)
+            if any(isinstance(factor, _BinaryTranspositionWindowFactor) for factor in components):
+                return _BinaryTranspositionWindowPaths(*path_args)
+            if any(isinstance(factor, _BinaryTransportFactor) for factor in components):
+                return _BinaryTransportPaths(*path_args)
+            return _IndependentPermutationPaths(*path_args)
         return cls(*path_args, tuple(sizes), sum(sizes))
 
     def layer_sizes(self):

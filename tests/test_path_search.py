@@ -727,6 +727,73 @@ def test_binary_transposition_transport_matches_exact_layers_and_public_word(tmp
     assert missed.status == "UNREACHABLE" and not list(missed.iter_paths())
 
 
+@pytest.mark.parametrize("direction,disconnected", [("forward", False), ("bidirectional", True)])
+def test_binary_transposition_window_preserves_labels_and_coverage(tmp_path, monkeypatch, direction, disconnected):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.delenv(_PATH_COMPACT, raising=False)
+    monkeypatch.delenv(_PATH_SEGMENTED_WINDOW, raising=False)
+    token, gap = 91, -15
+    extra_component = [token, gap] if disconnected else []
+    start = [token, token, gap, gap, gap, gap] + extra_component
+    identity = list(range(len(start)))
+
+    def swap(left, right):
+        move = identity.copy()
+        move[left], move[right] = move[right], move[left]
+        return move
+
+    ring = [swap(i, (i + 1) % 6) for i in range(6)]
+    moves = [ring[-1], identity, *ring]
+    first = [gap, token, gap, gap, gap, token] + extra_component
+    if disconnected:
+        moves.append(swap(6, 7))
+        later = first[:6] + [gap, token]
+        unreachable = [gap, token, gap, gap, gap, gap, token, token]
+    else:
+        later = [gap, gap, token, gap, gap, token]
+        unreachable = [gap] * len(start)
+    graph = GraphDefinition.permutation(moves, start)
+    if not disconnected:
+        assert IndependentPermutationLayers.compile_paths(graph, window_targets=10**6) is None
+        longer_ring = [list(range(14)) for _ in range(14)]
+        for i, move in enumerate(longer_ring):
+            neighbor = (i + 1) % len(move)
+            move[i], move[neighbor] = move[neighbor], move[i]
+        many_local_states = GraphDefinition.permutation(longer_ring, [token] * 7 + [gap] * 7)
+        assert IndependentPermutationLayers.compile_paths(many_local_states, nearest_targets=1) is not None
+        assert IndependentPermutationLayers.compile_paths(many_local_states, window_targets=4) is None
+        directed_action = [1, 2, 0, *identity[3:]]
+        directed = GraphDefinition.permutation([*moves, directed_action], start)
+        assert IndependentPermutationLayers.compile_paths(directed, window_targets=4) is None
+
+    targets = [unreachable, first, first, later]
+    expected = _oracle(graph, targets, 3)
+    first_layer = Counter({record: count for record, count in expected.items() if len(record[1]) == 1})
+    assert first_layer == {(1, (0,)): 1, (1, (7,)): 1}
+    assert expected[1, (1, 0)] == expected[1, (2, 0)] == 1  # Identity and equal-symbol loops.
+    assert any(index == 2 and len(word) == 2 for index, word in expected)
+    window = {"direction": direction, "goal_mode": "window", "extra_steps": 2, "max_lineage_bytes": 0}
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        full = session.solve(graph, targets=targets, **window)
+        partial = session.solve(graph, targets=targets, max_paths=3, **window)
+
+    assert full.status == "COMPLETE" and full.report["backend"] == "analytic_binary_transposition_window"
+    assert full.report["lineage_storage"] == "none"
+    assert full.report["d_min"] == 1 and full.report["completed_through_length"] == 3
+    assert _records(full) == expected
+    assert partial.status == "INCOMPLETE" and partial.report["stop_reason"] == "PATH_LIMIT"
+    assert partial.report["completed_through_length"] == 1 and partial.report["path_count"] == 3
+    partial_records = _records(partial)
+    assert first_layer <= partial_records <= expected
+    assert sum(partial_records.values()) == 3
+    assert all(len(word) == 2 for _, word in partial_records - first_layer)
+
+
 @pytest.mark.parametrize("goal_mode", ["nearest", "window"])
 def test_session_analytic_product_preflight_obeys_request_deadline(tmp_path, monkeypatch, goal_mode):
     from multigpubfs import api, workload_geometry

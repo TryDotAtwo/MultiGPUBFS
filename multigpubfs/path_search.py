@@ -835,6 +835,7 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
         deadline_check = check if deadline is not None else None
         product = IndependentPermutationLayers.compile_paths(
             graph, check=deadline_check, nearest_targets=target_count if mode == "nearest" else None,
+            window_targets=target_count if mode == "window" else None,
         )
         if product is None:
             product = CyclicTranslationLayers.compile(graph, check=deadline_check)
