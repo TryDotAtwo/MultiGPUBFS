@@ -15,7 +15,7 @@ namespace {
 constexpr uint32_t words_per_tile = mgbfs_dense_words_per_tile;
 constexpr uint32_t bits_per_tile = mgbfs_dense_bits_per_tile;
 constexpr uint32_t block_size = 256;
-constexpr uint32_t wide_group_tiles = 128;
+constexpr uint32_t wide_group_tiles = mgbfs_dense_tiles_per_page;
 constexpr uint32_t small_active_tiles = 128;
 constexpr uint32_t wide_scan_chunk = 1u << 20;
 constexpr uint32_t states_per_color_word = 32;
@@ -136,13 +136,29 @@ __global__ void prefix_small_active_tiles(const uint64_t* bits, uint64_t owner_l
     }
 }
 
+template<bool ActivePages>
 __global__ void count_wide_groups(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
                                   uint64_t groups, uint64_t* prefix) {
     using Scan = cub::BlockScan<uint32_t, wide_group_tiles>;
     __shared__ Scan::TempStorage temporary;
     // Store exact global group sums followed by a u16 exclusive offset for each tile.
     auto* offsets = reinterpret_cast<uint16_t*>(prefix + groups + 1);
+    const uint64_t* pages = nullptr;
+    if constexpr (ActivePages) {
+        const auto* active = mgbfs_dense_active(bits);
+        // A disabled or saturated summary may omit occupied pages. Build the
+        // full grouped index in that case, with the same reader layout.
+        if (active->page_count < active->page_capacity) pages = active->pages;
+    }
     for (uint64_t group = blockIdx.x; group < groups; group += gridDim.x) {
+        if constexpr (ActivePages) {
+            if (pages && !(pages[group / 64] & (uint64_t{1} << (group % 64)))) {
+                // Equal adjacent prefix entries make this group unselectable.
+                // Its per-tile offsets need not be read or initialized.
+                if (threadIdx.x == 0) prefix[group + 1] = 0;
+                continue;
+            }
+        }
         const uint64_t tile = group * wide_group_tiles + threadIdx.x;
         const uint32_t count = tile < tiles ? tile_population(bits, tile, owner_len) : 0u;
         uint32_t offset, total;
@@ -161,12 +177,14 @@ __global__ void offset_wide_group_prefix(uint64_t* previous, uint32_t count) {
     }
 }
 
+template<bool ActivePages = false>
 cudaError_t build_wide_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
                               uint64_t* prefix, void* scratch, size_t scratch_bytes,
                               cudaStream_t stream, uint32_t chunk_size = wide_scan_chunk) {
     const uint64_t groups = groups_for(tiles);
     const uint32_t blocks = static_cast<uint32_t>(groups < 65535 ? groups : 65535);
-    count_wide_groups<<<blocks, wide_group_tiles, 0, stream>>>(bits, owner_len, tiles, groups, prefix);
+    count_wide_groups<ActivePages><<<blocks, wide_group_tiles, 0, stream>>>(
+        bits, owner_len, tiles, groups, prefix);
     auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
 
@@ -188,8 +206,8 @@ cudaError_t build_wide_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t
 }
 
 __global__ void initialize_active(uint64_t* bits, uint64_t* occupied, uint32_t* tiles,
-                                  uint32_t capacity) {
-    *mgbfs_dense_active(bits) = {0, capacity, occupied, tiles};
+                                  uint32_t capacity, uint64_t* pages, uint32_t page_capacity) {
+    *mgbfs_dense_active(bits) = {0, 0, capacity, page_capacity, occupied, tiles, pages};
 }
 
 __global__ void mark_seed(uint64_t* bits, uint64_t local) {
@@ -206,9 +224,11 @@ __global__ void rebuild_active(uint64_t* bits, uint64_t owner_len, uint64_t word
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     auto* active = mgbfs_dense_active(bits);
     cuda::atomic_ref<uint32_t, cuda::thread_scope_device> count(active->count);
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> page_count(active->page_count);
     for (uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x - lane;
          first < words; first += stride) {
-        const bool full = lane == 0 && count.load(cuda::memory_order_relaxed) >= active->capacity;
+        const bool full = lane == 0 && count.load(cuda::memory_order_relaxed) >= active->capacity &&
+            (!active->pages || page_count.load(cuda::memory_order_relaxed) >= active->page_capacity);
         if (__shfl_sync(UINT32_MAX, int(full), 0)) return;
         const uint64_t word = first + lane;
         const uint32_t occupied = __ballot_sync(UINT32_MAX, bitmap_word(bits, word, owner_len) != 0);
@@ -218,7 +238,8 @@ __global__ void rebuild_active(uint64_t* bits, uint64_t owner_len, uint64_t word
     }
 }
 
-__global__ void clear_active(uint64_t* bits, uint64_t words, uint64_t occupied_words) {
+__global__ void clear_active(uint64_t* bits, uint64_t words, uint64_t occupied_words,
+                             uint64_t page_words) {
     const auto* active = mgbfs_dense_active(bits);
     const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
@@ -242,6 +263,9 @@ __global__ void clear_active(uint64_t* bits, uint64_t words, uint64_t occupied_w
         for (uint64_t word = thread; word < words; word += stride) bits[word] = 0;
         for (uint64_t word = thread; word < occupied_words; word += stride)
             active->occupied[word] = 0;
+    }
+    if (active->pages) {
+        for (uint64_t word = thread; word < page_words; word += stride) active->pages[word] = 0;
     }
 }
 
@@ -718,8 +742,34 @@ extern "C" int mgbfs_dense_bitmap_active_scratch_v2(uint32_t capacity, size_t* h
 extern "C" int mgbfs_dense_bitmap_active_init_v2(uint64_t* bits, uint64_t* occupied, uint32_t* tiles,
                                                 uint32_t capacity, void* stream) {
     if (!bits || !occupied || !tiles || capacity < 2) return int(cudaErrorInvalidValue);
-    initialize_active<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(bits, occupied, tiles, capacity);
+    initialize_active<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        bits, occupied, tiles, capacity, nullptr, 0);
     return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_active_page_init_v1(uint64_t* bits, uint64_t* occupied,
+                                                     uint32_t* tiles, uint32_t capacity,
+                                                     uint64_t* pages, uint32_t page_capacity,
+                                                     void* stream) {
+    if (!bits || !occupied || !tiles || !pages || capacity < 2 || capacity > INT_MAX ||
+        !page_capacity || page_capacity > INT_MAX) return int(cudaErrorInvalidValue);
+    // Both occupancy bitmaps are already zeroed by the allocating arena.
+    initialize_active<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        bits, occupied, tiles, capacity, pages, page_capacity);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_dense_bitmap_active_page_prefix_v1(const uint64_t* bits, uint64_t owner_len,
+                                                       uint64_t* prefix, void* scratch,
+                                                       size_t scratch_bytes, void* stream) {
+    const uint64_t tiles = tiles_for(owner_len);
+    if (!bits || !tiles || tiles > uint64_t(UINT32_MAX) + 1 || !prefix || !scratch)
+        return int(cudaErrorInvalidValue);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    const auto initialized = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
+    if (initialized != cudaSuccess) return int(initialized);
+    return int(build_wide_prefix<true>(bits, owner_len, tiles, prefix, scratch, scratch_bytes,
+                                       cuda_stream));
 }
 
 extern "C" int mgbfs_dense_bitmap_active_seed_v2(uint64_t* bits, uint64_t local, void* stream) {
@@ -744,12 +794,16 @@ extern "C" int mgbfs_dense_bitmap_active_clear_v2(uint64_t* bits, uint64_t owner
     const uint64_t tile_count = tiles_for(owner_len);
     const uint64_t words = owner_len / 64 + (owner_len % 64 != 0);
     const uint64_t occupied_words = tile_count / 64 + (tile_count % 64 != 0);
+    const uint64_t pages = groups_for(tile_count);
+    const uint64_t page_words = pages / 64 + (pages % 64 != 0);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
-    clear_active<<<blocks_for(launch_items), block_size, 0, cuda_stream>>>(bits, words, occupied_words);
+    clear_active<<<blocks_for(launch_items), block_size, 0, cuda_stream>>>(
+        bits, words, occupied_words, page_words);
     const auto cleared = cudaGetLastError();
     if (cleared != cudaSuccess) return int(cleared);
-    // The count is the first field in the aligned device header.
-    return int(cudaMemsetAsync(reinterpret_cast<MgbfsDenseActive*>(bits) - 1, 0, sizeof(uint32_t), cuda_stream));
+    // The two counts are adjacent at the start of the aligned device header.
+    return int(cudaMemsetAsync(reinterpret_cast<MgbfsDenseActive*>(bits) - 1, 0,
+                               2 * sizeof(uint32_t), cuda_stream));
 }
 
 extern "C" int mgbfs_dense_bitmap_active_prefix_v2(const uint64_t* bits, uint64_t owner_len,
