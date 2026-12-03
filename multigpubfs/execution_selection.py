@@ -2119,14 +2119,12 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "hash_generation_control", WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
     if preset == "maxmemory":
-        # Generation delegation varies the expansion schedule. Try the plans
-        # that actually change hash storage or the owner index first.
+        # Try storage and index plans before changes to the generation or
+        # packet processing schedule.
         generation_arms = (
-            "hash_generation_adaptive", DENSE_GENERATION_ARM,
+            "hash_generation_adaptive", WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM, DENSE_GENERATION_ARM,
             DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
         )
-        if WIDE_SENDER_FILTER_ARM not in candidates:
-            generation_arms += (WIDE_SENDER_FILTER_CONTROL,)
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
