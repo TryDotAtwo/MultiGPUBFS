@@ -1138,6 +1138,53 @@ def test_session_analytic_matrix_translation_matches_labeled_oracle(tmp_path, mo
     assert window.report["completed_through_length"] == 3
 
 
+@pytest.mark.parametrize("goal_mode", ["nearest", "window"])
+def test_bidirectional_analytic_matrix_preflight_timeout_saves_report(tmp_path, monkeypatch, goal_mode):
+    from multigpubfs import api
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import CyclicTranslationLayers
+
+    monkeypatch.setattr(api.BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for name in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, "MGBFS_NATIVE_DISTRIBUTED_NEAREST"):
+        monkeypatch.delenv(name, raising=False)
+    now = 10.0
+    monkeypatch.setattr(api.time, "perf_counter", lambda: now)
+    monkeypatch.setattr(path_search, "perf_counter", lambda: now)
+    compile_plan = CyclicTranslationLayers.compile
+
+    def advance_clock(*args, **kwargs):
+        nonlocal now
+        plan = compile_plan(*args, **kwargs)
+        now += 2.0
+        return plan
+
+    monkeypatch.setattr(CyclicTranslationLayers, "compile", staticmethod(advance_clock))
+    # On the start orbit this is (x, 1, 1) -> (x + 1, 1, 1) modulo five.
+    # The equal final rows make the matrix singular on the full domain.
+    graph = GraphDefinition.matrix(3, 1, [([1, 1, 0, 0, 0, 1, 0, 0, 1], 5)], [0, 1, 1])
+    targets = [[9, 1, 1], [1, 1, 1], [1, 1, 1]]
+    options = dict(direction="bidirectional", goal_mode=goal_mode)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        stopped = session.solve(graph, targets=targets, max_seconds=1.0, **options)
+        unlimited = session.solve(graph, targets=targets, max_seconds=0, **options)
+        limited = session.solve(graph, targets=targets, max_seconds=0, max_paths=0, **options)
+        with pytest.raises(ValueError, match="PATH_TARGET_SHAPE"):
+            session.solve(graph, targets=[[1]], max_seconds=1.0, **options)
+        with pytest.raises(ValueError, match="PATH_MAX_PATHS"):
+            session.solve(graph, targets=targets, max_seconds=1.0, max_paths=-1, **options)
+
+    assert stopped.status == "INCOMPLETE" and stopped.report["stop_reason"] == "TIME_LIMIT"
+    assert stopped.report["targets"] == targets[:2] and stopped.report["max_seconds"] == 1.0
+    assert stopped.report["completed_through_length"] is None and not _records(stopped)
+    assert json.loads((stopped.output / "report.json").read_text(encoding="utf-8")) == stopped.report
+    assert unlimited.status == "COMPLETE" and unlimited.report["backend"] == "analytic_matrix_translation"
+    assert unlimited.report["completed_through_length"] == 1 and _records(unlimited) == {(1, (0,)): 1}
+    assert limited.status == "INCOMPLETE" and limited.report["stop_reason"] == "PATH_LIMIT"
+    assert limited.report["d_min"] == 1 and limited.report["completed_through_length"] is None
+    assert not _records(limited)
+
+
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
 def test_nearest_uses_original_directed_generator_and_actual_start(local_torch_ranks, tmp_path, direction):
     graph = GraphDefinition.permutation([[1, 2, 3, 0]], [0, 1, 2, 3])

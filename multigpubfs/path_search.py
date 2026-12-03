@@ -1248,7 +1248,10 @@ def solve(
     action = graph.action
     # The product's reverse steps are already exact on its certified start
     # orbit. A matrix can be singular on the full residue space outside it.
-    reverse = inverse_action(graph) if direction == "bidirectional" and _analytic_product is None else None
+    # An expired selection never expands reverse edges.
+    reverse = None
+    if direction == "bidirectional" and _analytic_product is None and not _selection_timed_out:
+        reverse = inverse_action(graph)
     active_targets = _active_path_targets(graph, states, direction)
     try:
         import pyarrow as arrow
