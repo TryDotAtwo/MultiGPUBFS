@@ -994,6 +994,32 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
     return arms
 
 
+def _dense_direct_owner_arms(product, capabilities, env, world):
+    """Offer cyclic direct Push with and without a committed owner swap."""
+    if (product is None or not 2 <= world <= min(128, product.domain)
+            or capabilities.get("bitmap_dense_direct_owner_adaptation_v1") is not True
+            or capabilities.get("bitmap_dense_owner_adaptation_v1") is not True
+            or explicit_frontier_environment(env)
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return {}
+    memory = product.memory
+    options, workers = memory.launch_options, memory.workers
+    if (options.get("transport") != "compact" or options.get("bitmap_owner_layout") != "cyclic"
+            or options.get("bitmap_owner_page", 0) != 0 or options.get("_owner_layout_plan") is not None
+            or options.get("capacity") is not None or workers.direct_rank != "1"
+            or workers.dense_mixed_interval is not None or workers.dense_weighted_interval is not None
+            or workers.rank_prefilter is not None or workers.generation_transfer is not None
+            or workers.xor_pull not in (None, "0") or workers.dense_color_bits == "2"):
+        return {}
+    options = dict(options, shards=1, bitmap_pack4=False)
+    workers = replace(workers, xor_pull="0")
+    return {
+        name: RankedDenseArm(replace(memory, launch_options=options,
+                                     workers=replace(workers, dense_owner_adaptation=enabled)), product.domain)
+        for name, enabled in ((DENSE_DIRECT_OWNER_CONTROL, "0"), (DENSE_DIRECT_OWNER_ARM, "1"))
+    }
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
                       world=1, same_host=False, rank_nodes=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
@@ -1015,6 +1041,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
                     arms.update(local_pull)
             elif compact_allowed and key == "ranked_dense_product":
                 arms.update(_dense_generation_arms(graph, candidate, domain, product, capabilities, env, world))
+                arms.update(_dense_direct_owner_arms(product, capabilities, env, world))
                 arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
         return arms
     if candidate.workers.dense_weighted_interval == "1":
@@ -1059,18 +1086,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms.update(_dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes))
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
-        if (world > 1 and product is not None and product.domain >= world
-                and capabilities.get("bitmap_dense_direct_owner_adaptation_v1") is True
-                and capabilities.get("bitmap_dense_owner_adaptation_v1") is True
-                and not explicit_frontier_environment(env)
-                and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
-            # Keep the same cyclic Push code and one-shard packet geometry
-            # on both arms. Migration does not yet move Pack4 or Pull arenas.
-            memory = product.memory
-            options = dict(memory.launch_options, shards=1, bitmap_pack4=False)
-            for name, enabled in ((DENSE_DIRECT_OWNER_CONTROL, "0"), (DENSE_DIRECT_OWNER_ARM, "1")):
-                workers = replace(memory.workers, xor_pull="0", dense_owner_adaptation=enabled)
-                arms[name] = RankedDenseArm(replace(memory, launch_options=options, workers=workers), product.domain)
+        arms.update(_dense_direct_owner_arms(product, capabilities, env, world))
     if (compact_allowed and world > 1
             and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
             and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env

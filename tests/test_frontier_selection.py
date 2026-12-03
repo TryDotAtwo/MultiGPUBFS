@@ -1814,7 +1814,8 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
 def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     from multigpubfs.memory_admission import (
         DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_GENERATION_ARM,
-        DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
+        DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI,
+        LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
     )
     from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
 
@@ -1891,6 +1892,27 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
             assert set(generation) == {key}
         assert set(generation_arms({"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0"})) == {key}
         assert set(generation_arms(archive=True)) == {key}
+
+        owner_caps = {**caps, "bitmap_dense_owner_adaptation_v1": True,
+                      "bitmap_dense_direct_owner_adaptation_v1": True}
+
+        def owner_arms(env=None, *, archive=False):
+            return ranked_dense_arms(graph, candidate, 4, owner_caps, env or {}, world=world,
+                                     compact_allowed=world > 1, save_all_states=archive)
+
+        owners = owner_arms()
+        if 2 <= world <= 4:
+            adaptive, control = owners[DENSE_DIRECT_OWNER_ARM], owners[DENSE_DIRECT_OWNER_CONTROL]
+            assert set(owners) == {key, DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL}
+            assert adaptive.domain == control.domain == owners[key].domain == 4
+            options, env = control.memory.compile_launch({})
+            assert options == {**candidate.launch_options, "shards": 1}
+            assert env["MGBFS_SEGMENT_DENSE_OWNER_ADAPT"] == "0"
+            assert adaptive.memory.compile_launch({}) == (options, {**env, "MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "1"})
+        else:
+            assert set(owners) == {key}
+        assert set(owner_arms({"MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "0"})) == {key}
+        assert set(owner_arms(archive=True)) == {key}
 
     # The last generator fixes the seed but rotates a reachable direction.
     matrices[-1][5], matrices[-1][6] = 0, 1

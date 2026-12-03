@@ -14,6 +14,17 @@ def dihedral_graph(width):
     return GraphDefinition.permutation([start[1:] + start[:1], start[::-1]], start)
 
 
+def binary_matrix_graph(axes):
+    width = axes + 1
+    identity = [int(row == col) for row in range(width) for col in range(width)]
+    moves = []
+    for axis in range(axes):
+        matrix = identity.copy()
+        matrix[axis * width + axes] = 1
+        moves.append((matrix, 2))
+    return GraphDefinition.matrix(width, 1, moves, [0] * axes + [1])
+
+
 def full_traversal(session, graph, output, options, oracle):
     started = time.monotonic()
     result = session.bfs(graph, output=output, native_options=options, max_seconds=180)
@@ -170,6 +181,7 @@ def main():
     workload.add_argument("--capacity-refusal", action="store_true")
     workload.add_argument("--cancel-commit", action="store_true")
     workload.add_argument("--direct", action="store_true")
+    workload.add_argument("--binary-matrix", action="store_true")
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--repeat", action="store_true", help="exercise a second change of the owner map")
     args = parser.parse_args()
@@ -180,7 +192,11 @@ def main():
             parser.error("--capacity-refusal exercises a single rejected migration")
         run_capacity_refusal(args.output, args.executable)
         return
-    if args.direct:
+    direct = args.direct or args.binary_matrix
+    if args.binary_matrix:
+        graph = binary_matrix_graph(6)
+        expected_states, depth = 64, 2
+    elif args.direct:
         root = [0, 1, 0, 0, 0, 1]
         moves = [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]]
         expected_states, depth = 9, 2
@@ -195,10 +211,11 @@ def main():
         root = [0, 0, 0, 1, 1, 1, 1] if args.uneven else list(range(6))
         other = [1, 0, *range(2, len(root))]
         expected_states, depth = (35 if args.uneven else 720), 6
-    width = len(root)
-    if not args.direct:
-        moves = [list(range(1, width)) + [0], other]
-    graph = GraphDefinition.permutation(moves, root)
+    if not args.binary_matrix:
+        width = len(root)
+        if not args.direct:
+            moves = [list(range(1, width)) + [0], other]
+        graph = GraphDefinition.permutation(moves, root)
     oracle = graph.exact_layers(expected_states)
     assert sum(map(len, oracle)) == expected_states
     swap_depths = [depth]
@@ -211,7 +228,7 @@ def main():
         bitmap_frontier="dense", bitmap_owner_layout="cyclic", bitmap_pack4=False,
         transport="compact", queue_capacity=512, batch=8 if args.uneven else 64, shards=1,
     )
-    os.environ.update(MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_DENSE_PRODUCT_RANK=str(int(args.direct)),
+    os.environ.update(MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_DENSE_PRODUCT_RANK=str(int(direct)),
                       MGBFS_DENSE_XOR_PULL="0", MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0",
                       MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS="0")
     if args.cancel_commit:
@@ -234,10 +251,15 @@ def main():
         assert len(ranks) == 2
         bitmap_domain = ranks[0]["bitmap_domain"]
         owners.append([rank["bitmap_logical_owner"] for rank in ranks])
+        if direct:
+            assert all(rank["packet_transport"]["product_rank_action"] for rank in ranks)
+            assert [rank["packet_transport"]["destination_rank_logical_owner"] for rank in ranks] == owners[-1]
         if args.direct:
             assert bitmap_domain == 9 and report["layer_sizes"] == [1, 2, 3, 2, 1]
             assert all(rank["packet_transport"]["mixed_rank_action"] for rank in ranks)
-            assert [rank["packet_transport"]["destination_rank_logical_owner"] for rank in ranks] == owners[-1]
+        if args.binary_matrix:
+            assert bitmap_domain == 64 and report["layer_sizes"] == [1, 6, 15, 20, 15, 6, 1]
+            assert all(rank["bitmap_coordinate_codec"] == "binary-matrix-affine-v1" for rank in ranks)
         if args.active_index:
             assert bitmap_domain == 362880
             indices = [rank["frontier_tile_index"] for rank in ranks]
