@@ -2181,9 +2181,9 @@ def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
     assert "low_peak" in evidence["final_round"]["compared_candidates"]
     assert selected == "low_peak"
 
-@pytest.mark.parametrize("changed_geometry", [False, True])
-def test_balanced_full_bfs_finalists_use_both_samples(changed_geometry):
-    candidates = ("baseline", "steady", "late_fast", "other")
+@pytest.mark.parametrize("changed_context", [None, "geometry", "communicator"])
+def test_balanced_full_bfs_finalists_use_both_samples(changed_context):
+    candidates = ("baseline", "late_fast", "steady", "other")
     samples = {"baseline": (4.0, 4.0), "steady": (1.0, 1.0),
                "late_fast": (1.4, 0.9), "other": (5.0, 5.0)}
     trials = []
@@ -2191,21 +2191,26 @@ def test_balanced_full_bfs_finalists_use_both_samples(changed_geometry):
     def launch(candidate, target, depth, phase_end):
         final_round = depth != 32
         seconds = samples[candidate][final_round]
-        batch = 96 if final_round and changed_geometry and candidate == "late_fast" else 64
-        geometry = dict(world=1, shards=4, batch=batch, queue_capacity=128, capacity=1024, state_bytes=4)
+        batch = 96 if final_round and changed_context == "geometry" and candidate == "late_fast" else 64
+        geometry = dict(world=2, shards=4, batch=batch, queue_capacity=128, capacity=1024, state_bytes=4)
         trials.append((candidate, final_round))
-        return dict(_prefix_report(32, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
-                    rank_plans=[geometry], external_trial=len(trials) - 1)
+        report = dict(_prefix_report(32, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                      rank_plans=[geometry, geometry.copy()], external_trial=len(trials) - 1)
+        if changed_context == "communicator" and candidate in ("late_fast", "steady"):
+            warmed = final_round or candidate == "steady"
+            report.update(pilot_launch_mode="resident", pilot_communicator_reused_by_rank=[warmed, warmed])
+        return report
 
     selected, evidence = choose_execution(
         _binary_graph(), candidates, "balanced", monotonic() + 30, launch,
     )
     assert evidence["final_round"]["selected"] == "late_fast"
     assert trials[evidence["selected_external_trial"]] == (selected, True)
-    if changed_geometry:
+    if changed_context:
         assert selected == evidence["selected"] == "late_fast"
         assert evidence["compared_seconds"]["late_fast"] == pytest.approx(0.9)
-        assert evidence["selected_rank_geometry"][0]["batch"] == 96
+        assert evidence["timing_basis"] == "native_seconds"
+        assert evidence["selected_rank_geometry"][0]["batch"] == (96 if changed_context == "geometry" else 64)
     else:
         assert selected == evidence["selected"] == "steady"
         assert evidence["compared_seconds"]["late_fast"] == pytest.approx(1.15)

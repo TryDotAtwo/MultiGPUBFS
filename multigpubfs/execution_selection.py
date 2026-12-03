@@ -3312,7 +3312,10 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             final_times = final["compared_seconds"]
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
-            fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
+            # Resident trials can warm the communicator between rounds even
+            # when both runs cover the same graph with identical rank plans.
+            fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
+                      "rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
                       "dense_weighted_interval_geometry", "dense_weighted_interval_workspace",
                       "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
                       "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy",
