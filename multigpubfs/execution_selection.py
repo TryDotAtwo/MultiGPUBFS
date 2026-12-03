@@ -820,7 +820,8 @@ def _dense_owner_swap_pairs(ranks, depths):
 
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
-                  "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
+                  "dense_owner_migration_depths", "dense_owner_migration_pairs", "cold_history_by_rank",
+                  "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape"):
@@ -1947,26 +1948,22 @@ def confirms_execution(selection, report):
                 return False
     elif selected in {"ranked_dense_adaptive", DENSE_DIRECT_OWNER_ARM}:
         ranks = report.get("segment_memory_by_rank") or ()
-        depth = None
-        matching_migrations = True
+        in_window = False
         if ranks and all(isinstance(rank, dict) for rank in ranks):
             depths = _dense_owner_migration_depths(ranks, len(actual) - 1)
             if depths:
-                depth = depths[0]
                 selection["production_dense_owner_migration_depths"] = depths
+                pair_field = ("dense_direct_owner_pairs" if selected == DENSE_DIRECT_OWNER_ARM
+                              else "dense_owner_migration_pairs")
+                pairs = _dense_owner_swap_pairs(ranks, depths)
+                selection[f"production_{pair_field}"] = pairs
                 measured = selection.get("selected_dense_owner_migration_depths")
-                if measured is not None:
-                    matching_migrations = ([item for item in depths if item < last]
-                                           == [item for item in measured if item < last])
-                if selected == DENSE_DIRECT_OWNER_ARM:
-                    pairs = _dense_owner_swap_pairs(ranks, depths)
-                    measured_pairs = selection.get("selected_dense_direct_owner_pairs")
-                    matching_migrations = (matching_migrations and pairs is not None
-                                           and measured is not None and measured_pairs is not None
-                                           and [pair for layer, pair in zip(depths, pairs) if layer < last]
-                                           == [pair for layer, pair in zip(measured, measured_pairs) if layer < last])
-                    selection["production_dense_direct_owner_pairs"] = pairs
-        in_window = depth is not None and first <= depth < last and matching_migrations
+                measured_pairs = selection.get(f"selected_{pair_field}")
+                if (first <= depths[0] < last and pairs is not None
+                        and isinstance(measured, list) and isinstance(measured_pairs, list)
+                        and len(measured) == len(measured_pairs)):
+                    in_window = ([(depth, pair) for depth, pair in zip(depths, pairs) if depth < last]
+                                 == [(depth, pair) for depth, pair in zip(measured, measured_pairs) if depth < last])
         selection["production_adaptation_confirmed"] = in_window
         if not in_window:
             return False
@@ -2418,6 +2415,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if depths:
                     attempt["dense_owner_migrated_at"] = depths[0]
                     attempt["dense_owner_migration_depths"] = depths
+                if candidate in ("ranked_dense_adaptive", "ranked_dense_adaptive_control"):
+                    pairs = _dense_owner_swap_pairs(rank_memory, depths)
+                    if pairs is None or (candidate == "ranked_dense_adaptive_control" and pairs):
+                        attempt["comparison_excluded"] = "DENSE_OWNER_SCHEDULE_NOT_VERIFIED"
+                        continue
+                    attempt["dense_owner_migration_pairs"] = pairs
                 if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
                     pairs = _dense_owner_swap_pairs(rank_memory, depths)
                     if pairs is None or (candidate == DENSE_DIRECT_OWNER_CONTROL and pairs):

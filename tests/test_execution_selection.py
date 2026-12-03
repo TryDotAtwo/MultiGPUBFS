@@ -1064,13 +1064,16 @@ def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_
 @pytest.mark.parametrize("depth", [None, 1, 2, 3, 4])
 def test_production_adaptation_must_occur_in_measured_window(candidate, depth):
     production = _prefix_report(6, 1.0)
+    selection = {"selected": candidate, "status": "MEASURED", "scope": "MATCHED_PREFIX",
+                 "matched_layer_sizes": _layers(4), "heavy_window_checkpoints": [2, 4]}
     if candidate == "ranked_dense_adaptive":
-        ranks = [{"dense_owner_migrated_at": depth}] * 2
+        pairs = [] if depth is None else [[0, 1]]
+        ranks = [{"dense_owner_migrated_at": depth, "dense_owner_migration_pairs": pairs}] * 2
+        selection.update(selected_dense_owner_migration_depths=[] if depth is None else [depth],
+                         selected_dense_owner_migration_pairs=pairs)
     else:
         ranks = [{"dense_pull_layers": 1, "dense_first_pull_depth": depth}] * 2
     production["segment_memory_by_rank"] = ranks
-    selection = {"selected": candidate, "status": "MEASURED", "scope": "MATCHED_PREFIX",
-                 "matched_layer_sizes": _layers(4), "heavy_window_checkpoints": [2, 4]}
 
     confirmed = depth in (2, 3)
     assert confirms_execution(selection, production) is confirmed
@@ -1129,21 +1132,24 @@ def test_hash_generation_uses_bilateral_evidence_and_affected_layer_timing():
     assert evidence["attempts"][1]["comparison_excluded"] == "HASH_GENERATION_PLAN_NOT_VERIFIED"
 
 
-@pytest.mark.parametrize(("other", "measured", "confirmed"), [
-    ([2, 4], [2, 4], True),
-    ([2, 4], [2, 3], False),
-    ([2, 3], [2, 4], False),
-    ([2, 4], [2, 4, 5], True),  # Last checkpoint does not include expansion of depth 5.
+@pytest.mark.parametrize(("other", "measured", "measured_pairs", "confirmed"), [
+    ([2, 4], [2, 4], [[0, 1], [0, 1]], True),
+    ([2, 4], [2, 4], [[0, 1], [0, 2]], False),
+    ([2, 4], [2, 4], None, False),
+    ([2, 4], [2, 3], [[0, 1], [0, 1]], False),
+    ([2, 3], [2, 4], [[0, 1], [0, 1]], False),
+    # Last checkpoint does not include expansion of depth 5.
+    ([2, 4], [2, 4, 5], [[0, 1], [0, 1], [0, 2]], True),
 ])
-def test_production_dense_migrations_match_the_measured_sequence(other, measured, confirmed):
+def test_production_dense_migrations_match_the_measured_sequence(other, measured, measured_pairs, confirmed):
     production = _prefix_report(7, 1.0)
-    production["segment_memory_by_rank"] = [
-        {"dense_owner_migrated_at": 2, "dense_owner_migration_depths": [2, 4]},
-        {"dense_owner_migrated_at": 2, "dense_owner_migration_depths": other},
-    ]
+    production["segment_memory_by_rank"] = [{"dense_owner_migrated_at": 2, "dense_owner_migration_depths": depths,
+                                             "dense_owner_migration_pairs": [[0, 1], [0, 1]]}
+                                            for depths in ([2, 4], other, [2, 4])]
     selection = {"selected": "ranked_dense_adaptive", "status": "MEASURED", "scope": "MATCHED_PREFIX",
                  "matched_layer_sizes": _layers(5), "heavy_window_checkpoints": [2, 5],
-                 "selected_dense_owner_migration_depths": measured}
+                 "selected_dense_owner_migration_depths": measured,
+                 "selected_dense_owner_migration_pairs": measured_pairs}
     assert confirms_execution(selection, production) is confirmed
     assert selection["production_adaptation_confirmed"] is confirmed
 
