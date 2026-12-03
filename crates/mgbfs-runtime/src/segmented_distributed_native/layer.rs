@@ -127,46 +127,56 @@ impl SegmentedDistributedBfs {
             },
         ];
         let words = if packet { 2 } else { 1 };
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                self.control.at::<c_void>(32),
-                boundary.as_ptr().cast(),
-                words * 8,
-                1,
-                stream,
-            )
-        })?;
-        self.note_sync(|counts| counts.nccl_layer_count_gathers += 1);
-        if packet {
-            crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
-                mgbfs_nccl_all_gather_pair_u64(
-                    self.comm.ptr,
-                    self.control.at(32),
-                    self.control.at(64),
-                    stream,
-                )
-            })?;
-        } else {
-            crate::generic_native::checked!(mgbfs_nccl_all_gather_u64, unsafe {
-                mgbfs_nccl_all_gather_u64(
-                    self.comm.ptr,
-                    self.control.at(32),
-                    self.control.at(64),
-                    stream,
-                )
-            })?;
-        }
         let mut counts = vec![0u64; world * words];
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                counts.as_mut_ptr().cast(),
-                self.control.at::<c_void>(64),
-                counts.len() * 8,
-                2,
-                stream,
-            )
-        })?;
-        self.wait_boundary_stream()?;
+        let submitted = (|| -> Result<()> {
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    self.control.at::<c_void>(32),
+                    boundary.as_ptr().cast(),
+                    words * 8,
+                    1,
+                    stream,
+                )
+            })?;
+            self.note_sync(|counts| counts.nccl_layer_count_gathers += 1);
+            if packet {
+                crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
+                    mgbfs_nccl_all_gather_pair_u64(
+                        self.comm.ptr,
+                        self.control.at(32),
+                        self.control.at(64),
+                        stream,
+                    )
+                })?;
+            } else {
+                crate::generic_native::checked!(mgbfs_nccl_all_gather_u64, unsafe {
+                    mgbfs_nccl_all_gather_u64(
+                        self.comm.ptr,
+                        self.control.at(32),
+                        self.control.at(64),
+                        stream,
+                    )
+                })?;
+            }
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    counts.as_mut_ptr().cast(),
+                    self.control.at::<c_void>(64),
+                    counts.len() * 8,
+                    2,
+                    stream,
+                )
+            })
+        })();
+        if let Err(error) = submitted.and_then(|()| self.wait_boundary_stream()) {
+            // Earlier copies may still reference boundary or counts. Keep both
+            // alive until the stream drains, aborting first to release peers.
+            if !self.comm.aborted.get() {
+                self.signal_packet_failure();
+            }
+            self.comm.abort_and_drain(stream);
+            return Err(error);
+        }
         if packet {
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
