@@ -301,6 +301,19 @@ def test_matrix_reduction_requires_matching_native_capability_and_wrapping_seman
         other = GraphDefinition.matrix(1, 1, generators, start)
         assert reduced_hash_generators(other, memory, caps, {}, save_all_states=False) is None
 
+    identity = [int(i % 5 == 0) for i in range(16)]
+    actions = []
+    for positions in [(2,), (3,), (2, 3), (7,)]:
+        matrix = identity.copy()
+        for position in positions:
+            matrix[position] ^= 1
+        actions.append((matrix, 2))
+    affine = GraphDefinition.matrix(4, 1, actions, [0, 0, 0, 1])
+    assert reduced_hash_generators(affine, memory, caps, {}, save_all_states=False) is None
+    caps["segmented_binary_orbit_generator_reduction_v1"] = True
+    selected = reduced_hash_generators(affine, memory, caps, {}, save_all_states=False)
+    assert selected.workers.reduce_generators == "1"
+
 
 @pytest.mark.parametrize("byte_abi,state_bytes", [(True, 1), (False, 8)])
 def test_disk_recipe_uses_the_same_exact_codec_for_quotas_and_worker(byte_abi, state_bytes):

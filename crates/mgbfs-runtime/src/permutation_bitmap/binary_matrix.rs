@@ -12,6 +12,29 @@ impl BinaryMatrixRank {
     pub(crate) const DEVICE_CODEC: u32 = 0x20000000;
 
     pub(crate) fn compile(graph: &GraphDefinitionV2) -> Option<Self> {
+        let (origin, basis, deltas) = Self::certify(graph)?;
+        let mut program: Vec<u64> = deltas
+            .into_iter()
+            .filter(|&delta| delta != 0)
+            .map(|delta| encode(&basis, delta))
+            .collect();
+        program.sort_unstable();
+        program.dedup();
+        if program.is_empty() {
+            program.push(0);
+        }
+        Some(Self {
+            origin,
+            basis,
+            program,
+        })
+    }
+
+    pub(crate) fn traversal_shifts(graph: &GraphDefinitionV2) -> Option<Vec<u64>> {
+        Self::certify(graph).map(|(_, _, shifts)| shifts)
+    }
+
+    fn certify(graph: &GraphDefinitionV2) -> Option<(u64, Vec<u64>, Vec<u64>)> {
         let GraphAction::Matrix {
             rows,
             cols,
@@ -68,22 +91,7 @@ impl BinaryMatrixRank {
             return None;
         }
         // On origin + span, every generator is translation by its delta.
-        // Generator aliases and the identity can be folded for traversal.
-        let mut program: Vec<u64> = deltas
-            .into_iter()
-            .map(|delta| encode(&basis, delta))
-            .filter(|&code| code != 0)
-            .collect();
-        program.sort_unstable();
-        program.dedup();
-        if program.is_empty() {
-            program.push(0);
-        }
-        Some(Self {
-            origin,
-            basis,
-            program,
-        })
+        Some((origin, basis, deltas))
     }
 
     pub(crate) fn size(&self) -> u64 {

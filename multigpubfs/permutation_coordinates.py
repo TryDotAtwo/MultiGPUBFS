@@ -590,6 +590,12 @@ def binary_matrix_rank_domain(graph):
     return None if certificate is None else 1 << len(certificate[1])
 
 
+def binary_matrix_traversal_shifts(graph):
+    """Generator shifts on a certified native binary affine orbit."""
+    certificate = _binary_matrix_native_certificate(graph)
+    return None if certificate is None else certificate[0]
+
+
 def binary_matrix_rank_moves(graph, domain):
     """Generator deltas in native binary matrix rank coordinates."""
     certificate = _binary_matrix_native_certificate(graph)

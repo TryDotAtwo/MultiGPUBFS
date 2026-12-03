@@ -124,6 +124,48 @@ fn reduced_traversal_matrix(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> 
     if generators.len() < 2 {
         return None;
     }
+    let shifts = crate::permutation_bitmap::BinaryMatrixRank::traversal_shifts(g);
+    let mut retained = if let Some(shifts) = shifts {
+        let mut seen = BTreeSet::new();
+        shifts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, shift)| (shift != 0 && seen.insert(shift)).then_some(index))
+            .collect()
+    } else {
+        matrix_coefficient_representatives(g, *rows as usize, generators)
+    };
+    // A native traversal requires at least one successor action.
+    if retained.is_empty() {
+        retained.push(0);
+    }
+    if retained.len() == generators.len() {
+        return None;
+    }
+    let mut reduced = g.clone();
+    let GraphAction::Matrix {
+        generators: reduced_generators,
+        ..
+    } = &mut reduced.action
+    else {
+        unreachable!("matrix action was cloned");
+    };
+    *reduced_generators = retained
+        .iter()
+        .map(|&index| generators[index].clone())
+        .collect();
+    reduced.generator_names = retained
+        .iter()
+        .map(|&index| g.generator_names[index].clone())
+        .collect();
+    Some(reduced)
+}
+
+fn matrix_coefficient_representatives(
+    g: &GraphDefinitionV2,
+    rows: usize,
+    generators: &[mgbfs_core::graph_definition::MatrixGeneratorV2],
+) -> Vec<usize> {
     let modulus = generators[0].modulo;
     let canonical_modulus = (modulus != 0
         && generators.iter().all(|action| action.modulo == modulus)
@@ -131,9 +173,9 @@ fn reduced_traversal_matrix(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> 
             .iter()
             .all(|&x| (0..i64::from(modulus)).contains(&x)))
     .then_some(modulus);
-    let diagonal_stride = *rows as usize + 1;
+    let diagonal_stride = rows + 1;
     let mut seen = BTreeSet::new();
-    let mut retained: Vec<_> = generators
+    generators
         .iter()
         .enumerate()
         .filter_map(|(index, action)| {
@@ -159,31 +201,7 @@ fn reduced_traversal_matrix(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> 
                     .all(|(i, &x)| x == i64::from(i % diagonal_stride == 0));
             (!identity && seen.insert((action.modulo, coefficients))).then_some(index)
         })
-        .collect();
-    // A native traversal requires at least one successor action.
-    if retained.is_empty() {
-        retained.push(0);
-    }
-    if retained.len() == generators.len() {
-        return None;
-    }
-    let mut reduced = g.clone();
-    let GraphAction::Matrix {
-        generators: reduced_generators,
-        ..
-    } = &mut reduced.action
-    else {
-        unreachable!("matrix action was cloned");
-    };
-    *reduced_generators = retained
-        .iter()
-        .map(|&index| generators[index].clone())
-        .collect();
-    reduced.generator_names = retained
-        .iter()
-        .map(|&index| g.generator_names[index].clone())
-        .collect();
-    Some(reduced)
+        .collect()
 }
 
 #[test]
@@ -245,6 +263,39 @@ fn traversal_matrix_reduction_preserves_wrapping_layers_and_canonicalizers() {
         );
         assert_eq!(reduced.exact_layers(5).unwrap(), expected);
     }
+
+    // Two distinct shifts from the origin. Adding the frozen input at
+    // position 2 changes the ambient action but not the reachable orbit.
+    let identity = vec![1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    let generators: Vec<_> = [vec![2], vec![3], vec![2, 3], vec![7]]
+        .into_iter()
+        .map(|positions| {
+            let mut matrix = identity.clone();
+            for position in positions {
+                matrix[position] ^= 1;
+            }
+            MatrixGeneratorV2 { matrix, modulo: 2 }
+        })
+        .collect();
+    let graph = GraphDefinitionV2 {
+        schema: 2,
+        name: String::new(),
+        generator_names: ["orbit-loop", "x", "alias-x", "y"]
+            .map(String::from)
+            .to_vec(),
+        action: GraphAction::Matrix {
+            rows: 4,
+            cols: 1,
+            generators,
+        },
+        start: vec![0, 0, 0, 1],
+        expected_max_unique_states: None,
+    };
+    let reduced = reduced_traversal_matrix(&graph).unwrap();
+    assert_eq!(reduced.generator_names, ["x", "y"]);
+    let expected = graph.exact_layers(4).unwrap();
+    assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 1]);
+    assert_eq!(reduced.exact_layers(4).unwrap(), expected);
 }
 
 #[test]

@@ -1326,23 +1326,12 @@ def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states
         if (capabilities.get("segmented_matrix_generator_reduction_v1") is not True
                 or n * n * len(generators) > 262_144):
             return None
-        modulus = generators[0]["modulo"]
-        canonical_modulus = None
-        if (modulus and all(g["modulo"] == modulus for g in generators)
-                and all(0 <= x < modulus for x in graph.start)):
-            canonical_modulus = modulus
-        identity = tuple(int(i % (n + 1) == 0) for i in range(n * n))
-        unique = set()
-        for generator in generators:
-            mod = generator["modulo"]
-            matrix = generator["matrix"]
-            # Only a divisor of 2^64 can ignore the signed wrap before
-            # modular reduction. For other moduli compare raw coefficients.
-            if mod and not (mod & (mod - 1)):
-                matrix = (x % mod for x in matrix)
-            coefficients = tuple(matrix)
-            if mod not in (0, canonical_modulus) or coefficients != identity:
-                unique.add((mod, coefficients))
+        shifts = None
+        if capabilities.get("segmented_binary_orbit_generator_reduction_v1") is True:
+            from .permutation_coordinates import binary_matrix_traversal_shifts
+
+            shifts = binary_matrix_traversal_shifts(graph)
+        unique = _distinct_matrix_actions(graph, n, generators) if shifts is None else set(shifts) - {0}
     else:
         positions = tuple(range(graph.state_elements))
         if capabilities.get("segmented_generator_constant_components_v1") is True:
@@ -1361,6 +1350,27 @@ def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states
     if max(1, len(unique)) == graph.generator_count:
         return None
     return replace(memory, workers=replace(memory.workers, reduce_generators="1"))
+
+
+def _distinct_matrix_actions(graph, rows, generators):
+    modulus = generators[0]["modulo"]
+    canonical_modulus = None
+    if (modulus and all(g["modulo"] == modulus for g in generators)
+            and all(0 <= x < modulus for x in graph.start)):
+        canonical_modulus = modulus
+    identity = tuple(int(i % (rows + 1) == 0) for i in range(rows * rows))
+    unique = set()
+    for generator in generators:
+        mod = generator["modulo"]
+        matrix = generator["matrix"]
+        # Only a divisor of 2^64 can ignore the signed wrap before modular
+        # reduction. For other moduli compare raw coefficients.
+        if mod and not (mod & (mod - 1)):
+            matrix = (x % mod for x in matrix)
+        coefficients = tuple(matrix)
+        if mod not in (0, canonical_modulus) or coefficients != identity:
+            unique.add((mod, coefficients))
+    return unique
 
 
 def mapped_hash_index_budget(rank_hosts):
