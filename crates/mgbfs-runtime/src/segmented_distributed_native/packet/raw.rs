@@ -64,6 +64,7 @@ impl RawPacketTransport {
             queue_capacity,
             state_bytes,
             [SLOTS, SLOTS],
+            std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER").as_deref() == Ok("1"),
             device,
         )?;
         Ok(Self {
