@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
-from itertools import combinations
+from itertools import combinations, product
 import json
 from math import comb
 import os
@@ -450,6 +450,46 @@ def test_registry_verifies_large_coupled_xor_layers_and_full_terminal_sets(tmp_p
     final = [*layers[-1]]
     final[-1] = final[0]
     report["states_sha256"] = _write(capacity / "states.json", {"current": final, "previous_small": layers[-2]})
+    _write(report_path, report)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_TERMINAL_SETS"):
+        export()
+
+
+def test_registry_verifies_large_directed_translation_layers_and_terminal_sets(tmp_path):
+    modulus, axes = 37, 3
+    width = axes + 1
+    generators = []
+    for axis in range(axes):
+        matrix = [int(row == col or (row == axis and col == axes))
+                  for row in range(width) for col in range(width)]
+        generators.append((matrix, modulus))
+    graph = GraphDefinition.matrix(width, 1, generators, [0] * axes + [1])
+
+    diameter = axes * (modulus - 1)
+    sizes = [0] * (diameter + 1)
+    terminal = {diameter - 1: [], diameter: []}
+    # Each coordinate requires exactly its residue's number of unit increments.
+    for residues in product(range(modulus), repeat=axes):
+        depth = sum(residues)
+        sizes[depth] += 1
+        if depth in terminal:
+            terminal[depth].append([*residues, 1])
+    assert sum(sizes) == modulus ** axes > 32768
+    layers = list(terminal.values())
+    balanced = _case(tmp_path / "balanced", graph, layers, seconds=1.0, layer_sizes=sizes)
+    maxmemory = _case(tmp_path / "maxmemory", graph, layers, seconds=2.0, layer_sizes=sizes)
+    catalog, evidence_dir = tmp_path / "catalog.json", tmp_path / "evidence"
+
+    def export():
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, balanced, maxmemory, catalog, evidence_dir)
+
+    export()
+    verify_publication(catalog, evidence_dir)
+    report_path = maxmemory / "report.json"
+    report = json.loads(report_path.read_bytes())
+    report["states_sha256"] = _write(maxmemory / "states.json", {
+        "current": layers[-2][:1], "previous_small": layers[-2],
+    })
     _write(report_path, report)
     with pytest.raises(ValueError, match="PROFILE_EVIDENCE_TERMINAL_SETS"):
         export()

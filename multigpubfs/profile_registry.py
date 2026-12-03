@@ -18,7 +18,7 @@ from urllib.request import urlopen
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition
 from .preset_policy import maxmemory_slowdown_limit
-from .workload_geometry import (IndependentPermutationLayers, XorRelationLayers,
+from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers, XorRelationLayers,
                                 _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, coxeter_frontier_bound)
 
 SCHEMA = 3
@@ -693,6 +693,8 @@ def _oracle(graph):
         orbit = graph.xor_orbit()
         if orbit is not None:
             plan = orbit if orbit.has_analytic_distance else XorRelationLayers.compile(orbit, lambda: None)
+    if plan is None:
+        plan = CyclicTranslationLayers.compile(graph)
     if plan is not None:
         # The certificate gives exact counts without building global layers.
         return list(plan.layer_sizes()), plan.iter_layer_states
