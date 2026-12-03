@@ -526,17 +526,18 @@ class Cluster:
 
         inventory = None
 
-        def load_inventory(refresh=False, *, receipt="post-pilot-inventory"):
+        def load_inventory(refresh=False, *, receipt="post-pilot-inventory", deadline=None):
             nonlocal inventory
             if inventory is not None and not refresh:
                 return inventory
             label = prefix + (receipt if refresh else "inventory")
+            wait = {} if deadline is None else {"deadline": deadline}
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = dict(self.inventory(native, inventory_env, self._local_device()), hostname=socket.gethostname())
-            self.store.put(label + f"/{rank}", local)
+            self.store.put(label + f"/{rank}", local, **wait)
             if rank == 0:
-                self.store.put(label, [self.store.get(label + f"/{peer}") for peer in range(world)])
-            inventory = self.store.get(label)
+                self.store.put(label, [self.store.get(label + f"/{peer}", **wait) for peer in range(world)], **wait)
+            inventory = self.store.get(label, **wait)
             return inventory
 
         recipe = expected = profile_deadline = None
@@ -597,6 +598,7 @@ class Cluster:
         launch_preset = preset
         execution = execution_admission = None
         execution_cache_key = None
+        admission_retry = None
 
         def resolve(arm_preset):
             return resolve_traversal_memory(
@@ -928,6 +930,15 @@ class Cluster:
                     execution["launch_memory_preset"] = launch_preset
                     execution["launch_memory_backend"] = memory.backend
                     execution["launch_segment_strategy"] = memory.strategy
+                    if world > 1 and not save_all_states and memory.backend in {"segmented24", "permutation_bitmap"}:
+                        for key in (fallback, default):
+                            retry = configs.get(key)
+                            if (key != selected and admitted.get(key) is True and retry is not None
+                                    and retry.memory.backend in {"segmented24", "permutation_bitmap"}
+                                    and (retry.preset != launch_preset
+                                         or replace(retry.memory, reason=memory.reason) != memory)):
+                                admission_retry = key, retry
+                                break
         else:
             memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
             env = dict(env, **recipe.settings)
@@ -958,7 +969,50 @@ class Cluster:
                 and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
             settings.setdefault("bitmap_owner_layout", "auto")
         settings.update(prepared)
-        report = run_graph(graph, output, **settings)
+        from .process_control import NativeGraphAdmissionError
+
+        if admission_retry is not None:
+            settings["_external_recover_preseed"] = True
+        started = time.perf_counter()
+        try:
+            report = run_graph(graph, output, **settings)
+        except NativeGraphAdmissionError as error:
+            from .failure_evidence import prepare_admission_retry
+
+            if (admission_retry is None or error.drained_rank_output != Path(output).absolute()
+                    or not prepare_admission_retry(output, error)):
+                raise
+            seconds = job["max_seconds"]
+            production_end = None if seconds in (None, 0) else started + seconds
+            deadline = time.perf_counter() + 30
+            if production_end is not None:
+                deadline = min(deadline, production_end)
+            # Every inventory row is published after that rank closed the old
+            # native store and moved its failed output out of the launch path.
+            live = load_inventory(refresh=True, receipt="preseed-retry-inventory", deadline=deadline)
+            label = prefix + "preseed-retry-launch"
+            if rank == 0:
+                remaining = seconds if production_end is None else production_end - time.perf_counter()
+                if production_end is not None and remaining <= 0:
+                    raise
+                self.store.put(label, {"token": secrets.token_hex(16), "seconds": remaining}, deadline=deadline)
+            retry_launch = self.store.get(label, deadline=deadline)
+            key, retry = admission_retry
+            memory, launch_preset = retry.memory, retry.preset
+            execution = {name: execution[name] for name in ("cpu_prefix", "candidates", "excluded", "attempts")
+                         if name in execution}
+            execution.update(status="LIVE_ADMISSION_FALLBACK", selected=key, refused_candidate=selected,
+                             admission=str(error), native_admission_code=error.native_code, speed_status="UNVERIFIED",
+                             launch_memory_preset=launch_preset, launch_memory_backend=memory.backend,
+                             launch_segment_strategy=memory.strategy)
+            if key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
+                execution["local_direct_rank_domain"] = retry.rank_domain
+            if key in DENSE_COLOR_ARMS:
+                execution["dense_color_rank_domain"] = retry.rank_domain
+            settings = launch_settings(memory, launch_preset, False, env)
+            settings.update(max_seconds=retry_launch["seconds"], _external_inventory=live,
+                            _external_attempt_token=retry_launch["token"])
+            report = run_graph(graph, output, **settings)
         if execution is None and excluded:
             report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "excluded": excluded}
         if execution is not None:

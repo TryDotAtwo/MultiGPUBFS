@@ -4,7 +4,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-from threading import Thread, current_thread
+from threading import Event, Thread, current_thread
 
 import pytest
 
@@ -323,6 +323,111 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
                 assert report["execution_selection"]["selected"] == "capacity_default"
                 assert report["cluster_memory_backend"] == "segmented24"
     finally:
+        for store in stores:
+            store.close()
+
+
+def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp_path, monkeypatch):
+    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
+    hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    refused_plan = {"plan": {"shards": 2, "batch": 413}, "weighted_dense_owner_ends": [1, 2]}
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+        "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+    })
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: hashed)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (2, False)))
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda _g, _n, candidates, *_a, **_k: (dict.fromkeys(candidates, True), {}))
+    monkeypatch.setattr(distributed_launch, "readmit_external_execution", lambda *_a, **_k: refused_plan)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", lambda *_a, **_k: {
+        "selected": "ranked_dense", "geometry": {"admission": refused_plan},
+        "evidence": {"status": "MEASURED", "selected": "ranked_dense", "selected_admitted_batches": [413, 413],
+                     "cpu_prefix": {"layer_sizes": [1, 1], "stop": "EXHAUSTED"}},
+    })
+
+    launch_calls = [[], []]
+    inventory_calls = [0, 0]
+    rank_zero_retired = Event()
+    release_rank_one = Event()
+
+    def inventory(_cluster, _native, _env, rank):
+        inventory_calls[rank] += 1
+        if launch_calls[rank] and rank == 0:
+            rank_zero_retired.set()
+        return {"device": rank, "free_bytes": ((6 if launch_calls[rank] else 8) << 30),
+                "physical_free_bytes": 8 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
+
+    def launch_graph(_graph, output, *, device, memory_backend, **options):
+        if output is None:
+            return {"MGBFS_MEMORY_PRESET": options["memory_preset"], "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
+        launch_calls[device].append(options)
+        if memory_backend == "permutation_bitmap":
+            assert options["_external_admission"]["plan"] == refused_plan
+            assert options["_external_recover_preseed"] is True
+            evidence = output / "failure-evidence" / "test.json"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_text("refused", encoding="utf-8")
+            if device == 1:
+                assert release_rank_one.wait(5)
+            failure = NativeGraphAdmissionError("DENSE_BITMAP_NO_VRAM", "DENSE_BITMAP_NO_VRAM")
+            failure.drained_rank_output = output.absolute()
+            raise failure
+        assert memory_backend == "segmented24" and not output.exists()
+        return {"status": "COMPLETE", "layer_sizes": [1, 1]}
+
+    monkeypatch.setattr(Cluster, "inventory", inventory)
+    monkeypatch.setattr(launch, "run_graph", launch_graph)
+    port = _port()
+    stores = [ControlStore("127.0.0.1", port, rank, "preseed-retry", 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "preseed-retry"),
+                     stores[rank], tmp_path) for rank in range(2)]
+    outcome = {}
+
+    def coordinator():
+        try:
+            outcome["report"] = peers[0].traverse(open_session(gpus=2, tune="auto"), graph, tmp_path / "bfs",
+                                                   "balanced", 60)
+            peers[0].stop()
+        except BaseException as error:
+            outcome["error"] = error
+
+    follower = Thread(target=peers[1].serve, daemon=True)
+    leader = Thread(target=coordinator, daemon=True)
+    follower.start()
+    leader.start()
+    try:
+        assert rank_zero_retired.wait(5), outcome
+        assert [len(calls) for calls in launch_calls] == [1, 1]
+        release_rank_one.set()
+        leader.join(5)
+        follower.join(5)
+        assert not (leader.is_alive() or follower.is_alive())
+        assert "error" not in outcome, outcome
+        assert all(len(calls) == 2 for calls in launch_calls)
+        retry = [calls[1] for calls in launch_calls]
+        assert retry[0]["_external_attempt_token"] == retry[1]["_external_attempt_token"]
+        assert retry[0]["max_seconds"] == retry[1]["max_seconds"] < 60
+        assert all("_external_admission" not in row and "_batch" not in row and "_external_recover_preseed" not in row
+                   for row in retry)
+        assert all([rank["free_bytes"] for rank in row["_external_inventory"]] == [6 << 30, 6 << 30] for row in retry)
+        report = outcome["report"]
+        evidence = report["execution_selection"]
+        assert report["cluster_memory_backend"] == "segmented24"
+        assert evidence["status"] == "LIVE_ADMISSION_FALLBACK" and evidence["speed_status"] == "UNVERIFIED"
+        assert evidence["refused_candidate"] == "ranked_dense" and evidence["selected"] == "balanced_default"
+        assert "selected_admitted_batches" not in evidence and not evidence["production_prefix_confirmed"]
+        assert not peers[0]._execution_profiles
+        retained = list(tmp_path.glob("mgbfs-admission-*/attempt/failure-evidence/test.json"))
+        assert len(retained) == 1 and retained[0].read_text(encoding="utf-8") == "refused"
+    finally:
+        release_rank_one.set()
         for store in stores:
             store.close()
 
