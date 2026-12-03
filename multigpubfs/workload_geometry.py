@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from itertools import combinations, permutations, product, zip_longest
 from math import comb, factorial, gcd, isqrt, lcm, prod
 
+from .graph_definition import wrap_i64
 from .permutation_coordinates import StarTranspositionPaths, XorOrbit
 
 
@@ -1696,6 +1697,77 @@ def _add_modular_shift(state, shift, modulus):
     return tuple((phase + delta) % modulus for phase, delta in zip(state, shift))
 
 
+def _apply_matrix_block(state, move, modulus):
+    result = list(state)
+    for destination, constant, terms in move:
+        result[destination] = wrap_i64(constant + sum(weight * state[source] for source, weight in terms)) % modulus
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class _EnumeratedMatrixBlock:
+    positions: tuple
+    seed: tuple
+    layers: tuple
+    distances: dict
+    parents: dict
+    incoming: dict
+
+    @classmethod
+    def compile(cls, positions, seed, modulus, moves, limit, check):
+        if limit < 1:
+            return None
+        parents, incoming = {}, {}
+        layers, distances = [(seed,)], {seed: 0}
+        while True:
+            following = []
+            for state in layers[-1]:
+                check()
+                for move, label in moves.items():
+                    child = _apply_matrix_block(state, move, modulus)
+                    if child not in distances:
+                        if len(distances) == limit:
+                            return None
+                        distances[child] = len(layers)
+                        parents[child] = state, label
+                        following.append(child)
+                    incoming.setdefault(child, set()).add(state)
+            if not following:
+                return cls(positions, seed, tuple(layers), distances, parents, incoming)
+            layers.append(tuple(following))
+
+    def layer_sizes(self):
+        return tuple(map(len, self.layers))
+
+    def iter_layer_states(self, depth):
+        return iter(self.layers[depth])
+
+    def start_distances(self, _check):
+        return self.distances
+
+    def target_distances(self, target, check):
+        pending = deque([target])
+        ancestors = {target: 0}
+        while pending:
+            check()
+            state = pending.popleft()
+            for parent in self.incoming.get(state, ()):
+                if parent not in ancestors:
+                    ancestors[parent] = ancestors[state] + 1
+                    pending.append(parent)
+        # A singular action can have transient states. Use only the suffix
+        # distance bound and impose no extra walk-length congruence.
+        return ancestors, 1
+
+    def shortest_word(self, state, _lookup, check):
+        word = []
+        while state != self.seed:
+            check()
+            state, label = self.parents[state]
+            word.append(label)
+        yield from reversed(word)
+
+
 @dataclass(frozen=True)
 class _ModularDistances:
     origin: tuple
@@ -2031,7 +2103,8 @@ class _IndependentProductPaths:
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
-        | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor | _SynchronizedTranslationFactor, ...
+        | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor | _SynchronizedTranslationFactor
+        | _EnumeratedMatrixBlock, ...
     ]
     moves_by_label: tuple
 
@@ -2925,6 +2998,113 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
 
     def window_step(self, state, move):
         return _add_modular_shift(state, move, self.modulus)
+
+
+@dataclass(frozen=True)
+class MatrixBlockProductLayers(_IndependentProductLayers):
+    """Independent directed matrix factors under the original int64 action."""
+
+    backend = "analytic_matrix_block_product"
+    modulus: int
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        if action["kind"] != "matrix":
+            return None
+        generators = action["generators"]
+        modulus = generators[0]["modulo"]
+        start = tuple(graph.start)
+        if (not modulus or any(gen["modulo"] != modulus for gen in generators)
+                or any(not 0 <= value < modulus for value in start)):
+            return None
+        check = check if check is not None else lambda: None
+        rows, cols = action["rows"], action["cols"]
+        matrices = []
+        for gen in generators:
+            check()
+            coefficients = gen["matrix"]
+            matrices.append(tuple(tuple((source, weight) for source, weight in enumerate(
+                coefficients[row * rows:(row + 1) * rows]) if weight) for row in range(rows)))
+        fixed = set(range(rows))
+        for matrix in matrices:
+            check()
+            fixed = {row for row in fixed if all(
+                wrap_i64(sum(weight * start[source * cols + col] for source, weight in matrix[row]))
+                % modulus == start[row * cols + col] for col in range(cols)
+            )}
+        # Keep a row frozen only if every generator reads other frozen rows.
+        # Reverse dependencies propagate changes out of the tentative set.
+        readers = [set() for _ in range(rows)]
+        for matrix in matrices:
+            check()
+            for row in fixed:
+                for source, _ in matrix[row]:
+                    readers[source].add(row)
+        pending = deque(row for row in range(rows) if row not in fixed)
+        while pending:
+            for reader in readers[pending.popleft()]:
+                if reader in fixed:
+                    fixed.remove(reader)
+                    pending.append(reader)
+
+        updates, supports = [], []
+        for matrix in matrices:
+            check()
+            changed = tuple((row, terms) for row, terms in enumerate(matrix)
+                            if row not in fixed and terms != ((row, 1),))
+            updates.append(changed)
+            support = {row for row, _ in changed}
+            support.update(source for _, terms in changed for source, _ in terms if source not in fixed)
+            supports.append(sorted(support))
+        groups = [(block, labels) for block, labels in _move_support_groups(rows, supports, check) if labels]
+        if len(groups) < 2:
+            return None
+        components, sizes = [], [1]
+        moves_by_label = [None] * len(generators)
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        for block, labels in groups:
+            check()
+            local_rows = {row: index for index, row in enumerate(block)}
+            positions = tuple(row * cols + col for row in block for col in range(cols))
+            moves = {}
+            for label in labels:
+                check()
+                move = tuple((
+                    local_rows[row] * cols + col,
+                    sum(weight * start[source * cols + col] for source, weight in terms if source in fixed),
+                    tuple((local_rows[source] * cols + col, weight)
+                          for source, weight in terms if source not in fixed),
+                ) for row, terms in updates[label] for col in range(cols))
+                moves.setdefault(move, label)
+                moves_by_label[label] = len(components), move
+            expansion_work = sum(len(terms) + 1 for move in moves for _, _, terms in move)
+            limit = min(remaining_states, remaining_elements // len(positions), remaining_work // expansion_work)
+            factor = _EnumeratedMatrixBlock.compile(
+                positions, tuple(start[position] for position in positions), modulus, moves, limit, check,
+            )
+            if factor is None:
+                return None
+            states = len(factor.distances)
+            remaining_states -= states
+            remaining_elements -= states * len(positions)
+            remaining_work -= states * expansion_work
+            counts = factor.layer_sizes()
+            remaining_coefficients -= len(sizes) * len(counts)
+            if remaining_coefficients < 0:
+                return None
+            sizes = _convolve_layers(sizes, counts, check)
+            components.append(factor)
+        return cls(start, tuple(components), tuple(moves_by_label), tuple(sizes), sum(sizes), modulus)
+
+    def window_step(self, state, move):
+        return _apply_matrix_block(state, move, self.modulus)
 
 
 def _move_support_groups(width, supports, check):

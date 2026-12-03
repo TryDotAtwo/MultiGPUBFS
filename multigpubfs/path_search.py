@@ -850,7 +850,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
 def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
     from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
-        CyclicTranslationLayers, IndependentPermutationLayers, MatrixTranslationProductLayers,
+        CyclicTranslationLayers, IndependentPermutationLayers, MatrixBlockProductLayers, MatrixTranslationProductLayers,
         XorGeneratorRelations, transposition_path_components,
     )
 
@@ -892,6 +892,8 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
                 if xor_plan is not None:
                     return {"_analytic_xor": xor_plan}
             product = MatrixTranslationProductLayers.compile(graph, check=deadline_check)
+            if product is None:
+                product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
             check()
     except _Stopped:
         return {"_selection_timed_out": True}
@@ -1097,7 +1099,12 @@ def _write_product_words(product, initial, tables, distance, index, length, chec
             axis, action = move
             previous = states[axis]
             child = product.window_step(previous, action)
-            next_distance += tables[axis][child] - tables[axis][previous]
+            try:
+                child_distance = tables[axis][child]
+            except KeyError:
+                # A directed block can leave this target's reverse component.
+                continue
+            next_distance += child_distance - tables[axis][previous]
         remaining = length - len(frames)
         if next_distance > remaining:
             continue

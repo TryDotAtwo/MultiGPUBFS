@@ -253,6 +253,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
+            "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
         }[backend],
     })
 
@@ -587,8 +588,8 @@ class BfsSession:
                 # Independent components may still certify every layer.
                 if archive_offsets_fit and (deadline is None or time.perf_counter() < deadline):
                     from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
-                                                    MatrixTranslationProductLayers, StarTranspositionLayers,
-                                                    TranspositionPathLayers)
+                                                    MatrixBlockProductLayers, MatrixTranslationProductLayers,
+                                                    StarTranspositionLayers, TranspositionPathLayers)
 
                     paths = TranspositionPathLayers.compile(graph)
                     backend = "analytic_transposition_paths"
@@ -629,6 +630,8 @@ class BfsSession:
                                          XorRelationLayers.compile(binary, check_analysis))
                             if paths is None:
                                 paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
+                            if paths is None:
+                                paths = MatrixBlockProductLayers.compile(graph, check=check_analysis)
                             if paths is not None:
                                 backend = getattr(paths, "backend", "analytic_xor")
                         except ProfileBudgetExpired:
