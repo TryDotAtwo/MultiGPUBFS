@@ -1541,13 +1541,15 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
-        if (automatic and compact_allowed and not save_all_states and "ranked_dense" in arms
+        if (automatic and compact_allowed and not save_all_states
+                and ("ranked_dense" in arms or dense.workers.dense_color_bits == "2")
                 and dense_inventory and len(dense_inventory) == world
                 and not explicit_frontier_environment(env)):
             budgets = _dense_rank_budgets(dense_inventory)
             if min(budgets) < max(budgets):
-                # The usual Dense screen accounts only for planes. Offer the
-                # weighted recipe if unequal budgets may change native cuts.
+                # The even Dense screen accounts only for compulsory storage.
+                # Weighted cuts and two-bit storage can pass different native
+                # workspace checks, so keep both capacity candidates.
                 weighted = _weighted_dense_candidate(graph, domain, budgets, capabilities, env)
                 if weighted is not None:
                     arms[DENSE_WEIGHTED_INTERVAL_ARM] = TraversalArm(

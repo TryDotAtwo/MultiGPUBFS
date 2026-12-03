@@ -1195,10 +1195,13 @@ def test_ranked_dense_colors_only_uses_physical_owner_storage_floor():
     assert DENSE_COLOR_CONTROL in arms and "ranked_dense" in arms
 
 
-def test_weighted_dense_is_considered_when_equal_owners_do_not_fit():
+def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, tmp_path):
+    from multigpubfs import distributed_launch
     from multigpubfs.memory_admission import (
-        BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_ABI, DENSE_WEIGHTED_INTERVAL_ARM, WEIGHTED_INTERVAL_ENV,
+        BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV,
+        DENSE_WEIGHTED_INTERVAL_ARM, WEIGHTED_INTERVAL_ENV, choose_traversal_fallback,
     )
+    from multigpubfs.process_control import NativeGraphAdmissionError
 
     identity = list(range(24))
     moves = [identity[:i] + [i + 1, i + 2, i] + identity[i + 3:] for i in range(0, len(identity), 3)]
@@ -1209,9 +1212,12 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit():
         DENSE_COLOR_ABI, BITMAP_WEIGHTED_INTERVAL_ABI,
     ), True)
 
+    def inventory(*budgets):
+        return [{"free_bytes": budget + 17, "additional_reserve_bytes": 17} for budget in budgets]
+
     def candidate(*budgets, **options):
-        rows = [{"free_bytes": budget + 17, "additional_reserve_bytes": 17} for budget in budgets]
-        return automatic_dense(graph, capabilities, {}, {}, lambda: rows, compact_allowed=True, **options)
+        return automatic_dense(graph, capabilities, {}, {}, lambda: inventory(*budgets),
+                               compact_allowed=True, **options)
 
     diagnostics = {}
     memory, geometry = candidate(700, 2700, diagnostics=diagnostics)
@@ -1228,6 +1234,40 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit():
     assert candidate(700, 2700, save_all_states=True) == (None, None)
     assert candidate(700, 1700) == (None, None)
     assert candidate(1500, 2700)[0].workers.dense_weighted_interval is None
+
+    # This lower bound admits color storage while ruling out every even
+    # three-plane recipe. The real native workspaces are checked separately.
+    memory, geometry = candidate(900, 2700)
+    assert memory.workers.dense_color_bits == "2"
+    baseline = TraversalMemory("segmented24", "atomic", "DEFAULT", {})
+    rows = inventory(900, 2700)
+    configurations = compile_traversal_arms(
+        graph, "balanced", baseline, lambda _: baseline, capabilities, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        dense=memory, dense_geometry=geometry, dense_inventory=rows,
+    )
+    assert DENSE_COLOR_ARM in configurations and "ranked_dense" not in configurations
+
+    def graph_plan(_native, env, _definition, _directory, rank_inventory, shards, *, raise_refusal):
+        assert rank_inventory == rows and shards == 1 and raise_refusal
+        if env.get(WEIGHTED_INTERVAL_ENV) == "1":
+            assert DENSE_COLOR_BITS_ENV not in env
+            return {"weighted_dense_owner_ends": [1728, geometry[0]]}
+        code = "DENSE_BITMAP_NO_VRAM" if env.get(DENSE_COLOR_BITS_ENV) == "2" else "SEGMENTED_NO_CAPACITY"
+        raise NativeGraphAdmissionError(code, code)
+
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+    prepare = {name: lambda arm=arm: arm.memory.compile_launch({})[1] for name, arm in configurations.items()}
+    admitted, excluded = distributed_launch.preflight_execution_candidates(
+        graph, "native", prepare, rows, float("inf"), scratch=tmp_path,
+    )
+    assert admitted[DENSE_COLOR_ARM] is False and admitted[DENSE_WEIGHTED_INTERVAL_ARM] is True
+    assert excluded[DENSE_COLOR_ARM]["status"] == "NATIVE_ADMISSION_REFUSED"
+    assert choose_traversal_fallback(
+        configurations, admitted, [name for name, ok in admitted.items() if ok], {},
+        default="current", certified_dense=False,
+    ) == (DENSE_WEIGHTED_INTERVAL_ARM, True)
+
     capabilities[BITMAP_WEIGHTED_INTERVAL_ABI] = False
     assert candidate(700, 2700) == (None, None)
 
