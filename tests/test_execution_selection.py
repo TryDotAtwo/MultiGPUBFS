@@ -2007,6 +2007,28 @@ def test_xor_pull_finalist_keeps_geometry_control_in_final_round(push):
     assert evidence["final_round"]["compared_candidates"] == ["baseline", "other", pull, push]
 
 
+def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, moves=2):
+    ranks = []
+    for owner in range(2):
+        logical = 1 - owner if swapped else owner
+        packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                      wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                      tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=512,
+                      tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                      adjacent_rank_action=False, product_rank_action=True, mixed_rank_action=True,
+                      rank_prefilter_policy="off", rank_prefilter_enabled=False,
+                      destination_rank_logical_owner=logical)
+        rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                    bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=logical,
+                    bitmap_owner_rows=domain // 2, product_route_generators=moves,
+                    admitted_batch=batch, frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet)
+        if installed:
+            rank["dense_mixed_tail_policy"] = {"exchange": "sparse_peers",
+                                               "workspace_bytes_per_rank": 8 * ((domain // 2 + 63) // 64)}
+        ranks.append(rank)
+    return ranks
+
+
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
                                    "slower", "full", "maxmemory"])
 def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):
@@ -2027,24 +2049,11 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
             report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
         if candidate not in (push, pull):
             return report
-        ranks = []
-        for owner in range(2):
-            mapped = 1 - owner if candidate == pull and proof == "different-owner" else owner
-            packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
-                          wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
-                          tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=512,
-                          tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
-                          adjacent_rank_action=False, product_rank_action=True, mixed_rank_action=True,
-                          rank_prefilter_policy="off", rank_prefilter_enabled=False,
-                          destination_rank_logical_owner=mapped)
-            rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
-                        bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=mapped,
-                        bitmap_owner_rows=domain // 2, product_route_generators=2,
-                        admitted_batch=256 if candidate == pull and proof == "different-batch" else 512,
-                        frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet)
-            if candidate == pull and proof != "not-installed":
-                rank["dense_mixed_tail_policy"] = {"exchange": "sparse_peers", "workspace_bytes_per_rank": domain // 16}
-            ranks.append(rank)
+        ranks = _mixed_pull_ranks(
+            domain, installed=candidate == pull and proof != "not-installed",
+            swapped=candidate == pull and proof == "different-owner",
+            batch=256 if candidate == pull and proof == "different-batch" else 512,
+        )
         return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
 
     selected, evidence = choose_execution(
@@ -2076,6 +2085,76 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     assert evidence["production_performance_status"] == "UNVERIFIED_DORMANT_POLICY"
     production["segment_memory_by_rank"][1].pop("dense_mixed_tail_policy")
     assert not confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("final_pull", ["matching", "not-exercised", "different-owner", "early-cutoff"])
+def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    # K3^4 × K2^8. Each independent component costs one move to change,
+    # so coefficients of (1 + 2x)^4 (1 + x)^8 give every exact BFS layer.
+    start = [value for radix in [3] * 4 + [2] * 8 for value in ([1] + [0] * (radix - 1))]
+    generators, sizes, offset = [], [1], 0
+    for radix in [3] * 4 + [2] * 8:
+        positions = list(range(offset, offset + radix))
+        for shift in range(1, radix):
+            move = list(range(len(start)))
+            move[offset:offset + radix] = positions[shift:] + positions[:shift]
+            generators.append(move)
+        offset += radix
+        sizes = [unchanged + (radix - 1) * changed
+                 for unchanged, changed in zip([*sizes, 0], [0, *sizes])]
+    graph = GraphDefinition.permutation(generators, start)
+    domain = PermutationCoordinates.compile(graph).domain
+    assert domain == sum(sizes) == 20_736
+    assert sizes[-3:] == [728, 160, 16]
+    push, pull = "ranked_dense_mixed_push", "ranked_dense_mixed_pull"
+    plans = ("current", push, "other", pull)
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+    calls = []
+    boundary = 10 if final_pull == "early-cutoff" else 11
+
+    def launch(candidate, _target, depth, _deadline):
+        screening = depth == 32
+        calls.append((candidate, screening))
+        layers = sizes[:boundary + 1] if screening else sizes
+        seconds = {"current": 4.0, push: 1.0, "other": 2.0, pull: 1.02 if screening else 0.7}[candidate]
+        report = dict(status="INCOMPLETE" if screening else "COMPLETE",
+                      reason="TIME_LIMIT" if screening else "FRONTIER_EXHAUSTED",
+                      layer_sizes=list(layers), bfs_seconds=seconds,
+                      layer_committed_seconds=[seconds * i / (len(layers) - 1) for i in range(len(layers))])
+        if candidate in (push, pull):
+            ranks = _mixed_pull_ranks(domain, installed=candidate == pull, moves=len(generators),
+                                      swapped=not screening and candidate == pull and final_pull == "different-owner")
+            if not screening and candidate == pull and final_pull != "not-exercised":
+                for rank in ranks:
+                    rank.update(dense_pull_action="mixed-radix", dense_first_pull_depth=11, dense_pull_layers=1)
+            report.update(world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+        return report
+
+    selected, evidence = choose_execution(
+        graph, plans, "balanced", monotonic() + 30, launch, dense_domains={push: domain, pull: domain},
+    )
+    assert calls[:4] == [(key, True) for key in plans]
+    if final_pull == "early-cutoff":
+        assert calls[4:] == [(key, False) for key in ("current", push, "other")]
+        assert "mixed_pull_late_probe" not in evidence["screening"]
+    else:
+        assert calls[4:] == [(key, False) for key in ("current", push, pull)]
+        assert evidence["screening"]["mixed_pull_late_probe"] == {
+            "source_depth": 11, "frontier": 160, "remaining": 16,
+        }
+    assert evidence["matched_layer_sizes"] == sizes
+    assert selected == (pull if final_pull == "matching" else push)
+    if final_pull == "matching":
+        production = launch(pull, None, 64, None)
+        assert confirms_execution(evidence, production)
+        for rank in production["segment_memory_by_rank"]:
+            rank["bitmap_logical_owner"] = 1 - rank["bitmap_logical_owner"]
+            rank["packet_transport"]["destination_rank_logical_owner"] = rank["bitmap_logical_owner"]
+        assert not confirms_execution(evidence, production)
+    elif final_pull == "different-owner":
+        assert evidence["mixed_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
 
 
 @pytest.mark.parametrize(("issue", "interval"), [

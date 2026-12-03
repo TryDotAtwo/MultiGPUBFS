@@ -653,8 +653,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 _matched_rank_geometry(pull, push)
                 and pull.get("admitted_batches") == push.get("admitted_batches")
             ))
+            checked_mixed = action == "mixed-radix" and candidate in evidence.get("product_rank_domains", {})
+            if checked_mixed and matched:
+                matched = _matched_mixed_pull_shape(pull, push)
+            key = "xor_pull_comparison" if action == "xor" else "mixed_pull_comparison"
             if not pull_executed or not matched or pull[timing] >= push[timing]:
-                key = "xor_pull_comparison" if action == "xor" else "mixed_pull_comparison"
                 evidence[key] = (
                     "PULL_NOT_EXERCISED_IN_PREFIX" if not pull_executed else
                     "MATCHED_PUSH_UNAVAILABLE" if push is None else
@@ -663,6 +666,9 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 if pull is base:
                     return base["candidate"], evidence
                 comparable.remove(pull)
+            elif checked_mixed:
+                evidence[key] = {"control": control_name, "push_shape": pull["mixed_push_shape"],
+                                 "policy": pull["dense_mixed_tail_policy"]}
     if len(comparable) < 2:
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
@@ -799,39 +805,84 @@ def _bind_selected_pilot(evidence, attempt):
             evidence.pop(key, None)
 
 
-def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
-    """Carry an installed policy past a measured Push-only prefix."""
+def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
     if (preset != "balanced" or evidence.get("status") != "MEASURED"
             or evidence.get("scope") != "MATCHED_PREFIX"
             or selected != _dense_pull_control(_MIXED_PULL_ARM, evidence["candidates"])):
-        return selected, evidence
+        return None
     rows = evidence["attempts"] if attempts is None else attempts
     control = next((row for row in rows if row["candidate"] == selected), {})
     hybrid = next((row for row in rows if row["candidate"] == _MIXED_PULL_ARM), {})
     layers = hybrid.get("layer_sizes")
     control_seconds, hybrid_seconds = control.get("commit_seconds"), hybrid.get("commit_seconds")
-    shape = hybrid.get("mixed_push_shape")
     batches = hybrid.get("admitted_batches")
     if (control.get("comparison_excluded") is not None
             or hybrid.get("comparison_excluded") != "PULL_NOT_EXERCISED"
             or control.get("scope") != "MATCHED_PREFIX" or hybrid.get("scope") != "MATCHED_PREFIX"
             or not layers or control.get("layer_sizes") != layers or evidence["matched_layer_sizes"][:len(layers)] != layers
-            or not _matched_rank_geometry(hybrid, control) or not batches or batches != control.get("admitted_batches")
-            or shape is None or shape != control.get("mixed_push_shape")
-            or len(hybrid["rank_geometry"]) != len(shape) or len(batches) != len(shape)
+            or not _matched_rank_geometry(hybrid, control) or not _matched_mixed_pull_shape(hybrid, control)
             or hybrid["rank_geometry"] != evidence.get("selected_rank_geometry")
             or batches != evidence.get("selected_admitted_batches")
-            or control.get("dense_mixed_tail_policy") is not None or hybrid.get("dense_mixed_tail_policy") is None
             or control_seconds is None or hybrid_seconds is None or hybrid_seconds > 1.1 * control_seconds):
+        return None
+    return control, hybrid
+
+
+def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
+    """Carry an installed policy past a measured Push-only prefix."""
+    pair = _dormant_mixed_pull_pair(preset, selected, evidence, attempts)
+    if pair is None:
         return selected, evidence
+    control, hybrid = pair
+    shape = hybrid["mixed_push_shape"]
     evidence.update(selected=_MIXED_PULL_ARM, status=DORMANT_MIXED_PULL_STATUS, speed_status="UNVERIFIED",
-                    mixed_pull_dormant_prefix={"control": selected, "push_seconds": control_seconds,
-                                              "hybrid_seconds": hybrid_seconds,
-                                              "committed_depth": len(layers) - 1,
+                    mixed_pull_dormant_prefix={"control": selected, "push_seconds": control["commit_seconds"],
+                                              "hybrid_seconds": hybrid["commit_seconds"],
+                                              "committed_depth": hybrid["last_depth"],
                                               "policy": hybrid["dense_mixed_tail_policy"], "push_shape": shape})
     evidence["product_rank_domains"] = {**evidence.get("product_rank_domains", {}), _MIXED_PULL_ARM: shape[0]["domain"]}
     _bind_selected_pilot(evidence, hybrid)
     return _MIXED_PULL_ARM, evidence
+
+
+def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
+    pair = _dormant_mixed_pull_pair(preset, selected, screening)
+    if pair is None:
+        return None
+    _, hybrid = pair
+    layers = hybrid["layer_sizes"]
+    source = len(layers) - 1
+    if (source >= (final_depth or _PILOT_DEPTH)
+            or layers != screening["matched_layer_sizes"]):
+        return None
+    shape = hybrid["mixed_push_shape"]
+    domain = shape[0]["domain"]
+    frontier = layers[-1]
+    remaining = domain - sum(layers)
+    if remaining <= 0 or 4 * frontier >= domain:
+        return None
+
+    world = len(shape)
+    largest_owner = max(rank["rows"] for rank in shape)
+    words = (largest_owner + 63) // 64
+    moves = shape[0]["product_route_generators"]
+    max_unseen = min(remaining, largest_owner)
+    min_hottest = (frontier + world - 1) // world
+    # Use bounds in the same direction as the native mixed tail gate.
+    if 2 * (words + max_unseen * moves) > min_hottest * moves:
+        return None
+    policy = hybrid["dense_mixed_tail_policy"]
+    received_bytes = policy["workspace_bytes_per_rank"]
+    if policy["exchange"] == "all_gather":
+        received_bytes -= words * 8  # Gather reserves its own frontier slice too.
+    row_bytes = max(rank["wire_record_bytes_per_row"] for rank in shape)
+    if policy["exchange"] != "local" and (
+        received_bytes <= 0 or frontier * moves * row_bytes <= world * received_bytes
+    ):
+        return None
+    # The actual exchange gate and live workspace admission are checked by
+    # the runtime. Only a committed Pull expansion can win the comparison.
+    return {"source_depth": source, "frontier": frontier, "remaining": remaining}
 
 
 def _seconds(value):
@@ -1105,6 +1156,16 @@ def _mixed_push_shape(report, domain, *, allow_pull=False, allow_mixed_interval=
            for rank, info in zip(ranks, shape)):
         return None
     return shape
+
+
+def _matched_mixed_pull_shape(hybrid, control):
+    shape = hybrid.get("mixed_push_shape")
+    batches = hybrid.get("admitted_batches")
+    return (bool(shape) and shape == control.get("mixed_push_shape")
+            and bool(batches) and batches == control.get("admitted_batches")
+            and len(hybrid["rank_geometry"]) == len(batches) == len(shape)
+            and control.get("dense_mixed_tail_policy") is None
+            and hybrid.get("dense_mixed_tail_policy") is not None)
 
 
 def _mixed_interval_shape(report, domain, candidate):
@@ -1769,6 +1830,13 @@ def confirms_execution(selection, report):
         if counts is None:
             return False
         ranks = report["segment_memory_by_rank"]
+        mixed_comparison = selection.get("mixed_pull_comparison")
+        if selected == _MIXED_PULL_ARM and isinstance(mixed_comparison, dict) and (
+            _mixed_push_shape(report, domain, allow_pull=True) != mixed_comparison["push_shape"]
+            or _dense_mixed_tail_policy(ranks) != mixed_comparison["policy"]
+        ):
+            selection["production_adaptation_confirmed"] = False
+            return False
         depths = [rank.get("dense_first_pull_depth") for rank in ranks]
         if any(depth is not None for depth in depths) or "heavy_window_checkpoints" in selection:
             in_window = all(type(depth) is int and depth == depths[0] and first <= depth < last
@@ -2208,9 +2276,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["wide_sender_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
             rank_memory = report.get("segment_memory_by_rank", ())
             if rank_memory and all(isinstance(rank, dict) for rank in rank_memory):
+                pull_layers = _dense_pull_layers_by_rank(report, candidate)
                 if (_MIXED_PULL_ARM in candidates
                         and candidate in (_MIXED_PULL_ARM, "ranked_dense_mixed_push", "ranked_dense_product")):
-                    mixed_shape = _mixed_push_shape(report, product_domain)
+                    mixed_shape = _mixed_push_shape(
+                        report, product_domain, allow_pull=candidate == _MIXED_PULL_ARM and pull_layers is not None,
+                    )
                     if mixed_shape is not None:
                         attempt["mixed_push_shape"] = mixed_shape
                         attempt["dense_mixed_tail_policy"] = _dense_mixed_tail_policy(rank_memory)
@@ -2228,7 +2299,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                         continue
                     attempt["dense_direct_owner_pairs"] = pairs
-                pull_layers = _dense_pull_layers_by_rank(report, candidate)
                 if pull_layers is not None:
                     attempt["dense_pull_layers_by_rank"] = pull_layers
                     pull_depths = [rank.get("dense_first_pull_depth") for rank in rank_memory]
@@ -2644,6 +2714,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                  or attempts[key] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}]
         priorities = [winner, screening["balanced_reference"], *retry, *priorities]
     final_order = list(dict.fromkeys([candidates[0], *priorities, *candidates]))
+    if _MIXED_PULL_ARM not in final_order[:_FINAL_PILOT_COUNT]:
+        late_probe = _mixed_pull_boundary_probe(preset, winner, screening, final_depth)
+        if late_probe is not None:
+            # The screened winner is the matched control. Give the hybrid
+            # the remaining slot ahead of an already measured alternative.
+            final_order.remove(_MIXED_PULL_ARM)
+            final_order.insert(final_order.index(winner) + 1, _MIXED_PULL_ARM)
+            screening["mixed_pull_late_probe"] = late_probe
     if any(attempt.get("scope") == "FULL_BFS" for attempt in screening["attempts"]):
         # A shorter replay can hide a capacity failure already observed on this
         # graph. Keep the failed arm in screening evidence and spend the final
@@ -2729,6 +2807,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         rejected_in_final.add(DENSE_MIXED_INTERVAL_ARM)
     if final.get("compact_carousel_comparison") in ("CONTROL_GEOMETRY_UNVERIFIED", "MATCHED_CONTROL_FASTER_OR_EQUAL"):
         rejected_in_final.add(COMPACT_CAROUSEL_ARM)
+    if final.get("mixed_pull_comparison") == "CONTROL_GEOMETRY_UNVERIFIED":
+        rejected_in_final.add(_MIXED_PULL_ARM)
     for attempt in final["attempts"]:
         candidate = attempt["candidate"]
         if "compact_hash_pin_shape" not in attempt:
@@ -2768,7 +2848,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
             fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
-                      "compact_carousel_shape", "compact_hash_pin_shape")
+                      "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy")
             if len(final_times) > 1 and all(
                 key in earlier and all(earlier[key].get(field) == later[key].get(field) for field in fields)
                 for key in final_times
