@@ -348,6 +348,57 @@ def test_disk_recipe_uses_the_same_exact_codec_for_quotas_and_worker(byte_abi, s
     assert env["MGBFS_SEGMENT_HISTORY_DISK_BYTES"] == str(budget.disk_bytes)
 
 
+@pytest.mark.parametrize("preset,archive,reference", [
+    ("balanced", False, "segmented24"),
+    ("maxmemory", True, "permutation_bitmap"),
+])
+def test_certified_folding_composes_with_admitted_cold_history(preset, archive, reference):
+    from dataclasses import replace
+
+    from multigpubfs.host_memory import ColdHistoryBudget
+    from multigpubfs.memory_admission import (COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS,
+                                              COLD_HISTORY_TMPFS_ABI, TMPFS_HISTORY_ARM)
+
+    shift = [*range(1, 25), 0]
+    graph = GraphDefinition.permutation([shift, shift], list(range(-12, 13)))
+    baseline = TraversalMemory(reference, "batch", "DEFAULT", {})
+    capabilities = dict.fromkeys((
+        "segmented_exact_cold_history_v1", "segmented_exact_exchange_v1", "segmented_generator_reduction_v1",
+        "segmented_resident_alphabet8_v1", "graph_save_all_states_v1", "graph_profile_state_archive_v1",
+        "graph_state_archive_rank_budget_v1", COLD_HISTORY_TMPFS_ABI,
+    ), True)
+    capabilities["segmented_strategies_v1"] = {"batch": True}
+    disk = ColdHistoryBudget("/scratch", 4 << 20, 28 << 20, (8 << 20) if archive else None)
+    tmpfs = ColdHistoryBudget("/dev/shm", 6 << 20, 0, tmpfs_bytes=12 << 20)
+
+    def compile_arms(env):
+        return compile_traversal_arms(
+            graph, preset, baseline, lambda _: baseline, capabilities, env,
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=archive, world=2,
+            cold_budget=disk, tmpfs_budget=tmpfs,
+        )
+
+    arms = compile_arms({})
+    allowed = {COLD_HISTORY_ARM: disk}
+    if not archive:
+        allowed[TMPFS_HISTORY_ARM] = tmpfs
+    assert set(arms).intersection(COLD_HISTORY_REDUCED_ARMS.values()) == {
+        COLD_HISTORY_REDUCED_ARMS[key] for key in allowed
+    }
+    for key, budget in allowed.items():
+        base = arms[key]
+        folded = arms[COLD_HISTORY_REDUCED_ARMS[key]]
+        assert folded.preset == base.preset == preset
+        assert folded.memory.workers == replace(base.memory.workers, reduce_generators="1")
+        assert folded.memory.workers.cold_history == budget
+        assert folded.memory.launch_options == base.memory.launch_options == {
+            "transport": "exact", "resident_alphabet8": True,
+        }
+    assert not set(compile_arms({"MGBFS_SEGMENT_REDUCE_GENERATORS": "0"})).intersection(
+        COLD_HISTORY_REDUCED_ARMS.values(),
+    )
+
+
 @pytest.mark.parametrize("missing_feature", [None, "graph_save_all_states_v1", "graph_profile_state_archive_v1"])
 def test_full_archive_can_use_mapped_batch_when_pilots_also_archive(missing_feature):
     from multigpubfs.memory_admission import mapped_hash_index_budget

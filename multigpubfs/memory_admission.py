@@ -66,7 +66,12 @@ LOCAL_MIXED_PULL_ARM = "ranked_dense_local_mixed_pull"
 LOCAL_PULL_ARMS = frozenset((LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM))
 COLD_HISTORY_ARM = "hash_cold_history"
 TMPFS_HISTORY_ARM = "hash_tmpfs_history"
-COLD_HISTORY_MEDIA = {COLD_HISTORY_ARM: "disk", TMPFS_HISTORY_ARM: "tmpfs"}
+_COLD_HISTORY_CONTROLS = {COLD_HISTORY_ARM: "disk", TMPFS_HISTORY_ARM: "tmpfs"}
+COLD_HISTORY_REDUCED_ARMS = {control: f"{control}_reduced" for control in _COLD_HISTORY_CONTROLS}
+COLD_HISTORY_MEDIA = {
+    **_COLD_HISTORY_CONTROLS,
+    **{folded: _COLD_HISTORY_CONTROLS[control] for control, folded in COLD_HISTORY_REDUCED_ARMS.items()},
+}
 COLD_HISTORY_TMPFS_ABI = "segmented_exact_cold_history_tmpfs_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
@@ -1675,11 +1680,23 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         budgets = {COLD_HISTORY_ARM: cold_budget}
         if not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:
             budgets[TMPFS_HISTORY_ARM] = tmpfs_budget
+        cold_reduction = (reduced is not None) if hash_reference.backend == "segmented24" else None
         for key, budget in budgets.items():
-            if budget is not None and (not save_all_states or budget.archive_disk_bytes is not None):
-                cold = _cold_history_arm(graph, preset, budget, capabilities)
-                if cold is not None:
-                    arms[key] = cold
+            if budget is None or (save_all_states and budget.archive_disk_bytes is None):
+                continue
+            cold = _cold_history_arm(graph, preset, budget, capabilities)
+            if cold is None:
+                continue
+            arms[key] = cold
+            if cold_reduction is None:
+                # A bitmap or legacy reference does not certify the segmented
+                # action even if a cold Batch recipe can execute it.
+                cold_reduction = reduced_hash_generators(
+                    graph, cold.memory, capabilities, env, save_all_states=save_all_states,
+                ) is not None
+            if cold_reduction:
+                workers = replace(cold.memory.workers, reduce_generators="1")
+                arms[COLD_HISTORY_REDUCED_ARMS[key]] = replace(cold, memory=replace(cold.memory, workers=workers))
     return arms
 
 

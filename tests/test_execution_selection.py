@@ -195,11 +195,13 @@ def test_loop_filter_matches_timed_pilots_on_heavy_commits(savings_in_window):
 
 
 @pytest.mark.parametrize("memory_stop", [True, False])
-@pytest.mark.parametrize("medium", ("disk", "tmpfs"))
-def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory_stop, medium):
-    from multigpubfs.memory_admission import COLD_HISTORY_ARM, TMPFS_HISTORY_ARM
+@pytest.mark.parametrize("medium,folded", [("disk", False), ("tmpfs", False), ("tmpfs", True)])
+def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory_stop, medium, folded):
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS, TMPFS_HISTORY_ARM
 
     cold = COLD_HISTORY_ARM if medium == "disk" else TMPFS_HISTORY_ARM
+    if folded:
+        cold = COLD_HISTORY_REDUCED_ARMS[cold]
     quota_field = "disk_budget_bytes" if medium == "disk" else "tmpfs_budget_bytes"
     cold_rank = {
         "banks": 3,
@@ -225,6 +227,9 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
             "tmpfs_page_reserve_bytes": 1 << 20,
         }
 
+    if folded:
+        cold_rank.update(traversal_input_generators=12, traversal_active_generators=4)
+
     def launch(candidate, target, depth, phase_end):
         if candidate == cold:
             return dict(_prefix_report(depth, 2.0), world=2, segment_memory_by_rank=[cold_rank] * 2)
@@ -249,6 +254,13 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
                        segment_memory_by_rank=[cold_rank] * 2)
         assert not confirms_execution(evidence, shorter)
         assert evidence["production_cold_history_matched_depth"] == 13
+
+        if folded:
+            assert evidence["selected_generator_counts"] == [12, 4]
+            wrong_active_count = dict(cold_rank, traversal_active_generators=5)
+            different_reduction = dict(shorter, segment_memory_by_rank=[wrong_active_count] * 2)
+            assert not confirms_execution(evidence, different_reduction)
+            assert evidence["production_generator_counts"] == [12, 5]
 
         changed_rank = dict(cold_rank,
                             exact_cold_history=dict(cold_rank["exact_cold_history"], **{quota_field: 8 << 20}))

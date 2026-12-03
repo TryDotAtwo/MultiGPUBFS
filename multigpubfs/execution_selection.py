@@ -9,6 +9,7 @@ from time import monotonic
 from ._topspin import FrontierUnavailable
 from .memory_admission import (
     COLD_HISTORY_MEDIA,
+    COLD_HISTORY_REDUCED_ARMS,
     COMPACT_CAROUSEL_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
@@ -97,6 +98,7 @@ _SEGMENTED_EXCHANGE_ARMS = {
 _REDUCED_GENERATOR_ARMS = frozenset({
     "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
     HASH_DEDUP_REDUCED,
+    *COLD_HISTORY_REDUCED_ARMS.values(),
 })
 _MIN_WORK = 4096
 _PHYSICAL_BASELINE_TOLERANCE = 64 << 20
