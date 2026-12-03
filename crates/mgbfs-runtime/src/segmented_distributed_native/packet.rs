@@ -1108,6 +1108,24 @@ type DenseWeightedRotationRouteFn = unsafe extern "C" fn(
     u32,
     *mut c_void,
 ) -> i32;
+type DenseWeightedRotationMultisetRouteFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u32,
+    u32,
+    *const u32,
+    u32,
+    *const u64,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+
+#[derive(Clone, Copy)]
+enum DenseRotationRoute {
+    Distinct(DenseWeightedRotationRouteFn),
+    Multiset(DenseWeightedRotationMultisetRouteFn),
+}
 
 #[derive(Clone, Copy)]
 enum DenseAdjacentRoute {
@@ -1124,6 +1142,7 @@ enum DenseRankAction {
     Mixed = 3,
     Ordinal = 4,
     Rotation = 5,
+    RotationMultiset = 6,
 }
 
 #[repr(C)]
@@ -1243,7 +1262,7 @@ pub(super) struct PacketConfig {
     pack4_route: Option<Pack4PacketRouteFn>,
     adjacent_rank_route: Option<DenseAdjacentRoute>,
     ordinal_rank_route: Option<DenseWeightedOrdinalRouteFn>,
-    rotation_rank_route: Option<DenseWeightedRotationRouteFn>,
+    rotation_rank_route: Option<DenseRotationRoute>,
     product_rank_route: Option<DenseProductRoute>,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
@@ -1339,7 +1358,7 @@ impl PacketConfig {
             DenseRankAction::Binary => "product",
             DenseRankAction::Mixed => "mixed",
             DenseRankAction::Ordinal => "ordinal",
-            DenseRankAction::Rotation => "rotation",
+            DenseRankAction::Rotation | DenseRankAction::RotationMultiset => "rotation",
         })
     }
 
@@ -1405,8 +1424,14 @@ impl PacketConfig {
         domain: u64,
         world: u32,
         owner: u32,
+        multiset: bool,
     ) -> Option<Self> {
-        self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Rotation)
+        let action = if multiset {
+            DenseRankAction::RotationMultiset
+        } else {
+            DenseRankAction::Rotation
+        };
+        self.enable_weighted_rank_wire(domain, world, owner, action)
     }
 
     fn enable_weighted_rank_wire(
@@ -1426,6 +1451,9 @@ impl PacketConfig {
             DenseRankAction::Ordinal => get(b"mgbfs_segmented_compact_ordinal_weighted_rank_v1\0"),
             DenseRankAction::Rotation => {
                 get(b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0")
+            }
+            DenseRankAction::RotationMultiset => {
+                get(b"mgbfs_segmented_compact_rotation_multiset_rank_route_v1\0")
             }
             _ => return None,
         };
@@ -1451,9 +1479,14 @@ impl PacketConfig {
                 });
             }
             DenseRankAction::Rotation => {
-                self.rotation_rank_route = Some(unsafe {
+                self.rotation_rank_route = Some(DenseRotationRoute::Distinct(unsafe {
                     std::mem::transmute::<*mut c_void, DenseWeightedRotationRouteFn>(route)
-                });
+                }));
+            }
+            DenseRankAction::RotationMultiset => {
+                self.rotation_rank_route = Some(DenseRotationRoute::Multiset(unsafe {
+                    std::mem::transmute::<*mut c_void, DenseWeightedRotationMultisetRouteFn>(route)
+                }));
             }
             _ => return None,
         }
@@ -1488,7 +1521,11 @@ impl PacketConfig {
             DenseRankAction::RelativeAdjacent => {
                 get(b"mgbfs_segmented_compact_relative_adjacent_rank_v1\0")
             }
-            DenseRankAction::Ordinal | DenseRankAction::Rotation => return None,
+            DenseRankAction::Ordinal
+            | DenseRankAction::Rotation
+            | DenseRankAction::RotationMultiset => {
+                return None;
+            }
         };
         let codec = get(b"mgbfs_segmented_dense_rank_packet_v1\0");
         let bitmap_owner = get(b"mgbfs_bitmap_accept_packet_v1\0");
@@ -3808,7 +3845,7 @@ impl SegmentedDistributedBfs {
                     }
                 }
             } else if let Some(route) = transport.config.rotation_rank_route {
-                let (codec, program) = bitmap
+                let rotation = bitmap
                     .rotation
                     .as_ref()
                     .ok_or("BITMAP_ROTATION_RANK_PROGRAM_MISSING")?;
@@ -3816,22 +3853,44 @@ impl SegmentedDistributedBfs {
                     .weighted_owners
                     .as_ref()
                     .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
-                crate::generic_native::checked!(
-                    mgbfs_segmented_compact_rotation_weighted_rank_v1,
-                    unsafe {
-                        route(
-                            &args,
-                            program.ptr.cast(),
-                            self.base.generators,
-                            u32::from(codec.even()),
-                            ends.device_ends.ptr.cast(),
-                            scratch.ptr,
-                            scratch.bytes,
-                            transport.producer_rows,
-                            stream,
-                        )
+                match (route, &rotation.tail_counts) {
+                    (DenseRotationRoute::Distinct(route), None) => crate::generic_native::checked!(
+                        mgbfs_segmented_compact_rotation_weighted_rank_v1,
+                        unsafe {
+                            route(
+                                &args,
+                                rotation.program.ptr.cast(),
+                                self.base.generators,
+                                u32::from(rotation.codec.even()),
+                                ends.device_ends.ptr.cast(),
+                                scratch.ptr,
+                                scratch.bytes,
+                                transport.producer_rows,
+                                stream,
+                            )
+                        }
+                    )?,
+                    (DenseRotationRoute::Multiset(route), Some((counts, symbols))) => {
+                        crate::generic_native::checked!(
+                            mgbfs_segmented_compact_rotation_multiset_rank_route_v1,
+                            unsafe {
+                                route(
+                                    &args,
+                                    rotation.program.ptr.cast(),
+                                    self.base.generators,
+                                    counts.ptr.cast(),
+                                    *symbols,
+                                    ends.device_ends.ptr.cast(),
+                                    scratch.ptr,
+                                    scratch.bytes,
+                                    transport.producer_rows,
+                                    stream,
+                                )
+                            }
+                        )?;
                     }
-                )?;
+                    _ => return Err("BITMAP_ROTATION_RANK_PROGRAM_MISMATCH".into()),
+                }
             } else if let Some(route) = transport.config.ordinal_rank_route {
                 let ends = bitmap
                     .weighted_owners

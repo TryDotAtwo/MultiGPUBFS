@@ -1066,9 +1066,22 @@ pub fn bitmap_dense_mixed_rank_interval_abi_ready() -> bool {
 
 pub(crate) fn bitmap_dense_weighted_interval_requested() -> Result<bool, &'static str> {
     match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Err(std::env::VarError::NotPresent) | Ok("0") => {
+            if bitmap_dense_weighted_rotation_multiset_requested()? {
+                return Err("BITMAP_WEIGHTED_ROTATION_MULTISET_REQUIRES_WEIGHTED_INTERVAL");
+            }
+            Ok(false)
+        }
         Ok("1") => Ok(true),
         _ => Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID"),
+    }
+}
+
+fn bitmap_dense_weighted_rotation_multiset_requested() -> Result<bool, &'static str> {
+    match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION_MULTISET").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") => Ok(true),
+        _ => Err("BITMAP_WEIGHTED_ROTATION_MULTISET_OPTION_INVALID"),
     }
 }
 
@@ -1078,7 +1091,7 @@ pub(crate) enum WeightedDenseAction {
     Mixed,
     Adjacent,
     Ordinal,
-    Rotation,
+    Rotation { multiset: bool },
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -1094,6 +1107,10 @@ pub(crate) fn bitmap_dense_weighted_action() -> Result<WeightedDenseAction, &'st
         Ok("1") => true,
         _ => return Err("BITMAP_WEIGHTED_ROTATION_OPTION_INVALID"),
     };
+    let multiset = bitmap_dense_weighted_rotation_multiset_requested()?;
+    if multiset && !rotation {
+        return Err("BITMAP_WEIGHTED_ROTATION_MULTISET_REQUIRES_ROTATION");
+    }
     match (
         ordinal,
         adjacent,
@@ -1103,7 +1120,7 @@ pub(crate) fn bitmap_dense_weighted_action() -> Result<WeightedDenseAction, &'st
         (false, false, false, Ok("1")) => Ok(WeightedDenseAction::Mixed),
         (false, true, false, Ok("0")) => Ok(WeightedDenseAction::Adjacent),
         (true, false, false, Ok("0")) => Ok(WeightedDenseAction::Ordinal),
-        (false, false, true, Ok("0")) => Ok(WeightedDenseAction::Rotation),
+        (false, false, true, Ok("0")) => Ok(WeightedDenseAction::Rotation { multiset }),
         _ => Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION"),
     }
 }
@@ -1157,23 +1174,30 @@ pub fn bitmap_dense_weighted_rotation_abi_ready() -> bool {
 pub(crate) const BITMAP_ROTATION_RANK_MAX_DEGREE: u32 = 16;
 
 pub fn bitmap_dense_weighted_rotation_max_degree() -> u32 {
+    bitmap_dense_rotation_degree_for_abi(
+        b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0",
+        b"mgbfs_segmented_compact_rotation_rank_max_degree_v1\0",
+        13,
+    )
+}
+
+pub fn bitmap_dense_weighted_rotation_multiset_max_degree() -> u32 {
+    bitmap_dense_rotation_degree_for_abi(
+        b"mgbfs_segmented_compact_rotation_multiset_rank_route_v1\0",
+        b"mgbfs_segmented_compact_rotation_multiset_rank_max_degree_v1\0",
+        0,
+    )
+}
+
+fn bitmap_dense_rotation_degree_for_abi(route: &[u8], marker: &[u8], legacy_degree: u32) -> u32 {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        if !bitmap_dense_weighted_rank_wire_abi_ready(
-            b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0",
-        ) {
+        if !bitmap_dense_weighted_rank_wire_abi_ready(route) {
             return 0;
         }
-        let query = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"mgbfs_segmented_compact_rotation_rank_max_degree_v1\0"
-                    .as_ptr()
-                    .cast(),
-            )
-        };
+        let query = unsafe { libc::dlsym(libc::RTLD_DEFAULT, marker.as_ptr().cast()) };
         if query.is_null() {
-            return 13;
+            return legacy_degree;
         }
         let query = unsafe {
             std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn() -> i32>(query)
@@ -1186,6 +1210,7 @@ pub fn bitmap_dense_weighted_rotation_max_degree() -> u32 {
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     {
+        let _ = (route, marker, legacy_degree);
         0
     }
 }

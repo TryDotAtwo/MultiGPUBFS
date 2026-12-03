@@ -88,22 +88,32 @@ fn unrank_multiset_tail(
 
 impl RotationRank {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    pub(crate) fn compile_for_native(graph: &GraphDefinitionV2) -> Result<Self> {
-        let max_degree = crate::segmented_strategy::bitmap_dense_weighted_rotation_max_degree();
+    pub(crate) fn compile_for_native(graph: &GraphDefinitionV2, multiset: bool) -> Result<Self> {
+        use crate::segmented_strategy::{
+            bitmap_dense_weighted_rotation_max_degree,
+            bitmap_dense_weighted_rotation_multiset_max_degree,
+        };
+
+        let max_degree = if multiset {
+            bitmap_dense_weighted_rotation_multiset_max_degree()
+        } else {
+            bitmap_dense_weighted_rotation_max_degree()
+        };
         if max_degree == 0 {
             return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
         }
-        Self::compile(graph, max_degree)
+        if multiset {
+            Self::compile_multiset(graph, max_degree)
+        } else {
+            Self::compile(graph, max_degree)
+        }
     }
 
     fn compile(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
         Self::compile_with_label_kind(graph, max_degree, false)
     }
 
-    // The existing CUDA ABI only accepts distinct tokens. Native dispatch can
-    // use this entry point once it has verified a separate multiset ABI.
-    #[allow(dead_code)]
-    pub(crate) fn compile_multiset(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
+    fn compile_multiset(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
         Self::compile_with_label_kind(graph, max_degree, true)
     }
 
@@ -240,6 +250,11 @@ impl RotationRank {
 
     pub(crate) fn tail_counts(&self) -> Option<&[u64]> {
         self.tail_counts.as_deref()
+    }
+
+    pub(crate) fn device_program_bytes(&self) -> usize {
+        std::mem::size_of_val(self.program())
+            + self.tail_counts().map_or(0, |counts| counts.len()) * std::mem::size_of::<u32>()
     }
 
     pub(crate) fn describe(&self) -> serde_json::Value {
@@ -401,7 +416,23 @@ mod tests {
             })
         );
         assert_eq!(codec.total(), 60);
-        assert_eq!(codec.encode(&graph.start).unwrap(), 30);
+        assert_eq!(codec.device_program_bytes(), 112);
+        let root = codec.encode(&graph.start).unwrap();
+        assert_eq!(root, 30);
+        let owners = crate::permutation_bitmap::BitmapOwnerIntervals::from_orbit_aligned_ends(
+            codec.rings(),
+            codec.phases(),
+            vec![30, 60],
+        )
+        .unwrap();
+        let (owner, local) = owners.locate(root).unwrap();
+        assert_eq!((owner, local), (1, 0));
+        assert_eq!(
+            codec
+                .decode(owners.reconstruct(owner, local).unwrap())
+                .unwrap(),
+            graph.start
+        );
         assert_eq!(codec.decode(0).unwrap(), vec![4, 4, 4, 1, 1, -7]);
         assert_eq!(codec.program()[0], 2);
         assert_eq!(&codec.program()[13..20], &[0, 0, 2, 1, 3, 4, 5]);

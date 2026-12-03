@@ -944,13 +944,13 @@ fn admit(
     let shared_path_queue_bytes = bidirectional
         .then(|| plan.shared_path_queue_bytes())
         .transpose()?;
-    let weighted_ends = match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL").as_deref() {
-        Ok("1") if segmented && !path_mode && !sorted && requested.is_none() => Some(
+    let weighted_ends = match crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?
+    {
+        true if segmented && !path_mode && !sorted && requested.is_none() => Some(
             plan_weighted_dense_owners(g, &rank_plans, &inventory, reserve)?,
         ),
-        Ok("1") => return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into()),
-        Ok("0") | Err(std::env::VarError::NotPresent) => None,
-        _ => return Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID".into()),
+        true => return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into()),
+        false => None,
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
     if let Some((ends, rotation)) = weighted_ends {
@@ -1014,9 +1014,9 @@ fn plan_weighted_dense_owners(
                 0,
             )
         }
-        WeightedDenseAction::Rotation => {
-            let codec = crate::rotation_rank::RotationRank::compile_for_native(graph)?;
-            let shape = (codec.total(), std::mem::size_of_val(codec.program()));
+        WeightedDenseAction::Rotation { multiset } => {
+            let codec = crate::rotation_rank::RotationRank::compile_for_native(graph, multiset)?;
+            let shape = (codec.total(), codec.device_program_bytes());
             rotation = Some(codec);
             shape
         }

@@ -1650,10 +1650,16 @@ struct BitmapState {
     immutable_routes: Option<BitmapRouteFns>,
     xor: Option<(CompactXorRouteFn, Buffer)>,
     product_program: Option<(Buffer, u32)>,
-    rotation: Option<(RotationRank, Buffer)>,
+    rotation: Option<RotationBitmap>,
     dense_pull: Option<dense::DensePullPlan>,
     weighted_owners: Option<WeightedBitmapOwners>,
 }
+struct RotationBitmap {
+    codec: RotationRank,
+    program: Buffer,
+    tail_counts: Option<(Buffer, u32)>,
+}
+
 struct WeightedBitmapOwners {
     intervals: BitmapOwnerIntervals,
     device_ends: Buffer,
@@ -2681,8 +2687,11 @@ impl SegmentedDistributedBfs {
                     WeightedDenseAction::Ordinal => {
                         crate::segmented_strategy::bitmap_dense_weighted_ordinal_abi_ready()
                     }
-                    WeightedDenseAction::Rotation => {
+                    WeightedDenseAction::Rotation { multiset: false } => {
                         crate::segmented_strategy::bitmap_dense_weighted_rotation_abi_ready()
+                    }
+                    WeightedDenseAction::Rotation { multiset: true } => {
+                        crate::segmented_strategy::bitmap_dense_weighted_rotation_multiset_max_degree() != 0
                     }
                 };
                 if !abi_ready {
@@ -2731,22 +2740,27 @@ impl SegmentedDistributedBfs {
             if let Some(
                 action @ (WeightedDenseAction::Adjacent
                 | WeightedDenseAction::Ordinal
-                | WeightedDenseAction::Rotation),
+                | WeightedDenseAction::Rotation { .. }),
             ) = weighted_action
             {
                 let ends = weighted_dense_owner_ends
                     .filter(|ends| ends.len() == p.world as usize)
                     .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
                 match action {
-                    WeightedDenseAction::Rotation => {
-                        let codec = RotationRank::compile_for_native(g)?;
+                    WeightedDenseAction::Rotation { multiset } => {
+                        let codec = RotationRank::compile_for_native(g, multiset)?;
                         weighted_owners = Some(BitmapOwnerIntervals::from_orbit_aligned_ends(
                             codec.rings(),
                             codec.phases(),
                             ends.to_vec(),
                         )?);
                         rank_packet = packet_config.and_then(|config| {
-                            config.enable_weighted_rotation_ranks(codec.total(), p.world, rank)
+                            config.enable_weighted_rotation_ranks(
+                                codec.total(),
+                                p.world,
+                                rank,
+                                multiset,
+                            )
                         });
                         rotation = Some(codec);
                     }
@@ -4064,7 +4078,22 @@ impl SegmentedDistributedBfs {
                     .map(|codec| -> Result<_> {
                         let device_program = Buffer::new(size_of_val(codec.program()), d)?;
                         device_program.upload(codec.program())?;
-                        Ok((codec, device_program))
+                        let tail_counts = codec
+                            .tail_counts()
+                            .map(|counts| -> Result<_> {
+                                // The compiled degree bounds every count and the list length.
+                                let counts: Vec<u32> =
+                                    counts.iter().map(|&count| count as u32).collect();
+                                let storage = Buffer::new(size_of_val(counts.as_slice()), d)?;
+                                storage.upload(&counts)?;
+                                Ok((storage, counts.len() as u32))
+                            })
+                            .transpose()?;
+                        Ok(RotationBitmap {
+                            codec,
+                            program: device_program,
+                            tail_counts,
+                        })
                     })
                     .transpose()?;
                 Some(BitmapState {
@@ -5419,8 +5448,8 @@ impl SegmentedDistributedBfs {
             &self.host_owner_map,
         );
         if let Some(bitmap) = &self.bitmap {
-            if let Some((codec, _)) = &bitmap.rotation {
-                out["bitmap_rotation_rank"] = codec.describe();
+            if let Some(rotation) = &bitmap.rotation {
+                out["bitmap_rotation_rank"] = rotation.codec.describe();
             }
             if let Some(owners) = &bitmap.weighted_owners {
                 out["bitmap_owner_layout"] = "weighted-rank-interval".into();

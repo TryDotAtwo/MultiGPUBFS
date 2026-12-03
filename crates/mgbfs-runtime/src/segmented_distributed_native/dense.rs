@@ -1446,7 +1446,7 @@ impl DenseBitmap {
         if count == 0 {
             return Ok(vec![]);
         }
-        if let Some((codec, _)) = &bitmap.rotation {
+        if let Some(rotation) = &bitmap.rotation {
             self.index(*range, bitmap.owner_len, false, stream)?;
             let bytes = (count as usize)
                 .checked_mul(size_of::<u64>())
@@ -1491,7 +1491,11 @@ impl DenseBitmap {
                 .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
             return locals
                 .into_iter()
-                .map(|local| codec.decode(owners.intervals.reconstruct(bitmap.owner, local)?))
+                .map(|local| {
+                    rotation
+                        .codec
+                        .decode(owners.intervals.reconstruct(bitmap.owner, local)?)
+                })
                 .collect();
         }
         let width = bitmap.domain.elements as usize;
