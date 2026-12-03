@@ -2329,15 +2329,28 @@ impl SegmentedDistributedBfs {
                     || route_provenance
                     || dense_fns.is_none()
                     || matches!(
-                        std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
-                        Ok("1" | "mixed")
-                    )
-                    || matches!(
                         std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
                         Ok("1" | "auto")
                     ))
             {
-                return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_SINGLE_RANK_DENSE_PUSH".into());
+                return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_SINGLE_RANK_DENSE".into());
+            }
+            let local_pull_mode = if local_rank {
+                std::env::var("MGBFS_DENSE_XOR_PULL").ok()
+            } else {
+                None
+            };
+            if matches!(
+                local_pull_mode.as_deref(),
+                Some("1" | "auto" | "mixed" | "mixed-density" | "mixed-auto")
+            ) && (p.shards != 1
+                || save_all_states
+                || std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref() == Ok("2")
+                || dense::adaptive_owner_swap()
+                || !dense::owner_swap_depths().is_empty()
+                || packet::generation_transfer_cap() != 0)
+            {
+                return Err("DENSE_LOCAL_DIRECT_PULL_REQUIRES_SINGLE_SHARD_TRAVERSAL".into());
             }
             let bitmap_banks = if dense_fns.is_some() {
                 2
@@ -2881,8 +2894,7 @@ impl SegmentedDistributedBfs {
                             }
                         }) {
                             rank_packet = Some(config);
-                            if !local_rank
-                                && mixed
+                            if mixed
                                 && !mixed_rank_interval
                                 && !weighted_requested
                                 && crate::permutation_bitmap::BitmapPartition::new(
@@ -2941,12 +2953,17 @@ impl SegmentedDistributedBfs {
                         mgbfs_core::graph_definition::GraphAction::Permutation { .. }
                     ),
             )?;
-            if !local_rank && !mixed_rank_action {
+            if !mixed_rank_action {
                 dense_pull = product_program
                     .as_ref()
                     .map(|(masks, _)| dense::DensePullPlan::load_xor(masks, p.world))
                     .transpose()?
                     .flatten();
+            }
+            if matches!(local_pull_mode.as_deref(), Some("1" | "mixed")) && dense_pull.is_none() {
+                return Err(
+                    "DENSE_LOCAL_DIRECT_PULL_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into(),
+                );
             }
             let color_fns = match std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("3") => None,

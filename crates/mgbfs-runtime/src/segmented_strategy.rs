@@ -673,6 +673,33 @@ pub fn bitmap_dense_local_direct_rank_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_local_direct_pull_abi_ready(mixed: bool) -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = if mixed {
+            &[
+                b"mgbfs_segmented_compact_mixed_rank_v1\0",
+                b"mgbfs_dense_bitmap_mixed_pull_v1\0",
+            ]
+        } else {
+            &[
+                b"mgbfs_segmented_compact_product_rank_v1\0",
+                b"mgbfs_dense_bitmap_xor_pull_v1\0",
+            ]
+        };
+        bitmap_dense_local_direct_rank_abi_ready()
+            && bitmap_orbit_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        let _ = mixed;
+        false
+    }
+}
+
 pub fn bitmap_dense_grouped_prefix_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

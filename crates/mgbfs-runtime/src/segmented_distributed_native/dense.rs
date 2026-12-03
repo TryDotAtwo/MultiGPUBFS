@@ -1580,6 +1580,9 @@ enum PullFrontiers {
 
 impl PullFrontiers {
     fn load(world: u32, deltas: Option<&[u32]>) -> Result<Option<Self>> {
+        if world == 1 {
+            return Ok(Some(Self::Local));
+        }
         let prefer_sparse = match std::env::var("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
@@ -1714,15 +1717,14 @@ impl DensePullPlan {
             return Ok(None);
         };
         let moves = generators.len() as u32;
-        let proof = mixed_predecessor_peers(&predecessors, moves, world);
-        let certified_deltas = proof.as_ref().map(|(_, deltas)| deltas.as_slice());
-        let exchange = if world == 1 {
-            PullFrontiers::Local
+        let proof = if world == 1 {
+            Some((0, Vec::new()))
         } else {
-            let Some(exchange) = PullFrontiers::load(world, certified_deltas)? else {
-                return Ok(None);
-            };
-            exchange
+            mixed_predecessor_peers(&predecessors, moves, world)
+        };
+        let certified_deltas = proof.as_ref().map(|(_, deltas)| deltas.as_slice());
+        let Some(exchange) = PullFrontiers::load(world, certified_deltas)? else {
+            return Ok(None);
         };
         let (remote_generators, peer_deltas) = proof.unwrap_or((moves, Vec::new()));
         let program_offset = program.len();
@@ -1796,10 +1798,16 @@ impl SegmentedDistributedBfs {
         else {
             return Ok(None);
         };
-        let Some(row_bytes) = self.product_packet_rank_bytes(plan.mixed()) else {
-            return Ok(None);
-        };
         let world = self.plan.world as usize;
+        let row_bytes = self.product_packet_rank_bytes(plan.mixed());
+        let local_direct = self.plan.dense_local_direct_rank
+            && world == 1
+            && matches!(plan.exchange, PullFrontiers::Local);
+        // A singleton direct program has already certified its exact rank
+        // action during construction. Its owner delivery has no wire codec.
+        if row_bytes.is_none() && !local_direct {
+            return Ok(None);
+        }
         // Every rank must make the same choice before submitting collectives.
         // The mixed kernel masks its own final word and the inverse is closed
         // over the exact domain, so only the exchanged word counts must match.
@@ -1837,7 +1845,9 @@ impl SegmentedDistributedBfs {
         let Some(bytes) = plan.exchange_workspace_bytes(bitmap.owner_len, world) else {
             return Ok(None);
         };
-        if !forced && !matches!(plan.exchange, PullFrontiers::Local) {
+        if let Some(row_bytes) =
+            row_bytes.filter(|_| !forced && !matches!(plan.exchange, PullFrontiers::Local))
+        {
             // Compare logical payload delivered across ranks. Push is an
             // upper bound before dedup; pull receives just the selected slices.
             // A low cut alone must not trigger an all-gather on dense layers.
