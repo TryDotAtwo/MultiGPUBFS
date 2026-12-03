@@ -2311,6 +2311,58 @@ def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
     assert evidence["compared_seconds"] == {baseline: 4.0, winner: 2.0, challenger: 1.0}
 
 
+@pytest.mark.parametrize("budget,full,challenger_peak", [
+    (25.0, True, 450), (42.0, True, 450), (42.0, False, 450), (42.0, False, 451),
+])
+def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot(
+        monkeypatch, budget, full, challenger_peak):
+    from multigpubfs import execution_selection
+
+    baseline, fastest, memory, challenger = "current", "fastest", "memory", "deferred"
+    candidates = (baseline, fastest, memory, challenger, *(f"other_{i}" for i in range(20)))
+    measurements = {baseline: (0.30, 1000), fastest: (0.25, 900), memory: (0.675, 620),
+                    challenger: (2.25, challenger_peak)}
+    clock, calls = [0.0], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _target, depth, cutoff):
+        calls.append((candidate, depth))
+        if clock[0] + 5.15 >= cutoff:
+            clock[0] = cutoff
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+        clock[0] += 5.15
+        native, peak = measurements.get(candidate, (1.0, 900))
+        report = _prefix_report(19 if full else depth, native, [peak << 20, (peak - 20) << 20])
+        report.update(physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                      physical_baseline_bytes_by_rank=[100 << 20, 100 << 20])
+        if full:
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(19 if full else None), candidates, "maxmemory", budget, launch, pilot_depth=39,
+    )
+    assert clock[0] <= budget and evidence["status"] == "MEASURED"
+    assert evidence["balanced_reference"] == fastest
+    assert evidence["scope"] == ("FULL_BFS" if full else "MATCHED_PREFIX")
+    assert selected == (challenger if challenger_peak == 450 else memory)
+    observed = [key for key, _ in calls]
+    if budget == 25.0:
+        assert observed == list(candidates[:4])
+        assert "final_round" not in evidence
+        return
+    assert observed[:3] == list(candidates[:3])
+    assert observed.count(challenger) == 1
+    screen, final = evidence["screening"], evidence["final_round"]
+    assert screen["selected"] == memory and screen["deferred_final_probe"] == challenger
+    assert {baseline, fastest, memory, challenger} <= set(final["compared_candidates"])
+    assert {row["candidate"] for row in final["attempts"] if row.get("reused_full_pilot")} == (
+        {baseline, fastest, memory} if full else set()
+    )
+    challenger_report = next(row for row in final["attempts"] if row["candidate"] == challenger)
+    assert challenger_report["slowdown_limit"] == (10 if challenger_peak == 450 else 4)
+
+
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
                                    "slower", "full", "maxmemory"])
 def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):

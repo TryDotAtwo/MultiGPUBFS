@@ -2635,6 +2635,8 @@ def execution_trial_bound(candidates, preset, external_candidates, *, certified_
     controls += sum(_dense_pull_control(candidate, candidates) in external
                     for candidate in _DENSE_PULL_CONTROLS
                     if candidate in candidates and (preset == "balanced" or candidate in LOCAL_PULL_ARMS))
+    # A deferred extra arm consumes its unused screening launch. Required
+    # controls can be replayed and are accounted for in the final allowance.
     return len(external) + min(len(external), _FINAL_PILOT_COUNT + controls)
 
 
@@ -2764,9 +2766,10 @@ def _cold_pilot_slots(seconds):
     return slots - int(slots >= 5)
 
 
-def _balanced_controls(candidates):
+def _comparison_controls(candidates, preset):
     controls = dict(_matched_controls(candidates))
-    controls.update((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS if arm in candidates)
+    controls.update((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS
+                    if arm in candidates and (preset == "balanced" or arm in LOCAL_PULL_ARMS))
     return controls
 
 
@@ -2777,10 +2780,10 @@ def _comparison_group(arm, controls):
     return tuple(reversed(group))
 
 
-def _screening_cohort(candidates, slots):
-    controls = _balanced_controls(candidates)
+def _screening_cohort(candidates, slots, preset):
+    controls = _comparison_controls(candidates, preset)
     order = candidates
-    if DENSE_MIXED_INTERVAL_ARM in candidates:
+    if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
         # This arm only exists when the compiler's structural owner forecast
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
@@ -2798,7 +2801,7 @@ def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
     base = final_order[0]
     if winner not in finalists:
         return finalists, None
-    controls = _balanced_controls(candidates)
+    controls = _comparison_controls(candidates, "balanced")
     required = {base, *_comparison_group(winner, controls)}
     for challenger in deferred:
         if challenger in finalists:
@@ -2812,6 +2815,39 @@ def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
                 next_cohort = group
         return [key for key in final_order if key in next_cohort], challenger
     return finalists, None
+
+
+def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_slots):
+    """Keep the memory comparison and use a spare cold slot on an untested arm."""
+    available = set(order)
+    reusable = reusable & available
+    groups = {arm: set(_comparison_group(arm, controls)) for arm in order}
+    chosen = {arm for group in groups.values() if group <= reusable for arm in group}
+
+    def include(arm):
+        group = groups.get(arm)
+        if group is None or not group <= available or len((chosen | group) - reusable) > cold_slots:
+            return False
+        chosen.update(group)
+        return True
+
+    cold_arms = 0
+    for arm in dict.fromkeys(anchors):
+        if arm not in chosen and include(arm):
+            cold_arms += 1
+    challenger = None
+    # The reference, memory arm, and their controls have already reserved
+    # their slots. Account for a deferred arm's entire group before adding it.
+    for arm in deferred:
+        if arm not in chosen and include(arm):
+            challenger = arm
+            break
+    for arm in order:
+        if cold_arms == _FINAL_PILOT_COUNT:
+            break
+        if arm not in chosen and include(arm):
+            cold_arms += 1
+    return [arm for arm in order if arm in chosen] or order[:1], challenger
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -2830,11 +2866,11 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     has_certified_extension = pilot_depth is not None and bool(pilot_layer_sizes) and len(candidates) > 1
     screen_end = started + (deadline - started) * 0.45
     screen_slots = _cold_pilot_slots(screen_end - started)
-    bounded_screen = preset == "balanced" and len(candidates) >= _WIDE_PORTFOLIO_MIN and screen_slots < len(candidates)
+    bounded_screen = len(candidates) >= _WIDE_PORTFOLIO_MIN and screen_slots < len(candidates)
     if bounded_screen and screen_slots < _FINAL_PILOT_COUNT:
         # Put the full available time behind one cohort if splitting the
         # deadline cannot accommodate the reference and a comparison pair.
-        cohort = _screening_cohort(candidates, max(1, _cold_pilot_slots(deadline - started)))
+        cohort = _screening_cohort(candidates, max(1, _cold_pilot_slots(deadline - started)), preset)
         selected, evidence = _compare_execution(graph, cohort, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         evidence.update(candidates=list(candidates), screening_deferred_candidates=[
@@ -2847,7 +2883,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
-    screen_candidates = _screening_cohort(candidates, screen_slots) if bounded_screen else candidates
+    screen_candidates = _screening_cohort(candidates, screen_slots, preset) if bounded_screen else candidates
     if bounded_screen:
         options["completed_pilots"] = {}
     winner, screening = _compare_execution(
@@ -2902,6 +2938,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     measured = screening.get("compared_seconds", {})
     ranked = sorted(measured, key=measured.__getitem__)
     priorities = [winner, *ranked]
+    memory_choice = winner
     if ranked and preset == "maxmemory":
         # Retain the measured speed reference and the best memory alternative.
         # An arm that misses the slowdown limit on early layers can still
@@ -2913,6 +2950,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         )
         priorities = [winner, screening["balanced_reference"],
                       *(attempt["candidate"] for attempt in memory_ranked), *ranked]
+        if winner == screening["balanced_reference"] and memory_ranked:
+            memory_choice = memory_ranked[0]["candidate"]
     final_depth = pilot_depth
     if not ranked:
         # A missing reference can make the round inconclusive even when a
@@ -2957,7 +2996,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         if exhausted:
             screening["excluded_from_final_by_capacity"] = sorted(exhausted)
     finalists = final_order[:_FINAL_PILOT_COUNT]
-    if bounded_screen and options["completed_pilots"]:
+    if bounded_screen and preset == "maxmemory":
+        reusable = {key for key, report in options["completed_pilots"].items()
+                    if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
+        anchors = [*final_order[:1], screening["balanced_reference"], memory_choice] if ranked else final_order[:2]
+        finalists, challenger = _maxmemory_final_cohort(
+            final_order, anchors, screening["screening_deferred_candidates"], _comparison_controls(candidates, preset),
+            reusable, _cold_pilot_slots(deadline - monotonic()),
+        )
+        if challenger is not None:
+            screening["deferred_final_probe"] = challenger
+    elif bounded_screen and options["completed_pilots"]:
         completed = [key for key in screen_candidates if key in final_order and key in options["completed_pilots"]
                      and len(options["completed_pilots"][key]["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)]
         # Cached evidence from this selection uses the same job and layer
