@@ -1583,7 +1583,7 @@ def _hash_full_history_executed(report):
                     and row.get("exact_cold_history") is None for row in ranks))
 
 
-def _cold_history_evidence(report, medium):
+def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
     ranks = report.get("segment_memory_by_rank")
     world = report.get("world")
     if type(world) is not int or world < 1 or not isinstance(ranks, list) or len(ranks) != world:
@@ -1603,11 +1603,23 @@ def _cold_history_evidence(report, medium):
             return None
         stats = rank.get("exact_cold_history")
         if (not isinstance(stats, dict)
-                or stats.get("storage_medium", "disk") != medium
                 or any(type(stats.get(field)) is not int or stats[field] < 0 for field in numeric_fields)
                 or stats["ram_budget_bytes"] == 0 or stats[budget] == 0
                 or not stats[storage] <= stats[peak] <= stats[budget]
                 or bool(stats["rows"]) != bool(stats[storage])):
+            return None
+        observed = medium
+        guard = stats.get("tmpfs_swap_guard")
+        verified = stats.get("tmpfs_swap_guard_verified")
+        guarded = "tmpfs_swap_guard" in stats or "tmpfs_swap_guard_verified" in stats
+        if guarded:
+            if medium != "tmpfs" or guard != "cgroup-v2-zero-swap" or type(verified) is not bool:
+                return None
+            if not verified:
+                if not allow_invalidated_guard:
+                    return None
+                observed = "tmpfs-unverified"
+        if stats.get("storage_medium", "disk") != observed:
             return None
         if medium == "tmpfs":
             reserve = stats.get("tmpfs_page_reserve_bytes")
@@ -1616,6 +1628,8 @@ def _cold_history_evidence(report, medium):
                     or "state_archive_disk_budget_bytes" in rank):
                 return None
         row = {field: stats[field] for field in (*numeric_fields, *fields)}
+        if guarded:
+            row.update(tmpfs_swap_guard=guard, tmpfs_swap_guard_verified=verified)
         if "state_archive_disk_budget_bytes" in rank:
             archive_disk = rank["state_archive_disk_budget_bytes"]
             if type(archive_disk) is not int or archive_disk <= 0:
@@ -1910,7 +1924,7 @@ def confirms_execution(selection, report):
             raise RuntimeError("EXECUTION_HASH_FULL_HISTORY_NOT_VERIFIED")
     history_medium = COLD_HISTORY_MEDIA.get(selection.get("selected"))
     if history_medium is not None:
-        history = _cold_history_evidence(report, history_medium)
+        history = _cold_history_evidence(report, history_medium, allow_invalidated_guard=True)
         if history is None:
             raise RuntimeError("EXECUTION_COLD_HISTORY_PLAN_NOT_VERIFIED")
         selection["production_cold_history_by_rank"] = history
@@ -1918,10 +1932,16 @@ def confirms_execution(selection, report):
         if prefix:
             _check_prefix(actual, complete, prefix, False)
             selection["production_cold_history_matched_depth"] = min(len(actual), len(prefix)) - 1
+        if any(row.get("tmpfs_swap_guard_verified") is False for row in history):
+            matched = tuple(selection.get("matched_layer_sizes", ()))
+            if matched:
+                _check_prefix(actual, complete, matched, selection.get("scope") == "FULL_BFS")
+            selection["production_performance_status"] = "UNVERIFIED_COLD_HISTORY"
+            return False
         pilot = selection.get("selected_cold_history_by_rank")
         if pilot is not None:
             quotas = ("ram_budget_bytes", "disk_budget_bytes", "state_archive_disk_budget_bytes",
-                      "tmpfs_budget_bytes", "tmpfs_page_reserve_bytes")
+                      "tmpfs_budget_bytes", "tmpfs_page_reserve_bytes", "tmpfs_swap_guard")
             same_quotas = len(history) == len(pilot) and all(
                 all(row.get(key) == reference.get(key) for key in quotas) for row, reference in zip(history, pilot)
             )

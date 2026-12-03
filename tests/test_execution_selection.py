@@ -318,6 +318,8 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
         assert "capacity_recovery" not in evidence
         return
     assert evidence["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+
+
     assert evidence["speed_status"] == "UNVERIFIED"
     if screening:
         assert evidence["screening"]["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
@@ -338,6 +340,34 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
     production["layer_sizes"][-1] += 1
     with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
         confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_tmpfs_guard_invalidation_preserves_only_the_exact_prefix(matches):
+    from multigpubfs.execution_selection import _cold_history_evidence
+    from multigpubfs.memory_admission import TMPFS_HISTORY_ARM
+
+    selection = dict(selected=TMPFS_HISTORY_ARM, status="MEASURED",
+                     scope="FULL_BFS", matched_layer_sizes=_layers(4))
+    report = dict(_prefix_report(3, 0.75), world=1, reason="RESOURCE_10")
+    report["segment_memory_by_rank"] = [dict(
+        banks=3, segment_strategy="batch", exact_exchange=True, packet_transport=None,
+        exact_cold_history=dict(storage_medium="tmpfs-unverified", tmpfs_swap_guard="cgroup-v2-zero-swap",
+                                tmpfs_swap_guard_verified=False, rows=32, storage_bytes=2048,
+                                peak_storage_bytes_upper_bound=8192, ram_budget_bytes=1 << 20,
+                                tmpfs_budget_bytes=4 << 20, tmpfs_page_reserve_bytes=4096),
+    )]
+    assert _cold_history_evidence(report, "tmpfs") is None
+    if not matches:
+        report["layer_sizes"][-1] += 1
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            confirms_execution(selection, report)
+        return
+
+    assert not confirms_execution(selection, report)
+    assert report["layer_sizes"] == _layers(3)
+    assert selection["production_performance_status"] == "UNVERIFIED_COLD_HISTORY"
+    assert selection["production_cold_history_by_rank"][0]["tmpfs_swap_guard_verified"] is False
 
 
 @pytest.mark.parametrize("scenario,expected", [
