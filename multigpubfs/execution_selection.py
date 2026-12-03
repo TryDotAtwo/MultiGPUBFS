@@ -22,6 +22,8 @@ from .memory_admission import (
     DENSE_INTERVAL_GENERATION_ARM,
     DENSE_MIXED_INTERVAL_ARM,
     DENSE_MIXED_INTERVAL_CONTROL,
+    DENSE_OWNER_ARM,
+    DENSE_OWNER_CONTROL,
     DENSE_WEIGHTED_INTERVAL_ARM,
     HASH_DEDUP_ALTERNATE,
     HASH_DEDUP_ARMS,
@@ -67,7 +69,7 @@ _RANK_PREFILTER_CONTROLS = {
 _MATCHED_CONTROLS = (
     *DENSE_COLOR_CONTROLS.items(),
     (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL),
-    ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
+    (DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
     (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL),
@@ -75,7 +77,7 @@ _MATCHED_CONTROLS = (
     ("ranked_dense_grouped", "ranked_dense"),
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | LOCAL_PULL_ARMS | {
-    DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
+    DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_DEDUP_EXCHANGES,
@@ -625,31 +627,36 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             evidence["dense_mixed_interval_comparison"] = {
                 "timing_basis": timing, "interval_seconds": interval[timing], "cyclic_seconds": control[timing],
             }
-    adaptive = next((row for row in comparable if row["candidate"] == "ranked_dense_adaptive"), None)
+    adaptive = next((row for row in comparable if row["candidate"] == DENSE_OWNER_ARM), None)
     if adaptive is not None:
-        control = next((row for row in comparable
-                        if row["candidate"] == "ranked_dense_adaptive_control"), None)
+        control = next((row for row in comparable if row["candidate"] == DENSE_OWNER_CONTROL), None)
         migration = adaptive.get("dense_owner_migrated_at")
-        matched = _matched_rank_geometry(adaptive, control)
         last_source_end = adaptive["last_depth"] + int(adaptive["scope"] == "FULL_BFS")
         first, last = evidence.get("heavy_window_checkpoints", (0, last_source_end))
-        exercised = migration is not None and first <= migration < last
-        if not exercised:
-            evidence["dense_owner_adaptation_comparison"] = "MIGRATION_NOT_EXERCISED"
+        if (migration is None or not first <= migration < last
+                or adaptive.get("dense_owner_adaptation_enabled") is not True):
+            comparison = "MIGRATION_NOT_EXERCISED"
         elif control is None:
-            evidence["dense_owner_adaptation_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
-        elif not matched:
-            evidence["dense_owner_adaptation_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+            comparison = "MATCHED_CONTROL_UNAVAILABLE"
+        elif (not _matched_rank_geometry(adaptive, control)
+              or adaptive.get("admitted_batches") is None
+              or adaptive["admitted_batches"] != control.get("admitted_batches")
+              or control.get("dense_owner_adaptation_enabled") is True
+              or control.get("dense_owner_migrated_at") is not None):
+            comparison = "CONTROL_GEOMETRY_UNVERIFIED"
+        elif preset == "balanced" and adaptive[timing] >= control[timing]:
+            comparison = "MATCHED_CONTROL_FASTER_OR_EQUAL"
         else:
-            evidence["dense_owner_adaptation_comparison"] = {
+            comparison = {
                 "depth": migration,
                 "timing_basis": timing,
                 "adaptive_seconds": adaptive[timing],
                 "control_seconds": control[timing],
             }
-        if (preset == "balanced" and adaptive is not base
-                and (not matched or not exercised
-                     or adaptive[timing] >= control[timing])):
+        evidence["dense_owner_adaptation_comparison"] = comparison
+        if isinstance(comparison, str):
+            if adaptive is base:
+                return base["candidate"], evidence
             comparable.remove(adaptive)
     if preset == "balanced" or LOCAL_PULL_ARMS.intersection(evidence["candidates"]):
         for candidate, (_, action) in _DENSE_PULL_CONTROLS.items():
@@ -2049,6 +2056,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = _HASH_GENERATION_CONTROL if _HASH_GENERATION_CONTROL in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
+        if selected == DENSE_OWNER_ARM and not isinstance(result.get("dense_owner_adaptation_comparison"), dict):
+            selected = result["selected"] = fallback if fallback not in _ADAPTATION_REQUIRES_CONTROL else base
         if selected == WIDE_SENDER_FILTER_ARM and (
             result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
             or not isinstance(result.get("wide_sender_filter_comparison"), dict)
@@ -2504,7 +2513,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 baseline_stop.get("capacity_stop") in _HASH_CAPACITY_STOPS.values()
                 or resource_checkpoints and baseline_stop.get("capacity_stop") in _COLD_STORAGE_LIMITS.values()
             ):
-                excluded_controls = {"hash_generation_adaptive", "ranked_dense_adaptive", WIDE_SENDER_FILTER_ARM,
+                excluded_controls = {"hash_generation_adaptive", DENSE_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
                                      *_DENSE_PULL_CONTROLS}
                 if not resource_checkpoints:
                     excluded_controls.update(COLD_HISTORY_MEDIA)
@@ -2569,8 +2578,10 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     for adaptive in DENSE_GENERATION_ARMS:
         if adaptive in candidates and _dense_generation_control(adaptive, candidates) not in candidates:
             candidates.remove(adaptive)
-    if DENSE_DIRECT_OWNER_ARM in candidates and DENSE_DIRECT_OWNER_CONTROL not in candidates:
-        candidates.remove(DENSE_DIRECT_OWNER_ARM)
+    for adaptive, control in ((DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
+                              (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)):
+        if adaptive in candidates and control not in candidates:
+            candidates.remove(adaptive)
     if WIDE_SENDER_FILTER_ARM in candidates and WIDE_SENDER_FILTER_CONTROL not in candidates:
         candidates.remove(WIDE_SENDER_FILTER_ARM)
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
@@ -2595,7 +2606,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
-                  "ranked_dense_adaptive", "ranked_dense_adaptive_control",
+                  DENSE_OWNER_ARM, DENSE_OWNER_CONTROL,
                   DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM,
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   f"{HASH_DEDUP_ALTERNATE}_compact",

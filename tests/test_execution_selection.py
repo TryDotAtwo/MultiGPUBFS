@@ -1080,6 +1080,44 @@ def test_production_adaptation_must_occur_in_measured_window(candidate, depth):
     assert selection["production_adaptation_confirmed"] is confirmed
 
 
+@pytest.mark.parametrize(("preset", "proof", "rejection"), [
+    ("balanced", "matched", None),
+    ("balanced", "different-batch", "CONTROL_GEOMETRY_UNVERIFIED"),
+    ("maxmemory", "matched", None),
+    ("maxmemory", "no-migration", "MIGRATION_NOT_EXERCISED"),
+    ("maxmemory", "no-control", "MATCHED_CONTROL_UNAVAILABLE"),
+])
+def test_materialized_dense_owner_pilot_needs_a_committed_matched_migration(preset, proof, rejection):
+    arm, control = "ranked_dense_adaptive", "ranked_dense_adaptive_control"
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=32768, state_bytes=8)
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == control and proof == "no-control":
+            raise ProfileBudgetExpired("control deadline")
+        adaptive = candidate == arm
+        seconds = 2.1 if candidate == control else 2.0
+        peak = (700 if adaptive else 1400) << 20
+        rank = {"admitted_batch": 256 if candidate == control and proof == "different-batch" else 512}
+        if adaptive:
+            seconds = 1.0 if preset == "balanced" else 4.0
+            rank["dense_owner_adaptation_enabled"] = True
+            if proof != "no-migration":
+                rank.update(dense_owner_migrated_at=2, dense_owner_migration_depths=[2])
+        return dict(_prefix_report(depth, seconds, [peak, peak]), world=2, rank_plans=[plan] * 2,
+                    physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                    physical_baseline_bytes_by_rank=[100 << 20] * 2, segment_memory_by_rank=[rank] * 2)
+
+    winner, evidence = choose_execution(
+        _binary_graph(), ("current", arm, control), preset, monotonic() + 2, launch,
+    )
+    if rejection is None:
+        assert winner == arm
+        assert evidence["dense_owner_adaptation_comparison"]["depth"] == 2
+    else:
+        assert winner == "current"
+        assert evidence["dense_owner_adaptation_comparison"] == rejection
+
+
 def test_hash_generation_uses_bilateral_evidence_and_affected_layer_timing():
     control, adaptive = "hash_generation_control", "hash_generation_adaptive"
     plan = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=32768, state_bytes=8)

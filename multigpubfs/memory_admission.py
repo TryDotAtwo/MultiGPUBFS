@@ -512,6 +512,8 @@ class RankedDenseArm:
 
 CYCLIC_ADJACENT_PREFILTER_ARM = "ranked_dense_adjacent_prefilter"
 DENSE_GENERATION_ARM = "ranked_dense_generation_adaptive"
+DENSE_OWNER_ARM = "ranked_dense_adaptive"
+DENSE_OWNER_CONTROL = "ranked_dense_adaptive_control"
 DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
 DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
 DENSE_COLOR_ARM = "ranked_dense_colors"
@@ -991,7 +993,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         adaptive = replace(materialized, launch_options=dict(
             materialized.launch_options, transport="compact", bitmap_owner_layout="cyclic", shards=1,
         ), workers=replace(materialized.workers, direct_rank="0"))
-        for name, enabled in (("ranked_dense_adaptive", "1"), ("ranked_dense_adaptive_control", "0")):
+        for name, enabled in ((DENSE_OWNER_ARM, "1"), (DENSE_OWNER_CONTROL, "0")):
             memory = replace(adaptive, workers=replace(adaptive.workers, dense_owner_adaptation=enabled))
             arms[name] = RankedDenseArm(memory, domain)
     return {"ranked_dense": RankedDenseArm(materialized, domain), **arms}
@@ -1519,8 +1521,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in DENSE_GENERATION_ARMS
-                          and key not in (*COLD_HISTORY_MEDIA, *LOCAL_PULL_ARMS, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
-                                          COMPACT_CAROUSEL_ARM)), None)
+                          and key not in (*COLD_HISTORY_MEDIA, *LOCAL_PULL_ARMS, DENSE_OWNER_ARM,
+                                          DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
         elif not any(admitted.get(key) is None for key in arms if key not in COLD_HISTORY_MEDIA):

@@ -669,7 +669,7 @@ class Cluster:
                                  or bool(orbit_devices) or cold_budget is not None)
                 if portfolio:
                     from .memory_admission import (
-                        COMPACT_CAROUSEL_ARM, DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARMS,
+                        COMPACT_CAROUSEL_ARM, DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARMS, DENSE_OWNER_ARM,
                         WIDE_SENDER_FILTER_ARM, TraversalArm,
                         choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
                     )
@@ -891,7 +891,7 @@ class Cluster:
                             return report
                         selected = next((key for key in (fallback, default, *configs)
                                          if key not in DENSE_GENERATION_ARMS
-                                         and key not in (DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
+                                         and key not in (DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
                                                          COMPACT_CAROUSEL_ARM)
                                          and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
