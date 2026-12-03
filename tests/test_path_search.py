@@ -1381,6 +1381,57 @@ def test_lineage_disk_full_receipt_preserves_committed_output(local_torch_ranks,
     assert not list((tmp_path / "scratch").iterdir())
 
 
+@pytest.mark.parametrize(("phase", "error_code", "last_length"), [
+    ("row_group", errno.ENOSPC, 1),
+    ("footer", getattr(errno, "EDQUOT", errno.ENOSPC), 3),
+])
+def test_window_parquet_disk_full_preserves_closed_parts(tmp_path, monkeypatch, phase, error_code, last_length):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_WINDOW
+    import pyarrow.parquet as pq
+
+    for name in (_PATH_COMPACT, _PATH_SEGMENTED_WINDOW, "MGBFS_NATIVE_DISTRIBUTED_NEAREST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    monkeypatch.setattr(path_search, "_PATH_ROW_GROUPS_PER_PART", 2)
+    opened = []
+    faults = []
+
+    class FaultingWriter(pq.ParquetWriter):
+        def __init__(self, *args, **kwargs):
+            self.part = len(opened)
+            opened.append(self.part)
+            super().__init__(*args, **kwargs)
+
+        def write_table(self, table, *args, **kwargs):
+            if phase == "row_group" and table["length"][0].as_py() == 3:
+                faults.append(self.part)
+                raise OSError(error_code, "path output row group")
+            super().write_table(table, *args, **kwargs)
+
+        def close(self):
+            if phase == "footer" and self.part == 2 and not faults:
+                faults.append(self.part)
+                raise OSError(error_code, "path output footer")
+            super().close()
+
+    monkeypatch.setattr(pq, "ParquetWriter", FaultingWriter)
+    graph = GraphDefinition.permutation([[1, 0], [1, 0], [0, 1]], [3, 7])
+    targets = [graph.start]
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=targets, goal_mode="window", extra_steps=4)
+
+    assert faults == [1 if phase == "row_group" else 2]
+    assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "OUTPUT_LIMIT"
+    assert result.report["d_min"] == 0 and result.report["max_length"] == 4
+    assert result.report["completed_through_length"] == last_length
+    expected = _oracle(graph, targets, last_length)
+    assert _records(result) == expected
+    assert result.report["path_count"] == expected.total()
+    assert json.loads((result.output / "report.json").read_text(encoding="utf-8")) == result.report
+    assert not list(result.output.glob(".*.tmp"))
+
+
 def test_disk_csr_multigeneration_merge_keeps_every_labeled_edge(tmp_path, monkeypatch):
     monkeypatch.setattr(path_lineage, "_FAN_IN", 2)
     monkeypatch.setattr(path_lineage, "_BLOCK", 64)

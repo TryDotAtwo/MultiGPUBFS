@@ -3,6 +3,7 @@
 from collections import Counter, deque
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+import errno
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -281,7 +282,11 @@ class _ParquetPaths:
         self.first_part_hash = None
         self.output_limited = False
         self.dropped_from_length = None
-        self._open_part()
+        self.writer = None
+        try:
+            self._open_part()
+        except OSError as error:
+            self._discard_if_disk_full(error)
 
     def _open_part(self):
         self.writer = self.pq.ParquetWriter(
@@ -293,6 +298,8 @@ class _ParquetPaths:
     def require_space(self, length):
         """Apply the same logical row admission before or during enumeration."""
         self.check()
+        if self.output_limited:
+            raise _Stopped("OUTPUT_LIMIT")
         if self.max_paths is not None and self.total >= self.max_paths:
             raise _Stopped("PATH_LIMIT")
         # Admission allows for uncompressed row data and per-row-group metadata.
@@ -320,9 +327,13 @@ class _ParquetPaths:
 
     def flush(self):
         if self.pending:
-            if self.writer is None:
-                self._open_part()
-            self.writer.write_table(self.arrow.Table.from_pylist(self.pending, schema=self.schema))
+            try:
+                if self.writer is None:
+                    self._open_part()
+                self.writer.write_table(self.arrow.Table.from_pylist(self.pending, schema=self.schema))
+            except OSError as error:
+                self._discard_if_disk_full(error)
+                raise _Stopped("OUTPUT_LIMIT") from error
             self.pending.clear()
             self.pending_bytes = 0
             self.row_groups += 1
@@ -332,22 +343,24 @@ class _ParquetPaths:
                 raise _Stopped("OUTPUT_LIMIT")
 
     def _commit_part(self):
-        self.writer.close()
-        self.writer = None
-        size = self.staged.stat().st_size
-        if self.max_bytes is not None and self.path_bytes + size > self.max_bytes:
-            self.output_limited = True
-            self.dropped_from_length = min(self.part_counts, default=None)
-            self.total -= self.part_counts.total()
-            self.counts -= self.part_counts
-            self.staged.unlink()
-            self.part_counts.clear()
+        try:
+            self.writer.close()
+            self.writer = None
+            size = self.staged.stat().st_size
+            fits = self.max_bytes is None or self.path_bytes + size <= self.max_bytes
+            if fits:
+                digest = _file_hash(self.staged)
+                if not self.part_count:
+                    self.staged_parts.mkdir()
+                self.staged.replace(self.staged_parts / f"part-{self.part_count:012d}.parquet")
+        except OSError as error:
+            self._discard_if_disk_full(error)
             return False
-        digest = _file_hash(self.staged)
+        if not fits:
+            self._discard_part()
+            return False
         if not self.part_count:
-            self.staged_parts.mkdir()
             self.first_part_hash = digest
-        self.staged.replace(self.staged_parts / f"part-{self.part_count:012d}.parquet")
         self.parts_hash.update(digest)
         self.part_count += 1
         self.path_bytes += size
@@ -356,15 +369,42 @@ class _ParquetPaths:
         self.staged_bytes = 0
         return True
 
+    def _discard_if_disk_full(self, error):
+        if (error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
+                and getattr(error, "winerror", None) != 112):
+            raise error
+        self._discard_part()
+
+    def _discard_part(self):
+        # Rows from a file without a successfully committed footer are not
+        # part of the retained prefix, even when write_table returned.
+        self.output_limited = True
+        first_lost = min(self.part_counts, default=None)
+        if first_lost is not None:
+            self.dropped_from_length = first_lost
+        self.total -= self.part_counts.total()
+        self.counts -= self.part_counts
+        self.part_counts.clear()
+        self.pending.clear()
+        self.pending_bytes = 0
+        writer, self.writer = self.writer, None
+        if writer is not None:
+            with suppress(OSError):
+                writer.close()
+            del writer
+        self.staged.unlink(missing_ok=True)
+
     def finish(self):
         try:
             self.flush()
         except _Stopped:
-            # Rotation already discarded the oversized part and retained its prefix.
+            # The failed part is gone and the previous parts are still closed.
             pass
         if self.writer is not None:
             self._commit_part()
         if self.part_count == 0:
+            if self.staged_parts.exists():
+                self.staged_parts.rmdir()
             return None
         if self.part_count == 1:
             final = self.output / "paths.parquet"
@@ -381,7 +421,9 @@ class _ParquetPaths:
             with suppress(OSError):
                 self.writer.close()
         self.staged.unlink(missing_ok=True)
-        if self.staged_parts.exists():
+        # If the filesystem also refuses publication, leave earlier parts
+        # available for recovery.
+        if not self.output_limited and self.staged_parts.exists():
             for part in self.staged_parts.iterdir():
                 part.unlink()
             self.staged_parts.rmdir()
