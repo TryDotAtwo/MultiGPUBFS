@@ -392,6 +392,8 @@ impl DenseColorFns {
 }
 
 type ActiveInit = unsafe extern "C" fn(*mut u64, *mut u64, *mut u32, u32, *mut c_void) -> i32;
+type ActivePageInit =
+    unsafe extern "C" fn(*mut u64, *mut u64, *mut u32, u32, *mut u64, u32, *mut c_void) -> i32;
 type ActiveSeed = unsafe extern "C" fn(*mut u64, u64, *mut c_void) -> i32;
 type ActiveRebuild = unsafe extern "C" fn(*mut u64, u64, *mut c_void) -> i32;
 type ActiveClear = unsafe extern "C" fn(*mut u64, u64, u32, *mut c_void) -> i32;
@@ -447,6 +449,12 @@ struct DenseActiveFns {
     prefix: ActivePrefix,
     materialize: ActiveMaterialize,
     select_locals: ActiveSelectLocals,
+}
+
+#[derive(Clone, Copy)]
+struct DenseActivePageFns {
+    init: ActivePageInit,
+    prefix: Prefix,
 }
 
 fn symbol(name: &'static [u8]) -> *mut c_void {
@@ -538,11 +546,28 @@ impl DensePrefixFns {
     }
 }
 
+impl DenseActivePageFns {
+    fn load() -> Option<Self> {
+        let init = symbol(b"mgbfs_dense_bitmap_active_page_init_v1\0");
+        let prefix = symbol(b"mgbfs_dense_bitmap_active_page_prefix_v1\0");
+        if init.is_null() || prefix.is_null() {
+            return None;
+        }
+        Some(unsafe {
+            Self {
+                init: std::mem::transmute::<*mut c_void, ActivePageInit>(init),
+                prefix: std::mem::transmute::<*mut c_void, Prefix>(prefix),
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DenseFns {
     standard: DensePrefixFns,
     grouped: Option<DensePrefixFns>,
     active: Option<DenseActiveFns>,
+    active_pages: Option<DenseActivePageFns>,
     wide_index: bool,
 }
 
@@ -552,6 +577,7 @@ impl DenseFns {
             standard: DensePrefixFns::load(false)?,
             grouped: DensePrefixFns::load(true),
             active: DenseActiveFns::load(),
+            active_pages: DenseActivePageFns::load(),
             wide_index: !symbol(b"mgbfs_dense_bitmap_wide_index_abi_v1\0").is_null(),
         })
     }
@@ -622,6 +648,7 @@ impl DenseFns {
                 // The same arena also holds the flat offset list when a layer
                 // fits the active-tile fast path.
                 prefix = prefix.max((capacity as usize + 1) * size_of::<u64>());
+                let pages = self.page_workspace(owner_len, tiles, &mut prefix, &mut scratch)?;
                 Some(ActiveWorkspace {
                     fns,
                     header,
@@ -629,6 +656,7 @@ impl DenseFns {
                     capacity,
                     occupied_bytes: usize::try_from(tiles.div_ceil(64) * 8)
                         .map_err(|_| "DENSE_BITMAP_SIZE_OVERFLOW")?,
+                    pages,
                 })
             }
             _ => None,
@@ -641,6 +669,51 @@ impl DenseFns {
             grouped,
         })
     }
+
+    fn page_workspace(
+        self,
+        owner_len: u64,
+        tiles: u64,
+        prefix: &mut usize,
+        scratch: &mut usize,
+    ) -> Result<Option<ActivePageWorkspace>> {
+        if std::env::var("MGBFS_BITMAP_DENSE_ACTIVE_PAGES").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let (Some(fns), Some(grouped)) = (self.active_pages, self.grouped) else {
+            return Ok(None);
+        };
+        let pages = tiles.div_ceil(ACTIVE_PAGE_TILES);
+        if pages < 8 {
+            return Ok(None);
+        }
+        let (mut offsets, mut scan) = (0, 0);
+        // Both variants share the same prefix and scratch lifetimes. The
+        // grouped reader also consumes prefixes built from occupied pages.
+        crate::generic_native::checked!(mgbfs_dense_bitmap_grouped_prefix_scratch_v1, unsafe {
+            (grouped.scratch)(owner_len, &mut offsets, &mut scan)
+        })?;
+        *prefix = (*prefix).max(offsets);
+        *scratch = (*scratch).max(scan);
+        Ok(Some(ActivePageWorkspace {
+            fns,
+            grouped,
+            capacity: (pages / 2) as u32,
+            bytes: usize::try_from(pages.div_ceil(64) * 8)
+                .map_err(|_| "DENSE_BITMAP_SIZE_OVERFLOW")?,
+        }))
+    }
+}
+
+// The CUDA grouped prefix uses 128 adjacent 512-bit tiles per group.
+const ACTIVE_PAGE_TILES: u64 = 128;
+
+#[derive(Clone, Copy)]
+struct ActivePageWorkspace {
+    fns: DenseActivePageFns,
+    grouped: DensePrefixFns,
+    capacity: u32,
+    bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -650,15 +723,28 @@ struct ActiveWorkspace {
     sort: usize,
     capacity: u32,
     occupied_bytes: usize,
+    pages: Option<ActivePageWorkspace>,
 }
 
 impl ActiveWorkspace {
+    fn page_bytes(self) -> usize {
+        self.pages.map_or(0, |pages| pages.bytes)
+    }
+
+    fn mask_bytes(self) -> usize {
+        2 * (self.occupied_bytes + self.page_bytes())
+    }
+
+    fn count_bytes(self) -> usize {
+        size_of::<u32>() * if self.pages.is_some() { 2 } else { 1 }
+    }
+
     fn list_bytes(self) -> usize {
         self.capacity as usize * size_of::<u32>()
     }
 
     fn arena_bytes(self) -> usize {
-        2 * self.occupied_bytes + 3 * self.list_bytes()
+        self.mask_bytes() + 3 * self.list_bytes()
     }
 }
 
@@ -709,7 +795,12 @@ impl DenseActive {
 
     fn tiles(&self, bank: u32) -> *mut u32 {
         self.arena
-            .at(2 * self.layout.occupied_bytes + bank as usize * self.layout.list_bytes())
+            .at(self.layout.mask_bytes() + bank as usize * self.layout.list_bytes())
+    }
+
+    fn pages(&self, bank: u32) -> *mut u64 {
+        self.arena
+            .at(2 * self.layout.occupied_bytes + bank as usize * self.layout.page_bytes())
     }
 }
 
@@ -760,6 +851,18 @@ impl DenseSampleOutput {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DenseIndex {
+    Sequential,
+    Tiles(u32),
+    Pages,
+}
+
+enum DenseIndexReader<'a> {
+    Prefix(DensePrefixFns),
+    Tiles(&'a DenseActive, u32),
+}
+
 pub(super) struct DenseBitmap {
     fns: DenseFns,
     prefix_fns: DensePrefixFns,
@@ -772,8 +875,9 @@ pub(super) struct DenseBitmap {
     parents: Option<RawBuffer>,
     archive_scratch: Option<DenseArchiveScratch>,
     active: Option<DenseActive>,
-    index: Cell<Option<(u32, u32)>>,
+    index: Cell<Option<(u32, DenseIndex)>>,
     sparse_layers_indexed: Cell<u64>,
+    page_layers_indexed: Cell<u64>,
     sequential_layers_indexed: Cell<u64>,
     scanned_tiles: Cell<u64>,
     migration_rebuilt_banks: Cell<u32>,
@@ -845,7 +949,7 @@ impl DenseBitmap {
             let Some(arena) = RawBuffer::try_new(layout.arena_bytes(), device)? else {
                 return Ok(None);
             };
-            let count = PinnedStatus::try_new(size_of::<u32>())?;
+            let count = PinnedStatus::try_new(layout.count_bytes())?;
             Some(DenseActive {
                 layout,
                 arena,
@@ -871,29 +975,42 @@ impl DenseBitmap {
             active,
             index: Cell::new(None),
             sparse_layers_indexed: Cell::new(0),
+            page_layers_indexed: Cell::new(0),
             sequential_layers_indexed: Cell::new(0),
             scanned_tiles: Cell::new(0),
             migration_rebuilt_banks: Cell::new(0),
         };
         if let Some(active) = &dense.active {
             crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-                cudaMemsetAsync(
-                    active.arena.ptr,
-                    0,
-                    2 * active.layout.occupied_bytes,
-                    stream,
-                )
+                cudaMemsetAsync(active.arena.ptr, 0, active.layout.mask_bytes(), stream)
             })?;
             for bank in 0..2 {
-                crate::generic_native::checked!(mgbfs_dense_bitmap_active_init_v2, unsafe {
-                    (active.layout.fns.init)(
-                        dense.bank(bank),
-                        active.occupied(bank),
-                        active.tiles(bank),
-                        active.layout.capacity,
-                        stream,
-                    )
-                })?;
+                if let Some(pages) = active.layout.pages {
+                    crate::generic_native::checked!(
+                        mgbfs_dense_bitmap_active_page_init_v1,
+                        unsafe {
+                            (pages.fns.init)(
+                                dense.bank(bank),
+                                active.occupied(bank),
+                                active.tiles(bank),
+                                active.layout.capacity,
+                                active.pages(bank),
+                                pages.capacity,
+                                stream,
+                            )
+                        }
+                    )?;
+                } else {
+                    crate::generic_native::checked!(mgbfs_dense_bitmap_active_init_v2, unsafe {
+                        (active.layout.fns.init)(
+                            dense.bank(bank),
+                            active.occupied(bank),
+                            active.tiles(bank),
+                            active.layout.capacity,
+                            stream,
+                        )
+                    })?;
+                }
             }
         }
         Ok(Some(dense))
@@ -969,12 +1086,16 @@ impl DenseBitmap {
     }
 
     pub(super) fn index_stats(&self) -> serde_json::Value {
+        let pages = self.active.as_ref().and_then(|active| active.layout.pages);
         serde_json::json!({
             "capacity_tiles": self.active.as_ref().map_or(0, |active| active.layout.capacity),
+            "page_capacity": pages.map_or(0, |pages| pages.capacity),
+            "page_metadata_bytes": pages.map_or(0, |pages| 2 * pages.bytes),
             "prefix_layout": if self.grouped_prefix { "grouped" } else { "flat" },
             "prefix_bytes": self.prefix.bytes,
             "scan_workspace_bytes": self.scan_scratch.bytes,
             "sparse_layers": self.sparse_layers_indexed.get(),
+            "page_layers": self.page_layers_indexed.get(),
             "sequential_layers": self.sequential_layers_indexed.get(),
             "scanned_tiles": self.scanned_tiles.get(),
             "migration_rebuilt_banks": self.migration_rebuilt_banks.get(),
@@ -1116,7 +1237,7 @@ impl DenseBitmap {
                     cudaMemcpyAsync(
                         host.ptr.cast(),
                         self.active_count_ptr(bank, active),
-                        size_of::<u32>(),
+                        active.layout.count_bytes(),
                         2,
                         stream,
                     )
@@ -1133,21 +1254,30 @@ impl DenseBitmap {
         staged: bool,
         stream: *mut c_void,
     ) -> Result<()> {
-        let mut indexed = 0;
+        let mut indexed = DenseIndex::Sequential;
+        let total_tiles = owner_len.div_ceil(512);
+        let mut scanned = total_tiles;
         if let Some(active) = &self.active {
-            let count = match (staged, &active.count) {
-                (true, Some(host)) => unsafe { *host.ptr },
+            let [count, page_count] = match (staged, &active.count) {
+                (true, Some(host)) => unsafe {
+                    let pages = if active.layout.pages.is_some() {
+                        *host.ptr.add(1)
+                    } else {
+                        0
+                    };
+                    [*host.ptr, pages]
+                },
                 _ => {
-                    let mut count = 0u32;
+                    let mut counts = [0u32; 2];
                     crate::generic_native::checked!(cudaMemcpy, unsafe {
                         cudaMemcpy(
-                            (&mut count as *mut u32).cast(),
+                            counts.as_mut_ptr().cast(),
                             self.active_count_ptr(range.bank, active),
-                            size_of::<u32>(),
+                            active.layout.count_bytes(),
                             2,
                         )
                     })?;
-                    count
+                    counts
                 }
             };
             if count == 0 || u64::from(count) > range.end - range.begin {
@@ -1167,10 +1297,29 @@ impl DenseBitmap {
                         stream,
                     )
                 })?;
-                indexed = count;
+                indexed = DenseIndex::Tiles(count);
+                scanned = u64::from(count);
+            } else if let Some(pages) = active.layout.pages {
+                if page_count != 0 && page_count < pages.capacity {
+                    crate::generic_native::checked!(
+                        mgbfs_dense_bitmap_active_page_prefix_v1,
+                        unsafe {
+                            (pages.fns.prefix)(
+                                self.bank(range.bank),
+                                owner_len,
+                                self.prefix.ptr.cast(),
+                                self.scan_scratch.ptr,
+                                self.scan_scratch.bytes,
+                                stream,
+                            )
+                        }
+                    )?;
+                    indexed = DenseIndex::Pages;
+                    scanned = (u64::from(page_count) * ACTIVE_PAGE_TILES).min(total_tiles);
+                }
             }
         }
-        if indexed == 0 {
+        if matches!(indexed, DenseIndex::Sequential) {
             let bits = self.bank(range.bank);
             let code = unsafe {
                 if let Some(colors) = self.colors {
@@ -1198,19 +1347,14 @@ impl DenseBitmap {
         }
         self.index.set(Some((range.bank, indexed)));
         if staged {
-            let counter = if indexed == 0 {
-                &self.sequential_layers_indexed
-            } else {
-                &self.sparse_layers_indexed
+            let counter = match indexed {
+                DenseIndex::Sequential => &self.sequential_layers_indexed,
+                DenseIndex::Tiles(_) => &self.sparse_layers_indexed,
+                DenseIndex::Pages => &self.page_layers_indexed,
             };
             counter.set(counter.get().saturating_add(1));
-            let tiles = if indexed == 0 {
-                owner_len.div_ceil(512)
-            } else {
-                u64::from(indexed)
-            };
             self.scanned_tiles
-                .set(self.scanned_tiles.get().saturating_add(tiles));
+                .set(self.scanned_tiles.get().saturating_add(scanned));
         }
         Ok(())
     }
@@ -1218,18 +1362,30 @@ impl DenseBitmap {
     fn sorted_tiles(&self, active: &DenseActive) -> *mut u32 {
         active
             .arena
-            .at(2 * (active.layout.occupied_bytes + active.layout.list_bytes()))
+            .at(active.layout.mask_bytes() + 2 * active.layout.list_bytes())
     }
 
-    fn indexed_tiles(&self, bank: u32) -> Result<Option<(&DenseActive, u32)>> {
+    fn index_reader(&self, bank: u32) -> Result<DenseIndexReader<'_>> {
         match self.index.get() {
-            Some((indexed_bank, 0)) if indexed_bank == bank => Ok(None),
-            Some((indexed_bank, count)) if indexed_bank == bank => Ok(Some((
-                self.active
+            Some((indexed_bank, DenseIndex::Sequential)) if indexed_bank == bank => {
+                Ok(DenseIndexReader::Prefix(self.prefix_fns))
+            }
+            Some((indexed_bank, DenseIndex::Tiles(count))) if indexed_bank == bank => {
+                Ok(DenseIndexReader::Tiles(
+                    self.active
+                        .as_ref()
+                        .ok_or("DENSE_BITMAP_ACTIVE_INDEX_MISSING")?,
+                    count,
+                ))
+            }
+            Some((indexed_bank, DenseIndex::Pages)) if indexed_bank == bank => {
+                let pages = self
+                    .active
                     .as_ref()
-                    .ok_or("DENSE_BITMAP_ACTIVE_INDEX_MISSING")?,
-                count,
-            ))),
+                    .and_then(|active| active.layout.pages)
+                    .ok_or("DENSE_BITMAP_ACTIVE_PAGE_INDEX_MISSING")?;
+                Ok(DenseIndexReader::Prefix(pages.grouped))
+            }
             _ => Err("DENSE_BITMAP_INDEX_BANK".into()),
         }
     }
@@ -1247,7 +1403,7 @@ impl DenseBitmap {
         stream: *mut c_void,
     ) -> Result<()> {
         if let Some(colors) = self.colors {
-            self.indexed_tiles(bank)?;
+            self.index_reader(bank)?;
             return crate::generic_native::checked!(mgbfs_dense_color_materialize_v1, unsafe {
                 (colors.materialize)(
                     self.bank(bank),
@@ -1268,8 +1424,8 @@ impl DenseBitmap {
                 )
             });
         }
-        match self.indexed_tiles(bank)? {
-            Some((active, count)) => {
+        match self.index_reader(bank)? {
+            DenseIndexReader::Tiles(active, count) => {
                 crate::generic_native::checked!(
                     mgbfs_dense_bitmap_active_materialize_v2,
                     unsafe {
@@ -1294,9 +1450,9 @@ impl DenseBitmap {
                     }
                 )?;
             }
-            None => {
+            DenseIndexReader::Prefix(prefix) => {
                 crate::generic_native::checked!(dense_bitmap_materialize, unsafe {
-                    (self.prefix_fns.materialize)(
+                    (prefix.materialize)(
                         self.bank(bank),
                         bitmap.owner_len,
                         self.prefix.ptr.cast(),
@@ -1350,7 +1506,7 @@ impl DenseBitmap {
         stream: *mut c_void,
     ) -> Result<()> {
         if let Some(colors) = self.colors {
-            self.indexed_tiles(bank)?;
+            self.index_reader(bank)?;
             return crate::generic_native::checked!(mgbfs_dense_color_select_local_v1, unsafe {
                 (colors.select)(
                     self.bank(bank),
@@ -1365,8 +1521,8 @@ impl DenseBitmap {
                 )
             });
         }
-        match self.indexed_tiles(bank)? {
-            Some((active, count)) => {
+        match self.index_reader(bank)? {
+            DenseIndexReader::Tiles(active, count) => {
                 crate::generic_native::checked!(
                     mgbfs_dense_bitmap_active_select_local_v2,
                     unsafe {
@@ -1385,9 +1541,8 @@ impl DenseBitmap {
                     }
                 )?;
             }
-            None => {
-                let select = self
-                    .prefix_fns
+            DenseIndexReader::Prefix(prefix) => {
+                let select = prefix
                     .select_locals
                     .ok_or("DENSE_BITMAP_LOCAL_SELECT_ABI_MISSING")?;
                 crate::generic_native::checked!(dense_bitmap_select_local, unsafe {
@@ -2616,6 +2771,9 @@ impl SegmentedDistributedBfs {
             dense
                 .sparse_layers_indexed
                 .set(previous.sparse_layers_indexed.get());
+            dense
+                .page_layers_indexed
+                .set(previous.page_layers_indexed.get());
             dense
                 .sequential_layers_indexed
                 .set(previous.sequential_layers_indexed.get());
