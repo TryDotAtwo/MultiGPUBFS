@@ -24,6 +24,103 @@ pub struct CsrShardSpec {
     pub edge_count: u64,
 }
 
+impl CsrShardSpec {
+    fn file_layout(self) -> Result<(u64, u64, u64)> {
+        if self.vertex_count == 0
+            || self.source_begin > self.source_end
+            || self.source_end > self.vertex_count
+        {
+            return Err("CSR_SHARD_BOUNDS".into());
+        }
+        let offset_words = (self.source_end - self.source_begin)
+            .checked_add(1)
+            .ok_or("CSR_SHARD_LENGTH")?;
+        let edges_at = word_position(HEADER_BYTES, offset_words)?;
+        let file_bytes = word_position(edges_at, self.edge_count)?;
+        Ok((offset_words, edges_at, file_bytes))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CsrShardAsset {
+    pub spec: CsrShardSpec,
+    pub sha256: [u8; 32],
+}
+
+/// Shared CSR dispatch input. The asset order is the physical rank order.
+/// Local file paths are supplied by each worker and are outside the identity.
+pub struct CsrDataset {
+    assets: Box<[CsrShardAsset]>,
+    vertex_count: u64,
+    edge_count: u64,
+    identity: [u8; 32],
+}
+
+impl CsrDataset {
+    pub fn new(vertex_count: u64, assets: Vec<CsrShardAsset>) -> Result<Self> {
+        if vertex_count == 0 || assets.is_empty() {
+            return Err("CSR_DATASET_BOUNDS".into());
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"mgbfs-csr-dataset-v1\0");
+        hasher.update(vertex_count.to_le_bytes());
+        let mut edge_count = 0u64;
+        let mut end = 0;
+        for asset in &assets {
+            let spec = asset.spec;
+            if spec.vertex_count != vertex_count
+                || spec.source_begin != end
+                || spec.source_end <= end
+            {
+                return Err("CSR_DATASET_OWNERS".into());
+            }
+            spec.file_layout()?;
+            end = spec.source_end;
+            edge_count = edge_count
+                .checked_add(spec.edge_count)
+                .ok_or("CSR_DATASET_EDGE_COUNT")?;
+            hasher.update(end.to_le_bytes());
+            hasher.update(spec.edge_count.to_le_bytes());
+            hasher.update(asset.sha256);
+        }
+        if end != vertex_count {
+            return Err("CSR_DATASET_OWNERS".into());
+        }
+        Ok(Self {
+            assets: assets.into_boxed_slice(),
+            vertex_count,
+            edge_count,
+            identity: hasher.finalize().into(),
+        })
+    }
+
+    pub fn edge_count(&self) -> u64 {
+        self.edge_count
+    }
+
+    pub fn owner_ends(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.assets.iter().map(|asset| asset.spec.source_end)
+    }
+
+    pub fn owner_of(&self, vertex: u64) -> Option<usize> {
+        (vertex < self.vertex_count).then(|| {
+            self.assets
+                .partition_point(|asset| asset.spec.source_end <= vertex)
+        })
+    }
+
+    /// Identity of validated asset descriptors and owner order for rendezvous.
+    /// Repartitioning the same logical graph changes this execution identity.
+    pub fn identity(&self) -> [u8; 32] {
+        self.identity
+    }
+
+    pub fn open_rank(&self, rank: usize, path: impl AsRef<Path>) -> Result<CsrShard> {
+        let asset = self.assets.get(rank).ok_or("CSR_SHARD_RANK")?;
+        CsrShard::open(path, asset.spec, asset.sha256)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CsrEdge {
     pub source: u64,
@@ -61,17 +158,7 @@ impl CsrShard {
         spec: CsrShardSpec,
         expected_digest: [u8; 32],
     ) -> Result<Self> {
-        if spec.vertex_count == 0
-            || spec.source_begin > spec.source_end
-            || spec.source_end > spec.vertex_count
-        {
-            return Err("CSR_SHARD_BOUNDS".into());
-        }
-        let offset_words = (spec.source_end - spec.source_begin)
-            .checked_add(1)
-            .ok_or("CSR_SHARD_LENGTH")?;
-        let edges_at = word_position(HEADER_BYTES, offset_words)?;
-        let file_bytes = word_position(edges_at, spec.edge_count)?;
+        let (offset_words, edges_at, file_bytes) = spec.file_layout()?;
         let file = File::open(path).map_err(io_error)?;
         let stat = file.metadata().map_err(io_error)?;
         if !stat.is_file() || stat.len() != file_bytes {
@@ -299,6 +386,55 @@ mod tests {
         drop(writer);
         written.unwrap();
         (file, Sha256::digest(bytes).into())
+    }
+
+    #[test]
+    fn dataset_pins_ordered_extents_and_accepts_an_edgeless_owner() {
+        let first = CsrShardSpec {
+            vertex_count: 3,
+            source_begin: 0,
+            source_end: 2,
+            edge_count: 1,
+        };
+        let second = CsrShardSpec {
+            vertex_count: 3,
+            source_begin: 2,
+            source_end: 3,
+            edge_count: 0,
+        };
+        let (first_file, first_digest) = shard_file(first, &[0, 1, 1], &[2]);
+        let (second_file, second_digest) = shard_file(second, &[0, 0], &[]);
+        let assets = [
+            CsrShardAsset {
+                spec: first,
+                sha256: first_digest,
+            },
+            CsrShardAsset {
+                spec: second,
+                sha256: second_digest,
+            },
+        ];
+        let dataset = CsrDataset::new(3, assets.to_vec()).unwrap();
+        assert_eq!(dataset.edge_count(), 1);
+        assert!(dataset.owner_ends().eq([2, 3]));
+        assert_eq!(
+            (dataset.owner_of(1), dataset.owner_of(2)),
+            (Some(0), Some(1))
+        );
+        assert_eq!(dataset.owner_of(3), None);
+        assert_eq!(dataset.open_rank(0, &first_file.0).unwrap().spec(), first);
+        assert_eq!(dataset.open_rank(1, &second_file.0).unwrap().spec(), second);
+        assert!(dataset.open_rank(0, &second_file.0).is_err());
+        assert!(CsrDataset::new(3, vec![assets[1], assets[0]]).is_err());
+
+        let mut changed = assets;
+        changed[1].sha256[0] ^= 1;
+        let mismatched = CsrDataset::new(3, changed.to_vec()).unwrap();
+        assert_ne!(dataset.identity(), mismatched.identity());
+        assert_eq!(
+            mismatched.open_rank(1, &second_file.0).err().unwrap(),
+            "CSR_SHARD_DIGEST"
+        );
     }
 
     #[test]
