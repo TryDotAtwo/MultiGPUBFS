@@ -1015,10 +1015,7 @@ fn plan_weighted_dense_owners(
             )
         }
         WeightedDenseAction::Rotation => {
-            if !crate::segmented_strategy::bitmap_dense_weighted_rotation_abi_ready() {
-                return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
-            }
-            let codec = crate::rotation_rank::RotationRank::compile(graph)?;
+            let codec = crate::rotation_rank::RotationRank::compile_for_native(graph)?;
             let shape = (codec.total(), std::mem::size_of_val(codec.program()));
             rotation = Some(codec);
             shape

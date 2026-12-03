@@ -1,4 +1,5 @@
 //! Certified anchored coordinates for a full positional rotation.
+use crate::segmented_strategy::BITMAP_ROTATION_RANK_MAX_DEGREE;
 use mgbfs_core::{
     graph_definition::{GraphAction, GraphDefinitionV2},
     Result,
@@ -33,12 +34,21 @@ fn odd_permutation(tokens: &[usize]) -> bool {
 }
 
 impl RotationRank {
-    pub(crate) fn compile(graph: &GraphDefinitionV2) -> Result<Self> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn compile_for_native(graph: &GraphDefinitionV2) -> Result<Self> {
+        let max_degree = crate::segmented_strategy::bitmap_dense_weighted_rotation_max_degree();
+        if max_degree == 0 {
+            return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+        }
+        Self::compile(graph, max_degree)
+    }
+
+    fn compile(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
         let GraphAction::Permutation { degree, generators } = &graph.action else {
             return Err("BITMAP_ROTATION_RANK_REQUIRES_PERMUTATIONS".into());
         };
         let n = *degree as usize;
-        if !(3..=13).contains(&n) {
+        if !(3..=max_degree.min(BITMAP_ROTATION_RANK_MAX_DEGREE)).contains(degree) {
             return Err("BITMAP_ROTATION_RANK_DEGREE".into());
         }
         graph.validate()?;
@@ -210,7 +220,7 @@ mod tests {
             expected_max_unique_states: None,
         };
         for even in [true, false] {
-            let codec = RotationRank::compile(&graph).unwrap();
+            let codec = RotationRank::compile(&graph, 13).unwrap();
             assert_eq!(codec.even(), even);
             assert_eq!(codec.total(), if even { 60 } else { 120 });
             assert_eq!(codec.encode(&graph.start).unwrap(), 0);
@@ -233,6 +243,40 @@ mod tests {
                 unreachable!();
             };
             generators[1] = vec![1, 0, 2, 3, 4];
+        }
+    }
+
+    #[test]
+    fn rotation_rank_checks_native_degree_and_preserves_wide_terminal_ids() {
+        for degree in 14..=16 {
+            let start: Vec<_> = (0..degree)
+                .map(|token| i64::from(token) * 137 - 511)
+                .collect();
+            let graph = GraphDefinitionV2 {
+                schema: 2,
+                name: "wide-rotation-rank".into(),
+                generator_names: vec!["rotate".into()],
+                action: GraphAction::Permutation {
+                    degree,
+                    generators: vec![(1..degree).chain([0]).collect()],
+                },
+                start: start.clone(),
+                expected_max_unique_states: None,
+            };
+            assert_eq!(
+                RotationRank::compile(&graph, 13).unwrap_err(),
+                "BITMAP_ROTATION_RANK_DEGREE"
+            );
+            let codec = RotationRank::compile(&graph, 16).unwrap();
+            let last = codec.total() - 1;
+            for rank in [0, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, last] {
+                assert_eq!(codec.encode(&codec.decode(rank).unwrap()).unwrap(), rank);
+            }
+            if degree == 16 {
+                assert_eq!(codec.total(), 20_922_789_888_000);
+                let expected: Vec<_> = start.iter().rev().copied().collect();
+                assert_eq!(codec.decode(last).unwrap(), expected);
+            }
         }
     }
 }

@@ -1150,9 +1150,44 @@ pub fn bitmap_dense_weighted_ordinal_abi_ready() -> bool {
 }
 
 pub fn bitmap_dense_weighted_rotation_abi_ready() -> bool {
-    bitmap_dense_weighted_rank_wire_abi_ready(
-        b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0",
-    )
+    bitmap_dense_weighted_rotation_max_degree() != 0
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) const BITMAP_ROTATION_RANK_MAX_DEGREE: u32 = 16;
+
+pub fn bitmap_dense_weighted_rotation_max_degree() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        if !bitmap_dense_weighted_rank_wire_abi_ready(
+            b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0",
+        ) {
+            return 0;
+        }
+        let query = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_compact_rotation_rank_max_degree_v1\0"
+                    .as_ptr()
+                    .cast(),
+            )
+        };
+        if query.is_null() {
+            return 13;
+        }
+        let query = unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn() -> i32>(query)
+        };
+        let degree = unsafe { query() };
+        if degree < 3 {
+            return 0;
+        }
+        (degree as u32).min(BITMAP_ROTATION_RANK_MAX_DEGREE)
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        0
+    }
 }
 
 pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {

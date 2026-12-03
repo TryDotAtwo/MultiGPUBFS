@@ -2739,7 +2739,7 @@ impl SegmentedDistributedBfs {
                     .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
                 match action {
                     WeightedDenseAction::Rotation => {
-                        let codec = RotationRank::compile(g)?;
+                        let codec = RotationRank::compile_for_native(g)?;
                         weighted_owners = Some(BitmapOwnerIntervals::from_orbit_aligned_ends(
                             codec.rings(),
                             codec.phases(),
