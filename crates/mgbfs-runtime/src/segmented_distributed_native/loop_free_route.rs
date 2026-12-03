@@ -90,6 +90,7 @@ fn adjacent_boundaries(graph: &GraphDefinitionV2) -> Option<AdjacentBoundaries> 
 
 pub(super) struct LoopFreeRouteSpec {
     route: Route,
+    wide_filter: Option<Route>,
     scratch: ScratchBytes,
     boundary: Option<AdjacentBoundaries>,
 }
@@ -129,6 +130,7 @@ impl LoopFreeRouteSpec {
         }
         Ok(Some(Self {
             route: unsafe { std::mem::transmute::<*mut c_void, Route>(route) },
+            wide_filter: None,
             scratch: unsafe { std::mem::transmute::<*mut c_void, ScratchBytes>(scratch) },
             boundary,
         }))
@@ -144,6 +146,22 @@ impl LoopFreeRouteSpec {
 
     pub(super) fn moves(&self) -> Option<u32> {
         self.boundary.as_ref().map(|boundary| boundary.moves)
+    }
+
+    pub(super) fn enable_wide_filter(&mut self) -> Result<()> {
+        let kernel = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_compact_boundary_wide_filter_v1\0"
+                    .as_ptr()
+                    .cast(),
+            )
+        };
+        if kernel.is_null() {
+            return Err("SEGMENT_COMPACT_BOUNDARY_WIDE_FILTER_ABI_UNAVAILABLE".into());
+        }
+        self.wide_filter = Some(unsafe { std::mem::transmute::<*mut c_void, Route>(kernel) });
+        Ok(())
     }
 
     pub(super) fn scratch_bytes(&self, children: u32, buckets: u32) -> Result<usize> {
@@ -173,6 +191,7 @@ impl LoopFreeRouteSpec {
         }
         Ok(LoopFreeRoute {
             route: self.route,
+            wide_filter: self.wide_filter,
             moves,
             kind,
             edges,
@@ -182,6 +201,7 @@ impl LoopFreeRouteSpec {
 
 pub(super) struct LoopFreeRoute {
     pub(super) route: Route,
+    pub(super) wide_filter: Option<Route>,
     pub(super) moves: u32,
     pub(super) kind: &'static str,
     edges: Option<Buffer>,

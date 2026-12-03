@@ -1391,6 +1391,12 @@ pub fn segmented_compact_loop_free_route_abi_ready() -> bool {
     loop_free_route_abi_ready(b"mgbfs_segmented_compact_loop_free_route_v1\0")
 }
 
+pub fn segmented_compact_boundary_wide_filter_abi_ready() -> bool {
+    segmented_wide_sender_filter_abi_ready()
+        && segmented_compact_loop_free_route_abi_ready()
+        && loop_free_route_abi_ready(b"mgbfs_segmented_compact_boundary_wide_filter_v1\0")
+}
+
 fn loop_free_route_abi_ready(_route: &[u8]) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

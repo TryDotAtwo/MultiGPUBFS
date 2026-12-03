@@ -29,6 +29,11 @@ extern "C" int mgbfs_segmented_compact_route_v1(uint32_t,uint32_t,BitmapDeviceDo
  uint32_t*,uint32_t*,void*,void*,size_t,void*,uint32_t,uint64_t,uint32_t);
 extern "C" decltype(mgbfs_segmented_compact_route_v1) mgbfs_segmented_compact_wide_sender_filter_v1;
 extern "C" int mgbfs_segmented_compact_wide_sender_filter_scratch_v1(uint32_t,uint32_t,size_t*);
+extern "C" int mgbfs_segmented_loop_free_scratch_v1(uint32_t,uint32_t,uint32_t,size_t*);
+extern "C" int mgbfs_segmented_compact_boundary_wide_filter_v1(
+ uint32_t,uint32_t,uint32_t,const void*,uint32_t,uint64_t,const uint32_t*,const uint32_t*,uint32_t,
+ uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint32_t*,const uint64_t*,
+ GenericRouteRecord*,uint32_t*,uint32_t*,void*,void*,size_t,void*);
 template<class T> static T* alloc(size_t n){T* x=nullptr;C(cudaMalloc((void**)&x,std::max<size_t>(n,1)*sizeof(T)));return x;}
 template<class T> static void upload(T* p,const std::vector<T>& h){if(!h.empty())C(cudaMemcpy(p,h.data(),h.size()*sizeof(T),cudaMemcpyHostToDevice));}
 using Bytes=std::array<unsigned char,sizeof(GenericRouteRecord)>;
@@ -172,12 +177,66 @@ static void wide_sender_filter_collision() {
  C(cudaFree(records)); C(cudaFree(device_permutations)); C(cudaFree(device_parents));
 }
 
+static void boundary_wide_sender_filter_collision() {
+ constexpr uint32_t elements = 6, generators = elements - 1, moves = 2, count = 4;
+ constexpr uint32_t world = 2, shards = 1, rows = count * moves;
+ std::vector<int64_t> parents(elements * count, -300);
+ parents[0] = parents[2] = parents[(elements - 1) * count + 1] = parents[(elements - 1) * count + 3] = 70000;
+ std::vector<uint32_t> edges(generators), permutations(generators * elements);
+ for (uint32_t edge = 0; edge < generators; ++edge) {
+  edges[edge] = generators - 1 - edge;
+  for (uint32_t i = 0; i < elements; ++i) permutations[edges[edge] * elements + i] = i;
+  std::swap(permutations[edges[edge] * elements + edge], permutations[edges[edge] * elements + edge + 1]);
+ }
+ auto* device_parents = alloc<int64_t>(parents.size());
+ auto* device_permutations = alloc<uint32_t>(permutations.size());
+ auto* device_edges = alloc<uint32_t>(edges.size());
+ auto* records = alloc<GenericRouteRecord>(rows);
+ auto* payload = alloc<int64_t>(rows * elements);
+ auto* counts = alloc<uint32_t>(world * shards);
+ auto* status = alloc<uint32_t>(2);
+ upload(device_parents, parents);
+ upload(device_permutations, permutations);
+ upload(device_edges, edges);
+ C(cudaMemset(status, 0, 2 * sizeof(*status)));
+ C(cudaMemset(payload, 0, rows * elements * sizeof(*payload)));
+ size_t bytes = 0;
+ C(static_cast<cudaError_t>(mgbfs_segmented_loop_free_scratch_v1(rows, world * shards, 1, &bytes)));
+ auto* scratch = alloc<uint8_t>(bytes);
+ // Four live remote rows, interleaved with four sentinels. Both distinct
+ // states share hash zero. Only the cache winner's exact duplicate is removed.
+ C(static_cast<cudaError_t>(mgbfs_segmented_compact_boundary_wide_filter_v1(
+  8, elements, generators, device_parents, count, count, device_permutations, device_edges,
+  moves, 0, 0, world, 1, shards, rows, nullptr, nullptr, records, counts, status, payload,
+  scratch, bytes, nullptr)));
+ std::array<uint32_t, 2> counts_out{}, status_out{};
+ std::array<int64_t, rows * elements> states{};
+ C(cudaMemcpy(counts_out.data(), counts, sizeof(counts_out), cudaMemcpyDeviceToHost));
+ C(cudaMemcpy(status_out.data(), status, sizeof(status_out), cudaMemcpyDeviceToHost));
+ C(cudaMemcpy(states.data(), payload, sizeof(states), cudaMemcpyDeviceToHost));
+ CHECK(counts_out[0] == 3 && counts_out[1] == 0);
+ CHECK(status_out[0] == 0 && status_out[1] == 1);
+ uint32_t left = 0, right = 0;
+ for (uint32_t row = 0; row < counts_out[0]; ++row) {
+  const bool at_left = states[counts_out[0] + row] == 70000;
+  const uint32_t position = at_left ? 1 : elements - 2;
+  for (uint32_t i = 0; i < elements; ++i) CHECK(states[i * counts_out[0] + row] == (i == position ? 70000 : -300));
+  left += at_left;
+  right += !at_left;
+ }
+ CHECK(left && right && left + right == counts_out[0]);
+ CHECK(states[counts_out[0] * elements] == 0);
+ C(cudaFree(scratch)); C(cudaFree(status)); C(cudaFree(counts)); C(cudaFree(payload));
+ C(cudaFree(records)); C(cudaFree(device_edges)); C(cudaFree(device_permutations)); C(cudaFree(device_parents));
+}
+
 int main(int argc, char** argv){int devices=0;const auto discovered=cudaGetDeviceCount(&devices);
  if(argc==2&&std::strcmp(argv[1],"--wide-collision-only")==0){
   if(discovered==cudaErrorNoDevice)return 77;
   C(discovered);
   if(!devices)return 77;
   wide_sender_filter_collision();
+  boundary_wide_sender_filter_collision();
   puts("WIDE_SENDER_FILTER_COLLISION_PASS");return 0;
  }
  C(discovered);

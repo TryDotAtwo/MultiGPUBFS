@@ -76,6 +76,13 @@ WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
 WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
 WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
 WIDE_SENDER_FILTER_AUTO_ABI = "segmented_wide_sender_filter_auto_v1"
+BOUNDARY_WIDE_FILTER_ARM = "hash_boundary_wide_filter"
+BOUNDARY_WIDE_FILTER_CONTROL = "hash_boundary_control"
+BOUNDARY_WIDE_FILTER_ABI = "segmented_compact_boundary_wide_filter_v1"
+WIDE_SENDER_FILTER_CONTROLS = {
+    WIDE_SENDER_FILTER_ARM: WIDE_SENDER_FILTER_CONTROL,
+    BOUNDARY_WIDE_FILTER_ARM: BOUNDARY_WIDE_FILTER_CONTROL,
+}
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
 COMPACT_CAROUSEL_ARM = "segmented_exchange_compact_carousel"
 
@@ -83,7 +90,8 @@ COMPACT_CAROUSEL_ARM = "segmented_exchange_compact_carousel"
 def compact_carousel_control(candidates):
     # A hash generation control replaces the ordinary compact recipe when
     # both would execute the same work. Neither uses adaptive delegation.
-    return next((key for key in ("segmented_exchange_compact", WIDE_SENDER_FILTER_CONTROL)
+    return next((key for key in ("segmented_exchange_compact", BOUNDARY_WIDE_FILTER_CONTROL,
+                                 WIDE_SENDER_FILTER_CONTROL)
                  if key in candidates), None)
 
 
@@ -93,6 +101,8 @@ def compact_hash_pilot_group(candidates):
     if control is None:
         return ()
     arms = (COMPACT_CAROUSEL_ARM,)
+    if control == BOUNDARY_WIDE_FILTER_CONTROL:
+        arms += (BOUNDARY_WIDE_FILTER_ARM,)
     if control == WIDE_SENDER_FILTER_CONTROL:
         arms += (WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive")
     return (control, *(arm for arm in arms if arm in candidates))
@@ -1224,9 +1234,17 @@ def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact
             )) or graph.action["kind"] != "permutation" or all(0 <= value <= 255 for value in graph.start)):
         return {}
     compact = replace(memory, launch_options=dict(memory.launch_options, transport="compact"))
+    boundary = (memory.strategy == "batch"
+                and capabilities.get(BOUNDARY_WIDE_FILTER_ABI) is True
+                and _certified_adjacent_boundaries(graph, Counter(graph.start)))
+    control, candidate = ((BOUNDARY_WIDE_FILTER_CONTROL, BOUNDARY_WIDE_FILTER_ARM) if boundary
+                          else (WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM))
     return {
-        key: replace(compact, workers=replace(compact.workers, generation_transfer="0", wide_sender_filter=policy))
-        for key, policy in ((WIDE_SENDER_FILTER_CONTROL, "0"), (WIDE_SENDER_FILTER_ARM, "auto"))
+        key: replace(compact, workers=replace(
+            compact.workers, generation_transfer="0", wide_sender_filter=policy,
+            loop_free_route="1" if boundary else compact.workers.loop_free_route,
+        ))
+        for key, policy in ((control, "0"), (candidate, "auto"))
     }
 
 
@@ -1474,7 +1492,8 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 and "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" not in env and WIDE_SENDER_FILTER_ENV not in env
                 and _certified_adjacent_boundaries(graph, Counter(graph.start))
             )
-            if not duplicates_control or compact_boundaries:
+            duplicate_boundary = key == "segmented_exchange_compact" and BOUNDARY_WIDE_FILTER_CONTROL in generation
+            if not duplicate_boundary and (not duplicates_control or compact_boundaries):
                 arms[key] = arm
         alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
         if alternate is not None:

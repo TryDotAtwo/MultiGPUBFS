@@ -2507,19 +2507,27 @@ impl SegmentedDistributedBfs {
             }
             let exact_loop_free = packet_config.is_none()
                 && std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1");
-            let compact_loop_free = packet_config.is_some()
-                && p.compact_transport
-                && !save_all_states
-                // Each pair must compare the configured mechanism in isolation,
-                // including its explicit zero/off control.
-                && std::env::var_os("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS").is_none()
-                && std::env::var_os("MGBFS_SEGMENT_WIDE_SENDER_FILTER").is_none();
-            let loop_free = if !route_provenance
-                && !bitmap_mode
-                && strategy_code == SegmentStrategy::Batch.code()
-                && (exact_loop_free || compact_loop_free)
-            {
-                match std::env::var("MGBFS_SEGMENT_LOOP_FREE_ROUTE").as_deref() {
+            let loop_free_mode = std::env::var("MGBFS_SEGMENT_LOOP_FREE_ROUTE");
+            let wide_filter_mode = std::env::var_os("MGBFS_SEGMENT_WIDE_SENDER_FILTER");
+            let delegation_mode = std::env::var_os("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS");
+            let compact_count = packet_config.is_some() && p.compact_transport && !save_all_states;
+            let loop_free_eligible =
+                !route_provenance && !bitmap_mode && strategy_code == SegmentStrategy::Batch.code();
+            let compact_boundary_pair = loop_free_eligible
+                && compact_count
+                && p.world > 1
+                && p.state_bytes == 8
+                && loop_free_mode.as_deref() == Ok("1")
+                && wide_filter_mode.is_some()
+                && delegation_mode
+                    .as_deref()
+                    .map_or(true, |value| value == "0");
+            // Ordinary filter and delegation controls retain their ordinary producer.
+            let compact_loop_free = compact_count
+                && (compact_boundary_pair
+                    || (wide_filter_mode.is_none() && delegation_mode.is_none()));
+            let mut loop_free = if loop_free_eligible && (exact_loop_free || compact_loop_free) {
+                match loop_free_mode.as_deref() {
                     Ok("0") => None,
                     Ok("1") => {
                         LoopFreeRouteSpec::for_repeated_permutation(g, true, compact_loop_free)?
@@ -2532,6 +2540,14 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
+            if compact_boundary_pair
+                && loop_free
+                    .as_ref()
+                    .and_then(LoopFreeRouteSpec::moves)
+                    .is_none()
+            {
+                return Err("SEGMENT_COMPACT_BOUNDARY_WIDE_FILTER_REQUIRES_ADJACENT".into());
+            }
             if exact_loop_free {
                 if let Some(moves) = loop_free.as_ref().and_then(LoopFreeRouteSpec::moves) {
                     // No receiver or shard can get more rows than one source tile emits.
@@ -2992,6 +3008,13 @@ impl SegmentedDistributedBfs {
                         mgbfs_core::graph_definition::GraphAction::Permutation { .. }
                     ),
             )?;
+            if compact_boundary_pair
+                && packet_config.is_some_and(PacketConfig::wide_sender_filter_enabled)
+            {
+                if let Some(route) = &mut loop_free {
+                    route.enable_wide_filter()?;
+                }
+            }
             if !mixed_rank_action {
                 dense_pull = product_program
                     .as_ref()

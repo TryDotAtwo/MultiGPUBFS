@@ -223,21 +223,28 @@ __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint
 }
 // Each slot is installed once. A different state sharing a slot, even with
 // the same routing hash, passes through to the exact owner.
+template<bool Sparse>
 __global__ void prefilter_wide_remote_states(ActionT<int64_t> action, uint32_t rows,
  uint32_t source, uint32_t shards, uint32_t buckets, uint32_t cache_mask,
- uint32_t* cache, uint32_t* keys, const uint64_t* hashes, uint32_t* status) {
+ uint32_t* cache, uint32_t* keys, const uint64_t* hashes, const uint32_t* active, uint32_t* status) {
  if (status[0]) return;
  uint32_t removed = 0;
  for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
       row += blockDim.x * gridDim.x) {
+  if constexpr (Sparse) {
+   // The sparse prepare kernel does not fill hashes for inactive slots.
+   if (keys[row] == buckets) continue;
+  }
   if (keys[row] / shards == source) continue;
   const uint64_t hash = hashes[row];
   const uint32_t first = atomicCAS(cache + (mix64(hash) & cache_mask), UINT32_MAX, row);
   // Equal hashes imply the same destination and shard. The slot winner always
   // survives and its immutable action origin identifies the exact row.
   if (first == UINT32_MAX || hashes[first] != hash) continue;
+  const uint32_t child = Sparse ? active[row] : row;
+  const uint32_t first_child = Sparse ? active[first] : first;
   uint32_t element = 0;
-  while (element < action.elements && action.value(row, element) == action.value(first, element))
+  while (element < action.elements && action.value(child, element) == action.value(first_child, element))
    ++element;
   if (element == action.elements) {
    keys[row] = buckets;
@@ -255,7 +262,7 @@ int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
  uint64_t begin,const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,
  uint32_t* counts,uint32_t* error,void* states,void* scratch,const BatchWorkspace& w,cudaStream_t stream,uint32_t layout_page,uint64_t layout_boundary,const uint64_t* xor_masks=nullptr,const uint32_t* edge_to_generator=nullptr,uint32_t moves=0){
- static_assert(!FilterWide || (!Bitmap && !Packed && Compact && !Sparse && !SkipLoops));
+ static_assert(!FilterWide || (!Bitmap && !Packed && Compact && std::is_same_v<T,int64_t>));
  uint32_t n=action.count*(Sparse?moves:action.generators),buckets=world*shards;
  cudaError_t rc=cudaMemsetAsync(counts,0,size_t(buckets)*4,stream);if(rc!=cudaSuccess)return int(rc);
  if(!n)return int(cudaSuccess);
@@ -292,8 +299,8 @@ int launch(Action action,BitmapDeviceDomain domain,uint32_t word_shard,
    const uint32_t slots = 1u << (bits_needed(usable + 1) - 1);
    rc = cudaMemsetAsync(ko, 0xff, size_t(slots) * sizeof(*ko), stream);
    if (rc != cudaSuccess) return int(rc);
-   prefilter_wide_remote_states<<<blocks, 256, 0, stream>>>(
-    action, n, source, shards, buckets, slots - 1, ko, ki, ids, error);
+   prefilter_wide_remote_states<Sparse><<<blocks, 256, 0, stream>>>(
+    action, n, source, shards, buckets, slots - 1, ko, ki, ids, active, error);
    if ((rc = cudaGetLastError()) != cudaSuccess) return int(rc);
   }
  }
@@ -322,16 +329,17 @@ extern "C" int mgbfs_segmented_loop_free_scratch_v1(uint32_t children,uint32_t b
  return int(status);
 }
 
-template<class T,bool Packed,bool Compact>
+template<class T,bool Packed,bool Compact,bool FilterWide=false>
 int launch_loop_free(ActionT<T> action,uint32_t moves,const uint32_t* edge_to_generator,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
  const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,
  void* states,void* scratch,const BatchWorkspace& workspace,cudaStream_t stream){
- if(moves)return launch<T,false,Packed,false,Compact,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0,nullptr,edge_to_generator,moves);
+ if(moves)return launch<T,false,Packed,false,Compact,false,true,true,FilterWide>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0,nullptr,edge_to_generator,moves);
+ if constexpr(FilterWide)return int(cudaErrorInvalidValue);
  return launch<T,false,Packed,false,Compact,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0);
 }
 
-template<bool Compact>
+template<bool Compact,bool FilterWide=false>
 int loop_free_route(uint32_t state_bytes,uint32_t elements,uint32_t generators,
  const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
  const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
@@ -339,6 +347,9 @@ int loop_free_route(uint32_t state_bytes,uint32_t elements,uint32_t generators,
  GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,void* states,
  void* scratch,size_t scratch_bytes,void* opaque_stream){
  const uint32_t route_bound=moves?moves:generators;
+ if constexpr(FilterWide){
+  if(state_bytes!=sizeof(int64_t)||!moves||world<2)return int(cudaErrorInvalidValue);
+ }
  if((state_bytes!=1&&state_bytes!=8)||!elements||!generators||count>stride||
     (moves&&(!edge_to_generator||generators!=elements-1||moves>=generators))||
     uint64_t(count)*route_bound>=0x7fffffffULL||uint64_t(count)*generators>UINT32_MAX||
@@ -357,7 +368,7 @@ int loop_free_route(uint32_t state_bytes,uint32_t elements,uint32_t generators,
   return launch_loop_free<uint8_t,false,Compact>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
  }
  ActionT<int64_t> action{0,elements,elements,1,generators,count,stride,static_cast<const int64_t*>(parents),permutations,nullptr,nullptr};
- return launch_loop_free<int64_t,false,Compact>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+ return launch_loop_free<int64_t,false,Compact,FilterWide>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
 }
 
 extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
@@ -381,6 +392,19 @@ extern "C" int mgbfs_segmented_compact_loop_free_route_v1(uint32_t state_bytes,u
  void* scratch,size_t scratch_bytes,void* opaque_stream){
  return loop_free_route<true>(state_bytes,elements,generators,parents,count,stride,permutations,
   edge_to_generator,moves,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,
+  scratch,scratch_bytes,opaque_stream);
+}
+
+// Same bounded workspace and outputs as the unfiltered compact boundary route.
+// The caller supplies two zero-initialized status words, the second counts deletions.
+extern "C" int mgbfs_segmented_compact_boundary_wide_filter_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
+ const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
+ const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
+ uint32_t source,uint32_t shards,uint32_t capacity,const uint32_t* map,const uint64_t* cuts,
+ GenericRouteRecord* queues,uint32_t* counts,uint32_t* status,void* states,
+ void* scratch,size_t scratch_bytes,void* opaque_stream){
+ return loop_free_route<true,true>(state_bytes,elements,generators,parents,count,stride,permutations,
+  edge_to_generator,moves,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,status,states,
   scratch,scratch_bytes,opaque_stream);
 }
 template<bool Immutable,bool Compact=false,bool FilterWide=false>

@@ -199,6 +199,42 @@ def test_wide_sender_filter_reuses_an_identical_compact_control():
         assert WIDE_SENDER_FILTER_ARM not in plans(**options)
 
 
+def test_wide_sender_filter_compiles_matched_certified_boundary_route():
+    from multigpubfs.memory_admission import (
+        BOUNDARY_WIDE_FILTER_ABI, BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM,
+        WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV, compact_hash_pilot_group,
+    )
+
+    degree = 8
+    generators = [list(range(degree)) for _ in range(degree - 1)]
+    for edge, generator in enumerate(generators):
+        generator[edge], generator[edge + 1] = generator[edge + 1], generator[edge]
+    graph = GraphDefinition.permutation(generators[::-1], [-300] * (degree - 1) + [70_000])
+    caps = dict.fromkeys(("segmented_packet_transport_v1", "segmented_generation_transfer_v1",
+                          "segmented_hash_generation_receipt_v1", "segmented_wide_sender_filter_v1",
+                          WIDE_SENDER_FILTER_AUTO_ABI, BOUNDARY_WIDE_FILTER_ABI), True)
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+
+    def plans(features):
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, features, {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        )
+
+    compiled = plans(caps)
+    assert WIDE_SENDER_FILTER_ARM not in compiled
+    assert compact_hash_pilot_group(compiled) == (BOUNDARY_WIDE_FILTER_CONTROL, BOUNDARY_WIDE_FILTER_ARM)
+    off, on = (compiled[key].memory.compile_launch({}) for key in
+               (BOUNDARY_WIDE_FILTER_CONTROL, BOUNDARY_WIDE_FILTER_ARM))
+    assert off[0] == on[0] == {"shards": 8, "transport": "compact"}
+    assert off[1].pop(WIDE_SENDER_FILTER_ENV) == "0"
+    assert on[1].pop(WIDE_SENDER_FILTER_ENV) == "auto"
+    assert off[1] == on[1] == {"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0", "MGBFS_SEGMENT_LOOP_FREE_ROUTE": "1"}
+    assert compiled["hash_generation_adaptive"].memory.workers.loop_free_route is None
+    stale = plans(dict(caps, **{BOUNDARY_WIDE_FILTER_ABI: False}))
+    assert BOUNDARY_WIDE_FILTER_ARM not in stale and WIDE_SENDER_FILTER_ARM in stale
+
+
 def test_compact_boundary_route_is_distinct_from_the_delegation_control():
     width = 6
     generators = []

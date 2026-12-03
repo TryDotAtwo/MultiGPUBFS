@@ -25,6 +25,8 @@ from .memory_admission import (
     DENSE_OWNER_ARM,
     DENSE_OWNER_CONTROL,
     DENSE_WEIGHTED_INTERVAL_ARM,
+    BOUNDARY_WIDE_FILTER_ARM,
+    BOUNDARY_WIDE_FILTER_CONTROL,
     HASH_DEDUP_ALTERNATE,
     HASH_DEDUP_ARMS,
     HASH_DEDUP_EXCHANGES,
@@ -34,8 +36,7 @@ from .memory_admission import (
     LOCAL_XOR_PULL_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
-    WIDE_SENDER_FILTER_ARM,
-    WIDE_SENDER_FILTER_CONTROL,
+    WIDE_SENDER_FILTER_CONTROLS,
     compact_carousel_control,
 )
 from .preset_policy import maxmemory_slowdown_limit
@@ -73,12 +74,12 @@ _MATCHED_CONTROLS = (
     (DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
-    (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL),
+    *WIDE_SENDER_FILTER_CONTROLS.items(),
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS) | {
-    DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
+    DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_DEDUP_EXCHANGES,
@@ -86,7 +87,7 @@ _SEGMENTED_EXCHANGE_ARMS = {
     "segmented_exchange_exact": "exact",
     COMPACT_CAROUSEL_ARM: "compact",
     "hash_generation_control": "compact",
-    WIDE_SENDER_FILTER_ARM: "compact",
+    **dict.fromkeys((*WIDE_SENDER_FILTER_CONTROLS, BOUNDARY_WIDE_FILTER_CONTROL), "compact"),
     "hash_generator_reduced_compact": "compact",
     "hash_generator_reduced_exact": "exact",
     DENSE_DIRECT_OWNER_ARM: "compact",
@@ -299,6 +300,8 @@ def _wide_sender_counts_between(row, first, last):
     keys = ("raw_by_rank", "removed_by_rank", "policy_removed_by_rank")
     if (first == 0 and last == boundary[1] + int(boundary[0] == "FULL_BFS")
             and row.get("wide_sender_counter_boundary") == boundary):
+        if "generated_by_rank" in evidence:
+            keys += ("generated_by_rank",)
         return {key: evidence[key] for key in keys}
     checkpoints = evidence.get("committed_by_rank")
     if checkpoints and last < len(checkpoints[0]):
@@ -343,9 +346,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base not in comparable:
         return base["candidate"], evidence
 
-    wide_filter = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_ARM), None)
-    wide_control = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_CONTROL), None)
+    wide_filter = next((row for row in comparable if row["candidate"] in WIDE_SENDER_FILTER_CONTROLS), None)
+    wide_control = None
     if wide_filter is not None:
+        control = WIDE_SENDER_FILTER_CONTROLS[wide_filter["candidate"]]
+        wide_control = next((row for row in comparable if row["candidate"] == control), None)
         wide_end = wide_filter["last_depth"] + int(wide_filter["scope"] == "FULL_BFS")
         filtered = _wide_sender_counts_between(wide_filter, 0, wide_end)
         reference = _wide_sender_counts_between(wide_control, 0, wide_end) if wide_control else None
@@ -354,7 +359,9 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                    and wide_filter["admitted_batches"] == wide_control.get("admitted_batches")
                    and filtered is not None and reference is not None
                    and any(filtered["policy_removed_by_rank"])
-                   and filtered["raw_by_rank"] == reference["raw_by_rank"])
+                   and filtered["raw_by_rank"] == reference["raw_by_rank"]
+                   and filtered.get("generated_by_rank") == reference.get("generated_by_rank")
+                   and wide_filter.get("boundary_filter_shape") == wide_control.get("boundary_filter_shape"))
         if not matched:
             evidence["wide_sender_filter_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
             if wide_filter is base:
@@ -494,7 +501,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 return base["candidate"], evidence
             comparable.remove(wide_filter)
         else:
-            comparison = dict(filtered, expansion_checkpoints=[0, wide_end], timing_basis=timing,
+            comparison = dict(filtered, control=wide_control["candidate"],
+                              expansion_checkpoints=[0, wide_end], timing_basis=timing,
                               adaptive_seconds=wide_filter[timing], control_seconds=wide_control[timing])
             if wide_filter["scope"] == "MATCHED_PREFIX" and stamps:
                 work_window = _heavy_prefix_window(wide_filter["layer_sizes"])
@@ -846,7 +854,8 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
-                  "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape"):
+                  "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
+                  "boundary_filter_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1613,7 +1622,8 @@ def _compact_carousel_shape(report, slots):
     rank_fields = ("segment_strategy", "resident_codec", "owner_lanes", "banks", "actual_queue_capacity",
                    "configured_segment_rows", "compact_positions", "admitted_owner_cuts", "bitmap_owner_page",
                    "bitmap_logical_owner", "bitmap_owner_rows", "hash_lookup_series_limit", "batch_owner_tile",
-                   "batch_hash_merge_rows", "batch_hash_prefix_probe")
+                   "batch_hash_merge_rows", "batch_hash_prefix_probe", "candidate_route",
+                   "boundary_moves_per_parent_bound")
     packet_fields = ("producer_rows", "wire_record_bytes_per_row", "wire_state_bytes_per_row", "pack4_direct_owner",
                      "byte_direct_owner", "wide_sender_filter_policy", "rank_prefilter_policy")
     pin_requested = any("owner_weights_pinned" in rank for rank in ranks)
@@ -1673,10 +1683,33 @@ def _wide_sender_checkpoints(checkpoints, expanded_depths, totals):
     return all(left <= right for left, right in zip(checkpoints[-1], totals))
 
 
-def _wide_sender_evidence(report, *, adaptive, expanded_depths):
+def _boundary_filter_shape(report):
+    if _segmented_exchange(report) != "compact":
+        return None
+    ranks = report["segment_memory_by_rank"]
+    rank_fields = ("boundary_moves_per_parent_bound", "actual_queue_capacity", "owner_lanes", "banks")
+    packet_fields = ("producer_rows", "producer_slots", "tx_exchange_slots", "rx_exchange_slots",
+                     "wire_record_bytes_per_row", "wire_state_bytes_per_row")
+    shape = []
+    for rank in ranks:
+        packet = rank["packet_transport"]
+        if (rank.get("candidate_route") != "adjacent-boundary" or rank.get("segment_strategy") != "batch"
+                or "generation_delegated_parents_received" in rank
+                or any(type(rank.get(key)) is not int or rank[key] <= 0 for key in rank_fields)
+                or any(type(packet.get(key)) is not int or packet[key] <= 0 for key in packet_fields)):
+            return None
+        shape.append({**{key: rank[key] for key in rank_fields},
+                      **{key: packet[key] for key in packet_fields},
+                      "admitted_owner_cuts": rank.get("admitted_owner_cuts")})
+    if len({row["boundary_moves_per_parent_bound"] for row in shape}) != 1:
+        return None
+    return shape
+
+
+def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
     if expanded_depths < 0 or _segmented_exchange(report) != "compact":
         return None
-    raw, removed, active_removed, depths, committed = [], [], [], [], []
+    raw, removed, active_removed, depths, committed, generated = [], [], [], [], [], []
     for rank in report["segment_memory_by_rank"]:
         packet = rank["packet_transport"]
         before = packet.get("wide_sender_filter_raw_remote_rows")
@@ -1686,6 +1719,11 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths):
                 or packet.get("wide_sender_filter_policy") != ("auto" if adaptive else "off")
                 or type(before) is not int or type(reduction) is not int or not 0 <= reduction <= before):
             return None
+        if boundary:
+            routed = rank.get("compact_batch_routed_candidates")
+            if type(routed) is not int or not 0 <= before - reduction <= routed:
+                return None
+            generated.append(routed + reduction)
         if not adaptive:
             if policy is not None or reduction != 0:
                 return None
@@ -1711,9 +1749,12 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths):
         removed.append(reduction)
     if adaptive and not any(active_removed):
         return None
-    return {"raw_by_rank": raw, "removed_by_rank": removed, "policy_removed_by_rank": active_removed,
-            "first_policy_removal_depth_by_rank": depths,
-            "committed_by_rank": committed if all(value is not None for value in committed) else None}
+    result = {"raw_by_rank": raw, "removed_by_rank": removed, "policy_removed_by_rank": active_removed,
+              "first_policy_removal_depth_by_rank": depths,
+              "committed_by_rank": committed if all(value is not None for value in committed) else None}
+    if boundary:
+        result["generated_by_rank"] = generated
+    return result
 
 
 def _loop_route_evidence(report):
@@ -1772,10 +1813,24 @@ def confirms_execution(selection, report):
             _check_prefix(actual, complete, earlier, earlier_complete)
     if selection.get("selected") in HASH_DEDUP_ARMS:
         check_hash_dedup_receipt(report, selection.get("launch_segment_strategy"))
-    if selection.get("selected") == WIDE_SENDER_FILTER_ARM:
-        sender = _wide_sender_evidence(report, adaptive=True, expanded_depths=len(actual) - int(not complete))
+    key = selection.get("selected")
+    wide_filter = key in WIDE_SENDER_FILTER_CONTROLS
+    boundary = key in (BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL)
+    if wide_filter:
         selection["production_wide_sender_filter_confirmed"] = False
         selection.pop("production_wide_sender_filter", None)
+    if boundary:
+        shape = _boundary_filter_shape(report)
+        expected_shape = selection.get("selected_boundary_filter_shape")
+        confirmed = shape is not None and (
+            shape == expected_shape or (expected_shape is None and not wide_filter)
+        )
+        selection["production_boundary_route_confirmed"] = confirmed
+        if not confirmed:
+            return False
+    if wide_filter:
+        sender = _wide_sender_evidence(report, adaptive=True, expanded_depths=len(actual) - int(not complete),
+                                       boundary=boundary)
         if sender is None:
             return False
     if selection.get("selected") in _REDUCED_GENERATOR_ARMS:
@@ -1915,7 +1970,7 @@ def confirms_execution(selection, report):
             return False
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
-    if selected == WIDE_SENDER_FILTER_ARM:
+    if selected in WIDE_SENDER_FILTER_CONTROLS:
         exercised = any(depth is not None and first <= depth < last
                         for depth in sender["first_policy_removal_depth_by_rank"])
         selection["production_wide_sender_filter_confirmed"] = exercised
@@ -2108,11 +2163,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
         if selected == DENSE_OWNER_ARM and not isinstance(result.get("dense_owner_adaptation_comparison"), dict):
             selected = result["selected"] = fallback if fallback not in _ADAPTATION_REQUIRES_CONTROL else base
-        if selected == WIDE_SENDER_FILTER_ARM and (
-            result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
-            or not isinstance(result.get("wide_sender_filter_comparison"), dict)
-        ):
-            selected = result["selected"] = WIDE_SENDER_FILTER_CONTROL if WIDE_SENDER_FILTER_CONTROL in candidates else fallback
+        if selected in WIDE_SENDER_FILTER_CONTROLS:
+            control = WIDE_SENDER_FILTER_CONTROLS[selected]
+            comparison = result.get("wide_sender_filter_comparison")
+            if (result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+                    or not isinstance(comparison, dict) or comparison.get("control") != control):
+                selected = result["selected"] = control if control in candidates else fallback
         if selected == COMPACT_CAROUSEL_ARM and (
             result["status"] != "MEASURED" or not isinstance(result.get("compact_carousel_comparison"), dict)
         ):
@@ -2285,10 +2341,19 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 if shape is not None and candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
                     attempt["compact_carousel_shape"] = shape
-            if WIDE_SENDER_FILTER_ARM in candidates and candidate in (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL):
-                adaptive = candidate == WIDE_SENDER_FILTER_ARM
-                sender = _wide_sender_evidence(report, adaptive=adaptive, expanded_depths=len(sizes) - int(not complete))
-                if adaptive and sender is None:
+            boundary = candidate in (BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL)
+            if boundary:
+                shape = _boundary_filter_shape(report)
+                if shape is None:
+                    attempt["comparison_excluded"] = "COMPACT_BOUNDARY_ROUTE_NOT_VERIFIED"
+                    continue
+                attempt["boundary_filter_shape"] = shape
+            if any(arm in candidates and candidate in (arm, control)
+                   for arm, control in WIDE_SENDER_FILTER_CONTROLS.items()):
+                adaptive = candidate in WIDE_SENDER_FILTER_CONTROLS
+                sender = _wide_sender_evidence(report, adaptive=adaptive, expanded_depths=len(sizes) - int(not complete),
+                                               boundary=boundary)
+                if (adaptive or boundary) and sender is None:
                     attempt["comparison_excluded"] = "WIDE_SENDER_FILTER_NOT_EXERCISED"
                     continue
                 if sender is not None:
@@ -2576,7 +2641,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 baseline_stop.get("capacity_stop") in _HASH_CAPACITY_STOPS.values()
                 or resource_checkpoints and baseline_stop.get("capacity_stop") in _COLD_STORAGE_LIMITS.values()
             ):
-                excluded_controls = {"hash_generation_adaptive", DENSE_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
+                excluded_controls = {"hash_generation_adaptive", DENSE_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS,
                                      *_DENSE_PULL_CONTROLS}
                 if not resource_checkpoints:
                     excluded_controls.update(COLD_HISTORY_MEDIA)
@@ -2645,8 +2710,9 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                               (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)):
         if adaptive in candidates and control not in candidates:
             candidates.remove(adaptive)
-    if WIDE_SENDER_FILTER_ARM in candidates and WIDE_SENDER_FILTER_CONTROL not in candidates:
-        candidates.remove(WIDE_SENDER_FILTER_ARM)
+    for adaptive, control in WIDE_SENDER_FILTER_CONTROLS.items():
+        if adaptive in candidates and control not in candidates:
+            candidates.remove(adaptive)
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     if carousel_control is None and COMPACT_CAROUSEL_ARM in candidates:
         candidates.remove(COMPACT_CAROUSEL_ARM)
@@ -2675,7 +2741,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
-                  "hash_generation_control", WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive"]
+                  BOUNDARY_WIDE_FILTER_CONTROL, _HASH_GENERATION_CONTROL,
+                  *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
     if carousel_control is not None:
         priority.insert(priority.index(carousel_control) + 1, COMPACT_CAROUSEL_ARM)
@@ -2683,7 +2750,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         # Try storage and index plans before changes to the generation or
         # packet processing schedule.
         generation_arms = (
-            "hash_generation_adaptive", WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM, DENSE_GENERATION_ARM,
+            "hash_generation_adaptive", *WIDE_SENDER_FILTER_CONTROLS.values(), *WIDE_SENDER_FILTER_CONTROLS,
+            DENSE_GENERATION_ARM,
             DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
         )
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
@@ -3192,7 +3260,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         candidate = attempt["candidate"]
         if "compact_hash_pin_shape" not in attempt:
             continue
-        if (candidate == WIDE_SENDER_FILTER_ARM
+        if (candidate in WIDE_SENDER_FILTER_CONTROLS
                 and final.get("wide_sender_filter_comparison") == "MATCHED_CONTROL_UNAVAILABLE"):
             rejected_in_final.add(candidate)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)

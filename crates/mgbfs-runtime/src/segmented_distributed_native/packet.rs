@@ -3714,8 +3714,15 @@ impl SegmentedDistributedBfs {
             if u64::from(count) * u64::from(route_bound) > u64::from(transport.producer_rows) {
                 return Err("SEGMENT_PACKET_PRODUCER_SIZE".into());
             }
+            let kernel = if use_sender_prefilter {
+                route
+                    .wide_filter
+                    .ok_or("SEGMENT_COMPACT_BOUNDARY_WIDE_FILTER_ABI_UNAVAILABLE")?
+            } else {
+                route.route
+            };
             crate::generic_native::checked!(mgbfs_segmented_compact_loop_free_route_v1, unsafe {
-                (route.route)(
+                kernel(
                     p.state_bytes,
                     p.elements,
                     self.base.generators,
@@ -4246,7 +4253,7 @@ impl SegmentedDistributedBfs {
             .auto_prefilter
             .as_ref()
             .filter(|_| incoming.is_none())
-            .and_then(|auto| auto.trial(self.depth, work, *batch, route_generators));
+            .and_then(|auto| auto.trial(self.depth, work, *batch, route_bound));
         stats.rank_prefilter.trial_batch = trial.map(|trial| trial.batch);
         let choose_prefilter = |range_index, cursor, batch, parents: u64| {
             if !auto {
@@ -4257,7 +4264,7 @@ impl SegmentedDistributedBfs {
                 Some(leg) => leg == 1,
                 None => {
                     batch_policy.is_some_and(|policy| policy.applies(batch))
-                        && parents * u64::from(route_generators) >= PREFILTER_MIN_TILE_ROWS
+                        && parents * u64::from(route_bound) >= PREFILTER_MIN_TILE_ROWS
                 }
             };
             (filtered, leg)
@@ -4409,11 +4416,12 @@ impl SegmentedDistributedBfs {
                 spans.clear();
                 let (produced, max_bucket) = read_route_counts(counts, upper, spans)?;
                 let attempted = parents * u64::from(route_generators);
+                let generated = u64::from(produced) + u64::from(removed);
                 let within_contract = if self.loop_free_route.is_some() {
-                    // Inactive sentinel rows never enter a shard span.
-                    removed == 0 && u64::from(produced) <= bounded_rows
+                    // Inactive slots never enter a span or contribute to the filter count.
+                    generated <= bounded_rows
                 } else {
-                    u64::from(produced) + u64::from(removed) == attempted
+                    generated == attempted
                 };
                 if produced > transport.producer_rows || !within_contract {
                     return Err("SEGMENT_PACKET_PRODUCER_COUNT".into());
