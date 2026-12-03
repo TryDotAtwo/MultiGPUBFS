@@ -1,6 +1,6 @@
 //! The completed-layer boundary after either candidate transport has drained.
 
-use super::{Range, SegmentedDistributedBfs};
+use super::{packet::GenerationStaging, Range, SegmentedDistributedBfs};
 use crate::generic_distributed_native::DistributedAdvance;
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpyAsync, mgbfs_nccl_all_gather_pair_u64, mgbfs_nccl_all_gather_u64};
@@ -109,16 +109,18 @@ impl SegmentedDistributedBfs {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
-        // Leave the full stop word intact. The low timing half encodes
-        // generation ns per parent; staging owns the high half.
         let rate = u64::from(generation_rate.div_ceil(16).min(u32::from(u16::MAX)));
-        let sample = self.generation_staging.as_ref().map_or(0u16, |staging| {
-            staging.boundary_sample(self.rank as usize, self.depth, generation_transfer_ns)
-        });
         let boundary = [
             local,
             if packet {
-                u64::from(boundary_stop()) | (rate << 32) | (u64::from(sample) << 48)
+                let stop = boundary_stop();
+                let status = self
+                    .generation_staging
+                    .as_ref()
+                    .map_or(u64::from(stop), |staging| {
+                        staging.boundary_sample(stop, generation_transfer_ns)
+                    });
+                status | (rate << 32)
             } else {
                 0
             },
@@ -165,12 +167,18 @@ impl SegmentedDistributedBfs {
         })?;
         self.wait_boundary_stream()?;
         if packet {
+            let staged = self.generation_staging.is_some();
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
             }
             for rank in 0..world {
                 let status_and_rate = counts[2 * rank + 1];
-                *next_stop = (*next_stop).max(status_and_rate as u32);
+                let stop = if staged {
+                    GenerationStaging::boundary_stop(status_and_rate)?
+                } else {
+                    status_and_rate as u32
+                };
+                *next_stop = (*next_stop).max(stop);
                 let rate = u32::from((status_and_rate >> 32) as u16) * 16;
                 if rate != 0 && !self.generation_rates.is_empty() {
                     self.generation_rates[rank] = rate;

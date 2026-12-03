@@ -32,8 +32,10 @@ use receive::{ReceiveCarousel, ReceiveSlot};
 const PACKET_ROUTE_STATUS_WORDS: usize = 2;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(120);
 const GENERATION_LINK_SAMPLE_LAYERS: u64 = 32;
-const GENERATION_LINK_SAMPLE_BIT: u16 = 1 << 15;
-const GENERATION_SAMPLE_MAX: u16 = GENERATION_LINK_SAMPLE_BIT - 1;
+const GENERATION_SAMPLE_MAX: u16 = (1 << 15) - 1;
+const GENERATION_BOUNDARY_MAX_STOP: u32 = 3;
+const GENERATION_BOUNDARY_LINK_SHIFT: u32 = 16;
+const GENERATION_BOUNDARY_LOCALITY_SHIFT: u32 = 48;
 const GENERATION_ROWS_SCALE: u64 = 64;
 const DENSE_LOCAL_RANK_BYTES: usize = std::mem::size_of::<u64>();
 pub(super) fn generation_transfer_cap() -> u32 {
@@ -333,20 +335,31 @@ impl GenerationStaging {
         }
     }
 
-    fn has_previous_route_sample(&self, rank: usize, depth: u64) -> bool {
-        self.route_samples[rank]
-            .is_some_and(|(sample_depth, _)| depth.checked_sub(sample_depth) == Some(1))
+    fn needs_link_sample(&self, transfer: GenerationTransfer, depth: u64) -> bool {
+        // Keep a gap between timings on the same directed pair, including
+        // when that pair is active on consecutive layers.
+        self.links
+            .get(&(transfer.source as u32, transfer.helper as u32))
+            .map_or(true, |sample| depth.saturating_sub(sample.depth) >= 2)
     }
 
-    pub(super) fn boundary_sample(&self, rank: usize, depth: u64, link_ns: u64) -> u16 {
-        if link_ns != 0 && self.has_previous_route_sample(rank, depth) {
-            let micros = link_ns
-                .div_ceil(1_000)
-                .min(u64::from(GENERATION_SAMPLE_MAX));
-            GENERATION_LINK_SAMPLE_BIT | micros as u16
-        } else {
-            self.local_route_sample
-        }
+    pub(super) fn boundary_sample(&self, stop: u32, link_ns: u64) -> u64 {
+        // Staged traversal uses stop codes 0 through 3. An unexpected code
+        // must reach every rank before rejecting the boundary.
+        let stop = stop.min(GENERATION_BOUNDARY_MAX_STOP + 1);
+        let micros = link_ns
+            .div_ceil(1_000)
+            .min(u64::from(GENERATION_SAMPLE_MAX));
+        u64::from(stop)
+            | (micros << GENERATION_BOUNDARY_LINK_SHIFT)
+            | (u64::from(self.local_route_sample) << GENERATION_BOUNDARY_LOCALITY_SHIFT)
+    }
+
+    pub(super) fn boundary_stop(word: u64) -> Result<u32> {
+        let stop = u32::from(word as u16);
+        (stop <= GENERATION_BOUNDARY_MAX_STOP)
+            .then_some(stop)
+            .ok_or_else(|| "SEGMENTED_GENERATION_BOUNDARY_STOP".into())
     }
 
     pub(super) fn record_committed_observations(
@@ -356,8 +369,8 @@ impl GenerationStaging {
         boundary: &[u64],
     ) {
         for (rank, words) in boundary.chunks_exact(2).enumerate() {
-            let sample = (words[1] >> 48) as u16;
-            if sample != 0 && sample & GENERATION_LINK_SAMPLE_BIT == 0 {
+            let sample = (words[1] >> GENERATION_BOUNDARY_LOCALITY_SHIFT) as u16;
+            if sample != 0 {
                 self.route_samples[rank] = Some((depth, sample));
             }
         }
@@ -367,8 +380,6 @@ impl GenerationStaging {
         self.max_pairs_per_layer = self.max_pairs_per_layer.max(self.pending_transfers.len());
         self.links
             .retain(|_, sample| depth.saturating_sub(sample.depth) < GENERATION_LINK_SAMPLE_LAYERS);
-        // On an active donor the boundary alternates between refreshing
-        // route locality and observing the same directed transfer.
         for transfer in self.pending_transfers.drain(..) {
             let GenerationTransfer {
                 source,
@@ -389,9 +400,8 @@ impl GenerationStaging {
             {
                 self.committed.transfers.push((depth, transfer));
             }
-            let sample = (boundary[source * 2 + 1] >> 48) as u16;
-            if sample & GENERATION_LINK_SAMPLE_BIT != 0 {
-                let micros = sample & GENERATION_SAMPLE_MAX;
+            let micros = (boundary[source * 2 + 1] >> GENERATION_BOUNDARY_LINK_SHIFT) as u16;
+            if micros != 0 {
                 let ns = if micros == GENERATION_SAMPLE_MAX {
                     u64::MAX
                 } else {
@@ -427,8 +437,7 @@ impl GenerationStaging {
         candidate_bytes: u64,
     ) -> Option<(u64, u64)> {
         let (sample_depth, sample) = self.route_samples[source]?;
-        // One intervening layer is allowed because a donor uses its
-        // most recent observation to transmit a link timing instead.
+        // An owner can be idle between two layers where it supplies work.
         if !depth
             .checked_sub(sample_depth)
             .is_some_and(|age| (1..=2).contains(&age))
@@ -683,35 +692,38 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         .first()
         .map(|transfer| transfer.helper)
     };
-    assert_eq!(choose(4, &staging), Some(1));
+    assert_eq!(choose(5, &staging), Some(1));
     staging.record_committed_observations(1, 3, &[100, 1 << 48, 0, 0, 0, 0]);
-    staging.pending_transfers.push(GenerationTransfer {
+    staging.record_committed_observations(1, 4, &[0; 6]);
+    assert_eq!(staging.automatic_link_cost(5, 0, 1, 8, 8), Some(defaults));
+    let transfer = GenerationTransfer {
         source: 0,
         helper: 1,
         rows: 10,
-    });
-    let timing = staging.boundary_sample(0, 4, 300_000);
+    };
+    assert!(staging.needs_link_sample(transfer, 5));
+    staging.pending_transfers.push(transfer);
+    staging.local_route_sample = 65;
+    let boundary = staging.boundary_sample(3, 300_000);
+    assert_eq!(GenerationStaging::boundary_stop(boundary), Ok(3));
+    assert!(GenerationStaging::boundary_stop(staging.boundary_sample(u32::MAX, 0)).is_err());
     assert_eq!(staging.committed.received, 0);
-    staging.record_committed_observations(1, 4, &[100, u64::from(timing) << 48, 0, 0, 0, 0]);
+    staging.record_committed_observations(1, 5, &[100, boundary, 0, 0, 0, 0]);
     assert_eq!(staging.committed.received, 10);
     assert_eq!(staging.committed.sent, 0);
-    assert_eq!(staging.committed.first_received_depth, Some(4));
-    assert_eq!(
-        staging.committed.transfers,
-        vec![(
-            4,
-            GenerationTransfer {
-                source: 0,
-                helper: 1,
-                rows: 10,
-            },
-        )]
-    );
+    assert_eq!(staging.committed.first_received_depth, Some(5));
+    assert_eq!(staging.committed.transfers, vec![(5, transfer)]);
     assert_eq!(staging.max_pairs_per_layer(), 1);
-    assert_eq!(staging.link_cost(5, 0, 1, defaults), (100_000, 20_000));
-    assert_eq!(staging.link_cost(5, 1, 0, defaults), defaults);
-    assert_eq!(choose(5, &staging), Some(2));
-    assert_eq!(choose(36, &staging), Some(1));
+    assert_eq!(staging.link_cost(6, 0, 1, defaults), (100_000, 20_000));
+    assert_eq!(staging.link_cost(6, 1, 0, defaults), defaults);
+    assert_eq!(
+        staging.automatic_link_cost(7, 0, 1, 8, 8),
+        Some((100_000, 20_008))
+    );
+    assert!(!staging.needs_link_sample(transfer, 6));
+    assert!(staging.needs_link_sample(transfer, 7));
+    assert_eq!(choose(6, &staging), Some(2));
+    assert_eq!(choose(37, &staging), Some(1));
 }
 
 #[cfg(test)]
@@ -3176,23 +3188,24 @@ impl SegmentedDistributedBfs {
             .copied()
             .find(|pair| pair.source == rank || pair.helper == rank);
         let prepared = (|| -> Result<_> {
-            let Some(GenerationTransfer {
+            let Some(transfer) = local else {
+                return Ok(None);
+            };
+            let GenerationTransfer {
                 source,
                 helper,
                 rows,
-            }) = local
-            else {
-                return Ok(None);
-            };
+            } = transfer;
             let buffer = staging
                 .buffer
                 .as_ref()
                 .ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
             let mut retained = work.to_vec();
             let incoming = if rank == source {
-                if staging.has_previous_route_sample(rank, self.depth) {
-                    let timing = link_timing.insert(RouteTiming::new(buffer.device)?);
-                    timing.begin.record(&self.route_stream)?;
+                if pinned.is_none() && staging.needs_link_sample(transfer, self.depth) {
+                    *link_timing = RouteTiming::new(buffer.device)
+                        .ok()
+                        .filter(|timing| timing.begin.record(&self.route_stream).is_ok());
                 }
                 let suffix = Range::split_suffix(&mut retained, u64::from(rows))?;
                 self.stage_generation_parents(&suffix, rows, buffer, format, &self.route_stream)?;
@@ -3241,9 +3254,9 @@ impl SegmentedDistributedBfs {
             // The deterministic plan uses each rank at most once. Each
             // participant submits its end of the same two-sided operation.
             self.submit_generation_parents(source, helper, rows, buffer, format)?;
-            if let Some(timing) = link_timing {
-                timing.end.record(&self.route_stream)?;
-            }
+            *link_timing = link_timing
+                .take()
+                .filter(|timing| timing.end.record(&self.route_stream).is_ok());
             Some((retained, incoming))
         } else {
             None

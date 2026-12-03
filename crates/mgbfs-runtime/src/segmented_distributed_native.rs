@@ -2906,7 +2906,7 @@ impl SegmentedDistributedBfs {
                 .into();
             descriptor["generation_link_ns"] = serde_json::json!(packet::generation_link_cost());
             if generation_transfer_rows != 0 {
-                descriptor["generation_cost_model"] = "route-locality-v1".into();
+                descriptor["generation_cost_model"] = "route-locality-v2".into();
             }
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
