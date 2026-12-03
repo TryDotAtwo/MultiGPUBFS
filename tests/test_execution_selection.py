@@ -83,9 +83,10 @@ def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank
 
 
 @pytest.mark.parametrize("other, domain", (([1, 0, 2, 3, 4], 120), ([1, 2, 0, 3, 4], 60)))
-def test_external_rotation_candidate_requires_real_codec_and_count_only(other, domain):
+def test_external_rotation_candidate_requires_real_codec_and_archive_capability(other, domain):
     from multigpubfs.memory_admission import (
-        BITMAP_WEIGHTED_ROTATION_ABI, WEIGHTED_ROTATION_ENV, distributed_rotation_arm, weighted_interval_action,
+        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI, WEIGHTED_ROTATION_ENV,
+        distributed_rotation_arm, weighted_interval_action,
     )
 
     cycle = [1, 2, 3, 4, 0]
@@ -100,8 +101,11 @@ def test_external_rotation_candidate_requires_real_codec_and_count_only(other, d
     assert (options["shards"], options["transport"], options["bitmap_frontier"]) == (1, "compact", "dense")
     assert weighted_interval_action(env) == "rotation"
     assert env[WEIGHTED_ROTATION_ENV] == "1"
-    assert distributed_rotation_arm(graph, "balanced", capabilities, {},
-                                    **dict(scope, save_all_states=True)) is None
+    archive_scope = dict(scope, save_all_states=True)
+    archive_base = dict(capabilities, graph_save_all_states_v1=True)
+    assert distributed_rotation_arm(graph, "balanced", archive_base, {}, **archive_scope) is None
+    archive_capabilities = dict(archive_base, **{BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI: True})
+    assert distributed_rotation_arm(graph, "balanced", archive_capabilities, {}, **archive_scope) == arm
     assert distributed_rotation_arm(graph, "balanced", capabilities, {WEIGHTED_ROTATION_ENV: "0"},
                                     **scope) is None
     assert distributed_rotation_arm(graph, "balanced", dict(capabilities, **{BITMAP_WEIGHTED_ROTATION_ABI: False}),
@@ -149,7 +153,7 @@ def test_cyclic_multiset_certificate_has_exact_anchored_rings():
     from itertools import permutations
 
     from multigpubfs.memory_admission import (
-        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
+        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI, BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
         DENSE_WEIGHTED_ROTATION_ARM, WEIGHTED_ROTATION_MULTISET_ENV, TraversalMemory,
         compile_traversal_arms, distributed_rotation_arm, valid_weighted_rotation_geometry,
         weighted_rotation_admitted,
@@ -197,6 +201,11 @@ def test_cyclic_multiset_certificate_has_exact_anchored_rings():
         assert options["transport"] == "compact" and options["shards"] == 1
         assert workers[WEIGHTED_ROTATION_MULTISET_ENV] == "1"
     assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(graph, "balanced", save_all_states=True)
+    capabilities["graph_save_all_states_v1"] = True
+    capabilities[BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI] = True
+    assert recipes(graph, "balanced", save_all_states=True)[DENSE_WEIGHTED_ROTATION_ARM] == recipes(
+        graph, "balanced",
+    )[DENSE_WEIGHTED_ROTATION_ARM]
     assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(graph, "balanced", env={WEIGHTED_ROTATION_MULTISET_ENV: "0"})
     assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(periodic, "balanced")
 
@@ -695,6 +704,29 @@ def test_reduced_generator_archive_compares_only_exported_layers(missing_archive
     else:
         assert chosen == "current" and evidence["status"] != "MEASURED"
         assert evidence["attempts"][-1]["comparison_excluded"] == "REDUCED_GENERATOR_ARCHIVE_COMPARISON_UNVERIFIED"
+
+
+@pytest.mark.parametrize("incomplete_archive", ["current", "rotation"])
+def test_weighted_rotation_archive_pilot_excludes_unexported_layers(incomplete_archive):
+    from multigpubfs.memory_admission import DENSE_WEIGHTED_ROTATION_ARM as rotation
+
+    unexported = rotation if incomplete_archive == "rotation" else incomplete_archive
+
+    def launch(candidate, _output, depth, _deadline):
+        report = _prefix_report(depth, 1.0 if candidate == rotation else 2.0)
+        archived_sizes = report["layer_sizes"]
+        if candidate == unexported:
+            archived_sizes = archived_sizes[:-1]
+        report["state_archive"] = {"layer_sizes": archived_sizes}
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", rotation), "balanced", monotonic() + 3, launch,
+        save_all_states=True, dense_domains={rotation: factorial(9)},
+    )
+    failed = next(attempt for attempt in evidence["attempts"] if attempt["candidate"] == unexported)
+    assert failed["comparison_excluded"] == "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
+    assert selected == "current" and evidence["status"] != "MEASURED"
 
 
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])

@@ -49,6 +49,7 @@ BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
+BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI = "segmented_dense_weighted_rotation_archive_v1"
 BITMAP_WEIGHTED_ROTATION_MAX_DEGREE = "segmented_dense_weighted_rotation_max_degree"
 BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE = "segmented_dense_weighted_rotation_multiset_max_degree"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
@@ -1527,7 +1528,11 @@ def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact
     degree = graph.state_elements
     distinct_limit = weighted_rotation_max_degree(capabilities)
     multiset_limit = weighted_rotation_max_degree(capabilities, multiset=True)
-    if (not 2 <= world <= 128 or not compact_allowed or save_all_states
+    if (not 2 <= world <= 128 or not compact_allowed
+            or save_all_states and (
+                capabilities.get(BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI) is not True
+                or capabilities.get("graph_save_all_states_v1") is not True
+            )
             or explicit_frontier_environment(env) or not 3 <= degree <= max(distinct_limit, multiset_limit)
             or not all(capabilities.get(key) is True for key in (
                 "bitmap_dense_frontier_v1", "segmented_packet_transport_v1", "segmented_exact_exchange_v1",

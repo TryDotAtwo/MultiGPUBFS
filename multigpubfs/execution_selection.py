@@ -2256,6 +2256,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         raise ValueError("EXECUTION_DENSE_GENERATION_REQUIRES_REFERENCE")
     fallback = base if fallback is None else fallback
     archive_reductions = _REDUCED_GENERATOR_ARMS.intersection(candidates) if save_all_states else set()
+    rotation_archive = save_all_states and DENSE_WEIGHTED_ROTATION_ARM in candidates
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
@@ -2413,11 +2414,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
-            if archive_reductions and (candidate == base or candidate in archive_reductions):
+            if rotation_archive or archive_reductions and (candidate == base or candidate in archive_reductions):
                 archive = report.get("state_archive")
                 attempt["archive_pilot_output_verified"] = (
                     isinstance(archive, dict) and archive.get("layer_sizes") == list(sizes)
                 )
+                # A computed frontier can be ahead of the exported prefix on a
+                # real write failure. Keep its capacity status but never time it.
+                if rotation_archive and not attempt["archive_pilot_output_verified"] and reason not in {
+                    "STATE_ARCHIVE_LAYER", "STATE_ARCHIVE_DISK_BUDGET",
+                }:
+                    attempt["comparison_excluded"] = "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
+                    continue
             if candidate in _REDUCED_GENERATOR_ARMS:
                 counts = _reduced_generator_counts(report)
                 if counts is None:

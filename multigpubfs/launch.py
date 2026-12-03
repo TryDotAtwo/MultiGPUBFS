@@ -8,6 +8,7 @@ from .memory_admission import (
  BITMAP_BINARY_MATRIX_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
+ BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI,
  COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
  DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
@@ -506,8 +507,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   raise ValueError('BITMAP_WEIGHTED_ROTATION_MULTISET_REQUIRES_WEIGHTED_ROTATION')
  if native_env.get(WEIGHTED_ROTATION_ENV)=='1' and (
      weighted_action!='rotation' or mixed_interval or native_env.get(WEIGHTED_ORDINAL_ENV)=='1'
-     or memory_backend!='permutation_bitmap' or save_all_states or _path_targets is not None):
-  raise ValueError('BITMAP_WEIGHTED_ROTATION_REQUIRES_COUNT_ONLY_WEIGHTED_DENSE')
+     or memory_backend!='permutation_bitmap' or _path_targets is not None):
+  raise ValueError('BITMAP_WEIGHTED_ROTATION_REQUIRES_WEIGHTED_DENSE_TRAVERSAL')
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
   raise ValueError('BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT')
@@ -622,6 +623,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
   if weighted_action=='rotation':
+   if save_all_states and capabilities.get(BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI) is not True:
+    raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ARCHIVE_NATIVE_UNAVAILABLE')
    limit=weighted_rotation_max_degree(capabilities,multiset=rotation_multiset)
    if not limit:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
