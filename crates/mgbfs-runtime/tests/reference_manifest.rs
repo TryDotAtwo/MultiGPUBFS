@@ -1,12 +1,16 @@
 use mgbfs_runtime::reference_launch::load_matrix_manifest;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MANIFEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 fn with_manifest(text: &str, check: impl FnOnce(&std::path::Path)) {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let sequence = MANIFEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "mgbfs-manifest-{}-{nonce}.json",
+        "mgbfs-manifest-{}-{nonce}-{sequence}.json",
         std::process::id()
     ));
     std::fs::write(&path, text).unwrap();
