@@ -423,6 +423,41 @@ def test_reduced_generator_arm_requires_measured_win_and_runtime_receipt(seconds
         assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
 
 
+@pytest.mark.parametrize("missing_archive", [None, "current", "hash_generator_reduced"])
+def test_reduced_generator_archive_compares_only_exported_layers(missing_archive):
+    reduced = "hash_generator_reduced"
+    modulus = 1 << 30
+    graph = GraphDefinition.matrix(
+        2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1],
+    )
+
+    def launch(candidate, _output, depth, _deadline):
+        folded = candidate == reduced
+        seconds = 1.0 if folded else 2.0
+        report = _prefix_report(depth, seconds)
+        report["segment_memory_by_rank"] = [{
+            "traversal_input_generators": 3,
+            "traversal_active_generators": 2 if folded else 3,
+        }]
+        if candidate != missing_archive:
+            report["state_archive"] = {"layer_sizes": report["layer_sizes"]}
+            report["layer_committed_seconds"] = [seconds * i / depth for i in range(depth + 1)]
+        return report
+
+    chosen, evidence = choose_execution(
+        graph, ("current", reduced), "balanced", monotonic() + 3, launch, save_all_states=True,
+    )
+    if missing_archive is None:
+        assert chosen == reduced and evidence["status"] == "MEASURED"
+        assert evidence["compared_candidates"] == ["current", reduced]
+        evidence["pilot_result_contract"] = "STATE_ARCHIVE"
+        assert confirms_execution(evidence, launch(reduced, None, evidence["matched_depth"], None))
+        assert evidence["production_archive_prefix_confirmed"]
+    else:
+        assert chosen == "current" and evidence["status"] != "MEASURED"
+        assert evidence["attempts"][-1]["comparison_excluded"] == "REDUCED_GENERATOR_ARCHIVE_COMPARISON_UNVERIFIED"
+
+
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
 @pytest.mark.parametrize("complete,banks", [(False, 1), (True, 3), (True, 1)])
 def test_hash_full_history_needs_exhaustion_and_the_actual_one_bank_layout(preset, complete, banks):

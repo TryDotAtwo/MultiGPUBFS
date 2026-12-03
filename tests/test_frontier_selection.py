@@ -282,6 +282,10 @@ def test_generator_projection_requires_native_support_for_invariant_components()
     caps["segmented_generator_constant_components_v1"] = True
     assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=False).workers.reduce_generators == "1"
     assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=True) is None
+    caps["graph_save_all_states_v1"] = True
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=True) is None
+    caps["graph_profile_state_archive_v1"] = True
+    assert reduced_hash_generators(graph, memory, caps, {}, save_all_states=True).workers.reduce_generators == "1"
 
 
 def test_matrix_reduction_requires_matching_native_capability_and_wrapping_semantics():

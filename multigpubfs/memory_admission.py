@@ -1314,7 +1314,7 @@ def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact
 
 def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states):
     """Compile a traversal-only alternate for equal successor actions."""
-    if (memory.backend != "segmented24" or save_all_states
+    if (memory.backend != "segmented24" or TraversalOutput.requested(save_all_states).pilot_refusal(capabilities)
             or capabilities.get("segmented_generator_reduction_v1") is not True
             or "MGBFS_SEGMENT_REDUCE_GENERATORS" in env
             or graph.generator_count < 2

@@ -2188,6 +2188,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if base is None:
         raise ValueError("EXECUTION_DENSE_GENERATION_REQUIRES_REFERENCE")
     fallback = base if fallback is None else fallback
+    archive_reductions = _REDUCED_GENERATOR_ARMS.intersection(candidates) if save_all_states else set()
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
@@ -2344,6 +2345,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
+            if archive_reductions and (candidate == base or candidate in archive_reductions):
+                archive = report.get("state_archive")
+                attempt["archive_pilot_output_verified"] = (
+                    isinstance(archive, dict) and archive.get("layer_sizes") == list(sizes)
+                )
             if candidate in _REDUCED_GENERATOR_ARMS:
                 counts = _reduced_generator_counts(report)
                 if counts is None:
@@ -2648,6 +2654,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+    for candidate in archive_reductions.intersection(reports):
+        attempt = reports[candidate]
+        if (base in archive_reductions or not reports.get(base, {}).get("archive_pilot_output_verified")
+                or not attempt["archive_pilot_output_verified"]):
+            attempt["comparison_excluded"] = "REDUCED_GENERATOR_ARCHIVE_COMPARISON_UNVERIFIED"
+            del reports[candidate]
     if base not in reports:
         baseline_stop = next((
             attempt for attempt in evidence["attempts"]
@@ -2728,7 +2740,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Keep plans that require stronger evidence on the usual path.
             scoped = {arm for arm, _ in _matched_controls(candidates)} | {
                 *_DENSE_PULL_CONTROLS, *COLD_HISTORY_MEDIA, LOOP_FREE_HASH_ARM,
-            }
+            } | archive_reductions
             faster = [row for row in comparable if row["scope"] == "FULL_BFS"
                       and base not in scoped and row["candidate"] not in scoped
                       and row["native_seconds"] is not None and row["native_seconds"] < lower_bound]

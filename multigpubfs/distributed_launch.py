@@ -476,8 +476,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if save_all_states:
                     from .traversal_receipt import archive_commit_timestamps, validate_state_archive_prefix
 
-                    validate_state_archive_prefix(dict(result, world=world, graph_digest=digest),
-                                                  [report["_execution_archive"] for report in reports])
+                    archived_sizes = validate_state_archive_prefix(
+                        dict(result, world=world, graph_digest=digest),
+                        [report["_execution_archive"] for report in reports],
+                    )
+                    result['state_archive'] = {'layer_sizes': archived_sizes}
                     result['layer_committed_seconds'] = archive_commit_timestamps(
                         reports, len(result['layer_sizes']),
                     )
