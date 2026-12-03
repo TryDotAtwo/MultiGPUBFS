@@ -195,8 +195,12 @@ def test_loop_filter_matches_timed_pilots_on_heavy_commits(savings_in_window):
 
 
 @pytest.mark.parametrize("memory_stop", [True, False])
-def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory_stop):
-    cold = "hash_cold_history"
+@pytest.mark.parametrize("medium", ("disk", "tmpfs"))
+def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory_stop, medium):
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, TMPFS_HISTORY_ARM
+
+    cold = COLD_HISTORY_ARM if medium == "disk" else TMPFS_HISTORY_ARM
+    quota_field = "disk_budget_bytes" if medium == "disk" else "tmpfs_budget_bytes"
     cold_rank = {
         "banks": 3,
         "segment_strategy": "batch",
@@ -210,6 +214,16 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
             "disk_budget_bytes": 4 << 20,
         },
     }
+    if medium == "tmpfs":
+        cold_rank["exact_cold_history"] = {
+            "storage_medium": "tmpfs",
+            "rows": 64,
+            "storage_bytes": 2048,
+            "peak_storage_bytes_upper_bound": 4096 + (1 << 20),
+            "ram_budget_bytes": 1 << 20,
+            "tmpfs_budget_bytes": 4 << 20,
+            "tmpfs_page_reserve_bytes": 1 << 20,
+        }
 
     def launch(candidate, target, depth, phase_end):
         if candidate == cold:
@@ -237,7 +251,7 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
         assert evidence["production_cold_history_matched_depth"] == 13
 
         changed_rank = dict(cold_rank,
-                            exact_cold_history=dict(cold_rank["exact_cold_history"], disk_budget_bytes=8 << 20))
+                            exact_cold_history=dict(cold_rank["exact_cold_history"], **{quota_field: 8 << 20}))
         changed_quota = dict(shorter, segment_memory_by_rank=[changed_rank, cold_rank])
         assert not confirms_execution(evidence, changed_quota)
         assert evidence["production_performance_status"] == "UNVERIFIED_COLD_HISTORY"

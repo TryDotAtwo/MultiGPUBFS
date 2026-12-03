@@ -61,6 +61,9 @@ LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
+TMPFS_HISTORY_ARM = "hash_tmpfs_history"
+COLD_HISTORY_MEDIA = {COLD_HISTORY_ARM: "disk", TMPFS_HISTORY_ARM: "tmpfs"}
+COLD_HISTORY_TMPFS_ABI = "segmented_exact_cold_history_tmpfs_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
 HASH_DEDUP_EXCHANGES = {f"{HASH_DEDUP_ALTERNATE}_{exchange}": exchange for exchange in ("compact", "exact")}
@@ -1326,7 +1329,8 @@ def _cold_history_arm(graph, preset, budget, capabilities):
     if _resident_alphabet8_supported(graph, capabilities):
         options["resident_alphabet8"] = True
     memory = TraversalMemory(
-        "segmented24", "batch", "EXACT_DISK_HISTORY", options,
+        "segmented24", "batch", "EXACT_TMPFS_HISTORY" if budget.tmpfs_bytes is not None else "EXACT_DISK_HISTORY",
+        options,
         WorkerPlan(hash_index_host_bytes="0", cold_history=budget),
     )
     return TraversalArm(memory, preset)
@@ -1334,8 +1338,8 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
-                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None, same_host=False,
-                           rank_nodes=None):
+                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None,
+                           tmpfs_budget=None, same_host=False, rank_nodes=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -1440,12 +1444,15 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
-    if (automatic and cold_budget is not None
-            and (not save_all_states or cold_budget.archive_disk_bytes is not None)
-            and cold_history_available(capabilities, env, save_all_states=save_all_states)):
-        cold = _cold_history_arm(graph, preset, cold_budget, capabilities)
-        if cold is not None:
-            arms[COLD_HISTORY_ARM] = cold
+    if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
+        budgets = {COLD_HISTORY_ARM: cold_budget}
+        if same_host and not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:
+            budgets[TMPFS_HISTORY_ARM] = tmpfs_budget
+        for key, budget in budgets.items():
+            if budget is not None and (not save_all_states or budget.archive_disk_bytes is not None):
+                cold = _cold_history_arm(graph, preset, budget, capabilities)
+                if cold is not None:
+                    arms[key] = cold
     return arms
 
 
@@ -1461,14 +1468,13 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in DENSE_GENERATION_ARMS
-                          and key not in (COLD_HISTORY_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
+                          and key not in (*COLD_HISTORY_MEDIA, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
                                           COMPACT_CAROUSEL_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
-        elif (COLD_HISTORY_ARM in candidates and not any(
-                admitted.get(key) is None for key in arms if key != COLD_HISTORY_ARM)):
+        elif not any(admitted.get(key) is None for key in arms if key not in COLD_HISTORY_MEDIA):
             # A timed-out or unsupported device plan is not a VRAM refusal.
-            fallback = COLD_HISTORY_ARM
+            fallback = next((key for key in COLD_HISTORY_MEDIA if key in candidates), fallback)
     safe = admitted.get(default) is False and fallback in candidates
     return fallback, safe
 

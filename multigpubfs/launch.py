@@ -3,11 +3,11 @@ import hashlib,json,os,secrets,shutil,socket,subprocess,tempfile,time,signal
 from pathlib import Path
 from .process_control import PilotWallDeadline, check_graph_admission, query as native_query, run as native_run
 from .graph_definition import _normalize_graph
-from .host_memory import STATE_ARCHIVE_DISK_ENV
+from .host_memory import HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
- DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+ COLD_HISTORY_TMPFS_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
@@ -31,7 +31,7 @@ _RANK_MEMORY_REFUSALS = frozenset((
  'DENSE_BITMAP_NO_VRAM', 'DENSE_BITMAP_PARENT_NO_VRAM',
 ))
 _COLD_HISTORY_ENV = ('MGBFS_SEGMENT_HISTORY_DIRECTORY', 'MGBFS_SEGMENT_HISTORY_RAM_BYTES',
-                     'MGBFS_SEGMENT_HISTORY_DISK_BYTES')
+                     'MGBFS_SEGMENT_HISTORY_DISK_BYTES', HISTORY_TMPFS_ENV)
 _COLD_HISTORY_RANK_BUDGET = '_MGBFS_EXACT_HISTORY_RANK_BUDGET_CAPABLE'
 _PROFILE_SOFT_DEADLINE_ENV = 'MGBFS_PROFILE_SOFT_DEADLINE_MS'
 _PROFILE_RECEIPT_SLACK_SECONDS = .75
@@ -369,6 +369,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   raise ValueError('INVALID_EXTERNAL_TRIAL_ENVIRONMENT')
  strategy_source=_native_env if _native_env is not None else os.environ
  cold_history=_COLD_HISTORY_ENV[0] in strategy_source
+ tmpfs_history=HISTORY_TMPFS_ENV in strategy_source
+ if tmpfs_history and (not cold_history or save_all_states or external):
+  raise ValueError('EXACT_HISTORY_TMPFS_REQUIRES_LOCAL_COUNTS')
  if cold_history:
   if (_path_targets is not None or backend not in ('auto','generic')
       or memory_backend is not None and _normalize_memory_backend(memory_backend)!='segmented24'
@@ -563,6 +566,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   capabilities=_require_memory_backend(native,native_env,memory_backend)
   if cold_history and capabilities.get('segmented_exact_cold_history_v1') is not True:
    raise RuntimeError('EXACT_HISTORY_NATIVE_UNAVAILABLE: update the native runtime')
+  if tmpfs_history and capabilities.get(COLD_HISTORY_TMPFS_ABI) is not True:
+   raise RuntimeError('EXACT_HISTORY_TMPFS_NATIVE_UNAVAILABLE: update the native runtime')
   native_env.pop(_COLD_HISTORY_RANK_BUDGET,None)
   if external and cold_history and capabilities.get('segmented_exact_cold_history_rank_budget_v1') is True:
    native_env[_COLD_HISTORY_RANK_BUDGET]='1'

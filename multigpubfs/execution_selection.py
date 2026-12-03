@@ -8,7 +8,7 @@ from time import monotonic
 
 from ._topspin import FrontierUnavailable
 from .memory_admission import (
-    COLD_HISTORY_ARM,
+    COLD_HISTORY_MEDIA,
     COMPACT_CAROUSEL_ARM,
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
@@ -97,7 +97,7 @@ _HASH_CAPACITY_STOPS = {
     "hash_lookup_series_limit": "HASH_SERIES_LIMIT",
     "segment_budget": "SEGMENT_MEMORY_BUDGET",
 }
-_COLD_DISK_LIMIT = "EXACT_HISTORY_DISK_LIMIT"
+_COLD_STORAGE_LIMITS = {"disk": "EXACT_HISTORY_DISK_LIMIT", "tmpfs": "EXACT_HISTORY_TMPFS_LIMIT"}
 EXECUTION_MEMORY_REFUSALS = frozenset({
     "GENERIC_DISTRIBUTED_HEADROOM", "GENERIC_DISTRIBUTED_NO_CAPACITY",
     "GENERIC_DISTRIBUTED_EMPTY_BOUND", "GENERIC_VRAM_CAPACITY", "REQUESTED_CAPACITY_EXCEEDS_ADMISSION",
@@ -298,8 +298,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     base, *alternatives = reports
     # Both history policies can add substantial work or allocations after
     # a short probe. Only complete traversals establish their performance.
-    full_history_arms = {"hash_full_history", COLD_HISTORY_ARM}
-    if base["candidate"] == COLD_HISTORY_ARM and base["scope"] != "FULL_BFS":
+    full_history_arms = {"hash_full_history", *COLD_HISTORY_MEDIA}
+    if base["candidate"] in COLD_HISTORY_MEDIA and base["scope"] != "FULL_BFS":
         return base["candidate"], evidence
     compatible = [row for row in alternatives if row["scope"] == base["scope"]
                   and row["last_depth"] == base["last_depth"]
@@ -1471,12 +1471,18 @@ def _hash_full_history_executed(report):
                     and row.get("exact_cold_history") is None for row in ranks))
 
 
-def _cold_history_evidence(report):
+def _cold_history_evidence(report, medium):
     ranks = report.get("segment_memory_by_rank")
     world = report.get("world")
     if type(world) is not int or world < 1 or not isinstance(ranks, list) or len(ranks) != world:
         return None
-    fields = ("rows", "disk_bytes", "peak_disk_bytes_upper_bound", "ram_budget_bytes", "disk_budget_bytes")
+    if medium == "tmpfs":
+        storage, peak, budget = "storage_bytes", "peak_storage_bytes_upper_bound", "tmpfs_budget_bytes"
+        fields = ("storage_medium", "tmpfs_page_reserve_bytes")
+    else:
+        storage, peak, budget = "disk_bytes", "peak_disk_bytes_upper_bound", "disk_budget_bytes"
+        fields = ()
+    numeric_fields = ("rows", storage, peak, "ram_budget_bytes", budget)
     history = []
     for rank in ranks:
         if (not isinstance(rank, dict) or rank.get("banks") != 3
@@ -1485,12 +1491,19 @@ def _cold_history_evidence(report):
             return None
         stats = rank.get("exact_cold_history")
         if (not isinstance(stats, dict)
-                or any(type(stats.get(field)) is not int or stats[field] < 0 for field in fields)
-                or stats["ram_budget_bytes"] == 0 or stats["disk_budget_bytes"] == 0
-                or not stats["disk_bytes"] <= stats["peak_disk_bytes_upper_bound"] <= stats["disk_budget_bytes"]
-                or bool(stats["rows"]) != bool(stats["disk_bytes"])):
+                or stats.get("storage_medium", "disk") != medium
+                or any(type(stats.get(field)) is not int or stats[field] < 0 for field in numeric_fields)
+                or stats["ram_budget_bytes"] == 0 or stats[budget] == 0
+                or not stats[storage] <= stats[peak] <= stats[budget]
+                or bool(stats["rows"]) != bool(stats[storage])):
             return None
-        row = {field: stats[field] for field in fields}
+        if medium == "tmpfs":
+            reserve = stats.get("tmpfs_page_reserve_bytes")
+            if (type(reserve) is not int or not 0 < reserve < stats[budget]
+                    or stats[peak] and stats[peak] < reserve + stats[storage]
+                    or "state_archive_disk_budget_bytes" in rank):
+                return None
+        row = {field: stats[field] for field in (*numeric_fields, *fields)}
         if "state_archive_disk_budget_bytes" in rank:
             archive_disk = rank["state_archive_disk_budget_bytes"]
             if type(archive_disk) is not int or archive_disk <= 0:
@@ -1711,8 +1724,9 @@ def confirms_execution(selection, report):
         selection["production_hash_full_history_confirmed"] = confirmed
         if not confirmed:
             raise RuntimeError("EXECUTION_HASH_FULL_HISTORY_NOT_VERIFIED")
-    if selection.get("selected") == COLD_HISTORY_ARM:
-        history = _cold_history_evidence(report)
+    history_medium = COLD_HISTORY_MEDIA.get(selection.get("selected"))
+    if history_medium is not None:
+        history = _cold_history_evidence(report, history_medium)
         if history is None:
             raise RuntimeError("EXECUTION_COLD_HISTORY_PLAN_NOT_VERIFIED")
         selection["production_cold_history_by_rank"] = history
@@ -1722,7 +1736,8 @@ def confirms_execution(selection, report):
             selection["production_cold_history_matched_depth"] = min(len(actual), len(prefix)) - 1
         pilot = selection.get("selected_cold_history_by_rank")
         if pilot is not None:
-            quotas = ("ram_budget_bytes", "disk_budget_bytes", "state_archive_disk_budget_bytes")
+            quotas = ("ram_budget_bytes", "disk_budget_bytes", "state_archive_disk_budget_bytes",
+                      "tmpfs_budget_bytes", "tmpfs_page_reserve_bytes")
             same_quotas = len(history) == len(pilot) and all(
                 all(row.get(key) == reference.get(key) for key in quotas) for row, reference in zip(history, pilot)
             )
@@ -2154,8 +2169,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if candidate == "hash_full_history" and not _hash_full_history_executed(report):
                 attempt["comparison_excluded"] = "HASH_FULL_HISTORY_NOT_VERIFIED"
                 continue
-            if candidate == COLD_HISTORY_ARM:
-                history = _cold_history_evidence(report)
+            history_medium = COLD_HISTORY_MEDIA.get(candidate)
+            if history_medium is not None:
+                history = _cold_history_evidence(report, history_medium)
                 if history is None:
                     attempt["comparison_excluded"] = "COLD_HISTORY_PLAN_NOT_VERIFIED"
                     continue
@@ -2302,15 +2318,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             elif report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10":
                 details = [rank.get("resource_detail") or {} for rank in report.get("segment_memory_by_rank", ())]
                 stops = [("reason", detail, stop) for detail, stop in _HASH_CAPACITY_STOPS.items()]
-                if candidate == COLD_HISTORY_ARM:
-                    stops.append(("detail", _COLD_DISK_LIMIT, _COLD_DISK_LIMIT))
+                history_stop = _COLD_STORAGE_LIMITS.get(history_medium)
+                if history_stop is not None:
+                    stops.append(("detail", history_stop, history_stop))
                 for field, detail, stop in stops:
                     stopped = [rank for rank in details if rank.get(field) == detail]
                     if not stopped:
                         continue
                     attempt["capacity_stop"] = stop
                     exercised_placement = (
-                        candidate == COLD_HISTORY_ARM and stop == _COLD_DISK_LIMIT
+                        stop == history_stop
                         or candidate == "hash_index_hybrid" and any(attempt["mapped_hash_index_installations_by_rank"])
                     )
                     if (not save_all_states and exercised_placement
@@ -2428,7 +2445,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             hard_capacity = bool(baseline_refusal or baseline_stop.get("capacity_stop"))
             finished = [reports[key] for key in candidates
                         if key in reports and reports[key]["scope"] == "FULL_BFS"
-                        and (key != COLD_HISTORY_ARM or hard_capacity)]
+                        and (key not in COLD_HISTORY_MEDIA or hard_capacity)]
             if len(finished) >= 2:
                 # The first argument is the ordinary comparison reference.
                 finished.sort(key=lambda row: row["candidate"] in _ADAPTATION_REQUIRES_CONTROL
@@ -2441,8 +2458,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if finished:
                 fastest = min(finished, key=lambda row: row["native_seconds"] or float("inf"))
                 return finish_completed(fastest, unmeasured)
-            cold = next((attempt for attempt in evidence["attempts"] if attempt["candidate"] == COLD_HISTORY_ARM), None)
-            if (hard_capacity and cold is not None and COLD_HISTORY_ARM in runnable
+            cold = max((attempt for attempt in evidence["attempts"]
+                        if attempt["candidate"] in COLD_HISTORY_MEDIA and attempt["candidate"] in runnable
+                        and "cold_history_layer_sizes" in attempt), key=lambda row: row["last_depth"], default=None)
+            if (hard_capacity and cold is not None
                     and cold["last_depth"] > max(
                         (attempt.get("last_depth", -1) for attempt in evidence["attempts"] if attempt is not cold),
                         default=-1,
@@ -2451,16 +2470,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 unmeasured_baseline=unmeasured, cold_history_committed_depth=cold["last_depth"],
                                 cold_history_layer_sizes=cold["cold_history_layer_sizes"])
                 _bind_selected_pilot(evidence, cold)
-                return finish(COLD_HISTORY_ARM)
+                return finish(cold["candidate"])
             resource_checkpoints = [row for row in evidence["attempts"] if "resource_checkpoint_layer_sizes" in row]
             if baseline_stop is not None and (
                 baseline_stop.get("capacity_stop") in _HASH_CAPACITY_STOPS.values()
-                or resource_checkpoints and baseline_stop.get("capacity_stop") == _COLD_DISK_LIMIT
+                or resource_checkpoints and baseline_stop.get("capacity_stop") in _COLD_STORAGE_LIMITS.values()
             ):
                 excluded_controls = {"hash_generation_adaptive", "ranked_dense_adaptive", WIDE_SENDER_FILTER_ARM,
                                      *_DENSE_PULL_CONTROLS}
                 if not resource_checkpoints:
-                    excluded_controls.add(COLD_HISTORY_ARM)
+                    excluded_controls.update(COLD_HISTORY_MEDIA)
                 # Prefer completion or a live checkpoint over a resource-capped plan.
                 # Coverage must extend the refused arm in every case.
                 alternatives = [row for row in evidence["attempts"] if row["candidate"] in runnable
@@ -2476,8 +2495,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if baseline_refusal:
             evidence["baseline_refusal"] = baseline_refusal
             admitted_runnable = runnable - _ADAPTATION_REQUIRES_CONTROL
-            if not (admitted_fallback and fallback == COLD_HISTORY_ARM):
-                admitted_runnable.discard(COLD_HISTORY_ARM)
+            admitted_runnable.difference_update(key for key in COLD_HISTORY_MEDIA
+                                                if not (admitted_fallback and fallback == key))
             if admitted_runnable or admitted_fallback:
                 evidence.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
                 if fallback not in admitted_runnable and admitted_runnable:
@@ -2491,7 +2510,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # A full run can beat the elapsed reference without prefix stamps.
             # Keep plans that require stronger evidence on the usual path.
             scoped = {arm for arm, _ in _matched_controls(candidates)} | {
-                *_DENSE_PULL_CONTROLS, COLD_HISTORY_ARM, LOOP_FREE_HASH_ARM,
+                *_DENSE_PULL_CONTROLS, *COLD_HISTORY_MEDIA, LOOP_FREE_HASH_ARM,
             }
             faster = [row for row in comparable if row["scope"] == "FULL_BFS"
                       and base not in scoped and row["candidate"] not in scoped
@@ -2566,7 +2585,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", HASH_DEDUP_ALTERNATE,
                          f"{HASH_DEDUP_ALTERNATE}_exact",
-                         COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
+                         *COLD_HISTORY_MEDIA, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
         return list(dict.fromkeys([
             *candidates[:1], *(key for key in priority if key in candidates), *action_variants,
             *(key for key in candidates if key not in generation_arms),

@@ -814,7 +814,8 @@ class BfsSession:
                     from .execution_selection import (check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
-                    from .memory_admission import (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
+                    from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
+                                                   DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
                                                    MIXED_INTERVAL_ENV, TraversalArm, choose_traversal_fallback,
                                                    compact_hash_pilot_group,
                                                    cold_history_available, cold_history_coordinate_bytes,
@@ -850,9 +851,10 @@ class BfsSession:
                         return self._memory_policy(graph, devices, native, env, other_preset, manual,
                                                    load_inventory=load_inventory)[0]
 
-                    cold_budget = None
+                    cold_budget = tmpfs_budget = None
                     if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
-                        from .host_memory import STATE_ARCHIVE_DISK_ENV, cold_history_budgets, cold_history_inventory
+                        from .host_memory import (STATE_ARCHIVE_DISK_ENV, cold_history_budgets,
+                                                  cold_history_inventory, tmpfs_history_budgets)
 
                         # The archive and history share a disk quota when all
                         # states are saved. Otherwise the worker scratch can
@@ -873,13 +875,18 @@ class BfsSession:
                             if budgets:
                                 cold_budget = budgets[0]
                                 break
+                        if not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:
+                            scratch = cold_history_inventory("/dev/shm", medium="tmpfs")
+                            budgets = tmpfs_history_budgets([scratch] * len(devices))
+                            if budgets:
+                                tmpfs_budget = budgets[0]
 
                     configurations = compile_traversal_arms(
                         graph, preset, baseline, resolve, capabilities, env, balanced_key="current",
                         automatic=automatic, compact_allowed=automatic and len(devices) > 1,
                         save_all_states=save_all_states, world=len(devices),
                         dense=candidate, dense_geometry=geometry, host_budget=host_budget,
-                        cold_budget=cold_budget, same_host=True,
+                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, same_host=True,
                     )
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"
