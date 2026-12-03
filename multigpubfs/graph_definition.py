@@ -174,7 +174,13 @@ def _cayleypy_matrix(generators, start, options):
   rows = [_as_python_values(row) for row in matrix]
   if len(rows) != dimension or any(not isinstance(row, (list, tuple)) or len(row) != dimension for row in rows):
    raise ValueError('GRAPH_MATRIX_GENERATOR')
-  coefficients = [_lossless_scalar(_as_python_values(value)) for row in rows for value in row]
+  coefficients = []
+  for row in rows:
+   for value in row:
+    scalar = _as_python_values(value)
+    if isinstance(scalar, (list, tuple)):
+     raise ValueError('GRAPH_MATRIX_GENERATOR')
+    coefficients.append(_lossless_scalar(scalar))
   modulo = _lossless_scalar(_as_python_values(generator.modulo))
   actions.append((coefficients, modulo))
  if dimension is None:
