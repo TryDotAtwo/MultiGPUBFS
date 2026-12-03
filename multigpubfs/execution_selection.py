@@ -2997,19 +2997,22 @@ def _comparison_group(arm, controls):
     return tuple(reversed(group))
 
 
-def _screening_cohort(candidates, slots, preset):
+def _screening_cohort(candidates, slots, preset, *, placement=None):
     controls = _comparison_controls(candidates)
     order = candidates
     if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
         # This arm only exists when the compiler's structural owner forecast
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
+    reserved = () if placement is None else (placement,)
     chosen = [candidates[0]]
     for arm in order:
+        if arm == placement:
+            continue
         additions = [key for key in _comparison_group(arm, controls) if key not in chosen]
-        if len(chosen) + len(additions) <= slots and all(key in candidates for key in additions):
+        if len(chosen) + len(additions) + len(reserved) <= slots and all(key in candidates for key in additions):
             chosen.extend(additions)
-    return tuple(chosen)
+    return (*chosen, *reserved)
 
 
 def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
@@ -3113,7 +3116,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if bounded_screen and screen_slots < _FINAL_PILOT_COUNT:
         # Put the full available time behind one cohort if splitting the
         # deadline cannot accommodate the reference and a comparison pair.
-        cohort = _screening_cohort(candidates, max(1, _cold_pilot_slots(deadline - started)), preset)
+        slots = max(1, _cold_pilot_slots(deadline - started))
+        # Maxmemory has no finalist round here. Give one admitted cold tier
+        # a slot alongside a reference and another execution plan.
+        placement = None
+        if preset == "maxmemory" and _FINAL_PILOT_COUNT <= slots < len(candidates):
+            eligible = _prioritize_cold_placement(candidates, candidates[:1], (), (), ())
+            if eligible:
+                placement = eligible[0]
+        cohort = _screening_cohort(candidates, slots, preset, placement=placement)
         selected, evidence = _compare_execution(graph, cohort, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         evidence.update(candidates=list(candidates), screening_deferred_candidates=[

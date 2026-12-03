@@ -2737,6 +2737,47 @@ def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch,
     assert selected == (folded if win else memory)
 
 
+@pytest.mark.parametrize("peak_mib", [450, 451])
+def test_short_maxmemory_portfolio_compares_an_admitted_cold_tier(monkeypatch, peak_mib):
+    from multigpubfs import execution_selection
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS
+
+    folded = COLD_HISTORY_REDUCED_ARMS[COLD_HISTORY_ARM]
+    candidates = ("reference", "resident", *(f"other_{i}" for i in range(8)), COLD_HISTORY_ARM, folded)
+    clock, attempts = [0.0], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _path, _depth, cutoff):
+        clock[0] += 5.15
+        assert clock[0] < cutoff
+        attempts.append(candidate)
+        seconds, peak = {
+            "reference": (0.25, 900),
+            "resident": (0.65, 620),
+            folded: (2.25, peak_mib),
+        }.get(candidate, (1.0, 900))
+        report = dict(_prefix_report(19, seconds, [peak << 20] * 2),
+                      status="COMPLETE", reason="FRONTIER_EXHAUSTED", world=2,
+                      physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                      physical_baseline_bytes_by_rank=[100 << 20] * 2)
+        if candidate == folded:
+            report["segment_memory_by_rank"] = [{
+                "banks": 3, "segment_strategy": "batch", "exact_exchange": True, "packet_transport": None,
+                "traversal_input_generators": 12, "traversal_active_generators": 4,
+                "exact_cold_history": dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
+                                           ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20),
+            }] * 2
+        return report
+
+    selected, evidence = choose_execution(_binary_graph(19), candidates, "maxmemory", 25.0, launch)
+
+    assert attempts == [*candidates[:3], folded]
+    assert COLD_HISTORY_ARM in evidence["screening_deferred_candidates"]
+    assert "final_round" not in evidence
+    assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == "reference"
+    assert selected == (folded if peak_mib == 450 else "resident")
+
+
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
                                    "slower", "full", "maxmemory"])
 def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):
