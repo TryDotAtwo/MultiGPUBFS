@@ -1309,17 +1309,30 @@ def test_session_composes_modular_translation_with_directed_matrix_block(tmp_pat
         assert set(fallback.iter_layer_states(depth)) == set(map(tuple, layer))
 
 
-def test_session_certifies_synchronous_directed_matrix_blocks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("independent_tail", [False, True])
+def test_session_certifies_synchronous_directed_matrix_blocks(tmp_path, monkeypatch, independent_tail):
     from multigpubfs import workload_geometry
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
 
     monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
-    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 10)
+    local_budget = 12 if independent_tail else 10
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", local_budget)
     for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
         monkeypatch.delenv(setting, raising=False)
 
     def graph_for(moves):
+        if independent_tail:
+            matrices = []
+            for x, y, tail in [*((x, y, 1) for x, y in moves), (1, 1, 0)]:
+                # The first factor carries a copy at a nonadjacent coordinate.
+                # Its flattened synchronous order is different from ambient row order.
+                matrices.append([x, 0, 0, 0, 0,
+                                 0, y, 0, 0, 0,
+                                 0, 0, tail, 0, 0,
+                                 x if x != 1 else 0, 0, 0, int(x == 1), 0,
+                                 0, 0, 0, 0, 1])
+            return GraphDefinition.matrix(5, 1, [(matrix, 5) for matrix in matrices], [1] * 5)
         return GraphDefinition.matrix(
             3, 1, [([x, 0, 0, 0, y, 0, 0, 0, 1], 5) for x, y in moves], [1, 1, 1],
         )
@@ -1328,10 +1341,20 @@ def test_session_certifies_synchronous_directed_matrix_blocks(tmp_path, monkeypa
     joint = moves.index((2, 3))
     alias = len(moves)
     graph = graph_for([*moves, moves[joint]])
-    exact = graph.exact_layers(25)
-    targets = [[2, 3, 1], [0, 2, 1], [2, 3, 0]]
-    expected = _oracle(graph, targets, 3)
-    assert {(0, (joint,)), (0, (alias,)), (0, (0, alias))} <= expected.keys()
+    domain = 50 if independent_tail else 25
+    exact = graph.exact_layers(domain)
+    suffix = (alias + 1,) if independent_tail else ()
+    distance = 1 + len(suffix)
+    targets = ([[2, 3, 0, 2, 1], [0, 2, 0, 0, 1], [2, 3, 0, 2, 0]]
+               if independent_tail else [[2, 3, 1], [0, 2, 1], [2, 3, 0]])
+    expected = _oracle(graph, targets, distance + 2)
+    assert {(0, (joint, *suffix)), (0, (alias, *suffix)), (0, (0, alias, *suffix))} <= expected.keys()
+    if independent_tail:
+        assert (0, (*suffix, joint)) in expected
+        # A synchronized certificate cannot consume the tail's part of the budget.
+        with monkeypatch.context() as limited:
+            limited.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", local_budget - 1)
+            assert workload_geometry.MatrixBlockProductLayers.compile(graph) is None
     with open_session(gpus=2, output_root=tmp_path) as session:
         traversal = session.traverse(graph, save_all_states=True)
         nearest = session.solve(graph, targets=targets)
@@ -1342,15 +1365,15 @@ def test_session_certifies_synchronous_directed_matrix_blocks(tmp_path, monkeypa
     assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact))
     for depth, layer in enumerate(exact):
         assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
-    assert nearest.report["d_min"] == window.report["d_min"] == 1
+    assert nearest.report["d_min"] == window.report["d_min"] == distance
     assert nearest.status == window.status == "COMPLETE"
     assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
-    assert window.report["completed_through_length"] == 3 and _records(window) == expected
+    assert window.report["completed_through_length"] == distance + 2 and _records(window) == expected
 
     # Both local catalogues remain complete while their joint catalogue has a hole.
     incomplete = graph_for([move for move in moves if move != (2, 3)])
     assert workload_geometry.MatrixBlockProductLayers.compile(incomplete) is None
-    assert tuple(targets[0]) in set(map(tuple, incomplete.exact_layers(25)[2]))
+    assert tuple(targets[0]) in set(map(tuple, incomplete.exact_layers(domain)[distance + 1]))
 
 
 def test_session_counts_synchronous_matrix_product_without_global_expansion(tmp_path, monkeypatch):

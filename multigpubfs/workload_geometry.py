@@ -3165,8 +3165,9 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             support.update(source for _, terms in changed for source, _ in terms if source not in fixed)
             supports.append(sorted(support))
         groups = [(block, labels) for block, labels in _move_support_groups(rows, supports, check) if labels]
-        if len(groups) < 2:
-            return cls._compile_synchronous(rows, cols, start, modulus, fixed, updates, check)
+        if not groups:
+            return None
+        independent = len(groups) > 1
         components, sizes = [], [1]
         moves_by_label = [None] * len(generators)
         remaining_states = _INDEPENDENT_LOCAL_STATES
@@ -3187,7 +3188,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                 moves_by_label[label] = len(components), move
             expansion_work = sum(len(terms) + 1 for move in moves for _, _, terms in move)
             limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
-            translation = _matrix_block_box_shifts(moves, local_width, modulus, check)
+            translation = _matrix_block_box_shifts(moves, local_width, modulus, check) if independent else None
             certified = None
             if translation is not None:
                 strides, shifts, identities = translation
@@ -3210,13 +3211,30 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                     if moves_by_label[label][1] in identities:
                         moves_by_label[label] = None
             else:
-                factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, moves, limit, check)
-                if factor is None:
-                    return None
-                states = len(factor.distances)
-                remaining_states -= states
-                remaining_elements -= states * local_width
-                remaining_work -= states * expansion_work
+                synchronous = cls._compile_synchronous(
+                    rows, cols, start, modulus, fixed, updates, labels,
+                    (remaining_states, remaining_elements, remaining_work, remaining_coefficients), check,
+                )
+                if synchronous is not None:
+                    factor, remaining = synchronous
+                    remaining_states, remaining_elements, remaining_work, remaining_coefficients = remaining
+                    if factor.positions != positions:
+                        # Window updates index the flattened order of the synchronous factors.
+                        flat_rows = {position // cols: i for i, position in enumerate(factor.positions[::cols])}
+                        for label in labels:
+                            check()
+                            move = _project_matrix_block(updates[label], flat_rows, fixed, start, cols)
+                            moves_by_label[label] = len(components), move
+                else:
+                    if not independent:
+                        return None
+                    factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, moves, limit, check)
+                    if factor is None:
+                        return None
+                    states = len(factor.distances)
+                    remaining_states -= states
+                    remaining_elements -= states * local_width
+                    remaining_work -= states * expansion_work
             counts = factor.layer_sizes()
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
@@ -3225,25 +3243,27 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             components.append(factor)
         return cls(start, tuple(components), tuple(moves_by_label), tuple(sizes), sum(sizes), modulus)
 
-    @classmethod
-    def _compile_synchronous(cls, rows, cols, start, modulus, fixed, updates, check):
+    @staticmethod
+    def _compile_synchronous(rows, cols, start, modulus, fixed, updates, labels, budget, check):
+        if len(labels) < 3:
+            return None
         # A simultaneous label can touch several factors. Only a variable
         # dependency in one output row forces those coordinates together.
         supports = (
             (row, *(source for source, _ in terms if source not in fixed))
-            for changed in updates for row, terms in changed
+            for label in labels for row, terms in updates[label]
         )
         blocks = [block for block, labels in _move_support_groups(rows, supports, check) if labels]
-        if len(blocks) < 2 or (1 << len(blocks)) > len(updates) + 1:
+        if len(blocks) < 2 or (1 << len(blocks)) > len(labels) + 1:
             return None
         local_rows = [{row: i for i, row in enumerate(block)} for block in blocks]
         owner = {row: i for i, block in enumerate(blocks) for row in block}
         moves = [{} for _ in blocks]
         joint_labels = {}
-        for label, changed in enumerate(updates):
+        for label in labels:
             check()
             projections = [[] for _ in blocks]
-            for row, terms in changed:
+            for row, terms in updates[label]:
                 projections[owner[row]].append((row, terms))
             projected = tuple(
                 _project_matrix_block(entries, indices, fixed, start, cols)
@@ -3260,9 +3280,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             return None
 
         factors, boundaries = [], [0]
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_states, remaining_elements, remaining_work, remaining_coefficients = budget
         for block, local_moves in zip(blocks, moves):
             check()
             positions = tuple(row * cols + col for row in block for col in range(cols))
@@ -3281,7 +3299,8 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
 
         counts = tuple(factor.layer_sizes() for factor in factors)
         layers = max(map(len, counts))
-        if layers * len(factors) > _INDEPENDENT_COEFFICIENT_WORK:
+        remaining_coefficients -= layers * len(factors)
+        if remaining_coefficients < 0:
             return None
         # A shortest word of length d projects to local words of length <= d.
         # Conversely identity padding lets any local words of length <= d run together.
@@ -3294,19 +3313,12 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             ball = prod(balls)
             sizes.append(ball - previous)
             previous = ball
-        flat_rows = {row: index for index, row in enumerate(chain.from_iterable(blocks))}
-        moves_by_label = []
-        for changed in updates:
-            check()
-            move = _project_matrix_block(changed, flat_rows, fixed, start, cols)
-            moves_by_label.append((0, move) if move else None)
-        sizes = tuple(sizes)
         component = _SynchronousMatrixBlock(
             tuple(chain.from_iterable(factor.positions for factor in factors)),
             tuple(chain.from_iterable(factor.seed for factor in factors)),
-            tuple(factors), tuple(boundaries), joint_labels, sizes,
+            tuple(factors), tuple(boundaries), joint_labels, tuple(sizes),
         )
-        return cls(start, (component,), tuple(moves_by_label), sizes, previous, modulus)
+        return component, (remaining_states, remaining_elements, remaining_work, remaining_coefficients)
 
     def window_step(self, state, move):
         return _apply_matrix_block(state, move, self.modulus)
