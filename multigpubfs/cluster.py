@@ -289,7 +289,8 @@ class Cluster:
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import (
             ColdHistoryBudget, HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
-            cold_history_budgets, cold_history_inventory, parse_archive_disk_budget, tmpfs_history_budgets,
+            cold_history_budgets, cold_history_inventory, grouped_tmpfs_history, parse_archive_disk_budget,
+            tmpfs_history_budgets,
         )
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
@@ -299,6 +300,7 @@ class Cluster:
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
                                        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+                                       COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
@@ -498,6 +500,13 @@ class Cluster:
             if tmpfs_history_storage is not None and COLD_HISTORY_TMPFS_ABI in features:
                 observations = [peer.get("tmpfs_history_storage") for peer in peers]
                 budgets = tmpfs_history_budgets(observations, external=True)
+                if not budgets and auto_history and {
+                    COLD_HISTORY_TMPFS_GROUPS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+                    "segmented_exact_cold_history_rank_budget_v1", "segmented_network_agreement_v1",
+                } <= set(features):
+                    budgets, groups = grouped_tmpfs_history(observations)
+                    if groups is not None:
+                        agreement["tmpfs_history_groups"] = json.dumps(groups, sort_keys=True, separators=(",", ":"))
                 if budgets:
                     agreement["tmpfs_history_budgets"] = [asdict(budget) for budget in budgets]
             if explicit_orbit is not None or orbit is not None or rotations:
@@ -533,7 +542,12 @@ class Cluster:
 
         def history_budget(medium):
             budgets = preflight.get(f"{medium}_history_budgets")
-            return ColdHistoryBudget(**budgets[rank]) if budgets else None
+            if not budgets:
+                return None
+            budget = ColdHistoryBudget(**budgets[rank])
+            if medium == "tmpfs" and preflight.get("tmpfs_history_groups") is not None:
+                budget = replace(budget, tmpfs_group_manifest=preflight["tmpfs_history_groups"])
+            return budget
 
         cold_budget, tmpfs_budget = history_budget("cold"), history_budget("tmpfs")
         if world > 1 and tmpfs_requested:
@@ -884,6 +898,7 @@ class Cluster:
                                 preflight["execution_environments"], rank_nodes,
                                 preflight.get("mapped_hash_index_budget"), preflight.get("cold_history_budgets"),
                                 preflight.get("tmpfs_history_budgets"),
+                                preflight.get("tmpfs_history_groups"),
                                 hardware,
                             ], sort_keys=True)
                             self.store.put(label, self._execution_profiles.get(execution_cache_key))

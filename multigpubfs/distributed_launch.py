@@ -45,7 +45,7 @@ def _cold_profile_inventory(inventory):
 
 
 def _segmented_environment_identity(env, *, save_all_states=False):
-    from .host_memory import STATE_ARCHIVE_DISK_ENV
+    from .host_memory import HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV, STATE_ARCHIVE_DISK_ENV
     from .launch import _COLD_HISTORY_ENV, _COLD_HISTORY_RANK_BUDGET
     from .memory_admission import DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV
 
@@ -63,6 +63,11 @@ def _segmented_environment_identity(env, *, save_all_states=False):
         identity[directory] = True
         identity.pop(ram, None)
         identity.pop(disk, None)
+        if HISTORY_TMPFS_GROUPS_ENV in identity:
+            # The shared manifest binds each rank's quota and cgroup in native
+            # configuration. The local values can differ between kernel groups.
+            identity.pop(HISTORY_TMPFS_ENV, None)
+            identity.pop(HISTORY_TMPFS_CGROUP_ENV, None)
     if save_all_states:
         identity[STATE_ARCHIVE_DISK_ENV] = STATE_ARCHIVE_DISK_ENV in env
     return identity

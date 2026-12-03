@@ -1037,15 +1037,17 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
     "tmpfs", "tmpfs-short", "tmpfs-different-cgroup", "tmpfs-explicit-over-budget",
-    "tmpfs-explicit-cgroup", "tmpfs-explicit-cgroup-unsupported",
+    "tmpfs-explicit-cgroup", "tmpfs-explicit-cgroup-unsupported", "tmpfs-grouped",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
 
     from multigpubfs import artifact_paths, distributed_launch, host_memory, launch, memory_admission, native_distribution
 
     coordinator = current_thread()
     tmpfs = case.startswith("tmpfs")
+    grouped = case == "tmpfs-grouped"
     admission_only = case in {"fallback", "tmpfs-short"}
     explicit_over_budget = case == "tmpfs-explicit-over-budget"
     explicit_cgroup = case in {"tmpfs-explicit-cgroup", "tmpfs-explicit-cgroup-unsupported"}
@@ -1059,7 +1061,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     archive = case in {"archive", "archive-explicit", "archive-old", "archive-no-pilot"}
     archive_without_pilots = case == "archive-no-pilot"
     explicit_archive = case == "archive-explicit"
-    measured = case in {"pilot", "archive", "archive-explicit", "tmpfs"}
+    measured = case in {"pilot", "archive", "archive-explicit", "tmpfs", "tmpfs-grouped"}
     mapped = case.startswith("mapped-")
     mapped_quota = {"mapped-shared-kernel": 256 << 20, "mapped-separate-kernels": 512 << 20}.get(case)
     history_paths = [tmp_path, tmp_path / "state-archives" / ("b" * 32)] if archive else paths
@@ -1074,6 +1076,18 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     if tmpfs:
         budgets = [host_memory.ColdHistoryBudget(str(path), 4 << 20, 0, tmpfs_bytes=11 << 20)
                    for path in history_paths]
+    group_manifest = None
+    if grouped:
+        boots = ("a" * 32, "b" * 32)
+        guards = ("c" * 64, "d" * 64)
+        budgets = [host_memory.ColdHistoryBudget(str(path), ram << 20, 0, tmpfs_bytes=files << 20,
+                                                tmpfs_cgroup_identity=guard)
+                   for path, ram, files, guard in zip(paths, (8, 4), (23, 11), guards)]
+        group_manifest = json.dumps({"version": 1, "group_by_rank": [0, 1], "groups": [
+            {"boot_id": boot, "device": "0:42", "cgroup_identity": budget.tmpfs_cgroup_identity,
+             "ram_bytes": budget.ram_bytes, "tmpfs_bytes": budget.tmpfs_bytes}
+            for boot, budget in zip(boots, budgets)
+        ]}, sort_keys=True, separators=(",", ":"))
     enabled = admission_only or measured
     archive_env = host_memory.STATE_ARCHIVE_DISK_ENV
     keys = (*launch._COLD_HISTORY_ENV, archive_env, host_memory.HISTORY_TMPFS_ENV)
@@ -1088,7 +1102,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             "segmented_exact_cold_history_v1": True,
             "segmented_exact_cold_history_rank_budget_v1": case != "missing-abi" or current_thread() is coordinator,
             memory_admission.COLD_HISTORY_TMPFS_ABI: tmpfs,
-            memory_admission.COLD_HISTORY_TMPFS_CGROUP_ABI: explicit_cgroup and (
+            memory_admission.COLD_HISTORY_TMPFS_GROUPS_ABI: grouped,
+            memory_admission.COLD_HISTORY_TMPFS_CGROUP_ABI: grouped or explicit_cgroup and (
                 not cgroup_unsupported or current_thread() is coordinator
             ),
             "graph_save_all_states_v1": True,
@@ -1104,6 +1119,10 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
                 return None
             assert path == "/dev/shm"
             rank = int(current_thread() is not coordinator)
+            if grouped:
+                return {"node": boots[rank], "directory": str(paths[rank]), "ram_bytes": (128 >> rank) << 20,
+                        "tmpfs_bytes": 256 << 20, "tmpfs_device": "0:42", "tmpfs_group": guards[rank],
+                        "tmpfs_grouped_cgroup_identity": guards[rank]}
             return {"node": "shared-kernel", "directory": str(paths[rank]), "ram_bytes": 128 << 20,
                     "tmpfs_bytes": 256 << 20, "tmpfs_device": "0:42",
                     "tmpfs_group": "other" if rank and case == "tmpfs-different-cgroup" else "shared",
@@ -1134,9 +1153,14 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     def history_stats(budget):
         if tmpfs:
-            return {"rows": 1, "ram_budget_bytes": budget.ram_bytes, "storage_medium": "tmpfs",
-                    "tmpfs_budget_bytes": budget.tmpfs_bytes, "tmpfs_page_reserve_bytes": 4096,
-                    "storage_bytes": 64, "peak_storage_bytes_upper_bound": 8192}
+            details = {"rows": 1, "ram_budget_bytes": budget.ram_bytes, "storage_medium": "tmpfs",
+                       "tmpfs_budget_bytes": budget.tmpfs_bytes, "tmpfs_page_reserve_bytes": 4096,
+                       "storage_bytes": 64, "peak_storage_bytes_upper_bound": 8192}
+            if grouped:
+                details.update(tmpfs_swap_guard="cgroup-v2-zero-swap", tmpfs_swap_guard_verified=True,
+                               tmpfs_groups_sha256=sha256(group_manifest.encode()).hexdigest(),
+                               tmpfs_group_index=budgets.index(budget), tmpfs_group_ranks=1)
+            return details
         return {
             "rows": 1, "ram_budget_bytes": budget.ram_bytes, "disk_budget_bytes": budget.disk_bytes,
             "disk_bytes": 64, "peak_disk_bytes_upper_bound": 128,
@@ -1146,7 +1170,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         limits = tuple(_native_env.get(key) for key in keys)
         if limits[0] is not None:
             assert limits == (manual_tmpfs_limits if explicit_cgroup else expected_budget(device))
-            assert _native_env.get(host_memory.HISTORY_TMPFS_CGROUP_ENV) == cgroup_identity
+            expected_guard = guards[device] if grouped else cgroup_identity
+            assert _native_env.get(host_memory.HISTORY_TMPFS_CGROUP_ENV) == expected_guard
+            assert _native_env.get(host_memory.HISTORY_TMPFS_GROUPS_ENV) == group_manifest
             assert options["memory_backend"] == "segmented24"
             assert options["segment_strategy"] == "batch"
             assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
@@ -1192,6 +1218,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         if not measured:
             return {"selected": fallback, "evidence": {"status": "INCONCLUSIVE", "selected": fallback}}
         assert tuple(environments[arm].get(key) for key in keys) == expected_budget(cluster.placement.rank)
+        assert environments[arm].get(host_memory.HISTORY_TMPFS_GROUPS_ENV) == group_manifest
         if archive:
             assert _kwargs["archive_directory"] == history_paths[cluster.placement.rank]
         return {"selected": arm, "geometry": {"shards": 2, "batch": 64, "admission": None},

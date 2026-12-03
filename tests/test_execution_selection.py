@@ -370,6 +370,27 @@ def test_tmpfs_guard_invalidation_preserves_only_the_exact_prefix(matches):
     assert selection["production_cold_history_by_rank"][0]["tmpfs_swap_guard_verified"] is False
 
 
+def test_grouped_tmpfs_receipt_binds_the_group_of_each_rank():
+    from multigpubfs.execution_selection import _cold_history_evidence
+
+    def rank(index, count, stamp):
+        history = dict(storage_medium="tmpfs", tmpfs_swap_guard="cgroup-v2-zero-swap", tmpfs_swap_guard_verified=True,
+                       rows=32, storage_bytes=2048, peak_storage_bytes_upper_bound=8192, ram_budget_bytes=1 << 20,
+                       tmpfs_budget_bytes=4 << 20, tmpfs_page_reserve_bytes=4096,
+                       tmpfs_groups_sha256=stamp, tmpfs_group_index=index, tmpfs_group_ranks=count)
+        return dict(banks=3, segment_strategy="batch", exact_exchange=True, packet_transport=None,
+                    exact_cold_history=history)
+
+    digest = "f" * 64
+    report = dict(world=3, segment_memory_by_rank=[rank(0, 2, digest), rank(1, 1, digest), rank(0, 2, digest)])
+    rows = _cold_history_evidence(report, "tmpfs")
+    assert [row["tmpfs_group_index"] for row in rows] == [0, 1, 0]
+    assert [row["tmpfs_groups_sha256"] for row in rows] == [digest] * 3
+    for invalid in (rank(0, 1, digest), rank(1, 1, "a" * 64), rank(2, 1, digest)):
+        report["segment_memory_by_rank"][1] = invalid
+        assert _cold_history_evidence(report, "tmpfs") is None
+
+
 @pytest.mark.parametrize("scenario,expected", [
     ("both_limited", "hash_cold_history"),
     ("ssd_not_exercised", "hash_index_hybrid"),

@@ -1,3 +1,5 @@
+from dataclasses import replace
+import json
 import os
 import unittest,tempfile
 from pathlib import Path
@@ -88,6 +90,24 @@ class ColdHistoryBudgetTests(unittest.TestCase):
             dict(boot_id="a" * 32, device="0:42", cgroup_identity="a" * 64, ram_bytes=8 * mib, tmpfs_bytes=23 * mib),
             dict(boot_id="b" * 32, device="0:42", cgroup_identity="b" * 64, ram_bytes=4 * mib, tmpfs_bytes=11 * mib),
         ]))
+        from multigpubfs.distributed_launch import _segmented_environment_identity
+        from multigpubfs.host_memory import HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV
+        from multigpubfs.launch import _COLD_HISTORY_RANK_BUDGET
+        from multigpubfs.memory_admission import WorkerPlan
+
+        encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        rank_envs = [
+            WorkerPlan(cold_history=replace(budget, tmpfs_group_manifest=encoded)).apply(
+                {_COLD_HISTORY_RANK_BUDGET: "1"},
+            ) for budget in budgets
+        ]
+        self.assertEqual([int(env[HISTORY_TMPFS_ENV]) for env in rank_envs], [23 * mib, 11 * mib, 23 * mib])
+        self.assertEqual([env[HISTORY_TMPFS_GROUPS_ENV] for env in rank_envs], [encoded] * 3)
+        signatures = [_segmented_environment_identity(env) for env in rank_envs]
+        self.assertEqual(signatures, [signatures[0]] * 3)
+        changed = dict(manifest, group_by_rank=[1, 0, 0])
+        rank_envs[0][HISTORY_TMPFS_GROUPS_ENV] = json.dumps(changed, sort_keys=True, separators=(",", ":"))
+        self.assertNotEqual(_segmented_environment_identity(rank_envs[0]), signatures[1])
         variants = (
             dict(third, tmpfs_device="0:43"),
             dict(third, tmpfs_group="distinct-membership"),

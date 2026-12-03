@@ -1,5 +1,6 @@
 """Select exact traversal candidates with one bounded, comparable pilot."""
 
+from collections import Counter
 from math import isfinite
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -1595,6 +1596,7 @@ def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
         storage, peak, budget = "disk_bytes", "peak_disk_bytes_upper_bound", "disk_budget_bytes"
         fields = ()
     numeric_fields = ("rows", storage, peak, "ram_budget_bytes", budget)
+    group_fields = ("tmpfs_groups_sha256", "tmpfs_group_index", "tmpfs_group_ranks")
     history = []
     for rank in ranks:
         if (not isinstance(rank, dict) or rank.get("banks") != 3
@@ -1630,12 +1632,27 @@ def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
         row = {field: stats[field] for field in (*numeric_fields, *fields)}
         if guarded:
             row.update(tmpfs_swap_guard=guard, tmpfs_swap_guard_verified=verified)
+        if any(field in stats for field in group_fields):
+            digest, index, count = (stats.get(field) for field in group_fields)
+            if (not guarded or not isinstance(digest, str) or len(digest) != 64
+                    or any(value not in "0123456789abcdef" for value in digest)
+                    or type(index) is not int or not 0 <= index < world
+                    or type(count) is not int or not 1 <= count <= world):
+                return None
+            row.update((field, stats[field]) for field in group_fields)
         if "state_archive_disk_budget_bytes" in rank:
             archive_disk = rank["state_archive_disk_budget_bytes"]
             if type(archive_disk) is not int or archive_disk <= 0:
                 return None
             row["state_archive_disk_budget_bytes"] = archive_disk
         history.append(row)
+    grouped = [row for row in history if group_fields[0] in row]
+    if grouped:
+        counts = Counter(row["tmpfs_group_index"] for row in grouped)
+        if (len(grouped) != world or len({row["tmpfs_groups_sha256"] for row in grouped}) != 1
+                or set(counts) != set(range(len(counts)))
+                or any(counts[row["tmpfs_group_index"]] != row["tmpfs_group_ranks"] for row in grouped)):
+            return None
     return history
 
 
@@ -1941,7 +1958,8 @@ def confirms_execution(selection, report):
         pilot = selection.get("selected_cold_history_by_rank")
         if pilot is not None:
             quotas = ("ram_budget_bytes", "disk_budget_bytes", "state_archive_disk_budget_bytes",
-                      "tmpfs_budget_bytes", "tmpfs_page_reserve_bytes", "tmpfs_swap_guard")
+                      "tmpfs_budget_bytes", "tmpfs_page_reserve_bytes", "tmpfs_swap_guard",
+                      "tmpfs_groups_sha256", "tmpfs_group_index", "tmpfs_group_ranks")
             same_quotas = len(history) == len(pilot) and all(
                 all(row.get(key) == reference.get(key) for key in quotas) for row, reference in zip(history, pilot)
             )
