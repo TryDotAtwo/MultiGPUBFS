@@ -885,7 +885,7 @@ class BfsSession:
                         graph, preset, baseline, resolve, capabilities, env, balanced_key="current",
                         automatic=automatic, compact_allowed=automatic and len(devices) > 1,
                         save_all_states=save_all_states, world=len(devices),
-                        dense=candidate, dense_geometry=geometry, host_budget=host_budget,
+                        dense=candidate, dense_geometry=geometry, dense_inventory=inventory, host_budget=host_budget,
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, same_host=True,
                     )
                     phase_limit = deadline or (time.monotonic() + 5)

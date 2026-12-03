@@ -240,6 +240,25 @@ def bitmap_bytes_by_rank(domain, ranks):
     return [8 * max(1, (rows + (rank < tail) + 63) // 64) for rank in range(ranks)]
 
 
+def _dense_rank_budgets(inventory):
+    return [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
+
+
+def weighted_reduces_weak_rank_planes(plan, inventory):
+    """Compare rounded plane sizes using the cuts returned by native graph-plan."""
+    ends = plan.get("weighted_dense_owner_ends")
+    if not isinstance(ends, list) or len(ends) != len(inventory) or len(ends) < 2:
+        return False
+    starts = [0, *ends[:-1]]
+    if any(type(end) is not int for end in ends) or any(end <= start for start, end in zip(starts, ends)):
+        return False
+    budgets = _dense_rank_budgets(inventory)
+    weakest = min(budgets)
+    smallest_even_plane = min(bitmap_bytes_by_rank(ends[-1], len(ends)))
+    return all(8 * ((end - start + 63) // 64) < smallest_even_plane
+               for start, end, budget in zip(starts, ends, budgets) if budget == weakest)
+
+
 def _bitmap_fits(bitmap_bytes, budgets):
     # The seed owner can be moved to physical rank 0, so check the weakest GPU
     # against the largest logical allocation.
@@ -319,7 +338,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     inventory = load_inventory()
     if not inventory:
         return reject("LIVE_INVENTORY_UNAVAILABLE")
-    budgets = [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
+    budgets = _dense_rank_budgets(inventory)
     bitmap = bitmap_bytes_by_rank(domain, len(budgets))
     ambient_domain = domain
     # Keep the ordinary candidate and its A/B geometry when it can pass
@@ -1358,7 +1377,7 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
-                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None,
+                           dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
                            tmpfs_budget=None, same_host=False, rank_nodes=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
@@ -1464,6 +1483,18 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
+        if (automatic and compact_allowed and not save_all_states and "ranked_dense" in arms
+                and dense_inventory and len(dense_inventory) == world
+                and not explicit_frontier_environment(env)):
+            budgets = _dense_rank_budgets(dense_inventory)
+            if min(budgets) < max(budgets):
+                # The usual Dense screen accounts only for planes. Offer the
+                # weighted recipe if unequal budgets may change native cuts.
+                weighted = _weighted_dense_candidate(graph, domain, budgets, capabilities, env)
+                if weighted is not None:
+                    arms[DENSE_WEIGHTED_INTERVAL_ARM] = TraversalArm(
+                        weighted, preset if certified else "balanced", domain,
+                    )
     if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
         budgets = {COLD_HISTORY_ARM: cold_budget}
         if same_host and not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:

@@ -285,8 +285,9 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
                                    geometry_by_arm=None):
-    """Validate each arm's complete GPU allocations before spending a pilot slot."""
+    """Check native launch plans before spending a pilot slot."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
+    from .memory_admission import DENSE_WEIGHTED_INTERVAL_ARM, weighted_reduces_weak_rank_planes
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
 
     admitted, excluded = {}, {}
@@ -308,6 +309,11 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                     elif geometry is not None and not _execution_geometry_matches(plan, geometry, len(inventory)):
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "REQUESTED_GEOMETRY_MISMATCH"}
+                    elif (name == DENSE_WEIGHTED_INTERVAL_ARM and "ranked_dense" in candidates
+                            and not weighted_reduces_weak_rank_planes(plan, inventory)):
+                        admitted[name] = None
+                        excluded[name] = {"status": "ADMISSION_UNVERIFIED",
+                                          "reason": "NO_WEIGHTED_OWNER_PLANE_SAVINGS_ON_WEAKEST_RANKS"}
                     else:
                         admitted[name] = True
             except NativeGraphAdmissionError as error:

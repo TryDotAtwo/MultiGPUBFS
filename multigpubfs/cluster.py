@@ -668,7 +668,7 @@ class Cluster:
                     configs = compile_traversal_arms(
                         graph, preset, baseline, resolve, capabilities, policy_env, balanced_key="balanced_default",
                         automatic=True, compact_allowed=compact_allowed, save_all_states=save_all_states,
-                        world=world, dense=candidate, dense_geometry=geometry,
+                        world=world, dense=candidate, dense_geometry=geometry, dense_inventory=inventory,
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
                         cold_budget=cold_budget, same_host=preflight.get("interval_generation_same_host", False),
                         rank_nodes=rank_nodes,

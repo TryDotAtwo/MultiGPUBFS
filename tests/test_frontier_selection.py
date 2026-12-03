@@ -1225,10 +1225,14 @@ def test_weighted_adjacent_uses_exact_ordinal_actions_even_without_compiled_mixe
                            capabilities, {}, {}, inventory, compact_allowed=True) == (None, None)
 
 
-def test_weighted_dense_admits_a_certified_ordinal_domain_with_nonlocal_actions():
+def test_weighted_dense_admits_a_certified_ordinal_domain_with_nonlocal_actions(monkeypatch, tmp_path):
     from math import factorial
 
-    from multigpubfs.memory_admission import BITMAP_WEIGHTED_ORDINAL_ABI, WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV
+    from multigpubfs import distributed_launch
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_ORDINAL_ABI, DENSE_WEIGHTED_INTERVAL_ARM, WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV,
+        bitmap_bytes_by_rank,
+    )
 
     start = list(range(14))
     swap = start.copy()
@@ -1245,6 +1249,40 @@ def test_weighted_dense_admits_a_certified_ordinal_domain_with_nonlocal_actions(
     assert options["transport"] == "compact" and options["shards"] == 1
     assert env[WEIGHTED_INTERVAL_ENV] == env[WEIGHTED_ORDINAL_ENV] == "1"
     assert env["MGBFS_DENSE_ADJACENT_RANK"] == env["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+
+    domain = geometry[0]
+    plane_floor = 3 * bitmap_bytes_by_rank(domain, 2)[0]
+    near_fit = [{"free_bytes": budget} for budget in (plane_floor + 1024, 2 * plane_floor)]
+    ordinary, geometry = automatic_dense(graph, capabilities, {}, {}, lambda: near_fit, compact_allowed=True)
+    assert ordinary.workers.dense_weighted_interval is None
+    baseline = TraversalMemory("segmented24", "atomic", "DEFAULT", {})
+    arms = compile_traversal_arms(
+        graph, "balanced", baseline, lambda _: baseline, capabilities, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        dense=ordinary, dense_geometry=geometry, dense_inventory=near_fit,
+    )
+    assert arms["ranked_dense"].memory == ordinary
+    weighted = arms[DENSE_WEIGHTED_INTERVAL_ARM].memory
+    assert weighted.workers.dense_weighted_ordinal == "1"
+    prepare = {name: lambda arm=arms[name]: arm.memory.compile_launch({})[1]
+               for name in ("ranked_dense", DENSE_WEIGHTED_INTERVAL_ARM)}
+
+    # One fewer row in this domain leaves the same word count. A full word
+    # of relief on the smallest GPU makes the weighted recipe worth a pilot.
+    for rows_moved, expected in ((1, None), (64, True)):
+        def graph_plan(_native, env, _definition, _directory, rows, shards, *, raise_refusal):
+            assert rows == near_fit and shards == 1 and raise_refusal
+            if env.get(WEIGHTED_INTERVAL_ENV) == "1":
+                return {"weighted_dense_owner_ends": [domain // 2 - rows_moved, domain]}
+            return {}
+
+        monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
+        admitted, excluded = distributed_launch.preflight_execution_candidates(
+            graph, "native", prepare, near_fit, float("inf"), scratch=tmp_path,
+        )
+        assert admitted == {"ranked_dense": True, DENSE_WEIGHTED_INTERVAL_ARM: expected}
+        assert (DENSE_WEIGHTED_INTERVAL_ARM in excluded) == (expected is None)
+
     capabilities[BITMAP_WEIGHTED_ORDINAL_ABI] = False
     assert automatic_dense(graph, capabilities, {}, {}, inventory, compact_allowed=True) == (None, None)
 
