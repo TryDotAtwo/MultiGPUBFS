@@ -2627,7 +2627,7 @@ impl SegmentedDistributedBfs {
                     || dense::adaptive_owner_swap()
                     || !dense::owner_swap_depths().is_empty()
                     || packet::generation_transfer_cap() != 0
-                    || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1")
+                    || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() != Ok("1")
                     || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
                     || !matches!(
                         std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref(),
