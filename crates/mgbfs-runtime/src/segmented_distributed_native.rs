@@ -3614,12 +3614,17 @@ impl SegmentedDistributedBfs {
                     .map_err(str::to_owned)?
                     .max(8);
                 let bank_bytes = usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?;
+                let archive_layout = (save_all_states && dense_fns.is_some() && owner_len > 0)
+                    .then(|| dense::DenseArchiveLayout::new(p.elements, owner_len))
+                    .transpose()?;
+                let archive_bytes = archive_layout.as_ref().map_or(0, |layout| layout.bytes);
                 let (free, _) = segment_sizing_memory_info()?;
                 let available = u128::from(
                     (free as u64)
                         .saturating_sub(reserve)
                         .saturating_sub(min_layout.device_bytes)
-                        .saturating_sub(lane_bytes),
+                        .saturating_sub(lane_bytes)
+                        .saturating_sub(archive_bytes as u64),
                 );
                 let active_index = dense::active_index_requested();
                 let dense_workspace = dense_fns
@@ -3649,7 +3654,13 @@ impl SegmentedDistributedBfs {
                         bank_bytes
                     };
                     Some(DenseBitmap::new(
-                        fns, bank_bytes, workspace, color_fns, d, stream,
+                        fns,
+                        bank_bytes,
+                        workspace,
+                        color_fns,
+                        archive_layout,
+                        d,
+                        stream,
                     )?)
                 } else {
                     None
@@ -8286,9 +8297,6 @@ impl SegmentedDistributedBfs {
         &self,
         emit: &mut dyn FnMut(&[Vec<i64>]) -> Result<()>,
     ) -> Result<()> {
-        let chunk_rows = (crate::state_archive::CHUNK_BYTES
-            / (self.plan.elements as usize * size_of::<i64>()))
-        .max(1) as u32;
         if let Some(bitmap) = &self.bitmap {
             if let Some(dense) = &bitmap.dense {
                 if let Some(range) = self.current.first() {
@@ -8296,8 +8304,6 @@ impl SegmentedDistributedBfs {
                         bitmap,
                         self.plan.world,
                         *range,
-                        chunk_rows,
-                        self.base.device,
                         self.base.stream.ptr,
                         emit,
                     );
@@ -8305,6 +8311,9 @@ impl SegmentedDistributedBfs {
                 return Ok(());
             }
         }
+        let chunk_rows = (crate::state_archive::CHUNK_BYTES
+            / (self.plan.elements as usize * size_of::<i64>()))
+        .max(1) as u32;
         for range in &self.current {
             let mut cursor = *range;
             while cursor.begin < cursor.end {

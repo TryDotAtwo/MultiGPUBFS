@@ -702,6 +702,39 @@ impl DenseActive {
     }
 }
 
+pub(super) struct DenseArchiveLayout {
+    rows: u32,
+    pub(super) bytes: usize,
+}
+
+impl DenseArchiveLayout {
+    pub(super) fn new(elements: u32, owner_len: u64) -> Result<Self> {
+        let row_bytes = (elements as usize)
+            .checked_mul(size_of::<i64>())
+            .filter(|&bytes| bytes != 0)
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        let chunk_rows = (crate::state_archive::CHUNK_BYTES / row_bytes).max(1);
+        let rows = u32::try_from(owner_len.min(chunk_rows as u64))
+            .map_err(|_| "DENSE_BITMAP_SAMPLE_SIZE")?;
+        let bytes = (rows as usize)
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.checked_add(size_of::<u32>()))
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        Ok(Self { rows, bytes })
+    }
+}
+
+struct DenseArchiveScratch {
+    arena: RawBuffer,
+    rows: u32,
+}
+
+struct DenseSampleOutput {
+    rows: *mut c_void,
+    bytes: usize,
+    status: *mut u32,
+}
+
 pub(super) struct DenseBitmap {
     fns: DenseFns,
     prefix_fns: DensePrefixFns,
@@ -712,6 +745,7 @@ pub(super) struct DenseBitmap {
     prefix: RawBuffer,
     scan_scratch: RawBuffer,
     parents: Option<RawBuffer>,
+    archive_scratch: Option<DenseArchiveScratch>,
     active: Option<DenseActive>,
     index: Cell<Option<(u32, u32)>>,
     sparse_layers_indexed: Cell<u64>,
@@ -726,25 +760,34 @@ impl DenseBitmap {
         bank_bytes: usize,
         workspace: DenseWorkspace,
         colors: Option<DenseColorFns>,
+        archive_layout: Option<DenseArchiveLayout>,
         device: i32,
         stream: *mut c_void,
     ) -> Result<Self> {
-        if let Some(result) = Self::try_new(fns, bank_bytes, workspace, colors, device, stream)? {
-            return Ok(result);
-        }
-        if workspace.active.is_some() {
-            if let Some(result) = Self::try_new(
+        // Hold the export tile before allocating any frontier buffers or starting BFS.
+        // The same allocation serves every committed layer on this rank.
+        let archive_scratch = if let Some(layout) = archive_layout {
+            Some(DenseArchiveScratch {
+                arena: RawBuffer::try_new(layout.bytes, device)?.ok_or("DENSE_BITMAP_NO_VRAM")?,
+                rows: layout.rows,
+            })
+        } else {
+            None
+        };
+        let mut dense = Self::try_new(fns, bank_bytes, workspace, colors, device, stream)?;
+        if dense.is_none() && workspace.active.is_some() {
+            dense = Self::try_new(
                 fns,
                 bank_bytes,
                 workspace.sequential(),
                 None,
                 device,
                 stream,
-            )? {
-                return Ok(result);
-            }
+            )?;
         }
-        Err("DENSE_BITMAP_NO_VRAM".into())
+        let mut dense = dense.ok_or("DENSE_BITMAP_NO_VRAM")?;
+        dense.archive_scratch = archive_scratch;
+        Ok(dense)
     }
 
     fn try_new(
@@ -799,6 +842,7 @@ impl DenseBitmap {
             prefix,
             scan_scratch,
             parents: None,
+            archive_scratch: None,
             active,
             index: Cell::new(None),
             sparse_layers_indexed: Cell::new(0),
@@ -1389,7 +1433,18 @@ impl DenseBitmap {
         let output = Buffer::new(bytes, device)?;
         let error = Buffer::new(4, device)?;
         self.index(*range, bitmap.owner_len, false, stream)?;
-        self.sample_indexed(bitmap, world, *range, count, &output, &error, stream)
+        self.sample_indexed(
+            bitmap,
+            world,
+            *range,
+            count,
+            &DenseSampleOutput {
+                rows: output.ptr,
+                bytes: output.bytes,
+                status: error.ptr.cast(),
+            },
+            stream,
+        )
     }
 
     fn sample_indexed(
@@ -1398,18 +1453,21 @@ impl DenseBitmap {
         world: u32,
         range: Range,
         count: u32,
-        output: &Buffer,
-        error: &Buffer,
+        output: &DenseSampleOutput,
         stream: *mut c_void,
     ) -> Result<Vec<Vec<i64>>> {
         let width = bitmap.domain.elements as usize;
-        let words = count as usize * width;
-        let bytes = words * size_of::<i64>();
+        let words = (count as usize)
+            .checked_mul(width)
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        let bytes = words
+            .checked_mul(size_of::<i64>())
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
         if bytes > output.bytes {
             return Err("DENSE_BITMAP_SAMPLE_SIZE".into());
         }
         crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-            cudaMemsetAsync(error.ptr, 0, 4, stream)
+            cudaMemsetAsync(output.status.cast(), 0, 4, stream)
         })?;
         self.materialize(
             bitmap,
@@ -1418,8 +1476,8 @@ impl DenseBitmap {
             range.begin,
             count,
             8,
-            output.ptr,
-            error.ptr.cast(),
+            output.rows,
+            output.status,
             stream,
         )?;
         crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
@@ -1427,14 +1485,14 @@ impl DenseBitmap {
         })?;
         let mut status = 0u32;
         crate::generic_native::checked!(cudaMemcpy, unsafe {
-            cudaMemcpy((&mut status as *mut u32).cast(), error.ptr, 4, 2)
+            cudaMemcpy((&mut status as *mut u32).cast(), output.status.cast(), 4, 2)
         })?;
         if status != 0 {
             return Err(format!("DENSE_BITMAP_SAMPLE_STATUS_{status}"));
         }
         let mut values = vec![0i64; words];
         crate::generic_native::checked!(cudaMemcpy, unsafe {
-            cudaMemcpy(values.as_mut_ptr().cast(), output.ptr, bytes, 2)
+            cudaMemcpy(values.as_mut_ptr().cast(), output.rows, bytes, 2)
         })?;
         Ok((0..count as usize)
             .map(|row| {
@@ -1450,26 +1508,27 @@ impl DenseBitmap {
         bitmap: &BitmapState,
         world: u32,
         range: Range,
-        chunk_rows: u32,
-        device: i32,
         stream: *mut c_void,
         emit: &mut dyn FnMut(&[Vec<i64>]) -> Result<()>,
     ) -> Result<()> {
-        let chunk_rows = u64::from(chunk_rows).min(range.end - range.begin);
-        if chunk_rows == 0 {
+        if range.begin == range.end {
             return Ok(());
         }
-        let output = Buffer::new(
-            chunk_rows as usize * bitmap.domain.elements as usize * size_of::<i64>(),
-            device,
-        )?;
-        let error = Buffer::new(4, device)?;
+        let scratch = self
+            .archive_scratch
+            .as_ref()
+            .ok_or("DENSE_BITMAP_ARCHIVE_SCRATCH")?;
+        let output_bytes = scratch.arena.bytes - size_of::<u32>();
+        let output = DenseSampleOutput {
+            rows: scratch.arena.ptr,
+            bytes: output_bytes,
+            status: scratch.arena.at(output_bytes),
+        };
         self.index(range, bitmap.owner_len, false, stream)?;
         let mut cursor = range;
         while cursor.begin < cursor.end {
-            let count = (cursor.end - cursor.begin).min(chunk_rows) as u32;
-            let states =
-                self.sample_indexed(bitmap, world, cursor, count, &output, &error, stream)?;
+            let count = (cursor.end - cursor.begin).min(u64::from(scratch.rows)) as u32;
+            let states = self.sample_indexed(bitmap, world, cursor, count, &output, stream)?;
             emit(&states)?;
             cursor.begin += u64::from(count);
         }
