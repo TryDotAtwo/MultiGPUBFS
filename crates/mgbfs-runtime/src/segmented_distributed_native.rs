@@ -1965,6 +1965,7 @@ pub struct SegmentedDistributedBfs {
     owner_weights_pinned: Option<bool>,
     initial_hash_extent_rows: Option<u64>,
     packet: Option<PacketRuntime>,
+    packet_pipeline_timing: Option<packet::PipelineTiming>,
     global_sync: std::cell::Cell<SyncCounts>,
     last_layer_sync: SyncCounts,
     remote_payload_transfers: u64,
@@ -4710,6 +4711,7 @@ impl SegmentedDistributedBfs {
             ownership,
             window: window_state,
             packet,
+            packet_pipeline_timing: None,
             global_sync: Default::default(),
             last_layer_sync: Default::default(),
             remote_payload_transfers: 0,
@@ -6413,6 +6415,13 @@ impl SegmentedDistributedBfs {
                             }
                             _ => None,
                         };
+                        let packet_timing = self
+                            .packet_pipeline_timing
+                            .as_ref()
+                            .filter(|_| packet_config.is_some());
+                        if let Some(diagnostics) = packet_timing {
+                            diagnostics.begin_owner(i, st);
+                        }
                         let status = unsafe {
                             if let Some((bits, owner)) = byte_wire {
                                 owner(
@@ -6866,6 +6875,9 @@ impl SegmentedDistributedBfs {
                             }
                         };
                         crate::generic_native::checked!(mgbfs_segmented_accept_routes, status)?;
+                        if let Some(diagnostics) = packet_timing {
+                            diagnostics.end_owner(i, st);
+                        }
                         if timed {
                             lane.timing
                                 .as_ref()
@@ -7038,6 +7050,15 @@ impl SegmentedDistributedBfs {
                     let lane = &self.lanes[i];
                     let active = &self.segments[v.shard][v.pass];
                     let mut values = [0u32; 6];
+                    // The regular lane drain above already covers the timing
+                    // events, including the last kernel of a replay pass.
+                    if let Some(diagnostics) = self
+                        .packet_pipeline_timing
+                        .as_ref()
+                        .filter(|_| packet_config.is_some())
+                    {
+                        diagnostics.collect_owner(i, v.round != 0);
+                    }
                     if timed {
                         let t = lane
                             .timing
@@ -7727,6 +7748,12 @@ impl SegmentedDistributedBfs {
             0
         };
         let tracing = std::env::var("MGBFS_SEGMENT_TEST_TIMING").as_deref() == Ok("1");
+        if self.packet.is_some() {
+            let depth = self.depth.saturating_add(1);
+            self.reset_packet_pipeline_timing(
+                tracing && (self.layer_stats_low..=self.layer_stats_high).contains(&depth),
+            );
+        }
         let mut tick = std::time::Instant::now();
         let mut phases = [0u128; 7];
         macro_rules! record {
@@ -7863,6 +7890,7 @@ impl SegmentedDistributedBfs {
             let mut generation_rate = 0u32;
             let mut generation_sample_parents = 0u64;
             let mut generation_transfer_ns = 0u64;
+            let mut packet_pipeline_timing = None;
             let mut rank_prefilter_layer = None;
             let mut dense_pull = None;
             let layer_had_work = if self.packet.is_some() {
@@ -7897,6 +7925,7 @@ impl SegmentedDistributedBfs {
                 packet_candidates = Some(layer.candidates);
                 rank_prefilter_layer = Some(layer.rank_prefilter);
                 generation_transfer_ns = layer.generation_transfer_ns;
+                packet_pipeline_timing = layer.pipeline_timing;
                 generation_sample_parents = layer.route_sample_parents;
                 if generation_sample_parents != 0 && layer.route_ns != 0 {
                     generation_rate = layer
@@ -8330,6 +8359,17 @@ impl SegmentedDistributedBfs {
                 eprintln!(
                     "SEGMENT_TIMING rank={} depth={} us={phases:?}",
                     self.rank, self.depth
+                );
+            }
+            if let Some(timing) = packet_pipeline_timing {
+                eprintln!(
+                    "SEGMENT_PACKET_TIMING {}",
+                    serde_json::json!({
+                        "rank": self.rank,
+                        "source_depth": self.depth,
+                        "world": p.world,
+                        "timing": timing,
+                    })
                 );
             }
             let sync_after_layer = self.global_sync.get();

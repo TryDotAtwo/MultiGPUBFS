@@ -27,8 +27,10 @@ use std::{
 mod owner_banks;
 mod raw;
 mod receive;
+mod timing;
 pub(crate) use raw::{RawPacketTransport, RawShardRun};
 use receive::{ReceiveCarousel, ReceiveSlot};
+pub(super) use timing::{PipelineTiming, PipelineWait};
 
 const PACKET_ROUTE_STATUS_WORDS: usize = 2;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(120);
@@ -2376,6 +2378,7 @@ pub(super) struct PacketRuntime {
     wide_sender_filter_removed: u64,
     wide_sender_committed: Option<Vec<[u64; 4]>>,
     auto_prefilter: Option<AutoSenderPrefilter>,
+    wire_timing: Option<timing::WireTiming>,
     source_scratch: PacketSourceScratch,
     route_metadata: Option<PinnedStatus>,
     route_prefetch: Option<RoutePrefetch>,
@@ -2565,6 +2568,7 @@ impl PacketRuntime {
             header: Vec::with_capacity(packet.header),
             incoming_runs: Vec::with_capacity(descriptors as usize),
             incoming_owner: Vec::with_capacity(descriptors as usize),
+            wire_timing: None,
             source_scratch: Default::default(),
             sent_packets: 0,
             sent_rows: 0,
@@ -3000,6 +3004,9 @@ impl PacketRuntime {
     }
 
     fn finish_rank_link_sample(&mut self, packet: Packet) {
+        if let Some(diagnostics) = &self.wire_timing {
+            diagnostics.collect(true);
+        }
         if let Some(sampler) = self
             .auto_prefilter
             .as_mut()
@@ -3056,6 +3063,7 @@ pub(super) struct PacketLayerStats {
     pub(super) route_ns: u64,
     pub(super) route_sample_parents: u64,
     pub(super) generation_transfer_ns: u64,
+    pub(super) pipeline_timing: Option<serde_json::Value>,
     generation_route: GenerationRouteSample,
     pub(super) rank_prefilter: RankPrefilterLayerStats,
 }
@@ -3155,6 +3163,36 @@ extern "C" fn packet_cancel(context: *mut c_void) -> i32 {
 }
 
 impl SegmentedDistributedBfs {
+    pub(super) fn reset_packet_pipeline_timing(&mut self, enabled: bool) {
+        let device = self.send[0].states.device;
+        if let Some(transport) = &mut self.packet {
+            if enabled && !transport.config.is_local_rank() {
+                transport
+                    .wire_timing
+                    .get_or_insert_with(|| timing::WireTiming::new(device))
+                    .reset();
+            } else {
+                transport.wire_timing = None;
+            }
+        }
+        if enabled {
+            let lanes = self.lanes.len();
+            self.packet_pipeline_timing
+                .get_or_insert_with(|| PipelineTiming::new(device, lanes))
+                .reset();
+        } else {
+            self.packet_pipeline_timing = None;
+        }
+    }
+
+    fn observe_packet_wait<T>(&self, scope: PipelineWait, operation: impl FnOnce() -> T) -> T {
+        if let Some(timing) = &self.packet_pipeline_timing {
+            timing.wait(scope, operation)
+        } else {
+            operation()
+        }
+    }
+
     pub(super) fn product_packet_rank_bytes(&self, mixed: bool) -> Option<u32> {
         let config = self.packet.as_ref()?.config;
         if config.product_rank_route.is_some() && config.mixed_rank_action == mixed {
@@ -3515,6 +3553,9 @@ impl SegmentedDistributedBfs {
         if let Some(ring) = &transport.carousel {
             ring.source_read[slot].wait_on(&self.route_stream)?;
         }
+        if let Some(diagnostics) = &self.packet_pipeline_timing {
+            diagnostics.begin_route(slot, stream);
+        }
         if let Some(timing) = timing {
             timing.begin.record(&self.route_stream)?;
         }
@@ -3727,6 +3768,9 @@ impl SegmentedDistributedBfs {
             }
             if let Some(timing) = timing {
                 timing.end.record(&self.route_stream)?;
+            }
+            if let Some(diagnostics) = &self.packet_pipeline_timing {
+                diagnostics.end_route(slot, stream);
             }
             return Ok(());
         }
@@ -3942,6 +3986,9 @@ impl SegmentedDistributedBfs {
         if let Some(timing) = timing {
             timing.end.record(&self.route_stream)?;
         }
+        if let Some(diagnostics) = &self.packet_pipeline_timing {
+            diagnostics.end_route(slot, stream);
+        }
         Ok(())
     }
 
@@ -4031,8 +4078,10 @@ impl SegmentedDistributedBfs {
         wait_packet_stream(transport.client()?, stream, stop)?;
         if source {
             transport.finish_rank_link_sample(packet);
-        }
-        if !source {
+        } else {
+            if let Some(diagnostics) = &transport.wire_timing {
+                diagnostics.collect(false);
+            }
             transport.read_incoming(ctx, packet, 0, stats)?;
             self.packet_owner(
                 &transport.incoming_owner,
@@ -4122,7 +4171,9 @@ impl SegmentedDistributedBfs {
         {
             check_packet_stop(stop)?;
             if !self.service_source_grant(transport, future, stats, stop)? {
-                std::thread::sleep(Duration::from_micros(50));
+                self.observe_packet_wait(PipelineWait::TxCapacity, || {
+                    std::thread::sleep(Duration::from_micros(50))
+                });
             }
         }
         Ok(())
@@ -4139,8 +4190,10 @@ impl SegmentedDistributedBfs {
     ) -> PacketResult<()> {
         let stream = self.route_stream.ptr;
         if !progress_during_route {
-            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-                cudaStreamSynchronize(stream)
+            self.observe_packet_wait(PipelineWait::SourceReady, || {
+                crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                    cudaStreamSynchronize(stream)
+                })
             })?;
             return Ok(());
         }
@@ -4164,11 +4217,13 @@ impl SegmentedDistributedBfs {
                 return Err("SEGMENT_PACKET_ROUTE_TIMEOUT".into());
             }
             if !self.service_source_grant(transport, future, stats, stop)? {
-                if elapsed < std::time::Duration::from_micros(100) {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
-                }
+                self.observe_packet_wait(PipelineWait::SourceReady, || {
+                    if elapsed < std::time::Duration::from_micros(100) {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                });
             }
         }
         // Even short kernels give an incoming grant a chance to progress.
@@ -4429,6 +4484,10 @@ impl SegmentedDistributedBfs {
                     stop,
                     progress_during_route,
                 )?;
+                // Metadata readiness follows the timed route on this same slot.
+                if let Some(diagnostics) = &self.packet_pipeline_timing {
+                    diagnostics.collect_route(slot);
+                }
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
@@ -4679,9 +4738,13 @@ impl SegmentedDistributedBfs {
                             if remaining.is_zero() {
                                 return Err("SEGMENT_PACKET_WAIT_TIMEOUT".into());
                             }
-                            let Some(frame) = transport
-                                .client()?
-                                .next(Some(remaining.min(std::time::Duration::from_millis(10))))
+                            let client = transport.client()?;
+                            let Some(frame) =
+                                self.observe_packet_wait(PipelineWait::TxCapacity, || {
+                                    client.next(Some(
+                                        remaining.min(std::time::Duration::from_millis(10)),
+                                    ))
+                                })
                             else {
                                 continue;
                             };
@@ -4750,7 +4813,8 @@ impl SegmentedDistributedBfs {
             return self.finish_receive_carousel(transport, future, stats, stop);
         }
         loop {
-            match transport.client()?.next_after_seal() {
+            let client = transport.client()?;
+            match self.observe_packet_wait(PipelineWait::Sealed, || client.next_after_seal()) {
                 PacketFrame::Grant(packet) => {
                     self.transfer_packet(transport, packet, None, &[], future, &mut stats, &|| 0)?
                 }
@@ -4772,6 +4836,14 @@ impl SegmentedDistributedBfs {
         stats: bool,
         stop: &impl Fn() -> u32,
     ) -> Result<std::result::Result<PacketLayerStats, u32>> {
+        let timing_started = self.packet_pipeline_timing.as_ref().map(|_| Instant::now());
+        let wire_overlap_before = timing_started.and_then(|_| {
+            self.packet
+                .as_ref()?
+                .receive
+                .as_ref()
+                .map(|ring| ring.overlap_wire)
+        });
         let mut staging = self.generation_staging.take();
         let mut link_timing = None;
         let transfer = self.prepare_generation_transfer(work, staging.as_mut(), &mut link_timing);
@@ -4797,6 +4869,21 @@ impl SegmentedDistributedBfs {
                 incoming,
                 stop,
             )?;
+            if let (Some(diagnostics), Some(started)) =
+                (&self.packet_pipeline_timing, timing_started)
+            {
+                let overlap = wire_overlap_before.and_then(|before| {
+                    transport
+                        .receive
+                        .as_ref()
+                        .map(|ring| ring.overlap_wire.saturating_sub(before))
+                });
+                layer.pipeline_timing = Some(diagnostics.receipt(
+                    timing::elapsed_ns(started),
+                    transport.wire_timing.as_ref(),
+                    overlap,
+                ));
+            }
             // The donor has completed the parent send before Seal.
             // Profiling is best effort after Commit, so it cannot reject this layer.
             if let Some(timing) = link_timing.as_ref() {

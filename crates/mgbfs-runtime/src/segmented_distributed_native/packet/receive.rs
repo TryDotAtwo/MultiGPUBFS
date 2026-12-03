@@ -162,6 +162,9 @@ impl PacketRuntime {
         if source {
             self.start_rank_link_sample(packet, layout.total as u64);
         }
+        if let Some(diagnostics) = &self.wire_timing {
+            diagnostics.begin(source, stream);
+        }
         let wire = self.config.wire.ok_or("SEGMENT_PACKET_WIRE")?;
         crate::native_fault::begin("mgbfs_nccl_segment_packet_v1", file!(), line!());
         let status = unsafe {
@@ -198,6 +201,9 @@ impl PacketRuntime {
             return Err(PacketError::Terminal(terminal));
         }
         crate::native_fault::finish(status)?;
+        if let Some(diagnostics) = &self.wire_timing {
+            diagnostics.end(source, stream);
+        }
         if source {
             self.end_rank_link_sample(packet);
         }
@@ -367,6 +373,9 @@ impl PacketRuntime {
         let mut progress = false;
         if let Some(index) = self.receive.as_ref().and_then(|ring| ring.wire_slot) {
             if self.rx[index].events()?.0.is_ready()? {
+                if let Some(diagnostics) = &self.wire_timing {
+                    diagnostics.collect(false);
+                }
                 let packet = self.rx[index].packet.ok_or("SEGMENT_PACKET_RX_STATE")?;
                 self.client()?.send(PacketFrame::Received(packet))?;
                 let ring = self.receive.as_mut().ok_or("SEGMENT_PACKET_RX_MISSING")?;
@@ -742,7 +751,9 @@ impl SegmentedDistributedBfs {
             if !self.service_receive_carousel(transport, future, &mut stats, stop, true)? {
                 // Healthy peers may still be expanding a large layer. The
                 // hub times outstanding credits and detects lost connections.
-                std::thread::sleep(Duration::from_micros(50));
+                self.observe_packet_wait(PipelineWait::Sealed, || {
+                    std::thread::sleep(Duration::from_micros(50))
+                });
             }
             if transport.take_commit()? {
                 self.note_sync(|counts| counts.packet_hub_layer_commits += 1);
