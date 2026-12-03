@@ -1021,6 +1021,8 @@ struct Launch {
     #[serde(default)]
     owner_cuts: Option<Vec<u64>>,
     #[serde(default)]
+    segmented_owner_weights: Option<Vec<u64>>,
+    #[serde(default)]
     profile_max_layers: Option<u32>,
     #[serde(default)]
     packet_job_token: Option<String>,
@@ -1227,6 +1229,27 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err("GRAPH_TRANSPORT_GEOMETRY".into());
             }
         }
+        if let Some(weights) = &launch.segmented_owner_weights {
+            if !segmented
+                || launch.plan.history_algorithm != "HASH"
+                || packet_job_token.is_none()
+                || launch.path_targets.is_some()
+                || launch.path_bidirectional
+                || launch.path_window.is_some()
+                || launch.save_all_states
+                || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
+            {
+                return Err("SEGMENTED_OWNER_PIN_SCOPE".into());
+            }
+            if weights.len() != plans.len() || weights.contains(&0) {
+                return Err("SEGMENTED_OWNER_PIN_WEIGHTS".into());
+            }
+            let expected =
+                crate::segmented_history::weighted_owner_cuts(weights).map_err(str::to_owned)?;
+            if launch.owner_cuts.as_deref() != Some(expected.as_slice()) {
+                return Err("SEGMENTED_OWNER_PIN_CUTS".into());
+            }
+        }
         if segmented_path {
             for plan in &plans {
                 validate_segmented_nearest_plan(&g, plan)?;
@@ -1317,6 +1340,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(agreement) = &ready {
         let descriptor=validated.as_ref().ok().map(|(_,plans,seconds,packet_job_token,target_digest,terminal_depth,_)| {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
+   if let Some(weights) = &launch.segmented_owner_weights {
+    descriptor["segmented_owner_weights"] = serde_json::json!(weights);
+   }
    if let Some(depth) = terminal_depth {
     descriptor["terminal_evidence_depth"] = serde_json::json!(depth);
    }
@@ -1861,6 +1887,7 @@ fn run_segmented(
             ready,
             nearest,
             launch.save_all_states,
+            launch.segmented_owner_weights.as_deref(),
         )?;
         (bfs, None)
     };

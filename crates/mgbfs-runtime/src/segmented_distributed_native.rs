@@ -1953,6 +1953,8 @@ pub struct SegmentedDistributedBfs {
     prefetched_chunks: u64,
     overlap_samples: u32,
     admitted_owner_cuts: Option<Vec<u64>>,
+    admitted_owner_weight_rows: Option<u64>,
+    owner_weights_pinned: Option<bool>,
     initial_hash_extent_rows: Option<u64>,
     packet: Option<PacketRuntime>,
     global_sync: std::cell::Cell<SyncCounts>,
@@ -2042,37 +2044,7 @@ impl SegmentedDistributedBfs {
         ready: &crate::segmented_host_ready::HostAgreement,
         path: bool,
         save_all_states: bool,
-    ) -> Result<Self> {
-        Self::new_with_roots(
-            g,
-            device,
-            rank,
-            p,
-            id,
-            packet_job_token,
-            seed,
-            bits,
-            cuts,
-            ready,
-            path,
-            save_all_states,
-            RootSpec::Single,
-        )
-    }
-    fn new_with_roots(
-        g: &GraphDefinitionV2,
-        device: u32,
-        rank: u32,
-        p: Plan,
-        id: &[u8; 128],
-        packet_job_token: Option<PacketJobToken>,
-        seed: u64,
-        bits: u32,
-        cuts: Option<&[u64]>,
-        ready: &crate::segmented_host_ready::HostAgreement,
-        path: bool,
-        save_all_states: bool,
-        roots: RootSpec<'_>,
+        owner_weights: Option<&[u64]>,
     ) -> Result<Self> {
         let purpose = if path {
             ArenaPurpose::Nearest
@@ -2092,9 +2064,10 @@ impl SegmentedDistributedBfs {
             ready,
             purpose,
             save_all_states,
-            roots,
+            RootSpec::Single,
             false,
             None,
+            owner_weights,
         )
     }
     pub(crate) fn new_paired(
@@ -2168,6 +2141,7 @@ impl SegmentedDistributedBfs {
             RootSpec::Single,
             true,
             None,
+            None,
         )?;
         let cuts = forward.admitted_owner_cuts.as_deref().unwrap_or(cuts);
         let reverse = Self::new_arena(
@@ -2186,6 +2160,7 @@ impl SegmentedDistributedBfs {
             RootSpec::Targets(targets),
             true,
             Some(&forward),
+            None,
         )?;
         Ok((forward, reverse))
     }
@@ -2205,6 +2180,7 @@ impl SegmentedDistributedBfs {
         roots: RootSpec<'_>,
         paired: bool,
         primary: Option<&Self>,
+        owner_weights: Option<&[u64]>,
     ) -> Result<Self> {
         let path = purpose == ArenaPurpose::Nearest;
         let window = purpose == ArenaPurpose::Window;
@@ -2216,6 +2192,7 @@ impl SegmentedDistributedBfs {
         } else {
             None
         };
+        let pinned_owner_cuts = cuts.filter(|_| owner_weights.is_some());
         let config: Result<_> = (|| {
             p.validate(g.generator_count() as u32)?;
             g.validate()?;
@@ -4292,19 +4269,25 @@ impl SegmentedDistributedBfs {
         } else {
             None
         };
-        let admitted_owner_cuts = if primary.is_none()
-            && std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref() == Ok("1")
-            && !bitmap_mode
+        let owner_weight_rows = (remaining_bytes / layout.device_bytes)
+            .saturating_mul(layout.rows_per_bank)
+            .min(capacity_limit.unwrap_or(u64::MAX));
+        let (admitted_owner_cuts, owner_weights_pinned) = if owner_weights.is_some()
+            || (primary.is_none()
+                && std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref() == Ok("1")
+                && !bitmap_mode)
         {
             let copied: Result<_> = (|| {
-                let rows = (remaining_bytes / layout.device_bytes)
-                    .saturating_mul(layout.rows_per_bank)
-                    .min(capacity_limit.unwrap_or(u64::MAX));
-                if rows == 0 || cuts.is_none() {
+                if owner_weight_rows == 0 || cuts.is_none() {
                     return Err("SEGMENTED_OWNER_ADMISSION_ROWS".into());
                 }
                 crate::generic_native::checked!(cudaMemcpy, unsafe {
-                    cudaMemcpy(control.at::<c_void>(32), (&rows as *const u64).cast(), 8, 1)
+                    cudaMemcpy(
+                        control.at::<c_void>(32),
+                        (&owner_weight_rows as *const u64).cast(),
+                        8,
+                        1,
+                    )
                 })?;
                 Ok(())
             })();
@@ -4327,27 +4310,45 @@ impl SegmentedDistributedBfs {
                 crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                     cudaStreamSynchronize(stream)
                 })?;
-                let selected = crate::segmented_history::weighted_owner_cuts(&weights)
-                    .map_err(str::to_owned)?;
-                cuts.as_ref()
-                    .ok_or("SEGMENTED_OWNER_CUTS")?
-                    .upload(&selected)?;
+                // The launch agreed the requested weights and uploaded their
+                // cuts. Keep them only if every rank can still afford its weight.
+                let pinned = owner_weights.map(|requested| {
+                    requested
+                        .iter()
+                        .zip(&weights)
+                        .all(|(requested, available)| requested <= available)
+                });
+                let selected = if pinned == Some(true) {
+                    pinned_owner_cuts
+                        .ok_or("SEGMENTED_OWNER_PIN_CUTS")?
+                        .to_vec()
+                } else {
+                    let selected = crate::segmented_history::weighted_owner_cuts(&weights)
+                        .map_err(str::to_owned)?;
+                    cuts.as_ref()
+                        .ok_or("SEGMENTED_OWNER_CUTS")?
+                        .upload(&selected)?;
+                    selected
+                };
                 let owner = selected
                     .windows(2)
                     .position(|bounds| bounds[0] <= h >> 32 && h >> 32 < bounds[1])
                     .ok_or("SEGMENTED_ROOT_OWNER")?;
-                Ok((selected, owner_map[owner]))
+                Ok((selected, owner_map[owner], pinned))
             })();
             let descriptor = ownership
                 .as_ref()
                 .ok()
-                .map(|(selected, _)| serde_json::json!(selected));
+                .map(|(selected, _, pinned)| match pinned {
+                    Some(pinned) => serde_json::json!({"cuts":selected,"pinned":pinned}),
+                    None => serde_json::json!(selected),
+                });
             ready.agree("owner-weights", &ownership, descriptor.as_ref())?;
-            let (selected, owner) = ownership?;
+            let (selected, owner, pinned) = ownership?;
             root = owner;
-            Some(selected)
+            (Some(selected), pinned)
         } else {
-            None
+            (None, None)
         };
         let ownership = route_provenance.then(|| {
             PathOwnership::new(
@@ -4397,6 +4398,12 @@ impl SegmentedDistributedBfs {
             hash_reclaimed_segments: 0,
             hash_reclaimed_device_bytes: 0,
             admitted_owner_cuts,
+            admitted_owner_weight_rows: (!route_provenance
+                && !bitmap_mode
+                && p.world > 1
+                && p.compact_transport)
+                .then_some(owner_weight_rows),
+            owner_weights_pinned,
             initial_hash_extent_rows,
             strategy,
             compact_positions,
@@ -5090,6 +5097,15 @@ impl SegmentedDistributedBfs {
         }
         if let Some(cuts) = &self.admitted_owner_cuts {
             out["admitted_owner_cuts"] = serde_json::json!(cuts);
+        }
+        if let Some(rows) = self.admitted_owner_weight_rows {
+            out["admitted_owner_weight_rows"] = rows.into();
+        }
+        if let Some(pinned) = self.owner_weights_pinned {
+            out["owner_weights_pinned"] = pinned.into();
+            if !pinned {
+                out["owner_pin_rejection"] = "SEGMENTED_OWNER_PIN_CAPACITY".into();
+            }
         }
         let window_bytes = self.packet.as_ref().map_or(0, PacketRuntime::window_bytes);
         let queue_bytes = self

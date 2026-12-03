@@ -153,6 +153,7 @@ impl SegmentedDistributedBfs {
                 RootSpec::Single,
                 false,
                 None,
+                None,
             )?;
             Ok((bfs, None))
         }
