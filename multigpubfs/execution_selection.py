@@ -1757,6 +1757,8 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
             if type(routed) is not int or not 0 <= before - reduction <= routed:
                 return None
             total = routed + reduction
+            if total >= (1 << 64) - 1:
+                return None  # Native counters may have saturated.
             generated.append(total)
             rows = packet.get("wide_sender_committed_generated_rows")
             if rows is not None:

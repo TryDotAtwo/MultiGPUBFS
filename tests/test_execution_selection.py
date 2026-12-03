@@ -591,7 +591,7 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 @pytest.mark.parametrize("case", [
     "matched", "pinned", "pin-failed", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints",
     "timed-late-policy", "slower", "boundary-matched", "boundary-mismatched-route", "boundary-different-generated",
-    "boundary-timed", "boundary-timed-different-generated", "boundary-timed-legacy",
+    "boundary-timed", "boundary-timed-different-generated", "boundary-timed-legacy", "boundary-saturated",
 ])
 def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     from multigpubfs.memory_admission import (
@@ -649,6 +649,8 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 compact_batch_routed_candidates=24_000 - packet["wide_sender_filter_removed_remote_rows"]
                 + int(adaptive and case == "boundary-different-generated"),
                 actual_queue_capacity=16_384, owner_lanes=2, banks=3, admitted_owner_cuts=[0, 1 << 31, 1 << 32])
+            if case == "boundary-saturated":
+                rank["compact_batch_routed_candidates"] = (1 << 64) - 1 - packet["wide_sender_filter_removed_remote_rows"]
             if boundary_timed:
                 rank["compact_batch_routed_candidates"] = (
                     1400 * depth - packet["wide_sender_filter_removed_remote_rows"]
