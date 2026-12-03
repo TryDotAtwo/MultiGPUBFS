@@ -475,7 +475,7 @@ def test_session_analytic_binary_bipartite_swaps_keep_exact_layers_and_words(tmp
     assert wide_plan.domain == comb(40, 20)
     assert wide_plan.layer_sizes() == tuple(comb(20, depth) ** 2 for depth in range(21))
     with monkeypatch.context() as limits:
-        limits.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 100)
+        limits.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 10)
         assert IndependentPermutationLayers.compile(wide) is None
         assert IndependentPermutationLayers.compile_paths(wide) is not None
 
