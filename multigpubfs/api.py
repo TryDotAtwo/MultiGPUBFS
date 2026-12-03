@@ -797,6 +797,7 @@ class BfsSession:
                     graph, devices, native, env, preset, manual, load_inventory=load_inventory)
                 memory = baseline
                 execution_preset = preset
+                admission_retry = None
                 if self._tune != "off" and not manual:
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
                                            dihedral_request, dihedral_storage_candidates,
@@ -1119,7 +1120,11 @@ class BfsSession:
                                 and execution_selection.get('selected_compact_hash_pin_shape') is not None):
                             memory = apply_compact_geometry(memory)
                         execution_selection["launch_segment_strategy"] = memory.strategy
-                        fallback = default
+                        # Prefer the unpinned, admitted fallback to a default
+                        # recipe whose preflight may already have refused it.
+                        retry_key = (fallback if fallback != selected and fallback in configurations
+                                     and admitted.get(fallback) else default)
+                        admission_retry = retry_key, configurations[retry_key]
                     elif excluded:
                         frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
                 from .process_control import NativeGraphAdmissionError
@@ -1129,15 +1134,22 @@ class BfsSession:
                 except NativeGraphAdmissionError as error:
                     from .failure_evidence import prepare_admission_retry
 
-                    if memory is baseline or not prepare_admission_retry(output, error):
+                    if admission_retry is None:
                         raise
-                    memory = baseline
-                    if execution_selection is not None:
-                        execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=fallback,
-                                                   admission=str(error), launch_segment_strategy=memory.strategy)
-                    elif frontier_selection is not None:
-                        frontier_selection.update(status="DENSE_LIVE_ADMISSION_FALLBACK", admission=str(error))
-                    report = launch(memory, capabilities)
+                    retry_key, retry_arm = admission_retry
+                    if memory is retry_arm.memory and execution_preset == retry_arm.preset:
+                        raise
+                    if not prepare_admission_retry(output, error):
+                        raise
+                    memory = retry_arm.memory
+                    execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=retry_key,
+                                               admission=str(error), speed_status="UNVERIFIED",
+                                               launch_segment_strategy=memory.strategy)
+                    if retry_key == LOCAL_DIRECT_RANK_ARM:
+                        execution_selection["local_direct_rank_domain"] = retry_arm.rank_domain
+                    if retry_key in DENSE_COLOR_ARMS:
+                        execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain
+                    report = launch(memory, capabilities, preset_override=retry_arm.preset)
             if execution_selection is not None:
                 record_execution(report)
             if frontier_selection is not None:

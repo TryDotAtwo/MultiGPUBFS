@@ -42,9 +42,9 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     assert json.loads((first.output / "report.json").read_text()) == first.report
 
 
-@pytest.mark.parametrize("dense_start", ["admitted", "drained_refusal", "unsafe_refusal"])
+@pytest.mark.parametrize("dense_start", ["admitted", "drained_refusal", "unsafe_refusal", "winner_refusal"])
 def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, dense_start):
-    from multigpubfs import _topspin, distributed_launch, profile_selection
+    from multigpubfs import _topspin, distributed_launch, execution_selection, memory_admission, profile_selection
     from multigpubfs.memory_admission import TraversalMemory
     from multigpubfs.process_control import NativeGraphAdmissionError
 
@@ -57,6 +57,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     planned = []
     launched = []
     attempted_outputs = []
+    attempted_geometry = []
 
     def graph_plan(_native, env, *_args, **_options):
         planned.append(env["backend"])
@@ -72,13 +73,17 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
             return {"backend": memory_backend}
         launched.append(memory_backend)
         attempted_outputs.append(output)
+        attempted_geometry.append((options.get("_batch"), options["memory_preset"]))
+        if dense_start == "winner_refusal" and memory_backend == "segmented24":
+            raise NativeGraphAdmissionError("default hash still does not fit", "GENERIC_DISTRIBUTED_NO_CAPACITY")
         output.mkdir()
-        if memory_backend == "permutation_bitmap" and dense_start != "admitted":
+        winner_refused = dense_start == "winner_refusal" and options.get("_batch") == 8
+        if memory_backend == "permutation_bitmap" and (dense_start in {"drained_refusal", "unsafe_refusal"} or winner_refused):
             logs = output / "failure-evidence"
             logs.mkdir()
             (logs / "summary.json").write_text('{"phase":"allocation"}')
             error = NativeGraphAdmissionError("dense allocation refused", "DENSE_BITMAP_NO_VRAM")
-            if dense_start == "drained_refusal":
+            if dense_start == "drained_refusal" or winner_refused:
                 error.drained_rank_output = output
             raise error
         layers = actual.exact_layers(6)
@@ -94,6 +99,27 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
     monkeypatch.setattr(_topspin, "admit_frontier", admit_orbit)
+    if dense_start == "winner_refusal":
+        from dataclasses import replace
+
+        compile_arms = memory_admission.compile_traversal_arms
+
+        def add_challenger(*args, **kwargs):
+            arms = compile_arms(*args, **kwargs)
+            fallback = arms["ranked_dense"]
+            memory = replace(fallback.memory, launch_options=dict(fallback.memory.launch_options, _batch=8))
+            arms["ranked_dense_grouped"] = replace(fallback, memory=memory, preset="maxmemory")
+            return arms
+
+        def choose_winner(_graph, candidates, *_args, fallback, admitted_fallback, **_options):
+            assert fallback == "ranked_dense" and admitted_fallback
+            assert "ranked_dense_grouped" in candidates
+            return "ranked_dense_grouped", {
+                "status": "MEASURED", "selected": "ranked_dense_grouped", "speed_status": "MEASURED",
+            }
+
+        monkeypatch.setattr(memory_admission, "compile_traversal_arms", add_challenger)
+        monkeypatch.setattr(execution_selection, "choose_execution", choose_winner)
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
         if dense_start == "unsafe_refusal":
@@ -103,12 +129,23 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
             assert (attempted_outputs[0] / "failure-evidence" / "summary.json").exists()
             return
         result = session.bfs(graph)
-    assert result.bfs_completed and planned == ["permutation_bitmap", "segmented24", "segmented24"]
+    assert result.bfs_completed
+    expected_plans = ["permutation_bitmap", "segmented24", "segmented24"]
+    if dense_start == "winner_refusal":
+        expected_plans.insert(1, "permutation_bitmap")
+    assert planned == expected_plans
     selection = result.report["execution_selection"]
-    if dense_start == "drained_refusal":
-        assert launched == ["permutation_bitmap", "segmented24"] and attempted_outputs == [result.output] * 2
+    if dense_start in {"drained_refusal", "winner_refusal"}:
+        if dense_start == "winner_refusal":
+            assert launched == ["permutation_bitmap", "permutation_bitmap"]
+            assert attempted_geometry == [(8, "maxmemory"), (None, "balanced")]
+            assert selection["selected"] == "ranked_dense"
+        else:
+            assert launched == ["permutation_bitmap", "segmented24"]
+            assert selection["selected"] == "current"
+        assert attempted_outputs == [result.output] * 2
         assert selection["status"] == "LIVE_ADMISSION_FALLBACK"
-        assert selection["selected"] == "current"
+        assert selection["speed_status"] == "UNVERIFIED"
         evidence = Path(selection["admission"].split("; evidence=", maxsplit=1)[1])
         assert evidence != result.output / "failure-evidence"
         assert (evidence / "summary.json").read_text() == '{"phase":"allocation"}'
