@@ -664,9 +664,10 @@ class Cluster:
                             memory_option = replace(candidate, launch_options=arm["options"], workers=workers)
                             configs[key] = TraversalArm(memory_option, dense_preset, arm["domain"])
 
-                    def prepare_arm(arm):
-                        return run_graph(graph, None, _prepare_external_env=True,
-                                         **launch_settings(arm.memory, arm.preset, False, env))
+                    def prepare_arm(arm, preset_override=None):
+                        prepare = "_prepare_execution_env" if world == 1 else "_prepare_external_env"
+                        return run_graph(graph, None, **{prepare: True},
+                                         **launch_settings(arm.memory, preset_override or arm.preset, False, env))
 
                     prepared_baseline = None
                     geometry_by_arm = {}
@@ -790,9 +791,7 @@ class Cluster:
                     balanced_dense_env = None
                     if (enough_time and preset == "maxmemory" and geometry is None and certified is not None
                             and selected == fallback == dense_default):
-                        balanced_env = run_graph(graph, None, _prepare_external_env=True, **launch_settings(
-                            configs[selected].memory, "balanced", False, env,
-                        ))
+                        balanced_env = prepare_arm(configs[selected], "balanced")
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
                     if geometry is not None or balanced_dense_env is not None:

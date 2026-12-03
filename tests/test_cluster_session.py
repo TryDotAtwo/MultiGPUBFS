@@ -115,6 +115,109 @@ def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
         assert generic_session._active is None
 
 
+def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from multigpubfs import distributed_launch, generic_session, launch, native_distribution
+    from multigpubfs.cluster import _cluster_scope
+    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV
+
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], [0, 0, 1, 0, 0, 1],
+    )
+    layers = [1, 2, 3, 2, 1]
+    snapshots = {"current": [[1, 0, 0, 1, 0, 0]],
+                 "previous_small": [[0, 1, 0, 1, 0, 0], [1, 0, 0, 0, 1, 0]]}
+    capabilities = dict.fromkeys((
+        "segmented_network_agreement_v1", "segmented_exact_exchange_v1", "permutation_bitmap_v1",
+        "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    direct_queries = []
+
+    def assert_local_direct(env):
+        assert env[LOCAL_DIRECT_RANK_ENV] == "1"
+        assert env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+        assert env["MGBFS_PEER_TRANSPORT"] == "auto"
+        assert "MGBFS_SEGMENT_EXTERNAL_LINK" not in env
+        assert "MGBFS_SEGMENT_PACKET_CONTROL_ADDR" not in env
+
+    def native_query(command, *, env, **_):
+        direct = env.get(LOCAL_DIRECT_RANK_ENV) == "1"
+        if command[1] == "graph-plan":
+            inventory = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+            assert [row["device"] for row in inventory] == [3]
+        else:
+            assert command[1] == "graph-info" and command[3:] == ["3", "1", "auto", "8"]
+            assert direct
+        if direct:
+            assert_local_direct(env)
+            direct_queries.append((command[1], command[4:]))
+        plan = dict(world=1, capacity=64, shards=1, batch=8, compact_transport=False, dense_local_direct_rank=direct)
+        admitted = dict(graph_digest=graph.digest(), devices=[3], plan=plan, rank_plans=[plan], owner_cuts=[0, 1 << 32])
+        return subprocess.CompletedProcess(command, 0, json.dumps(admitted), "")
+
+    def profile(_graph, _native, environments, _preset, _fallback, _inventory, _cluster, _deadline, *,
+                candidates, dense_domains, **_):
+        assert LOCAL_DIRECT_RANK_ARM in candidates and "balanced_default" in candidates
+        assert dense_domains[LOCAL_DIRECT_RANK_ARM] == 9
+        assert_local_direct(environments[LOCAL_DIRECT_RANK_ARM])
+        return {"selected": LOCAL_DIRECT_RANK_ARM, "geometry": {"shards": 1, "batch": 8, "admission": None},
+                "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": LOCAL_DIRECT_RANK_ARM,
+                             "matched_layer_sizes": layers, "selected_dense_local_direct_action": "mixed"}}
+
+    def launch_rank(command, env, _log, devices, *, _selection):
+        assert command[1] == "graph-rank" and devices == [3]
+        assert (env["RANK"], env["WORLD_SIZE"], env["LOCAL_RANK"]) == ("0", "1", "3")
+        assert_local_direct(env)
+        config = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        assert config["plan"]["dense_local_direct_rank"] and config["owner_cuts"] is None
+        assert "packet_job_token" not in config
+        output = Path(command[6])
+        output.mkdir()
+        raw = json.dumps(snapshots).encode()
+        (output / "states.json").write_bytes(raw)
+        receipt = dict(graph_digest=graph.digest(), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                       backend="EXPERIMENTAL_PERMUTATION_BITMAP", rank=0, world=1, device=3, plan=config["plan"],
+                       layer_sizes=layers, layer_seconds=[0.1] * len(layers), bfs_seconds=0.5, setup_seconds=0.01,
+                       states_sha256=hashlib.sha256(raw).hexdigest(),
+                       segment_memory=dict(dense_local_direct_rank=True, dense_local_direct_action="mixed",
+                                           resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                                           bitmap_owner_page=0, bitmap_logical_owner=0, bitmap_domain=9,
+                                           bitmap_owner_rows=9, remote_records_sent=0))
+        (output / "report.json").write_text(json.dumps(receipt), encoding="utf-8")
+        return SimpleNamespace(poll=lambda: 0, returncode=0, pid=123)
+
+    def runtime(*_args, **_kwargs):
+        return "native", {}
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
+        "device": device, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
+        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
+    })
+    monkeypatch.setattr(native_distribution, "native_runtime", runtime)
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: {})
+    monkeypatch.setattr(launch, "native_runtime", runtime)
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
+    monkeypatch.setattr(launch, "native_query", native_query)
+    monkeypatch.setattr(distributed_launch, "native_query", native_query)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
+    monkeypatch.setattr(generic_session, "launch", launch_rank)
+
+    port = _port()
+    placement = Placement(0, 3, 1, "127.0.0.1", port, port + 1, port + 2, "singleton-direct-rank")
+    with _cluster_scope(placement, 5) as cluster, open_session(gpus=1) as session:
+        report = cluster.traverse(session, graph, tmp_path / "bfs", "balanced", None)
+
+    assert direct_queries == [("graph-plan", ["1", "auto"]), ("graph-plan", ["1", "auto", "8"]),
+                              ("graph-info", ["1", "auto", "8"])]
+    assert report["devices"] == [3] and report["layer_sizes"] == layers
+    assert report["execution_selection"]["production_prefix_confirmed"] is True
+    assert report["execution_selection"]["production_dense_local_direct_action"] == "mixed"
+
+
 @pytest.mark.parametrize("mode,expected_preset", [
     ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
