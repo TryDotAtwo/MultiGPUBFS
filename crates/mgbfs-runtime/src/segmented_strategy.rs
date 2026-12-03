@@ -875,6 +875,34 @@ pub(crate) fn bitmap_dense_weighted_interval_requested() -> Result<bool, &'stati
     }
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeightedDenseAction {
+    Mixed,
+    Adjacent,
+    Ordinal,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) fn bitmap_dense_weighted_action() -> Result<WeightedDenseAction, &'static str> {
+    let ordinal = match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_ORDINAL").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("BITMAP_WEIGHTED_ORDINAL_OPTION_INVALID"),
+    };
+    let adjacent = std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() == Ok("1");
+    match (
+        ordinal,
+        adjacent,
+        std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref(),
+    ) {
+        (false, false, Ok("1")) => Ok(WeightedDenseAction::Mixed),
+        (false, true, Ok("0")) => Ok(WeightedDenseAction::Adjacent),
+        (true, false, Ok("0")) => Ok(WeightedDenseAction::Ordinal),
+        _ => Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION"),
+    }
+}
+
 fn bitmap_dense_weighted_rank_wire_abi_ready(route: &[u8]) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -910,6 +938,10 @@ pub fn bitmap_dense_weighted_adjacent_abi_ready() -> bool {
     bitmap_dense_weighted_rank_wire_abi_ready(
         b"mgbfs_segmented_compact_adjacent_weighted_rank_v1\0",
     )
+}
+
+pub fn bitmap_dense_weighted_ordinal_abi_ready() -> bool {
+    bitmap_dense_weighted_rank_wire_abi_ready(b"mgbfs_segmented_compact_ordinal_weighted_rank_v1\0")
 }
 
 pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {

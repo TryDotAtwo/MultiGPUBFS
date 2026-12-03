@@ -901,6 +901,7 @@ fn plan_weighted_dense_owners(
     reserve: u64,
 ) -> Result<Vec<u64>> {
     use crate::permutation_bitmap::{BitmapOwnerIntervals, PositionOrbitDomain};
+    use crate::segmented_strategy::{bitmap_dense_weighted_action, WeightedDenseAction};
 
     if plans.len() < 2
         || plans.iter().any(|p| !p.compact_transport || p.shards != 1)
@@ -909,30 +910,37 @@ fn plan_weighted_dense_owners(
     {
         return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into());
     }
-    let adjacent = std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() == Ok("1");
-    if std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() != Ok(if adjacent { "0" } else { "1" })
-    {
-        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION".into());
-    }
-    let (domain, program_words) = if adjacent {
-        if !crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready() {
-            return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+    let GraphAction::Permutation { generators, .. } = &graph.action else {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
+    };
+    let (domain, program_words) = match bitmap_dense_weighted_action()? {
+        WeightedDenseAction::Mixed => {
+            let domain = PositionOrbitDomain::new(&graph.start, generators)?;
+            if domain.xor_generator_masks(generators).is_some() {
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+            }
+            let program = domain
+                .rank_transition_program(generators)
+                .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
+            (domain.size(), program.len())
         }
-        let domain = crate::segmented_distributed_native::weighted_adjacent_domain(graph)
-            .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
-        (domain, 0)
-    } else {
-        let GraphAction::Permutation { generators, .. } = &graph.action else {
-            return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
-        };
-        let domain = PositionOrbitDomain::new(&graph.start, generators)?;
-        if domain.xor_generator_masks(generators).is_some() {
-            return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+        WeightedDenseAction::Adjacent => {
+            if !crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready() {
+                return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+            }
+            let domain = crate::segmented_distributed_native::weighted_adjacent_domain(graph)
+                .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
+            (domain, 0)
         }
-        let program = domain
-            .rank_transition_program(generators)
-            .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
-        (domain.size(), program.len())
+        WeightedDenseAction::Ordinal => {
+            if !crate::segmented_strategy::bitmap_dense_weighted_ordinal_abi_ready() {
+                return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+            }
+            (
+                PositionOrbitDomain::weighted_ordinal(&graph.start, generators)?,
+                0,
+            )
+        }
     };
     if domain < plans.len() as u64 {
         return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_NONEMPTY_OWNERS".into());

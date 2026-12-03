@@ -272,6 +272,27 @@ pub struct PositionOrbitDomain {
     size: u64,
 }
 impl PositionOrbitDomain {
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn weighted_ordinal(
+        start: &[i64],
+        generators: &[Vec<u32>],
+    ) -> Result<u64, &'static str> {
+        let width = start.len();
+        if !(2..=16).contains(&width) {
+            return Err("BITMAP_WEIGHTED_ORDINAL_DEGREE");
+        }
+        let mut symbols = start.to_vec();
+        symbols.sort_unstable();
+        if !symbols.into_iter().eq(0..width as i64) {
+            return Err("BITMAP_WEIGHTED_ORDINAL_SYMBOLS");
+        }
+        let domain = Self::new(start, generators)?;
+        if domain.components.len() != 1 {
+            return Err("BITMAP_WEIGHTED_ORDINAL_REQUIRES_ONE_POSITION_ORBIT");
+        }
+        Ok(domain.size())
+    }
+
     pub fn new(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
         let n = start.len();
         if n == 0 || n > 64 || generators.is_empty() {
@@ -1067,6 +1088,28 @@ mod position_orbit_tests {
             }
         }
     }
+
+    #[test]
+    fn weighted_ordinal_admits_nonadjacent_permutations_with_a_wide_exact_rank() {
+        let start: Vec<i64> = (0..14).rev().collect();
+        let rotate: Vec<u32> = (1..14).chain(std::iter::once(0)).collect();
+        let mut distant: Vec<u32> = (0..14).collect();
+        distant.swap(1, 10);
+        let actions = [rotate, distant.clone()];
+        let size = PositionOrbitDomain::weighted_ordinal(&start, &actions).unwrap();
+        assert_eq!(size, 87_178_291_200);
+        let domain = PositionOrbitDomain::new(&start, &actions).unwrap();
+        assert_eq!(domain.rank(&start).unwrap(), size - 1);
+        let child: Vec<_> = distant.iter().map(|&index| start[index as usize]).collect();
+        let child_rank = domain.rank(&child).unwrap();
+        assert!(child_rank > u64::from(u32::MAX));
+        assert_eq!(domain.unrank(child_rank).unwrap(), child);
+        assert_eq!(
+            PositionOrbitDomain::weighted_ordinal(&start, &[distant]),
+            Err("BITMAP_WEIGHTED_ORDINAL_REQUIRES_ONE_POSITION_ORBIT")
+        );
+    }
+
     #[test]
     fn pair_orbit_masks_match_original_generator_ids_and_exact_ranks() {
         let start = [7, 99, -3, -15, 2];

@@ -673,6 +673,88 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
     }
 }
 
+template<uint32_t Remaining>
+__device__ __forceinline__ uint64_t unpack_ordinal_rank(uint64_t rank, uint32_t available) {
+    if constexpr (Remaining == 0) {
+        return 0;
+    } else {
+        constexpr uint64_t weight = dense_adjacent_weight<Remaining - 1>;
+        uint32_t digit = uint32_t(rank / weight);
+        uint32_t choices = available;
+        while (digit) {
+            choices &= choices - 1;
+            --digit;
+        }
+        const uint32_t value = uint32_t(__ffs(choices) - 1);
+        return uint64_t(value) | (unpack_ordinal_rank<Remaining - 1>(
+            rank % weight, available ^ (1u << value)) << 4);
+    }
+}
+
+template<uint32_t Degree>
+__device__ __forceinline__ uint64_t rank_ordinal_child(uint64_t state, const uint32_t* permutation) {
+    uint32_t available = (1u << Degree) - 1;
+    uint64_t rank = 0;
+#pragma unroll
+    for (uint32_t position = 0; position < Degree; ++position) {
+        const uint32_t source = permutation[position];
+        if (source >= Degree) return UINT64_MAX;
+        const uint32_t value = uint32_t(state >> (4 * source)) & 15;
+        const uint32_t bit = 1u << value;
+        if ((available & bit) == 0) return UINT64_MAX;
+        rank = rank * (Degree - position) + __popc(available & (bit - 1));
+        available ^= bit;
+    }
+    return rank;
+}
+
+template<uint32_t Degree>
+__global__ void dense_prepare_weighted_ordinal_ranks(
+    DenseAdjacentRankArgs args, const uint32_t* permutations, uint32_t generators,
+    const uint64_t* owner_ends, uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
+    const uint64_t end = owner_ends[args.owner];
+    const bool valid_owner = end > begin && end <= args.domain && end - begin == args.owner_rows &&
+        owner_ends[args.world - 1] == args.domain;
+    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
+         parent += blockDim.x * gridDim.x) {
+        const uint64_t local = args.parent_locals[parent];
+        const bool valid_parent = valid_owner && local < args.owner_rows;
+        // Decode each parent once. Apply each permutation through its source
+        // indices and emit only the child's exact rank.
+        const uint64_t state = valid_parent
+            ? unpack_ordinal_rank<Degree>(begin + local, (1u << Degree) - 1) : 0;
+        for (uint32_t generator = 0; generator < generators; ++generator) {
+            const uint32_t index = generator * args.parents + parent;
+            const uint64_t rank = valid_parent
+                ? rank_ordinal_child<Degree>(state, permutations + uint64_t(generator) * Degree)
+                : UINT64_MAX;
+            uint32_t target = args.world;
+            if (rank < args.domain) {
+                target = begin <= rank && rank < end ? args.owner
+                    : mgbfs_weighted_bitmap_owner(rank, owner_ends, args.world);
+            }
+            if (target >= args.world) atomicOr(args.error, 8u);
+            keys[index] = target < args.world ? target : 0;
+            origins[index] = index;
+            identities[index] = rank;
+        }
+    }
+}
+
+template<uint32_t Degree = 2>
+void launch_ordinal_prepare(DenseAdjacentRankArgs args, const uint32_t* permutations, uint32_t generators,
+                            const uint64_t* owner_ends, uint32_t blocks, cudaStream_t stream,
+                            uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    if (args.degree == Degree) {
+        dense_prepare_weighted_ordinal_ranks<Degree><<<blocks, 256, 0, stream>>>(
+            args, permutations, generators, owner_ends, keys, origins, identities);
+    } else if constexpr (Degree < 16) {
+        launch_ordinal_prepare<Degree + 1>(
+            args, permutations, generators, owner_ends, blocks, stream, keys, origins, identities);
+    }
+}
+
 template<bool Weighted = false, class Prepare>
 int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, void* scratch,
                             size_t scratch_bytes, uint32_t max_output_rows, void* opaque_stream,
@@ -846,6 +928,21 @@ extern "C" int mgbfs_segmented_compact_adjacent_weighted_rank_v1(
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
             launch_adjacent_prepare<2, false, true>(
                 *input, blocks, route_stream, keys, origins, ids, owner_ends);
+        });
+}
+
+extern "C" int mgbfs_segmented_compact_ordinal_weighted_rank_v1(
+    const DenseAdjacentRankArgs* input, const uint32_t* permutations, uint32_t generators,
+    const uint64_t* owner_ends, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !permutations || !owner_ends || input->degree < 2 || input->degree > 16 ||
+        input->domain != mgbfs_bitmap_order_domain(input->degree))
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            launch_ordinal_prepare(
+                *input, permutations, generators, owner_ends, blocks, route_stream, keys, origins, ids);
         });
 }
 

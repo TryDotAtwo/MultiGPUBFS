@@ -35,6 +35,7 @@ mod window;
 use crate::segmented_packet_transport::{
     OwnerWaveWatchdog, PacketJobToken, PACKET_CANCELLED, PACKET_DEADLINE,
 };
+use crate::segmented_strategy::WeightedDenseAction;
 use cold_history::{ColdHistory, ColdHistorySpec};
 pub(crate) use dense::weighted_adjacent_domain;
 use dense::{
@@ -2602,15 +2603,23 @@ impl SegmentedDistributedBfs {
             };
             let weighted_requested =
                 crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
-            let weighted_adjacent = weighted_requested && rank_route_requested == Some(true);
+            let weighted_action = weighted_requested
+                .then(crate::segmented_strategy::bitmap_dense_weighted_action)
+                .transpose()?;
             if weighted_requested != weighted_dense_owner_ends.is_some() {
                 return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
             }
-            if weighted_requested {
-                let abi_ready = if weighted_adjacent {
-                    crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready()
-                } else {
-                    crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready()
+            if let Some(action) = weighted_action {
+                let abi_ready = match action {
+                    WeightedDenseAction::Mixed => {
+                        crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready()
+                    }
+                    WeightedDenseAction::Adjacent => {
+                        crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready()
+                    }
+                    WeightedDenseAction::Ordinal => {
+                        crate::segmented_strategy::bitmap_dense_weighted_ordinal_abi_ready()
+                    }
                 };
                 if !abi_ready {
                     return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
@@ -2654,16 +2663,38 @@ impl SegmentedDistributedBfs {
             }
             let mut rank_packet = None;
             let mut weighted_owners = None;
-            if weighted_adjacent {
-                let domain = weighted_adjacent_domain(g)
-                    .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
+            if let Some(action @ (WeightedDenseAction::Adjacent | WeightedDenseAction::Ordinal)) =
+                weighted_action
+            {
+                let ordinal = action == WeightedDenseAction::Ordinal;
+                let domain = if ordinal {
+                    let mgbfs_core::graph_definition::GraphAction::Permutation {
+                        generators, ..
+                    } = &g.action
+                    else {
+                        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
+                    };
+                    crate::permutation_bitmap::PositionOrbitDomain::weighted_ordinal(
+                        &g.start, generators,
+                    )?
+                } else {
+                    weighted_adjacent_domain(g)
+                        .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?
+                };
                 let ends = weighted_dense_owner_ends
                     .filter(|ends| ends.len() == p.world as usize)
                     .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
                 weighted_owners = Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
                 rank_packet = packet_config.and_then(|config| {
-                    config.enable_weighted_adjacent_ranks(domain, p.world, rank)
+                    if ordinal {
+                        config.enable_weighted_ordinal_ranks(domain, p.world, rank)
+                    } else {
+                        config.enable_weighted_adjacent_ranks(domain, p.world, rank)
+                    }
                 });
+                if rank_packet.is_none() {
+                    return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+                }
             } else if !mixed_rank_interval
                 && !weighted_requested
                 && rank_route_requested != Some(false)
@@ -2720,9 +2751,6 @@ impl SegmentedDistributedBfs {
             };
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
-            }
-            if weighted_requested && product_requested != Some(!weighted_adjacent) {
-                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION".into());
             }
             let mut product_program = None;
             let mut dense_pull = None;
@@ -3060,7 +3088,10 @@ impl SegmentedDistributedBfs {
             if let Some(owners) = &weighted_owners {
                 descriptor["weighted_dense_owner_ends"] = serde_json::json!(owners.ends());
                 descriptor["bitmap_weighted_owner_digest"] = owners.digest().into();
-                descriptor["bitmap_weighted_adjacent_rank"] = weighted_adjacent.into();
+                descriptor["bitmap_weighted_adjacent_rank"] =
+                    (weighted_action == Some(WeightedDenseAction::Adjacent)).into();
+                descriptor["bitmap_weighted_ordinal_rank"] =
+                    (weighted_action == Some(WeightedDenseAction::Ordinal)).into();
             }
             Ok((
                 p,
