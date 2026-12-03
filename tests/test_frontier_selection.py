@@ -1809,8 +1809,8 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
     assert len(calls) == len(parents) * graph.generator_count <= 4096
 def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     from multigpubfs.memory_admission import (
-        DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_LOCAL_COLOR_ABI,
-        LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
+        DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_GENERATION_ARM,
+        DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
     )
     from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
 
@@ -1868,6 +1868,25 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
             assert set(pull_arms()) == {key}  # Uneven or empty owner slices.
         assert set(pull_arms({"MGBFS_DENSE_XOR_PULL": "0"})) == {key}
         assert set(pull_arms(archive=True)) == {key}
+
+        def generation_arms(env=None, *, archive=False):
+            return ranked_dense_arms(
+                graph, candidate, 4, {**caps, "bitmap_dense_generation_transfer_v1": True},
+                env or {}, world=world, compact_allowed=world > 1, save_all_states=archive,
+            )
+
+        generation = generation_arms()
+        if world > 1:
+            assert set(generation) == {key, DENSE_GENERATION_ARM}
+            assert generation[DENSE_GENERATION_ARM].domain == generation[key].domain == 4
+            control_args, control_env = generation[key].memory.compile_launch({})
+            assert generation[DENSE_GENERATION_ARM].memory.compile_launch({}) == (
+                control_args, {**control_env, "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"},
+            )
+        else:
+            assert set(generation) == {key}
+        assert set(generation_arms({"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0"})) == {key}
+        assert set(generation_arms(archive=True)) == {key}
 
     # The last generator fixes the seed but rotates a reachable direction.
     matrices[-1][5], matrices[-1][6] = 0, 1

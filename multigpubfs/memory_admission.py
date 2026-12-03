@@ -1014,6 +1014,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
                     arms[key] = push
                     arms.update(local_pull)
             elif compact_allowed and key == "ranked_dense_product":
+                arms.update(_dense_generation_arms(graph, candidate, domain, product, capabilities, env, world))
                 arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
         return arms
     if candidate.workers.dense_weighted_interval == "1":
