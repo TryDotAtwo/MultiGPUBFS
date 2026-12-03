@@ -2689,16 +2689,21 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
     assert challenger_report["slowdown_limit"] == (10 if challenger_peak == 450 else 4)
 
 
-@pytest.mark.parametrize("peak,win", [(450, True), (451, False)])
-def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch, peak, win):
+@pytest.mark.parametrize("peak,win,compare_tmpfs", [(450, True, False), (451, False, False), (450, True, True)])
+def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypatch, peak, win, compare_tmpfs):
     from multigpubfs import execution_selection
-    from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS, TMPFS_HISTORY_ARM
 
     baseline, fastest, memory = "current", "fastest", "memory"
     folded = COLD_HISTORY_REDUCED_ARMS[COLD_HISTORY_ARM]
+    ram = COLD_HISTORY_REDUCED_ARMS[TMPFS_HISTORY_ARM]
     candidates = (baseline, fastest, memory, "deferred", *(f"other_{i}" for i in range(8)),
                   COLD_HISTORY_ARM, folded)
-    measurements = {baseline: (0.3, 1000), fastest: (0.25, 900), memory: (0.675, 620), folded: (2.25, peak)}
+    budget = 55.0 if compare_tmpfs else 42.0
+    if compare_tmpfs:
+        candidates = (*candidates, TMPFS_HISTORY_ARM, ram)
+    measurements = {baseline: (0.3, 1000), fastest: (0.25, 900), memory: (0.675, 620),
+                    folded: (2.25, peak), ram: (1.75, 350)}
     clock, calls = [0.0], []
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
@@ -2713,28 +2718,39 @@ def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch,
                       physical_baseline_bytes_by_rank=[100 << 20] * 2)
         if complete:
             report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
-        if candidate == folded:
+        if candidate in (folded, ram):
+            cold_history = (dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
+                                 ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20)
+                            if candidate == folded else
+                            dict(rows=1024, storage_bytes=8192, peak_storage_bytes_upper_bound=16384,
+                                 ram_budget_bytes=1 << 20, tmpfs_budget_bytes=4 << 20,
+                                 storage_medium="tmpfs", tmpfs_page_reserve_bytes=4096))
             report.update(world=2, segment_memory_by_rank=[{
                 "banks": 3, "segment_strategy": "batch", "exact_exchange": True, "packet_transport": None,
                 "traversal_input_generators": 12, "traversal_active_generators": 4,
-                "exact_cold_history": dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
-                                           ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20),
+                "exact_cold_history": cold_history,
             }] * 2)
         return report
 
     selected, evidence = choose_execution(
-        _binary_graph(None), candidates, "maxmemory", 42.0, launch, pilot_depth=39,
+        _binary_graph(None), candidates, "maxmemory", budget, launch, pilot_depth=39,
     )
-    assert clock[0] < 42.0
-    assert calls[:3] == [(baseline, 32), (fastest, 32), (memory, 32)]
-    assert len(calls) == 7
-    assert set(calls[3:]) == {(baseline, 39), (fastest, 39), (memory, 39), (folded, 39)}
+    assert clock[0] < budget
+    finalists = {baseline, fastest, memory, folded}
+    screened = 3
+    if compare_tmpfs:
+        screened = 4
+        finalists.add(ram)
+        assert evidence["screening"]["deferred_final_probes"] == [folded, ram]
+    assert calls[:screened] == [(key, 32) for key in candidates[:screened]]
+    assert len(calls) == screened + len(finalists)
+    assert set(calls[screened:]) == {(key, 39) for key in finalists}
     assert evidence["screening"]["deferred_final_probe"] == folded
     assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == fastest
     attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == folded)
     assert attempt["generator_counts"] == [12, 4] and all(row["rows"] for row in attempt["cold_history_by_rank"])
     assert attempt["slowdown_limit"] == (10 if win else 4)
-    assert selected == (folded if win else memory)
+    assert selected == (ram if compare_tmpfs else folded if win else memory)
 
 
 @pytest.mark.parametrize("peak_mib", [450, 451])

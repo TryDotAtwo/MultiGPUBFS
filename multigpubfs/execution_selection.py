@@ -3038,13 +3038,13 @@ def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
 
 
 def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
-    """Give one different storage tier the existing spare final probe."""
-    if any(key in COLD_HISTORY_MEDIA for key in (*anchors, *reusable)):
-        return deferred
+    """Prioritize one recipe per storage tier without reusable evidence."""
+    represented = {COLD_HISTORY_MEDIA[key] for key in (*anchors, *reusable) if key in COLD_HISTORY_MEDIA}
     observed = {attempt["candidate"]: attempt for attempt in attempts}
-    eligible = []
+    eligible = {}
     for key in order:
-        if key not in COLD_HISTORY_MEDIA:
+        medium = COLD_HISTORY_MEDIA.get(key)
+        if medium is None or medium in represented:
             continue
         attempt = observed.get(key)
         if attempt is None or (
@@ -3053,18 +3053,16 @@ def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
             and not attempt.get("admission")
             and attempt.get("comparison_excluded") in (None, "COLD_HISTORY_NOT_EXERCISED")
         ):
-            eligible.append(key)
-    if not eligible:
-        return deferred
-
-    first = eligible[0]
-    folded = COLD_HISTORY_REDUCED_ARMS.get(first)
-    placement = folded if folded in eligible else first
-    return [placement, *(key for key in deferred if key != placement)]
+            eligible.setdefault(medium, []).append(key)
+    placements = []
+    for arms in eligible.values():
+        folded = COLD_HISTORY_REDUCED_ARMS.get(arms[0])
+        placements.append(folded if folded in arms else arms[0])
+    return [*placements, *(key for key in deferred if key not in placements)]
 
 
-def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_slots):
-    """Keep the memory comparison and use a spare cold slot on an untested arm."""
+def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_slots, unused_screening):
+    """Keep the memory comparison and test untried alternatives in spare slots."""
     available = set(order)
     reusable = reusable & available
     groups = {arm: set(_comparison_group(arm, controls)) for arm in order}
@@ -3081,19 +3079,29 @@ def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_s
     for arm in dict.fromkeys(anchors):
         if arm not in chosen and include(arm):
             cold_arms += 1
-    challenger = None
+    challengers = []
     # The reference, memory arm, and their controls have already reserved
     # their slots. Account for a deferred arm's entire group before adding it.
     for arm in deferred:
         if arm not in chosen and include(arm):
-            challenger = arm
+            challengers.append(arm)
+            # Another physical tier can use its deferred screening launch only
+            # when both tiers were skipped by that round.
+            medium = COLD_HISTORY_MEDIA.get(arm)
+            if medium is not None and arm in unused_screening:
+                for other in deferred:
+                    other_medium = COLD_HISTORY_MEDIA.get(other)
+                    if (other_medium is not None and other_medium != medium
+                            and other in unused_screening and other not in chosen and include(other)):
+                        challengers.append(other)
+                        break
             break
     for arm in order:
         if cold_arms == _FINAL_PILOT_COUNT:
             break
         if arm not in chosen and include(arm):
             cold_arms += 1
-    return [arm for arm in order if arm in chosen] or order[:1], challenger
+    return [arm for arm in order if arm in chosen] or order[:1], challengers
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -3257,12 +3265,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         challengers = _prioritize_cold_placement(
             final_order, anchors, screening["attempts"], screening["screening_deferred_candidates"], reusable,
         )
-        finalists, challenger = _maxmemory_final_cohort(
+        finalists, challengers = _maxmemory_final_cohort(
             final_order, anchors, challengers, _comparison_controls(candidates),
-            reusable, _cold_pilot_slots(deadline - monotonic()),
+            reusable, _cold_pilot_slots(deadline - monotonic()), set(screening["screening_deferred_candidates"]),
         )
-        if challenger is not None:
-            screening["deferred_final_probe"] = challenger
+        if challengers:
+            screening["deferred_final_probe"] = challengers[0]
+            if len(challengers) > 1:
+                screening["deferred_final_probes"] = challengers
     elif bounded_screen and options["completed_pilots"]:
         completed = [key for key in screen_candidates if key in final_order and key in options["completed_pilots"]
                      and len(options["completed_pilots"][key]["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)]
