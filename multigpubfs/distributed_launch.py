@@ -245,15 +245,15 @@ def _execution_pilot_bound(graph):
     from .workload_geometry import _unit_interval_product, coxeter_frontier_bound
 
     if coxeter_frontier_bound(graph) is None:
-        return None, None
+        return None, None, None
     # The exact q-factorial counts let all arms stop after the same work.
-    sizes = _unit_interval_product(range(1, graph.state_elements + 1))
+    sizes = tuple(_unit_interval_product(range(1, graph.state_elements + 1)))
     total = 0
     for depth, count in enumerate(sizes[:65]):
         if depth > 1 and total + count > 50_000_000:
-            return depth - 1, total
+            return depth - 1, total, sizes
         total += count
-    return None, None
+    return None, None, sizes
 
 
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
@@ -333,6 +333,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return report
 
         def choose(end, probe):
+            depth, states, certified_layers = _execution_pilot_bound(graph)
+
             def collect(key, target, depth, arm_end):
                 if key not in environments and local_probe is not None:
                     return local_probe(key, target, depth, arm_end)
@@ -342,6 +344,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
                 plan, reports = trial
                 result = _execution_prefix(plan, reports)
+                if certified_layers:
+                    sizes = result["layer_sizes"]
+                    if (tuple(sizes) != certified_layers[:len(sizes)]
+                            or result["status"] == "COMPLETE" and len(sizes) != len(certified_layers)):
+                        raise RuntimeError("EXTERNAL_EXECUTION_CERTIFIED_LAYER_MISMATCH")
                 if save_all_states:
                     from .traversal_receipt import archive_commit_timestamps, validate_state_archive_prefix
 
@@ -367,12 +374,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 trial_plans.append(plan)
                 return result
 
-            depth, states = _execution_pilot_bound(graph)
             selected, evidence = choose_execution(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
                 dense_domains=dense_domains, fallback=fallback, pilot_depth=depth, excluded=excluded,
-                admitted_fallback=admitted_fallback,
+                admitted_fallback=admitted_fallback, pilot_layer_sizes=certified_layers if depth is not None else None,
             )
             if depth is not None:
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)

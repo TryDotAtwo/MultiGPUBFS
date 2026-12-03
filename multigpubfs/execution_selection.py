@@ -255,6 +255,22 @@ def _loop_counts_between(row, first, last):
     return None
 
 
+def _wide_sender_counts_between(row, first, last):
+    evidence = row.get("wide_sender_filter")
+    if evidence is None:
+        return None
+    boundary = row["scope"], row["last_depth"]
+    keys = ("raw_by_rank", "removed_by_rank", "policy_removed_by_rank")
+    if (first == 0 and last == boundary[1] + int(boundary[0] == "FULL_BFS")
+            and row.get("wide_sender_counter_boundary") == boundary):
+        return {key: evidence[key] for key in keys}
+    checkpoints = evidence.get("committed_by_rank")
+    if checkpoints and last < len(checkpoints[0]):
+        return {key: [counts[last][i] - counts[first][i] for counts in checkpoints]
+                for i, key in enumerate(keys)}
+    return None
+
+
 def _choose_measured(preset, reports, evidence, stamps=None):
     base, *alternatives = reports
     # Both history policies can add substantial work or allocations after
@@ -294,15 +310,14 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     wide_filter = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_ARM), None)
     wide_control = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_CONTROL), None)
     if wide_filter is not None:
-        window = wide_filter["scope"], wide_filter["last_depth"]
-        filtered = wide_filter.get("wide_sender_filter")
-        reference = (wide_control or {}).get("wide_sender_filter")
+        wide_end = wide_filter["last_depth"] + int(wide_filter["scope"] == "FULL_BFS")
+        filtered = _wide_sender_counts_between(wide_filter, 0, wide_end)
+        reference = _wide_sender_counts_between(wide_control, 0, wide_end) if wide_control else None
         matched = (_matched_rank_geometry(wide_filter, wide_control)
                    and wide_filter.get("admitted_batches") is not None
                    and wide_filter["admitted_batches"] == wide_control.get("admitted_batches")
                    and filtered is not None and reference is not None
-                   and wide_filter.get("wide_sender_counter_boundary") == window
-                   and wide_control.get("wide_sender_counter_boundary") == window
+                   and any(filtered["policy_removed_by_rank"])
                    and filtered["raw_by_rank"] == reference["raw_by_rank"])
         if not matched:
             evidence["wide_sender_filter_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
@@ -421,10 +436,26 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 return base["candidate"], evidence
             comparable.remove(wide_filter)
         else:
-            evidence["wide_sender_filter_comparison"] = dict(
-                wide_filter["wide_sender_filter"], timing_basis=timing,
-                adaptive_seconds=wide_filter[timing], control_seconds=wide_control[timing],
-            )
+            comparison = dict(filtered, expansion_checkpoints=[0, wide_end], timing_basis=timing,
+                              adaptive_seconds=wide_filter[timing], control_seconds=wide_control[timing])
+            if wide_filter["scope"] == "MATCHED_PREFIX" and stamps:
+                work_window = _heavy_prefix_window(wide_filter["layer_sizes"])
+                if work_window is not None:
+                    first, last = work_window
+                    filtered_work = _wide_sender_counts_between(wide_filter, first, last)
+                    reference_work = _wide_sender_counts_between(wide_control, first, last)
+                    durations = [
+                        _seconds(times[last] - times[first]) if len(times) > last else None
+                        for row in (wide_filter, wide_control) if (times := stamps.get(row["candidate"]))
+                    ]
+                    if (filtered_work is not None and reference_work is not None
+                            and filtered_work["raw_by_rank"] == reference_work["raw_by_rank"]
+                            and len(durations) == 2 and all(durations)):
+                        comparison["heavy_window"] = dict(
+                            filtered_work, expansion_checkpoints=[first, last],
+                            adaptive_seconds=durations[0], control_seconds=durations[1],
+                        )
+            evidence["wide_sender_filter_comparison"] = comparison
     if loop_free is not None and loop_free in comparable:
         end = base["last_depth"] + int(base["scope"] == "FULL_BFS")
         first, last = evidence.get("heavy_window_checkpoints", (0, end))
@@ -1250,10 +1281,25 @@ def _segmented_exchange(report):
     return None
 
 
+def _wide_sender_checkpoints(checkpoints, expanded_depths, totals):
+    if not isinstance(checkpoints, list) or len(checkpoints) != min(expanded_depths, _PILOT_DEPTH) + 1:
+        return False
+    if checkpoints[0] != [0, 0, 0] or any(
+        not isinstance(row, list) or len(row) != 3 or any(type(value) is not int for value in row)
+        for row in checkpoints
+    ):
+        return False
+    for previous, current in zip(checkpoints, checkpoints[1:]):
+        raw, removed, policy = (right - left for left, right in zip(previous, current))
+        if not 0 <= policy <= removed <= raw:
+            return False
+    return all(left <= right for left, right in zip(checkpoints[-1], totals))
+
+
 def _wide_sender_evidence(report, *, adaptive, expanded_depths):
-    if _segmented_exchange(report) != "compact":
+    if expanded_depths < 0 or _segmented_exchange(report) != "compact":
         return None
-    raw, removed, active_removed, depths = [], [], [], []
+    raw, removed, active_removed, depths, committed = [], [], [], [], []
     for rank in report["segment_memory_by_rank"]:
         packet = rank["packet_transport"]
         before = packet.get("wide_sender_filter_raw_remote_rows")
@@ -1266,6 +1312,7 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths):
         if not adaptive:
             if policy is not None or reduction != 0:
                 return None
+            count, depth = 0, None
         else:
             if not isinstance(policy, dict):
                 return None
@@ -1275,14 +1322,21 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths):
                     or depth is not None and (type(depth) is not int or not 0 <= depth < expanded_depths)
                     or (count == 0) != (depth is None)):
                 return None
-            active_removed.append(count)
-            depths.append(depth)
+        checkpoints = packet.get("wide_sender_committed_counters")
+        if checkpoints is not None and not _wide_sender_checkpoints(
+            checkpoints, expanded_depths, (before, reduction, count),
+        ):
+            return None
+        committed.append(checkpoints)
+        active_removed.append(count)
+        depths.append(depth)
         raw.append(before)
         removed.append(reduction)
     if adaptive and not any(active_removed):
         return None
     return {"raw_by_rank": raw, "removed_by_rank": removed, "policy_removed_by_rank": active_removed,
-            "first_policy_removal_depth_by_rank": depths}
+            "first_policy_removal_depth_by_rank": depths,
+            "committed_by_rank": committed if all(value is not None for value in committed) else None}
 
 
 def _loop_route_evidence(report):
@@ -1470,7 +1524,9 @@ def confirms_execution(selection, report):
         selection["production_wide_sender_filter_confirmed"] = exercised
         if not exercised:
             return False
-        selection["production_wide_sender_filter"] = sender
+        selection["production_wide_sender_filter"] = {
+            key: value for key, value in sender.items() if key != "committed_by_rank"
+        }
     if selected in DENSE_COLOR_ARMS:
         if expected_color_layout is None or not selection["production_dense_color_confirmed"]:
             return False
@@ -2232,8 +2288,37 @@ def _recover_screening_capacity(winner, screening, final):
     return recovery
 
 
+def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
+    """Estimate a common layer cap, including launch time, from completed pilots."""
+    measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
+                and "layer_sizes" in row}
+    share = (seconds - 0.5) / (len(finalists) + int(len(finalists) >= 5))
+    work_limits = []
+    for candidate in finalists:
+        arm = measured.get(candidate)
+        if arm is None:
+            return depth
+        expanded_depth = len(arm["layer_sizes"]) - 1
+        if expanded_depth < 1 or tuple(arm["layer_sizes"]) != tuple(sizes[:expanded_depth + 1]):
+            return depth
+        native = _seconds(arm.get("native_seconds"))
+        wall = _seconds(arm.get("wall_seconds"))
+        if native is None or wall is None:
+            return depth
+        overhead = max(0.35, (wall - native) * 1.25)
+        work_limits.append(sum(sizes[:expanded_depth]) * max(0, share - overhead) / (1.5 * native))
+    work_limit = min(work_limits)
+    expanded = 0
+    for source, parents in enumerate(sizes[:_PILOT_DEPTH]):
+        expanded += parents
+        if expanded > work_limit:
+            return max(depth, source)
+    return max(depth, min(len(sizes), _PILOT_DEPTH))
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
-                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None):
+                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
+                     pilot_layer_sizes=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains,
@@ -2244,7 +2329,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # while giving timed-out candidates the remaining launch budget.
     if preset == "maxmemory" and len(candidates) > _FINAL_PILOT_COUNT and deadline - started >= 10:
         options["completed_pilots"] = {}
-    if len(candidates) <= _FINAL_PILOT_COUNT or deadline - started < 10:
+    has_certified_extension = pilot_depth is not None and bool(pilot_layer_sizes) and len(candidates) > 1
+    if (len(candidates) <= _FINAL_PILOT_COUNT and not has_certified_extension) or deadline - started < 10:
         selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         return _keep_dormant_mixed_pull(preset, selected, evidence)
@@ -2368,6 +2454,13 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     for alternate, control in _matched_controls(candidates):
         if alternate in finalists and control in final_order and control not in finalists:
             finalists.append(control)
+    if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
+            and screening.get("scope") == "MATCHED_PREFIX"):
+        final_depth = _certified_final_depth(
+            pilot_layer_sizes, final_depth, finalists, screening["attempts"], deadline - monotonic(),
+        )
+        screening["certified_screen_depth"] = screen_depth
+        screening["certified_final_depth"] = final_depth
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),

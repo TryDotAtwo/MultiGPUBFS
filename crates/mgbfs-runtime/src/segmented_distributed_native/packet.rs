@@ -1067,6 +1067,7 @@ pub(super) struct PacketConfig {
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
     wide_sender_filter: Option<WideSenderFilter>,
+    wide_sender_checkpoints: bool,
     pub(super) codec: Option<PacketCodec>,
 }
 
@@ -1137,6 +1138,7 @@ impl PacketConfig {
             rank_action: None,
             rank_prefilter: None,
             wide_sender_filter: None,
+            wide_sender_checkpoints: false,
             codec: None,
         }
     }
@@ -1306,30 +1308,38 @@ impl PacketConfig {
     }
 
     pub(super) fn configure_wide_sender_filter(
-        config: Option<Self>,
+        mut config: Option<Self>,
         eligible: bool,
     ) -> Result<Option<Self>> {
-        let adaptive = match std::env::var("MGBFS_SEGMENT_WIDE_SENDER_FILTER").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(config),
-            Ok("1") => false,
-            Ok("auto") => true,
+        let mode = match std::env::var("MGBFS_SEGMENT_WIDE_SENDER_FILTER").as_deref() {
+            Err(std::env::VarError::NotPresent) => return Ok(config),
+            Ok("0") => "off",
+            Ok("1") => "on",
+            Ok("auto") => "auto",
             _ => return Err("SEGMENT_WIDE_SENDER_FILTER_OPTION".into()),
         };
-        let mut config = config
-            .filter(|config| {
-                eligible
-                    && config.endpoint.is_some()
-                    && config.compact_route.is_some()
-                    && config.rank_prefilter.is_none()
-            })
+        let compatible = config.as_mut().filter(|config| {
+            eligible
+                && config.endpoint.is_some()
+                && config.compact_route.is_some()
+                && config.rank_prefilter.is_none()
+        });
+        if mode == "off" {
+            if let Some(config) = compatible {
+                config.wide_sender_checkpoints = true;
+            }
+            return Ok(config);
+        }
+        let compatible = compatible
             .ok_or("SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL")?;
         let (route, scratch) = wide_sender_filter_kernels()?;
-        config.wide_sender_filter = Some(WideSenderFilter {
+        compatible.wide_sender_filter = Some(WideSenderFilter {
             route,
             scratch,
-            adaptive,
+            adaptive: mode == "auto",
         });
-        Ok(Some(config))
+        compatible.wide_sender_checkpoints = mode == "auto";
+        Ok(config)
     }
 
     pub(super) fn wide_sender_filter_enabled(self) -> bool {
@@ -1565,6 +1575,7 @@ impl PacketConfig {
             rank_action: None,
             rank_prefilter: None,
             wide_sender_filter: None,
+            wide_sender_checkpoints: false,
             codec,
         }))
     }
@@ -2124,6 +2135,7 @@ pub(super) struct PacketRuntime {
     rank_route_candidates: u64,
     rank_prefilter_removed: u64,
     wide_sender_filter_removed: u64,
+    wide_sender_committed: Option<Vec<[u64; 3]>>,
     auto_prefilter: Option<AutoSenderPrefilter>,
     source_scratch: PacketSourceScratch,
     route_metadata: Option<PinnedStatus>,
@@ -2324,6 +2336,7 @@ impl PacketRuntime {
             rank_route_candidates: 0,
             rank_prefilter_removed: 0,
             wide_sender_filter_removed: 0,
+            wide_sender_committed: config.wide_sender_checkpoints.then(|| vec![[0; 3]]),
             auto_prefilter: config
                 .rank_prefilter
                 .filter(|prefilter| prefilter.adaptive)
@@ -2593,6 +2606,7 @@ impl PacketRuntime {
             "wide_sender_filter_auto": wide_sender_filter_auto,
             "wide_sender_filter_raw_remote_rows": self.sent_rows.saturating_add(self.wide_sender_filter_removed),
             "wide_sender_filter_removed_remote_rows": self.wide_sender_filter_removed,
+            "wide_sender_committed_counters": self.wide_sender_committed,
             "destination_local_rank_bytes": self.config.rank_id_bytes(),
             "destination_rank_logical_owner": match self.config.codec {
                 Some(PacketCodec::RankLocal { owner, .. }) => Some(owner),
@@ -2752,6 +2766,23 @@ impl PacketRuntime {
             let wide = self.config.wide_sender_filter_enabled();
             let bytes = (self.wire_record_bytes + self.wire_payload_bytes) as u64;
             auto.commit(source_depth, layer, bytes, wide);
+        }
+        // Checkpoint j follows expansion of source j-1. Retain the selector's
+        // bounded 64-layer horizon, even for an unlimited production run.
+        if source_depth < 64 {
+            let removed = self.wide_sender_filter_removed;
+            let raw = self.sent_rows.checked_add(removed);
+            if let Some(checkpoints) = &mut self.wide_sender_committed {
+                if let Some(raw) = raw.filter(|_| checkpoints.len() as u64 == source_depth + 1) {
+                    let policy = self
+                        .auto_prefilter
+                        .as_ref()
+                        .map_or(0, |auto| auto.committed_policy_removed_rows);
+                    checkpoints.push([raw, removed, policy]);
+                } else {
+                    self.wide_sender_committed = None;
+                }
+            }
         }
     }
 }

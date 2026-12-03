@@ -30,6 +30,44 @@ def _prefix_report(depth, seconds, peak=None):
     }
 
 
+@pytest.mark.parametrize("seconds", [8, 110])
+def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
+    from multigpubfs.distributed_launch import _execution_pilot_bound
+
+    start = list(range(13))
+    moves = []
+    for offset in range(12):
+        move = start.copy()
+        move[offset:offset + 2] = reversed(move[offset:offset + 2])
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    screen, states, certified = _execution_pilot_bound(graph)
+    assert (screen, states) == (19, 46_547_264)
+    assert certified[34] == 249_909_685
+
+    calls = []
+
+    def launch(key, _target, depth, _deadline):
+        calls.append((key, depth))
+        time = {"plain": 0.13, "challenger": 0.15}[key]
+        if depth > screen:
+            time = {"plain": 7.0, "challenger": 4.0}[key]
+        return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]))
+
+    winner, evidence = choose_execution(
+        graph, ("plain", "challenger"), "balanced", monotonic() + seconds, launch,
+        pilot_depth=screen, pilot_layer_sizes=certified,
+    )
+    assert calls[:2] == [("plain", screen), ("challenger", screen)]
+    if seconds < 10:
+        assert len(calls) == 2 and winner == "plain"
+    else:
+        deeper = calls[2][1]
+        assert deeper >= 34 and calls[2:] == [("plain", deeper), ("challenger", deeper)]
+        assert winner == "challenger" and evidence["matched_depth"] == deeper
+        assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])
+
+
 @pytest.mark.parametrize("route,count,seconds,winner", [
     ("permutation-self-loop", 9_000, 1.0, True),
     ("permutation-self-loop", 9_000, 3.0, False),
@@ -411,7 +449,9 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
     assert choose()[0] == direct
 
 
-@pytest.mark.parametrize("case", ["matched", "probe-only", "different-work", "trimmed-tail", "slower"])
+@pytest.mark.parametrize("case", [
+    "matched", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints", "timed-late-policy", "slower",
+])
 def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     from multigpubfs.memory_admission import WIDE_SENDER_FILTER_ARM as filtered, WIDE_SENDER_FILTER_CONTROL as control
 
@@ -419,7 +459,8 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
 
     def launch(candidate, _target, depth, _end):
         adaptive = candidate == filtered
-        trimmed = case == "trimmed-tail" and not adaptive
+        checkpointed = case in ("timed-checkpoints", "timed-late-policy")
+        trimmed = (case == "trimmed-tail" or checkpointed) and not adaptive
         depth -= int(trimmed)
         seconds = 1.0 if adaptive and case != "slower" else 2.0
         policy = {"first_committed_policy_removal_depth": 8,
@@ -430,6 +471,22 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                       wide_sender_filter_policy="auto" if adaptive else "off", wide_sender_filter_auto=policy,
                       wide_sender_filter_raw_remote_rows=16_000 + int(adaptive and case == "different-work"),
                       wide_sender_filter_removed_remote_rows=1000 if adaptive else 0)
+        if checkpointed:
+            start = 15 if case == "timed-late-policy" else 8
+            packet["wide_sender_committed_counters"] = [
+                [i * 1100, 100 + 100 * max(0, i - start), 100 * max(0, i - start)]
+                if adaptive and i >= 7 else [i * 1100, 0, 0] for i in range(depth + 1)
+            ]
+            if adaptive:
+                # This arm completes the extra source layer; only the common
+                # checkpoint is comparable to the timed control.
+                policy.update(first_committed_policy_removal_depth=start,
+                              committed_policy_removed_rows=100 * (depth - start))
+                packet["wide_sender_filter_raw_remote_rows"] = 1100 * depth
+                packet["wide_sender_filter_removed_remote_rows"] = 100 + 100 * (depth - start)
+            else:
+                # The control may already have sent part of its next layer.
+                packet["wide_sender_filter_raw_remote_rows"] = 1100 * depth + 987
         report = _prefix_report(depth, seconds)
         if trimmed:
             report["reason"] = "DEADLINE"
@@ -439,9 +496,10 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                                             for _ in range(2)])
 
     chosen, evidence = choose_execution(
-        _binary_graph(), (control, filtered), "balanced", monotonic() + 3, launch, pilot_depth=14,
+        _binary_graph(), (control, filtered), "balanced", monotonic() + 3, launch,
+        pilot_depth=16 if case in ("timed-checkpoints", "timed-late-policy") else 14,
     )
-    assert chosen == (filtered if case == "matched" else control)
+    assert chosen == (filtered if case in ("matched", "timed-checkpoints") else control)
     if case == "matched":
         comparison = evidence["wide_sender_filter_comparison"]
         assert comparison["policy_removed_by_rank"] == [800, 800]
@@ -456,6 +514,13 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 committed_policy_removed_rows=800, first_committed_policy_removal_depth=15,
             )
         assert not confirms_execution(evidence, late)
+    elif case == "timed-checkpoints":
+        comparison = evidence["wide_sender_filter_comparison"]
+        assert comparison["expansion_checkpoints"] == [0, 15]
+        assert comparison["raw_by_rank"] == [16_500, 16_500]
+        assert comparison["policy_removed_by_rank"] == [700, 700]
+        assert comparison["timing_basis"] == "commit_seconds"
+        assert comparison["heavy_window"]["expansion_checkpoints"] == [13, 15]
     elif case == "probe-only":
         assert evidence["attempts"][1]["comparison_excluded"] == "WIDE_SENDER_FILTER_NOT_EXERCISED"
     elif case == "slower":
