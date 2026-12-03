@@ -586,7 +586,8 @@ class BfsSession:
                 # Independent components may still certify every layer.
                 if archive_offsets_fit and (deadline is None or time.perf_counter() < deadline):
                     from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
-                                                    StarTranspositionLayers, TranspositionPathLayers)
+                                                    MatrixTranslationProductLayers, StarTranspositionLayers,
+                                                    TranspositionPathLayers)
 
                     paths = TranspositionPathLayers.compile(graph)
                     backend = "analytic_transposition_paths"
@@ -625,6 +626,9 @@ class BfsSession:
                             if binary is not None:
                                 paths = (binary if binary.has_analytic_distance else
                                          XorRelationLayers.compile(binary, check_analysis))
+                            if paths is None:
+                                paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
+                            if paths is not None:
                                 backend = getattr(paths, "backend", "analytic_xor")
                         except ProfileBudgetExpired:
                             paths = None

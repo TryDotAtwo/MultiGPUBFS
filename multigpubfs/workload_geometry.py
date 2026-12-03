@@ -1628,13 +1628,83 @@ class _CyclicPermutationFactor:
 
 
 @dataclass(frozen=True)
-class _IndependentPermutationPaths:
+class _EnumeratedTranslationFactor:
+    positions: tuple
+    seed: tuple
+    modulus: int
+    layers: tuple
+    distances: dict
+    parents: dict
+    period: int
+
+    @classmethod
+    def compile(cls, positions, seed, modulus, moves, state_limit, check):
+        if state_limit < 1:
+            return None
+        distances, parents, layers = {seed: 0}, {}, [(seed,)]
+        period = 0
+        while True:
+            depth = len(layers)
+            following = []
+            for state in layers[-1]:
+                if check is not None:
+                    check()
+                for shift, label in moves:
+                    child = _add_modular_shift(state, shift, modulus)
+                    if child not in distances:
+                        if len(distances) == state_limit:
+                            return None
+                        distances[child] = depth
+                        parents[child] = state, label
+                        following.append(child)
+                    elif period != 1:
+                        period = gcd(period, depth - distances[child])
+            if not following:
+                return cls(positions, seed, modulus, tuple(layers), distances, parents, period)
+            layers.append(tuple(following))
+
+    def layer_sizes(self):
+        return tuple(map(len, self.layers))
+
+    def iter_layer_states(self, depth):
+        return iter(self.layers[depth])
+
+    def start_distances(self, _check):
+        return self.distances
+
+    def target_distances(self, target, check):
+        # Translating a labeled word by target - state gives a bijection
+        # between walks from state to target and walks from seed to the delta.
+        shifted_target = tuple(seed + value for seed, value in zip(self.seed, target))
+        table = {}
+        for state in self.distances:
+            check()
+            delta = tuple((value - phase) % self.modulus for value, phase in zip(shifted_target, state))
+            table[state] = self.distances[delta]
+        return table, self.period
+
+    def shortest_word(self, state, _lookup, check):
+        reversed_word = []
+        while state != self.seed:
+            check()
+            state, label = self.parents[state]
+            reversed_word.append(label)
+        yield from reversed(reversed_word)
+
+
+def _add_modular_shift(state, shift, modulus):
+    return tuple((phase + delta) % modulus for phase, delta in zip(state, shift))
+
+
+@dataclass(frozen=True)
+class _IndependentProductPaths:
     backend = "analytic_independent_permutation"
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
-        | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor, ...
+        | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
+        | _EnumeratedTranslationFactor, ...
     ]
     moves_by_label: tuple
 
@@ -1681,11 +1751,11 @@ class _IndependentPermutationPaths:
             yield from factor.shortest_word(state, lookup, check)
 
 
-class _BinaryTransportPaths(_IndependentPermutationPaths):
+class _BinaryTransportPaths(_IndependentProductPaths):
     backend = "analytic_binary_transposition_transport"
 
 
-class _BinaryTranspositionWindowPaths(_IndependentPermutationPaths):
+class _BinaryTranspositionWindowPaths(_IndependentProductPaths):
     backend = "analytic_binary_transposition_window"
 
 
@@ -1705,11 +1775,41 @@ def _binary_window_edges(projected, start, check):
 
 
 @dataclass(frozen=True)
-class IndependentPermutationLayers(_IndependentPermutationPaths):
-    """Cartesian sums of enumerated and certified local distance layers."""
-
+class _IndependentProductLayers(_IndependentProductPaths):
     sizes: tuple
     domain: int
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.start)
+        component_depths = tuple(len(factor.layer_sizes()) - 1 for factor in self.components)
+        suffix_depth = [0] * (len(self.components) + 1)
+        for i in range(len(self.components) - 1, -1, -1):
+            suffix_depth[i] = suffix_depth[i + 1] + component_depths[i]
+
+        def visit(index, remaining):
+            if index == len(self.components):
+                yield tuple(state)
+                return
+            factor = self.components[index]
+            lower = max(0, remaining - suffix_depth[index + 1])
+            upper = min(remaining, component_depths[index])
+            for local_depth in range(lower, upper + 1):
+                for local_state in factor.iter_layer_states(local_depth):
+                    for position, value in zip(factor.positions, local_state):
+                        state[position] = value
+                    yield from visit(index + 1, remaining - local_depth)
+
+        yield from visit(0, depth)
+
+
+@dataclass(frozen=True)
+class IndependentPermutationLayers(_IndependentProductLayers):
+    """Cartesian sums of enumerated and certified local distance layers."""
 
     @classmethod
     def compile(cls, graph, *, check=None, complete_transpositions_only=False):
@@ -1853,35 +1953,8 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                 return _BinaryTranspositionWindowPaths(*path_args)
             if any(isinstance(factor, _BinaryTransportFactor) for factor in components):
                 return _BinaryTransportPaths(*path_args)
-            return _IndependentPermutationPaths(*path_args)
+            return _IndependentProductPaths(*path_args)
         return cls(*path_args, tuple(sizes), sum(sizes))
-
-    def layer_sizes(self):
-        return self.sizes
-
-    def iter_layer_states(self, depth):
-        if not 0 <= depth < len(self.sizes):
-            return
-        state = list(self.start)
-        component_depths = tuple(len(factor.layer_sizes()) - 1 for factor in self.components)
-        suffix_depth = [0] * (len(self.components) + 1)
-        for i in range(len(self.components) - 1, -1, -1):
-            suffix_depth[i] = suffix_depth[i + 1] + component_depths[i]
-
-        def visit(index, remaining):
-            if index == len(self.components):
-                yield tuple(state)
-                return
-            factor = self.components[index]
-            lower = max(0, remaining - suffix_depth[index + 1])
-            upper = min(remaining, component_depths[index])
-            for local_depth in range(lower, upper + 1):
-                for local_state in factor.iter_layer_states(local_depth):
-                    for position, value in zip(factor.positions, local_state):
-                        state[position] = value
-                    yield from visit(index + 1, remaining - local_depth)
-
-        yield from visit(0, depth)
 
 
 def _independent_permutation_components(start, generators, check):
@@ -2436,6 +2509,75 @@ class _ModularPhaseValues:
             if remainder == 0:
                 return phase
         raise ValueError("VALUE_OUTSIDE_MODULAR_PHASES")
+
+
+@dataclass(frozen=True)
+class MatrixTranslationProductLayers(_IndependentProductLayers):
+    """Cartesian products of bounded modular translation orbits."""
+
+    backend = "analytic_matrix_translation_product"
+    modulus: int
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        if action["kind"] != "matrix" or action["generators"][0]["modulo"] <= 2:
+            return None
+        modulus = action["generators"][0]["modulo"]
+        start = tuple(graph.start)
+        phases = _matrix_translation_phases(start, action, check)
+        if phases is None:
+            return None
+        cycles, vectors = phases
+        supports = ([axis for axis, shift in enumerate(vector) if shift] for vector in vectors)
+        groups = [(indices, labels) for indices, labels in _move_support_groups(len(cycles), supports, check) if labels]
+        if len(groups) < 2:
+            return None
+
+        components, sizes = [], [1]
+        moves_by_label = [None] * graph.generator_count
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        for indices, labels in groups:
+            if check is not None:
+                check()
+            positions = tuple(cycles[axis][0][0] for axis in indices)
+            strides = tuple(cycles[axis][1].stride for axis in indices)
+            seed = tuple(start[position] for position in positions)
+            first_label = {}
+            for label in labels:
+                shift = tuple(vectors[label][axis] * stride for axis, stride in zip(indices, strides))
+                first_label.setdefault(shift, label)
+                moves_by_label[label] = len(components), shift
+            local_width = len(positions)
+            expansion_work = local_width * len(first_label)
+            state_limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
+            factor = _EnumeratedTranslationFactor.compile(positions, seed, modulus, tuple(first_label.items()),
+                                                          state_limit, check)
+            if factor is None:
+                return None
+            states = len(factor.distances)
+            remaining_states -= states
+            remaining_elements -= states * local_width
+            remaining_work -= states * expansion_work
+            counts = factor.layer_sizes()
+            remaining_coefficients -= len(sizes) * len(counts)
+            if remaining_coefficients < 0:
+                return None
+            sizes = _convolve_layers(sizes, counts, check)
+            components.append(factor)
+
+        # Projecting any word onto the disjoint supports gives the sum of
+        # their distance lower bounds. Concatenating witnesses attains it.
+        return cls(start, tuple(components), tuple(moves_by_label), tuple(sizes), sum(sizes), modulus)
+
+    def window_step(self, state, move):
+        return _add_modular_shift(state, move, self.modulus)
 
 
 def _move_support_groups(width, supports, check):

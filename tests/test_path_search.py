@@ -1168,6 +1168,48 @@ def test_session_analytic_cyclic_translation_factors_disjoint_supports(tmp_path,
     assert window.report["completed_through_length"] == 3
 
 
+def test_session_certifies_dependent_modular_product_layers_and_words(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs import workload_geometry
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def translate(x, y, z):
+        return [1, 0, 0, x,
+                0, 1, 0, y,
+                0, 0, 1, z,
+                0, 0, 0, 1], 6
+
+    steps = [(0, 0, 0), (1, 0, 0), (0, 2, 0), (1, 2, 0), (0, 0, 3), (1, 2, 0)]
+    graph = GraphDefinition.matrix(4, 1, [translate(*step) for step in steps], [1, 1, 1, 1])
+    assert workload_geometry.CyclicTranslationLayers.compile(graph) is None
+    targets = [[2, 2, 4, 1], [2, 3, 4, 1], [2, 3, 4, 0]]
+    exact = graph.exact_layers(36)
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact))
+    assert sum(traversal.layer_sizes) == 36
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    for result in (traversal, nearest, window):
+        assert result.report["backend"] == "analytic_matrix_translation_product"
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (1, (4, 0, 5)) in expected
+    assert window.report["completed_through_length"] == 3
+
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 17)
+    assert workload_geometry.MatrixTranslationProductLayers.compile(graph) is None
+
+
 def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
