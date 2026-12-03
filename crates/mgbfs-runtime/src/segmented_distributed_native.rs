@@ -5,6 +5,7 @@ use crate::{
     generic_memory::GenericMemoryPlan,
     generic_native::{Buffer, GenericNativeBfs, Stream},
     permutation_bitmap::{BinaryMatrixRank, BitmapOwnerIntervals},
+    rotation_rank::RotationRank,
     segmented_history::{
         fit_packed_bitmap_segment_layout, fit_segment_layout_compact,
         fit_sorted_segment_layout_with_row_metadata, BitmapPack4Dictionary,
@@ -1649,6 +1650,7 @@ struct BitmapState {
     immutable_routes: Option<BitmapRouteFns>,
     xor: Option<(CompactXorRouteFn, Buffer)>,
     product_program: Option<(Buffer, u32)>,
+    rotation: Option<(RotationRank, Buffer)>,
     dense_pull: Option<dense::DensePullPlan>,
     weighted_owners: Option<WeightedBitmapOwners>,
 }
@@ -2679,6 +2681,9 @@ impl SegmentedDistributedBfs {
                     WeightedDenseAction::Ordinal => {
                         crate::segmented_strategy::bitmap_dense_weighted_ordinal_abi_ready()
                     }
+                    WeightedDenseAction::Rotation => {
+                        crate::segmented_strategy::bitmap_dense_weighted_rotation_abi_ready()
+                    }
                 };
                 if !abi_ready {
                     return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
@@ -2722,35 +2727,58 @@ impl SegmentedDistributedBfs {
             }
             let mut rank_packet = None;
             let mut weighted_owners = None;
-            if let Some(action @ (WeightedDenseAction::Adjacent | WeightedDenseAction::Ordinal)) =
-                weighted_action
+            let mut rotation = None;
+            if let Some(
+                action @ (WeightedDenseAction::Adjacent
+                | WeightedDenseAction::Ordinal
+                | WeightedDenseAction::Rotation),
+            ) = weighted_action
             {
-                let ordinal = action == WeightedDenseAction::Ordinal;
-                let domain = if ordinal {
-                    let mgbfs_core::graph_definition::GraphAction::Permutation {
-                        generators, ..
-                    } = &g.action
-                    else {
-                        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
-                    };
-                    crate::permutation_bitmap::PositionOrbitDomain::weighted_ordinal(
-                        &g.start, generators,
-                    )?
-                } else {
-                    weighted_adjacent_domain(g)
-                        .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?
-                };
                 let ends = weighted_dense_owner_ends
                     .filter(|ends| ends.len() == p.world as usize)
                     .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
-                weighted_owners = Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
-                rank_packet = packet_config.and_then(|config| {
-                    if ordinal {
-                        config.enable_weighted_ordinal_ranks(domain, p.world, rank)
-                    } else {
-                        config.enable_weighted_adjacent_ranks(domain, p.world, rank)
+                match action {
+                    WeightedDenseAction::Rotation => {
+                        let codec = RotationRank::compile(g)?;
+                        weighted_owners = Some(BitmapOwnerIntervals::from_orbit_aligned_ends(
+                            codec.rings(),
+                            codec.phases(),
+                            ends.to_vec(),
+                        )?);
+                        rank_packet = packet_config.and_then(|config| {
+                            config.enable_weighted_rotation_ranks(codec.total(), p.world, rank)
+                        });
+                        rotation = Some(codec);
                     }
-                });
+                    WeightedDenseAction::Ordinal => {
+                        let mgbfs_core::graph_definition::GraphAction::Permutation {
+                            generators,
+                            ..
+                        } = &g.action
+                        else {
+                            return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
+                        };
+                        let domain =
+                            crate::permutation_bitmap::PositionOrbitDomain::weighted_ordinal(
+                                &g.start, generators,
+                            )?;
+                        weighted_owners =
+                            Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
+                        rank_packet = packet_config.and_then(|config| {
+                            config.enable_weighted_ordinal_ranks(domain, p.world, rank)
+                        });
+                    }
+                    WeightedDenseAction::Adjacent => {
+                        let domain = weighted_adjacent_domain(g)
+                            .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
+                        weighted_owners =
+                            Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
+                        rank_packet = packet_config.and_then(|config| {
+                            config.enable_weighted_adjacent_ranks(domain, p.world, rank)
+                        });
+                    }
+                    WeightedDenseAction::Mixed => unreachable!(),
+                }
                 if rank_packet.is_none() {
                     return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
                 }
@@ -3183,6 +3211,9 @@ impl SegmentedDistributedBfs {
                 descriptor["bitmap_weighted_ordinal_rank"] =
                     (weighted_action == Some(WeightedDenseAction::Ordinal)).into();
             }
+            if let Some(codec) = &rotation {
+                descriptor["bitmap_rotation_rank"] = codec.describe();
+            }
             Ok((
                 p,
                 strategy_advertisement,
@@ -3212,6 +3243,7 @@ impl SegmentedDistributedBfs {
                 mixed_rank_interval,
                 weighted_owners,
                 matrix_bitmap,
+                rotation,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -3245,6 +3277,7 @@ impl SegmentedDistributedBfs {
             mixed_rank_interval,
             weighted_owners,
             matrix_bitmap,
+            rotation,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3412,16 +3445,18 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
-            let bitmap_size = matrix_bitmap
-                .as_ref()
-                .map(BinaryMatrixRank::size)
-                .or_else(|| {
-                    bitmap_domain.as_ref().map(|domain| {
-                        xor_span_layout
-                            .as_ref()
-                            .map_or(domain.size(), |(size, _)| *size)
+            let bitmap_size = rotation.as_ref().map(RotationRank::total).or_else(|| {
+                matrix_bitmap
+                    .as_ref()
+                    .map(BinaryMatrixRank::size)
+                    .or_else(|| {
+                        bitmap_domain.as_ref().map(|domain| {
+                            xor_span_layout
+                                .as_ref()
+                                .map_or(domain.size(), |(size, _)| *size)
+                        })
                     })
-                });
+            });
             let page_map = if let Some(size) = bitmap_size {
                 Some(
                     crate::permutation_bitmap::BitmapPageMap::new(size, p.world, owner_page)
@@ -3546,7 +3581,9 @@ impl SegmentedDistributedBfs {
                 return Err("SEGMENTED_SPILL_SIZE".into());
             }
             let mut h = state_hash(&g.start, seed, bits);
-            if matrix_bitmap.is_some() {
+            if let Some(codec) = &rotation {
+                h = codec.encode(&g.start)?;
+            } else if matrix_bitmap.is_some() {
                 h = 0;
             } else if let Some(domain) = &bitmap_domain {
                 h = if let Some(suffix) = owner_suffix {
@@ -3859,9 +3896,15 @@ impl SegmentedDistributedBfs {
                     .iter()
                     .position(|&physical| physical == rank)
                     .ok_or("BITMAP_OWNER_MAP")? as u32;
-                let storage_domain = xor_span_layout
-                    .as_ref()
-                    .map_or(domain_size, |(size, _)| *size);
+                let storage_domain =
+                    rotation
+                        .as_ref()
+                        .map(RotationRank::total)
+                        .unwrap_or_else(|| {
+                            xor_span_layout
+                                .as_ref()
+                                .map_or(domain_size, |(size, _)| *size)
+                        });
                 let (owner_len, bytes, owner_boundary, weighted_owners) = if let Some(intervals) =
                     &weighted_owners
                 {
@@ -3960,6 +4003,7 @@ impl SegmentedDistributedBfs {
                     && packet_config.is_some()
                     && pack4.is_none()
                     && matrix_bitmap.is_none()
+                    && rotation.is_none()
                     && domain_size <= 1u64 << 32
                     && std::env::var("MGBFS_SEGMENT_BITMAP_XOR_ROUTE").as_deref() == Ok("1")
                 {
@@ -4016,6 +4060,13 @@ impl SegmentedDistributedBfs {
                         Ok((storage, *generators))
                     })
                     .transpose()?;
+                let rotation = rotation
+                    .map(|codec| -> Result<_> {
+                        let device_program = Buffer::new(size_of_val(codec.program()), d)?;
+                        device_program.upload(codec.program())?;
+                        Ok((codec, device_program))
+                    })
+                    .transpose()?;
                 Some(BitmapState {
                     dense,
                     domain: BitmapDeviceDomain {
@@ -4045,6 +4096,7 @@ impl SegmentedDistributedBfs {
                     immutable_routes,
                     xor,
                     product_program,
+                    rotation,
                     dense_pull,
                     weighted_owners,
                 })
@@ -5367,6 +5419,9 @@ impl SegmentedDistributedBfs {
             &self.host_owner_map,
         );
         if let Some(bitmap) = &self.bitmap {
+            if let Some((codec, _)) = &bitmap.rotation {
+                out["bitmap_rotation_rank"] = codec.describe();
+            }
             if let Some(owners) = &bitmap.weighted_owners {
                 out["bitmap_owner_layout"] = "weighted-rank-interval".into();
                 out["bitmap_owner_page"] = 0.into();

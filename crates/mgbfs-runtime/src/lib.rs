@@ -121,6 +121,9 @@ mod segmented_distributed_native;
 
 pub mod permutation_bitmap;
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod rotation_rank;
+
 #[cfg(any(feature = "cuda", test))]
 mod path_meeting;
 

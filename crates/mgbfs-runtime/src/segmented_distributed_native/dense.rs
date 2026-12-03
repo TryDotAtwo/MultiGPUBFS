@@ -1446,6 +1446,54 @@ impl DenseBitmap {
         if count == 0 {
             return Ok(vec![]);
         }
+        if let Some((codec, _)) = &bitmap.rotation {
+            self.index(*range, bitmap.owner_len, false, stream)?;
+            let bytes = (count as usize)
+                .checked_mul(size_of::<u64>())
+                .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+            let ids = Buffer::new(bytes, device)?;
+            let status = Buffer::new(size_of::<u32>(), device)?;
+            let selection = (|| {
+                crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+                    cudaMemsetAsync(status.ptr, 0, status.bytes, stream)
+                })?;
+                self.select_locals_into(
+                    bitmap,
+                    range.bank,
+                    range.begin,
+                    count,
+                    ids.ptr.cast(),
+                    status.ptr.cast(),
+                    stream,
+                )
+            })();
+            // Both allocations stay reserved until the queued selection is
+            // finished, including when a launcher reports a failure.
+            let settled = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(stream)
+            });
+            selection?;
+            settled?;
+            let mut error = 0u32;
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy((&mut error as *mut u32).cast(), status.ptr, status.bytes, 2)
+            })?;
+            if error != 0 {
+                return Err(format!("DENSE_BITMAP_SAMPLE_STATUS_{error}"));
+            }
+            let mut locals = vec![0u64; count as usize];
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(locals.as_mut_ptr().cast(), ids.ptr, bytes, 2)
+            })?;
+            let owners = bitmap
+                .weighted_owners
+                .as_ref()
+                .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+            return locals
+                .into_iter()
+                .map(|local| codec.decode(owners.intervals.reconstruct(bitmap.owner, local)?))
+                .collect();
+        }
         let width = bitmap.domain.elements as usize;
         let words = (count as usize)
             .checked_mul(width)

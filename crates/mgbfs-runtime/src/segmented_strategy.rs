@@ -1078,6 +1078,7 @@ pub(crate) enum WeightedDenseAction {
     Mixed,
     Adjacent,
     Ordinal,
+    Rotation,
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -1088,14 +1089,21 @@ pub(crate) fn bitmap_dense_weighted_action() -> Result<WeightedDenseAction, &'st
         _ => return Err("BITMAP_WEIGHTED_ORDINAL_OPTION_INVALID"),
     };
     let adjacent = std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() == Ok("1");
+    let rotation = match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => return Err("BITMAP_WEIGHTED_ROTATION_OPTION_INVALID"),
+    };
     match (
         ordinal,
         adjacent,
+        rotation,
         std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref(),
     ) {
-        (false, false, Ok("1")) => Ok(WeightedDenseAction::Mixed),
-        (false, true, Ok("0")) => Ok(WeightedDenseAction::Adjacent),
-        (true, false, Ok("0")) => Ok(WeightedDenseAction::Ordinal),
+        (false, false, false, Ok("1")) => Ok(WeightedDenseAction::Mixed),
+        (false, true, false, Ok("0")) => Ok(WeightedDenseAction::Adjacent),
+        (true, false, false, Ok("0")) => Ok(WeightedDenseAction::Ordinal),
+        (false, false, true, Ok("0")) => Ok(WeightedDenseAction::Rotation),
         _ => Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION"),
     }
 }
@@ -1139,6 +1147,12 @@ pub fn bitmap_dense_weighted_adjacent_abi_ready() -> bool {
 
 pub fn bitmap_dense_weighted_ordinal_abi_ready() -> bool {
     bitmap_dense_weighted_rank_wire_abi_ready(b"mgbfs_segmented_compact_ordinal_weighted_rank_v1\0")
+}
+
+pub fn bitmap_dense_weighted_rotation_abi_ready() -> bool {
+    bitmap_dense_weighted_rank_wire_abi_ready(
+        b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0",
+    )
 }
 
 pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {

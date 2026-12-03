@@ -1097,6 +1097,17 @@ type DenseWeightedOrdinalRouteFn = unsafe extern "C" fn(
     u32,
     *mut c_void,
 ) -> i32;
+type DenseWeightedRotationRouteFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u32,
+    u32,
+    u32,
+    *const u64,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
 
 #[derive(Clone, Copy)]
 enum DenseAdjacentRoute {
@@ -1112,6 +1123,7 @@ enum DenseRankAction {
     Binary = 2,
     Mixed = 3,
     Ordinal = 4,
+    Rotation = 5,
 }
 
 #[repr(C)]
@@ -1231,6 +1243,7 @@ pub(super) struct PacketConfig {
     pack4_route: Option<Pack4PacketRouteFn>,
     adjacent_rank_route: Option<DenseAdjacentRoute>,
     ordinal_rank_route: Option<DenseWeightedOrdinalRouteFn>,
+    rotation_rank_route: Option<DenseWeightedRotationRouteFn>,
     product_rank_route: Option<DenseProductRoute>,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
@@ -1304,6 +1317,7 @@ impl PacketConfig {
             pack4_route: None,
             adjacent_rank_route: None,
             ordinal_rank_route: None,
+            rotation_rank_route: None,
             product_rank_route: None,
             mixed_rank_action: false,
             rank_action: None,
@@ -1325,6 +1339,7 @@ impl PacketConfig {
             DenseRankAction::Binary => "product",
             DenseRankAction::Mixed => "mixed",
             DenseRankAction::Ordinal => "ordinal",
+            DenseRankAction::Rotation => "rotation",
         })
     }
 
@@ -1385,6 +1400,15 @@ impl PacketConfig {
         self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Ordinal)
     }
 
+    pub(super) fn enable_weighted_rotation_ranks(
+        self,
+        domain: u64,
+        world: u32,
+        owner: u32,
+    ) -> Option<Self> {
+        self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Rotation)
+    }
+
     fn enable_weighted_rank_wire(
         mut self,
         domain: u64,
@@ -1400,6 +1424,9 @@ impl PacketConfig {
                 get(b"mgbfs_segmented_compact_adjacent_weighted_rank_v1\0")
             }
             DenseRankAction::Ordinal => get(b"mgbfs_segmented_compact_ordinal_weighted_rank_v1\0"),
+            DenseRankAction::Rotation => {
+                get(b"mgbfs_segmented_compact_rotation_weighted_rank_v1\0")
+            }
             _ => return None,
         };
         let codec = get(b"mgbfs_segmented_dense_global_rank_packet_v1\0");
@@ -1421,6 +1448,11 @@ impl PacketConfig {
             DenseRankAction::Ordinal => {
                 self.ordinal_rank_route = Some(unsafe {
                     std::mem::transmute::<*mut c_void, DenseWeightedOrdinalRouteFn>(route)
+                });
+            }
+            DenseRankAction::Rotation => {
+                self.rotation_rank_route = Some(unsafe {
+                    std::mem::transmute::<*mut c_void, DenseWeightedRotationRouteFn>(route)
                 });
             }
             _ => return None,
@@ -1456,7 +1488,7 @@ impl PacketConfig {
             DenseRankAction::RelativeAdjacent => {
                 get(b"mgbfs_segmented_compact_relative_adjacent_rank_v1\0")
             }
-            DenseRankAction::Ordinal => return None,
+            DenseRankAction::Ordinal | DenseRankAction::Rotation => return None,
         };
         let codec = get(b"mgbfs_segmented_dense_rank_packet_v1\0");
         let bitmap_owner = get(b"mgbfs_bitmap_accept_packet_v1\0");
@@ -1831,6 +1863,7 @@ impl PacketConfig {
             pack4_route,
             adjacent_rank_route: None,
             ordinal_rank_route: None,
+            rotation_rank_route: None,
             product_rank_route: None,
             mixed_rank_action: false,
             rank_action: None,
@@ -2916,6 +2949,9 @@ impl PacketRuntime {
             };
             receipt.extend(fields);
         }
+        if self.config.rotation_rank_route.is_some() {
+            receipt.insert("rotation_rank_action".into(), true.into());
+        }
         serde_json::Value::Object(receipt)
     }
     fn enqueue_transmit(&mut self, staged: StagedSend) -> Result<()> {
@@ -3638,6 +3674,7 @@ impl SegmentedDistributedBfs {
             .ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
         if transport.config.adjacent_rank_route.is_some()
             || transport.config.ordinal_rank_route.is_some()
+            || transport.config.rotation_rank_route.is_some()
             || transport.config.product_rank_route.is_some()
         {
             let bitmap = self
@@ -3770,6 +3807,31 @@ impl SegmentedDistributedBfs {
                         )?;
                     }
                 }
+            } else if let Some(route) = transport.config.rotation_rank_route {
+                let (codec, program) = bitmap
+                    .rotation
+                    .as_ref()
+                    .ok_or("BITMAP_ROTATION_RANK_PROGRAM_MISSING")?;
+                let ends = bitmap
+                    .weighted_owners
+                    .as_ref()
+                    .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+                crate::generic_native::checked!(
+                    mgbfs_segmented_compact_rotation_weighted_rank_v1,
+                    unsafe {
+                        route(
+                            &args,
+                            program.ptr.cast(),
+                            self.base.generators,
+                            u32::from(codec.even()),
+                            ends.device_ends.ptr.cast(),
+                            scratch.ptr,
+                            scratch.bytes,
+                            transport.producer_rows,
+                            stream,
+                        )
+                    }
+                )?;
             } else if let Some(route) = transport.config.ordinal_rank_route {
                 let ends = bitmap
                     .weighted_owners

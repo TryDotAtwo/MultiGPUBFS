@@ -953,9 +953,12 @@ fn admit(
         _ => return Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID".into()),
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
-    if let Some(ends) = weighted_ends {
+    if let Some((ends, rotation)) = weighted_ends {
         receipt["weighted_dense_owner_ends"] = serde_json::json!(ends);
         receipt["weighted_dense_admission"] = "LIVE_RANK_ALLOCATION_REQUIRED".into();
+        if let Some(rotation) = rotation {
+            receipt["bitmap_rotation_rank"] = rotation.describe();
+        }
     }
     Ok(receipt)
 }
@@ -968,7 +971,7 @@ fn plan_weighted_dense_owners(
     plans: &[Plan],
     inventory: &[serde_json::Value],
     reserve: u64,
-) -> Result<Vec<u64>> {
+) -> Result<(Vec<u64>, Option<crate::rotation_rank::RotationRank>)> {
     use crate::permutation_bitmap::{BitmapOwnerIntervals, PositionOrbitDomain};
     use crate::segmented_strategy::{bitmap_dense_weighted_action, WeightedDenseAction};
 
@@ -982,7 +985,8 @@ fn plan_weighted_dense_owners(
     let GraphAction::Permutation { generators, .. } = &graph.action else {
         return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
     };
-    let (domain, program_words) = match bitmap_dense_weighted_action()? {
+    let mut rotation = None;
+    let (domain, program_bytes) = match bitmap_dense_weighted_action()? {
         WeightedDenseAction::Mixed => {
             let domain = PositionOrbitDomain::new(&graph.start, generators)?;
             if domain.xor_generator_masks(generators).is_some() {
@@ -991,7 +995,7 @@ fn plan_weighted_dense_owners(
             let program = domain
                 .rank_transition_program(generators)
                 .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
-            (domain.size(), program.len())
+            (domain.size(), std::mem::size_of_val(program.as_slice()))
         }
         WeightedDenseAction::Adjacent => {
             if !crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready() {
@@ -1010,11 +1014,20 @@ fn plan_weighted_dense_owners(
                 0,
             )
         }
+        WeightedDenseAction::Rotation => {
+            if !crate::segmented_strategy::bitmap_dense_weighted_rotation_abi_ready() {
+                return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+            }
+            let codec = crate::rotation_rank::RotationRank::compile(graph)?;
+            let shape = (codec.total(), std::mem::size_of_val(codec.program()));
+            rotation = Some(codec);
+            shape
+        }
     };
     if domain < plans.len() as u64 {
         return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_NONEMPTY_OWNERS".into());
     }
-    let descriptor_bytes = 8 * (program_words + plans.len()) as u64;
+    let descriptor_bytes = (program_bytes + 8 * plans.len()) as u64;
     let capacities = |charge_workspace: bool| {
         plans
             .iter()
@@ -1043,10 +1056,24 @@ fn plan_weighted_dense_owners(
     };
     // When the estimates are too tight, retain any possible exact layout at
     // the compulsory plane floor. Actual readiness must still verify it.
-    let intervals = BitmapOwnerIntervals::fit(domain, &capacities(true))
-        .or_else(|_| BitmapOwnerIntervals::fit(domain, &capacities(false)))
+    let fit = |charge_workspace| {
+        let capacities = capacities(charge_workspace);
+        if let Some(codec) = &rotation {
+            BitmapOwnerIntervals::fit_orbits(codec.rings(), codec.phases(), &capacities)
+        } else {
+            BitmapOwnerIntervals::fit(domain, &capacities)
+        }
+    };
+    if rotation
+        .as_ref()
+        .is_some_and(|codec| codec.rings() < plans.len() as u64)
+    {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_NONEMPTY_OWNERS".into());
+    }
+    let intervals = fit(true)
+        .or_else(|_| fit(false))
         .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
-    Ok(intervals.ends().to_vec())
+    Ok((intervals.ends().to_vec(), rotation))
 }
 /// Query only this rank's physical GPU; remote IDs must never be queried here.
 pub fn local_info(args: &[String]) -> Result<()> {
