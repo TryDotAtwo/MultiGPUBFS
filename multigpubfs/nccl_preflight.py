@@ -15,7 +15,7 @@ import time
 
 from .process_control import NativeGraphAdmissionError
 from .metadata_io import read_json
-from .memory_admission import DENSE_COLOR_BITS_ENV
+from .memory_admission import DENSE_COLOR_BITS_ENV, WEIGHTED_INTERVAL_ENV
 
 MiB = 1 << 20
 _MAX_PREFIX_RECEIPTS = 32
@@ -133,9 +133,11 @@ def _preflight_cache_key(native, devices, env, graph):
 
 
 def _rehearsal_capacity(env):
-    # Two-bit Push admits the entire fixed arena and stops at a layer or time
-    # boundary. Its native contract rejects a separate hard cap on layer rows.
-    return None if env.get(DENSE_COLOR_BITS_ENV) == '2' else _PREFIX_CAPACITY
+    # These plans already admit a fixed arena and stop at a layer or time
+    # boundary. A separate cap on layer rows would invalidate their plan.
+    if env.get(DENSE_COLOR_BITS_ENV) == '2' or env.get(WEIGHTED_INTERVAL_ENV) == '1':
+        return None
+    return _PREFIX_CAPACITY
 
 
 def _run_graph_prefix(root):

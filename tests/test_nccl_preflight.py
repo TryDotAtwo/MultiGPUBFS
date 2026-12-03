@@ -15,6 +15,12 @@ class ReserveTests(unittest.TestCase):
 
 class CoordinatorTests(unittest.TestCase):
  def test_two_bit_rehearsal_keeps_both_time_and_layer_limits_without_a_row_cap(self):
+  self._check_fixed_arena_rehearsal({'MGBFS_DENSE_COLOR_BITS':'2'})
+
+ def test_weighted_rehearsal_keeps_both_time_and_layer_limits_without_a_row_cap(self):
+  self._check_fixed_arena_rehearsal({'MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL':'1'})
+
+ def _check_fixed_arena_rehearsal(self, env):
   import json, os, tempfile
   from pathlib import Path
   from types import SimpleNamespace
@@ -24,7 +30,6 @@ class CoordinatorTests(unittest.TestCase):
 
   graph=GraphDefinition.permutation([[1,0]],[0,1])
   devices=[0,1]
-  env={'MGBFS_DENSE_COLOR_BITS':'2'}
   backend='permutation_bitmap'
   report=dict(status='COMPLETE',reason='EXHAUSTED',layer_sizes=[1,1])
   with tempfile.TemporaryDirectory() as d, patch('multigpubfs.launch.run_graph',return_value=report) as run:
