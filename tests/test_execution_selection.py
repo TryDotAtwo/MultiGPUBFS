@@ -729,6 +729,9 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
         assert evidence["production_wide_sender_filter"]["generated_by_rank"] == [23_800, 23_800]
     elif case == "probe-only":
         assert evidence["attempts"][1]["comparison_excluded"] == "WIDE_SENDER_FILTER_NOT_EXERCISED"
+    elif case == "boundary-saturated":
+        assert "wide_sender_filter_comparison" not in evidence
+        assert evidence["attempts"][1]["comparison_excluded"] == "WIDE_SENDER_FILTER_NOT_EXERCISED"
     elif case == "boundary-mismatched-route":
         assert evidence["attempts"][1]["comparison_excluded"] == "COMPACT_BOUNDARY_ROUTE_NOT_VERIFIED"
     elif case == "slower":
