@@ -93,6 +93,51 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
     assert launches == [expected_ms] and env[inherited_key] == "9999"
 
 
+def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypatch):
+    from multigpubfs import distributed_launch
+    from multigpubfs.graph_definition import GraphDefinition
+
+    start = list(range(13))
+    generators = []
+    for left in range(len(start) - 1):
+        move = start.copy()
+        move[left], move[left + 1] = move[left + 1], move[left]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    layers = graph.exact_layer_sizes(1)
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), scratch=tmp_path,
+                              store=None, sequence=1, _local_device=lambda: 0)
+    plan = {"world": 2, "shards": 1, "batch": 64, "queue_capacity": 128}
+    admission = dict(plan=plan, rank_plans=[plan, plan], owner_cuts=[0, 1 << 31, 1 << 32])
+    launches = []
+
+    def run_trials(_store, _rank, _world, deadline, _admit, _launch, choose, *, max_trials, **_):
+        def probe(variant, _cutoff):
+            if len(launches) == max_trials:
+                return None
+            candidate, depth, _lease = variant
+            finalist = len(launches) >= 2
+            launches.append(candidate)
+            seconds = 1.0 if (candidate == "packed") == finalist else 2.0
+            report = dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT", bfs_seconds=seconds,
+                          layer_sizes=layers[:depth + 1])
+            return admission, [report]
+
+        return choose(deadline, probe)
+
+    monkeypatch.setattr(external_pilots, "run_execution_trials", run_trials)
+    monkeypatch.setattr(distributed_launch, "_execution_prefix", lambda _plan, reports: reports[0])
+    inventory = {"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}
+    result = distributed_launch.profile_external_execution(
+        graph, "mgbfs", {"current": {}, "packed": {}}, "balanced", "current", [inventory, inventory],
+        cluster, time.monotonic() + 40, dense_domains={},
+    )
+
+    assert launches == ["current", "packed", "current", "packed"]
+    assert result["evidence"]["screening"]["selected"] == "current"
+    assert result["evidence"]["final_round"]["selected"] == result["selected"] == "packed"
+
+
 def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monkeypatch):
     first_trial = "segmented-profile/trial-0"
     delay = 0.82

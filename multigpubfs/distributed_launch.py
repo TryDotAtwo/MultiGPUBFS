@@ -343,6 +343,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         return {'selected': fallback, 'evidence': {'status': 'COLD_INVENTORY_UNAVAILABLE', 'selected': fallback}}
     candidates = tuple(environments) if candidates is None else tuple(candidates)
     geometry_by_arm = geometry_by_arm or {}
+    depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
     if save_all_states:
         archive_directory.mkdir(parents=True, exist_ok=True)
@@ -412,7 +413,6 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     graph, native, {key: environments[key] for key in group}, cold,
                     time.monotonic() + max(0.0, end - time.perf_counter()), scratch=directory,
                 )
-            depth, states, certified_layers = _execution_pilot_bound(graph)
             soft_deadline = (soft_deadline_capable and preset == 'balanced' and not save_all_states
                              and certified_layers is None)
 
@@ -485,7 +485,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
         signature = hashlib.sha256(json.dumps([save_all_states, context], sort_keys=True).encode()).hexdigest()
-        max_trials = execution_trial_bound(candidates, preset, environments)
+        max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
         return run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
                                     prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
                                     rank_context=signature)

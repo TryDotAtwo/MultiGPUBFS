@@ -2344,11 +2344,12 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     ]))
 
 
-def execution_trial_bound(candidates, preset, external_candidates):
+def execution_trial_bound(candidates, preset, external_candidates, *, certified_pilot_depth=None):
     """Bound collective launches, including required finalist controls."""
     candidates = set(candidates)
     external = candidates.intersection(external_candidates)
-    if len(candidates) <= _FINAL_PILOT_COUNT:
+    certified_extension = certified_pilot_depth is not None and len(candidates) > 1
+    if len(candidates) <= _FINAL_PILOT_COUNT and not certified_extension:
         return len(external)
     controls = sum(alternate in candidates and control in external
                    for alternate, control in _matched_controls(candidates))
