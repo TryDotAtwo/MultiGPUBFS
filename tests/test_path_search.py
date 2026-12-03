@@ -1309,6 +1309,70 @@ def test_session_composes_modular_translation_with_directed_matrix_block(tmp_pat
         assert set(fallback.iter_layer_states(depth)) == set(map(tuple, layer))
 
 
+def test_session_certifies_synchronous_directed_matrix_blocks(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 10)
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def graph_for(moves):
+        return GraphDefinition.matrix(
+            3, 1, [([x, 0, 0, 0, y, 0, 0, 0, 1], 5) for x, y in moves], [1, 1, 1],
+        )
+
+    moves = list(product((1, 2, 0), (1, 3, 0)))
+    joint = moves.index((2, 3))
+    alias = len(moves)
+    graph = graph_for([*moves, moves[joint]])
+    exact = graph.exact_layers(25)
+    targets = [[2, 3, 1], [0, 2, 1], [2, 3, 0]]
+    expected = _oracle(graph, targets, 3)
+    assert {(0, (joint,)), (0, (alias,)), (0, (0, alias))} <= expected.keys()
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=2)
+
+    assert all(result.report["backend"] == "analytic_matrix_block_product"
+               for result in (traversal, nearest, window))
+    assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 1
+    assert nearest.status == window.status == "COMPLETE"
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert window.report["completed_through_length"] == 3 and _records(window) == expected
+
+    # Both local catalogues remain complete while their joint catalogue has a hole.
+    incomplete = graph_for([move for move in moves if move != (2, 3)])
+    assert workload_geometry.MatrixBlockProductLayers.compile(incomplete) is None
+    assert tuple(targets[0]) in set(map(tuple, incomplete.exact_layers(25)[2]))
+
+
+def test_session_counts_synchronous_matrix_product_without_global_expansion(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    factors = 4
+    generators = [
+        ([scale if row == col else 0 for row, scale in enumerate(scales) for col in range(factors)], 64)
+        for scales in product((1, 5, 0), repeat=factors) if any(scale != 1 for scale in scales)
+    ]
+    graph = GraphDefinition.matrix(factors, 1, generators, [1] * factors)
+    # Multiplication by 5 has order 16 modulo 64 on the initial 1.
+    # Reset adds the extra element at depth 1. Each joint ball is the product.
+    balls = [0, 1, *((depth + 2)**factors for depth in range(1, 16))]
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph)
+    assert result.report["backend"] == "analytic_matrix_block_product"
+    assert result.bfs_completed and result.layer_sizes == [b - a for a, b in zip(balls, balls[1:])]
+    assert sum(result.layer_sizes) == 17**factors
+
+
 def test_session_counts_large_modular_box_with_directed_matrix_block(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.workload_geometry import MatrixTranslationProductLayers

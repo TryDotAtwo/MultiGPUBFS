@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from itertools import combinations, permutations, product, zip_longest
+from itertools import chain, combinations, permutations, product, zip_longest
 from math import comb, factorial, gcd, isqrt, lcm, prod
 
 from .graph_definition import wrap_i64
@@ -1704,6 +1704,15 @@ def _apply_matrix_block(state, move, modulus):
     return tuple(result)
 
 
+def _project_matrix_block(updates, local_rows, fixed, start, cols):
+    return tuple((
+        local_rows[row] * cols + col,
+        sum(weight * start[source * cols + col] for source, weight in terms if source in fixed),
+        tuple((local_rows[source] * cols + col, weight)
+              for source, weight in terms if source not in fixed),
+    ) for row, terms in updates for col in range(cols))
+
+
 def _matrix_block_box_shifts(moves, width, modulus, check):
     from .graph_definition import I64_MAX, I64_MIN
 
@@ -1792,6 +1801,75 @@ class _EnumeratedMatrixBlock:
             state, label = self.parents[state]
             word.append(label)
         yield from reversed(word)
+
+
+@dataclass(frozen=True)
+class _SynchronousMatrixDistances:
+    boundaries: tuple
+    lookups: tuple
+
+    def get(self, state):
+        distance = 0
+        for first, last, lookup in zip(self.boundaries, self.boundaries[1:], self.lookups):
+            local = lookup.get(state[first:last])
+            if local is None:
+                return None
+            distance = max(distance, local)
+        return distance
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise KeyError(state)
+        return distance
+
+
+@dataclass(frozen=True)
+class _SynchronousMatrixBlock:
+    positions: tuple
+    seed: tuple
+    factors: tuple
+    boundaries: tuple
+    labels: dict
+    sizes: tuple
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        # Partition the layer by the first factor attaining its maximum depth.
+        for index, anchor in enumerate(self.factors):
+            if depth >= len(anchor.layers):
+                continue
+            choices = [
+                factor.layers[depth] if i == index
+                else chain.from_iterable(factor.layers[:depth + (i > index)])
+                for i, factor in enumerate(self.factors)
+            ]
+            for states in product(*choices):
+                yield tuple(chain.from_iterable(states))
+
+    def start_distances(self, check):
+        return _SynchronousMatrixDistances(
+            self.boundaries, tuple(factor.start_distances(check) for factor in self.factors),
+        )
+
+    def target_distances(self, target, check):
+        lookups = tuple(
+            factor.target_distances(target[first:last], check)[0]
+            for first, last, factor in zip(self.boundaries, self.boundaries[1:], self.factors)
+        )
+        return _SynchronousMatrixDistances(self.boundaries, lookups), 1
+
+    def shortest_word(self, state, lookup, check):
+        words = (
+            factor.shortest_word(state[first:last], local, check)
+            for first, last, factor, local in
+            zip(self.boundaries, self.boundaries[1:], self.factors, lookup.lookups)
+        )
+        for joint_move in zip_longest(*words, fillvalue=()):
+            check()
+            yield self.labels[joint_move]
 
 
 @dataclass(frozen=True)
@@ -2130,7 +2208,7 @@ class _IndependentProductPaths:
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
         | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor | _SynchronizedTranslationFactor
-        | _EnumeratedMatrixBlock, ...
+        | _EnumeratedMatrixBlock | _SynchronousMatrixBlock, ...
     ]
     moves_by_label: tuple
 
@@ -3028,7 +3106,7 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
 
 @dataclass(frozen=True)
 class MatrixBlockProductLayers(_IndependentProductLayers):
-    """Independent directed matrix factors under the original int64 action."""
+    """Independent and synchronized directed factors under the original int64 action."""
 
     backend = "analytic_matrix_block_product"
     modulus: int
@@ -3088,7 +3166,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             supports.append(sorted(support))
         groups = [(block, labels) for block, labels in _move_support_groups(rows, supports, check) if labels]
         if len(groups) < 2:
-            return None
+            return cls._compile_synchronous(rows, cols, start, modulus, fixed, updates, check)
         components, sizes = [], [1]
         moves_by_label = [None] * len(generators)
         remaining_states = _INDEPENDENT_LOCAL_STATES
@@ -3104,12 +3182,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             moves = {}
             for label in labels:
                 check()
-                move = tuple((
-                    local_rows[row] * cols + col,
-                    sum(weight * start[source * cols + col] for source, weight in terms if source in fixed),
-                    tuple((local_rows[source] * cols + col, weight)
-                          for source, weight in terms if source not in fixed),
-                ) for row, terms in updates[label] for col in range(cols))
+                move = _project_matrix_block(updates[label], local_rows, fixed, start, cols)
                 moves.setdefault(move, label)
                 moves_by_label[label] = len(components), move
             expansion_work = sum(len(terms) + 1 for move in moves for _, _, terms in move)
@@ -3151,6 +3224,89 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             sizes = _convolve_layers(sizes, counts, check)
             components.append(factor)
         return cls(start, tuple(components), tuple(moves_by_label), tuple(sizes), sum(sizes), modulus)
+
+    @classmethod
+    def _compile_synchronous(cls, rows, cols, start, modulus, fixed, updates, check):
+        # A simultaneous label can touch several factors. Only a variable
+        # dependency in one output row forces those coordinates together.
+        supports = (
+            (row, *(source for source, _ in terms if source not in fixed))
+            for changed in updates for row, terms in changed
+        )
+        blocks = [block for block, labels in _move_support_groups(rows, supports, check) if labels]
+        if len(blocks) < 2 or (1 << len(blocks)) > len(updates) + 1:
+            return None
+        local_rows = [{row: i for i, row in enumerate(block)} for block in blocks]
+        owner = {row: i for i, block in enumerate(blocks) for row in block}
+        moves = [{} for _ in blocks]
+        joint_labels = {}
+        for label, changed in enumerate(updates):
+            check()
+            projections = [[] for _ in blocks]
+            for row, terms in changed:
+                projections[owner[row]].append((row, terms))
+            projected = tuple(
+                _project_matrix_block(entries, indices, fixed, start, cols)
+                for entries, indices in zip(projections, local_rows)
+            )
+            for move, local_moves in zip(projected, moves):
+                if move:
+                    local_moves[move] = move
+            if any(projected):
+                joint_labels.setdefault(projected, label)
+        # The catalogue is a subset of this Cartesian product by construction.
+        # Cardinality proves every nontrivial combination exists without constructing it.
+        if len(joint_labels) != prod(len(local) + 1 for local in moves) - 1:
+            return None
+
+        factors, boundaries = [], [0]
+        remaining_states = _INDEPENDENT_LOCAL_STATES
+        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
+        remaining_work = _INDEPENDENT_EXPANSION_WORK
+        for block, local_moves in zip(blocks, moves):
+            check()
+            positions = tuple(row * cols + col for row in block for col in range(cols))
+            seed = tuple(start[position] for position in positions)
+            expansion_work = sum(len(terms) + 1 for move in local_moves for _, _, terms in move)
+            limit = min(remaining_states, remaining_elements // len(seed), remaining_work // expansion_work)
+            factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, local_moves, limit, check)
+            if factor is None:
+                return None
+            states = len(factor.distances)
+            remaining_states -= states
+            remaining_elements -= states * len(seed)
+            remaining_work -= states * expansion_work
+            factors.append(factor)
+            boundaries.append(boundaries[-1] + len(seed))
+
+        counts = tuple(factor.layer_sizes() for factor in factors)
+        layers = max(map(len, counts))
+        if layers * len(factors) > _INDEPENDENT_COEFFICIENT_WORK:
+            return None
+        # A shortest word of length d projects to local words of length <= d.
+        # Conversely identity padding lets any local words of length <= d run together.
+        sizes, balls, previous = [], [0] * len(factors), 0
+        for depth in range(layers):
+            check()
+            for i, local_counts in enumerate(counts):
+                if depth < len(local_counts):
+                    balls[i] += local_counts[depth]
+            ball = prod(balls)
+            sizes.append(ball - previous)
+            previous = ball
+        flat_rows = {row: index for index, row in enumerate(chain.from_iterable(blocks))}
+        moves_by_label = []
+        for changed in updates:
+            check()
+            move = _project_matrix_block(changed, flat_rows, fixed, start, cols)
+            moves_by_label.append((0, move) if move else None)
+        sizes = tuple(sizes)
+        component = _SynchronousMatrixBlock(
+            tuple(chain.from_iterable(factor.positions for factor in factors)),
+            tuple(chain.from_iterable(factor.seed for factor in factors)),
+            tuple(factors), tuple(boundaries), joint_labels, sizes,
+        )
+        return cls(start, (component,), tuple(moves_by_label), sizes, previous, modulus)
 
     def window_step(self, state, move):
         return _apply_matrix_block(state, move, self.modulus)
