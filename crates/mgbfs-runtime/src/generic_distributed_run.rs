@@ -879,7 +879,7 @@ fn admit(
         Ok("1") if segmented && !path_mode && !sorted && requested.is_none() => Some(
             plan_weighted_dense_owners(g, &rank_plans, &inventory, reserve)?,
         ),
-        Ok("1") => return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()),
+        Ok("1") => return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into()),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => return Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID".into()),
     };
@@ -906,21 +906,38 @@ fn plan_weighted_dense_owners(
         || plans.iter().any(|p| !p.compact_transport || p.shards != 1)
         || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() != Ok("1")
         || std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() != Ok("dense")
-        || std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() != Ok("1")
     {
-        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into());
     }
-    let GraphAction::Permutation { generators, .. } = &graph.action else {
-        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+    let adjacent = std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() == Ok("1");
+    if std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() != Ok(if adjacent { "0" } else { "1" })
+    {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION".into());
+    }
+    let (domain, program_words) = if adjacent {
+        if !crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready() {
+            return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+        }
+        let domain = crate::segmented_distributed_native::weighted_adjacent_domain(graph)
+            .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
+        (domain, 0)
+    } else {
+        let GraphAction::Permutation { generators, .. } = &graph.action else {
+            return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+        };
+        let domain = PositionOrbitDomain::new(&graph.start, generators)?;
+        if domain.xor_generator_masks(generators).is_some() {
+            return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+        }
+        let program = domain
+            .rank_transition_program(generators)
+            .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
+        (domain.size(), program.len())
     };
-    let domain = PositionOrbitDomain::new(&graph.start, generators)?;
-    if domain.size() < plans.len() as u64 || domain.xor_generator_masks(generators).is_some() {
-        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+    if domain < plans.len() as u64 {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_NONEMPTY_OWNERS".into());
     }
-    let program = domain
-        .rank_transition_program(generators)
-        .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
-    let descriptor_bytes = 8 * (program.len() + plans.len()) as u64;
+    let descriptor_bytes = 8 * (program_words + plans.len()) as u64;
     let capacities = |charge_workspace: bool| {
         plans
             .iter()
@@ -949,8 +966,8 @@ fn plan_weighted_dense_owners(
     };
     // When the estimates are too tight, retain any possible exact layout at
     // the compulsory plane floor. Actual readiness must still verify it.
-    let intervals = BitmapOwnerIntervals::fit(domain.size(), &capacities(true))
-        .or_else(|_| BitmapOwnerIntervals::fit(domain.size(), &capacities(false)))
+    let intervals = BitmapOwnerIntervals::fit(domain, &capacities(true))
+        .or_else(|_| BitmapOwnerIntervals::fit(domain, &capacities(false)))
         .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
     Ok(intervals.ends().to_vec())
 }
@@ -1323,7 +1340,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 || packet_job_token.is_none()
                 || !(2..=128).contains(&plans.len())
             {
-                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into());
             }
             if ends.len() != plans.len()
                 || ends[0] == 0

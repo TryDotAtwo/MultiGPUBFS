@@ -36,6 +36,7 @@ use crate::segmented_packet_transport::{
     OwnerWaveWatchdog, PacketJobToken, PACKET_CANCELLED, PACKET_DEADLINE,
 };
 use cold_history::{ColdHistory, ColdHistorySpec};
+pub(crate) use dense::weighted_adjacent_domain;
 use dense::{
     adjacent_transpositions, balanced_interval_owner_id, interval_owner_id, ordinal_permutation,
     relative_order_id, DenseBitmap, DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT,
@@ -2601,11 +2602,17 @@ impl SegmentedDistributedBfs {
             };
             let weighted_requested =
                 crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
+            let weighted_adjacent = weighted_requested && rank_route_requested == Some(true);
             if weighted_requested != weighted_dense_owner_ends.is_some() {
                 return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
             }
             if weighted_requested {
-                if !crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready() {
+                let abi_ready = if weighted_adjacent {
+                    crate::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready()
+                } else {
+                    crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready()
+                };
+                if !abi_ready {
                     return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
                 }
                 if !bitmap_mode
@@ -2642,11 +2649,22 @@ impl SegmentedDistributedBfs {
                         Err(std::env::VarError::NotPresent) | Ok("0")
                     )
                 {
-                    return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+                    return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_RANK_PUSH".into());
                 }
             }
             let mut rank_packet = None;
-            if !mixed_rank_interval
+            let mut weighted_owners = None;
+            if weighted_adjacent {
+                let domain = weighted_adjacent_domain(g)
+                    .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
+                let ends = weighted_dense_owner_ends
+                    .filter(|ends| ends.len() == p.world as usize)
+                    .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
+                weighted_owners = Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
+                rank_packet = packet_config.and_then(|config| {
+                    config.enable_weighted_adjacent_ranks(domain, p.world, rank)
+                });
+            } else if !mixed_rank_interval
                 && !weighted_requested
                 && rank_route_requested != Some(false)
                 && !route_provenance
@@ -2703,15 +2721,14 @@ impl SegmentedDistributedBfs {
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
             }
-            if weighted_requested && product_requested != Some(true) {
-                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_MIXED_RANK_ACTION".into());
+            if weighted_requested && product_requested != Some(!weighted_adjacent) {
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ONE_EXACT_RANK_ACTION".into());
             }
             let mut product_program = None;
             let mut dense_pull = None;
             let mut mixed_rank_action = false;
             let mut certified_xor_domain = None;
             let mut xor_span_layout = None;
-            let mut weighted_owners = None;
             let span_available = std::env::var("MGBFS_DENSE_XOR_SPAN").as_deref() != Ok("0")
                 && !unsafe {
                     libc::dlsym(
@@ -3043,6 +3060,7 @@ impl SegmentedDistributedBfs {
             if let Some(owners) = &weighted_owners {
                 descriptor["weighted_dense_owner_ends"] = serde_json::json!(owners.ends());
                 descriptor["bitmap_weighted_owner_digest"] = owners.digest().into();
+                descriptor["bitmap_weighted_adjacent_rank"] = weighted_adjacent.into();
             }
             Ok((
                 p,

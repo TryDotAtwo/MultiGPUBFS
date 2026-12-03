@@ -276,6 +276,15 @@ pub(super) fn adjacent_transpositions(
     swaps == (1 << (n - 1)) - 1
 }
 
+pub(crate) fn weighted_adjacent_domain(
+    graph: &mgbfs_core::graph_definition::GraphDefinitionV2,
+) -> Option<u64> {
+    if !adjacent_transpositions(graph) || graph.generator_count() != graph.start.len() - 1 {
+        return None;
+    }
+    Some((2..=graph.start.len() as u64).product())
+}
+
 pub(super) fn relative_order_id(lex_rank: u64, state: &[i64]) -> Result<u64> {
     let width = state.len();
     let (first, &symbol) = state

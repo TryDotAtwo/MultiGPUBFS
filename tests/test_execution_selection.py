@@ -8,7 +8,8 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
-def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank():
+@pytest.mark.parametrize("adjacent", (False, True))
+def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(adjacent):
     from multigpubfs.execution_selection import _weighted_interval_ends, _weighted_interval_workspace
     from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM
     from multigpubfs.segmented_profile import batch_profile_geometry
@@ -17,16 +18,21 @@ def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank()
     ranks = [{"exact_exchange": True, "bitmap_domain": ends[-1], "bitmap_weighted_owner_ends": ends,
               "bitmap_logical_owner": physical, "bitmap_owner_rows": end - begin,
               "bitmap_owner_begin": begin, "bitmap_storage_bits_per_state": 3,
-              "bitmap_owner_layout": "weighted-rank-interval", "product_route_generators": 7,
+              "bitmap_owner_layout": "weighted-rank-interval",
               "frontier_tile_index": {"prefix_layout": "flat", "capacity_tiles": 2, "prefix_bytes": 24,
                                       "scan_workspace_bytes": 128, "sequential_layers": 1},
               "packet_transport": {"protocol": "nccl_compact_credit_v1", "wire_record_bytes_per_row": 8,
                                    "destination_global_rank_bytes": 8, "wire_state_bytes_per_row": 0,
                                    "destination_rank_logical_owner": physical,
-                                   "mixed_rank_action": True, "product_rank_action": True}}
+                                   "adjacent_rank_action": adjacent, "mixed_rank_action": not adjacent,
+                                   "product_rank_action": not adjacent}}
              for physical, (begin, end) in enumerate(zip([0, ends[0]], ends))]
+    if not adjacent:
+        for rank in ranks:
+            rank["product_route_generators"] = 7
     report = {"world": 2, "segment_memory_by_rank": ranks, "status": "COMPLETE", "layer_sizes": [1, 3]}
     assert _weighted_interval_ends(report, ends[-1]) == ends
+    assert _weighted_interval_ends(report, ends[-1], adjacent=not adjacent) is None
     reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": DENSE_WEIGHTED_INTERVAL_ARM,
                  "matched_layer_sizes": report["layer_sizes"],
                  "product_rank_domains": {DENSE_WEIGHTED_INTERVAL_ARM: ends[-1]},

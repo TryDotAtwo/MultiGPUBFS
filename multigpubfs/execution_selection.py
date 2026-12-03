@@ -1193,10 +1193,16 @@ def _mixed_interval_work_shape(attempt):
             for rank in attempt["dense_mixed_interval_shape"]]
 
 
-def _weighted_interval_ends(report, domain):
-    if _segmented_exchange(report) != "compact" or _product_rank_evidence(report, domain) is None:
+def _weighted_interval_ends(report, domain, *, adjacent=None):
+    if _segmented_exchange(report) != "compact" or type(domain) is not int:
         return None
     ranks = report["segment_memory_by_rank"]
+    actual_adjacent = ranks[0]["packet_transport"].get("adjacent_rank_action") is True
+    if adjacent is not None and adjacent != actual_adjacent:
+        return None
+    product = not actual_adjacent
+    if product and _product_rank_evidence(report, domain) is None:
+        return None
     ends = ranks[0].get("bitmap_weighted_owner_ends")
     if not isinstance(ends, list) or len(ends) != len(ranks) or ends[-1] != domain:
         return None
@@ -1204,13 +1210,15 @@ def _weighted_interval_ends(report, domain):
     for device, (rank, end) in enumerate(zip(ranks, ends)):
         packet = rank["packet_transport"]
         if (type(end) is not int or end <= begin or rank.get("bitmap_weighted_owner_ends") != ends
-                or rank.get("bitmap_owner_layout") != "weighted-rank-interval"
+                or rank.get("bitmap_owner_layout") != "weighted-rank-interval" or rank.get("bitmap_domain") != domain
                 or rank.get("bitmap_logical_owner") != device or rank.get("bitmap_owner_rows") != end - begin
                 or rank.get("bitmap_owner_begin") != begin or rank.get("bitmap_storage_bits_per_state") != 3
                 or packet.get("destination_rank_logical_owner") != device
                 or packet.get("destination_global_rank_bytes") != 8
                 or packet.get("wire_record_bytes_per_row") != 8 or packet.get("wire_state_bytes_per_row") != 0
-                or packet.get("mixed_rank_action") is not True or packet.get("product_rank_action") is not True):
+                or packet.get("adjacent_rank_action", False) is not actual_adjacent
+                or packet.get("mixed_rank_action") is not product
+                or packet.get("product_rank_action") is not product):
             return None
         begin = end
     return ends
@@ -1221,7 +1229,11 @@ def _weighted_interval_workspace(report):
     if indexes is None:
         return None
     # Counters accumulate as BFS advances. Only the allocated plan must match.
-    return [{key: value for key, value in index.items() if key != "sequential_layers"} for index in indexes]
+    return [
+        {**{key: value for key, value in index.items() if key != "sequential_layers"},
+         "adjacent_rank_action": rank["packet_transport"].get("adjacent_rank_action") is True}
+        for index, rank in zip(indexes, report["segment_memory_by_rank"])
+    ]
 
 
 def _dense_color_layout(report, domain, candidate):
@@ -2197,7 +2209,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DENSE_COLOR_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_color_layout"] = layout
-            if product_domain is not None:
+            if product_domain is not None and candidate != DENSE_WEIGHTED_INTERVAL_ARM:
                 generators = _product_rank_evidence(report, product_domain)
                 if generators is None:
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"

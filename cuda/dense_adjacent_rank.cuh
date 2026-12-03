@@ -59,11 +59,12 @@ __device__ __forceinline__ uint64_t dense_relative_child_id(
     return child + tail + owner;
 }
 
-template<uint32_t Degree, uint32_t Left, bool Relative>
+template<uint32_t Degree, uint32_t Left, bool Relative, bool Weighted>
 __device__ __forceinline__ void dense_emit_adjacent(
     const DenseAdjacentRankArgs& args, uint32_t parent, uint64_t rank, uint64_t tail,
     uint32_t a, uint32_t first_high, uint64_t high_tail,
-    uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    uint32_t* keys, uint32_t* origins, uint64_t* identities,
+    const uint64_t* owner_ends, uint64_t owner_begin) {
     constexpr auto left_weight = dense_adjacent_weight<Degree - 1 - Left>;
     constexpr auto right_weight = dense_adjacent_weight<Degree - 2 - Left>;
     const uint32_t b = uint32_t(tail / right_weight);
@@ -75,38 +76,57 @@ __device__ __forceinline__ void dense_emit_adjacent(
     uint64_t id;
     if constexpr (Relative) {
         id = dense_relative_child_id<Degree, Left>(rank, child, high_tail, first_high, b, args.owner);
+    } else if constexpr (Weighted) {
+        id = child;
     } else {
         id = args.rank_layout == mgbfs_bitmap_rank_interval
             ? mgbfs_interval_owner_id(child, args.world, args.domain)
             : child;
     }
-    const uint32_t owner = uint32_t(id % args.world);
-    const uint32_t target = args.owner_map ? args.owner_map[owner] : owner;
-    const uint32_t shard = uint32_t((uint64_t(uint32_t(mix64(id))) * args.shards) >> 32);
+    uint32_t target;
+    uint32_t shard = 0;
+    if constexpr (Weighted) {
+        target = id >= owner_begin && id - owner_begin < args.owner_rows
+            ? args.owner : mgbfs_weighted_bitmap_owner(id, owner_ends, args.world);
+    } else {
+        const uint32_t owner = uint32_t(id % args.world);
+        target = args.owner_map ? args.owner_map[owner] : owner;
+        shard = uint32_t((uint64_t(uint32_t(mix64(id))) * args.shards) >> 32);
+    }
     const uint32_t index = Left * args.parents + parent;
     if (target >= args.world) atomicOr(args.error, 2u);
     keys[index] = target < args.world ? target * args.shards + shard : 0;
     origins[index] = index;
     identities[index] = id;
     if constexpr (Left + 2 < Degree)
-        dense_emit_adjacent<Degree, Left + 1, Relative>(
+        dense_emit_adjacent<Degree, Left + 1, Relative, Weighted>(
             args, parent, rank, tail - uint64_t(b) * right_weight, b,
-            first_high, high_tail, keys, origins, identities);
+            first_high, high_tail, keys, origins, identities, owner_ends, owner_begin);
 }
 
-template<uint32_t Degree, bool Relative>
+template<uint32_t Degree, bool Relative, bool Weighted = false>
 __global__ void dense_prepare_adjacent_ranks(DenseAdjacentRankArgs args, uint32_t* keys,
-                                              uint32_t* origins, uint64_t* identities) {
+                                              uint32_t* origins, uint64_t* identities,
+                                              const uint64_t* owner_ends) {
     constexpr auto weight = dense_adjacent_weight<Degree - 1>;
-    const uint64_t interval = args.rank_layout == mgbfs_bitmap_rank_interval
-        ? mgbfs_interval_owner_begin(args.owner, args.world, args.domain)
-        : 0;
+    const bool balanced = args.rank_layout == mgbfs_bitmap_rank_interval;
+    uint64_t interval = 0;
+    bool valid_owner = true;
+    if constexpr (Weighted) {
+        interval = args.owner ? owner_ends[args.owner - 1] : 0;
+        const uint64_t end = owner_ends[args.owner];
+        valid_owner = end > interval && end <= args.domain &&
+            end - interval == args.owner_rows && owner_ends[args.world - 1] == args.domain;
+    } else if (balanced) {
+        interval = mgbfs_interval_owner_begin(args.owner, args.world, args.domain);
+    }
     for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
          parent += blockDim.x * gridDim.x) {
         const uint64_t local = args.parent_locals[parent];
-        const uint64_t interleaved = args.rank_layout == mgbfs_bitmap_rank_interval
-            ? interval + local : local * args.world + args.owner;
-        if (local >= args.owner_rows || interleaved >= args.domain) {
+        const bool valid_parent = valid_owner && local < args.owner_rows;
+        const uint64_t interleaved = valid_parent
+            ? (Weighted || balanced ? interval + local : local * args.world + args.owner) : 0;
+        if (!valid_parent || interleaved >= args.domain) {
             atomicOr(args.error, 8u);
             for (uint32_t gen = 0; gen < Degree - 1; ++gen) {
                 const uint32_t index = gen * args.parents + parent;
@@ -126,8 +146,8 @@ __global__ void dense_prepare_adjacent_ranks(DenseAdjacentRankArgs args, uint32_
             rank = 2 * local - high_tail;
         }
         const uint32_t first = uint32_t(rank / weight);
-        dense_emit_adjacent<Degree, 0, Relative>(
+        dense_emit_adjacent<Degree, 0, Relative, Weighted>(
             args, parent, rank, rank - uint64_t(first) * weight, first,
-            first_high, high_tail, keys, origins, identities);
+            first_high, high_tail, keys, origins, identities, owner_ends, interval);
     }
 }

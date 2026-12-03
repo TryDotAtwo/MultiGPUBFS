@@ -598,14 +598,16 @@ __global__ void scatter_dense_rank_records(
     }
 }
 
-template<uint32_t Degree, bool Relative>
+template<uint32_t Degree, bool Relative, bool Weighted = false>
 void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
-                             uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+                             uint32_t* keys, uint32_t* origins, uint64_t* identities,
+                             const uint64_t* owner_ends = nullptr) {
     if (args.degree == Degree) {
-        dense_prepare_adjacent_ranks<Degree, Relative><<<blocks, 256, 0, stream>>>(
-            args, keys, origins, identities);
+        dense_prepare_adjacent_ranks<Degree, Relative, Weighted><<<blocks, 256, 0, stream>>>(
+            args, keys, origins, identities, owner_ends);
     } else if constexpr (Degree < 16) {
-        launch_adjacent_prepare<Degree + 1, Relative>(args, blocks, stream, keys, origins, identities);
+        launch_adjacent_prepare<Degree + 1, Relative, Weighted>(
+            args, blocks, stream, keys, origins, identities, owner_ends);
     }
 }
 
@@ -830,6 +832,20 @@ extern "C" int mgbfs_segmented_compact_mixed_weighted_rank_v1(
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
             dense_prepare_product_ranks<true, false, true><<<blocks, 256, 0, route_stream>>>(
                 *input, keys, origins, ids, owner_ends);
+        });
+}
+
+extern "C" int mgbfs_segmented_compact_adjacent_weighted_rank_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, void* scratch,
+    size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends || input->degree < 2 || input->degree > 16 ||
+        input->domain != mgbfs_bitmap_order_domain(input->degree))
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, input->degree - 1, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            launch_adjacent_prepare<2, false, true>(
+                *input, blocks, route_stream, keys, origins, ids, owner_ends);
         });
 }
 

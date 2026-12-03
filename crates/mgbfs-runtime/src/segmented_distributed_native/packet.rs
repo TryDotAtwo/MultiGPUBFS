@@ -1032,6 +1032,20 @@ enum DenseProductRoute {
 
 type DenseAdjacentRouteFn =
     unsafe extern "C" fn(*const DenseAdjacentRankArgs, *mut c_void, usize, u32, *mut c_void) -> i32;
+type DenseWeightedAdjacentRouteFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u64,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+
+#[derive(Clone, Copy)]
+enum DenseAdjacentRoute {
+    Standard(DenseAdjacentRouteFn),
+    Weighted(DenseWeightedAdjacentRouteFn),
+}
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -1157,7 +1171,7 @@ pub(super) struct PacketConfig {
     pub(super) byte_wire_owner: Option<(u32, ByteWireOwnerFn)>,
     compact_route: Option<CompactRouteFn>,
     pack4_route: Option<Pack4PacketRouteFn>,
-    adjacent_rank_route: Option<DenseAdjacentRouteFn>,
+    adjacent_rank_route: Option<DenseAdjacentRoute>,
     product_rank_route: Option<DenseProductRoute>,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
@@ -1284,22 +1298,53 @@ impl PacketConfig {
     }
 
     pub(super) fn enable_weighted_product_ranks(
-        mut self,
+        self,
         domain: u64,
         world: u32,
         owner: u32,
     ) -> Option<Self> {
+        self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Mixed)
+    }
+
+    pub(super) fn enable_weighted_adjacent_ranks(
+        self,
+        domain: u64,
+        world: u32,
+        owner: u32,
+    ) -> Option<Self> {
+        self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Adjacent)
+    }
+
+    fn enable_weighted_rank_wire(
+        mut self,
+        domain: u64,
+        world: u32,
+        owner: u32,
+        action: DenseRankAction,
+    ) -> Option<Self> {
         let get =
             |name: &'static [u8]| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
-        let route = get(b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0");
+        let route = match action {
+            DenseRankAction::Mixed => get(b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0"),
+            DenseRankAction::Adjacent => {
+                get(b"mgbfs_segmented_compact_adjacent_weighted_rank_v1\0")
+            }
+            _ => return None,
+        };
         let codec = get(b"mgbfs_segmented_dense_global_rank_packet_v1\0");
         let bitmap_owner = get(b"mgbfs_bitmap_accept_weighted_packet_v1\0");
         if self.is_local_rank() || [route, codec, bitmap_owner].iter().any(|p| p.is_null()) {
             return None;
         }
-        self.product_rank_route = Some(DenseProductRoute::Weighted(unsafe {
-            std::mem::transmute::<*mut c_void, DenseWeightedProductRouteFn>(route)
-        }));
+        if matches!(action, DenseRankAction::Mixed) {
+            self.product_rank_route = Some(DenseProductRoute::Weighted(unsafe {
+                std::mem::transmute::<*mut c_void, DenseWeightedProductRouteFn>(route)
+            }));
+        } else {
+            self.adjacent_rank_route = Some(DenseAdjacentRoute::Weighted(unsafe {
+                std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(route)
+            }));
+        }
         self.codec = Some(PacketCodec::RankGlobal {
             domain,
             world,
@@ -1309,8 +1354,8 @@ impl PacketConfig {
         self.weighted_bitmap_owner = Some(unsafe {
             std::mem::transmute::<*mut c_void, WeightedBitmapOwnerFn>(bitmap_owner)
         });
-        self.mixed_rank_action = true;
-        self.rank_action = Some(DenseRankAction::Mixed);
+        self.mixed_rank_action = matches!(action, DenseRankAction::Mixed);
+        self.rank_action = Some(action);
         self.pack4_wire_owner = None;
         Some(self)
     }
@@ -1347,8 +1392,9 @@ impl PacketConfig {
                 std::mem::transmute::<*mut c_void, DenseProductRouteFn>(route)
             }));
         } else {
-            self.adjacent_rank_route =
-                Some(unsafe { std::mem::transmute::<*mut c_void, DenseAdjacentRouteFn>(route) });
+            self.adjacent_rank_route = Some(DenseAdjacentRoute::Standard(unsafe {
+                std::mem::transmute::<*mut c_void, DenseAdjacentRouteFn>(route)
+            }));
         }
         self.mixed_rank_action = matches!(action, DenseRankAction::Mixed);
         self.rank_action = Some(action);
@@ -3554,18 +3600,39 @@ impl SegmentedDistributedBfs {
                     .config
                     .adjacent_rank_route
                     .ok_or("BITMAP_RANK_ROUTE_MISSING")?;
-                crate::generic_native::checked!(
-                    mgbfs_segmented_compact_adjacent_rank_v1,
-                    unsafe {
-                        route(
-                            &args,
-                            scratch.ptr,
-                            scratch.bytes,
-                            transport.producer_rows,
-                            stream,
-                        )
+                match route {
+                    DenseAdjacentRoute::Standard(route) => crate::generic_native::checked!(
+                        mgbfs_segmented_compact_adjacent_rank_v1,
+                        unsafe {
+                            route(
+                                &args,
+                                scratch.ptr,
+                                scratch.bytes,
+                                transport.producer_rows,
+                                stream,
+                            )
+                        }
+                    )?,
+                    DenseAdjacentRoute::Weighted(route) => {
+                        let ends = bitmap
+                            .weighted_owners
+                            .as_ref()
+                            .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+                        crate::generic_native::checked!(
+                            mgbfs_segmented_compact_adjacent_weighted_rank_v1,
+                            unsafe {
+                                route(
+                                    &args,
+                                    ends.device_ends.ptr.cast(),
+                                    scratch.ptr,
+                                    scratch.bytes,
+                                    transport.producer_rows,
+                                    stream,
+                                )
+                            }
+                        )?;
                     }
-                )?;
+                }
             }
             if let Some(timing) = timing {
                 timing.end.record(&self.route_stream)?;

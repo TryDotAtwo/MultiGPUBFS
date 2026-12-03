@@ -1181,6 +1181,35 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit():
     assert candidate(700, 2700) == (None, None)
 
 
+def test_weighted_adjacent_uses_exact_ordinal_actions_even_without_compiled_mixed():
+    from math import factorial
+
+    from multigpubfs.memory_admission import BITMAP_WEIGHTED_ADJACENT_ABI, WEIGHTED_INTERVAL_ENV
+
+    start = list(range(14))
+    swaps = [
+        start[:i] + [i + 1, i] + start[i + 2:]
+        for i in reversed(range(len(start) - 1))
+    ]
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "segmented_packet_transport_v1", BITMAP_WEIGHTED_ADJACENT_ABI,
+    ), True)
+    inventory = lambda: [{"free_bytes": gib << 30} for gib in (11, 40)]
+    candidate, geometry = automatic_dense(GraphDefinition.permutation(swaps, start[::-1]),
+                                          capabilities, {}, {}, inventory, compact_allowed=True)
+    assert geometry == (factorial(14), False)
+    options, env = candidate.compile_launch({})
+    assert options["transport"] == "compact" and options["shards"] == 1
+    assert env[WEIGHTED_INTERVAL_ENV] == "1"
+    assert env["MGBFS_DENSE_ADJACENT_RANK"] == "1" and env["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+
+    non_adjacent = start[:]
+    non_adjacent[0], non_adjacent[-1] = non_adjacent[-1], non_adjacent[0]
+    assert automatic_dense(GraphDefinition.permutation([*swaps[:-1], non_adjacent], start),
+                           capabilities, {}, {}, inventory, compact_allowed=True) == (None, None)
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)

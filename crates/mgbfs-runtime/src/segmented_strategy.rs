@@ -875,22 +875,41 @@ pub(crate) fn bitmap_dense_weighted_interval_requested() -> Result<bool, &'stati
     }
 }
 
-pub fn bitmap_dense_weighted_interval_abi_ready() -> bool {
+fn bitmap_dense_weighted_rank_wire_abi_ready(route: &[u8]) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
         let symbols: &[&[u8]] = &[
             b"mgbfs_dense_bitmap_weighted_rank_abi_v1\0",
-            b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0",
+            route,
             b"mgbfs_segmented_dense_global_rank_packet_v1\0",
             b"mgbfs_bitmap_accept_weighted_packet_v1\0",
+            b"mgbfs_dense_bitmap_select_local_v1\0",
         ];
-        bitmap_dense_mixed_rank_abi_ready()
+        bitmap_dense_frontier_abi_ready()
+            && bitmap_orbit_abi_ready()
+            && packet_transport_abi_ready()
             && symbols.iter().all(|symbol| unsafe {
                 !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
             })
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    false
+    {
+        let _ = route;
+        false
+    }
+}
+
+pub fn bitmap_dense_weighted_interval_abi_ready() -> bool {
+    bitmap_dense_mixed_rank_abi_ready()
+        && bitmap_dense_weighted_rank_wire_abi_ready(
+            b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0",
+        )
+}
+
+pub fn bitmap_dense_weighted_adjacent_abi_ready() -> bool {
+    bitmap_dense_weighted_rank_wire_abi_ready(
+        b"mgbfs_segmented_compact_adjacent_weighted_rank_v1\0",
+    )
 }
 
 pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {

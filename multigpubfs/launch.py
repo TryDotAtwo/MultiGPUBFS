@@ -6,7 +6,8 @@ from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
- BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+ BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI,
+ DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
@@ -572,8 +573,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
-  if native_env.get(WEIGHTED_INTERVAL_ENV)=='1' and capabilities.get(BITMAP_WEIGHTED_INTERVAL_ABI) is not True:
-   raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
+  if native_env.get(WEIGHTED_INTERVAL_ENV)=='1':
+   weighted_abi=BITMAP_WEIGHTED_ADJACENT_ABI if native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1' else BITMAP_WEIGHTED_INTERVAL_ABI
+   if capabilities.get(weighted_abi) is not True:
+    raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
@@ -731,6 +734,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     or rank.get('bitmap_owner_layout')!='mixed-rank-interval' for rank in ranks
    ):
     raise RuntimeError('BITMAP_OWNER_MIXED_INTERVAL_RECEIPT_MISMATCH')
+  elif native_env.get(WEIGHTED_INTERVAL_ENV)=='1':
+   from .execution_selection import _weighted_interval_ends
+   domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
+   if _weighted_interval_ends(report,domain,adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1') is None:
+    raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
   elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
    if not isinstance(ranks,list) or not ranks or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')
