@@ -69,8 +69,19 @@ def _segmented_environment_identity(env, *, save_all_states=False):
 
 
 def _execution_prefix(admission, reports):
+    from .external_pilots import PILOT_ADMISSION_REFUSAL
+    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
     from .segmented_profile import _pilot_evidence
     from .traversal_receipt import _agreed_archive_failed_depth
+
+    refusals = [report.get(PILOT_ADMISSION_REFUSAL) for report in reports]
+    if any(refusals):
+        # The coordinator receives these only after every trial rank has exited.
+        # A partial or contradictory observation cannot prove a plan is inadmissible.
+        if len(reports) == admission['plan']['world'] and refusals[0] and all(
+                code == refusals[0] for code in refusals):
+            raise NativeGraphAdmissionError(f'EXTERNAL_EXECUTION_ADMISSION_REFUSED: {refusals[0]}', refusals[0])
+        raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
 
     sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports, admission['plan']['batch'])
     first = reports[0]
@@ -414,7 +425,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 with storage as arm_directory:
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
                                           native=native, definition=definition, env=env, rank=rank, world=world,
-                                          device=device, native_seconds=0, soft_deadline=request['soft_deadline'])
+                                          device=device, native_seconds=0, soft_deadline=request['soft_deadline'],
+                                          preserve_admission_refusal=True)
             if report is not None:
                 report['_execution_memory'] = _rank_peak(sample)
             return report

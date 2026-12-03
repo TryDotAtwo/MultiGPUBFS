@@ -20,12 +20,13 @@ from multigpubfs.network_control import ControlStore
 @pytest.mark.parametrize("mode,lease,expected_ms", [
     ("balanced", 2, "1125"), ("balanced", 1, None), ("no-capability", 2, None),
     ("maxmemory", 2, None), ("certified", 2, None), ("archive", 2, None), ("legacy", 2, None),
+    ("preseed-refusal", 2, "1125"), ("postseed-failure", 2, "1125"),
 ])
 def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_path, monkeypatch, mode, lease,
                                                                          expected_ms):
     from multigpubfs import distributed_launch, execution_selection, gpu_memory
     from multigpubfs.graph_definition import GraphDefinition
-    from multigpubfs.process_control import ProfileBudgetExpired
+    from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
     class Store(dict):
         def put(self, key, value, *, deadline):
@@ -57,6 +58,14 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
         launches.append(env.get(inherited_key))
         if mode in ("archive", "legacy"):
             return SimpleNamespace(poll=lambda: 1, returncode=1)
+        if mode in ("preseed-refusal", "postseed-failure"):
+            phase = "segmented-host-memory" if mode == "preseed-refusal" else "bfs"
+            fault = {"phase": phase, "message": "SEGMENTED_HOST_FAILURE phase=memory rank=0 error=DENSE_BITMAP_NO_VRAM"}
+            Path(env["MGBFS_JOB_PHASE_PATH"]).write_text(json.dumps({
+                "schema": 1, "pid": 100, "phase": phase, "entered": {},
+                "native_error": fault, "native_secondary_error_count": 0,
+            }), encoding="utf-8")
+            return SimpleNamespace(pid=100, poll=lambda: 1, returncode=1)
         output = Path(command[6])
         output.mkdir()
         states = b"{}"
@@ -70,7 +79,11 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
         return SimpleNamespace(poll=lambda: 0, returncode=0)
 
     def choose(_graph, _candidates, _preset, _deadline, collect, **_):
-        if mode in ("archive", "legacy"):
+        if mode == "preseed-refusal":
+            with pytest.raises(NativeGraphAdmissionError) as caught:
+                collect("baseline", None, 2, clock.now + lease)
+            assert caught.value.native_code == "DENSE_BITMAP_NO_VRAM"
+        elif mode in ("archive", "legacy", "postseed-failure"):
             with pytest.raises(ProfileBudgetExpired):
                 collect("baseline", None, 2, clock.now + lease)
         else:
@@ -91,6 +104,17 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
         archive_directory=tmp_path / "archive" if mode == "archive" else None,
     )
     assert launches == [expected_ms] and env[inherited_key] == "9999"
+
+
+@pytest.mark.parametrize("other", [{}, {"_execution_admission_refusal": "BITMAP_DOMAIN_NO_VRAM"}, None])
+def test_external_portfolio_requires_all_rank_admission_refusals(other):
+    from multigpubfs.distributed_launch import _execution_prefix
+    from multigpubfs.process_control import ProfileBudgetExpired
+
+    rank_zero = {external_pilots.PILOT_ADMISSION_REFUSAL: "DENSE_BITMAP_NO_VRAM"}
+    reports = [rank_zero] if other is None else [rank_zero, other]
+    with pytest.raises(ProfileBudgetExpired, match="EXTERNAL_EXECUTION_ARM_UNAVAILABLE"):
+        _execution_prefix({"plan": {"world": 2}}, reports)
 
 
 def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypatch):

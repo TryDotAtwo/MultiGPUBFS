@@ -15,10 +15,30 @@ _CHILD_KILL_GRACE_SECONDS = 2.0
 _MIN_TRIAL_SECONDS = 0.25
 _PEER_WATCHDOG_GRACE_SECONDS = 1.5
 _SOFT_DEADLINE_ENV = "MGBFS_PROFILE_SOFT_DEADLINE_MS"
+PILOT_ADMISSION_REFUSAL = "_execution_admission_refusal"
+
+
+def _preseed_admission_refusal(proc, folder, rank):
+    from .launch import _job_phase, _raise_native_rank_failure
+    from .process_control import NativeGraphAdmissionError
+
+    try:
+        phase = _job_phase(proc, folder, rank) or {}
+    except OSError:
+        return None
+    fault = phase.get("native_error")
+    if not isinstance(fault, dict) or phase.get("native_secondary_error_count") != 0:
+        return None
+    try:
+        _raise_native_rank_failure([(rank, proc.returncode)], [(rank, fault)])
+    except NativeGraphAdmissionError as error:
+        return {PILOT_ADMISSION_REFUSAL: error.native_code}
+    except RuntimeError:
+        return None
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
-                 native_seconds=1, soft_deadline=False):
+                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False):
     from .launch import _job_phase, _receipt
 
     stop_key = f"{label}/stop"
@@ -70,8 +90,10 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 phase = (_job_phase(proc, folder, rank) or {}).get("phase", "")
                 delivered = relay.bootstrap(bootstrap, phase, delivered, deadline=deadline)
                 time.sleep(max(0.0, min(0.01, deadline - time.perf_counter())))
-            if proc.returncode or time.perf_counter() >= deadline:
+            if time.perf_counter() >= deadline:
                 return None
+            if proc.returncode:
+                return _preseed_admission_refusal(proc, folder, rank) if preserve_admission_refusal else None
             report = _receipt(output, config["graph_digest"])
             if config.get("save_all_states"):
                 from .host_memory import STATE_ARCHIVE_DISK_ENV
