@@ -458,9 +458,7 @@ impl PacketRuntime {
         match self.client()?.next(None) {
             Some(PacketFrame::Grant(packet)) if packet.source == ctx.rank => {
                 self.submit_wire(ctx, packet, offered, 0)?;
-                self.set_transmit_progress(TransmitProgress::Submitted(
-                    Instant::now() + PACKET_TIMEOUT,
-                ));
+                self.mark_transmit_submitted();
             }
             Some(PacketFrame::Grant(packet)) => self.start_receive(ctx, packet)?,
             Some(PacketFrame::Commit(depth)) if sealed && depth == ctx.depth => {

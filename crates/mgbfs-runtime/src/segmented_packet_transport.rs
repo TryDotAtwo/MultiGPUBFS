@@ -714,7 +714,10 @@ impl Scheduler {
                     || packet.sequence != self.next_sequence[rank]
                     || self.sealed[rank]
                     || self.pending[rank].is_some()
-                    || self.sending(rank)
+                    // The carousel can queue one successor while the source
+                    // owns the wire. Scheduling below still needs a free
+                    // endpoint on both ranks and a free destination credit.
+                    || (self.receive_slots == 1 && self.sending(rank))
                 {
                     return Err("SEGMENT_PACKET_INVALID_OFFER".into());
                 }
@@ -1394,6 +1397,44 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(hub.active_count, 0);
+    }
+
+    #[test]
+    fn carousel_grants_preoffered_successor_after_wire_and_before_owner_ack() {
+        let first = packet(0, 1, 0);
+        let successor = packet(0, 1, 1);
+        let extra = packet(0, 1, 2);
+        let mut legacy = Scheduler::new(2, 2, 8);
+        legacy.input(0, Frame::Offer(first)).unwrap();
+        assert!(legacy.input(0, Frame::Offer(successor)).is_err());
+
+        for source_completes_first in [false, true] {
+            let mut hub = Scheduler::with_receive_slots(2, 2, 8, 3);
+            hub.input(0, Frame::Offer(first)).unwrap();
+            assert!(hub.input(0, Frame::Offer(successor)).unwrap().is_empty());
+            assert!(hub.input(0, Frame::Offer(extra)).is_err());
+            assert!(hub.input(0, Frame::Seal(0)).is_err());
+            let completions = [(0, Frame::Ack(first)), (1, Frame::Received(first))];
+            let first_done = usize::from(!source_completes_first);
+            let (rank, frame) = completions[first_done];
+            assert!(hub.input(rank, frame).unwrap().is_empty());
+            let (rank, frame) = completions[1 - first_done];
+            assert_eq!(
+                hub.input(rank, frame).unwrap(),
+                vec![(0, Frame::Grant(successor)), (1, Frame::Grant(successor))]
+            );
+            assert_eq!(hub.active_count, 2);
+            assert!(hub.input(0, Frame::Ack(first)).unwrap().is_empty());
+            assert!(hub.input(1, Frame::Received(successor)).unwrap().is_empty());
+            assert!(hub.input(0, Frame::Ack(successor)).unwrap().is_empty());
+            assert!(hub.input(0, Frame::Seal(0)).unwrap().is_empty());
+            assert!(hub.input(1, Frame::Seal(0)).unwrap().is_empty());
+            assert!(hub.input(1, Frame::Ack(successor)).unwrap().is_empty());
+            assert_eq!(
+                hub.input(1, Frame::Ack(first)).unwrap(),
+                vec![(0, Frame::Commit(0)), (1, Frame::Commit(0))]
+            );
+        }
     }
 
     #[test]

@@ -2330,7 +2330,10 @@ struct StagedSend {
 enum TransmitProgress {
     Ready,
     Offered(Instant),
-    Submitted(Instant),
+    Submitted {
+        deadline: Instant,
+        successor_offer_deadline: Option<Instant>,
+    },
 }
 
 enum TransmitPoll {
@@ -2348,6 +2351,8 @@ struct TransmitCarousel {
     progress: TransmitProgress,
     next_slot: usize,
     peak_live: usize,
+    preoffer_enabled: bool,
+    successor_offers: u64,
 }
 
 pub(super) struct PacketRuntime {
@@ -2521,6 +2526,9 @@ impl PacketRuntime {
                 progress: TransmitProgress::Ready,
                 next_slot: 0,
                 peak_live: 0,
+                preoffer_enabled: rx_slots == 3
+                    && std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER").as_deref() == Ok("1"),
+                successor_offers: 0,
             })
         } else {
             None
@@ -2833,6 +2841,8 @@ impl PacketRuntime {
             "owner_ab_wire_complete_while_consuming": self.receive.as_ref().map_or(0, |ring| ring.overlap_wire),
             "tx_peak_live_slots": self.carousel.as_ref().map_or(usize::from(self.sent_packets != 0), |ring| ring.peak_live),
             "tx_pack_stream_separate": self.carousel.is_some(),
+            "tx_preoffer_enabled": self.carousel.as_ref().is_some_and(|ring| ring.preoffer_enabled),
+            "tx_successor_offers": self.carousel.as_ref().map_or(0, |ring| ring.successor_offers),
             "decoded_rows_allocated_bytes": self.decoded_bytes(),
         });
         let routing = serde_json::json!({
@@ -2941,18 +2951,51 @@ impl PacketRuntime {
                 }
                 Ok(TransmitPoll::PollHub(Some(entry)))
             }
-            Some((entry, TransmitProgress::Submitted(deadline))) => {
+            Some((
+                entry,
+                TransmitProgress::Submitted {
+                    deadline,
+                    successor_offer_deadline,
+                },
+            )) => {
                 match unsafe { cudaStreamQuery(self.exchange_stream()?.ptr) } {
                     0 => {
                         self.finish_rank_link_sample(entry.packet);
                         self.client()?.send(PacketFrame::Ack(entry.packet))?;
                         if let Some(tx) = &mut self.carousel {
                             tx.queue.pop_front();
-                            tx.progress = TransmitProgress::Ready;
+                            tx.progress = successor_offer_deadline
+                                .map_or(TransmitProgress::Ready, TransmitProgress::Offered);
                         }
                         Ok(TransmitPoll::Progressed)
                     }
-                    600 if Instant::now() < deadline => Ok(TransmitPoll::Waiting),
+                    600 if Instant::now() < deadline => {
+                        let successor = self
+                            .carousel
+                            .as_ref()
+                            .filter(|ring| {
+                                ring.preoffer_enabled && successor_offer_deadline.is_none()
+                            })
+                            .and_then(|ring| ring.queue.get(1))
+                            .copied();
+                        let Some(successor) = successor else {
+                            return Ok(TransmitPoll::Waiting);
+                        };
+                        // Advertise the next independently staged slot while the
+                        // head owns the wire. The hub still gates the Grant on
+                        // both endpoints and available destination storage.
+                        self.client()?.send(PacketFrame::Offer(successor.packet))?;
+                        let tx = self
+                            .carousel
+                            .as_mut()
+                            .ok_or("SEGMENT_PACKET_CAROUSEL_MISSING")?;
+                        tx.progress = TransmitProgress::Submitted {
+                            deadline,
+                            successor_offer_deadline: Some(Instant::now() + PACKET_TIMEOUT),
+                        };
+                        tx.successor_offers = tx.successor_offers.saturating_add(1);
+                        Ok(TransmitPoll::Progressed)
+                    }
                     600 => Err("SEGMENT_PACKET_DEVICE_TIMEOUT".into()),
                     status => Err(format!("SEGMENT_PACKET_DEVICE_STATUS_{status}").into()),
                 }
@@ -2965,6 +3008,13 @@ impl PacketRuntime {
         if let Some(tx) = &mut self.carousel {
             tx.progress = progress;
         }
+    }
+
+    fn mark_transmit_submitted(&mut self) {
+        self.set_transmit_progress(TransmitProgress::Submitted {
+            deadline: Instant::now() + PACKET_TIMEOUT,
+            successor_offer_deadline: None,
+        });
     }
 
     fn client(&mut self) -> Result<&mut PacketClient> {
@@ -4144,9 +4194,7 @@ impl SegmentedDistributedBfs {
             Some(PacketFrame::Grant(packet)) => {
                 self.transfer_packet(transport, packet, offered, &[], future, stats, stop)?;
                 if packet.source == self.rank {
-                    transport.set_transmit_progress(TransmitProgress::Submitted(
-                        Instant::now() + PACKET_TIMEOUT,
-                    ));
+                    transport.mark_transmit_submitted();
                 }
                 Ok(true)
             }
