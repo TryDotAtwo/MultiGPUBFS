@@ -356,6 +356,30 @@ fn generation_transfer_accounts_for_link_cost_on_both_streams() {
     );
 }
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn sender_prefilter_comparable_volume(
+    unfiltered_rows: u64,
+    filtered_raw_rows: u64,
+    minimum_rows: u64,
+) -> bool {
+    let small = unfiltered_rows.min(filtered_raw_rows);
+    let big = unfiltered_rows.max(filtered_raw_rows);
+    small >= minimum_rows && 5 * u128::from(small) >= 4 * u128::from(big)
+}
+
+#[cfg(test)]
+#[test]
+fn sender_prefilter_requires_a_comparable_unfiltered_remote_volume() {
+    assert!(sender_prefilter_comparable_volume(4096, 5120, 1024));
+    assert!(!sender_prefilter_comparable_volume(4096, 5121, 1024));
+    assert!(!sender_prefilter_comparable_volume(1023, 1023, 1024));
+    assert!(!sender_prefilter_comparable_volume(
+        u64::MAX / 2,
+        u64::MAX,
+        1024
+    ));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentStrategy {
     Atomic,

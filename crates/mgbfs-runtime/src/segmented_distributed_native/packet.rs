@@ -1044,6 +1044,13 @@ impl PacketCodec {
 }
 
 #[derive(Clone, Copy)]
+struct WideSenderFilter {
+    route: CompactRouteFn,
+    scratch: PrefilterScratchFn,
+    adaptive: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct PacketConfig {
     pub(super) endpoint: Option<PacketEndpoint>,
     wire: Option<PacketWireFn>,
@@ -1059,7 +1066,7 @@ pub(super) struct PacketConfig {
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
-    wide_sender_filter_scratch: Option<PrefilterScratchFn>,
+    wide_sender_filter: Option<WideSenderFilter>,
     pub(super) codec: Option<PacketCodec>,
 }
 
@@ -1129,7 +1136,7 @@ impl PacketConfig {
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
-            wide_sender_filter_scratch: None,
+            wide_sender_filter: None,
             codec: None,
         }
     }
@@ -1302,24 +1309,39 @@ impl PacketConfig {
         config: Option<Self>,
         eligible: bool,
     ) -> Result<Option<Self>> {
-        match std::env::var("MGBFS_SEGMENT_WIDE_SENDER_FILTER").as_deref() {
+        let adaptive = match std::env::var("MGBFS_SEGMENT_WIDE_SENDER_FILTER").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(config),
-            Ok("1") => {}
+            Ok("1") => false,
+            Ok("auto") => true,
             _ => return Err("SEGMENT_WIDE_SENDER_FILTER_OPTION".into()),
-        }
+        };
         let mut config = config
             .filter(|config| {
-                eligible && config.endpoint.is_some() && config.compact_route.is_some()
+                eligible
+                    && config.endpoint.is_some()
+                    && config.compact_route.is_some()
+                    && config.rank_prefilter.is_none()
             })
             .ok_or("SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL")?;
         let (route, scratch) = wide_sender_filter_kernels()?;
-        config.compact_route = Some(route);
-        config.wide_sender_filter_scratch = Some(scratch);
+        config.wide_sender_filter = Some(WideSenderFilter {
+            route,
+            scratch,
+            adaptive,
+        });
         Ok(Some(config))
     }
 
     pub(super) fn wide_sender_filter_enabled(self) -> bool {
-        self.wide_sender_filter_scratch.is_some()
+        self.wide_sender_filter.is_some()
+    }
+
+    pub(super) fn wide_sender_filter_policy(self) -> &'static str {
+        match self.wide_sender_filter {
+            None => "off",
+            Some(filter) if filter.adaptive => "auto",
+            Some(_) => "on",
+        }
     }
 
     pub(super) fn rank_prefilter_policy(self) -> (&'static str, Option<u64>) {
@@ -1338,7 +1360,7 @@ impl PacketConfig {
         let Some(scratch) = self
             .rank_prefilter
             .map(|prefilter| prefilter.scratch)
-            .or(self.wide_sender_filter_scratch)
+            .or(self.wide_sender_filter.map(|filter| filter.scratch))
         else {
             return Ok(None);
         };
@@ -1346,6 +1368,22 @@ impl PacketConfig {
         crate::generic_native::checked!(rank_prefilter_scratch_bytes, unsafe {
             scratch(children, buckets, &mut bytes)
         })?;
+        if self
+            .wide_sender_filter
+            .is_some_and(|filter| filter.adaptive)
+        {
+            // CUB's workspace depends on the sort-key range. The sentinel
+            // filtered route and the unfiltered route must both fit.
+            let mut plain_bytes = 0;
+            crate::generic_native::checked!(mgbfs_segmented_batch_route_scratch_bytes, unsafe {
+                super::mgbfs_segmented_batch_route_scratch_bytes(
+                    children,
+                    buckets,
+                    &mut plain_bytes,
+                )
+            })?;
+            bytes = bytes.max(plain_bytes);
+        }
         Ok(Some(bytes))
     }
 
@@ -1526,7 +1564,7 @@ impl PacketConfig {
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
-            wide_sender_filter_scratch: None,
+            wide_sender_filter: None,
             codec,
         }))
     }
@@ -1823,21 +1861,27 @@ fn prefilter_reopens_only_after_growth_when_initial_trials_are_spent() {
     assert!(!prefilter_can_probe_volume(spent + 25, 63, u64::MAX));
 }
 
-struct AutoRankPrefilter {
+struct AutoSenderPrefilter {
     timing: [RouteTiming; 2],
     enabled: bool,
     previous_remote_rows: u64,
     next_trial: u64,
     trials: u32,
+    comparable_trials: u32,
+    unmatched_peer_trials: u32,
     highest_attempted_scale: u32,
+    committed_filtered_layers: u64,
     committed_filtered_waves: u64,
+    committed_policy_layers: u64,
+    committed_policy_removed_rows: u64,
+    policy_switches: u64,
     first_committed_policy_depth: Option<u64>,
     last_decision: Option<RankPrefilterDecision>,
     link_override_ns_per_kib: Option<u64>,
     link_sampler: Option<PrefilterLinkSampler>,
 }
 
-impl AutoRankPrefilter {
+impl AutoSenderPrefilter {
     fn new(device: i32, link_override_ns_per_kib: Option<u64>) -> Result<Self> {
         let link_sampler = if link_override_ns_per_kib.is_none() {
             RouteTiming::new(device)
@@ -1857,8 +1901,14 @@ impl AutoRankPrefilter {
             previous_remote_rows: 0,
             next_trial: 0,
             trials: 0,
+            comparable_trials: 0,
+            unmatched_peer_trials: 0,
             highest_attempted_scale: 0,
+            committed_filtered_layers: 0,
             committed_filtered_waves: 0,
+            committed_policy_layers: 0,
+            committed_policy_removed_rows: 0,
+            policy_switches: 0,
             first_committed_policy_depth: None,
             last_decision: None,
             link_override_ns_per_kib,
@@ -1895,25 +1945,54 @@ impl AutoRankPrefilter {
         })
     }
 
-    fn commit(&mut self, source_depth: u64, layer: RankPrefilterLayerStats, id_bytes: u32) {
+    fn commit(
+        &mut self,
+        source_depth: u64,
+        layer: RankPrefilterLayerStats,
+        wire_row_bytes: u64,
+        require_same_peer: bool,
+    ) {
         let trial_remote_rows =
             std::mem::replace(&mut self.previous_remote_rows, layer.raw_remote_rows);
+        self.committed_filtered_layers += u64::from(layer.filtered_waves != 0);
         self.committed_filtered_waves = self
             .committed_filtered_waves
             .saturating_add(layer.filtered_waves);
         if layer.policy_filter_used {
+            self.committed_policy_layers += 1;
+            self.committed_policy_removed_rows = self
+                .committed_policy_removed_rows
+                .saturating_add(layer.policy_removed_rows);
             self.first_committed_policy_depth
                 .get_or_insert(source_depth);
         }
+        let was_enabled = self.enabled;
         // A later layer can have little duplication even when a previous pair won.
         if layer.filtered_remote_rows >= PREFILTER_MIN_REMOTE_ROWS
             && layer.filtered_removed.saturating_mul(8) < layer.filtered_remote_rows
         {
             self.enabled = false;
         }
-        if !layer.trial_attempted {
-            return;
+        if layer.trial_attempted {
+            self.decide(
+                source_depth,
+                layer,
+                trial_remote_rows,
+                wire_row_bytes,
+                require_same_peer,
+            );
         }
+        self.policy_switches += u64::from(was_enabled != self.enabled);
+    }
+
+    fn decide(
+        &mut self,
+        source_depth: u64,
+        layer: RankPrefilterLayerStats,
+        trial_remote_rows: u64,
+        wire_row_bytes: u64,
+        require_same_peer: bool,
+    ) {
         self.trials += 1;
         // Charge the preceding committed scale which admitted the trial,
         // even if the two tiles provided no comparable timing.
@@ -1922,15 +2001,24 @@ impl AutoRankPrefilter {
         let [Some(unfiltered), Some(filtered)] = layer.samples else {
             return;
         };
-        let small = unfiltered.raw_remote_rows.min(filtered.raw_remote_rows);
-        let big = unfiltered.raw_remote_rows.max(filtered.raw_remote_rows);
-        if small < PREFILTER_MIN_REMOTE_ROWS || small.saturating_mul(5) < big.saturating_mul(4) {
+        if !crate::segmented_strategy::sender_prefilter_comparable_volume(
+            unfiltered.raw_remote_rows,
+            filtered.raw_remote_rows,
+            PREFILTER_MIN_REMOTE_ROWS,
+        ) {
             return;
         }
-        let avoided_payload_bytes = filtered.removed_rows * u64::from(id_bytes);
-        let measured = unfiltered
+        let same_peer = unfiltered
             .single_peer
-            .filter(|peer| Some(*peer) == filtered.single_peer)
+            .filter(|peer| Some(*peer) == filtered.single_peer);
+        if require_same_peer && same_peer.is_none() {
+            // A single-link estimate cannot price an unmatched fan-out.
+            self.unmatched_peer_trials += 1;
+            return;
+        }
+        self.comparable_trials += 1;
+        let avoided_payload_bytes = filtered.removed_rows.saturating_mul(wire_row_bytes);
+        let measured = same_peer
             .and_then(|peer| prefilter_link_cost(&self.link_sampler.as_ref()?.samples, peer));
         let (link_ns_per_kib, link_cost_source) = match (self.link_override_ns_per_kib, measured) {
             (Some(cost), _) => (cost, "override"),
@@ -2030,7 +2118,7 @@ pub(super) struct PacketRuntime {
     rank_route_candidates: u64,
     rank_prefilter_removed: u64,
     wide_sender_filter_removed: u64,
-    auto_rank_prefilter: Option<AutoRankPrefilter>,
+    auto_prefilter: Option<AutoSenderPrefilter>,
     source_scratch: PacketSourceScratch,
     route_metadata: Option<PinnedStatus>,
     route_prefetch: Option<RoutePrefetch>,
@@ -2230,10 +2318,17 @@ impl PacketRuntime {
             rank_route_candidates: 0,
             rank_prefilter_removed: 0,
             wide_sender_filter_removed: 0,
-            auto_rank_prefilter: config
+            auto_prefilter: config
                 .rank_prefilter
                 .filter(|prefilter| prefilter.adaptive)
-                .map(|prefilter| AutoRankPrefilter::new(device, prefilter.link_override_ns_per_kib))
+                .map(|prefilter| prefilter.link_override_ns_per_kib)
+                .or_else(|| {
+                    config
+                        .wide_sender_filter
+                        .filter(|filter| filter.adaptive)
+                        .map(|_| None)
+                })
+                .map(|link_override| AutoSenderPrefilter::new(device, link_override))
                 .transpose()?,
             route_metadata: None,
             route_prefetch: None,
@@ -2425,7 +2520,8 @@ impl PacketRuntime {
     }
 
     pub(super) fn diagnostics(&self, producer_queue_bytes: usize) -> serde_json::Value {
-        let rank_prefilter_auto = self.auto_rank_prefilter.as_ref().map(|auto| serde_json::json!({
+        let rank_prefilter_auto = self.auto_prefilter.as_ref()
+            .filter(|_| self.config.rank_prefilter_enabled()).map(|auto| serde_json::json!({
             "trial_attempts": auto.trials,
             "highest_trial_remote_rows_log2": (auto.trials > 0).then_some(auto.highest_attempted_scale),
             "active_after_last_commit": auto.enabled,
@@ -2437,6 +2533,22 @@ impl PacketRuntime {
             "link_samples": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.samples.len()),
             "first_committed_policy_depth": auto.first_committed_policy_depth,
             "last_comparable_trial": auto.last_decision.as_ref(),
+        }));
+        let wide_sender_filter_auto = self.auto_prefilter.as_ref()
+            .filter(|_| self.config.wide_sender_filter_enabled()).map(|auto| serde_json::json!({
+            "trials": auto.trials,
+            "comparable_trials": auto.comparable_trials,
+            "unmatched_peer_trials": auto.unmatched_peer_trials,
+            "active_after_last_commit": auto.enabled,
+            "committed_filtered_layers": auto.committed_filtered_layers,
+            "committed_filtered_waves": auto.committed_filtered_waves,
+            "committed_policy_layers": auto.committed_policy_layers,
+            "committed_policy_removed_rows": auto.committed_policy_removed_rows,
+            "policy_switches": auto.policy_switches,
+            "first_committed_policy_depth": auto.first_committed_policy_depth,
+            "link_sample_attempts": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.attempts),
+            "link_samples": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.samples.len()),
+            "last_decision": auto.last_decision.as_ref(),
         }));
         let transport = serde_json::json!({
             "protocol": if self.receive.is_some() { "nccl_compact_credit_v2" } else { "nccl_compact_credit_v1" },
@@ -2470,6 +2582,9 @@ impl PacketRuntime {
             "rank_route_candidates": self.rank_route_candidates,
             "rank_prefilter_removed_remote_rows": self.rank_prefilter_removed,
             "wide_sender_filter_enabled": self.config.wide_sender_filter_enabled(),
+            "wide_sender_filter_policy": self.config.wide_sender_filter_policy(),
+            "wide_sender_filter_auto": wide_sender_filter_auto,
+            "wide_sender_filter_raw_remote_rows": self.sent_rows.saturating_add(self.wide_sender_filter_removed),
             "wide_sender_filter_removed_remote_rows": self.wide_sender_filter_removed,
             "destination_local_rank_bytes": self.config.rank_id_bytes(),
             "destination_rank_logical_owner": match self.config.codec {
@@ -2582,7 +2697,7 @@ impl PacketRuntime {
     }
 
     fn rank_prefilter_timing(&self, leg: Option<usize>) -> Option<&RouteTiming> {
-        Some(&self.auto_rank_prefilter.as_ref()?.timing[leg?])
+        Some(&self.auto_prefilter.as_ref()?.timing[leg?])
     }
 
     fn start_rank_link_sample(&mut self, packet: Packet, bytes: u64) {
@@ -2590,7 +2705,7 @@ impl PacketRuntime {
             return;
         };
         if let Some(sampler) = self
-            .auto_rank_prefilter
+            .auto_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
         {
@@ -2603,7 +2718,7 @@ impl PacketRuntime {
             return;
         };
         if let Some(sampler) = self
-            .auto_rank_prefilter
+            .auto_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
         {
@@ -2613,7 +2728,7 @@ impl PacketRuntime {
 
     fn finish_rank_link_sample(&mut self, packet: Packet) {
         if let Some(sampler) = self
-            .auto_rank_prefilter
+            .auto_prefilter
             .as_mut()
             .and_then(|auto| auto.link_sampler.as_mut())
         {
@@ -2626,10 +2741,10 @@ impl PacketRuntime {
         source_depth: u64,
         layer: RankPrefilterLayerStats,
     ) {
-        if let (Some(auto), Some(id_bytes)) =
-            (&mut self.auto_rank_prefilter, self.config.rank_id_bytes())
-        {
-            auto.commit(source_depth, layer, id_bytes);
+        if let Some(auto) = &mut self.auto_prefilter {
+            let wide = self.config.wide_sender_filter_enabled();
+            let bytes = (self.wire_record_bytes + self.wire_payload_bytes) as u64;
+            auto.commit(source_depth, layer, bytes, wide);
         }
     }
 }
@@ -2658,6 +2773,7 @@ pub(super) struct RankPrefilterLayerStats {
     filtered_remote_rows: u64,
     filtered_removed: u64,
     policy_filter_used: bool,
+    policy_removed_rows: u64,
     trial_attempted: bool,
     samples: [Option<RankPrefilterSample>; 2],
 }
@@ -3066,7 +3182,7 @@ impl SegmentedDistributedBfs {
         batch: u32,
         received: Option<ReceivedGeneration<'_>>,
         timing: Option<&RouteTiming>,
-        use_rank_prefilter: bool,
+        use_sender_prefilter: bool,
     ) -> Result<()> {
         let stream = self.route_stream.ptr;
         let p = &self.plan;
@@ -3145,7 +3261,7 @@ impl SegmentedDistributedBfs {
             if let Some(prefilter) = transport
                 .config
                 .rank_prefilter
-                .filter(|_| use_rank_prefilter)
+                .filter(|_| use_sender_prefilter)
             {
                 let (program, generators) = bitmap
                     .product_program
@@ -3342,11 +3458,15 @@ impl SegmentedDistributedBfs {
                     )
                 })?;
             } else {
+                let route = transport
+                    .config
+                    .wide_sender_filter
+                    .filter(|_| use_sender_prefilter)
+                    .map(|filter| filter.route)
+                    .or(transport.config.compact_route)
+                    .ok_or("SEGMENT_PACKET_COMPACT_ROUTE_ABI_UNAVAILABLE")?;
                 crate::generic_native::checked!(mgbfs_segmented_compact_route_v1, unsafe {
-                    (transport
-                        .config
-                        .compact_route
-                        .ok_or("SEGMENT_PACKET_COMPACT_ROUTE_ABI_UNAVAILABLE")?)(
+                    route(
                         bitmap,
                         word_shard,
                         domain,
@@ -3716,15 +3836,16 @@ impl SegmentedDistributedBfs {
         } else {
             self.base.generators
         };
-        let auto = transport.auto_rank_prefilter.is_some();
+        let auto = transport.auto_prefilter.is_some();
         let wide_sender_filter = transport.config.wide_sender_filter_enabled();
-        let fixed_filter = transport.config.rank_prefilter_enabled() && !auto;
+        let fixed_filter =
+            (transport.config.rank_prefilter_enabled() || wide_sender_filter) && !auto;
         let auto_filter = transport
-            .auto_rank_prefilter
+            .auto_prefilter
             .as_ref()
             .is_some_and(|auto| auto.enabled);
         let trial = transport
-            .auto_rank_prefilter
+            .auto_prefilter
             .as_ref()
             .filter(|_| incoming.is_none())
             .and_then(|auto| auto.trial(self.depth, work, *batch, route_generators));
@@ -3836,7 +3957,7 @@ impl SegmentedDistributedBfs {
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
-                let (regeneration_error, removed) = if filtered || wide_sender_filter {
+                let (regeneration_error, removed) = if filtered {
                     (0, errors[1])
                 } else {
                     (errors[1], 0)
@@ -3953,7 +4074,10 @@ impl SegmentedDistributedBfs {
                         stats.rank_prefilter.filtered_waves += 1;
                         stats.rank_prefilter.filtered_remote_rows += raw_remote_rows;
                         stats.rank_prefilter.filtered_removed += u64::from(removed);
-                        stats.rank_prefilter.policy_filter_used |= probe_leg.is_none();
+                        if probe_leg.is_none() {
+                            stats.rank_prefilter.policy_filter_used = true;
+                            stats.rank_prefilter.policy_removed_rows += u64::from(removed);
+                        }
                     }
                     if let Some((leg, timing)) =
                         probe_leg.zip(transport.rank_prefilter_timing(probe_leg))

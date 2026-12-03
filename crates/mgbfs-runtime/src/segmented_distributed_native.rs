@@ -2898,6 +2898,9 @@ impl SegmentedDistributedBfs {
             descriptor["wide_sender_filter"] = packet_config
                 .is_some_and(PacketConfig::wide_sender_filter_enabled)
                 .into();
+            descriptor["wide_sender_filter_policy"] = packet_config
+                .map_or("off", PacketConfig::wide_sender_filter_policy)
+                .into();
             let generation_parent_format = packet_config
                 .filter(|_| p.world > 1 && !route_provenance && generation_transfer_rows != 0)
                 .and_then(|config| {
