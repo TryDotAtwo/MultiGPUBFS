@@ -57,11 +57,12 @@ def remember_batch_profile(cache, key, admission, profile, result):
         del cache[next(iter(cache))]
 
 
-def _pilot_evidence(admission, reports, requested_batch):
+def _pilot_evidence(admission, reports, requested_batch=None):
+    """Validate a whole launch, with a uniform batch only for batch-only trials."""
     devices = admission["devices"]
     rank_plans = admission["rank_plans"]
     if (not devices or len(reports) != len(devices) or len(rank_plans) != len(devices)
-            or admission["plan"]["batch"] != requested_batch):
+            or requested_batch is not None and admission["plan"]["batch"] != requested_batch):
         raise RuntimeError("EXTERNAL_PROFILE_ADMISSION_MISMATCH")
 
     first = reports[0]
@@ -84,7 +85,9 @@ def _pilot_evidence(admission, reports, requested_batch):
 
     committed, actual_batches = [], []
     for rank, (device, plan, report) in enumerate(zip(devices, rank_plans, reports)):
-        if (plan["batch"] != requested_batch
+        planned_batch = plan.get("batch") if isinstance(plan, dict) else None
+        if (type(planned_batch) is not int or planned_batch < 1
+                or requested_batch is not None and planned_batch != requested_batch
                 or report["rank"] != rank or report["world"] != len(devices) or report["device"] != device
                 or report["graph_digest"] != admission["graph_digest"] or report["plan"] != plan):
             raise RuntimeError("EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH")
@@ -103,7 +106,7 @@ def _pilot_evidence(admission, reports, requested_batch):
             if rank_cuts != owner_cuts or any(type(cut) is not int for cut in rank_cuts):
                 raise RuntimeError("EXTERNAL_PROFILE_OWNER_CUTS_MISMATCH")
         actual_batch = memory["admitted_batch"]
-        if type(actual_batch) is not int or not 1 <= actual_batch <= requested_batch:
+        if type(actual_batch) is not int or not 1 <= actual_batch <= planned_batch:
             raise RuntimeError("EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH")
         committed.append(stamps)
         actual_batches.append(actual_batch)

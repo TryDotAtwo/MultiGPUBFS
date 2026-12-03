@@ -747,11 +747,13 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     from types import SimpleNamespace
 
     from multigpubfs import distributed_launch, execution_selection, external_pilots, shard_policy
+    from multigpubfs.segmented_profile import _pilot_evidence
 
     graph = GraphDefinition.permutation([[1, 0, 2]], [0, 1, 2])
     cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), sequence=1,
                               scratch=tmp_path, store=None, _local_device=lambda: 0)
-    inventory = [{"free_bytes": 1024, "physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}] * 2
+    inventory = [dict(device=rank, free_bytes=1024, physical_free_bytes=1024, cold_additional_reserve_bytes=0)
+                 for rank in range(2)]
     requests = []
     peer_batch = 64
 
@@ -763,7 +765,8 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
         )]
         if arm == "mismatch":
             local[1]["shards"] += 1
-        return dict(graph_digest=graph.digest(), plan=local[0], rank_plans=local, owner_cuts=[0, 1 << 31, 1 << 32])
+        return dict(graph_digest=graph.digest(), devices=[0, 1], plan=local[0], rank_plans=local,
+                    owner_cuts=[0, 1 << 31, 1 << 32])
 
     def trials(_store, _rank, _world, _deadline, admit, _launch, choose, **_options):
         for arm, expected in (("auto", (8, 32)), ("pinned", (1, 32)), ("explicit", (4, 16))):
@@ -774,7 +777,19 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
 
         def probe(variant, cutoff):
             admission, _ = admit(variant, cutoff)
-            return admission, [dict(status="COMPLETE", layer_sizes=[1, 1])]
+            reports = [
+                dict(status="COMPLETE", reason="EXHAUSTED", layer_sizes=[1, 1], layer_committed_seconds=[0, 0.5],
+                     graph_digest=admission["graph_digest"], plan=rank_plan, rank=rank, world=2, device=rank,
+                     backend="EXPERIMENTAL_PERMUTATION_BITMAP", segment_strategy="atomic", bfs_seconds=0.5,
+                     segment_memory={"admitted_batch": rank_plan["batch"]})
+                for rank, rank_plan in enumerate(admission["rank_plans"])
+            ]
+            bad_rank = dict(reports[1], segment_memory={"admitted_batch": peer_batch + 1})
+            with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH"):
+                distributed_launch._execution_prefix(admission, [reports[0], bad_rank])
+            with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH"):
+                _pilot_evidence(admission, reports, requested_batch=32)
+            return admission, reports
 
         return choose(perf_counter() + 5, probe)
 
@@ -787,7 +802,6 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     geometry = {"pinned": (1, None), "explicit": (4, 16), "mismatch": (1, None)}
     environments = {arm: {"arm": arm, "MGBFS_SEGMENT_MAX_ROWS": "32"} for arm in ("auto", *geometry)}
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
-    monkeypatch.setattr(distributed_launch, "_execution_prefix", lambda _plan, reports: reports[0])
     monkeypatch.setattr(external_pilots, "run_execution_trials", trials)
     monkeypatch.setattr(execution_selection, "choose_execution", select)
     monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_args, **_options: {"target_shards": 8})

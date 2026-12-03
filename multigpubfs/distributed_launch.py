@@ -83,7 +83,7 @@ def _execution_prefix(admission, reports):
             raise NativeGraphAdmissionError(f'EXTERNAL_EXECUTION_ADMISSION_REFUSED: {refusals[0]}', refusals[0])
         raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
 
-    sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports, admission['plan']['batch'])
+    sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports)
     first = reports[0]
     timing = [report.get('bfs_seconds') for report in reports]
     result = dict(status=first['status'], reason=first['reason'], layer_sizes=sizes, world=len(reports),
