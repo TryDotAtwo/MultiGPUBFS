@@ -743,7 +743,7 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
     return colors, arena, floor
 
 
-def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host):
+def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes):
     if (product is None or not 2 <= world <= min(128, product.domain)
             or capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True
             or _native_xor_orbit(graph, capabilities) is not None
@@ -754,7 +754,9 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
     from .permutation_coordinates import PermutationCoordinates
 
     coordinates = PermutationCoordinates.compile(graph)
-    if coordinates.domain != product.domain or not mixed_rank_prefers_interval(coordinates, graph, world):
+    if coordinates.domain != product.domain or not mixed_rank_prefers_interval(
+        coordinates, graph, world, rank_nodes=rank_nodes,
+    ):
         return {}
     memory = product.memory
     # Pin both arms to one shard. Changing owner IDs also changes the shard
@@ -783,7 +785,7 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
 
 
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
-                      world=1, same_host=False):
+                      world=1, same_host=False, rank_nodes=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.workers.dense_color_bits == "2":
         if not save_all_states and (compact_allowed or world == 1 and capabilities.get(DENSE_LOCAL_COLOR_ABI) is True):
@@ -817,7 +819,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             graph, materialized, domain, arms.get(LOCAL_DIRECT_RANK_ARM), capabilities, env, world,
         ))
     if compact_allowed and not save_all_states:
-        arms.update(_dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host))
+        arms.update(_dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes))
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
         if (world > 1 and product is not None and product.domain >= world
@@ -1251,7 +1253,8 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
-                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None, same_host=False):
+                           dense=None, dense_geometry=None, host_budget=None, cold_budget=None, same_host=False,
+                           rank_nodes=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -1353,7 +1356,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         domain, certified = dense_geometry
         for key, candidate in ranked_dense_arms(
             graph, dense, domain, capabilities, env, compact_allowed=compact_allowed,
-            save_all_states=save_all_states, world=world, same_host=same_host,
+            save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
     if (automatic and cold_budget is not None

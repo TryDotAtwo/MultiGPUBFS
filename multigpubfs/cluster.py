@@ -274,14 +274,15 @@ class Cluster:
 
         self.close_path()
         from .api import _traversal_exchange_env
-        from .distributed_launch import _native_artifact_hashes
+        from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import STATE_ARCHIVE_DISK_ENV
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
             _require_memory_backend, run_graph,
         )
-        from .memory_admission import (BITMAP_MIXED_INTERVAL_GENERATION_ABI, BITMAP_OWNER_LAYOUT_ENV,
+        from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
+                                       BITMAP_OWNER_LAYOUT_ENV,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
@@ -373,6 +374,10 @@ class Cluster:
         )
         if (orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
             orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
+        owner_node = None
+        if (world > 2 and automatic_execution and not save_all_states
+                and graph.action["kind"] == "permutation" and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True):
+            owner_node = _owner_node_boot_id()
         host_memory = None
         if (automatic_execution and job["preset"] == "maxmemory"
                 and mapped_hash_index_available(capabilities, env, save_all_states=save_all_states)):
@@ -395,6 +400,7 @@ class Cluster:
             "env": policy_env,
             "artifacts": artifacts,
             "orbit_identity": orbit_identity,
+            "owner_node": owner_node,
             "host_memory": host_memory,
             "cold_history_limits": cold_history_limits,
             "cold_history_storage": cold_history_storage,
@@ -431,6 +437,11 @@ class Cluster:
                 for peer in peers[1:]:
                     modes &= int(peer.get("dihedral_modes", 0))
             agreement["dihedral_modes"] = modes
+            if BITMAP_MIXED_INTERVAL_ABI in features:
+                owner_nodes = [peer.get("owner_node") for peer in peers]
+                if all(owner_nodes):
+                    node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
+                    agreement["mixed_interval_rank_nodes"] = [node_indexes[node] for node in owner_nodes]
             if two_way_interval_generation and BITMAP_MIXED_INTERVAL_GENERATION_ABI in features:
                 identities = [peer["orbit_identity"] for peer in peers]
                 agreement["interval_generation_same_host"] = (
@@ -640,6 +651,7 @@ class Cluster:
                         world=world, dense=candidate, dense_geometry=geometry,
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
                         cold_budget=cold_budget, same_host=preflight.get("interval_generation_same_host", False),
+                        rank_nodes=preflight.get("mixed_interval_rank_nodes"),
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     owner_evidence = None

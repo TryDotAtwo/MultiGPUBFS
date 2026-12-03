@@ -1333,6 +1333,74 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
     assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
 
 
+def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic():
+    from multigpubfs.memory_admission import (
+        BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
+    )
+
+    moves = [
+        [1, 0, 3, 2, 4, 5, 6, 7],
+        [1, 2, 3, 0, 4, 5, 6, 7],
+        [0, 1, 2, 3, 6, 7, 4, 5],
+        [0, 1, 2, 3, 5, 6, 7, 4],
+    ]
+    states = [[int(i in (left, right)) for i in range(8)] for left in range(4) for right in range(4, 8)]
+    nodes = (0, 0, 1, 1)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        BITMAP_MIXED_INTERVAL_ABI,
+    ), True)
+    baseline = TraversalMemory("segmented24", "warp", "DEFAULT", {})
+
+    def compile_arms(graph, rank_nodes):
+        memory, geometry = automatic_dense(
+            graph, capabilities, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 4, compact_allowed=True,
+        )
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, capabilities, {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=False, world=4,
+            dense=memory, dense_geometry=geometry, rank_nodes=rank_nodes,
+        )
+
+    def cuts(graph, coordinate):
+        # Each layout's logical rank is the reverse singleton position in
+        # its four-coordinate component. Count the actual labeled moves.
+        def owner(state):
+            return 3 - state[coordinate:coordinate + 4].index(1)
+
+        root = owner(graph.start)
+        physical_ranks = list(range(4))
+        physical_ranks[root], physical_ranks[0] = physical_ranks[0], physical_ranks[root]
+        cross_rank = cross_node = 0
+        for state in states:
+            source = physical_ranks[owner(state)]
+            for label in range(len(moves)):
+                destination = physical_ranks[owner(graph.successor(state, label))]
+                cross_rank += source != destination
+                cross_node += nodes[source] != nodes[destination]
+        return cross_rank, cross_node
+
+    graph = GraphDefinition.permutation(moves, states[-1])
+    assert cuts(graph, 4) == (32, 24)
+    assert cuts(graph, 0) == (32, 8)
+    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(graph, None)
+    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(graph, (0, 0, 0, 0))
+    arms = compile_arms(graph, nodes)
+    control = arms[DENSE_MIXED_INTERVAL_CONTROL]
+    interval = arms[DENSE_MIXED_INTERVAL_ARM]
+    control_args, control_env = control.memory.compile_launch({})
+    interval_args, interval_env = interval.memory.compile_launch({})
+    assert control.domain == interval.domain == 16
+    assert control_args == interval_args
+    assert interval_env == {**control_env, MIXED_INTERVAL_ENV: "1"}
+
+    different_start = GraphDefinition.permutation(moves, states[3])
+    assert cuts(different_start, 4) == (32, 24)
+    assert cuts(different_start, 0) == (32, 32)
+    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(different_start, nodes)
+
+
 def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch):
     from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
     from multigpubfs.permutation_coordinates import PermutationCoordinates

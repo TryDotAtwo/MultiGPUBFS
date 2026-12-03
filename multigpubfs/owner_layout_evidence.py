@@ -82,12 +82,11 @@ def _balanced_interval_owner(rank, domain, world):
     return larger + (rank - boundary) // rows
 
 
-def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int) -> bool:
+def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None) -> bool:
     """Qualify interval ownership for a matched pilot over cyclic ownership.
 
-    Compare raw cross-rank edges on the same uniformly chosen ranks in the
-    allocatable product domain. This is neither a BFS layer forecast nor
-    evidence of runtime speed, bytes after deduplication, or load balance.
+    Compare raw cross-rank and cross-node edges on the same uniformly chosen
+    ranks in the allocatable domain. Runtime performance still needs a pilot.
     """
     domain = coordinates.domain
     generators = graph.generator_count
@@ -108,19 +107,53 @@ def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int)
     else:
         return False
 
+    node_layouts = ()
+    node_traffic = ()
+    if (rank_nodes is not None and len(rank_nodes) == world and None not in rank_nodes
+            and 1 < len(set(rank_nodes)) < world):
+        seed = coordinates.encode(graph.start)
+        cyclic_nodes, interval_nodes = list(rank_nodes), list(rank_nodes)
+        # Both native layouts put the seed's logical owner on physical rank 0.
+        cyclic_seed = seed % world
+        interval_seed = _balanced_interval_owner(seed, domain, world)
+        cyclic_nodes[0], cyclic_nodes[cyclic_seed] = cyclic_nodes[cyclic_seed], cyclic_nodes[0]
+        interval_nodes[0], interval_nodes[interval_seed] = interval_nodes[interval_seed], interval_nodes[0]
+        node_layouts = (cyclic_nodes, interval_nodes)
+        node_traffic = (Counter(), Counter())
+
     cyclic_cut = interval_cut = 0
-    # Moving the start owner to physical rank zero only renames owners.
     for parent in parents:
         cyclic_source = parent % world
         interval_source = _balanced_interval_owner(parent, domain, world)
         for generator in range(generators):
             child = coordinates.step(parent, generator)
-            cyclic_cut += child % world != cyclic_source
-            interval_cut += _balanced_interval_owner(child, domain, world) != interval_source
+            cyclic_destination = child % world
+            interval_destination = _balanced_interval_owner(child, domain, world)
+            cyclic_cut += cyclic_destination != cyclic_source
+            interval_cut += interval_destination != interval_source
+            if node_layouts:
+                for nodes, traffic, source, destination in zip(
+                    node_layouts, node_traffic, (cyclic_source, interval_source),
+                    (cyclic_destination, interval_destination),
+                ):
+                    sender, receiver = nodes[source], nodes[destination]
+                    if sender != receiver:
+                        traffic[sender, "send"] += 1
+                        traffic[receiver, "receive"] += 1
 
     # Require both a 25% relative improvement and 6.25 percentage points.
     saving = cyclic_cut - interval_cut
-    return 4 * saving >= cyclic_cut and 16 * saving >= parent_count * generators
+    edges = parent_count * generators
+    if 4 * saving >= cyclic_cut and 16 * saving >= edges:
+        return True
+    if not node_traffic or interval_cut > cyclic_cut:
+        return False
+    cyclic_traffic, interval_traffic = node_traffic
+    # Each cross-node edge contributes once at its source and destination.
+    cyclic_node_cut = sum(cyclic_traffic.values()) // 2
+    node_saving = cyclic_node_cut - sum(interval_traffic.values()) // 2
+    return (4 * node_saving >= cyclic_node_cut and 16 * node_saving >= edges
+            and max(interval_traffic.values(), default=0) < max(cyclic_traffic.values(), default=0))
 
 
 @dataclass(frozen=True)
