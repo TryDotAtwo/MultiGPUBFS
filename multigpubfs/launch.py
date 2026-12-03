@@ -3,12 +3,12 @@ import hashlib,json,os,secrets,shutil,socket,subprocess,tempfile,time,signal
 from pathlib import Path
 from .process_control import PilotWallDeadline, check_graph_admission, query as native_query, run as native_run
 from .graph_definition import _normalize_graph
-from .host_memory import HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
+from .host_memory import HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_BINARY_MATRIX_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
- COLD_HISTORY_TMPFS_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+ COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
@@ -371,6 +371,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  strategy_source=_native_env if _native_env is not None else os.environ
  cold_history=_COLD_HISTORY_ENV[0] in strategy_source
  tmpfs_history=HISTORY_TMPFS_ENV in strategy_source
+ tmpfs_cgroup=HISTORY_TMPFS_CGROUP_ENV in strategy_source
+ if tmpfs_cgroup and not tmpfs_history:
+  raise ValueError('EXACT_HISTORY_TMPFS_CGROUP_REQUIRES_TMPFS')
  if tmpfs_history and (not cold_history or save_all_states):
   raise ValueError('EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS')
  if cold_history:
@@ -574,6 +577,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raise RuntimeError('EXACT_HISTORY_NATIVE_UNAVAILABLE: update the native runtime')
   if tmpfs_history and capabilities.get(COLD_HISTORY_TMPFS_ABI) is not True:
    raise RuntimeError('EXACT_HISTORY_TMPFS_NATIVE_UNAVAILABLE: update the native runtime')
+  if tmpfs_cgroup and capabilities.get(COLD_HISTORY_TMPFS_CGROUP_ABI) is not True:
+   raise RuntimeError('EXACT_HISTORY_TMPFS_CGROUP_NATIVE_UNAVAILABLE: update the native runtime')
   native_env.pop(_COLD_HISTORY_RANK_BUDGET,None)
   if external and cold_history and capabilities.get('segmented_exact_cold_history_rank_budget_v1') is True:
    native_env[_COLD_HISTORY_RANK_BUDGET]='1'
@@ -702,6 +707,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    'MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES',
    *_COLD_HISTORY_ENV,
    HISTORY_TMPFS_ENV,
+   HISTORY_TMPFS_CGROUP_ENV,
   ):
    if key in preflight_env:
     search_limits[key]=preflight_env.pop(key)

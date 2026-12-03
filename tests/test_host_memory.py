@@ -72,6 +72,90 @@ class HostMemoryTests(unittest.TestCase):
 
 class ColdHistoryBudgetTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
+    def test_active_host_swap_requires_stable_private_zero_swap_cgroup_and_new_worker(self):
+        from multigpubfs.host_memory import HISTORY_TMPFS_CGROUP_ENV
+        from multigpubfs.memory_admission import (
+            COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, TMPFS_HISTORY_ARM, TraversalMemory,
+            compile_traversal_arms,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            proc, scratch, group = root / "proc", root / "shmem", root / "cgroup"
+            (proc / "self/ns").mkdir(parents=True)
+            (proc / "sys/kernel/random").mkdir(parents=True)
+            scratch.mkdir()
+            group.mkdir()
+            (proc / "sys/kernel/random/boot_id").write_text("3ca424c5-1f01-42f9-9d7b-79fa1166f7f8\n")
+            (proc / "meminfo").write_text("MemAvailable: 2097152 kB\n")
+            (proc / "swaps").write_text("Filename Type Size Used Priority\n/dev/swap file 4096 0 -2\n")
+            (proc / "self/cgroup").write_text("0::/\n")
+            namespace = proc / "self/ns/cgroup"
+            namespace.symlink_to("cgroup:[100]")
+            for name, value in (
+                ("memory.max", str(512 << 20)), ("memory.current", str(256 << 20)),
+                ("cgroup.type", "domain"), ("cgroup.events", "populated 1\nfrozen 0"),
+                ("memory.swap.max", "0"), ("memory.swap.current", "0"),
+            ):
+                (group / name).write_text(value + "\n")
+
+            def major_minor(path):
+                device = path.stat().st_dev
+                return f"{os.major(device)}:{os.minor(device)}"
+
+            cgroup_mount = f"1 0 {major_minor(group)} / {group} ro - cgroup2 cgroup rw,nsdelegate"
+            mounts = proc / "self/mountinfo"
+
+            def mount_according_to(entry):
+                mounts.write_text(f"{entry}\n2 0 {major_minor(scratch)} / {scratch} rw - tmpfs tmpfs rw\n")
+
+            mount_according_to(cgroup_mount)
+            volume = SimpleNamespace(f_flag=0, f_frsize=4096, f_bavail=1 << 19)
+            with (patch("multigpubfs.host_memory._CGROUP_ROOT", group),
+                  patch("multigpubfs.host_memory.os.statvfs", return_value=volume)):
+                def observe():
+                    return cold_history_inventory(scratch, proc, medium="tmpfs")
+
+                original = observe()
+                budgets = tmpfs_history_budgets([original] * 2, external=True)
+                self.assertEqual(len(budgets), 2)
+                self.assertEqual(budgets[0].tmpfs_cgroup_identity, original["tmpfs_cgroup_identity"])
+                self.assertEqual((budgets[0].ram_bytes, budgets[0].tmpfs_bytes), (8 << 20, 23 << 20))
+                for key, value in (("memory.swap.max", "max"), ("memory.swap.current", "4096")):
+                    (group / key).write_text(value)
+                    self.assertIsNone(observe(), key)
+                    (group / key).write_text("0\n")
+                (group / "memory.swap.current").unlink()
+                self.assertIsNone(observe())
+                (group / "memory.swap.current").write_text("0\n")
+                mount_according_to(cgroup_mount.replace(" ro ", " rw "))
+                self.assertIsNone(observe())
+                mount_according_to(cgroup_mount)
+                namespace.unlink()
+                namespace.symlink_to("cgroup:[200]")
+                other = observe()
+                self.assertNotEqual(other["tmpfs_cgroup_identity"], original["tmpfs_cgroup_identity"])
+                self.assertFalse(tmpfs_history_budgets([original, other]))
+
+            graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+            baseline = TraversalMemory("segmented24", "batch", "BASELINE", {"transport": "exact"})
+            capabilities = {COLD_HISTORY_TMPFS_ABI: True, "segmented_exact_cold_history_v1": True,
+                            "segmented_exact_exchange_v1": True, "segmented_strategies_v1": {"batch": True}}
+
+            def compile_arms():
+                return compile_traversal_arms(
+                    graph, "maxmemory", baseline, lambda _: baseline, capabilities, {},
+                    balanced_key="current", automatic=True, compact_allowed=False, save_all_states=False,
+                    world=2, same_host=True, tmpfs_budget=budgets[0],
+                )
+
+            self.assertNotIn(TMPFS_HISTORY_ARM, compile_arms())
+            capabilities[COLD_HISTORY_TMPFS_CGROUP_ABI] = True
+            guarded = compile_arms()[TMPFS_HISTORY_ARM].memory
+            _, worker_env = guarded.compile_launch({})
+            self.assertEqual(worker_env[HISTORY_TMPFS_CGROUP_ENV], budgets[0].tmpfs_cgroup_identity)
+
+    @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
     def test_tmpfs_history_shares_cgroup_headroom_and_keeps_worker_media_exclusive(self):
         from multigpubfs.memory_admission import WorkerPlan
 

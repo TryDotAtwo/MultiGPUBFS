@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal, TypeAlias, TypedDict
 
-from .host_memory import ColdHistoryBudget, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
+from .host_memory import ColdHistoryBudget, HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
 
 
 class TraversalOutput(Enum):
@@ -73,6 +73,7 @@ COLD_HISTORY_MEDIA = {
     **{folded: _COLD_HISTORY_CONTROLS[control] for control, folded in COLD_HISTORY_REDUCED_ARMS.items()},
 }
 COLD_HISTORY_TMPFS_ABI = "segmented_exact_cold_history_tmpfs_v1"
+COLD_HISTORY_TMPFS_CGROUP_ABI = "segmented_exact_cold_history_tmpfs_cgroup_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
 HASH_DEDUP_REDUCED = "hash_dedup_alternate_reduced"
@@ -1243,6 +1244,7 @@ class WorkerPlan:
             if value is not None:
                 worker_env[setting] = value
         if self.cold_history is not None:
+            worker_env.pop(HISTORY_TMPFS_CGROUP_ENV, None)
             worker_env.update(
                 MGBFS_SEGMENT_HISTORY_DIRECTORY=self.cold_history.directory,
                 MGBFS_SEGMENT_HISTORY_RAM_BYTES=str(self.cold_history.ram_bytes),
@@ -1253,6 +1255,8 @@ class WorkerPlan:
             else:
                 worker_env.pop("MGBFS_SEGMENT_HISTORY_DISK_BYTES", None)
                 worker_env[HISTORY_TMPFS_ENV] = str(self.cold_history.tmpfs_bytes)
+                if self.cold_history.tmpfs_cgroup_identity is not None:
+                    worker_env[HISTORY_TMPFS_CGROUP_ENV] = self.cold_history.tmpfs_cgroup_identity
             if self.cold_history.archive_disk_bytes is not None:
                 worker_env[STATE_ARCHIVE_DISK_ENV] = str(self.cold_history.archive_disk_bytes)
         return worker_env
@@ -1515,6 +1519,8 @@ def cold_history_coordinate_bytes(graph, capabilities):
 
 
 def _cold_history_arm(graph, preset, budget, capabilities):
+    if budget.tmpfs_cgroup_identity is not None and capabilities.get(COLD_HISTORY_TMPFS_CGROUP_ABI) is not True:
+        return None
     # A reversible walk already retains just three GPU layer banks without
     # an SSD index. For very large matrix action sets, let bounded profiling
     # decide rather than proving inverse closure quadratically at startup.

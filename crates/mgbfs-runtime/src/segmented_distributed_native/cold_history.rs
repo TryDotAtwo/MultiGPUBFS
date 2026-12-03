@@ -11,6 +11,7 @@ use std::{
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     mem::{size_of, size_of_val, MaybeUninit},
     os::fd::AsRawFd,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -22,6 +23,8 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const CANCELLED: &str = "EXACT_HISTORY_CANCELLED";
 const DEADLINE: &str = "EXACT_HISTORY_DEADLINE";
 const TMPFS_LIMIT: &str = "EXACT_HISTORY_TMPFS_LIMIT";
+const TMPFS_CGROUP: &str = "EXACT_HISTORY_TMPFS_CGROUP";
+const TMPFS_CGROUP_ENV: &str = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP";
 pub(super) const OWNER_CANCELLED: u32 = u32::MAX - 1;
 pub(super) const OWNER_DEADLINE: u32 = u32::MAX;
 
@@ -45,47 +48,143 @@ pub(super) fn stop_reason(error: &str) -> u32 {
 struct TmpfsHistory {
     identity: String,
     page_reserve: u64,
+    cgroup: Option<String>,
+}
+
+fn filesystem(file: &File) -> Option<libc::statfs> {
+    let mut result = MaybeUninit::<libc::statfs>::uninit();
+    // fstatfs initializes the output on success.
+    (unsafe { libc::fstatfs(file.as_raw_fd(), result.as_mut_ptr()) } == 0)
+        .then(|| unsafe { result.assume_init() })
+}
+
+fn mount_entry(file: &File, error: &str) -> Result<(String, String)> {
+    let fdinfo =
+        fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(|_| error)?;
+    let mount_id = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .map(str::trim)
+        .ok_or(error)?;
+    fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|_| error)?
+        .lines()
+        .filter_map(|line| line.split_once(" - "))
+        .find(|(fields, _)| fields.split_whitespace().next() == Some(mount_id))
+        .map(|(left, right)| (left.into(), right.into()))
+        .ok_or_else(|| error.to_owned())
+}
+
+// The read-only delegated root keeps the policy under the provider's control.
+// The lease must keep this cgroup online and its limit unchanged.
+fn check_zero_swap_cgroup(expected: &str, reserve: Option<u128>) -> Result<()> {
+    const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+    const CGROUP2_MAGIC: u32 = 0x63677270;
+    let read = |path: &Path| -> Result<String> {
+        fs::read_to_string(path).map_err(|_| TMPFS_CGROUP.into())
+    };
+    let proc_group = Path::new("/proc/self/cgroup");
+    if read(proc_group)?.trim() != "0::/" {
+        return Err(TMPFS_CGROUP.into());
+    }
+    let file = File::open(CGROUP_ROOT).map_err(|_| TMPFS_CGROUP)?;
+    let info = file.metadata().map_err(|_| TMPFS_CGROUP)?;
+    if !info.is_dir() || filesystem(&file).map(|stat| stat.f_type as u32) != Some(CGROUP2_MAGIC) {
+        return Err(TMPFS_CGROUP.into());
+    }
+    let (left, right) = mount_entry(&file, TMPFS_CGROUP)?;
+    let mut fields = left.split_whitespace().skip(3);
+    let mut filesystem = right.split_whitespace();
+    if fields.next() != Some("/")
+        || fields.next() != Some(CGROUP_ROOT)
+        || !fields
+            .next()
+            .is_some_and(|options| options.split(',').any(|option| option == "ro"))
+        || filesystem.next() != Some("cgroup2")
+        || !filesystem
+            .nth(1)
+            .is_some_and(|options| options.split(',').any(|option| option == "nsdelegate"))
+    {
+        return Err(TMPFS_CGROUP.into());
+    }
+    let namespace = fs::read_link("/proc/self/ns/cgroup").map_err(|_| TMPFS_CGROUP)?;
+    let identity = format!("{}:{}:{}", namespace.display(), info.dev(), info.ino());
+    if format!("{:x}", Sha256::digest(identity.as_bytes())) != expected {
+        return Err(TMPFS_CGROUP.into());
+    }
+    // Open controller files via the actual cgroup mount already identified by fd.
+    let group = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let value = |name| read(&group.join(name));
+    if value("cgroup.type")?.trim() != "domain"
+        || !value("cgroup.events")?
+            .lines()
+            .any(|line| line == "populated 1")
+        || value("memory.swap.max")?.trim() != "0"
+        || value("memory.swap.current")?.trim() != "0"
+        || read(proc_group)?.trim() != "0::/"
+    {
+        return Err(TMPFS_CGROUP.into());
+    }
+    if let Some(reserve) = reserve {
+        let maximum = value("memory.max")?;
+        let current = value("memory.current")?
+            .trim()
+            .parse::<u128>()
+            .map_err(|_| TMPFS_CGROUP)?;
+        let available = read(Path::new("/proc/meminfo"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:"))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u128>().ok())
+            .and_then(|value| value.checked_mul(1024))
+            .ok_or(TMPFS_CGROUP)?;
+        let enough_cgroup = maximum.trim() == "max"
+            || maximum
+                .trim()
+                .parse::<u128>()
+                .is_ok_and(|max| max.saturating_sub(current) >= reserve);
+        if !enough_cgroup || available < reserve {
+            return Err(TMPFS_LIMIT.into());
+        }
+    }
+    Ok(())
 }
 
 impl TmpfsHistory {
-    fn certify(path: &Path, ranks: u32, quota: u64) -> Result<Self> {
+    fn certify(path: &Path, ranks: u32, ram: usize, quota: u64) -> Result<Self> {
         let file = File::open(path).map_err(|_| "EXACT_HISTORY_TMPFS_DIRECTORY")?;
         let meta = file
             .metadata()
             .map_err(|_| "EXACT_HISTORY_TMPFS_DIRECTORY")?;
-        let mut filesystem = MaybeUninit::<libc::statfs>::uninit();
-        if !meta.is_dir()
-            || unsafe { libc::fstatfs(file.as_raw_fd(), filesystem.as_mut_ptr()) } != 0
-        {
-            return Err("EXACT_HISTORY_TMPFS_DIRECTORY".into());
-        }
-        let filesystem = unsafe { filesystem.assume_init() };
+        let filesystem = filesystem(&file)
+            .filter(|_| meta.is_dir())
+            .ok_or("EXACT_HISTORY_TMPFS_DIRECTORY")?;
         if filesystem.f_type as u32 != libc::TMPFS_MAGIC as u32 {
             return Err("EXACT_HISTORY_TMPFS_REQUIRED".into());
         }
-        let swaps = fs::read_to_string("/proc/swaps").map_err(|_| "EXACT_HISTORY_TMPFS_SWAP")?;
-        let mut lines = swaps.lines();
-        if !lines
-            .next()
-            .is_some_and(|line| line.starts_with("Filename"))
-            || lines.next().is_some()
-        {
-            return Err("EXACT_HISTORY_TMPFS_SWAP".into());
+        let cgroup = std::env::var_os(TMPFS_CGROUP_ENV)
+            .map(|value| value.into_string().map_err(|_| TMPFS_CGROUP))
+            .transpose()?;
+        if let Some(expected) = &cgroup {
+            // Same aggregate reserve used by the stock Python planner.
+            let reserve = (ram as u128 + u128::from(quota) + (1 << 20)) * 4 * u128::from(ranks);
+            check_zero_swap_cgroup(expected, Some(reserve))?;
+        } else {
+            let swaps =
+                fs::read_to_string("/proc/swaps").map_err(|_| "EXACT_HISTORY_TMPFS_SWAP")?;
+            let mut lines = swaps.lines();
+            if !lines
+                .next()
+                .is_some_and(|line| line.starts_with("Filename"))
+                || lines.next().is_some()
+            {
+                return Err("EXACT_HISTORY_TMPFS_SWAP".into());
+            }
         }
-        let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
-            .map_err(|_| "EXACT_HISTORY_TMPFS_MOUNT")?;
-        let mount_id = fdinfo
-            .lines()
-            .find_map(|line| line.strip_prefix("mnt_id:"))
-            .map(str::trim)
-            .ok_or("EXACT_HISTORY_TMPFS_MOUNT")?;
-        let mountinfo =
-            fs::read_to_string("/proc/self/mountinfo").map_err(|_| "EXACT_HISTORY_TMPFS_MOUNT")?;
+        let (_, mountinfo) = mount_entry(&file, "EXACT_HISTORY_TMPFS_MOUNT")?;
         let options = mountinfo
-            .lines()
-            .filter_map(|line| line.split_once(" - "))
-            .find(|(fields, _)| fields.split_whitespace().next() == Some(mount_id))
-            .and_then(|(_, fields)| fields.split_whitespace().nth(2))
+            .split_whitespace()
+            .nth(2)
             .ok_or("EXACT_HISTORY_TMPFS_MOUNT")?;
         let shmem = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
         let forced = match shmem {
@@ -121,21 +220,22 @@ impl TmpfsHistory {
             .map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
         let namespace =
             fs::read_link("/proc/self/ns/cgroup").map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
-        use std::os::unix::fs::MetadataExt;
         if boot.trim().is_empty() || group.trim().is_empty() {
             return Err("EXACT_HISTORY_TMPFS_LOCAL_GROUP".into());
         }
         let identity = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             boot.trim(),
             meta.dev(),
             namespace.display(),
-            group.trim()
+            group.trim(),
+            cgroup.as_deref().unwrap_or("")
         );
         let identity = format!("{:x}", Sha256::digest(identity.as_bytes()));
         Ok(Self {
             identity,
             page_reserve,
+            cgroup,
         })
     }
 }
@@ -150,6 +250,10 @@ pub(super) struct ColdHistorySpec {
 
 impl ColdHistorySpec {
     pub(super) fn from_env(ranks: u32) -> Result<Option<Self>> {
+        let tmpfs_requested = std::env::var_os("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES").is_some();
+        if !tmpfs_requested && std::env::var_os(TMPFS_CGROUP_ENV).is_some() {
+            return Err(TMPFS_CGROUP.into());
+        }
         let Some(parent) = std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY") else {
             return Ok(None);
         };
@@ -163,13 +267,12 @@ impl ColdHistorySpec {
         let ram_bytes = usize::try_from(limit("MGBFS_SEGMENT_HISTORY_RAM_BYTES")?)
             .map_err(|_| "EXACT_HISTORY_RAM_LIMIT")?;
         let parent = PathBuf::from(parent);
-        let tmpfs_requested = std::env::var_os("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES").is_some();
         if tmpfs_requested && std::env::var_os("MGBFS_SEGMENT_HISTORY_DISK_BYTES").is_some() {
             return Err("EXACT_HISTORY_MEDIUM_CONFLICT".into());
         }
         let (file_bytes, tmpfs) = if tmpfs_requested {
             let quota = limit("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES")?;
-            let tmpfs = TmpfsHistory::certify(&parent, ranks, quota)?;
+            let tmpfs = TmpfsHistory::certify(&parent, ranks, ram_bytes, quota)?;
             (quota - tmpfs.page_reserve, Some(tmpfs))
         } else {
             (limit("MGBFS_SEGMENT_HISTORY_DISK_BYTES")?, None)
@@ -213,7 +316,8 @@ pub(super) struct ColdHistory {
     order: StateOrder,
     chunk_rows: usize,
     limits: (usize, u64),
-    tmpfs_page_reserve: Option<u64>,
+    tmpfs: Option<TmpfsHistory>,
+    tmpfs_guard_failed: bool,
     scratch_file_peak: u64,
     last_io_seconds: f64,
     lookup_duration: Duration,
@@ -315,82 +419,90 @@ impl SegmentedDistributedBfs {
         let Some(mut cold) = self.cold_history.take() else {
             return Ok(());
         };
+        if let Err(error) = cold.check_tmpfs_guard() {
+            self.cold_history = Some(cold);
+            return Err(error);
+        }
         // Cold history uses generic SoA banks with the same coordinate width
         // as its disk keys. The packet representation is independent.
         let (mut shard, mut segment, mut begin) = (0, 0, 0);
         let elements = cold.elements;
         let width = cold.coordinate_bytes;
         let stride = HASH_BYTES + cold.state_bytes;
-        let result = cold.spill(
-            rows,
-            |want, chunk, column, checkpoint| {
-                let mut copied = 0;
-                while copied < want {
-                    checkpoint()?;
-                    let segments = self
-                        .segments
-                        .get(shard)
-                        .ok_or("EXACT_HISTORY_RETIRE_COUNT")?;
-                    let Some(data) = segments.get(segment) else {
-                        shard += 1;
-                        segment = 0;
-                        continue;
-                    };
-                    let end = *data
-                        .banks
-                        .get(bank_index)
-                        .filter(|_| bank < data.desc.banks)
-                        .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
-                    if begin > end || end > data.desc.capacity {
-                        return Err("EXACT_HISTORY_RETIRE_RANGE".into());
-                    }
-                    if begin == end {
-                        segment += 1;
-                        begin = 0;
-                        continue;
-                    }
-                    let count = (end - begin).min((want - copied) as u64) as usize;
-                    let bank_pitch = data
-                        .desc
-                        .capacity
-                        .checked_mul(u64::from(data.desc.banks))
-                        .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
-                    let start = data
-                        .desc
-                        .capacity
-                        .checked_mul(u64::from(bank))
-                        .and_then(|offset| offset.checked_add(begin))
-                        .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
-                    let column = &mut column[..count * width];
-                    for coordinate in 0..elements {
-                        if coordinate % 16 == 0 {
-                            checkpoint()?;
-                        }
-                        let offset = bank_pitch
-                            .checked_mul(coordinate as u64)
-                            .and_then(|offset| offset.checked_add(start))
-                            .and_then(|offset| offset.checked_mul(width as u64))
-                            .filter(|offset| {
-                                offset
-                                    .checked_add(column.len() as u64)
-                                    .is_some_and(|end| end <= data.state_bytes)
-                            })
-                            .and_then(|offset| usize::try_from(offset).ok())
+        let result = cold
+            .spill(
+                rows,
+                |want, chunk, column, checkpoint| {
+                    let mut copied = 0;
+                    while copied < want {
+                        checkpoint()?;
+                        let segments = self
+                            .segments
+                            .get(shard)
+                            .ok_or("EXACT_HISTORY_RETIRE_COUNT")?;
+                        let Some(data) = segments.get(segment) else {
+                            shard += 1;
+                            segment = 0;
+                            continue;
+                        };
+                        let end = *data
+                            .banks
+                            .get(bank_index)
+                            .filter(|_| bank < data.desc.banks)
                             .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
-                        unsafe { read_device(column, data.desc.states.cast::<u8>().add(offset)) }?;
-                        for (row, value) in column.chunks_exact(width).enumerate() {
-                            let at = (copied + row) * stride + HASH_BYTES + coordinate * width;
-                            chunk[at..at + width].copy_from_slice(value);
+                        if begin > end || end > data.desc.capacity {
+                            return Err("EXACT_HISTORY_RETIRE_RANGE".into());
                         }
+                        if begin == end {
+                            segment += 1;
+                            begin = 0;
+                            continue;
+                        }
+                        let count = (end - begin).min((want - copied) as u64) as usize;
+                        let bank_pitch = data
+                            .desc
+                            .capacity
+                            .checked_mul(u64::from(data.desc.banks))
+                            .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
+                        let start = data
+                            .desc
+                            .capacity
+                            .checked_mul(u64::from(bank))
+                            .and_then(|offset| offset.checked_add(begin))
+                            .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
+                        let column = &mut column[..count * width];
+                        for coordinate in 0..elements {
+                            if coordinate % 16 == 0 {
+                                checkpoint()?;
+                            }
+                            let offset = bank_pitch
+                                .checked_mul(coordinate as u64)
+                                .and_then(|offset| offset.checked_add(start))
+                                .and_then(|offset| offset.checked_mul(width as u64))
+                                .filter(|offset| {
+                                    offset
+                                        .checked_add(column.len() as u64)
+                                        .is_some_and(|end| end <= data.state_bytes)
+                                })
+                                .and_then(|offset| usize::try_from(offset).ok())
+                                .ok_or("EXACT_HISTORY_RETIRE_RANGE")?;
+                            unsafe {
+                                read_device(column, data.desc.states.cast::<u8>().add(offset))
+                            }?;
+                            for (row, value) in column.chunks_exact(width).enumerate() {
+                                let at = (copied + row) * stride + HASH_BYTES + coordinate * width;
+                                chunk[at..at + width].copy_from_slice(value);
+                            }
+                        }
+                        begin += count as u64;
+                        copied += count;
                     }
-                    begin += count as u64;
-                    copied += count;
-                }
-                Ok(())
-            },
-            |state| state_hash(state, self.seed, self.bits),
-            checkpoint,
-        );
+                    Ok(())
+                },
+                |state| state_hash(state, self.seed, self.bits),
+                checkpoint,
+            )
+            .and_then(|()| cold.check_tmpfs_guard());
         self.cold_history = Some(cold);
         result
     }
@@ -536,6 +648,13 @@ impl ColdHistory {
         elements: u32,
         bytes: u32,
     ) -> Result<Self> {
+        if let Some(identity) = spec
+            .tmpfs
+            .as_ref()
+            .and_then(|tmpfs| tmpfs.cgroup.as_deref())
+        {
+            check_zero_swap_cgroup(identity, None)?;
+        }
         let elements = elements as usize;
         let (width, order) = match bytes {
             1 => (1, StateOrder::UnsignedBytes),
@@ -581,7 +700,10 @@ impl ColdHistory {
             std::process::id()
         ));
         let tmpfs = spec.tmpfs.is_some();
-        fs::create_dir(&directory).map_err(|error| storage_error(tmpfs, io(error)))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|error| storage_error(tmpfs, io(error)))?;
         let directory = JobDirectory(directory);
         let history = DiskHistory::new(
             directory.0.join("index"),
@@ -600,7 +722,8 @@ impl ColdHistory {
             order,
             chunk_rows,
             limits: (spec.ram_bytes, spec.file_bytes),
-            tmpfs_page_reserve: spec.tmpfs.as_ref().map(|tmpfs| tmpfs.page_reserve),
+            tmpfs: spec.tmpfs.clone(),
+            tmpfs_guard_failed: false,
             scratch_file_peak: 0,
             last_io_seconds: 0.0,
             lookup_duration: Duration::ZERO,
@@ -618,6 +741,21 @@ impl ColdHistory {
 
     pub(super) fn rows(&self) -> u64 {
         self.history.rows()
+    }
+
+    fn check_tmpfs_guard(&mut self) -> Result<()> {
+        let Some(identity) = self
+            .tmpfs
+            .as_ref()
+            .and_then(|tmpfs| tmpfs.cgroup.as_deref())
+        else {
+            return Ok(());
+        };
+        if self.tmpfs_guard_failed || check_zero_swap_cgroup(identity, None).is_err() {
+            self.tmpfs_guard_failed = true;
+            return Err(TMPFS_CGROUP.into());
+        }
+        Ok(())
     }
 
     pub(super) fn stats(&self) -> serde_json::Value {
@@ -655,8 +793,20 @@ impl ColdHistory {
                 "compaction_write_bytes": compaction_bytes.to_string()
             }
         });
-        if let Some(page_reserve) = self.tmpfs_page_reserve {
+        if let Some(tmpfs) = &self.tmpfs {
+            let page_reserve = tmpfs.page_reserve;
             stats["storage_medium"] = "tmpfs".into();
+            if let Some(identity) = &tmpfs.cgroup {
+                let verified =
+                    !self.tmpfs_guard_failed && check_zero_swap_cgroup(identity, None).is_ok();
+                stats["tmpfs_swap_guard"] = "cgroup-v2-zero-swap".into();
+                stats["tmpfs_swap_guard_verified"] = verified.into();
+                if !verified {
+                    // Placement is no longer certified, even though exact
+                    // history can still witness the previously committed BFS.
+                    stats["storage_medium"] = "tmpfs-unverified".into();
+                }
+            }
             stats["storage_bytes"] = self.history.bytes().into();
             let page_bound = self.scratch_file_peak
                 + if self.scratch_file_peak == 0 {
@@ -708,7 +858,7 @@ impl ColdHistory {
             &mut checkpoint,
         );
         self.lookup_duration = self.lookup_duration.saturating_add(started.elapsed());
-        result.map_err(|error| storage_error(self.tmpfs_page_reserve.is_some(), error))?;
+        result.map_err(|error| storage_error(self.tmpfs.is_some(), error))?;
         Ok(keep)
     }
 
@@ -725,7 +875,7 @@ impl ColdHistory {
         let started = Instant::now();
         let stride = HASH_BYTES + self.state_bytes;
         let needs_sort = rows > self.chunk_rows as u64;
-        let tmpfs = self.tmpfs_page_reserve.is_some();
+        let tmpfs = self.tmpfs.is_some();
         let bound = self
             .history
             .peak_install_bytes(rows, needs_sort)

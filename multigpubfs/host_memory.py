@@ -80,6 +80,8 @@ _LOCAL_DISK_FILESYSTEMS = frozenset({
 })
 STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
 HISTORY_TMPFS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
+HISTORY_TMPFS_CGROUP_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP"
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 def parse_archive_disk_budget(value):
@@ -105,6 +107,35 @@ class ColdHistoryBudget:
     disk_bytes: int
     archive_disk_bytes: int | None = None
     tmpfs_bytes: int | None = None
+    tmpfs_cgroup_identity: str | None = None
+
+
+def _zero_swap_cgroup(proc):
+    """Identify a provider-controlled cgroup v2 for freshly written tmpfs pages."""
+    if (proc / "self/cgroup").read_text().strip() != "0::/":
+        return None
+    root = _CGROUP_ROOT
+    info = root.stat()
+    device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+    mounts = []
+    for line in (proc / "self/mountinfo").read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        fields = left.split()
+        if _mountinfo_path(fields[4]) == root:
+            mounts.append((fields, right.split()))
+    if len(mounts) != 1:
+        return None
+    (fields, (kind, _, options)) = mounts[0]
+    if (fields[2:4] != [device, "/"] or "ro" not in fields[5].split(",")
+            or kind != "cgroup2" or "nsdelegate" not in options.split(",")
+            or (root / "cgroup.type").read_text().strip() != "domain"
+            or "populated 1" not in (root / "cgroup.events").read_text().splitlines()
+            or any((root / f"memory.swap.{key}").read_text().strip() != "0" for key in ("max", "current"))):
+        return None
+    namespace = os.readlink(proc / "self/ns/cgroup")
+    if not re.fullmatch(r"cgroup:\[[1-9][0-9]*\]", namespace):
+        return None
+    return sha256(f"{namespace}:{info.st_dev}:{info.st_ino}".encode("ascii")).hexdigest()
 
 
 def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
@@ -141,14 +172,19 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
         volume = os.statvfs(path)
         if volume.f_flag & os.ST_RDONLY:
             return None
+        cgroup_identity = None
         if medium == "tmpfs":
-            # Count actual memory, including the file pages, only on a host
-            # where the mount cannot swap and uses base pages by default.
+            # Count base-page file storage only when swapping is disabled
+            # globally or for the cgroup that allocates these fresh pages.
             swaps = (proc / "swaps").read_text().splitlines()
-            if (not swaps or len(swaps) != 1 or not swaps[0].startswith("Filename")
+            if (not swaps or not swaps[0].startswith("Filename")
                     or any(option.startswith("huge=") and option not in {"huge=never", "huge=0"}
                            for option in mount[3])):
                 return None
+            if len(swaps) != 1:
+                cgroup_identity = _zero_swap_cgroup(proc)
+                if cgroup_identity is None:
+                    return None
         ram = inventory(proc, require_cgroup=medium == "tmpfs")["available_bytes"]
         if ram is None:
             return None
@@ -161,7 +197,8 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
             except OSError:
                 namespace = membership = ""
             group = sha256(f"{namespace}:{membership}".encode()).hexdigest() if namespace and membership else None
-            return dict(result, tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group)
+            return dict(result, tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group,
+                        tmpfs_cgroup_identity=cgroup_identity)
         return dict(result, disk_bytes=space)
     except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
         return None
@@ -242,6 +279,10 @@ def tmpfs_history_budgets(rank_observations, *, external=False):
     if external and (not isinstance(rows[0].get("tmpfs_group"), str) or not rows[0]["tmpfs_group"]
                      or any(row.get("tmpfs_group") != rows[0]["tmpfs_group"] for row in rows)):
         return ()
+    identity = rows[0].get("tmpfs_cgroup_identity")
+    if ((identity is not None and (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)))
+            or any(row.get("tmpfs_cgroup_identity") != identity for row in rows)):
+        return ()
     count = len(rows)
     # The quarter of available host/cgroup memory includes both userspace
     # scratch and tmpfs data pages. Leave additional room for file metadata.
@@ -251,7 +292,8 @@ def tmpfs_history_budgets(rank_observations, *, external=False):
     files = min(volume_share, per_rank - scratch - (1 << 20)) // (1 << 20) * (1 << 20)
     if scratch < 1 << 20 or files < 2 << 20:
         return ()
-    return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files) for row in rows)
+    return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files, tmpfs_cgroup_identity=identity)
+                 for row in rows)
 
 
 def private_tmpfs_history(env):
