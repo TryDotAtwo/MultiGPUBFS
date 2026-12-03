@@ -656,6 +656,71 @@ def test_independent_certificate_counts_a_factor_beyond_the_real_enumeration_bud
     assert list(plan.iter_layer_states(47)) == [(*range(9, -1, -1), 12, 10, 11)]
 
 
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_binary_transposition_transport_matches_exact_layers_and_public_word(tmp_path, monkeypatch, disconnected):
+    from multigpubfs import api
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    monkeypatch.setattr(api.BfsSession, "_native_nearest", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for name in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, "MGBFS_NATIVE_DISTRIBUTED_NEAREST"):
+        monkeypatch.delenv(name, raising=False)
+    token, gap = 91, -15
+    start = [token, token, gap, gap, gap, gap]
+    if disconnected:
+        start += [token, gap]
+    identity = list(range(len(start)))
+
+    def swap(left, right):
+        move = identity.copy()
+        move[left], move[right] = move[right], move[left]
+        return move
+
+    moves = [swap(i, (i + 1) % 6) for i in range(6)]
+    # Put a duplicate label first and retain an explicit identity. A nearest
+    # witness may use either alias, which the independent word oracle checks.
+    moves = [moves[5], identity, *moves]
+    if disconnected:
+        moves.append(swap(6, 7))
+    graph = GraphDefinition.permutation(moves, start)
+    plan = IndependentPermutationLayers.compile_paths(graph, nearest_targets=4)
+    assert plan.backend == "analytic_binary_transposition_transport"
+    exact_layers = graph.exact_layers(30)
+    assert sum(map(len, exact_layers)) == (30 if disconnected else 15)
+    for distance, layer in enumerate(exact_layers):
+        for state in layer:
+            measured, index, target, labels = plan.nearest([(9, tuple(state))], lambda: None)
+            current = start
+            word = tuple(labels)
+            for label in word:
+                current = graph.successor(current, label)
+            assert measured == len(word) == distance and index == 9 and tuple(current) == target
+
+    first = [gap, gap, token, gap, gap, token] + start[6:]
+    if disconnected:
+        tie = [gap, token, gap, gap, gap, token, gap, token]
+        # Preserve the global number of tokens while violating both local balances.
+        unreachable = [gap, token, gap, gap, gap, gap, token, token]
+    else:
+        tie = [token, gap, gap, token, gap, gap]
+        unreachable = [gap] * len(start)
+        assert IndependentPermutationLayers.compile(graph) is None
+        assert IndependentPermutationLayers.compile_paths(graph) is None
+        assert IndependentPermutationLayers.compile_paths(graph, nearest_targets=10**9) is None
+
+    targets = [unreachable, first, first, tie]
+    expected = {record for record in _oracle(graph, targets, 2) if len(record[1]) == 2}
+    assert {index for index, _ in expected} == {1, 2}
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        result = session.solve(graph, targets=targets, direction="bidirectional")
+        missed = session.solve(graph, targets=[unreachable])
+    assert result.status == "COMPLETE" and result.report["backend"] == plan.backend
+    assert result.report["d_min"] == result.report["completed_through_length"] == 2
+    assert result.report["targets"] == [unreachable, first, tie]
+    assert len(_records(result)) == 1 and set(_records(result)) <= {record for record in expected if record[0] == 1}
+    assert missed.status == "UNREACHABLE" and not list(missed.iter_paths())
+
+
 @pytest.mark.parametrize("goal_mode", ["nearest", "window"])
 def test_session_analytic_product_preflight_obeys_request_deadline(tmp_path, monkeypatch, goal_mode):
     from multigpubfs import api, workload_geometry

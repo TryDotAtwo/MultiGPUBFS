@@ -1179,6 +1179,7 @@ class BfsSession:
             deadline, analytic = _select_analytic_path(
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
                 native_requested=compact or path_setting == "1" or distributed,
+                target_count=len(targets) if type(targets) in (list, tuple) else None,
             )
             started = selection_started if deadline is not None else None
             if analytic:

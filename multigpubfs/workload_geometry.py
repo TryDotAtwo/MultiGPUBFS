@@ -18,6 +18,7 @@ _INDEPENDENT_EXPANSION_WORK = 250_000
 _INDEPENDENT_LOCAL_STATES = 8_192
 _INDEPENDENT_LOCAL_ELEMENTS = 256_000
 _INDEPENDENT_COEFFICIENT_WORK = 250_000
+_BINARY_NEAREST_WORK = 16_000_000
 _XOR_RELATION_OPTIONS = 64
 _XOR_RELATION_HISTOGRAM_WORK = 250_000
 
@@ -1049,6 +1050,193 @@ class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
             yield tuple(state)
 
 
+def _minimum_transport_assignment(costs, check):
+    """Minimum square assignment, returned as the source row for each sink."""
+    size = len(costs)
+    # Index zero is the dummy column at which each augmenting search starts.
+    source_potential = [0] * (size + 1)
+    sink_potential = [0] * (size + 1)
+    source_for_sink = [0] * (size + 1)
+    for source in range(1, size + 1):
+        source_for_sink[0] = source
+        predecessor = [0] * (size + 1)
+        visited = bytearray(size + 1)
+        slack = [None] * (size + 1)
+        sink = 0
+        while True:
+            check()
+            visited[sink] = 1
+            row = source_for_sink[sink]
+            delta = None
+            for other in range(1, size + 1):
+                if visited[other]:
+                    continue
+                reduced = costs[row - 1][other - 1] - source_potential[row] - sink_potential[other]
+                if slack[other] is None or reduced < slack[other]:
+                    slack[other] = reduced
+                    predecessor[other] = sink
+                if delta is None or slack[other] < delta:
+                    delta, next_sink = slack[other], other
+            # Update the dual labels until the cheapest unvisited column is tight.
+            for other in range(size + 1):
+                if visited[other]:
+                    source_potential[source_for_sink[other]] += delta
+                    sink_potential[other] -= delta
+                else:
+                    slack[other] -= delta
+            sink = next_sink
+            if source_for_sink[sink] == 0:
+                break
+        while sink:
+            previous = predecessor[sink]
+            source_for_sink[sink] = source_for_sink[previous]
+            sink = previous
+    return tuple(source - 1 for source in source_for_sink[1:])
+
+
+@dataclass(frozen=True)
+class _BinaryTransportDistances:
+    factor: "_BinaryTransportFactor"
+    check: Callable[[], None]
+
+    def get(self, state):
+        result = self.factor.transport(state, self.check)
+        return None if result is None else result[0]
+
+
+@dataclass(frozen=True)
+class _BinaryTransportFactor:
+    """Exact nearest certificate for a connected position graph with two symbols."""
+
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    neighbors: tuple
+    labels: dict
+
+    @classmethod
+    def compile(cls, positions, seed, moves, check, *, target_count, graph_width, work):
+        counts = Counter(seed)
+        if len(counts) != 2:
+            return None, work
+        width = len(positions)
+        minority = min(counts.values())
+        labels = {}
+        neighbors = [[] for _ in positions]
+        for move, label in moves:
+            if check is not None:
+                check()
+            changed = tuple(index for index, source in enumerate(move) if index != source)
+            if not changed:
+                continue
+            if len(changed) != 2:
+                return None, work
+            left, right = changed
+            labels[left, right] = label
+            neighbors[left].append(right)
+            neighbors[right].append(left)
+        # Cumulative quote for all distances, one winning recomputation, a
+        # full scan of the positive-flow arcs per move and whole-state replay.
+        edge_count = len(labels)
+        matching_work = width + minority * (width + 2 * edge_count) + (2 * minority + 4) * minority ** 2
+        walk_bound = minority * (width - 1)
+        quote = (target_count + 1) * matching_work + walk_bound * (graph_width + edge_count)
+        if quote > work:
+            return None, work
+        seen = {0}
+        order = [0]
+        for vertex in order:
+            for neighbor in neighbors[vertex]:
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    order.append(neighbor)
+        if len(seen) != width:
+            return None, work
+        symbols = tuple(sorted(counts, key=lambda value: (-counts[value], value)))
+        return cls(positions, seed, symbols, tuple(map(tuple, neighbors)), labels), work - quote
+
+    def start_distances(self, check):
+        return _BinaryTransportDistances(self, check)
+
+    def transport(self, target, check, *, witness=False):
+        check()
+        if len(target) != len(self.seed):
+            return None
+        one = self.symbols[1]
+        sources, sinks = [], []
+        for i, (current, desired) in enumerate(zip(self.seed, target)):
+            if desired not in self.symbols:
+                return None
+            if current != desired:
+                (sources if current == one else sinks).append(i)
+        if len(sources) != len(sinks):
+            return None
+        costs, predecessors = [], []
+        width = len(self.seed)
+        for source in sources:
+            check()
+            distances = [-1] * width
+            previous = [-1] * width if witness else None
+            order = [source]
+            distances[source] = 0
+            for vertex in order:
+                for neighbor in self.neighbors[vertex]:
+                    if distances[neighbor] < 0:
+                        distances[neighbor] = distances[vertex] + 1
+                        if previous is not None:
+                            previous[neighbor] = vertex
+                        order.append(neighbor)
+            costs.append([distances[sink] for sink in sinks])
+            if previous is not None:
+                predecessors.append(previous)
+        assignment = _minimum_transport_assignment(costs, check)
+        distance = sum(costs[source][sink] for sink, source in enumerate(assignment))
+        if not witness:
+            return distance, None
+        flow = Counter()
+        for source, sink in zip(assignment, sinks, strict=True):
+            check()
+            previous = predecessors[source]
+            while sink != sources[source]:
+                parent = previous[sink]
+                if parent < sink:
+                    flow[parent, sink] += 1
+                else:
+                    flow[sink, parent] -= 1
+                sink = parent
+        # Every legal walk induces a flow and therefore a matching of cost at
+        # most its length. The minimum assignment induces the reverse bound.
+        # Canceling flow in both directions cannot strictly decrease its cost.
+        if sum(map(abs, flow.values())) != distance:
+            raise RuntimeError("ANALYTIC_BINARY_TRANSPORT_COST_MISMATCH")
+        return distance, flow
+
+    def shortest_word(self, target, _lookup, check):
+        result = self.transport(target, check, witness=True)
+        if result is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        distance, flow = result
+        state = list(self.seed)
+        one = self.symbols[1]
+        for _ in range(distance):
+            check()
+            for (left, right), amount in flow.items():
+                if not amount:
+                    continue
+                source, destination = (left, right) if amount > 0 else (right, left)
+                if state[source] == one and state[destination] != one:
+                    state[source], state[destination] = state[destination], state[source]
+                    flow[left, right] -= 1 if amount > 0 else -1
+                    yield self.labels[left, right]
+                    break
+            else:
+                # Before reaching the target, the occupied set has positive net
+                # supply, so at least one positive arc leads to an empty vertex.
+                raise RuntimeError("ANALYTIC_BINARY_TRANSPORT_FLOW_MISMATCH")
+        if tuple(state) != target:
+            raise RuntimeError("ANALYTIC_BINARY_TRANSPORT_TARGET_MISMATCH")
+
+
 @dataclass(frozen=True)
 class _CompleteTranspositionFactor:
     positions: tuple
@@ -1212,7 +1400,8 @@ class _IndependentPermutationPaths:
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
-        | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor, ...
+        | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
+        | _BinaryTransportFactor, ...
     ]
     moves_by_label: tuple
 
@@ -1259,6 +1448,10 @@ class _IndependentPermutationPaths:
             yield from factor.shortest_word(state, lookup, check)
 
 
+class _BinaryTransportPaths(_IndependentPermutationPaths):
+    backend = "analytic_binary_transposition_transport"
+
+
 @dataclass(frozen=True)
 class IndependentPermutationLayers(_IndependentPermutationPaths):
     """Cartesian sums of enumerated and certified local distance layers."""
@@ -1271,11 +1464,12 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         return cls._compile(graph, check, complete_transpositions_only, paths_only=False)
 
     @classmethod
-    def compile_paths(cls, graph, *, check=None):
-        return cls._compile(graph, check, False, paths_only=True)
+    def compile_paths(cls, graph, *, check=None, nearest_targets=None):
+        """A known target-count bound allows the nearest-only transport factor."""
+        return cls._compile(graph, check, False, paths_only=True, nearest_targets=nearest_targets)
 
     @classmethod
-    def _compile(cls, graph, check, complete_transpositions_only, *, paths_only):
+    def _compile(cls, graph, check, complete_transpositions_only, *, paths_only, nearest_targets=None):
         from .permutation_coordinates import multiset_domain
 
         width = graph.state_elements
@@ -1293,6 +1487,7 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
         remaining_work = _INDEPENDENT_EXPANSION_WORK
         remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        transport_work = _BINARY_NEAREST_WORK
         components = []
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
@@ -1313,6 +1508,11 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                 if factor is not None and not paths_only:
                     factor, remaining_coefficients = _BinaryTreeTranspositionLayers.from_tree(
                         factor, remaining_coefficients, check,
+                    )
+                if factor is None and paths_only and nearest_targets:
+                    factor, transport_work = _BinaryTransportFactor.compile(
+                        positions, seed, moves, check, target_count=nearest_targets,
+                        graph_width=len(start), work=transport_work,
                     )
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
@@ -1341,9 +1541,8 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                 remaining_elements -= width * local_states
                 remaining_work -= expansion_work * local_states
                 factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
-            # A recognized tree always has a nontrivial orbit. Paths need
-            # the edge-flow distances, so this factor has no layer tables.
-            if not (paths_only and isinstance(factor, _BinaryTreeTranspositionFactor)):
+            # These factors certify distances directly without a layer table.
+            if not (paths_only and isinstance(factor, (_BinaryTreeTranspositionFactor, _BinaryTransportFactor))):
                 counts = factor.layer_sizes()
                 if len(counts) < 2:
                     continue
@@ -1360,7 +1559,7 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
             components.append(factor)
 
         standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
-                              _BinaryTreeTranspositionFactor)
+                              _BinaryTreeTranspositionFactor, _BinaryTransportFactor)
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
@@ -1369,7 +1568,9 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         # words attains it because each original move affects only one factor.
         path_args = start, tuple(components), tuple(moves_by_label)
         if paths_only:
-            return _IndependentPermutationPaths(*path_args)
+            paths = (_BinaryTransportPaths if any(isinstance(factor, _BinaryTransportFactor) for factor in components)
+                     else _IndependentPermutationPaths)
+            return paths(*path_args)
         return cls(*path_args, tuple(sizes), sum(sizes))
 
     def layer_sizes(self):

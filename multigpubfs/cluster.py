@@ -1113,6 +1113,7 @@ class Cluster:
             deadline, analytic = _select_analytic_path(
                 graph, mode, options.get("max_seconds"), selection_started, tune=session._tune,
                 native_requested=setting == "1" or path_setting == "1" or os.environ.get(_PATH_COMPACT) == "1",
+                target_count=len(targets),
             )
             started = selection_started if deadline is not None else None
             if analytic:

@@ -793,19 +793,19 @@ def _path_options(
     return extra, preset, max_paths, max_output_bytes, max_lineage_bytes, lineage_cache_bytes
 
 
-def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested):
+def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}
     deadline = _deadline(max_seconds, started)
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}
-    options = analytic_path_options(graph, mode, deadline=deadline)
+    options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count)
     if not options and deadline is not None and perf_counter() >= deadline:
         options = {"_selection_timed_out": True}
     return deadline, options
 
 
-def analytic_path_options(graph, mode, *, deadline=None):
+def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
     from .permutation_coordinates import StarTranspositionPaths
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, XorGeneratorRelations, transposition_path_components,
@@ -833,7 +833,9 @@ def analytic_path_options(graph, mode, *, deadline=None):
             if relations is not None:
                 return {"_analytic_xor": relations}
         deadline_check = check if deadline is not None else None
-        product = IndependentPermutationLayers.compile_paths(graph, check=deadline_check)
+        product = IndependentPermutationLayers.compile_paths(
+            graph, check=deadline_check, nearest_targets=target_count if mode == "nearest" else None,
+        )
         if product is None:
             product = CyclicTranslationLayers.compile(graph, check=deadline_check)
         check()
