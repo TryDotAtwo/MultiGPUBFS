@@ -152,6 +152,84 @@ pub fn dense_owner_swap_saving(
     layer_saving(current).min(layer_saving(previous))
 }
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[derive(Default)]
+pub(crate) struct DenseOwnerGenerationRates {
+    latest: Vec<u32>,
+    previous: Vec<u32>,
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+impl DenseOwnerGenerationRates {
+    pub(crate) fn record(&mut self, rates: Vec<u32>) {
+        self.previous = std::mem::replace(&mut self.latest, rates);
+    }
+
+    pub(crate) fn latest(&self) -> &[u32] {
+        &self.latest
+    }
+
+    pub(crate) fn estimate(
+        &self,
+        current: &[u64],
+        previous: &[u64],
+        pair: (usize, usize),
+    ) -> (u128, u32) {
+        // Missing or reversed evidence in either source layer prevents a
+        // swap. Cost the projected frontiers under both recent observations.
+        let saving = dense_owner_swap_saving(current, previous, &self.latest, pair).min(
+            dense_owner_swap_saving(current, previous, &self.previous, pair),
+        );
+        if saving == 0 {
+            return (0, 0);
+        }
+        let (left, right) = pair;
+        let rate_difference = self.latest[left]
+            .abs_diff(self.latest[right])
+            .min(self.previous[left].abs_diff(self.previous[right]));
+        (saving, rate_difference)
+    }
+
+    pub(crate) fn invalidate_moved_ranks(&mut self, left: usize, right: usize) {
+        for rates in [&mut self.latest, &mut self.previous] {
+            for rank in [left, right] {
+                if let Some(rate) = rates.get_mut(rank) {
+                    *rate = 0;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_owner_swap_requires_recent_rates_in_both_source_layers() {
+    let current = [5_000, 500];
+    let previous = [4_500, 500];
+    let pair = (0, 1);
+    let mut rates = DenseOwnerGenerationRates::default();
+    rates.record(vec![14, 5]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (0, 0));
+    rates.record(vec![12, 5]);
+    assert_eq!(rates.latest(), &[12, 5]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (31_500, 7));
+
+    // This helper could previously retain its old fast rate while idle or
+    // undersampled. Require recovery in two layers before moving history.
+    rates.record(vec![14, 0]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (0, 0));
+    rates.record(vec![14, 5]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (0, 0));
+    rates.record(vec![14, 5]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (40_500, 9));
+    rates.record(vec![5, 14]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (0, 0));
+    rates.record(vec![14, 5]);
+    rates.record(vec![14, 5]);
+    rates.invalidate_moved_ranks(0, 1);
+    assert_eq!(rates.latest(), &[0, 0]);
+    assert_eq!(rates.estimate(&current, &previous, pair), (0, 0));
+}
+
 #[test]
 fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
     assert_eq!(

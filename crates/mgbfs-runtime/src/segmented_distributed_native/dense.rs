@@ -6,7 +6,7 @@ use super::{
 };
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
-use crate::segmented_strategy::BitmapOwnerCopy;
+use crate::segmented_strategy::{BitmapOwnerCopy, DenseOwnerGenerationRates};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
 use std::cell::Cell;
@@ -56,6 +56,7 @@ pub(super) fn owner_swap_link_cost() -> (u64, u64) {
 
 #[derive(Default)]
 pub(super) struct OwnerMigrations {
+    pub(super) generation_rates: DenseOwnerGenerationRates,
     forced_depths: Vec<u64>,
     forced_preparations: Vec<ForcedOwnerPreparation>,
     next_decision_depth: u64,
@@ -2184,14 +2185,15 @@ impl SegmentedDistributedBfs {
         let (left, right, estimate) = if forced {
             (0, 1, None)
         } else {
-            if self.depth < 2 || self.generation_rates.len() != world {
+            let rates = migrations.generation_rates.latest();
+            if self.depth < 2 || rates.len() != world {
                 return Ok(0);
             }
             let (critical, _) = (0..world)
                 .map(|rank| {
                     (
                         rank,
-                        u128::from(self.counts[rank]) * u128::from(self.generation_rates[rank]),
+                        u128::from(self.counts[rank]) * u128::from(rates[rank]),
                     )
                 })
                 .max_by_key(|&(_, time)| time)
@@ -2211,10 +2213,9 @@ impl SegmentedDistributedBfs {
                     if migrations.rejected_pairs.contains(&pair) {
                         return None;
                     }
-                    let saving = crate::segmented_strategy::dense_owner_swap_saving(
+                    let (saving, rate_difference) = migrations.generation_rates.estimate(
                         &self.counts,
                         &self.dense_owner_previous_counts,
-                        &self.generation_rates,
                         (critical, rank),
                     );
                     // Each direction copies visited and both frontier banks. Use
@@ -2233,8 +2234,6 @@ impl SegmentedDistributedBfs {
                     let observed_cost =
                         migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
                     let cost = model_cost.max(u128::from(observed_cost));
-                    let rate_difference =
-                        self.generation_rates[critical].abs_diff(self.generation_rates[rank]);
                     let forecast = owner_swap_generation_forecast(
                         saving,
                         horizon,
@@ -2602,6 +2601,9 @@ impl SegmentedDistributedBfs {
         };
         let observed_ns = u64::from(observed_micros) * 1_000;
         let migrations = &mut self.dense_owner_migrations;
+        migrations
+            .generation_rates
+            .invalidate_moved_ranks(left, right);
         migrations.depths.push(self.depth);
         migrations.swap_pairs.push(pair);
         migrations.sent_bytes = migrations.sent_bytes.saturating_add(sent_bytes);

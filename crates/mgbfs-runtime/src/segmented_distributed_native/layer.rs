@@ -10,6 +10,7 @@ use std::ffi::c_void;
 pub(super) struct CompletedLayer {
     current: Vec<Range>,
     counts: Vec<u64>,
+    owner_generation_rates: Option<Vec<u32>>,
     pub(super) local: u64,
     pub(super) global: u64,
 }
@@ -79,8 +80,8 @@ impl SegmentedDistributedBfs {
             nearest.check_layer_size(local)?;
         }
 
-        let counts = if self.plan.world == 1 {
-            vec![local]
+        let (counts, owner_generation_rates) = if self.plan.world == 1 {
+            (vec![local], None)
         } else {
             self.gather_layer_boundary(
                 local,
@@ -94,6 +95,7 @@ impl SegmentedDistributedBfs {
         Ok(CompletedLayer {
             current,
             counts,
+            owner_generation_rates,
             local,
             global,
         })
@@ -106,7 +108,7 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
         generation_rate: u32,
         generation_transfer_ns: u64,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<(Vec<u64>, Option<Vec<u32>>)> {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
@@ -177,6 +179,7 @@ impl SegmentedDistributedBfs {
             self.comm.abort_and_drain(stream);
             return Err(error);
         }
+        let mut owner_rates = self.dense_owner_adaptation_enabled.then(|| vec![0; world]);
         if packet {
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
@@ -190,6 +193,9 @@ impl SegmentedDistributedBfs {
                 };
                 *next_stop = (*next_stop).max(stop);
                 let rate = decode_boundary_generation_rate(status_and_rate, staged);
+                if let Some(rates) = &mut owner_rates {
+                    rates[rank] = rate;
+                }
                 if rate != 0 && !self.generation_rates.is_empty() {
                     self.generation_rates[rank] = rate;
                 }
@@ -197,7 +203,7 @@ impl SegmentedDistributedBfs {
             }
             counts.truncate(world);
         }
-        Ok(counts)
+        Ok((counts, owner_rates))
     }
 
     pub(super) fn publish_layer(
@@ -221,6 +227,9 @@ impl SegmentedDistributedBfs {
         self.number_window_roots()?;
         self.previous_snapshot_valid = false;
         self.dense_previous_snapshot = None;
+        if let Some(rates) = layer.owner_generation_rates {
+            self.dense_owner_migrations.generation_rates.record(rates);
+        }
         if self.dense_owner_adaptation_enabled {
             self.dense_owner_previous_counts = std::mem::replace(&mut self.counts, layer.counts);
         } else {
