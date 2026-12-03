@@ -2,8 +2,10 @@
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import runpy
@@ -27,6 +29,14 @@ def current_cluster():
 def _local_cuda_device(local_rank, env):
     visible = env.get("CUDA_VISIBLE_DEVICES")
     return 0 if visible is not None and len(visible.split(",")) == 1 else local_rank
+
+
+def _execution_hardware_key(inventory):
+    fields = ("hostname", "device", "total_bytes", "compute_major", "compute_minor",
+              "sm_count", "l2_bytes", "cold_additional_reserve_bytes")
+    # Compare allocatable VRAM, including the resident arena's reusable bytes.
+    # Readmission still sees the exact live bytes and reserve for each rank.
+    return [(tuple(row.get(field) for field in fields), row["free_bytes"] // (128 << 20)) for row in inventory]
 
 
 def _same_dense_storage(balanced, capacity):
@@ -198,6 +208,7 @@ class Cluster:
         self.worker = None
         self.worker_settings = None
         self._segmented_batch_profiles = {}
+        self._execution_profiles = {}
         self.path_ran = False
         self.failure = None
 
@@ -274,6 +285,7 @@ class Cluster:
 
         self.close_path()
         from .api import _traversal_exchange_env
+        from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import STATE_ARCHIVE_DISK_ENV
         from .launch import (
@@ -403,6 +415,8 @@ class Cluster:
             if isinstance(strategies, dict) else [],
             "env": policy_env,
             "artifacts": artifacts,
+            "execution_environment": (_configuration_digest(env) if automatic_execution and world > 1
+                                      and not save_all_states else None),
             "orbit_identity": orbit_identity,
             "owner_node": owner_node,
             "host_memory": host_memory,
@@ -434,6 +448,7 @@ class Cluster:
                 "strategies": sorted(set.intersection(*(set(peer["strategies"]) for peer in peers))),
                 "features": features,
                 "env_agrees": cold_limits_agree and all(peer["env"] == policy_env for peer in peers),
+                "execution_environments": [peer["execution_environment"] for peer in peers],
             }
             modes = 0
             if peers:
@@ -511,11 +526,11 @@ class Cluster:
 
         inventory = None
 
-        def load_inventory(refresh=False):
+        def load_inventory(refresh=False, *, receipt="post-pilot-inventory"):
             nonlocal inventory
             if inventory is not None and not refresh:
                 return inventory
-            label = prefix + ("post-pilot-inventory" if refresh else "inventory")
+            label = prefix + (receipt if refresh else "inventory")
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = dict(self.inventory(native, inventory_env, self._local_device()), hostname=socket.gethostname())
             self.store.put(label + f"/{rank}", local)
@@ -581,6 +596,7 @@ class Cluster:
                                             payload["geometry"], payload["preset"], payload["admission"])
         launch_preset = preset
         execution = execution_admission = None
+        execution_cache_key = None
 
         def resolve(arm_preset):
             return resolve_traversal_memory(
@@ -775,8 +791,60 @@ class Cluster:
                             return report
                     else:
                         local_probe = None
-                    if (pilot_refusal is None and len(candidates) > 1 and enough_time
-                            and cold_inventory is not None):
+                    can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time
+                                   and cold_inventory is not None)
+                    reused = None
+                    if can_profile and world > 1 and not save_all_states and not orbit_requests:
+                        label = prefix + "execution-reuse"
+                        if rank == 0:
+                            recipes = []
+                            for key in candidates:
+                                arm = configs[key]
+                                recipes.append((
+                                    key, arm.memory.backend, arm.memory.strategy, arm.preset, arm.rank_domain,
+                                    arm.memory.launch_options, _configuration_digest(arm_envs[key]),
+                                ))
+                            hardware = _execution_hardware_key(inventory)
+                            execution_cache_key = json.dumps([
+                                graph.digest(), preset, job["max_seconds"], fallback, artifacts, recipes,
+                                sorted(preflight["features"]), sorted(preflight["strategies"]),
+                                preflight["execution_environments"], rank_nodes,
+                                preflight.get("mapped_hash_index_budget"), preflight.get("cold_history_budgets"),
+                                hardware,
+                            ], sort_keys=True)
+                            self.store.put(label, self._execution_profiles.get(execution_cache_key))
+                        saved = self.store.get(label)
+                        if saved is not None:
+                            live = load_inventory(refresh=True, receipt="reuse-inventory")
+                            if rank == 0:
+                                from .process_control import ProfileBudgetExpired, profile_budget
+
+                                plan = None
+                                compatible_hardware = hardware == _execution_hardware_key(live)
+                                if compatible_hardware:
+                                    try:
+                                        with profile_budget(deadline):
+                                            plan = readmit_external_execution(
+                                                graph, native, arm_envs[saved["selected"]], live, self,
+                                                saved["geometry"],
+                                            )
+                                    except ProfileBudgetExpired:
+                                        pass
+                                if plan is None:
+                                    self._execution_profiles.pop(execution_cache_key, None)
+                                if not compatible_hardware:
+                                    # A later cold comparison uses the new budget.
+                                    execution_cache_key = None
+                                self.store.put(label + "-admission", plan)
+                            reused = self.store.get(label + "-admission")
+                            if reused is None:
+                                cold_inventory = _cold_profile_inventory(live)
+                                can_profile = cold_inventory is not None
+                    if reused is not None:
+                        choice = deepcopy(saved)
+                        choice["evidence"].update(reused=True, excluded=excluded)
+                        execution_admission = reused
+                    elif can_profile:
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, candidates=candidates, excluded=excluded,
@@ -823,7 +891,7 @@ class Cluster:
                         balanced_env = prepare_arm(configs[selected], "balanced")
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
-                    if geometry is not None or balanced_dense_env is not None:
+                    if reused is None and (geometry is not None or balanced_dense_env is not None):
                         # Candidate children have all retired before production admission.
                         live = load_inventory(refresh=True)
                         if rank == 0:
@@ -903,6 +971,20 @@ class Cluster:
                     execution["archive_performance_status"] = "UNVERIFIED"
             execution["production_prefix_confirmed"] = confirms_execution(execution, report)
             report["execution_selection"] = execution
+            if execution_cache_key is not None:
+                self._execution_profiles.pop(execution_cache_key, None)
+                if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+                        and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
+                        and execution.get("production_geometry_confirmed") is True
+                        and choice["selected"] == execution["selected"] and geometry is not None
+                        and geometry.get("admission") is not None):
+                    evidence = {key: value for key, value in execution.items()
+                                if not key.startswith("production_") and key != "reused"}
+                    self._execution_profiles[execution_cache_key] = deepcopy({
+                        "selected": execution["selected"], "geometry": geometry, "evidence": evidence,
+                    })
+                    if len(self._execution_profiles) > 32:
+                        del self._execution_profiles[next(iter(self._execution_profiles))]
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:

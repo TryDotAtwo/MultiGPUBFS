@@ -11,6 +11,7 @@ from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudget
 @pytest.mark.parametrize("adjacent", (False, True))
 def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(adjacent):
     from multigpubfs.execution_selection import _weighted_interval_ends, _weighted_interval_workspace
+    from multigpubfs.launch import _check_weighted_bitmap_owner_receipt
     from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM
     from multigpubfs.segmented_profile import batch_profile_geometry
 
@@ -33,6 +34,9 @@ def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(a
     report = {"world": 2, "segment_memory_by_rank": ranks, "status": "COMPLETE", "layer_sizes": [1, 3]}
     assert _weighted_interval_ends(report, ends[-1]) == ends
     assert _weighted_interval_ends(report, ends[-1], adjacent=not adjacent) is None
+    _check_weighted_bitmap_owner_receipt(report, ends, adjacent=adjacent)
+    with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
+        _check_weighted_bitmap_owner_receipt(report, [2, ends[-1]], adjacent=adjacent)
     reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": DENSE_WEIGHTED_INTERVAL_ARM,
                  "matched_layer_sizes": report["layer_sizes"],
                  "product_rank_domains": {DENSE_WEIGHTED_INTERVAL_ARM: ends[-1]},

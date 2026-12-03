@@ -67,6 +67,15 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if save_all_states:config['save_all_states']=True
  return config
 
+def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, adjacent=False):
+ from .execution_selection import _weighted_interval_ends
+ ranks=report.get('segment_memory_by_rank')
+ domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
+ if admitted_ends:domain=admitted_ends[-1]
+ ends=_weighted_interval_ends(report,domain,adjacent=adjacent) if type(domain) is int else None
+ if ends is None or admitted_ends is not None and ends!=admitted_ends:
+  raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
+
 def _with_packet_job_token(config,env):
  plan=config['plan']
  if config.get('path_targets') is not None and any(
@@ -467,6 +476,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                             or _PACKET_ADDR not in native_env or graph.action['kind']!='permutation'):
   raise ValueError('SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL')
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
+ weighted_interval=native_env.get(WEIGHTED_INTERVAL_ENV)=='1'
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
   raise ValueError('BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT')
@@ -573,7 +583,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
-  if native_env.get(WEIGHTED_INTERVAL_ENV)=='1':
+  if weighted_interval:
    weighted_abi=BITMAP_WEIGHTED_ADJACENT_ABI if native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1' else BITMAP_WEIGHTED_INTERVAL_ABI
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
@@ -695,7 +705,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    capacity=min(geometry_bound['maximum_frontier'],bound_admission['plan']['capacity'])
 
  native_env=dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
- def finish(report):
+ def finish(report, weighted_ends=None):
   _check_memory_backend_receipt(report,memory_backend)
   ranks=report.get('segment_memory_by_rank')
   if wide_sender_filter and (not isinstance(ranks,list) or not ranks or any(
@@ -728,17 +738,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    from .owner_layout import check_relative_owner_receipts
    check_relative_owner_receipts(ranks,owner_layout_selection['plan'],
                                  direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
+  elif weighted_interval:
+   _check_weighted_bitmap_owner_receipt(report,weighted_ends,adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
   elif mixed_interval:
    if not isinstance(ranks,list) or len(ranks)<2 or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0
     or rank.get('bitmap_owner_layout')!='mixed-rank-interval' for rank in ranks
    ):
     raise RuntimeError('BITMAP_OWNER_MIXED_INTERVAL_RECEIPT_MISMATCH')
-  elif native_env.get(WEIGHTED_INTERVAL_ENV)=='1':
-   from .execution_selection import _weighted_interval_ends
-   domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
-   if _weighted_interval_ends(report,domain,adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1') is None:
-    raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
   elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
    if not isinstance(ranks,list) or not ranks or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')
@@ -777,7 +784,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if _path_targets is not None:
    return run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,path_max_depth=_path_max_depth)
   fixed_owner={'fixed_owner_selection':owner_layout_selection} if _owner_layout_plan is not None else {}
-  return finish(run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,inventory_snapshot=_external_inventory,admitted_plan=_external_admission,profile_deadline=_external_profile_deadline,**({'owner_auto':True} if owner_auto else {}),**({'save_all_states':True} if save_all_states else {}),**fixed_owner))
+  report=run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,inventory_snapshot=_external_inventory,admitted_plan=_external_admission,profile_deadline=_external_profile_deadline,**({'owner_auto':True} if owner_auto else {}),**({'save_all_states':True} if save_all_states else {}),**fixed_owner)
+  pinned_weighted_ends=(_external_admission or {}).get('plan',{}).get('weighted_dense_owner_ends')
+  return finish(report,pinned_weighted_ends)
  output=Path(output).absolute()
  if output.exists():raise FileExistsError(output)
  profile=None
@@ -1081,7 +1090,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                   pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
-   return finish(_receipt(output,digest))
+   return finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'))
   except BaseException:
    from .generic_session import invalidate_launch_group
    if _resident_owner_pilot is not None:invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
