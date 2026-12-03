@@ -93,6 +93,11 @@ _FULL_REASONS = {"FRONTIER_EXHAUSTED", "GRAPH_EXHAUSTED"}
 _PREFIX_REASONS = {"LAYER_CAPACITY_LIMIT", "PROFILE_LAYER_LIMIT"}
 _TIME_REASONS = {"TIME_LIMIT", "DEADLINE"}
 _PILOT_TIMEOUTS = _TIME_REASONS | {"PILOT_DEADLINE", "ProfileBudgetExpired", "TimeoutExpired"}
+_HASH_CAPACITY_STOPS = {
+    "hash_lookup_series_limit": "HASH_SERIES_LIMIT",
+    "segment_budget": "SEGMENT_MEMORY_BUDGET",
+}
+_COLD_DISK_LIMIT = "EXACT_HISTORY_DISK_LIMIT"
 EXECUTION_MEMORY_REFUSALS = frozenset({
     "GENERIC_DISTRIBUTED_HEADROOM", "GENERIC_DISTRIBUTED_NO_CAPACITY",
     "GENERIC_DISTRIBUTED_EMPTY_BOUND", "GENERIC_VRAM_CAPACITY", "REQUESTED_CAPACITY_EXCEEDS_ADMISSION",
@@ -1960,7 +1965,8 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 
 
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
-                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None, completed_pilots=None):
+                     fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
+                     completed_pilots=None, save_all_states=False):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2290,19 +2296,26 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["capacity_stop"] = "STATE_ARCHIVE_WRITE_FAILED"
             elif report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_DISK_BUDGET":
                 attempt["capacity_stop"] = reason
-            elif (report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10"
-                    and any((rank.get("resource_detail") or {}).get("reason") == "hash_lookup_series_limit"
-                            for rank in report.get("segment_memory_by_rank", ()))):
-                attempt["capacity_stop"] = "HASH_SERIES_LIMIT"
-            elif (report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10"
-                    and any((rank.get("resource_detail") or {}).get("reason") == "segment_budget"
-                            for rank in report.get("segment_memory_by_rank", ()))):
-                attempt["capacity_stop"] = "SEGMENT_MEMORY_BUDGET"
-            elif (candidate == COLD_HISTORY_ARM and report.get("status") == "INCOMPLETE"
-                    and reason == "RESOURCE_10"
-                    and any((rank.get("resource_detail") or {}).get("detail") == "EXACT_HISTORY_DISK_LIMIT"
-                            for rank in report["segment_memory_by_rank"])):
-                attempt["capacity_stop"] = "EXACT_HISTORY_DISK_LIMIT"
+            elif report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10":
+                details = [rank.get("resource_detail") or {} for rank in report.get("segment_memory_by_rank", ())]
+                stops = [("reason", detail, stop) for detail, stop in _HASH_CAPACITY_STOPS.items()]
+                if candidate == COLD_HISTORY_ARM:
+                    stops.append(("detail", _COLD_DISK_LIMIT, _COLD_DISK_LIMIT))
+                for field, detail, stop in stops:
+                    stopped = [rank for rank in details if rank.get(field) == detail]
+                    if not stopped:
+                        continue
+                    attempt["capacity_stop"] = stop
+                    exercised_placement = (
+                        candidate == COLD_HISTORY_ARM and stop == _COLD_DISK_LIMIT
+                        or candidate == "hash_index_hybrid" and any(attempt["mapped_hash_index_installations_by_rank"])
+                    )
+                    if (not save_all_states and exercised_placement
+                            and any(rank.get("completed_depth") == len(sizes) - 1 for rank in stopped)):
+                        # A native resource stop publishes only the prefix committed before the failed layer.
+                        # It is evidence of coverage, with no comparable timing or memory claim.
+                        attempt["resource_checkpoint_layer_sizes"] = list(sizes)
+                    break
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
             capped = reason in _PREFIX_REASONS and len(sizes) == depth + 1
@@ -2436,15 +2449,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 cold_history_layer_sizes=cold["cold_history_layer_sizes"])
                 _bind_selected_pilot(evidence, cold)
                 return finish(COLD_HISTORY_ARM)
-            if baseline_stop is not None and baseline_stop.get("capacity_stop") in {
-                "HASH_SERIES_LIMIT", "SEGMENT_MEMORY_BUDGET",
-            }:
-                # Retain the recipe only when a live exact checkpoint goes
-                # beyond the refused arm. Timing and physical peak remain unranked.
+            resource_checkpoints = [row for row in evidence["attempts"] if "resource_checkpoint_layer_sizes" in row]
+            if baseline_stop is not None and (
+                baseline_stop.get("capacity_stop") in _HASH_CAPACITY_STOPS.values()
+                or resource_checkpoints and baseline_stop.get("capacity_stop") == _COLD_DISK_LIMIT
+            ):
+                excluded_controls = {"hash_generation_adaptive", "ranked_dense_adaptive", WIDE_SENDER_FILTER_ARM,
+                                     *_DENSE_PULL_CONTROLS}
+                if not resource_checkpoints:
+                    excluded_controls.add(COLD_HISTORY_ARM)
+                # Prefer completion or a live checkpoint over a resource-capped plan.
+                # Coverage must extend the refused arm in every case.
                 alternatives = [row for row in evidence["attempts"] if row["candidate"] in runnable
-                                and row["candidate"] not in {COLD_HISTORY_ARM, "hash_generation_adaptive",
-                                                             "ranked_dense_adaptive", WIDE_SENDER_FILTER_ARM,
-                                                             *_DENSE_PULL_CONTROLS}]
+                                and row["candidate"] not in excluded_controls]
+                alternatives.extend(resource_checkpoints)
                 recovery = _recover_capacity(baseline_stop, alternatives, preferred=fallback)
                 if recovery is not None:
                     alternative, coverage = recovery
@@ -2611,7 +2629,13 @@ def _screening_reference(screening):
     completed = screening.get("completed_candidate_layer_sizes")
     if completed:
         return tuple(completed), True
-    return tuple(screening.get("matched_layer_sizes", ())), screening.get("scope") == "FULL_BFS"
+    matched = screening.get("matched_layer_sizes")
+    if matched:
+        return tuple(matched), screening.get("scope") == "FULL_BFS"
+    recovery = screening.get("capacity_recovery") or {}
+    if recovery:
+        return tuple(recovery["layer_sizes"]), recovery["complete"]
+    return tuple(screening.get("cold_history_layer_sizes", ())), False
 
 
 def _recover_capacity(failed, alternatives, *, preferred):
@@ -2623,19 +2647,23 @@ def _recover_capacity(failed, alternatives, *, preferred):
     failed_depth = failed.get("last_depth", -1)
     viable = []
     for row in alternatives:
+        resource_layers = row.get("resource_checkpoint_layer_sizes")
         if (row is failed or row["candidate"] in _ADAPTATION_REQUIRES_CONTROL
-                or row.get("capacity_stop") or row.get("comparison_excluded")
+                or (row.get("capacity_stop") and not resource_layers) or row.get("comparison_excluded")
                 or row.get("admission") in EXECUTION_MEMORY_REFUSALS):
             continue
         complete = row.get("scope") == "FULL_BFS"
-        layers = row.get("layer_sizes") or row.get("checkpoint_layer_sizes")
+        layers = row.get("layer_sizes") or row.get("checkpoint_layer_sizes") or resource_layers
         if layers and (len(layers) - 1 > failed_depth or complete and len(layers) - 1 == failed_depth):
-            viable.append((complete, len(layers), row["candidate"] == preferred, row, layers))
+            viable.append((complete, not resource_layers, len(layers), row["candidate"] == preferred, row, layers))
     if not viable:
         return None
-    complete, _, _, alternative, layers = max(viable, key=lambda entry: entry[:3])
-    return alternative, {"failed_candidate": failed["candidate"], "reason": refusal, "failed_depth": failed_depth,
-                         "candidate": alternative["candidate"], "layer_sizes": layers, "complete": complete}
+    complete, live, _, _, alternative, layers = max(viable, key=lambda entry: entry[:4])
+    coverage = {"failed_candidate": failed["candidate"], "reason": refusal, "failed_depth": failed_depth,
+                "candidate": alternative["candidate"], "layer_sizes": layers, "complete": complete}
+    if not live:
+        coverage["candidate_stop"] = alternative["capacity_stop"]
+    return alternative, coverage
 
 
 def _recover_screening_capacity(winner, screening, final):
@@ -2647,6 +2675,8 @@ def _recover_screening_capacity(winner, screening, final):
     earlier, earlier_complete = _screening_reference(screening)
     if earlier:
         _check_prefix(tuple(coverage["layer_sizes"]), coverage["complete"], earlier, earlier_complete)
+        if coverage.get("candidate_stop") and (earlier_complete or len(coverage["layer_sizes"]) <= len(earlier)):
+            return None
     return recovery
 
 
@@ -2706,12 +2736,12 @@ def _screening_cohort(candidates, slots):
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     pilot_layer_sizes=None):
+                     pilot_layer_sizes=None, save_all_states=False):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
-                   pilot_directory=pilot_directory)
+                   pilot_directory=pilot_directory, save_all_states=save_all_states)
     started = monotonic()
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.
@@ -2938,6 +2968,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             rejected_in_final.add(candidate)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
+    final_recovery = final.get("capacity_recovery") or {}
+    if final_recovery.get("candidate_stop"):
+        earlier, earlier_complete = _screening_reference(screening)
+        if earlier:
+            _check_prefix(tuple(final_recovery["layer_sizes"]), False, earlier, earlier_complete)
+            if earlier_complete or len(final_recovery["layer_sizes"]) <= len(earlier):
+                retain_screening = True
+            elif screening.get("capacity_recovery", {}).get("candidate_stop"):
+                retain_screening = False
     recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
     if recovery is not None:
         alternative, coverage = recovery

@@ -1137,6 +1137,7 @@ class BfsSession:
                                     dense_domains=dense_domains,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
+                                    save_all_states=save_all_states,
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)

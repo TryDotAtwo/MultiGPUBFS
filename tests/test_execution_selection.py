@@ -306,6 +306,74 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
         confirms_execution(evidence, production)
 
 
+@pytest.mark.parametrize("scenario,expected", [
+    ("both_limited", "hash_cold_history"),
+    ("ssd_not_exercised", "hash_index_hybrid"),
+    ("complete_alternative", "other"),
+    ("live_alternative", "other"),
+    ("archive_requested", "resident"),
+    ("conflicting_prefix", None),
+])
+def test_known_storage_stops_are_ranked_as_count_only_coverage(scenario, expected):
+    cold, hybrid = "hash_cold_history", "hash_index_hybrid"
+    candidates = ("resident", hybrid, cold, "other")
+
+    def launch(candidate, _output, depth, _deadline):
+        if candidate == "other":
+            if scenario == "complete_alternative":
+                return dict(_prefix_report(depth, 3.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+            if scenario == "live_alternative":
+                return dict(_prefix_report(depth - 3, 3.0), reason="TIME_LIMIT")
+            raise ProfileBudgetExpired("pilot deadline")
+        committed = depth - {"resident": 4, hybrid: 3, cold: 2}[candidate]
+        resource = {"completed_depth": committed, "reason": "segment_budget"}
+        rank = {"resource_detail": resource}
+        if candidate == hybrid:
+            rank.update(hash_snapshot_mapped_host_installations=1, hash_snapshot_mapped_peak_bytes=8 << 20)
+        if candidate == cold:
+            resource.update(reason="exact_cold_history_retire", detail="EXACT_HISTORY_DISK_LIMIT")
+            exercised = scenario != "ssd_not_exercised"
+            rank.update(banks=3, exact_exchange=True, segment_strategy="batch", packet_transport=None,
+                        exact_cold_history={"rows": 64 if exercised else 0, "disk_bytes": 2048 if exercised else 0,
+                                            "peak_disk_bytes_upper_bound": 4096, "ram_budget_bytes": 1 << 20,
+                                            "disk_budget_bytes": 4 << 20})
+        report = dict(_prefix_report(committed, 1.0), world=1, reason="RESOURCE_10", segment_memory_by_rank=[rank])
+        if candidate == cold and scenario == "conflicting_prefix":
+            report["layer_sizes"][depth - 4] += 1
+        return report
+
+    options = dict(pilot_depth=16, save_all_states=scenario == "archive_requested")
+    graph = _binary_graph(16)
+    if expected is None:
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            choose_execution(graph, candidates, "maxmemory", monotonic() + 3, launch, **options)
+        return
+
+    selected, evidence = choose_execution(graph, candidates, "maxmemory", monotonic() + 3, launch, **options)
+    assert selected == expected
+    if selected == "resident":
+        assert "capacity_recovery" not in evidence
+        return
+    assert evidence["speed_status"] == "UNVERIFIED"
+    if scenario == "complete_alternative":
+        assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        return
+
+    assert evidence["status"] == "CAPACITY_FALLBACK_UNVERIFIED"
+    coverage = evidence["capacity_recovery"]
+    assert coverage["layer_sizes"] == _layers(14 if selected == cold else 13)
+    assert coverage["reason"] == "SEGMENT_MEMORY_BUDGET" and coverage["failed_depth"] == 12
+    assert not coverage["complete"]
+    assert coverage.get("candidate_stop") == {
+        cold: "EXACT_HISTORY_DISK_LIMIT", hybrid: "SEGMENT_MEMORY_BUDGET",
+    }.get(selected)
+    shorter = dict(launch(selected, None, 16, None), layer_sizes=_layers(12))
+    assert not confirms_execution(evidence, shorter)
+    shorter["layer_sizes"][-1] += 1
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(evidence, shorter)
+
+
 @pytest.mark.parametrize("seconds,active,transport,winner", [
     (1.0, 9, None, True), (3.0, 9, None, False), (1.0, 20, None, False),
     (1.0, 9, "compact", True), (1.0, 9, "exact", False), (1.0, 20, "compact", False),
