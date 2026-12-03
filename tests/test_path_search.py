@@ -1252,6 +1252,95 @@ def test_session_certifies_independent_directed_matrix_blocks(tmp_path, monkeypa
     assert MatrixBlockProductLayers.compile(coupled) is None
 
 
+def test_session_composes_modular_translation_with_directed_matrix_block(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import MatrixBlockProductLayers, MatrixTranslationProductLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def translate(increment):
+        return [1, 0, increment, 0, 1, 0, 0, 0, 1], 9
+
+    reset = ([1, 0, 0, 0, 0, 0, 0, 0, 1], 9)
+    graph = GraphDefinition.matrix(3, 1, [translate(1), translate(10), translate(9), reset], [8, 2, 1])
+    assert MatrixTranslationProductLayers.compile(graph) is None
+    exact = graph.exact_layers(18)
+    targets = [[0, 0, 1], [1, 0, 1], [0, 0, 0]]
+    expected = _oracle(graph, targets, 4)
+    assert {(0, (0, 3)), (0, (1, 3)), (0, (2, 1, 3)), (1, (0, 3, 1))} <= expected.keys()
+
+    with monkeypatch.context() as limited:
+        # Leave room for the singular reset's two states, but force the
+        # nine-state translation to use its formula.
+        limited.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 2)
+        with open_session(gpus=2, output_root=tmp_path) as session:
+            traversal = session.traverse(graph, save_all_states=True)
+            nearest = session.solve(graph, targets=targets)
+            window = session.solve(graph, targets=targets, goal_mode="window", direction="bidirectional", extra_steps=2)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert all(result.report["backend"] == "analytic_matrix_block_product"
+               for result in (traversal, nearest, window))
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert window.report["completed_through_length"] == 4 and _records(window) == expected
+
+    # The coefficient is +1 modulo 9, but the INT64 wrap changes the
+    # second real transition. This block must keep the original action.
+    wrapped = GraphDefinition.matrix(3, 1, [translate(I64_MAX - 6), reset], [6, 2, 1])
+    assert wrapped.successor([6, 2, 1], 0) == [7, 2, 1]
+    assert wrapped.successor([7, 2, 1], 0) == [1, 2, 1]
+    with monkeypatch.context() as limited:
+        # A false certificate would fit this budget without enumerating x.
+        limited.setattr(workload_geometry, "_INDEPENDENT_LOCAL_STATES", 8)
+        assert MatrixBlockProductLayers.compile(wrapped) is None
+    fallback = MatrixBlockProductLayers.compile(wrapped)
+    assert fallback is not None
+    wrapped_layers = wrapped.exact_layers(18)
+    assert fallback.layer_sizes() == tuple(map(len, wrapped_layers))
+    for depth, layer in enumerate(wrapped_layers):
+        assert set(fallback.iter_layer_states(depth)) == set(map(tuple, layer))
+
+
+def test_session_counts_large_modular_box_with_directed_matrix_block(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.workload_geometry import MatrixTranslationProductLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    modulus = 1024
+    wrapped_unit = I64_MAX - (modulus - 2)
+
+    def move(x, y, z, *, reset=False):
+        # This coefficient wraps at x=modulus-1 but still adds 1 modulo 1024.
+        return [1, 0, 0, 0, x * wrapped_unit,
+                0, 1, 0, 0, y,
+                0, 0, 1, 0, z,
+                0, 0, 0, int(not reset), 0,
+                0, 0, 0, 0, 1], modulus
+
+    generators = [move(*steps) for steps in product((0, 1), repeat=3) if any(steps)]
+    generators.append(move(0, 0, 0, reset=True))
+    graph = GraphDefinition.matrix(5, 1, generators, [0, 0, 0, 1, 1])
+    assert MatrixTranslationProductLayers.compile(graph) is None
+    # A box ball at depth d has (d + 1)^3 states. The reset adds one
+    # independent layer shift, and the box orbit exceeds the local table cap.
+    box = [(depth + 1)**3 - depth**3 for depth in range(modulus)]
+    sizes = [current + previous for current, previous in zip([*box, 0], [0, *box])]
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph)
+
+    assert result.report["backend"] == "analytic_matrix_block_product"
+    assert result.bfs_completed and result.layer_sizes == sizes
+    assert sum(result.layer_sizes) == 2 * modulus**3
+
+
 def test_session_counts_large_independent_matrix_product_without_global_expansion(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
 

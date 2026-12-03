@@ -1704,6 +1704,32 @@ def _apply_matrix_block(state, move, modulus):
     return tuple(result)
 
 
+def _matrix_block_box_shifts(moves, width, modulus, check):
+    from .graph_definition import I64_MAX, I64_MIN
+
+    first_label, identities = {}, set()
+    wrap_preserves_residue = (1 << 64) % modulus == 0
+    for move, label in moves.items():
+        check()
+        shift = [0] * width
+        for destination, constant, terms in move:
+            if terms != ((destination, 1),):
+                return None
+            # The live coordinate is always canonical. Outside this signed
+            # interval, wrap can only be ignored when it preserves residues.
+            if not wrap_preserves_residue and not (I64_MIN <= constant <= I64_MAX - (modulus - 1)):
+                return None
+            shift[destination] = constant % modulus
+        if any(shift):
+            first_label.setdefault(tuple(shift), label)
+        else:
+            identities.add(move)
+    strides = tuple(gcd(modulus, *deltas) for deltas in zip(*first_label))
+    if len(strides) != width or any(stride == modulus for stride in strides):
+        return None
+    return strides, tuple(first_label.items()), identities
+
+
 @dataclass(frozen=True)
 class _EnumeratedMatrixBlock:
     positions: tuple
@@ -3073,6 +3099,8 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             check()
             local_rows = {row: index for index, row in enumerate(block)}
             positions = tuple(row * cols + col for row in block for col in range(cols))
+            local_width = len(positions)
+            seed = tuple(start[position] for position in positions)
             moves = {}
             for label in labels:
                 check()
@@ -3085,16 +3113,37 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                 moves.setdefault(move, label)
                 moves_by_label[label] = len(components), move
             expansion_work = sum(len(terms) + 1 for move in moves for _, _, terms in move)
-            limit = min(remaining_states, remaining_elements // len(positions), remaining_work // expansion_work)
-            factor = _EnumeratedMatrixBlock.compile(
-                positions, tuple(start[position] for position in positions), modulus, moves, limit, check,
-            )
-            if factor is None:
-                return None
-            states = len(factor.distances)
-            remaining_states -= states
-            remaining_elements -= states * len(positions)
-            remaining_work -= states * expansion_work
+            limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
+            translation = _matrix_block_box_shifts(moves, local_width, modulus, check)
+            certified = None
+            if translation is not None:
+                strides, shifts, identities = translation
+                # The box's exact domain includes every combination once the
+                # move catalogue is proved. Preserve the existing table
+                # budget for factors that already fit it.
+                if prod(modulus // stride for stride in strides) > limit:
+                    certified = _ModularBoxTranslationFactor.compile(
+                        positions, seed, modulus, strides, shifts,
+                        remaining_coefficients // (local_width + len(sizes)),
+                        min(remaining_states, remaining_elements), remaining_work, check,
+                    )
+            if certified is not None:
+                factor, states, expansions, coefficient_work = certified
+                remaining_states -= states
+                remaining_elements -= states
+                remaining_work -= expansions
+                remaining_coefficients -= local_width * len(factor.layer_sizes()) + coefficient_work
+                for label in labels:
+                    if moves_by_label[label][1] in identities:
+                        moves_by_label[label] = None
+            else:
+                factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, moves, limit, check)
+                if factor is None:
+                    return None
+                states = len(factor.distances)
+                remaining_states -= states
+                remaining_elements -= states * local_width
+                remaining_work -= states * expansion_work
             counts = factor.layer_sizes()
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
