@@ -55,6 +55,9 @@ LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
+HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
+HASH_DEDUP_EXCHANGES = {f"{HASH_DEDUP_ALTERNATE}_{exchange}": exchange for exchange in ("compact", "exact")}
+HASH_DEDUP_ARMS = frozenset((HASH_DEDUP_ALTERNATE, *HASH_DEDUP_EXCHANGES))
 WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
 WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
 WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
@@ -1258,7 +1261,14 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 arms[key] = arm
         alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
         if alternate is not None:
-            arms["hash_dedup_alternate"] = TraversalArm(alternate, preset)
+            arms[HASH_DEDUP_ALTERNATE] = TraversalArm(alternate, preset)
+            alternate_exchange = _alternate_segmented_exchange(
+                alternate, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
+            )
+            if alternate_exchange is not None:
+                _, arm = alternate_exchange
+                transport = arm.memory.launch_options["transport"]
+                arms[f"{HASH_DEDUP_ALTERNATE}_{transport}"] = arm
         hash_reference, hash_preset = ((baseline, preset) if baseline.backend == "segmented24"
                                        else (balanced, "balanced"))
         reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,

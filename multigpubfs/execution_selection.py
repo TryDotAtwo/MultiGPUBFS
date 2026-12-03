@@ -21,6 +21,9 @@ from .memory_admission import (
     DENSE_INTERVAL_GENERATION_ARM,
     DENSE_MIXED_INTERVAL_ARM,
     DENSE_MIXED_INTERVAL_CONTROL,
+    HASH_DEDUP_ALTERNATE,
+    HASH_DEDUP_ARMS,
+    HASH_DEDUP_EXCHANGES,
     LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
@@ -59,6 +62,7 @@ _MATCHED_CONTROLS = (
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM}
 _SEGMENTED_EXCHANGE_ARMS = {
+    **HASH_DEDUP_EXCHANGES,
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
     "hash_generation_control": "compact",
@@ -868,7 +872,10 @@ def _align_balanced_prefixes(reports, stamps):
 
 def check_hash_dedup_receipt(report, strategy):
     ranks = report.get("segment_memory_by_rank")
-    if not ranks or any(rank.get("segment_strategy") != strategy for rank in ranks):
+    world = report.get("world")
+    if (strategy not in ("atomic", "warp", "batch") or type(world) is not int or world < 1
+            or not isinstance(ranks, list) or len(ranks) != world
+            or any(not isinstance(rank, dict) or rank.get("segment_strategy") != strategy for rank in ranks)):
         raise RuntimeError("EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH")
 
 
@@ -1391,7 +1398,7 @@ def confirms_execution(selection, report):
         earlier, earlier_complete = _screening_reference(selection.get("screening", {}))
         if earlier:
             _check_prefix(actual, complete, earlier, earlier_complete)
-    if selection.get("selected") == "hash_dedup_alternate":
+    if selection.get("selected") in HASH_DEDUP_ARMS:
         check_hash_dedup_receipt(report, selection.get("launch_segment_strategy"))
     if selection.get("selected") == WIDE_SENDER_FILTER_ARM:
         sender = _wide_sender_evidence(report, adaptive=True, expanded_depths=len(actual) - int(not complete))
@@ -2170,6 +2177,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_adaptive", "ranked_dense_adaptive_control",
                   DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM,
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
+                  f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
                   "hash_generation_control", WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive"]
@@ -2183,7 +2191,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         )
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
-        priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",
+        priority.extend(("capacity_default", "segmented_exchange_exact", HASH_DEDUP_ALTERNATE,
+                         f"{HASH_DEDUP_ALTERNATE}_exact",
                          COLD_HISTORY_ARM, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
         return list(dict.fromkeys([
             *candidates[:1], *(key for key in priority if key in candidates), *action_variants,

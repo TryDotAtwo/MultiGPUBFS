@@ -265,7 +265,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import _rank_launch_config, _with_packet_job_token
-    from .memory_admission import DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, bitmap_owner_interval_kind
+    from .memory_admission import DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, HASH_DEDUP_ARMS, bitmap_owner_interval_kind
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -357,7 +357,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     result['layer_committed_seconds'] = archive_commit_timestamps(
                         reports, len(result['layer_sizes']),
                     )
-                if key == 'hash_dedup_alternate':
+                if key in HASH_DEDUP_ARMS:
                     check_hash_dedup_receipt(result, environments[key]['MGBFS_SEGMENT_STRATEGY'])
                 if environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_ORDER') == '1':
                     receipt = certified_relative_owner_plan(graph, world)

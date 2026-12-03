@@ -674,8 +674,13 @@ def test_mixed_interval_requires_a_matching_cyclic_control_and_installed_layout(
 
 
 @pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
-def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
-    alternative = f"segmented_exchange_{transport}"
+@pytest.mark.parametrize("alternate_dedup", [False, True])
+def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport, alternate_dedup):
+    from multigpubfs.execution_selection import check_hash_dedup_receipt
+    from multigpubfs.memory_admission import HASH_DEDUP_ALTERNATE
+
+    recipe = HASH_DEDUP_ALTERNATE if alternate_dedup else "segmented_exchange"
+    alternative = f"{recipe}_{transport}"
     compact = {"protocol": "nccl_compact_credit_v2"}
     expected = compact if transport == "compact" else None
     opposite = None if expected else compact
@@ -684,8 +689,10 @@ def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
         alternate = candidate == alternative
         peak = (1 if alternate else 3) << 30
         packet = expected if alternate else opposite
+        strategy = "warp" if alternate and alternate_dedup else "batch"
         return dict(_prefix_report(depth, 1.0 if alternate else 2.0, [peak, peak]), world=2,
-                    segment_memory_by_rank=[{"exact_exchange": True, "packet_transport": packet} for _ in range(2)])
+                    segment_memory_by_rank=[dict(exact_exchange=True, packet_transport=packet,
+                                                 segment_strategy=strategy) for _ in range(2)])
 
     selected, evidence = choose_execution(
         _binary_graph(), ("current", alternative), preset, monotonic() + 3, launch,
@@ -693,6 +700,14 @@ def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport):
     assert selected == alternative
     assert evidence["attempts"][-1]["transport"] == transport
     production = launch(alternative, None, evidence["matched_depth"], None)
+    if alternate_dedup:
+        evidence["launch_segment_strategy"] = "warp"
+        check_hash_dedup_receipt(production, "warp")
+        rank = production["segment_memory_by_rank"][-1]
+        rank["segment_strategy"] = "batch"
+        with pytest.raises(RuntimeError, match="EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH"):
+            confirms_execution(evidence, production)
+        rank["segment_strategy"] = "warp"
     assert confirms_execution(evidence, production)
     assert evidence["production_transport"] == transport
     production["segment_memory_by_rank"][-1]["packet_transport"] = opposite

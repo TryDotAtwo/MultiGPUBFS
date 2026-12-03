@@ -22,7 +22,7 @@ from .launch import (
     _supports_segmented_path, run_graph,
 )
 from .memory_admission import (
-    DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, TraversalOutput, automatic_dense,
+    DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, TraversalOutput, automatic_dense,
     configure_bitmap_owner_layout, explicit_frontier_environment,
     resolve_traversal_memory,
 )
@@ -961,7 +961,7 @@ class BfsSession:
                                             from .process_control import NativeGraphAdmissionError
 
                                             raise NativeGraphAdmissionError("EXECUTION_REQUESTED_GEOMETRY_MISMATCH")
-                                        if key == "hash_dedup_alternate":
+                                        if key in HASH_DEDUP_ARMS:
                                             check_hash_dedup_receipt(actual, arm.memory.strategy)
                                         if save_all_states:
                                             actual["layer_committed_seconds"] = actual.get(

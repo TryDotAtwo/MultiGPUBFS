@@ -73,6 +73,42 @@ def test_shared_portfolio_can_change_only_the_segmented_exchange(preset, expecte
         assert plans["hash_generation_control"].memory.launch_options == arm.memory.launch_options
 
 
+@pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
+def test_shared_portfolio_combines_alternate_hash_dedup_and_transport(preset, transport):
+    from multigpubfs.memory_admission import HASH_DEDUP_ALTERNATE, HASH_DEDUP_EXCHANGES
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+    caps = {"segmented_exact_exchange_v1": True, "segmented_packet_transport_v1": True,
+            "segmented_hash_series_v1": True, "segmented_warp_hash_safe_v1": True,
+            "segmented_strategies_v1": {"batch": True, "warp": True}}
+
+    def compile_arms(env=None, *, endpoint=True, archive=False, memory=baseline):
+        return compile_traversal_arms(
+            graph, preset, memory, lambda _: memory, caps, env or {}, balanced_key="current",
+            automatic=True, compact_allowed=endpoint, save_all_states=archive, world=2,
+        )
+
+    arms = compile_arms()
+    joint_key = f"{HASH_DEDUP_ALTERNATE}_{transport}"
+    assert set(arms).intersection(HASH_DEDUP_EXCHANGES) == {joint_key}
+    baseline_exchange = arms[f"segmented_exchange_{transport}"]
+    alternate = arms[HASH_DEDUP_ALTERNATE]
+    joint = arms[joint_key]
+    assert joint.preset == alternate.preset == baseline_exchange.preset == preset
+    assert baseline_exchange.memory.strategy == "batch"
+    assert joint.memory.strategy == alternate.memory.strategy == "warp"
+    assert joint.memory.launch_options == baseline_exchange.memory.launch_options
+    assert alternate.memory.launch_options == baseline.launch_options
+    assert joint.memory.workers == baseline.workers
+    assert joint_key not in compile_arms({"MGBFS_SEGMENT_STRATEGY": "batch"})
+    assert joint_key not in compile_arms({"MGBFS_SEGMENT_EXACT_EXCHANGE": "1"})
+    assert joint_key not in compile_arms(memory=TraversalMemory("segmented24", "batch", "PINNED",
+                                                              {"transport": transport}))
+    assert joint_key not in compile_arms(endpoint=False)
+    assert joint_key not in compile_arms(archive=True)
+
+
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
 def test_hash_retention_compiles_only_when_reversible_and_unpinned(preset):
     graph = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [0, 1, 2])
