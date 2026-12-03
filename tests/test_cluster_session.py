@@ -1163,7 +1163,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
                 assert not prepared and not production
                 return
             report = peers[0].traverse(
-                open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", None, save_all_states=archive,
+                open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", 5 if case == "tmpfs" else None,
+                save_all_states=archive,
             )
             peers[0].stop()
             worker.result(timeout=5)

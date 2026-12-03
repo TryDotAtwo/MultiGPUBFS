@@ -701,10 +701,11 @@ class Cluster:
                 if geometry is not None and geometry[1]:
                     memory = candidate
                 enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
+                host_history = cold_budget is not None or tmpfs_budget is not None
                 local_portfolio = (world == 1 and candidate is not None
                                    and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
                 portfolio = (world > 1 or local_portfolio) and job["tune"] == "auto" and (
-                    enough_time or candidate is not None or bool(orbit_devices) or cold_budget is not None
+                    enough_time or candidate is not None or bool(orbit_devices) or host_history
                 )
                 if portfolio:
                     from .distributed_launch import _cold_profile_inventory, profile_external_execution, readmit_external_execution
@@ -713,7 +714,7 @@ class Cluster:
 
                     cold_inventory = _cold_profile_inventory(load_inventory())
                     portfolio = (cold_inventory is not None or candidate is not None
-                                 or bool(orbit_devices) or cold_budget is not None)
+                                 or bool(orbit_devices) or host_history)
                 if portfolio:
                     from .memory_admission import (
                         TraversalArm, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
