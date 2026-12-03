@@ -2414,7 +2414,7 @@ impl SegmentedDistributedBfs {
             if rank >= p.world || bits > 64 || p.elements as usize != g.start.len() {
                 return Err("SEGMENTED_PLAN_SHAPE".into());
             }
-            let cold = ColdHistorySpec::from_env(p.world)?;
+            let cold = ColdHistorySpec::from_env(rank, p.world)?;
             if let Some(spec) = &cold {
                 if route_provenance
                     || bitmap_mode
@@ -2425,7 +2425,7 @@ impl SegmentedDistributedBfs {
                 {
                     return Err("EXACT_HISTORY_REQUIRES_BATCH_EXACT_TRAVERSAL".into());
                 }
-                if save_all_states && spec.tmpfs_agreement().is_some() {
+                if save_all_states && spec.is_tmpfs() {
                     return Err("EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS".into());
                 }
                 p.history_layers = 3;
@@ -3170,8 +3170,8 @@ impl SegmentedDistributedBfs {
             // Cold history changes the next-bank retirement contract. Its
             // quota and lookup tile affect only the owner after exact exchange.
             descriptor["exact_cold_history"] = serde_json::json!(cold.is_some());
-            if let Some(tmpfs) = cold.as_ref().and_then(ColdHistorySpec::tmpfs_agreement) {
-                descriptor["exact_cold_history_tmpfs"] = serde_json::json!(tmpfs);
+            if let Some(cold) = &cold {
+                cold.describe_tmpfs(&mut descriptor);
             }
             descriptor["packet_mixed_rank_action"] = serde_json::json!(mixed_rank_action);
             descriptor["bitmap_mixed_rank_interval"] = serde_json::json!(mixed_rank_interval);

@@ -7,6 +7,7 @@ use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaStreamSynchronize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     mem::{size_of, size_of_val, MaybeUninit},
@@ -25,6 +26,9 @@ const DEADLINE: &str = "EXACT_HISTORY_DEADLINE";
 const TMPFS_LIMIT: &str = "EXACT_HISTORY_TMPFS_LIMIT";
 const TMPFS_CGROUP: &str = "EXACT_HISTORY_TMPFS_CGROUP";
 const TMPFS_CGROUP_ENV: &str = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP";
+const TMPFS_GROUPS_ENV: &str = "MGBFS_SEGMENT_HISTORY_TMPFS_GROUPS";
+const TMPFS_GROUPS_INVALID: &str = "EXACT_HISTORY_TMPFS_GROUPS_INVALID";
+const TMPFS_GROUP_MISMATCH: &str = "EXACT_HISTORY_TMPFS_GROUP_MISMATCH";
 pub(super) const OWNER_CANCELLED: u32 = u32::MAX - 1;
 pub(super) const OWNER_DEADLINE: u32 = u32::MAX;
 
@@ -46,9 +50,128 @@ pub(super) fn stop_reason(error: &str) -> u32 {
 
 #[derive(Clone, Debug)]
 struct TmpfsHistory {
-    identity: String,
+    placement: TmpfsPlacement,
     page_reserve: u64,
     cgroup: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum TmpfsPlacement {
+    Legacy(String),
+    Grouped(TmpfsGroupWitness),
+}
+
+#[derive(Clone, Debug)]
+struct TmpfsGroupWitness {
+    digest: String,
+    index: usize,
+    ranks: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmpfsGroupSpec {
+    boot_id: String,
+    device: String,
+    cgroup_identity: String,
+    ram_bytes: u64,
+    tmpfs_bytes: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmpfsGroups {
+    version: u32,
+    group_by_rank: Vec<usize>,
+    groups: Vec<TmpfsGroupSpec>,
+}
+
+struct TmpfsGroupAssignment {
+    spec: TmpfsGroupSpec,
+    witness: TmpfsGroupWitness,
+}
+
+impl TmpfsGroupAssignment {
+    fn parse(raw: &str, rank: u32, world: u32) -> Result<Self> {
+        if !(1..=128).contains(&world) || rank >= world || raw.len() > (64 << 10) {
+            return Err(TMPFS_GROUPS_INVALID.into());
+        }
+        let parsed: TmpfsGroups = serde_json::from_str(raw).map_err(|_| TMPFS_GROUPS_INVALID)?;
+        let world = world as usize;
+        if parsed.version != 1
+            || parsed.group_by_rank.len() != world
+            || parsed.groups.is_empty()
+            || parsed.groups.len() > world
+        {
+            return Err(TMPFS_GROUPS_INVALID.into());
+        }
+        let mut counts = vec![0u32; parsed.groups.len()];
+        for &index in &parsed.group_by_rank {
+            *counts.get_mut(index).ok_or(TMPFS_GROUPS_INVALID)? += 1;
+        }
+        let lower_hex = |text: &str, len| {
+            text.len() == len
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let device_number = |text: &str| {
+            text.parse::<u32>()
+                .is_ok_and(|number| number.to_string() == text)
+        };
+        let mut boots = HashSet::new();
+        for (spec, &count) in parsed.groups.iter().zip(&counts) {
+            if count == 0
+                || !lower_hex(&spec.boot_id, 32)
+                || spec.boot_id.bytes().all(|b| b == b'0')
+                || !boots.insert(spec.boot_id.as_str())
+                || !spec
+                    .device
+                    .split_once(':')
+                    .is_some_and(|(major, minor)| device_number(major) && device_number(minor))
+                || !lower_hex(&spec.cgroup_identity, 64)
+                || spec.ram_bytes == 0
+                || usize::try_from(spec.ram_bytes).is_err()
+                || spec.tmpfs_bytes == 0
+            {
+                return Err(TMPFS_GROUPS_INVALID.into());
+            }
+        }
+        drop(boots);
+        let index = parsed.group_by_rank[rank as usize];
+        let spec = parsed
+            .groups
+            .into_iter()
+            .nth(index)
+            .ok_or(TMPFS_GROUPS_INVALID)?;
+        Ok(Self {
+            spec,
+            witness: TmpfsGroupWitness {
+                digest: format!("{:x}", Sha256::digest(raw.as_bytes())),
+                index,
+                ranks: counts[index],
+            },
+        })
+    }
+
+    fn check_local(
+        &self,
+        boot: &str,
+        device: &str,
+        ram: usize,
+        quota: u64,
+        cgroup: Option<&str>,
+    ) -> Result<()> {
+        if self.spec.boot_id != boot.replace('-', "")
+            || self.spec.device != device
+            || u64::try_from(ram) != Ok(self.spec.ram_bytes)
+            || self.spec.tmpfs_bytes != quota
+            || Some(self.spec.cgroup_identity.as_str()) != cgroup
+        {
+            return Err(TMPFS_GROUP_MISMATCH.into());
+        }
+        Ok(())
+    }
 }
 
 fn filesystem(file: &File) -> Option<libc::statfs> {
@@ -151,7 +274,13 @@ fn check_zero_swap_cgroup(expected: &str, reserve: Option<u128>) -> Result<()> {
 }
 
 impl TmpfsHistory {
-    fn certify(path: &Path, ranks: u32, ram: usize, quota: u64) -> Result<Self> {
+    fn certify(
+        path: &Path,
+        ranks: u32,
+        ram: usize,
+        quota: u64,
+        assignment: Option<TmpfsGroupAssignment>,
+    ) -> Result<Self> {
         let file = File::open(path).map_err(|_| "EXACT_HISTORY_TMPFS_DIRECTORY")?;
         let meta = file
             .metadata()
@@ -165,6 +294,16 @@ impl TmpfsHistory {
         let cgroup = std::env::var_os(TMPFS_CGROUP_ENV)
             .map(|value| value.into_string().map_err(|_| TMPFS_CGROUP))
             .transpose()?;
+        let ranks = if let Some(assignment) = &assignment {
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map_err(|_| TMPFS_GROUP_MISMATCH)?;
+            let device = meta.dev() as libc::dev_t;
+            let device = format!("{}:{}", libc::major(device), libc::minor(device));
+            assignment.check_local(boot.trim(), &device, ram, quota, cgroup.as_deref())?;
+            assignment.witness.ranks
+        } else {
+            ranks
+        };
         if let Some(expected) = &cgroup {
             // Same aggregate reserve used by the stock Python planner.
             let reserve = (ram as u128 + u128::from(quota) + (1 << 20)) * 4 * u128::from(ranks);
@@ -214,6 +353,13 @@ impl TmpfsHistory {
         if quota <= page_reserve || u128::from(quota) * u128::from(ranks) > available {
             return Err(TMPFS_LIMIT.into());
         }
+        if let Some(assignment) = assignment {
+            return Ok(Self {
+                placement: TmpfsPlacement::Grouped(assignment.witness),
+                page_reserve,
+                cgroup,
+            });
+        }
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|_| "EXACT_HISTORY_TMPFS_LOCAL_GROUP")?;
         let group = fs::read_to_string("/proc/self/cgroup")
@@ -231,9 +377,8 @@ impl TmpfsHistory {
             group.trim(),
             cgroup.as_deref().unwrap_or("")
         );
-        let identity = format!("{:x}", Sha256::digest(identity.as_bytes()));
         Ok(Self {
-            identity,
+            placement: TmpfsPlacement::Legacy(format!("{:x}", Sha256::digest(identity.as_bytes()))),
             page_reserve,
             cgroup,
         })
@@ -249,12 +394,17 @@ pub(super) struct ColdHistorySpec {
 }
 
 impl ColdHistorySpec {
-    pub(super) fn from_env(ranks: u32) -> Result<Option<Self>> {
+    pub(super) fn from_env(rank: u32, ranks: u32) -> Result<Option<Self>> {
         let tmpfs_requested = std::env::var_os("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES").is_some();
+        let raw_groups = std::env::var_os(TMPFS_GROUPS_ENV);
+        let parent = std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY");
+        if raw_groups.is_some() && (!tmpfs_requested || parent.is_none()) {
+            return Err(TMPFS_GROUPS_INVALID.into());
+        }
         if !tmpfs_requested && std::env::var_os(TMPFS_CGROUP_ENV).is_some() {
             return Err(TMPFS_CGROUP.into());
         }
-        let Some(parent) = std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY") else {
+        let Some(parent) = parent else {
             return Ok(None);
         };
         fn limit(name: &str) -> Result<u64> {
@@ -272,7 +422,16 @@ impl ColdHistorySpec {
         }
         let (file_bytes, tmpfs) = if tmpfs_requested {
             let quota = limit("MGBFS_SEGMENT_HISTORY_TMPFS_BYTES")?;
-            let tmpfs = TmpfsHistory::certify(&parent, ranks, ram_bytes, quota)?;
+            let assignment = raw_groups
+                .map(|raw| {
+                    TmpfsGroupAssignment::parse(
+                        raw.to_str().ok_or(TMPFS_GROUPS_INVALID)?,
+                        rank,
+                        ranks,
+                    )
+                })
+                .transpose()?;
+            let tmpfs = TmpfsHistory::certify(&parent, ranks, ram_bytes, quota, assignment)?;
             (quota - tmpfs.page_reserve, Some(tmpfs))
         } else {
             (limit("MGBFS_SEGMENT_HISTORY_DISK_BYTES")?, None)
@@ -285,14 +444,26 @@ impl ColdHistorySpec {
         }))
     }
 
-    pub(super) fn tmpfs_agreement(&self) -> Option<(&str, usize, u64)> {
-        self.tmpfs.as_ref().map(|tmpfs| {
-            (
-                tmpfs.identity.as_str(),
-                self.ram_bytes,
-                self.file_bytes + tmpfs.page_reserve,
-            )
-        })
+    pub(super) fn is_tmpfs(&self) -> bool {
+        self.tmpfs.is_some()
+    }
+
+    pub(super) fn describe_tmpfs(&self, descriptor: &mut serde_json::Value) {
+        let Some(tmpfs) = &self.tmpfs else {
+            return;
+        };
+        match &tmpfs.placement {
+            TmpfsPlacement::Legacy(identity) => {
+                descriptor["exact_cold_history_tmpfs"] = serde_json::json!((
+                    identity,
+                    self.ram_bytes,
+                    self.file_bytes + tmpfs.page_reserve
+                ));
+            }
+            TmpfsPlacement::Grouped(group) => {
+                descriptor["exact_cold_history_tmpfs_groups"] = group.digest.as_str().into();
+            }
+        }
     }
 }
 
@@ -796,6 +967,11 @@ impl ColdHistory {
         if let Some(tmpfs) = &self.tmpfs {
             let page_reserve = tmpfs.page_reserve;
             stats["storage_medium"] = "tmpfs".into();
+            if let TmpfsPlacement::Grouped(group) = &tmpfs.placement {
+                stats["tmpfs_groups_sha256"] = group.digest.as_str().into();
+                stats["tmpfs_group_index"] = group.index.into();
+                stats["tmpfs_group_ranks"] = group.ranks.into();
+            }
             if let Some(identity) = &tmpfs.cgroup {
                 let verified =
                     !self.tmpfs_guard_failed && check_zero_swap_cgroup(identity, None).is_ok();
@@ -1019,10 +1195,87 @@ impl ColdHistory {
 #[cfg(test)]
 mod tests {
     use super::{
-        hash_spill_row, key, ColdHistory, ColdHistorySpec, StateOrder, CANCELLED, HASH_BYTES,
+        hash_spill_row, key, ColdHistory, ColdHistorySpec, StateOrder, TmpfsGroupAssignment,
+        CANCELLED, HASH_BYTES, TMPFS_GROUPS_INVALID, TMPFS_GROUP_MISMATCH,
     };
     use mgbfs_core::Result;
+    use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn tmpfs_group_manifest_covers_all_ranks_and_binds_local_resources() {
+        let first_boot = "11111111111111111111111111111111";
+        let second_boot = "22222222222222222222222222222222";
+        let first_cgroup = "a".repeat(64);
+        let second_cgroup = "b".repeat(64);
+        let device = "0:42";
+        let first = json!({
+            "boot_id": first_boot, "device": device, "cgroup_identity": first_cgroup,
+            "ram_bytes": 2 << 20, "tmpfs_bytes": 8 << 20
+        });
+        let second = json!({
+            "boot_id": second_boot, "device": device, "cgroup_identity": second_cgroup,
+            "ram_bytes": 4 << 20, "tmpfs_bytes": 16 << 20
+        });
+        let local = json!({"version": 1, "group_by_rank": [0, 0], "groups": [first.clone()]});
+        let local = local.to_string();
+        let first_rank = TmpfsGroupAssignment::parse(&local, 0, 2).unwrap();
+        let second_rank = TmpfsGroupAssignment::parse(&local, 1, 2).unwrap();
+        assert_eq!(first_rank.witness.ranks, 2);
+        assert_eq!(second_rank.witness.index, 0);
+        assert_eq!(first_rank.witness.digest, second_rank.witness.digest);
+
+        let remote =
+            json!({"version": 1, "group_by_rank": [0, 1], "groups": [first.clone(), second]});
+        let raw = remote.to_string();
+        let second_rank = TmpfsGroupAssignment::parse(&raw, 1, 2).unwrap();
+        assert_eq!(
+            (second_rank.witness.index, second_rank.witness.ranks),
+            (1, 1)
+        );
+        assert_ne!(second_rank.witness.digest, first_rank.witness.digest);
+        let guard = Some(second_cgroup.as_str());
+        second_rank
+            .check_local(second_boot, device, 4 << 20, 16 << 20, guard)
+            .unwrap();
+        for (boot, mount, ram, quota, cgroup) in [
+            (first_boot, device, 4 << 20, 16 << 20, guard),
+            (second_boot, "0:43", 4 << 20, 16 << 20, guard),
+            (second_boot, device, 4 << 20, 8 << 20, guard),
+            (second_boot, device, 2 << 20, 16 << 20, guard),
+            (
+                second_boot,
+                device,
+                4 << 20,
+                16 << 20,
+                Some(first_cgroup.as_str()),
+            ),
+            (second_boot, device, 4 << 20, 16 << 20, None),
+        ] {
+            assert_eq!(
+                second_rank
+                    .check_local(boot, mount, ram, quota, cgroup)
+                    .unwrap_err(),
+                TMPFS_GROUP_MISMATCH
+            );
+        }
+        for (field, value) in [
+            ("group_by_rank", json!([0])),
+            ("group_by_rank", json!([0, 0])),
+            ("group_by_rank", json!([0, 2])),
+            ("groups", json!([first.clone(), first])),
+            ("version", json!(2)),
+        ] {
+            let mut invalid = remote.clone();
+            invalid[field] = value;
+            assert_eq!(
+                TmpfsGroupAssignment::parse(&invalid.to_string(), 0, 2)
+                    .err()
+                    .as_deref(),
+                Some(TMPFS_GROUPS_INVALID)
+            );
+        }
+    }
 
     #[test]
     fn cold_spill_hashes_flat_rows_in_the_exact_disk_codec() {

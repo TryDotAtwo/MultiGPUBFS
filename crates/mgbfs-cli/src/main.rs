@@ -309,6 +309,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_exact_cold_history_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
         ("segmented_exact_cold_history_tmpfs_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
         ("segmented_exact_cold_history_tmpfs_cgroup_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
+        ("segmented_exact_cold_history_tmpfs_groups_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
         ("segmented_exact_cold_history_rank_budget_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
         ("segmented_network_agreement_v1", Value::from(segmented_abi_ready())),
         ("segmented_hash_series_v1", Value::from(mgbfs_runtime::segmented_strategy::hash_series_abi_ready())),
