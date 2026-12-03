@@ -921,7 +921,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-explicit", "archive-old",
     "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
-    "tmpfs", "tmpfs-different-cgroup",
+    "tmpfs", "tmpfs-different-cgroup", "tmpfs-explicit-over-budget",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -930,6 +930,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     coordinator = current_thread()
     tmpfs = case.startswith("tmpfs")
+    explicit_over_budget = case == "tmpfs-explicit-over-budget"
     arm = memory_admission.TMPFS_HISTORY_ARM if tmpfs else memory_admission.COLD_HISTORY_ARM
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
     for path in paths:
@@ -1082,6 +1083,11 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         return rank_plan
 
     def runtime(*_args, **_kwargs):
+        if explicit_over_budget:
+            return "native", dict(zip(
+                (keys[0], keys[1], host_memory.HISTORY_TMPFS_ENV),
+                ("/dev/shm", str(4 << 20), str(12 << 20)),
+            ))
         if explicit_archive:
             rank = 0 if current_thread() is coordinator else 1
             return "native", {archive_env: str(budgets[rank].archive_disk_bytes)}
@@ -1124,6 +1130,13 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     try:
         with ThreadPoolExecutor(1) as pool:
             worker = pool.submit(peers[1].serve)
+            if explicit_over_budget:
+                with pytest.raises(RuntimeError, match="EXACT_HISTORY_TMPFS_EXCEEDS_SHARED_BUDGET"):
+                    peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", None)
+                peers[0].stop()
+                worker.result(timeout=5)
+                assert not prepared and not production
+                return
             report = peers[0].traverse(
                 open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", None, save_all_states=archive,
             )

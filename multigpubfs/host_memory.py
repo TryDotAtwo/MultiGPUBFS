@@ -1,6 +1,7 @@
 """Cold launch inventory; no host checks in the GPU iteration path."""
 from dataclasses import dataclass
 from hashlib import sha256
+import logging
 from pathlib import Path
 import os
 import re,shutil,tempfile
@@ -260,6 +261,18 @@ def private_tmpfs_history(env):
     key = "MGBFS_SEGMENT_HISTORY_DIRECTORY"
     path = tempfile.mkdtemp(prefix="mgbfs-history-", dir=env[key])
     return dict(env, **{key: path}), path
+
+
+def release_private_tmpfs_history(path):
+    """Retire reaped-rank files without replacing the rank's run outcome."""
+    if path is None:
+        return
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        logging.getLogger(__name__).warning("Could not remove retired rank history at %s: %s", path, error)
 
 
 def admit(graph,world=1,external=False,output=None):

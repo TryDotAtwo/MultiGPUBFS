@@ -288,7 +288,8 @@ class Cluster:
         from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import (ColdHistoryBudget, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
-                                  cold_history_budgets, cold_history_inventory, tmpfs_history_budgets)
+                                  cold_history_budgets, cold_history_inventory, parse_archive_disk_budget,
+                                  tmpfs_history_budgets)
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
@@ -527,14 +528,20 @@ class Cluster:
             raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")
         preset = job["preset"]
         pilot_refusal = output_contract.pilot_refusal(capabilities)
-        if world > 1 and tmpfs_requested and "tmpfs_history_budgets" not in preflight:
-            raise RuntimeError("EXACT_HISTORY_TMPFS_REQUIRES_SHARED_GROUP")
 
         def history_budget(medium):
             budgets = preflight.get(f"{medium}_history_budgets")
             return ColdHistoryBudget(**budgets[rank]) if budgets else None
 
         cold_budget, tmpfs_budget = history_budget("cold"), history_budget("tmpfs")
+        if world > 1 and tmpfs_requested:
+            if tmpfs_budget is None:
+                return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_REQUIRES_SHARED_GROUP"}
+            ram_request, file_request = map(parse_archive_disk_budget, policy_env["exact_tmpfs_history"])
+            if ram_request is None or file_request is None:
+                return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_INVALID_BUDGET"}
+            if ram_request > tmpfs_budget.ram_bytes or file_request > tmpfs_budget.tmpfs_bytes:
+                return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_EXCEEDS_SHARED_BUDGET"}
         autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
@@ -1323,6 +1330,8 @@ class Cluster:
             from ._topspin import FrontierUnavailable
 
             raise FrontierUnavailable(report["orbit_refusal"])
+        if "tmpfs_refusal" in report:
+            raise RuntimeError(report["tmpfs_refusal"])
         return report
 
     def solve(self, session, graph, output, options):

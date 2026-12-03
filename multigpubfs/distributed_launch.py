@@ -1,5 +1,5 @@
 """External rank launch with network bootstrap and bounded collective tuning."""
-import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket,shutil
+import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket
 from pathlib import Path
 from .process_control import NativeGraphAdmissionError, query as native_query
 from .network_control import ControlStore, _deadline_remaining
@@ -925,7 +925,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
   path_compact=path_targets is not None and (segmented_nearest or segmented_window or native_env.get(_PATH_COMPACT)=='1')
   if path_compact:
    native_env=_compact_path_env(native,native_env,world,path_bidirectional,external=True)
-  from .host_memory import admit as admit_host, private_tmpfs_history
+  from .host_memory import admit as admit_host, private_tmpfs_history, release_private_tmpfs_history
   host_memory=admit_host(graph,world,True,output)
   store.put(f'host-memory/{rank}',host_memory)
   with tempfile.TemporaryDirectory(prefix=f'mgbfs-rank-{rank}-',dir=output.parent) as directory:
@@ -1109,7 +1109,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
         try:job.wait(timeout=5)
         except subprocess.TimeoutExpired as error:
          raise RuntimeError('EXTERNAL_NATIVE_RANK_CLEANUP_TIMEOUT_NO_RESTART') from error
-      if history_root is not None:shutil.rmtree(history_root)
+      release_private_tmpfs_history(history_root)
      finally:
       sampling.close()
       log.close()

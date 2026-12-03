@@ -1,7 +1,6 @@
 """Coordinate optional segmented trials without borrowing resident workers."""
 
 import json
-import shutil
 import subprocess
 import time
 
@@ -40,7 +39,7 @@ def _preseed_admission_refusal(proc, folder, rank):
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
                  native_seconds=1, soft_deadline=False, preserve_admission_refusal=False):
-    from .host_memory import private_tmpfs_history
+    from .host_memory import private_tmpfs_history, release_private_tmpfs_history
     from .launch import _job_phase, _receipt
 
     stop_key = f"{label}/stop"
@@ -121,8 +120,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                         proc.wait(timeout=_CHILD_KILL_GRACE_SECONDS)
                     except subprocess.TimeoutExpired as error:
                         raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
-            if history_root is not None:
-                shutil.rmtree(history_root)
+            release_private_tmpfs_history(history_root)
 
 
 def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
