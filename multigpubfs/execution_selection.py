@@ -465,7 +465,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             elif any(0 <= row.get("generation_first_delegated_depth", -1) < first for row in comparable):
                 evidence["heavy_window_excluded"] = "FIRST_GENERATION_DELEGATION_BEFORE_WINDOW"
                 window = None
-            elif any("rank_prefilter_first_policy_depth" in row for row in comparable):
+            elif any("rank_prefilter_first_removal_depth" in row for row in comparable):
                 # The samples used to choose the runtime policy precede the
                 # first active wave. Charge them to the same prefix.
                 evidence["heavy_window_excluded"] = "SENDER_PREFILTER_PROBE_OUTSIDE_WINDOW"
@@ -573,7 +573,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             continue
         control = next((row for row in comparable if row["candidate"] == control_key), None)
         end = prefilter["last_depth"] + int(prefilter["scope"] == "FULL_BFS")
-        exercised = prefilter.get("rank_prefilter_first_policy_depth", end) < end
+        exercised = prefilter.get("rank_prefilter_first_removal_depth", end) < end
         matched = (_matched_rank_geometry(prefilter, control)
                    and prefilter.get("admitted_batches") is not None
                    and prefilter.get("admitted_batches") == control.get("admitted_batches"))
@@ -585,7 +585,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             comparison = "MATCHED_CONTROL_UNAVAILABLE"
         else:
             comparison = {
-                "first_filtered_depth": prefilter["rank_prefilter_first_policy_depth"],
+                "first_filtered_depth": prefilter["rank_prefilter_first_removal_depth"],
                 "timing_basis": timing, "adaptive_seconds": prefilter[timing], "control_seconds": control[timing],
             }
         evidence.setdefault("rank_prefilter_comparisons", {})[candidate] = comparison
@@ -1159,21 +1159,30 @@ def _rank_prefilter_evidence(report):
     ranks = report.get("segment_memory_by_rank") or ()
     if not ranks or len(ranks) != report.get("world", len(ranks)):
         return None
+    expanded_depths = len(report["layer_sizes"]) - int(report["status"] != "COMPLETE")
     depths, removed = [], []
     for rank in ranks:
         packet = rank.get("packet_transport") if isinstance(rank, dict) else None
         if not isinstance(packet, dict) or packet.get("rank_prefilter_policy") != "auto":
             return None
-        policy, count = packet.get("rank_prefilter_auto"), packet.get("rank_prefilter_removed_remote_rows")
-        if not isinstance(policy, dict) or type(count) is not int or count < 0:
+        policy = packet.get("rank_prefilter_auto")
+        if not isinstance(policy, dict):
             return None
-        depth = policy.get("first_committed_policy_depth")
-        if depth is not None:
-            if type(depth) is not int or depth < 0:
+        total = packet.get("rank_prefilter_removed_remote_rows")
+        count = policy.get("committed_policy_removed_rows")
+        depth = policy.get("first_committed_policy_removal_depth")
+        # Total removals also include calibration and work that never committed.
+        if type(total) is not int or type(count) is not int or not 0 <= count <= total:
+            return None
+        if count:
+            first = policy.get("first_committed_policy_depth")
+            if type(first) is not int or type(depth) is not int or not 0 <= first <= depth < expanded_depths:
                 return None
             depths.append(depth)
+        elif depth is not None:
+            return None
         removed.append(count)
-    return (min(depths), removed) if depths and any(removed) else None
+    return (min(depths), removed) if depths else None
 
 
 def _observed_cyclic_adjacent_rank(report, domain, prefilter_policy):
@@ -1875,6 +1884,8 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
+    if selected in _RANK_PREFILTER_CONTROLS:
+        selection["production_adaptation_confirmed"] = False
     if selected in DENSE_GENERATION_ARMS or selected == _HASH_GENERATION_ARM:
         selection["production_adaptation_confirmed"] = False
         selection.pop("production_dense_generation_parents", None)
@@ -2559,7 +2570,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if prefilter is None:
                     attempt["comparison_excluded"] = "SENDER_PREFILTER_NOT_EXERCISED"
                     continue
-                attempt["rank_prefilter_first_policy_depth"], attempt["rank_prefilter_removed_by_rank"] = prefilter
+                attempt["rank_prefilter_first_removal_depth"], attempt["rank_prefilter_committed_removed_by_rank"] = prefilter
             if (complete and completed_pilots is not None and not attempt.get("reused_full_pilot")
                     and (preset == "balanced" or report.get("physical_peak_bytes_by_rank"))):
                 completed_pilots[candidate] = report

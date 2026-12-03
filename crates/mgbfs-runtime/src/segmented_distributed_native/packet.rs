@@ -2814,6 +2814,8 @@ impl PacketRuntime {
             "link_sample_attempts": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.attempts),
             "link_samples": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.samples.len()),
             "first_committed_policy_depth": auto.first_committed_policy_depth,
+            "committed_policy_removed_rows": auto.committed_policy_removed_rows,
+            "first_committed_policy_removal_depth": auto.first_committed_policy_removal_depth,
             "last_comparable_trial": auto.last_decision.as_ref(),
         }));
         let wide_sender_filter_auto = self.auto_prefilter.as_ref()

@@ -674,17 +674,22 @@ def test_dense_pull_must_run_before_it_can_win_a_comparison(candidate, action, p
 def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(direct, prefilter):
     plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
     domain = 1 << 20
-    removed = 256
+    policy_removed = 64
+    adaptive_seconds = 1.0
     control_matches = True
 
     def launch(candidate, _target, depth, _end):
         adaptive = candidate == prefilter
-        report = _prefix_report(depth, 1.0 if adaptive else 2.0)
+        report = _prefix_report(depth, adaptive_seconds if adaptive else 2.0)
         packet = {"rank_prefilter_policy": "auto" if adaptive else "off",
-                  "rank_prefilter_removed_remote_rows": removed if adaptive else 0,
+                  "rank_prefilter_removed_remote_rows": 256 if adaptive else 0,
                   "adjacent_rank_action": adaptive or control_matches,
                   "destination_local_rank_bytes": 4,
-                  "rank_prefilter_auto": {"first_committed_policy_depth": depth - 1}}
+                  "rank_prefilter_auto": {
+                      "first_committed_policy_depth": max(0, depth - 2),
+                      "committed_policy_removed_rows": policy_removed,
+                      "first_committed_policy_removal_depth": depth - 1 if policy_removed else None,
+                  }}
         return dict(report, world=2, rank_plans=[plan, plan], segment_memory_by_rank=[
             dict(bitmap_domain=domain, bitmap_owner_page=0, product_route_generators=2, admitted_batch=512,
                  packet_transport=dict(packet))
@@ -699,6 +704,7 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 
     selected, evidence = choose()
     assert selected == prefilter and evidence["status"] == "MEASURED"
+    assert evidence["attempts"][1]["rank_prefilter_committed_removed_by_rank"] == [64, 64]
     production = launch(prefilter, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
     if direct == "ranked_dense":
@@ -709,11 +715,27 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
         control_matches = False
         assert choose()[0] == direct
         control_matches = True
+    # Trial filtering still saved rows and the policy still ran, but it never
+    # removed a row on any committed adaptive wave.
+    policy_removed = 0
+    calibration_only = launch(prefilter, None, evidence["matched_depth"], None)
+    assert not confirms_execution(evidence, calibration_only)
+    assert evidence["production_adaptation_confirmed"] is False
+    selected, unexercised = choose()
+    assert selected == direct
+    assert unexercised["attempts"][1]["comparison_excluded"] == "SENDER_PREFILTER_NOT_EXERCISED"
+
     for rank in production["segment_memory_by_rank"]:
-        rank["packet_transport"]["rank_prefilter_auto"]["first_committed_policy_depth"] = None
+        policy = rank["packet_transport"]["rank_prefilter_auto"]
+        policy["first_committed_policy_removal_depth"] = evidence["matched_depth"]
     assert not confirms_execution(evidence, production)
-    removed = 0
-    assert choose()[0] == direct
+
+    policy_removed = 64
+    adaptive_seconds = 3.0
+    selected, slower = choose()
+    assert selected == direct
+    comparison = slower["rank_prefilter_comparisons"][prefilter]
+    assert comparison["adaptive_seconds"] > comparison["control_seconds"]
 
 
 @pytest.mark.parametrize("case", [
