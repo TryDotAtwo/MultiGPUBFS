@@ -14,6 +14,34 @@ class ReserveTests(unittest.TestCase):
 
 
 class CoordinatorTests(unittest.TestCase):
+ def test_two_bit_rehearsal_keeps_both_time_and_layer_limits_without_a_row_cap(self):
+  import json, os, tempfile
+  from pathlib import Path
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  from multigpubfs import GraphDefinition
+  from multigpubfs.nccl_preflight import _cached_prefix, _run_graph_prefix
+
+  graph=GraphDefinition.permutation([[1,0]],[0,1])
+  devices=[0,1]
+  env={'MGBFS_DENSE_COLOR_BITS':'2'}
+  backend='permutation_bitmap'
+  report=dict(status='COMPLETE',reason='EXHAUSTED',layer_sizes=[1,1])
+  with tempfile.TemporaryDirectory() as d, patch('multigpubfs.launch.run_graph',return_value=report) as run:
+   root=Path(d)
+   (root/'graph.json').write_text(graph.to_json())
+   (root/'request.json').write_text(json.dumps(dict(devices=devices,memory_backend=backend)))
+   with patch.dict(os.environ,env):
+    self.assertEqual(_run_graph_prefix(root),report)
+   with patch('multigpubfs.generic_session._active',SimpleNamespace(workers=[object()])):
+    self.assertEqual(_cached_prefix(root,'fake',devices,env,{},dict(policy={}),graph,backend),report)
+   self.assertEqual(run.call_count,2)
+   for call in run.call_args_list:
+    self.assertIsNone(call.kwargs['capacity'])
+    self.assertEqual(call.kwargs['max_seconds'],20)
+    self.assertEqual(call.kwargs['_profile_layers'],4)
+    self.assertEqual(call.kwargs['memory_backend'],backend)
+
  def test_verified_transport_is_not_retried_after_cold_headroom_refusal(self):
   import json, subprocess, tempfile
   from pathlib import Path

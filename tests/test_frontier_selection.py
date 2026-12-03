@@ -1736,7 +1736,10 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
     assert len(parents) >= 32
     assert len(calls) == len(parents) * graph.generator_count <= 4096
 def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
-    from multigpubfs.memory_admission import automatic_dense, ranked_dense_arms
+    from multigpubfs.memory_admission import (
+        DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_LOCAL_COLOR_ABI,
+        LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense, ranked_dense_arms,
+    )
     from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
 
     def translation(mask):
@@ -1794,3 +1797,34 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     inventory[0], inventory[-1] = inventory[-1], inventory[0]
     assert automatic_dense(distributed, caps, {}, {}, lambda: inventory,
                            compact_allowed=True) == (None, None)
+
+    colors_caps = {**caps, DENSE_COLOR_ABI: True, DENSE_LOCAL_COLOR_ABI: True, LOCAL_DIRECT_ARCHIVE_ABI: True}
+    for world, key, floor in ((1, "ranked_dense_local_rank", 2184), (2, "ranked_dense_product", 1096)):
+        diagnostics = {}
+
+        def arms_at(budget, *, archive=False, capabilities=colors_caps):
+            options = dict(compact_allowed=world > 1, save_all_states=archive)
+            candidate, geometry = automatic_dense(
+                distributed, capabilities, {}, {}, lambda: [{"free_bytes": budget}] * world,
+                diagnostics=diagnostics, **options,
+            )
+            return {} if candidate is None else ranked_dense_arms(
+                distributed, candidate, geometry[0], capabilities, {}, world=world, **options,
+            )
+
+        assert arms_at(floor - 1) == {}
+        tight = arms_at(floor)
+        assert set(tight) == {DENSE_COLOR_ARM}
+        assert tight[DENSE_COLOR_ARM].domain == 8192
+        assert diagnostics["native_admission_required"] is True
+        assert diagnostics["minimum_storage_bytes_by_rank"] == [floor] * world
+        fit = arms_at(3072 // world)
+        assert set(fit) == {key, DENSE_COLOR_CONTROL, DENSE_COLOR_ARM}
+        control_args, control_env = fit[DENSE_COLOR_CONTROL].memory.compile_launch({})
+        assert control_args["shards"] == 1 and control_env[DENSE_COLOR_BITS_ENV] == "3"
+        assert tight[DENSE_COLOR_ARM].memory.compile_launch({}) == (
+            control_args, {**control_env, DENSE_COLOR_BITS_ENV: "2"},
+        )
+        assert arms_at(floor, archive=True) == {}
+        assert set(arms_at(3072 // world, archive=True)) == {key}
+        assert arms_at(floor, capabilities=caps) == {}

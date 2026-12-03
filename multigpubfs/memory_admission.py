@@ -359,21 +359,39 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
         elif (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True
               or save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True):
             return reject("BINARY_MATRIX_COMPACT_RANK_UNAVAILABLE")
-        planes = [3 * size for size in bitmap_bytes_by_rank(domain, len(budgets))]
-        # Rank zero owns the compressed seed, so the native cyclic map is
-        # already in physical rank order, including the rounded final words.
-        if any(budget < required for budget, required in zip(budgets, planes)):
-            return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
-                          plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
         reason = "CERTIFIED_BINARY_MATRIX_RANK"
-        if diagnostics is not None:
-            diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,
-                               plane_bytes_by_rank=planes, native_admission_required=True)
         options = {"bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic"}
         if not local:
             options["transport"] = "compact"
         workers = WorkerPlan(direct_rank="1", local_direct_rank="1" if local else None)
-        return TraversalMemory("permutation_bitmap", "atomic", reason, options, workers), (domain, False)
+        candidate = TraversalMemory("permutation_bitmap", "atomic", reason, options, workers)
+        world = len(budgets)
+        planes = [3 * size for size in bitmap_bytes_by_rank(domain, world)]
+        # The binary affine codec encodes the start as zero, so its cyclic
+        # owners are already in physical rank order.
+        if any(budget < required for budget, required in zip(budgets, planes)):
+            if not save_all_states:
+                product = RankedDenseArm(candidate, domain)
+                color = _dense_color_arms(
+                    graph, candidate, domain, product, capabilities, env, world,
+                ).get(DENSE_COLOR_ARM)
+                if color is not None:
+                    whole, extra = divmod(domain, world)
+                    owner_rows = [whole + (rank < extra) for rank in range(world)]
+                    storage = _dense_color_storage_floor(owner_rows, budgets)
+                    if storage is not None:
+                        arena, floor = storage
+                        if diagnostics is not None:
+                            diagnostics.update(status="CANDIDATE", reason="DENSE_COLOR_ONLY_CAPACITY", rank_domain=domain,
+                                               color_arena_bytes_by_rank=arena, minimum_storage_bytes_by_rank=floor,
+                                               native_admission_required=True)
+                        return replace(color.memory, reason="DENSE_COLOR_ONLY_CAPACITY"), (domain, False)
+            return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
+                          plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
+        if diagnostics is not None:
+            diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,
+                               plane_bytes_by_rank=planes, native_admission_required=True)
+        return candidate, (domain, False)
     if graph.action["kind"] != "permutation" or not 2 <= graph.state_elements <= 64:
         return reject("RANK_CODEC_UNAVAILABLE")
     position_orbits = capabilities.get("permutation_bitmap_position_orbits_v1") is True
@@ -864,6 +882,13 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
     }
 
 
+def _dense_color_storage_floor(owner_rows, budgets):
+    """Include the rounded two-bit arena and mandatory flat prefix on each owner."""
+    arena = [8 * max(1, (rows + 31) // 32) for rows in owner_rows]
+    floor = [size + 8 * ((rows + 511) // 512 + 1) for size, rows in zip(arena, owner_rows)]
+    return (arena, floor) if all(budget >= size for budget, size in zip(budgets, floor)) else None
+
+
 def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
     """Screen compulsory storage on the pinned physical owners, without CUB scratch."""
     from .permutation_coordinates import PermutationCoordinates
@@ -890,11 +915,8 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
     ordinary = [24 * max(1, (rows + 63) // 64) for rows in owner_rows]
     if all(budget >= size for budget, size in zip(budgets, ordinary)):
         return None
-    arena = [8 * max(1, (rows + 31) // 32) for rows in owner_rows]
-    floor = [size + 8 * ((rows + 511) // 512 + 1) for size, rows in zip(arena, owner_rows)]
-    if any(budget < size for budget, size in zip(budgets, floor)):
-        return None
-    return colors, arena, floor
+    storage = _dense_color_storage_floor(owner_rows, budgets)
+    return (colors, *storage) if storage is not None else None
 
 
 def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes):
@@ -946,7 +968,11 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.reason == "CERTIFIED_BINARY_MATRIX_RANK":
         key = LOCAL_DIRECT_RANK_ARM if candidate.workers.local_direct_rank == "1" else "ranked_dense_product"
-        return {key: RankedDenseArm(candidate, domain)}
+        product = RankedDenseArm(candidate, domain)
+        arms = {key: product}
+        if not save_all_states:
+            arms.update(_dense_color_arms(graph, candidate, domain, product, capabilities, env, world))
+        return arms
     if candidate.workers.dense_weighted_interval == "1":
         if compact_allowed and not save_all_states:
             return {DENSE_WEIGHTED_INTERVAL_ARM: RankedDenseArm(candidate, domain)}
