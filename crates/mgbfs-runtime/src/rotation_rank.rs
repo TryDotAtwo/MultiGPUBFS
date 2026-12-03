@@ -4,6 +4,7 @@ use mgbfs_core::{
     graph_definition::{GraphAction, GraphDefinitionV2},
     Result,
 };
+use std::collections::BTreeSet;
 
 #[derive(Debug)]
 pub(crate) struct RotationRank {
@@ -32,6 +33,57 @@ fn odd_permutation(tokens: &[usize]) -> bool {
         .sum::<usize>()
         % 2
         != 0
+}
+
+// Rows are validated permutations. Visiting all positions before returning
+// to zero identifies one cycle on the full positional domain.
+fn is_full_cycle(row: &[u32]) -> bool {
+    let mut position = 0;
+    for length in 1..=row.len() {
+        position = row[position] as usize;
+        if position == 0 {
+            return length == row.len();
+        }
+    }
+    false
+}
+
+fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
+    if let Some(row) = generators.iter().filter(|row| is_full_cycle(row)).min() {
+        return Some(row.clone());
+    }
+    // Nonidentity powers of a full cycle have no fixed points. Keep the
+    // lexicographically first unique candidates with bounded work per pair.
+    const LIMIT: usize = 32;
+    let mut rows = BTreeSet::new();
+    for row in generators {
+        if row
+            .iter()
+            .enumerate()
+            .all(|(i, &source)| i != source as usize)
+        {
+            rows.insert(row.as_slice());
+            if rows.len() > LIMIT {
+                rows.pop_last();
+            }
+        }
+    }
+    let rows: Vec<_> = rows.into_iter().collect();
+    for (i, &left) in rows.iter().enumerate() {
+        for &right in &rows[i + 1..] {
+            if left
+                .iter()
+                .zip(right)
+                .all(|(&l, &r)| left[r as usize] == right[l as usize])
+            {
+                let product: Vec<_> = right.iter().map(|&r| left[r as usize]).collect();
+                if is_full_cycle(&product) {
+                    return Some(product);
+                }
+            }
+        }
+    }
+    None
 }
 
 // For a prefix with `ways` completions, this token starts exactly
@@ -148,19 +200,7 @@ impl RotationRank {
             0
         };
 
-        let cycle = generators
-            .iter()
-            .filter(|row| {
-                let mut pos = row[0] as usize;
-                let mut length = 1;
-                while pos != 0 {
-                    pos = row[pos] as usize;
-                    length += 1;
-                }
-                length == n
-            })
-            .min()
-            .ok_or("BITMAP_ROTATION_RANK_REQUIRES_FULL_CYCLE")?;
+        let cycle = rotation_cycle(generators).ok_or("BITMAP_ROTATION_RANK_REQUIRES_FULL_CYCLE")?;
         let mut coordinates = Vec::with_capacity(n);
         let mut inverse = vec![0; n];
         let mut pos = anchor;
@@ -468,6 +508,90 @@ mod tests {
             RotationRank::compile_multiset(&graph, 16).unwrap_err(),
             "BITMAP_ROTATION_RANK_REQUIRES_SINGLETON_LABEL"
         );
+    }
+
+    #[test]
+    fn composed_cycle_preserves_raw_layers_and_original_actions() {
+        for (start, multiset, total) in [
+            (vec![0, 1, 2, 3, 4, 5], false, 720),
+            (vec![4, 1, 1, 4, 4, -7], true, 60),
+        ] {
+            let generators = vec![
+                vec![2, 3, 4, 5, 0, 1],
+                vec![3, 4, 5, 0, 1, 2],
+                vec![1, 0, 2, 3, 4, 5],
+            ];
+            let mut direct = generators.clone();
+            direct.push(vec![1, 2, 3, 4, 5, 0]);
+            assert_eq!(rotation_cycle(&direct), Some(vec![1, 2, 3, 4, 5, 0]));
+            let graph = GraphDefinitionV2 {
+                schema: 2,
+                name: "rotation-composed-cycle".into(),
+                generator_names: vec!["left2".into(), "left3".into(), "swap".into()],
+                action: GraphAction::Permutation {
+                    degree: 6,
+                    generators,
+                },
+                start,
+                expected_max_unique_states: None,
+            };
+            let codec = RotationRank::compile_with_label_kind(&graph, 16, multiset).unwrap();
+            assert_eq!(codec.total(), total);
+            let program = codec.program();
+            let stride = 13;
+            assert_eq!(program.len(), stride * graph.generator_count());
+            assert_eq!(
+                (program[0], program[stride], program[stride * 2]),
+                (5, 4, 0)
+            );
+            let composed_child = graph
+                .successor(&graph.successor(&graph.start, 0).unwrap(), 1)
+                .unwrap();
+
+            let mut raw = BTreeSet::from([graph.start.clone()]);
+            let mut ranked = BTreeSet::from([codec.encode(&graph.start).unwrap()]);
+            let mut raw_visited = raw.clone();
+            let mut ranked_visited = ranked.clone();
+            let mut depth = 0;
+            loop {
+                let decoded: BTreeSet<_> =
+                    ranked.iter().map(|&id| codec.decode(id).unwrap()).collect();
+                assert_eq!(decoded, raw, "depth {depth}");
+                if raw.is_empty() {
+                    break;
+                }
+                if depth == 1 {
+                    assert!(!decoded.contains(&composed_child));
+                }
+                let mut next_raw = BTreeSet::new();
+                for state in &raw {
+                    for generator in 0..graph.generator_count() {
+                        let child = graph.successor(state, generator).unwrap();
+                        if raw_visited.insert(child.clone()) {
+                            next_raw.insert(child);
+                        }
+                    }
+                }
+                let mut next_ranked = BTreeSet::new();
+                for state in decoded {
+                    for action in program.chunks_exact(stride) {
+                        let mut child = [0; 6];
+                        for (column, &source) in action[1..7].iter().enumerate() {
+                            child[codec.coordinates[column]] =
+                                state[codec.coordinates[source as usize]];
+                        }
+                        let id = codec.encode(&child).unwrap();
+                        if ranked_visited.insert(id) {
+                            next_ranked.insert(id);
+                        }
+                    }
+                }
+                raw = next_raw;
+                ranked = next_ranked;
+                depth += 1;
+            }
+            assert_eq!(raw_visited.len() as u64, total);
+        }
     }
 
     #[test]
