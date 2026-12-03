@@ -522,49 +522,67 @@ class _BinaryMatrixCoordinates:
         return tuple(state)
 
 
-def binary_matrix_rank_domain(graph):
-    """Size of the affine orbit supported by the native binary rank codec."""
-    action = graph.action
-    width = graph.state_elements
-    if action["kind"] != "matrix" or not 1 <= width <= 64:
-        return None
+_BINARY_MATRIX_NATIVE_SCAN_WORK = 1 << 18
+
+
+def _binary_matrix_affine_shifts(action, start, scan_work, check=None):
+    """Return the labeled seed deltas and rank of their certified affine span."""
     rows, columns = action["rows"], action["cols"]
-    if (width * rows * graph.generator_count > 1 << 18
-            or any(value not in (0, 1) for value in graph.start)
-            or any(move["modulo"] != 2 for move in action["generators"])):
+    generators = action["generators"]
+    if (len(start) * rows * len(generators) > scan_work
+            or any(value not in (0, 1) for value in start)
+            or any(move["modulo"] != 2 for move in generators)):
         return None
-    origin = sum(value << i for i, value in enumerate(graph.start))
-    row_mask = (1 << columns) - 1
-    matrices = tuple(
-        tuple(sum((matrix[row * rows + col] & 1) << col for col in range(rows))
-              for row in range(rows))
-        for matrix in (move["matrix"] for move in action["generators"])
-    )
 
-    def apply(matrix, state):
-        result = 0
-        for row, sources in enumerate(matrix):
-            value = 0
-            while sources:
-                bit = sources & -sources
-                value ^= (state >> ((bit.bit_length() - 1) * columns)) & row_mask
-                sources ^= bit
-            result |= value << (row * columns)
-        return result
-
+    origin = sum(value << i for i, value in enumerate(start))
+    input_rows = tuple(1 << (row * columns) for row in range(rows))
+    constraints = set()
+    shifts = []
     pivots = {}
-    for matrix in matrices:
-        delta = apply(matrix, origin) ^ origin
+    for move in generators:
+        if check is not None:
+            check()
+        matrix = move["matrix"]
+        delta = 0
+        for row in range(rows):
+            # Parity survives wrap-i64 arithmetic. Each form is one output
+            # bit of (A - I) on the flattened matrix, with columns independent.
+            coefficients = matrix[row * rows:(row + 1) * rows]
+            difference = input_rows[row] ^ sum(
+                source for source, coefficient in zip(input_rows, coefficients) if coefficient & 1
+            )
+            if difference:
+                for col in range(columns):
+                    form = difference << col
+                    constraints.add(form)
+                    delta |= ((form & origin).bit_count() & 1) << (row * columns + col)
+        shifts.append(delta)
         while delta:
             pivot = delta.bit_length() - 1
             if pivot not in pivots:
                 pivots[pivot] = delta
                 break
             delta ^= pivots[pivot]
-    if len(pivots) >= 64 or any(apply(matrix, direction) != direction
-                                for matrix in matrices for direction in pivots.values()):
+
+    # Annihilating a basis means every action fixes every span direction.
+    # Therefore at origin + v its effect is exactly xor with its seed delta.
+    for direction in pivots.values():
+        if check is not None:
+            check()
+        if any((form & direction).bit_count() & 1 for form in constraints):
+            return None
+    return tuple(shifts), len(pivots)
+
+
+def binary_matrix_rank_domain(graph):
+    """Size of the affine orbit supported by the native binary rank codec."""
+    action = graph.action
+    if action["kind"] != "matrix" or not 1 <= graph.state_elements <= 64:
         return None
-    return 1 << len(pivots)
+    certificate = _binary_matrix_affine_shifts(action, graph.start, _BINARY_MATRIX_NATIVE_SCAN_WORK)
+    if certificate is None or certificate[1] >= 64:
+        return None
+    return 1 << certificate[1]
 
 
 @dataclass(frozen=True)
@@ -593,26 +611,26 @@ class XorOrbit:
 
     @classmethod
     def compile_binary_matrix(cls, graph, *, check=None):
-        from .workload_geometry import _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, _matrix_translation_phases
+        from .workload_geometry import _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK
 
         width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
         action = graph.action
-        if action["kind"] != "matrix" or action["generators"][0]["modulo"] != 2:
+        if action["kind"] != "matrix" or width > _INDEPENDENT_MAX_WIDTH:
             return None
         start = tuple(graph.start)
-        phases = _matrix_translation_phases(start, action, check)
-        if phases is None:
+        scan_work = _BINARY_MATRIX_NATIVE_SCAN_WORK if width <= 64 else _INDEPENDENT_SCAN_WORK
+        certificate = _binary_matrix_affine_shifts(action, start, scan_work, check)
+        if certificate is None:
             return None
-        # The translation proof guarantees fixed coordinates and a simultaneous
-        # mod-2 increment on each of the remaining, binary coordinates.
-        cycles, vectors = phases
-        positions = tuple(positions[0] for positions, _ in cycles)
-        active = set(positions)
-        fixed = tuple((index, value) for index, value in enumerate(start) if index not in active)
+        shifts, _ = certificate
+        active = 0
+        for shift in shifts:
+            active |= shift
+        positions = tuple(index for index in range(width) if active >> index & 1)
+        fixed = tuple((index, value) for index, value in enumerate(start) if not (active >> index & 1))
         coordinates = _BinaryMatrixCoordinates(start, positions, fixed)
-        masks = tuple(sum(shift << bit for bit, shift in enumerate(vector)) for vector in vectors)
+        masks = tuple(sum(((shift >> index) & 1) << bit for bit, index in enumerate(positions))
+                      for shift in shifts)
         return cls._compile_masks(coordinates, coordinates.encode(start), masks, check=check)
 
     @classmethod

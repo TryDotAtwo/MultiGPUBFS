@@ -1210,22 +1210,46 @@ def test_session_certifies_dependent_modular_product_layers_and_words(tmp_path, 
     assert workload_geometry.MatrixTranslationProductLayers.compile(graph) is None
 
 
-def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monkeypatch):
+@pytest.mark.parametrize("columns", [1, 17])
+def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monkeypatch, columns):
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.permutation_coordinates import XorOrbit, binary_matrix_rank_domain
 
     monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
     for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
         monkeypatch.delenv(setting, raising=False)
 
-    def translate(mask):
+    def translate(mask, shear=0):
         # The last coordinate is a constant anchor. The three independent
         # shifts each toggle the parity coordinate and one ordinary bit.
-        return [int(row == col or (col == 4 and bool(mask & (1 << row))))
-                for row in range(5) for col in range(5)], 2
+        matrix = [int(row == col or (col == 4 and bool(mask & (1 << row))))
+                  for row in range(5) for col in range(5)]
+        for col in range(4):
+            matrix[col] ^= (shear >> col) & 1
+        return matrix, 2
 
-    graph = GraphDefinition.matrix(5, 1, [translate(mask) for mask in (0, 9, 10, 12, 15, 9)], [1, 0, 1, 0, 1])
-    targets = [[0, 1, 1, 1, 1], [0, 1, 1, 0, 1], [0, 1, 1, 0, 0]]
+    def layout(rows):
+        return [value for value in rows for _ in range(columns)]
+
+    start = layout([1, 0, 1, 0, 1])
+    # Adding four coordinates to row 0 changes the ambient action. Their
+    # parity is zero on this orbit, so labels 1 and 5 still agree there.
+    generators = [translate(mask, shear=15 if label == 1 else 0)
+                  for label, mask in enumerate((0, 9, 10, 12, 15, 9))]
+    graph = GraphDefinition.matrix(5, columns, generators, start)
+    assert XorOrbit.compile_binary_matrix(graph).domain == 8
+    assert binary_matrix_rank_domain(graph) == (8 if columns == 1 else None)
+
+    # Seed deltas alone cannot certify the proof. Reading only row 1 adds
+    # zero at the seed and changes an already reachable direction.
+    bad = GraphDefinition.matrix(5, columns, [*generators, translate(0, shear=2)], start)
+    reached = graph.successor(start, 2)
+    assert bad.successor(start, 6) == start and bad.successor(reached, 6) != reached
+    assert XorOrbit.compile_binary_matrix(bad) is None
+    assert binary_matrix_rank_domain(bad) is None
+
+    targets = [layout(rows) for rows in ([0, 1, 1, 1, 1], [0, 1, 1, 0, 1], [0, 1, 1, 0, 0])]
     exact = graph.exact_layers(8)
     expected = _oracle(graph, targets, 3)
     with open_session(gpus=2, output_root=tmp_path) as session:
@@ -1240,7 +1264,7 @@ def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monk
     assert nearest.status == window.status == "COMPLETE"
     assert nearest.report["d_min"] == window.report["d_min"] == 2
     assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
-    assert _records(window) == expected and (1, (2, 0, 5)) in expected
+    assert _records(window) == expected and {(1, (2, 0, 1)), (1, (2, 0, 5))} <= expected.keys()
     assert window.report["completed_through_length"] == 3
 
 
