@@ -34,7 +34,7 @@ from .memory_admission import (
     compact_carousel_control,
 )
 from .preset_policy import maxmemory_slowdown_limit
-from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
+from .process_control import NativeGraphAdmissionError, PilotWallDeadline, ProfileBudgetExpired, profile_budget
 
 
 _CPU_EDGE_LIMIT = 12_000
@@ -2079,10 +2079,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             ("NATIVE_EXECUTION_TIMEOUT:", "NATIVE_STARTUP_QUERY_TIMEOUT:")):
                         raise
                     attempt.update(reason="PILOT_DEADLINE", wall_seconds=monotonic() - now)
+                    if isinstance(error, PilotWallDeadline) and error.diagnostics is not None:
+                        attempt["pilot_deadline_diagnostics"] = error.diagnostics
                     continue
 
             for stage in ("pilot_admission_wall_seconds", "launch_wall_seconds", "pilot_launch_mode",
-                          "pilot_communicator_reused_by_rank"):
+                          "pilot_communicator_reused_by_rank", "pilot_soft_deadline_ms_by_rank",
+                          "pilot_native_setup_seconds"):
                 if stage in report:
                     attempt[stage] = report[stage]
             sizes = tuple(report.get("layer_sizes", ()))

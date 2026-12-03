@@ -10,6 +10,12 @@ class ProfileBudgetExpired(RuntimeError):
  pass
 
 
+class PilotWallDeadline(RuntimeError):
+ def __init__(self):
+  super().__init__("AUTOTUNE_PILOT_WALL_DEADLINE")
+  self.diagnostics=None
+
+
 @contextmanager
 def profile_budget(deadline):
  token=_profile_deadline.set(deadline)

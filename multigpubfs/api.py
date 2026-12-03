@@ -726,7 +726,8 @@ class BfsSession:
                     self._execution_profiles.pop(execution_cache_key, None)
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
-                       probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None):
+                       probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None,
+                       soft_profile_deadline=False):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -743,6 +744,8 @@ class BfsSession:
                                                   "_profile_isolated": resident_pilot is None}
                 if resident_pilot is not None:
                     kwargs["_resident_owner_pilot"] = resident_pilot
+                if soft_profile_deadline:
+                    kwargs["_profile_soft_deadline"] = True
                 if prepare_execution:
                     kwargs["_prepare_execution_env"] = True
                 if save_all_states and not prepare_execution:
@@ -1046,10 +1049,16 @@ class BfsSession:
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
                                         resident, arm_inventory = resident_setup(key, end)
+                                        soft_profile_deadline = (
+                                            key == "current" and preset == "balanced" and resident is None
+                                            and memory.backend == "segmented24" and not save_all_states
+                                            and capabilities.get("graph_profile_soft_deadline_v1") is True
+                                        )
                                         try:
                                             actual = launch(memory, capabilities, target=target, phase_end=end,
                                                             probe_depth=depth, probe_inventory=arm_inventory,
-                                                            preset_override=arm.preset, resident_pilot=resident)
+                                                            preset_override=arm.preset, resident_pilot=resident,
+                                                            soft_profile_deadline=soft_profile_deadline)
                                         except NativeGraphAdmissionError as error:
                                             if resident is not None:
                                                 if self._pool.poisoned:

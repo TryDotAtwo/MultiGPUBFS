@@ -1,7 +1,7 @@
 """Single-host native launch. CPU control never generates or deduplicates states."""
 import hashlib,json,os,secrets,shutil,socket,subprocess,tempfile,time,signal
 from pathlib import Path
-from .process_control import check_graph_admission, query as native_query, run as native_run
+from .process_control import PilotWallDeadline, check_graph_admission, query as native_query, run as native_run
 from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
@@ -32,6 +32,9 @@ _RANK_MEMORY_REFUSALS = frozenset((
 _COLD_HISTORY_ENV = ('MGBFS_SEGMENT_HISTORY_DIRECTORY', 'MGBFS_SEGMENT_HISTORY_RAM_BYTES',
                      'MGBFS_SEGMENT_HISTORY_DISK_BYTES')
 _COLD_HISTORY_RANK_BUDGET = '_MGBFS_EXACT_HISTORY_RANK_BUDGET_CAPABLE'
+_PROFILE_SOFT_DEADLINE_ENV = 'MGBFS_PROFILE_SOFT_DEADLINE_MS'
+_PROFILE_RECEIPT_SLACK_SECONDS = .75
+_PROFILE_MIN_TRIAL_SECONDS = .25
 
 def _pin_segmented_owner_weights(admission, weights):
  if (not 2<=len(weights)<=128 or len(weights)!=len(admission['rank_plans'])
@@ -223,6 +226,25 @@ def _job_phase(job,output,rank):
  if not isinstance(value.get('entered'),dict) or not isinstance(value.get('phase'),str):return None
  return value
 
+def _pilot_rank_phases(jobs,output,devices,spawned_unix):
+ """Diagnostic only: a child phase file cannot establish a group checkpoint."""
+ rows=[]
+ for rank,(job,device,spawned) in enumerate(zip(jobs,devices,spawned_unix)):
+  row={'rank':rank,'phase':None}
+  rows.append(row)
+  try:phase=_job_phase(job,output,rank)
+  except OSError:continue
+  if phase is None or phase.get('rank')!=rank or phase.get('device')!=device:continue
+  row['phase']=phase['phase'][:80]
+  depth=phase.get('last_completed_layer')
+  if type(depth) is int and 0<=depth<1<<64:row['last_reported_completed_depth']=depth
+  observed=time.time()
+  for event,field in (('bfs','bfs_ready_seconds'),('retiring','retiring_seconds')):
+   stamp=phase['entered'].get(event)
+   if type(stamp) in (int,float) and spawned<=stamp<=observed:row[field]=stamp-spawned
+ return rows
+
+
 def _phase_failures(phases):
  failures=[]
  for rank,phase in enumerate(phases):
@@ -294,7 +316,7 @@ def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0):
 
 from .work_limits import normalize, wire, remaining as remaining_work, phase_expired
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -889,9 +911,16 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   launch_config=_with_packet_job_token(admission,native_env)
   if owner_layout_selection is not None and owner_layout_selection.get('plan_sha256'):
    launch_config['owner_layout_selection']=owner_layout_selection
+  soft_profile=(_profile_soft_deadline and _profile_isolated and _profile_deadline is not None
+                and _profile_layers is not None and memory_backend=='segmented24'
+                and memory_preset=='balanced' and _path_targets is None and not save_all_states
+                and capabilities.get('graph_profile_soft_deadline_v1') is True)
+  def pilot_timeout_error():
+   return PilotWallDeadline() if soft_profile else RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
+  spawned_unix=[];soft_ms_by_rank=[]
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   try:
-   if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
+   if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise pilot_timeout_error()
    from .generic_session import launch_group_selection
    if _resident_owner_pilot is not None:selection=_resident_owner_pilot.selection
    elif not _profile_isolated:selection=launch_group_selection(str(native),devices,native_env)
@@ -901,6 +930,17 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     from .generic_session import launch as launch_rank
     argv=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))]
     if _profile_isolated:
+     if soft_profile:
+      remaining=_profile_deadline-time.monotonic()
+      if remaining<=0:raise PilotWallDeadline()
+      env.pop(_PROFILE_SOFT_DEADLINE_ENV,None)
+      soft_ms=None
+      if remaining>=_PROFILE_RECEIPT_SLACK_SECONDS+_PROFILE_MIN_TRIAL_SECONDS:
+       # The native timer is local to graph-rank entry. Leave time for all
+       # ranks to agree on the stop, publish the checkpoint, and exit.
+       soft_ms=int((remaining-_PROFILE_RECEIPT_SLACK_SECONDS)*1000)
+       env[_PROFILE_SOFT_DEADLINE_ENV]=str(soft_ms)
+      soft_ms_by_rank.append(soft_ms);spawned_unix.append(time.time())
      jobs.append(subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT))
     else:
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
@@ -909,7 +949,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     failed=[(rank,p.returncode) for rank,p in enumerate(jobs) if p.poll() not in (None,0)]
     if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
     now=time.monotonic()
-    if _profile_deadline is not None and now>=_profile_deadline:raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
+    if _profile_deadline is not None and now>=_profile_deadline:raise pilot_timeout_error()
     if (_resident_owner_pilot is not None and not cancel_requested
         and now>=_resident_owner_pilot.cancel_at):
      for job in jobs:
@@ -931,9 +971,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
    failed=_phase_failures([_job_phase(p,output,rank) for rank,p in enumerate(jobs)])
    if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
+   if soft_profile and time.monotonic()>=_profile_deadline:raise PilotWallDeadline()
 
   except BaseException as error:
    failure=error
+   if soft_profile and isinstance(error,PilotWallDeadline):
+    error.diagnostics=dict(admission_wall_seconds=admission_seconds,launch_wall_seconds=time.monotonic()-started,
+                           soft_deadline_ms_by_rank=soft_ms_by_rank,
+                           rank_phases=_pilot_rank_phases(jobs,output,devices,spawned_unix))
    from .failure_evidence import preserve_native_failure
    preserve_native_failure(jobs,output,error,when='before_cleanup')
    if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
@@ -1017,6 +1062,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                  scope='single host general exact retained-history path; bounded profile evidence in autotune receipt when enabled; larger hardware not verified')
    if _profile_isolated:
     report.update(pilot_admission_wall_seconds=admission_seconds,pilot_launch_mode='isolated')
+   if soft_profile:
+    report.update(pilot_soft_deadline_ms_by_rank=soft_ms_by_rank,pilot_native_setup_seconds=report['setup_seconds'])
    if _resident_owner_pilot is not None:
     hits=[(job.response or {}).get('cache',{}).get('comm_hits') for job in jobs]
     expected=_resident_owner_pilot.communicator_warm
