@@ -701,16 +701,25 @@ def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
     if exchange not in ("0", "1", "auto"):
         return False
     slice_bytes = ((domain // world + 63) // 64) * 8
-    if graph.action["kind"] == "matrix":
-        # The certified matrix program uses its own pivot coordinates.
-        # Bound any sparse exchange by a full gather; native admission
-        # checks the actual exchange and workspace before a layer uses it.
-        return slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES
-    orbit = _native_xor_orbit(graph, capabilities)
-    if orbit is None:
-        return False
+    sparse = exchange != "0" and capabilities.get("bitmap_dense_xor_sparse_pull_v1") is True
     slices = world
-    if exchange != "0" and capabilities.get("bitmap_dense_xor_sparse_pull_v1") is True:
+    if graph.action["kind"] == "matrix":
+        if slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES:
+            return True
+        if not sparse:
+            return False
+        from .permutation_coordinates import binary_matrix_rank_moves
+
+        moves = binary_matrix_rank_moves(graph, domain)
+        if moves is None:
+            return False
+        deltas = {move & (world - 1) for move in moves} - {0}
+    else:
+        orbit = _native_xor_orbit(graph, capabilities)
+        if orbit is None:
+            return False
+        if not sparse:
+            return slice_bytes * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
         # With span storage native CUDA uses descending pivot-row coordinates.
         # The CPU distance codec can use original basis generators instead.
         compressed = domain < orbit.coordinates.domain
@@ -728,8 +737,8 @@ def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
                 code = remainder
             if delta := code & (world - 1):
                 deltas.add(delta)
-        if exchange == "1" or len(deltas) <= world // 2:
-            slices = len(deltas)
+    if exchange == "1" or len(deltas) <= world // 2:
+        slices = len(deltas)
     return slice_bytes * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
 
 

@@ -1024,6 +1024,65 @@ def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
     assert "ranked_dense_xor_pull" not in arms(sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "0"})
 
 
+def test_binary_matrix_sparse_pull_uses_native_pivot_peers_for_workspace():
+    from multigpubfs.permutation_coordinates import XorOrbit
+    from multigpubfs.workload_geometry import CyclicTranslationLayers, XorRelationLayers
+
+    dimensions, world = 29, 8
+    width = dimensions + 1
+    identity = [int(row == column) for row in range(width) for column in range(width)]
+    # The seven lower-axis relations share one support, but generate too
+    # many choices for the analytic engine. They stay local in native
+    # descending pivot coordinates, where the three highest axes own peers.
+    masks = [1 << axis for axis in range(dimensions)] + [3 | (1 << axis) for axis in range(2, 9)]
+
+    def graph_with(extra=()):
+        matrices = []
+        for mask in [*masks, *extra]:
+            matrix = identity.copy()
+            for row in range(dimensions):
+                matrix[row * width + dimensions] = -((mask >> row) & 1)
+            matrices.append((matrix, 2))
+        return GraphDefinition.matrix(width, 1, matrices, [0] * dimensions + [1])
+
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_binary_matrix_v1", "bitmap_dense_xor_pull_v1", "segmented_packet_transport_v1",
+    ), True)
+    sparse = dict(caps, bitmap_dense_xor_sparse_pull_v1=True)
+    graph = graph_with()
+    orbit = XorOrbit.compile_binary_matrix(graph)
+    assert not orbit.has_analytic_distance
+    assert XorRelationLayers.compile(orbit, lambda: None) is None
+    assert CyclicTranslationLayers.compile(graph) is None
+
+    def portfolio(definition, features, env):
+        inventory = [{"free_bytes": 1 << 30}] * world
+        dense, geometry = automatic_dense(definition, features, env, {}, lambda: inventory, compact_allowed=True)
+        assert geometry == (1 << dimensions, False)
+        baseline = TraversalMemory("segmented24", "atomic", "DEFAULT", {})
+        return compile_traversal_arms(
+            definition, "balanced", baseline, lambda _: baseline, features, env, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=False, world=world,
+            dense=dense, dense_geometry=geometry, dense_inventory=inventory,
+        )
+
+    # At eight ranks the all-gather takes 64 MiB while three peer
+    # planes take 24 MiB. The native transport limit is 32 MiB.
+    arms = portfolio(graph, sparse, {})
+    assert arms["ranked_dense_xor_pull"].rank_domain == 1 << dimensions
+    push = arms["ranked_dense_xor_push"].memory.compile_launch({})
+    assert arms["ranked_dense_xor_pull"].memory.compile_launch({}) == (
+        push[0], {**push[1], "MGBFS_DENSE_XOR_PULL": "auto"},
+    )
+    assert "ranked_dense_xor_pull" not in portfolio(graph, caps, {})
+    assert "ranked_dense_xor_pull" not in portfolio(graph, sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "0"})
+    five_peers = graph_with(((1 << 28) | (1 << 27), (1 << 27) | (1 << 26)))
+    assert "ranked_dense_xor_pull" not in portfolio(
+        five_peers, sparse, {"MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE": "1"},
+    )
+
+
 def test_wide_mixed_rank_offers_live_candidates_only_with_matching_abi():
     cycles = 15
     start = [1, 0, 0] * cycles + [0, 1]

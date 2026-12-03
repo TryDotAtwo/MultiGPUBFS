@@ -526,7 +526,7 @@ _BINARY_MATRIX_NATIVE_SCAN_WORK = 1 << 18
 
 
 def _binary_matrix_affine_shifts(action, start, scan_work, check=None):
-    """Return the labeled seed deltas and rank of their certified affine span."""
+    """Return the labeled seed deltas and descending pivot rows of their affine span."""
     rows, columns = action["rows"], action["cols"]
     generators = action["generators"]
     if (len(start) * rows * len(generators) > scan_work
@@ -571,18 +571,38 @@ def _binary_matrix_affine_shifts(action, start, scan_work, check=None):
             check()
         if any((form & direction).bit_count() & 1 for form in constraints):
             return None
-    return tuple(shifts), len(pivots)
+    return tuple(shifts), tuple(row for _, row in sorted(pivots.items(), reverse=True))
 
 
-def binary_matrix_rank_domain(graph):
-    """Size of the affine orbit supported by the native binary rank codec."""
+def _binary_matrix_native_certificate(graph):
     action = graph.action
     if action["kind"] != "matrix" or not 1 <= graph.state_elements <= 64:
         return None
     certificate = _binary_matrix_affine_shifts(action, graph.start, _BINARY_MATRIX_NATIVE_SCAN_WORK)
-    if certificate is None or certificate[1] >= 64:
+    if certificate is None or len(certificate[1]) >= 64:
         return None
-    return 1 << certificate[1]
+    return certificate
+
+
+def binary_matrix_rank_domain(graph):
+    """Size of the affine orbit supported by the native binary rank codec."""
+    certificate = _binary_matrix_native_certificate(graph)
+    return None if certificate is None else 1 << len(certificate[1])
+
+
+def binary_matrix_rank_moves(graph, domain):
+    """Generator deltas in native binary matrix rank coordinates."""
+    certificate = _binary_matrix_native_certificate(graph)
+    if certificate is None:
+        return None
+    shifts, basis = certificate
+    if 1 << len(basis) != domain:
+        return None
+    # BinaryMatrixRank encodes a coefficient of the highest pivot as bit
+    # zero. The low bits determine the peers of a cyclic power-of-two map.
+    elimination = tuple((1 << (row.bit_length() - 1), row, 1 << index)
+                        for index, row in enumerate(basis))
+    return tuple(XorOrbit._reduce(shift, elimination) for shift in shifts)
 
 
 @dataclass(frozen=True)
