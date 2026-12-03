@@ -1659,3 +1659,46 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
     parents = {rank for rank, _ in calls}
     assert len(parents) >= 32
     assert len(calls) == len(parents) * graph.generator_count <= 4096
+def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
+    from multigpubfs.memory_admission import automatic_dense, ranked_dense_arms
+    from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
+
+    def translation(mask):
+        matrix = [int(row == col) for row in range(4) for col in range(4)]
+        for row in range(3):
+            matrix[row * 4 + 3] = -((mask >> row) & 1)
+        return matrix
+
+    matrices = [translation(mask) for mask in (3, 6, 5, 3, 0)]
+    graph = GraphDefinition.matrix(4, 1, [(matrix, 2) for matrix in matrices], [1, 0, 0, 1])
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_binary_matrix_v1", "bitmap_dense_local_direct_rank_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1",
+    ), True)
+    assert binary_matrix_rank_domain(graph) == 4
+    for world, key in ((1, "ranked_dense_local_rank"), (2, "ranked_dense_product")):
+        diagnostics = {}
+        inventory = [{"free_bytes": 24}] * world
+        candidate, geometry = automatic_dense(
+            graph, caps, {}, {}, lambda: inventory, compact_allowed=world > 1, diagnostics=diagnostics,
+        )
+        assert geometry == (4, False)
+        assert diagnostics["plane_bytes_by_rank"] == [24] * world
+        assert candidate.workers.direct_rank == "1"
+        assert candidate.workers.local_direct_rank == ("1" if world == 1 else None)
+        arms = ranked_dense_arms(graph, candidate, 4, caps, {}, world=world,
+                                 compact_allowed=world > 1, save_all_states=False)
+        assert set(arms) == {key}
+        assert arms[key].domain == 4
+        assert automatic_dense(graph, caps, {}, {}, lambda: [{"free_bytes": 23}] * world,
+                               compact_allowed=world > 1) == (None, None)
+
+    # The last generator fixes the seed but rotates a reachable direction.
+    matrices[-1][5], matrices[-1][6] = 0, 1
+    matrices[-1][9], matrices[-1][10] = 1, 0
+    rotating = GraphDefinition.matrix(4, 1, [(matrix, 2) for matrix in matrices], [1, 0, 0, 1])
+    assert binary_matrix_rank_domain(rotating) is None
+    assert automatic_dense(rotating, caps, {}, {}, lambda: [{"free_bytes": 24}]) == (None, None)
+    assert automatic_dense(graph, dict(caps, bitmap_dense_binary_matrix_v1=False), {}, {},
+                           lambda: [{"free_bytes": 24}]) == (None, None)

@@ -116,6 +116,7 @@ template<class A> struct BitmapComponentAccessor {
 // Header: original rank of the root, original domain, basis size, and
 // descending GF(2) basis rows. The original codec metadata follows it.
 constexpr uint32_t bitmap_xor_span_flag = 0x40000000u;
+constexpr uint32_t bitmap_binary_matrix_flag = 0x20000000u;
 
 __device__ inline uint64_t bitmap_span_word(const uint32_t* words) {
  return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
@@ -154,15 +155,28 @@ __device__ bool bitmap_product_rank(const BitmapDeviceDomain& domain,const A& a,
 
 template<class A>
 __device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out) {
- if (!(domain.distinct & bitmap_xor_span_flag))
+ const bool matrix = domain.distinct == bitmap_binary_matrix_flag;
+ if (!matrix && !(domain.distinct & bitmap_xor_span_flag))
   return bitmap_product_rank(domain, a, row, out);
- if (!domain.counts || !out || domain.counts[4] >= 64) return false;
- uint64_t rank;
- if (!bitmap_product_rank(bitmap_span_product(domain), a, row, &rank)) return false;
+ if (!domain.counts || !out) return false;
+ const uint32_t offset = matrix ? 2 : 4;
+ const uint32_t dimensions = domain.counts[offset];
+ if (dimensions >= 64) return false;
+ uint64_t rank = 0;
+ if (matrix) {
+  if (!domain.elements || domain.elements > 64) return false;
+  for (uint32_t element = 0; element < domain.elements; ++element) {
+   const int64_t value = a.value(row, element);
+   if (value != 0 && value != 1) return false;
+   rank |= uint64_t(value) << element;
+  }
+ } else if (!bitmap_product_rank(bitmap_span_product(domain), a, row, &rank)) {
+  return false;
+ }
  uint64_t delta = rank ^ bitmap_span_word(domain.counts);
  uint64_t code = 0;
- for (uint32_t i = 0; i < domain.counts[4]; ++i) {
-  const uint64_t basis = bitmap_span_word(domain.counts + 5 + i * 2);
+ for (uint32_t i = 0; i < dimensions; ++i) {
+  const uint64_t basis = bitmap_span_word(domain.counts + offset + 1 + i * 2);
   if (!basis) return false;
   if (delta & (1ull << (63 - __clzll(basis)))) {
    delta ^= basis;

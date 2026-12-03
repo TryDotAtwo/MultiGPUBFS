@@ -2,6 +2,11 @@
 //! This is a host-side contract and oracle. It is not a GPU BFS backend.
 use std::collections::BTreeMap;
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod binary_matrix;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) use binary_matrix::BinaryMatrixRank;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultisetDomain {
     symbols: Vec<i64>,

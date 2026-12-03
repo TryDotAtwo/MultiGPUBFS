@@ -412,6 +412,16 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
 template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
+    if (domain.distinct == bitmap_binary_matrix_flag) {
+        if (!domain.counts || !domain.elements || domain.elements > 64 || domain.counts[2] >= 64)
+            return false;
+        uint64_t state = bitmap_span_word(domain.counts);
+        for (uint32_t i = 0; i < domain.counts[2]; ++i)
+            if (rank & (1ull << i)) state ^= bitmap_span_word(domain.counts + 3 + i * 2);
+        for (uint32_t i = 0; i < domain.elements; ++i)
+            output.write(i, (state >> i) & 1);
+        return true;
+    }
     if (domain.distinct & bitmap_xor_span_flag) {
         if (!domain.counts || domain.counts[4] >= 64) return false;
         uint64_t expanded = bitmap_span_word(domain.counts);
@@ -828,6 +838,7 @@ extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
 
 
 extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 
 namespace {
 

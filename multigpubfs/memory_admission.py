@@ -53,6 +53,7 @@ BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
 BITMAP_MIXED_UNEVEN_PULL_ABI = "bitmap_dense_mixed_uneven_pull_v1"
 MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
+BITMAP_BINARY_MATRIX_ABI = "bitmap_dense_binary_matrix_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
 DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
 DENSE_LOCAL_COLOR_ABI = "bitmap_dense_local_ranked_colors_v1"
@@ -324,6 +325,43 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     if (capabilities.get("permutation_bitmap_v1") is not True
             or capabilities.get("bitmap_dense_frontier_v1") is not True):
         return reject("NATIVE_ABI_UNAVAILABLE")
+    if graph.action["kind"] == "matrix":
+        from .permutation_coordinates import binary_matrix_rank_domain
+
+        if (certified_only or capabilities.get(BITMAP_BINARY_MATRIX_ABI) is not True
+                or capabilities.get("permutation_bitmap_position_orbits_v1") is not True
+                or env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") not in ("auto", "1")
+                or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
+                or env.get("MGBFS_DENSE_XOR_SPAN") == "0"
+                or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+            return reject("BINARY_MATRIX_RANK_UNAVAILABLE")
+        domain = binary_matrix_rank_domain(graph)
+        if domain is None:
+            return reject("NO_BINARY_MATRIX_AFFINE_CERTIFICATE")
+        inventory = load_inventory()
+        if not inventory:
+            return reject("LIVE_INVENTORY_UNAVAILABLE")
+        budgets = _dense_rank_budgets(inventory)
+        local = len(budgets) == 1
+        if local:
+            if not _local_rank_options_compatible(capabilities, env, save_all_states):
+                return reject("BINARY_MATRIX_LOCAL_RANK_UNAVAILABLE")
+        elif (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True
+              or save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True):
+            return reject("BINARY_MATRIX_COMPACT_RANK_UNAVAILABLE")
+        planes = [3 * size for size in bitmap_bytes_by_rank(domain, len(budgets))]
+        if min(budgets) < max(planes):
+            return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
+                          minimum_plane_bytes=min(planes), available_bytes_by_rank=budgets)
+        reason = "CERTIFIED_BINARY_MATRIX_RANK"
+        if diagnostics is not None:
+            diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,
+                               plane_bytes_by_rank=planes, native_admission_required=True)
+        options = {"bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic"}
+        if not local:
+            options["transport"] = "compact"
+        workers = WorkerPlan(direct_rank="1", local_direct_rank="1" if local else None)
+        return TraversalMemory("permutation_bitmap", "atomic", reason, options, workers), (domain, False)
     if graph.action["kind"] != "permutation" or not 2 <= graph.state_elements <= 64:
         return reject("RANK_CODEC_UNAVAILABLE")
     position_orbits = capabilities.get("permutation_bitmap_position_orbits_v1") is True
@@ -894,6 +932,9 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
                       world=1, same_host=False, rank_nodes=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
+    if candidate.reason == "CERTIFIED_BINARY_MATRIX_RANK":
+        key = LOCAL_DIRECT_RANK_ARM if candidate.workers.local_direct_rank == "1" else "ranked_dense_product"
+        return {key: RankedDenseArm(candidate, domain)}
     if candidate.workers.dense_weighted_interval == "1":
         if compact_allowed and not save_all_states:
             return {DENSE_WEIGHTED_INTERVAL_ARM: RankedDenseArm(candidate, domain)}

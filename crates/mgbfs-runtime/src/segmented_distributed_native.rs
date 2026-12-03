@@ -4,7 +4,7 @@ use crate::{
     generic_distributed_native::DistributedAdvance,
     generic_memory::GenericMemoryPlan,
     generic_native::{Buffer, GenericNativeBfs, Stream},
-    permutation_bitmap::BitmapOwnerIntervals,
+    permutation_bitmap::{BinaryMatrixRank, BitmapOwnerIntervals},
     segmented_history::{
         fit_packed_bitmap_segment_layout, fit_segment_layout_compact,
         fit_sorted_segment_layout_with_row_metadata, BitmapPack4Dictionary,
@@ -2364,12 +2364,24 @@ impl SegmentedDistributedBfs {
             } else {
                 3
             };
+            let mut matrix_bitmap = None;
             if bitmap_mode {
                 if !matches!(
                     &g.action,
                     mgbfs_core::graph_definition::GraphAction::Permutation { .. }
                 ) {
-                    return Err("BITMAP_REQUIRES_PERMUTATION_ACTION".into());
+                    if dense_fns.is_none()
+                        || pack4.is_some()
+                        || !bitmap_orbit_abi
+                        || p.state_bytes != 8
+                        || !crate::segmented_strategy::bitmap_dense_binary_matrix_abi_ready()
+                        || std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() != Ok("1")
+                        || std::env::var("MGBFS_DENSE_XOR_SPAN").as_deref() == Ok("0")
+                    {
+                        return Err("BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI".into());
+                    }
+                    matrix_bitmap =
+                        Some(BinaryMatrixRank::compile(g).ok_or("BITMAP_MATRIX_AFFINE_PROOF")?);
                 }
                 if cuts.is_some() {
                     return Err("BITMAP_CUSTOM_OWNER_CUTS_UNSUPPORTED".into());
@@ -2804,8 +2816,22 @@ impl SegmentedDistributedBfs {
                 && !relative_order
                 && owner_suffix.is_none()
             {
-                if let mgbfs_core::graph_definition::GraphAction::Permutation {
-                    generators, ..
+                if let Some(matrix) = &matrix_bitmap {
+                    if weighted_requested || mixed_rank_interval {
+                        return Err("BITMAP_MATRIX_REQUIRES_CYCLIC_OWNERS".into());
+                    }
+                    if let Some(config) = packet_config.and_then(|config| {
+                        config.enable_product_ranks(matrix.size(), p.world, rank, false)
+                    }) {
+                        let moves = u32::try_from(matrix.program.len())
+                            .map_err(|_| "BITMAP_PRODUCT_RANK_MOVE_COUNT")?;
+                        rank_packet = Some(config);
+                        certified_xor_domain = Some(matrix.size());
+                        product_program = Some((matrix.program.clone(), moves));
+                    }
+                } else if let mgbfs_core::graph_definition::GraphAction::Permutation {
+                    generators,
+                    ..
                 } = &g.action
                 {
                     let domain =
@@ -3113,6 +3139,9 @@ impl SegmentedDistributedBfs {
             descriptor["xor_span_storage_domain"] =
                 serde_json::json!(xor_span_layout.as_ref().map(|(size, _)| size));
             descriptor["certified_xor_domain"] = serde_json::json!(certified_xor_domain);
+            if matrix_bitmap.is_some() {
+                descriptor["bitmap_coordinate_codec"] = "binary-matrix-affine-v1".into();
+            }
             // Cold history changes the next-bank retirement contract. Its
             // quota and lookup tile affect only the owner after exact exchange.
             descriptor["exact_cold_history"] = serde_json::json!(cold.is_some());
@@ -3157,6 +3186,7 @@ impl SegmentedDistributedBfs {
                 color_fns,
                 mixed_rank_interval,
                 weighted_owners,
+                matrix_bitmap,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -3189,6 +3219,7 @@ impl SegmentedDistributedBfs {
             color_fns,
             mixed_rank_interval,
             weighted_owners,
+            matrix_bitmap,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3335,7 +3366,7 @@ impl SegmentedDistributedBfs {
             crate::segmented_strategy::agree_owner_page_geometry(&strategy_codes)
                 .map_err(str::to_owned)?;
         let bitmap_plan: Result<_> = (|| {
-            let bitmap_domain = if bitmap_mode {
+            let bitmap_domain = if bitmap_mode && matrix_bitmap.is_none() {
                 let generators = if let mgbfs_core::graph_definition::GraphAction::Permutation {
                     generators,
                     ..
@@ -3356,16 +3387,20 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
-            let page_map = if let Some(domain) = &bitmap_domain {
-                Some(
-                    crate::permutation_bitmap::BitmapPageMap::new(
+            let bitmap_size = matrix_bitmap
+                .as_ref()
+                .map(BinaryMatrixRank::size)
+                .or_else(|| {
+                    bitmap_domain.as_ref().map(|domain| {
                         xor_span_layout
                             .as_ref()
-                            .map_or(domain.size(), |(size, _)| *size),
-                        p.world,
-                        owner_page,
-                    )
-                    .map_err(str::to_owned)?,
+                            .map_or(domain.size(), |(size, _)| *size)
+                    })
+                });
+            let page_map = if let Some(size) = bitmap_size {
+                Some(
+                    crate::permutation_bitmap::BitmapPageMap::new(size, p.world, owner_page)
+                        .map_err(str::to_owned)?,
                 )
             } else {
                 None
@@ -3486,7 +3521,9 @@ impl SegmentedDistributedBfs {
                 return Err("SEGMENTED_SPILL_SIZE".into());
             }
             let mut h = state_hash(&g.start, seed, bits);
-            if let Some(domain) = &bitmap_domain {
+            if matrix_bitmap.is_some() {
+                h = 0;
+            } else if let Some(domain) = &bitmap_domain {
                 h = if let Some(suffix) = owner_suffix {
                     interval_owner_id(&g.start, suffix, p.world, domain.size())?
                 } else {
@@ -3776,14 +3813,30 @@ impl SegmentedDistributedBfs {
                 .and_then(|v| v.checked_add(lane_fixed_bytes))
                 .and_then(|v| v.checked_add(min_owner_scratch as u64))
                 .ok_or("SEGMENTED_SPILL_SIZE")?;
-            let mut bitmap = if let Some(domain) = &bitmap_domain {
+            let mut bitmap = if let Some((domain_size, layout)) = matrix_bitmap
+                .as_ref()
+                .map(|matrix| {
+                    (
+                        matrix.size(),
+                        (
+                            vec![0],
+                            matrix.device_counts(),
+                            BinaryMatrixRank::DEVICE_CODEC,
+                        ),
+                    )
+                })
+                .or_else(|| {
+                    bitmap_domain
+                        .as_ref()
+                        .map(|domain| (domain.size(), domain.device_layout()))
+                }) {
                 let logical = owner_map
                     .iter()
                     .position(|&physical| physical == rank)
                     .ok_or("BITMAP_OWNER_MAP")? as u32;
                 let storage_domain = xor_span_layout
                     .as_ref()
-                    .map_or(domain.size(), |(size, _)| *size);
+                    .map_or(domain_size, |(size, _)| *size);
                 let (owner_len, bytes, owner_boundary, weighted_owners) = if let Some(intervals) =
                     &weighted_owners
                 {
@@ -3881,7 +3934,8 @@ impl SegmentedDistributedBfs {
                     && xor_span_layout.is_none()
                     && packet_config.is_some()
                     && pack4.is_none()
-                    && domain.size() <= 1u64 << 32
+                    && matrix_bitmap.is_none()
+                    && domain_size <= 1u64 << 32
                     && std::env::var("MGBFS_SEGMENT_BITMAP_XOR_ROUTE").as_deref() == Ok("1")
                 {
                     let mgbfs_core::graph_definition::GraphAction::Permutation {
@@ -3890,6 +3944,7 @@ impl SegmentedDistributedBfs {
                     else {
                         return Err("BITMAP_REQUIRES_PERMUTATION_ACTION".into());
                     };
+                    let domain = bitmap_domain.as_ref().ok_or("BITMAP_PERMUTATION_DOMAIN")?;
                     if let Some(masks) = domain.xor_generator_masks(generators) {
                         let symbol = unsafe {
                             libc::dlsym(
@@ -3914,7 +3969,7 @@ impl SegmentedDistributedBfs {
                 } else {
                     None
                 };
-                let (host_symbols, mut host_counts, mut distinct) = domain.device_layout();
+                let (host_symbols, mut host_counts, mut distinct) = layout;
                 if let Some((_, header)) = &xor_span_layout {
                     let mut combined = header.clone();
                     combined.append(&mut host_counts);
@@ -5222,6 +5277,13 @@ impl SegmentedDistributedBfs {
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
+        }
+        if self
+            .bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.domain.distinct == BinaryMatrixRank::DEVICE_CODEC)
+        {
+            out["bitmap_coordinate_codec"] = "binary-matrix-affine-v1".into();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self

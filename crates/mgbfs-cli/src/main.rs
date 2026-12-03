@@ -363,6 +363,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_mixed_sparse_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_sparse_pull_abi_ready())),
         ("bitmap_dense_xor_sparse_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_xor_sparse_pull_abi_ready())),
         ("bitmap_dense_xor_span_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_xor_span_abi_ready())),
+        ("bitmap_dense_binary_matrix_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_binary_matrix_abi_ready())),
         ("bitmap_dense_xor_constant_orbits_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_xor_span_abi_ready())),
         ("bitmap_dense_xor_i64_states_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_xor_span_abi_ready())),
         ("bitmap_dense_xor_wide_states_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_xor_span_abi_ready())),

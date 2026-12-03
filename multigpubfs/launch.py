@@ -5,7 +5,8 @@ from .process_control import PilotWallDeadline, check_graph_admission, query as 
 from .graph_definition import _normalize_graph
 from .host_memory import HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
- BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
+ BITMAP_BINARY_MATRIX_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
+ BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
  COLD_HISTORY_TMPFS_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
@@ -461,8 +462,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if memory_backend=='legacy' and segment_strategy!='atomic':raise ValueError('SEGMENT_STRATEGY_REQUIRES_SEGMENTED_BACKEND')
  if memory_preset=='maxmemory':memory_preset='max_capacity'
  if memory_preset not in ('balanced','max_capacity'):raise ValueError('INVALID_MEMORY_PRESET')
+ binary_matrix_dense=False
  if memory_backend=='permutation_bitmap':
-  if graph.action['kind']!='permutation':raise ValueError('BITMAP_REQUIRES_PERMUTATION_ACTION')
+  if graph.action['kind']=='matrix':
+   binary_matrix_dense=(frontier_format=='dense' and packed=='0'
+                        and strategy_source.get('MGBFS_DENSE_PRODUCT_RANK')=='1')
+   if not binary_matrix_dense:raise ValueError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
+  elif graph.action['kind']!='permutation':raise ValueError('BITMAP_REQUIRES_PERMUTATION_ACTION')
   if not 1<=len(graph.start)<=64:raise ValueError('BITMAP_UNSUPPORTED_DEGREE')
  if peer_transport not in ('auto','host','lsa'):raise ValueError('INVALID_PEER_TRANSPORT')
  if peer_transport=='lsa' and not backend.startswith('shard_ab_'):raise ValueError('LSA_REQUIRES_SPECIALIZED_BACKEND')
@@ -607,6 +613,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ADJACENT_RANK_NATIVE_ABI_MISSING')
   if frontier_format=='dense' and capabilities.get('bitmap_dense_frontier_v1') is not True:
    raise RuntimeError('DENSE_BITMAP_NATIVE_ABI_MISSING: rebuild the native executable and CUDA library')
+  if binary_matrix_dense and capabilities.get(BITMAP_BINARY_MATRIX_ABI) is not True:
+   raise RuntimeError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
   if packed=='1' and (capabilities.get('bitmap_pack4_experimental_v1') is not True or
       (graph.state_elements>16 and capabilities.get('bitmap_pack4_adaptive_v2') is not True)):
    raise RuntimeError('BITMAP_PACK4_NATIVE_ABI_MISSING: experimental executable and CUDA library must match')
@@ -719,6 +727,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  def finish(report, weighted_ends=None):
   _check_memory_backend_receipt(report,memory_backend)
   ranks=report.get('segment_memory_by_rank')
+  if binary_matrix_dense and (not isinstance(ranks,list) or not ranks or any(
+   not isinstance(rank,dict) or rank.get('bitmap_coordinate_codec')!='binary-matrix-affine-v1'
+   for rank in ranks
+  )):
+   raise RuntimeError('BITMAP_MATRIX_DENSE_RECEIPT_MISMATCH')
   if wide_sender_filter and (not isinstance(ranks,list) or not ranks or any(
    not isinstance(rank,dict) or not isinstance(rank.get('packet_transport'),dict)
    or rank['packet_transport'].get('wide_sender_filter_enabled') is not True

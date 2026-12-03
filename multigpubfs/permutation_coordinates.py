@@ -522,6 +522,51 @@ class _BinaryMatrixCoordinates:
         return tuple(state)
 
 
+def binary_matrix_rank_domain(graph):
+    """Size of the affine orbit supported by the native binary rank codec."""
+    action = graph.action
+    width = graph.state_elements
+    if action["kind"] != "matrix" or not 1 <= width <= 64:
+        return None
+    rows, columns = action["rows"], action["cols"]
+    if (width * rows * graph.generator_count > 1 << 18
+            or any(value not in (0, 1) for value in graph.start)
+            or any(move["modulo"] != 2 for move in action["generators"])):
+        return None
+    origin = sum(value << i for i, value in enumerate(graph.start))
+    row_mask = (1 << columns) - 1
+    matrices = tuple(
+        tuple(sum((matrix[row * rows + col] & 1) << col for col in range(rows))
+              for row in range(rows))
+        for matrix in (move["matrix"] for move in action["generators"])
+    )
+
+    def apply(matrix, state):
+        result = 0
+        for row, sources in enumerate(matrix):
+            value = 0
+            while sources:
+                bit = sources & -sources
+                value ^= (state >> ((bit.bit_length() - 1) * columns)) & row_mask
+                sources ^= bit
+            result |= value << (row * columns)
+        return result
+
+    pivots = {}
+    for matrix in matrices:
+        delta = apply(matrix, origin) ^ origin
+        while delta:
+            pivot = delta.bit_length() - 1
+            if pivot not in pivots:
+                pivots[pivot] = delta
+                break
+            delta ^= pivots[pivot]
+    if len(pivots) >= 64 or any(apply(matrix, direction) != direction
+                                for matrix in matrices for direction in pivots.values()):
+        return None
+    return 1 << len(pivots)
+
+
 @dataclass(frozen=True)
 class XorOrbit:
     """Exact coordinates of a reachable affine orbit with XOR actions."""
