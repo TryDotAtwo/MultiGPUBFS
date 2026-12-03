@@ -1248,7 +1248,14 @@ class BfsSession:
         from .cluster import current_cluster
 
         request = prepare(graph, max_seconds, options)
-        if current_cluster() is not None or os.environ.get("WORLD_SIZE", "1") != "1":
+        cluster = current_cluster()
+        if cluster is not None:
+            output = self._output(output)
+            report = cluster.traverse(self, graph, output, preset, max_seconds, orbit_request=request)
+            return self._topspin_result(
+                graph, output, preset, report, "EXPLICIT_TOPSPIN_FRONTIER", placement="external_ranks",
+            )
+        if os.environ.get("WORLD_SIZE", "1") != "1":
             raise ValueError("TOPSPIN_FRONTIER_REQUIRES_LOCAL_GPUS")
         output = self._output(output)
         native, env = self._native_runtime()
@@ -1262,9 +1269,11 @@ class BfsSession:
         return self._topspin_result(graph, output, preset, report, "EXPLICIT_TOPSPIN_FRONTIER")
 
     @staticmethod
-    def _topspin_result(graph, output, preset, report, reason):
+    def _topspin_result(graph, output, preset, report, reason, *, placement=None):
         policy = {"preset": preset, "memory_backend": report["backend"],
                   "selection_reason": reason}
+        if placement is not None:
+            policy["placement"] = placement
         if preset == "maxmemory":
             _record_capacity_policy(policy, report)
         return _traversal_result(graph, output, report, policy)

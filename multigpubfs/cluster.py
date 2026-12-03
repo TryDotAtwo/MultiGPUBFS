@@ -317,6 +317,7 @@ class Cluster:
             capabilities = {}
         rank, world = self.placement.rank, self.placement.world
         prefix = f"job/{self.sequence}/memory-policy/"
+        explicit_orbit = job.get("orbit_request")
         manual = dict(job.get("native_options") or {})
         transport = manual.pop("transport", None)
         packet_slots = manual.pop("packet_slots", None)
@@ -388,8 +389,11 @@ class Cluster:
             and graph.state_elements <= 64 and graph.action["kind"] == "permutation"
             and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True
         )
-        if (orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
-            orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
+        if (explicit_orbit is not None or orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
+            probe_deadline = time.monotonic() + 1.25
+            if selection_deadline is not None:
+                probe_deadline = min(selection_deadline, probe_deadline)
+            orbit_identity = _orbit_rank_devices(self._local_device(), env, probe_deadline)
         owner_node = None
         owner_placement = (
             world > 1 and automatic_execution and graph.action["kind"] == "permutation"
@@ -493,7 +497,7 @@ class Cluster:
                 budgets = tmpfs_history_budgets(observations, external=True)
                 if budgets:
                     agreement["tmpfs_history_budgets"] = [asdict(budget) for budget in budgets]
-            if orbit is not None or rotations:
+            if explicit_orbit is not None or orbit is not None or rotations:
                 if save_all_states:
                     agreement["orbit_excluded"] = "UNSUPPORTED_ARCHIVE"
                 else:
@@ -534,7 +538,7 @@ class Cluster:
         autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
-        if preset == "maxmemory" and not network:
+        if preset == "maxmemory" and not network and explicit_orbit is None:
             raise RuntimeError("CLUSTER_MAXMEMORY_REQUIRES_SEGMENTED_NETWORK_RUNTIME: rebuild or update the native runtime")
 
         inventory = None
@@ -564,6 +568,28 @@ class Cluster:
                 self.store.put(label, records, **wait)
             inventory = self.store.get(label, **wait)
             return inventory
+
+        if explicit_orbit is not None:
+            from ._topspin import admit_frontier
+
+            orbit_devices = tuple(preflight.get("orbit_devices", ()))
+            if not orbit_devices:
+                return {"orbit_refusal": preflight["orbit_excluded"]}
+
+            admit = None
+            if explicit_orbit.get("orbit_kind") == "dihedral":
+                orbit_inventory = load_inventory()
+
+                def admit():
+                    return admit_frontier(
+                        graph, native, env, orbit_devices, explicit_orbit, orbit_inventory,
+                        v2_available=capabilities.get("dihedral_frontier_v2") is True, memory_preset=preset,
+                        dihedral_modes=capabilities["dihedral_frontier_arena_modes"],
+                    )
+
+            return self._dispatch_same_host_orbit(
+                graph, output, native, env, orbit_devices, explicit_orbit, prefix, admit=admit,
+            )
 
         recipe = expected = profile_deadline = None
         discovery = preflight.get("profile_discovery")
@@ -1084,9 +1110,16 @@ class Cluster:
             if release.wait(30):
                 raise RuntimeError("CLUSTER_RESIDENT_MEMORY_HANDOFF_FAILED")
 
-    def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution):
+    def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution=None, *,
+                                  admit=None):
         from ._topspin import FrontierUnavailable, traverse
         from .execution_selection import confirms_execution
+
+        def refused(reason):
+            if execution is None:
+                return {"orbit_refusal": reason}
+            execution["admission"] = reason
+            return None
 
         rank, world = self.placement.rank, self.placement.world
         self._release_traversal_memory()
@@ -1095,20 +1128,23 @@ class Cluster:
         if rank != 0:
             state = self.store.await_value(label, stop_key="error")
             if not state["complete"]:
-                execution["admission"] = state["reason"]
-                return None
+                return refused(state["reason"])
             return {}
         for peer in range(world):
             self.store.get(prefix + f"orbit-ready/{peer}")
         try:
+            if admit is not None:
+                orbit = admit()
             report = traverse(graph, output, native, env, devices, orbit)
         except FrontierUnavailable as error:
             self.store.put(label, {"complete": False, "reason": str(error)})
-            execution["admission"] = str(error)
-            return None
-        execution["production_prefix_confirmed"] = confirms_execution(execution, report)
-        report.update(execution_selection=execution, cluster_memory_backend=report["backend"],
-                      cluster_memory_selection_reason="EXACT_SAME_HOST_EXECUTION_SELECTION")
+            return refused(str(error))
+        report["cluster_memory_backend"] = report["backend"]
+        if execution is not None:
+            execution["production_prefix_confirmed"] = confirms_execution(execution, report)
+            report.update(execution_selection=execution, cluster_memory_selection_reason="EXACT_SAME_HOST_EXECUTION_SELECTION")
+        else:
+            report["cluster_memory_selection_reason"] = "EXPLICIT_TOPSPIN_FRONTIER"
         self.store.put(label, {"complete": True})
         return report
 
@@ -1266,20 +1302,28 @@ class Cluster:
         if session._gpus not in (None, self.placement.world):
             raise ValueError(f"CLUSTER_GPU_COUNT_MISMATCH: allocated {self.placement.world}")
 
-    def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False):
+    def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
+                 orbit_request=None):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
-               "tune": "off" if native_options else session._tune, "max_seconds": max_seconds,
+               "tune": "off" if native_options or orbit_request is not None else session._tune, "max_seconds": max_seconds,
                "preset": preset, "native_options": native_options}
+        if orbit_request is not None:
+            job["orbit_request"] = orbit_request
         if save_all_states:
             job["state_archive_id"] = secrets.token_hex(16)
-        if not native_options:
+        if not native_options and orbit_request is None:
             from .profile_selection import registry_source
 
             registry = registry_source(session._profile_registry, session._profile_registry_sha256, os.environ)
             if registry is not None:
                 job["profile_registry"] = registry
-        return self._dispatch(job, output)
+        report = self._dispatch(job, output)
+        if orbit_request is not None and "orbit_refusal" in report:
+            from ._topspin import FrontierUnavailable
+
+            raise FrontierUnavailable(report["orbit_refusal"])
+        return report
 
     def solve(self, session, graph, output, options):
         from .api import _require_compact_path_capabilities, _validate_compact_path_request

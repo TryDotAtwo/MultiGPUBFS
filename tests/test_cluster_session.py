@@ -50,24 +50,35 @@ def test_dihedral_same_host_requires_unique_gpu_assignment_visible_to_coordinato
     )
 
 
-def test_same_host_orbit_runs_once_when_generic_plan_does_not_fit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_same_host_orbit_runs_once_when_generic_plan_does_not_fit(tmp_path, monkeypatch, explicit):
     from multigpubfs import _topspin, cluster, distributed_launch, launch, memory_admission, native_distribution
     from multigpubfs.process_control import NativeGraphAdmissionError
 
     visits = []
+    separate_nodes = explicit
     memory = memory_admission.TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
 
     def identity(device, *_):
-        return {"boot": "local-kernel", "pci": f"gpu{device}", "visible": {0: "gpu0", 1: "gpu1"}}
+        boot = "remote-kernel" if separate_nodes and device == 1 else "local-kernel"
+        return {"boot": boot, "pci": f"gpu{device}", "visible": {0: "gpu0", 1: "gpu1"}}
 
     def runtime(graph, output, native, env, devices, request):
         visits.append(devices)
+        if explicit:
+            assert (request["mode"], request["ring_capacity"], request["max_seconds"]) == ("ring", 2048, 1)
+            assert request["rank_layout"] == "even_permutations" and request["rank_domain"] == 181440
+            output.mkdir()
+            (output / "states.json").write_text('{"current": [], "previous_small": []}', encoding="utf-8")
+            return {"status": "INCOMPLETE", "reason": "TIME_LIMIT", "layer_sizes": [1, 3],
+                    "backend": "topspin_ring_frontier"}
         return {"status": "COMPLETE", "layer_sizes": [1, 1], "backend": "dihedral_dense_frontier"}
 
     def graph_plan(*_args, **_kwargs):
         raise NativeGraphAdmissionError("insufficient VRAM", "GENERIC_DISTRIBUTED_NO_CAPACITY")
 
     def run_graph(_graph, output, **settings):
+        assert not explicit
         assert output is None and settings.get("_prepare_external_env")
         return {}
 
@@ -77,7 +88,8 @@ def test_same_host_orbit_runs_once_when_generic_plan_does_not_fit(tmp_path, monk
     monkeypatch.setattr(_topspin, "admit_frontier", lambda _g, _n, _e, _d, request, *_a, **_k: request)
     monkeypatch.setattr(_topspin, "traverse", runtime)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
-    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"segmented_network_agreement_v1": True})
+    monkeypatch.setattr(launch, "_require_memory_backend",
+                        lambda *_: {"segmented_network_agreement_v1": not explicit})
     monkeypatch.setattr(launch, "run_graph", run_graph)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
@@ -95,13 +107,37 @@ def test_same_host_orbit_runs_once_when_generic_plan_does_not_fit(tmp_path, monk
     worker = Thread(target=peers[1].serve, daemon=True)
     worker.start()
     try:
-        graph = GraphDefinition.permutation([[1, 0]], [0, 1])
-        report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "bfs", "balanced", 1)
+        if explicit:
+            base = list(range(9))
+            graph = GraphDefinition.permutation([base[:4][::-1] + base[4:], base[-1:] + base[:-1],
+                                                 base[1:] + base[:1]], base)
+            token = cluster._active.set(peers[0])
+            try:
+                with open_session(gpus=2, tune="off") as session:
+                    options = {"topspin_frontier": "ring", "topspin_ring_capacity": 2048}
+                    with pytest.raises(_topspin.FrontierUnavailable, match="ORBIT_MULTI_NODE_TRANSPORT_UNAVAILABLE"):
+                        session.traverse(graph, output=tmp_path / "bfs", preset="maxmemory", max_seconds=1,
+                                         native_options=options)
+                    assert visits == []
+                    separate_nodes = False
+                    result = session.traverse(graph, output=tmp_path / "bfs", preset="maxmemory", max_seconds=1,
+                                              native_options=options)
+                assert result.layer_sizes == [1, 3] and not result.bfs_completed
+                report = result.report
+            finally:
+                cluster._active.reset(token)
+            assert report["cluster_memory_backend"] == "topspin_ring_frontier"
+            assert report["session_policy"]["placement"] == "external_ranks"
+            assert report["session_policy"]["selection_reason"] == "EXPLICIT_TOPSPIN_FRONTIER"
+            assert "execution_selection" not in report
+        else:
+            graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+            report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "bfs", "balanced", 1)
+            assert report["cluster_memory_backend"] == "dihedral_dense_frontier"
+            assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
         peers[0].stop()
         worker.join(5)
         assert visits == [(0, 1)] and not worker.is_alive()
-        assert report["cluster_memory_backend"] == "dihedral_dense_frontier"
-        assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
     finally:
         for store in stores:
             store.close()
