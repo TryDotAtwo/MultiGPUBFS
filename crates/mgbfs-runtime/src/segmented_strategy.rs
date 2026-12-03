@@ -77,8 +77,14 @@ pub fn dense_owner_swap_saving(
         || left >= current.len()
         || right >= current.len()
         || left == right
-        || rank_ns_per_parent.contains(&0)
     {
+        return 0;
+    }
+    // An idle rank outside the pair contributes zero in both assignments.
+    // Both swapped workers still need rates for their prospective work.
+    if rank_ns_per_parent.iter().enumerate().any(|(rank, &rate)| {
+        rate == 0 && (rank == left || rank == right || current[rank] != 0 || previous[rank] != 0)
+    }) {
         return 0;
     }
     let layer_saving = |counts: &[u64]| {
@@ -114,6 +120,14 @@ fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
     );
     assert_eq!(
         dense_owner_swap_saving(&[100, 10], &[90, 20], &[10, 0], (0, 1)),
+        0
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10, 0], &[90, 20, 0], &[10, 1, 0], (0, 1)),
+        700
+    );
+    assert_eq!(
+        dense_owner_swap_saving(&[100, 10, 0], &[90, 20, 1], &[10, 1, 0], (0, 1)),
         0
     );
     assert_eq!(
