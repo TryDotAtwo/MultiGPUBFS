@@ -66,4 +66,87 @@ class FailureSupervisorTests(unittest.TestCase):
   with self.assertRaises(RuntimeError) as caught:
    _raise_native_rank_failure([(0,1)],[(0,dict(phase='segmented-host-seed',message=message))])
   self.assertNotIsInstance(caught.exception,NativeGraphAdmissionError)
+ def test_tmpfs_history_is_private_and_only_cleaned_after_rank_retirement(self):
+  import json
+  from contextlib import ExitStack
+  from subprocess import CompletedProcess, TimeoutExpired
+  from unittest.mock import patch
+  from multigpubfs import generic_session, launch, nccl_preflight
+  from multigpubfs.graph_definition import GraphDefinition
+
+  directory_key='MGBFS_SEGMENT_HISTORY_DIRECTORY'
+  quota_key='MGBFS_SEGMENT_HISTORY_TMPFS_BYTES'
+  graph=GraphDefinition.permutation([[1,0]], [0,1])
+  admission={'graph_digest':graph.digest(),'devices':[0,1],'plan':{'world':2}}
+  capabilities={'segmented_exact_cold_history_v1':True,launch.COLD_HISTORY_TMPFS_ABI:True,
+                'segmented_exact_exchange_v1':True,'segmented_hash_series_v1':True,
+                'segmented_strategies_v1':{'batch':True}}
+
+  for isolated,survives in ((True,False),(True,True),(False,True)):
+   with self.subTest(isolated=isolated,survives=survives), tempfile.TemporaryDirectory() as d, ExitStack() as mocks:
+    root=Path(d)/'tmpfs';root.mkdir();sibling=root/'other-job';sibling.mkdir()
+    clock=[0.0];directories=[]
+    base_env={directory_key:str(root),quota_key:'4096','MGBFS_SEGMENT_HISTORY_RAM_BYTES':'2048'}
+
+    class Child:
+     def __init__(self,rank):self.pid=rank+11;self.returncode=None
+     def poll(self):return self.returncode
+     def terminate(self):
+      if not survives or self.pid==11:self.returncode=-15
+     def kill(self):pass
+     def wait(self,timeout):raise TimeoutExpired('fixture',timeout)
+
+    children=[Child(0),Child(1)]
+    selection=(object(),1,tuple(SimpleNamespace(process=child) for child in children),'fixture-native',(0,1))
+
+    def probe(*_args,env,**_kwargs):
+     self.assertEqual(env[directory_key],str(root))
+     self.assertEqual(list(root.iterdir()),[sibling])
+     return CompletedProcess([],0,json.dumps(admission),'')
+
+    def write_history(env):
+     private=Path(env[directory_key]);directories.append(private)
+     self.assertEqual(private.parent,root)
+     self.assertEqual(env[quota_key],base_env[quota_key])
+     self.assertEqual(env['MGBFS_SEGMENT_HISTORY_RAM_BYTES'],base_env['MGBFS_SEGMENT_HISTORY_RAM_BYTES'])
+     (private/f'cold-{env["RANK"]}.run').write_bytes(b'live history')
+
+    def spawn(_argv,*,env,**_kwargs):
+     write_history(env)
+     rank=int(env['RANK'])
+     if rank==1:clock[0]=1.0
+     return children[rank]
+
+    def submit(_argv,env,_log,_devices,*,_selection):
+     self.assertIs(_selection,selection)
+     write_history(env)
+     raise RuntimeError('SUBMISSION_LOG_FAILED')
+
+    mocks.enter_context(patch.dict('os.environ',{'WORLD_SIZE':'1'}))
+    mocks.enter_context(patch.object(launch,'native_runtime',return_value=('fixture-native',{})))
+    mocks.enter_context(patch.object(launch,'_require_memory_backend',return_value=capabilities))
+    mocks.enter_context(patch.object(launch,'native_query',side_effect=probe))
+    mocks.enter_context(patch.object(nccl_preflight,'prepare',side_effect=lambda _n,_g,env,*_:(env,None)))
+    mocks.enter_context(patch.object(launch,'time',SimpleNamespace(monotonic=lambda:clock[0],time=lambda:clock[0])))
+    mocks.enter_context(patch.object(launch,'subprocess',SimpleNamespace(Popen=spawn,STDOUT=-2,TimeoutExpired=TimeoutExpired)))
+    select=mocks.enter_context(patch.object(generic_session,'launch_group_selection',return_value=selection))
+    mocks.enter_context(patch.object(generic_session,'launch',side_effect=submit))
+    invalidate=mocks.enter_context(patch.object(generic_session,'invalidate_launch_group',return_value=[]))
+
+    profile=dict(_profile_layers=3,_profile_isolated=True,_profile_deadline=1.0) if isolated else {}
+    original_error='AUTOTUNE_PILOT_WALL_DEADLINE' if isolated else 'SUBMISSION_LOG_FAILED'
+    with self.assertRaisesRegex(RuntimeError,original_error) as caught:
+     launch.run_graph(graph,Path(d)/'job',devices=[0,1],shards=1,autotune=False,
+                      backend='generic',_native_env=base_env,**profile)
+
+    self.assertEqual(len(directories),2 if isolated else 1)
+    self.assertEqual(len(set(directories)),1)
+    self.assertTrue(sibling.is_dir())
+    self.assertEqual(base_env[directory_key],str(root))
+    self.assertEqual(directories[0].exists(),survives)
+    if survives:self.assertIn(str(directories[0]),str(caught.exception))
+    else:self.assertEqual(str(caught.exception),original_error)
+    if not isolated:
+     self.assertEqual(select.call_args.args[2][directory_key],str(root))
+     invalidate.assert_called_once_with(selection,recover_preseed=False)
 if __name__=='__main__':unittest.main()

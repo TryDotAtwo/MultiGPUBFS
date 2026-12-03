@@ -946,14 +946,20 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    return PilotWallDeadline() if soft_profile else RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
   spawned_unix=[];soft_ms_by_rank=[]
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
+  history_root=None
   try:
    if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise pilot_timeout_error()
    from .generic_session import launch_group_selection
    if _resident_owner_pilot is not None:selection=_resident_owner_pilot.selection
    elif not _profile_isolated:selection=launch_group_selection(str(native),devices,native_env)
+   if tmpfs_history:
+    # Preserve the shared mount in admission and recipe identity. Only the
+    # submitted jobs use this private directory, including detached pilots.
+    history_root=tempfile.mkdtemp(prefix='mgbfs-history-',dir=native_env[_COLD_HISTORY_ENV[0]])
    for rank in range(len(devices)):
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
     env=dict(native_env,RANK=str(rank),WORLD_SIZE=str(len(devices)),LOCAL_RANK=str(devices[rank]),MGBFS_JOB_PHASE_PATH=str(output/f'rank-{rank}.phase.json'))
+    if history_root is not None:env[_COLD_HISTORY_ENV[0]]=history_root
     from .generic_session import launch as launch_rank
     argv=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))]
     if _profile_isolated:
@@ -1014,7 +1020,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
    preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
                    and (_profile_layers is None or portfolio_pilot) and _path_targets is None)
-   if failure is not None and selection is not None and jobs:
+   if failure is not None and selection is not None and (jobs or history_root is not None):
     from .generic_session import invalidate_launch_group
     if _resident_owner_pilot is not None:
      survivors=invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline,
@@ -1024,21 +1030,34 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
       # the production group; the selector must not continue with cyclic.
       failure.args=('OWNER_LAYOUT_RESIDENT_PILOT_DRAIN_FAILED',)
     else:survivors=invalidate_launch_group(selection,recover_preseed=preseed_refusal)
+    if history_root is not None:
+     # A stale generation can decline invalidation, and launch may have
+     # submitted work before returning a job handle. Check the captured ranks.
+     survivors=sorted(set(survivors)|{w.process.pid for w in selection[2] if w.process.poll() is None})
     for job in jobs:
      try:job.poll() # Flush the last resident response and log to the failed receipt.
      except Exception:pass # Keep the reported failure if its response is unreadable.
    else:
     survivors=_stop_rank_jobs(jobs,grace=.10,kill_grace=2.0) if _profile_isolated else _stop_rank_jobs(jobs)
    cleanup_error=None
+   note=None
    if survivors:
     note='DISTRIBUTED_TEARDOWN_INCOMPLETE pids='+repr(survivors)
+    if history_root is not None:note+='; tmpfs history retained at '+history_root
+   elif history_root is not None:
+    # A successful resident response follows the native job's history drop.
+    # Detached jobs and failed resident generations must first exit.
+    try:shutil.rmtree(history_root)
+    except FileNotFoundError:pass
+    except OSError as error:note=f'EXACT_HISTORY_TMPFS_CLEANUP_FAILED directory={history_root}: {error}'
+   if note is not None:
     if failure is not None:failure.args=(str(failure)+'; '+note,)
     else:cleanup_error=RuntimeError(note)
    if failure is not None:
     from .failure_evidence import preserve_native_failure
     preserve_native_failure(jobs,output,failure,when='after_cleanup')
    for log in logs:log.close()
-   if (preseed_refusal and jobs and not survivors
+   if (preseed_refusal and jobs and note is None
        and (selection is None or
             (not selection[0].poisoned and all(w.process.poll() is not None for w in selection[2])))):
     failure.drained_rank_output=output
