@@ -433,6 +433,72 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
             store.close()
 
 
+@pytest.mark.parametrize("pin_verified", [True, False])
+def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypatch, pin_verified):
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from multigpubfs import distributed_launch, execution_selection, external_pilots
+    from multigpubfs.launch import _pin_segmented_owner_weights
+    from multigpubfs.segmented_profile import batch_profile_geometry
+
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 127), ([2, 1, 0, 1], 127)], [0, 1])
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), sequence=1,
+                              scratch=tmp_path, store=None, _local_device=lambda: 0)
+    rank_plan = {"world": 2, "shards": 8, "batch": 128, "queue_capacity": 512}
+    admission = {"plan": rank_plan, "rank_plans": [rank_plan] * 2, "owner_cuts": [0, 1 << 31, 1 << 32]}
+    weights = [1920, 1080]
+    pinned_plan = _pin_segmented_owner_weights(admission, weights)
+    control = "hash_generation_control"
+    depth_sizes = [1, 2, 4, 8]
+    receipt = {"layer_sizes": depth_sizes, "compact_hash_pin_shape": (
+        {"owner_weights_pinned": True, "owner_cuts": pinned_plan["owner_cuts"]} if pin_verified else None
+    )}
+    inventory = [{"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}] * 2
+
+    def trials(_store, _rank, _world, _deadline, _admit, _launch, choose, **_):
+        return choose(monotonic() + 10, lambda *_: (pinned_plan, []))
+
+    def select(_graph, _candidates, _preset, deadline, launch, **_):
+        report = launch(control, None, 4, deadline)
+        evidence = dict(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED", selected=control,
+                        capacity_recovery={"candidate": control, "layer_sizes": depth_sizes, "complete": False})
+        execution_selection._bind_selected_pilot(evidence, report)
+        return control, evidence
+
+    monkeypatch.setattr(external_pilots, "run_execution_trials", trials)
+    monkeypatch.setattr(execution_selection, "choose_execution", select)
+    monkeypatch.setattr(distributed_launch, "_execution_prefix", lambda *_: receipt.copy())
+    result = distributed_launch.profile_external_execution(
+        graph, "mgbfs", {control: {}}, "balanced", "balanced_default", inventory, cluster, monotonic() + 10,
+        dense_domains={},
+    )
+    geometry = result["geometry"]
+    assert geometry["shards"] == 8 and geometry["batch"] == 128
+    evidence = result["evidence"]
+    assert result["selected"] == control and evidence["speed_status"] == "UNVERIFIED"
+
+    def plan(_native, _env, _graph_path, _directory, live, shards, batch):
+        assert live is inventory and (shards, batch) == (8, 128)
+        return admission
+
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    fresh = distributed_launch.readmit_external_execution(graph, "mgbfs", {}, inventory, cluster, geometry)
+    if pin_verified:
+        assert geometry["admission"] == batch_profile_geometry(pinned_plan)
+        assert geometry["owner_weights"] == weights and fresh == pinned_plan
+        rejected_rank = {"owner_weights_pinned": False, "exact_exchange": True,
+                         "packet_transport": {"protocol": "nccl_compact_credit_v1"}}
+        production = {"status": "INCOMPLETE", "world": 2, "layer_sizes": depth_sizes,
+                      "owner_cuts": admission["owner_cuts"], "rank_plans": [rank_plan] * 2,
+                      "segment_memory_by_rank": [rejected_rank] * 2}
+        assert not execution_selection.confirms_execution(evidence, production)
+        assert evidence["production_performance_status"] == "UNVERIFIED_GEOMETRY"
+    else:
+        assert evidence["capacity_recovery_replay_status"] == "PILOT_OWNER_PIN_UNVERIFIED"
+        assert "owner_weights" not in geometry and geometry["admission"] is None and fresh == admission
+
+
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):
     from types import SimpleNamespace
 

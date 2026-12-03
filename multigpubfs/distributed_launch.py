@@ -467,18 +467,27 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
             geometry = None
             completion_fallback = evidence['status'] == 'COMPLETION_FALLBACK_UNVERIFIED'
+            capacity_fallback = evidence['status'] == 'CAPACITY_FALLBACK_UNVERIFIED'
             selected_trial = evidence.get('selected_external_trial')
             selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
-            if selected_plan is not None and evidence['status'] in {
+            if selected_plan is not None and (capacity_fallback or evidence['status'] in {
                 'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN', 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
-            }:
+            }):
                 from .segmented_profile import batch_profile_geometry
 
+                weights = selected_plan.get('segmented_owner_weights')
+                pin_shape = evidence.get('selected_compact_hash_pin_shape') or {}
+                unverified_pin = (capacity_fallback and weights is not None
+                                  and pin_shape.get('owner_weights_pinned') is not True)
+                admission = None if completion_fallback or unverified_pin else batch_profile_geometry(selected_plan)
                 geometry = {'shards': selected_plan['plan']['shards'],
                             'batch': selected_plan['plan']['batch'],
-                            'admission': None if completion_fallback else batch_profile_geometry(selected_plan)}
-                if selected_plan.get('segmented_owner_weights') is not None:
-                    geometry['owner_weights'] = selected_plan['segmented_owner_weights']
+                            'admission': admission}
+                if unverified_pin:
+                    # These were the requested cuts, but the pilot used its live owner map.
+                    evidence['capacity_recovery_replay_status'] = 'PILOT_OWNER_PIN_UNVERIFIED'
+                elif weights is not None:
+                    geometry['owner_weights'] = weights
             return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)

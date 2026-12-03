@@ -2221,8 +2221,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     )):
                 evidence.update(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
                                 unmeasured_baseline=unmeasured, cold_history_committed_depth=cold["last_depth"],
-                                cold_history_layer_sizes=cold["cold_history_layer_sizes"],
-                                selected_cold_history_by_rank=cold["cold_history_by_rank"])
+                                cold_history_layer_sizes=cold["cold_history_layer_sizes"])
+                _bind_selected_pilot(evidence, cold)
                 return finish(COLD_HISTORY_ARM)
             if baseline_stop is not None and baseline_stop.get("capacity_stop") in {
                 "HASH_SERIES_LIMIT", "SEGMENT_MEMORY_BUDGET",
