@@ -1102,7 +1102,8 @@ def test_materialized_dense_owner_pilot_needs_a_committed_matched_migration(pres
             seconds = 1.0 if preset == "balanced" else 4.0
             rank["dense_owner_adaptation_enabled"] = True
             if proof != "no-migration":
-                rank.update(dense_owner_migrated_at=2, dense_owner_migration_depths=[2])
+                rank.update(dense_owner_migrated_at=2, dense_owner_migration_depths=[2],
+                            dense_owner_migration_pairs=[[0, 1]])
         return dict(_prefix_report(depth, seconds, [peak, peak]), world=2, rank_plans=[plan] * 2,
                     physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
                     physical_baseline_bytes_by_rank=[100 << 20] * 2, segment_memory_by_rank=[rank] * 2)
@@ -1113,6 +1114,7 @@ def test_materialized_dense_owner_pilot_needs_a_committed_matched_migration(pres
     if rejection is None:
         assert winner == arm
         assert evidence["dense_owner_adaptation_comparison"]["depth"] == 2
+        assert evidence["selected_dense_owner_migration_pairs"] == [[0, 1]]
     else:
         assert winner == "current"
         assert evidence["dense_owner_adaptation_comparison"] == rejection
