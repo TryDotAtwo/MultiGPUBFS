@@ -122,6 +122,45 @@ def run_capacity_refusal(output, executable):
     print(json.dumps(summary))
 
 
+def run_cancel_commit(output, executable, graph, oracle, depth, options):
+    os.environ.update(
+        MGBFS_SEGMENT_DENSE_OWNER_ADAPT="0",
+        MGBFS_SEGMENT_TEST_DENSE_OWNER_SWAP_DEPTH=str(depth),
+        MGBFS_SEGMENT_TEST_DENSE_OWNER_COPY_CANCEL_RANK="0",
+    )
+    with open_session(devices=(0, 1), tune="off", executable=executable) as session:
+        report = session.bfs(graph, output=output, native_options=options, max_seconds=90).report
+
+    assert (report["status"], report["reason"]) == ("INCOMPLETE", "CANCELLED"), report
+    sizes = list(map(len, oracle[: depth + 1]))
+    assert report["layer_sizes"] == sizes, report["layer_sizes"]
+    snapshots = json.loads((output / "states.json").read_text())
+    assert sorted(snapshots["current"]) == oracle[depth]
+    assert sorted(snapshots["previous_small"]) == oracle[depth - 1]
+
+    # The ordinal start has rank zero. Both physical ranks keep their original owner.
+    owner_map = [0, 1]
+    ranks = report["segment_memory_by_rank"]
+    assert len(ranks) == len(report["rank_receipts"]) == 2
+    assert [rank["bitmap_logical_owner"] for rank in ranks] == owner_map, ranks
+    for rank, receipt in zip(ranks, report["rank_receipts"], strict=True):
+        native = json.loads((output / receipt).read_text())
+        assert (native["status"], native["reason"]) == ("INCOMPLETE", "CANCELLED"), native
+        assert native["layer_sizes"] == sizes, native["layer_sizes"]
+        preparation, = rank["dense_owner_migration_forced_preparations"]
+        assert preparation["depth"] == depth, preparation
+        assert preparation["local_outcome"] == "PREPARED", preparation
+        assert preparation["collective_outcome"] == "ACCEPTED", preparation
+        assert "dense_owner_migrated_at" not in rank, rank
+        assert rank["dense_owner_map"] == owner_map, rank
+        assert rank["dense_owner_migration_sent_bytes"] == 0, rank
+        index = rank["frontier_tile_index"]
+        assert index["capacity_tiles"] > 0 and index["migration_rebuilt_banks"] == 0, index
+
+    print(json.dumps(dict(status="INCOMPLETE", reason="CANCELLED", depth=depth,
+                          layer_sizes=sizes, owner_map=owner_map, exact_terminal_sets=True)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -129,10 +168,13 @@ def main():
     workload.add_argument("--uneven", action="store_true")
     workload.add_argument("--active-index", action="store_true")
     workload.add_argument("--capacity-refusal", action="store_true")
+    workload.add_argument("--cancel-commit", action="store_true")
     workload.add_argument("--direct", action="store_true")
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--repeat", action="store_true", help="exercise a second change of the owner map")
     args = parser.parse_args()
+    if args.cancel_commit and args.repeat:
+        parser.error("--cancel-commit exercises a single cancelled migration")
     if args.capacity_refusal:
         if args.repeat:
             parser.error("--capacity-refusal exercises a single rejected migration")
@@ -142,7 +184,7 @@ def main():
         root = [0, 1, 0, 0, 0, 1]
         moves = [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]]
         expected_states, depth = 9, 2
-    elif args.active_index:
+    elif args.active_index or args.cancel_commit:
         # A transitive action on positions declares the full 9! rank domain,
         # even though rotation and reflection reach only 18 states from here.
         root = list(range(9))
@@ -172,6 +214,10 @@ def main():
     os.environ.update(MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_DENSE_PRODUCT_RANK=str(int(args.direct)),
                       MGBFS_DENSE_XOR_PULL="0", MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0",
                       MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS="0")
+    if args.cancel_commit:
+        assert depth < len(oracle) - 1
+        run_cancel_commit(args.output, args.executable, graph, oracle, depth, options)
+        return
 
     owners = []
     for name, swaps in (("control", []), ("migration", swap_depths)):

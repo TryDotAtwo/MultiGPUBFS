@@ -2618,6 +2618,19 @@ impl SegmentedDistributedBfs {
                 dense.rebuild_migrated_index(owner_len, counts, stream)?;
             }
             self.wait_boundary_stream()?;
+            if self
+                .dense_owner_migrations
+                .forced_depths
+                .binary_search(&self.depth)
+                .is_ok()
+                && std::env::var("MGBFS_SEGMENT_TEST_DENSE_OWNER_COPY_CANCEL_RANK")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    == Some(rank)
+            {
+                // Request cancellation on just this rank after all copies are safe to discard.
+                crate::generic_run::CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.vote(boundary_stop())
         })();
         if transfer.is_err() {
