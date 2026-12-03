@@ -11,6 +11,26 @@ pub struct BitmapOwnerCopy {
     pub words: u64,
 }
 
+/// The second packet boundary word has a 32-bit status and a 32-bit rate.
+/// Parent delegation shares the upper half with its 16-bit locality sample.
+pub(crate) fn encode_boundary_generation_rate(rate: u32, staged: bool) -> u64 {
+    let rate = if staged {
+        rate.div_ceil(16).min(u32::from(u16::MAX))
+    } else {
+        rate
+    };
+    u64::from(rate) << 32
+}
+
+pub(crate) fn decode_boundary_generation_rate(word: u64, staged: bool) -> u32 {
+    let rate = (word >> 32) as u32;
+    if staged {
+        u32::from(rate as u16) * 16
+    } else {
+        rate
+    }
+}
+
 /// Compare the hottest ranks using operation counts as a heuristic. Mixed
 /// pull reads every bitmap word and can try every move at each unseen bit.
 /// This is a compute gate only; the runtime checks exchange and scratch too.
@@ -133,6 +153,34 @@ fn dense_owner_swap_requires_persistent_skew_and_different_rank_costs() {
     assert_eq!(
         dense_owner_swap_saving(&[100, 10, 100], &[90, 20, 95], &[10, 1, 10], (0, 1)),
         0
+    );
+}
+
+#[test]
+fn dense_owner_forecast_preserves_distinct_fast_generation_rates() {
+    let current = [5_000, 500];
+    let previous = [4_500, 500];
+    let observed = [14, 5];
+    let rates = observed.map(|rate| {
+        let word = 2 | encode_boundary_generation_rate(rate, false);
+        assert_eq!(word as u32, 2);
+        decode_boundary_generation_rate(word, false)
+    });
+    assert_eq!(rates, observed);
+    assert_eq!(
+        dense_owner_swap_saving(&current, &previous, &rates, (0, 1)),
+        40_500
+    );
+
+    let staged_rates = observed.map(|rate| {
+        let word = (947 << 48) | encode_boundary_generation_rate(rate, true);
+        assert_eq!(word >> 48, 947);
+        decode_boundary_generation_rate(word, true)
+    });
+    assert_eq!(staged_rates, [16, 16]);
+    assert_eq!(
+        decode_boundary_generation_rate(encode_boundary_generation_rate(u32::MAX, false), false),
+        u32::MAX
     );
 }
 

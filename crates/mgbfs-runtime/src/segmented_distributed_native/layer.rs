@@ -2,6 +2,7 @@
 
 use super::{packet::GenerationStaging, Range, SegmentedDistributedBfs};
 use crate::generic_distributed_native::DistributedAdvance;
+use crate::segmented_strategy::{decode_boundary_generation_rate, encode_boundary_generation_rate};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpyAsync, mgbfs_nccl_all_gather_pair_u64, mgbfs_nccl_all_gather_u64};
 use std::ffi::c_void;
@@ -109,7 +110,7 @@ impl SegmentedDistributedBfs {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
-        let rate = u64::from(generation_rate.div_ceil(16).min(u32::from(u16::MAX)));
+        let staged = self.generation_staging.is_some();
         let boundary = [
             local,
             if packet {
@@ -120,7 +121,7 @@ impl SegmentedDistributedBfs {
                     .map_or(u64::from(stop), |staging| {
                         staging.boundary_sample(stop, generation_transfer_ns)
                     });
-                status | (rate << 32)
+                status | encode_boundary_generation_rate(generation_rate, staged)
             } else {
                 0
             },
@@ -167,7 +168,6 @@ impl SegmentedDistributedBfs {
         })?;
         self.wait_boundary_stream()?;
         if packet {
-            let staged = self.generation_staging.is_some();
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
             }
@@ -179,7 +179,7 @@ impl SegmentedDistributedBfs {
                     status_and_rate as u32
                 };
                 *next_stop = (*next_stop).max(stop);
-                let rate = u32::from((status_and_rate >> 32) as u16) * 16;
+                let rate = decode_boundary_generation_rate(status_and_rate, staged);
                 if rate != 0 && !self.generation_rates.is_empty() {
                     self.generation_rates[rank] = rate;
                 }
