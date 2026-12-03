@@ -616,6 +616,18 @@ class BfsSession:
                             paths = None
                         if paths is not None:
                             backend = paths.backend
+                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                        from .permutation_coordinates import XorOrbit
+                        from .workload_geometry import XorRelationLayers
+
+                        try:
+                            binary = XorOrbit.compile_binary_matrix(graph, check=check_analysis)
+                            if binary is not None:
+                                paths = (binary if binary.has_analytic_distance else
+                                         XorRelationLayers.compile(binary, check_analysis))
+                                backend = getattr(paths, "backend", "analytic_xor")
+                        except ProfileBudgetExpired:
+                            paths = None
                     if paths is not None and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):
                         return _analytic_traversal(
                             graph, paths, output, preset, started, deadline,

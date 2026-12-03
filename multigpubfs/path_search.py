@@ -848,7 +848,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
 
 
 def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
-    from .permutation_coordinates import StarTranspositionPaths
+    from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, XorGeneratorRelations, transposition_path_components,
     )
@@ -882,6 +882,14 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
         if product is None:
             product = CyclicTranslationLayers.compile(graph, check=deadline_check)
         check()
+        if product is None:
+            binary = XorOrbit.compile_binary_matrix(graph, check=deadline_check)
+            if binary is not None:
+                xor_plan = (binary if binary.has_analytic_distance else
+                            XorGeneratorRelations.compile(binary, check))
+                check()
+                if xor_plan is not None:
+                    return {"_analytic_xor": xor_plan}
     except _Stopped:
         return {"_selection_timed_out": True}
     return {"_analytic_product": product} if product is not None else {}

@@ -1,4 +1,4 @@
-"""Exact finite coordinate programs for permutation actions."""
+"""Exact finite permutation coordinates and binary translation orbits."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -500,10 +500,33 @@ def _xor_layer_masks(depth, diameters, local_masks):
 
 
 @dataclass(frozen=True)
-class XorOrbit:
-    """Exact coordinates of the reachable affine orbit of swap-only actions."""
+class _BinaryMatrixCoordinates:
+    start: tuple[int, ...]
+    positions: tuple[int, ...]
+    fixed: tuple[tuple[int, int], ...]
 
-    coordinates: PermutationCoordinates
+    @property
+    def domain(self):
+        return 1 << len(self.positions)
+
+    def encode(self, state):
+        if (len(state) != len(self.start) or any(state[index] != value for index, value in self.fixed)
+                or any(state[index] not in (0, 1) for index in self.positions)):
+            raise ValueError("STATE_OUTSIDE_BINARY_TRANSLATION_DOMAIN")
+        return sum(state[index] << bit for bit, index in enumerate(self.positions))
+
+    def decode(self, mask):
+        state = list(self.start)
+        for bit, index in enumerate(self.positions):
+            state[index] = (mask >> bit) & 1
+        return tuple(state)
+
+
+@dataclass(frozen=True)
+class XorOrbit:
+    """Exact coordinates of a reachable affine orbit with XOR actions."""
+
+    coordinates: PermutationCoordinates | _BinaryMatrixCoordinates
     origin: int
     basis: tuple
     masks: tuple
@@ -521,11 +544,41 @@ class XorOrbit:
             return None
         original_masks = tuple(sum(c.weight for c, _ in move if c.radix == 2)
                                for move in coordinates.moves)
+        return cls._compile_masks(coordinates, coordinates.encode(graph.start), original_masks)
+
+    @classmethod
+    def compile_binary_matrix(cls, graph, *, check=None):
+        from .workload_geometry import _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, _matrix_translation_phases
+
+        width = graph.state_elements
+        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
+            return None
+        action = graph.action
+        if action["kind"] != "matrix" or action["generators"][0]["modulo"] != 2:
+            return None
+        start = tuple(graph.start)
+        phases = _matrix_translation_phases(start, action, check)
+        if phases is None:
+            return None
+        # The translation proof guarantees fixed coordinates and a simultaneous
+        # mod-2 increment on each of the remaining, binary coordinates.
+        cycles, vectors = phases
+        positions = tuple(positions[0] for positions, _ in cycles)
+        active = set(positions)
+        fixed = tuple((index, value) for index, value in enumerate(start) if index not in active)
+        coordinates = _BinaryMatrixCoordinates(start, positions, fixed)
+        masks = tuple(sum(shift << bit for bit, shift in enumerate(vector)) for vector in vectors)
+        return cls._compile_masks(coordinates, coordinates.encode(start), masks, check=check)
+
+    @classmethod
+    def _compile_masks(cls, coordinates, origin, original_masks, *, check=None):
         # Retain actual generators as basis vectors so independent moves
         # become single-bit moves even if elimination changes their rows.
         rows = {}
         basis = []
         for mask in original_masks:
+            if check is not None:
+                check()
             remainder, coefficients = mask, 0
             for pivot, (row, combination) in sorted(rows.items(), reverse=True):
                 if remainder & (1 << pivot):
@@ -548,19 +601,21 @@ class XorOrbit:
         if dimensions == coordinates.domain.bit_length() - 1:
             maximum_weight = complete_weights(original_masks)
             if maximum_weight is not None:
-                return cls(coordinates, coordinates.encode(graph.start), tuple(1 << i for i in range(dimensions)),
+                return cls(coordinates, origin, tuple(1 << i for i in range(dimensions)),
                            original_masks, maximum_weight, ())
         masks = tuple(cls._reduce(mask, elimination) for mask in original_masks)
         candidates = [(tuple(basis), masks, elimination)]
         if dimensions == coordinates.domain.bit_length() - 1:
             candidates.insert(0, (tuple(1 << i for i in range(dimensions)), original_masks, ()))
         for candidate_basis, candidate_masks, candidate_elimination in candidates:
+            if check is not None:
+                check()
             blocks = cls._distance_blocks(dimensions, candidate_masks)
             if blocks:
-                return cls(coordinates, coordinates.encode(graph.start), candidate_basis, candidate_masks,
+                return cls(coordinates, origin, candidate_basis, candidate_masks,
                            complete_weights(candidate_masks), candidate_elimination, blocks)
         pair_blocks = _multipartite_pair_blocks(original_masks, masks, dimensions)
-        return cls(coordinates, coordinates.encode(graph.start), tuple(basis), masks, None, elimination,
+        return cls(coordinates, origin, tuple(basis), masks, None, elimination,
                    pair_blocks=pair_blocks)
 
     @staticmethod

@@ -1168,6 +1168,40 @@ def test_session_analytic_cyclic_translation_factors_disjoint_supports(tmp_path,
     assert window.report["completed_through_length"] == 3
 
 
+def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def translate(mask):
+        # The last coordinate is a constant anchor. The three independent
+        # shifts each toggle the parity coordinate and one ordinary bit.
+        return [int(row == col or (col == 4 and bool(mask & (1 << row))))
+                for row in range(5) for col in range(5)], 2
+
+    graph = GraphDefinition.matrix(5, 1, [translate(mask) for mask in (0, 9, 10, 12, 15, 9)], [1, 0, 1, 0, 1])
+    targets = [[0, 1, 1, 1, 1], [0, 1, 1, 0, 1], [0, 1, 1, 0, 0]]
+    exact = graph.exact_layers(8)
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact)) == [1, 4, 3]
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor_relations"
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert _records(window) == expected and (1, (2, 0, 5)) in expected
+    assert window.report["completed_through_length"] == 3
+
+
 def test_session_analytic_matrix_translation_matches_labeled_oracle(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
