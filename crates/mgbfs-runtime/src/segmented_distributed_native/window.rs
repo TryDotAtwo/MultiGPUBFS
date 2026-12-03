@@ -154,6 +154,7 @@ impl SegmentedDistributedBfs {
                 false,
                 None,
                 None,
+                None,
             )?;
             Ok((bfs, None))
         }

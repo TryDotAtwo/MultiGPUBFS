@@ -6,7 +6,8 @@ from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
- BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
+ BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+ WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability,
@@ -571,6 +572,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
+  if native_env.get(WEIGHTED_INTERVAL_ENV)=='1' and capabilities.get(BITMAP_WEIGHTED_INTERVAL_ABI) is not True:
+   raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')

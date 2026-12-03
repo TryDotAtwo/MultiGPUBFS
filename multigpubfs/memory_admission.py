@@ -42,6 +42,8 @@ BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
+BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
+WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
@@ -356,6 +358,13 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
                                        ambient_domain=ambient_domain, color_arena_bytes_by_rank=arena_bytes,
                                        minimum_storage_bytes_by_rank=storage_floor, native_admission_required=True)
                 return arm.memory, (arm.domain, False)
+        if not certified_only and not save_all_states and remote_direct:
+            weighted = _weighted_dense_candidate(graph, domain, budgets, capabilities, env)
+            if weighted is not None:
+                if diagnostics is not None:
+                    diagnostics.update(status="CANDIDATE", reason=weighted.reason, rank_domain=domain,
+                                       available_bytes_by_rank=budgets, native_admission_required=True)
+                return weighted, (domain, False)
         return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
                       minimum_plane_bytes=3 * min(bitmap), available_bytes_by_rank=budgets)
     certified = False
@@ -418,6 +427,26 @@ def dense_product_candidate(graph, candidate, domain, capabilities, env, *, comp
     return direct, orbit.domain if compressed else domain
 
 
+def _weighted_dense_candidate(graph, domain, budgets, capabilities, env):
+    if (capabilities.get(BITMAP_WEIGHTED_INTERVAL_ABI) is not True
+            or not 2 <= len(budgets) <= min(128, domain)
+            or min(budgets) < 24 or sum(budget // 24 * 64 for budget in budgets) < domain
+            or _native_xor_orbit(graph, capabilities) is not None):
+        return None
+    # Bare three-plane storage is only a necessary condition. The native
+    # planner pins the cuts after reserving the actual fixed workspace.
+    base = TraversalMemory("permutation_bitmap", "atomic", "WEIGHTED_DENSE_CAPACITY_CANDIDATE", {
+        "bitmap_frontier": "dense", "bitmap_owner_page": 0, "bitmap_pack4": False, "shards": 1,
+    })
+    product = dense_product_candidate(graph, base, domain, capabilities, env,
+                                      compact_allowed=True, save_all_states=False)
+    if product is None:
+        return None
+    memory, _ = product
+    return replace(memory, workers=replace(memory.workers, dense_weighted_interval="1",
+                                           adjacent_rank="0", xor_pull="0"))
+
+
 @dataclass(frozen=True)
 class RankedDenseArm:
     memory: "TraversalMemory"
@@ -439,6 +468,7 @@ DENSE_COLOR_CONTROLS = {
 DENSE_COLOR_ARMS = frozenset((*DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.values()))
 DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
 DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
+DENSE_WEIGHTED_INTERVAL_ARM = "ranked_dense_weighted_interval"
 DENSE_INTERVAL_GENERATION_ARM = "ranked_dense_product_interval_generation"
 DENSE_GENERATION_ARMS = frozenset((DENSE_GENERATION_ARM, DENSE_INTERVAL_GENERATION_ARM))
 
@@ -791,6 +821,10 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
                       world=1, same_host=False, rank_nodes=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
+    if candidate.workers.dense_weighted_interval == "1":
+        if compact_allowed and not save_all_states:
+            return {DENSE_WEIGHTED_INTERVAL_ARM: RankedDenseArm(candidate, domain)}
+        return {}
     if candidate.workers.dense_color_bits == "2":
         if not save_all_states and (compact_allowed or world == 1 and capabilities.get(DENSE_LOCAL_COLOR_ABI) is True):
             return {DENSE_COLOR_ARM: RankedDenseArm(candidate, domain)}
@@ -947,6 +981,7 @@ class WorkerPlan:
     direct_rank: Literal["0", "1"] | None = None
     local_direct_rank: Literal["1"] | None = None
     dense_mixed_interval: Literal["1"] | None = None
+    dense_weighted_interval: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -971,6 +1006,7 @@ class WorkerPlan:
             ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
             (LOCAL_DIRECT_RANK_ENV, self.local_direct_rank),
             (MIXED_INTERVAL_ENV, self.dense_mixed_interval),
+            (WEIGHTED_INTERVAL_ENV, self.dense_weighted_interval),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),

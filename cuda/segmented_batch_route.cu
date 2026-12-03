@@ -620,17 +620,26 @@ static_assert(sizeof(DenseProductRankArgs) == 104);
 
 namespace {
 
-template<bool MixedRadix, bool Interval = false>
+template<bool MixedRadix, bool Interval = false, bool Weighted = false>
 __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32_t* keys,
-                                           uint32_t* origins, uint64_t* identities) {
+                                           uint32_t* origins, uint64_t* identities,
+                                           const uint64_t* owner_ends) {
     const auto args = product.base;
-    const uint64_t owner_begin = Interval
-        ? mgbfs_interval_owner_begin(args.owner, args.world, args.domain) : args.owner;
-    const uint32_t owner_stride = Interval ? 1 : args.world;
+    uint64_t owner_begin = args.owner;
+    bool valid_owner = true;
+    if constexpr (Weighted) {
+        owner_begin = args.owner ? owner_ends[args.owner - 1] : 0;
+        const uint64_t end = owner_ends[args.owner];
+        valid_owner = end > owner_begin && end <= args.domain &&
+            end - owner_begin == args.owner_rows && owner_ends[args.world - 1] == args.domain;
+    } else if constexpr (Interval) {
+        owner_begin = mgbfs_interval_owner_begin(args.owner, args.world, args.domain);
+    }
+    const uint32_t owner_stride = Interval || Weighted ? 1 : args.world;
     for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
          parent += blockDim.x * gridDim.x) {
         const uint64_t local = args.parent_locals[parent];
-        const bool valid_parent = local < args.owner_rows;
+        const bool valid_parent = valid_owner && local < args.owner_rows;
         const uint64_t rank = valid_parent ? owner_begin + local * owner_stride : 0;
         for (uint32_t gen = 0; gen < product.generators; ++gen) {
             const uint32_t index = gen * args.parents + parent;
@@ -645,8 +654,13 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
                 // Rebase the coordinate rank to the existing owner-local wire ID.
                 if (valid_rank) id = mgbfs_interval_owner_id(id, args.world, args.domain);
             }
-            const uint32_t owner = uint32_t(id % args.world);
-            const uint32_t target = args.owner_map ? args.owner_map[owner] : owner;
+            uint32_t target;
+            if constexpr (Weighted) {
+                target = valid_rank ? mgbfs_weighted_bitmap_owner(id, owner_ends, args.world) : args.world;
+            } else {
+                const uint32_t owner = uint32_t(id % args.world);
+                target = args.owner_map ? args.owner_map[owner] : owner;
+            }
             const bool valid = valid_parent && valid_rank && target < args.world;
             if (!valid) atomicOr(args.error, 8u);
             const uint32_t shard = uint32_t((uint64_t(uint32_t(mix64(id))) * args.shards) >> 32);
@@ -657,22 +671,30 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
     }
 }
 
-template<class Prepare>
+template<bool Weighted = false, class Prepare>
 int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, void* scratch,
                             size_t scratch_bytes, uint32_t max_output_rows, void* opaque_stream,
                             Prepare prepare, DenseRoutePrefilter prefilter = {}) {
     if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
-        (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval &&
-         args.rank_layout != mgbfs_bitmap_mixed_rank_interval &&
-         args.rank_layout != mgbfs_bitmap_relative_order) ||
         !args.counts || !args.error)
         return int(cudaErrorInvalidValue);
-    const uint64_t owner_rows = args.owner < args.domain
-        ? 1 + (args.domain - 1 - args.owner) / args.world : 0;
+    if constexpr (Weighted) {
+        if (args.rank_layout != mgbfs_bitmap_weighted_rank_interval || args.world < 2 ||
+            args.owner_map || args.shards != 1 || !args.owner_rows || args.owner_rows > args.domain)
+            return int(cudaErrorInvalidValue);
+    } else {
+        if (args.rank_layout && args.rank_layout != mgbfs_bitmap_rank_interval &&
+            args.rank_layout != mgbfs_bitmap_mixed_rank_interval &&
+            args.rank_layout != mgbfs_bitmap_relative_order)
+            return int(cudaErrorInvalidValue);
+        const uint64_t owner_rows = args.owner < args.domain
+            ? 1 + (args.domain - 1 - args.owner) / args.world : 0;
+        if (args.owner_rows != owner_rows || (!owner_rows && args.parents))
+            return int(cudaErrorInvalidValue);
+    }
     const uint64_t children = uint64_t(args.parents) * generators;
-    if (args.owner_rows != owner_rows || (!owner_rows && args.parents) ||
-        children > max_output_rows || children >= 0x7fffffffULL ||
+    if (children > max_output_rows || children >= 0x7fffffffULL ||
         (children && (!args.parent_locals || !args.output)))
         return int(cudaErrorInvalidValue);
     const uint32_t buckets = args.world * args.shards;
@@ -764,11 +786,12 @@ int route_dense_product(
             if constexpr (Mixed) {
                 if (interval) {
                     dense_prepare_product_ranks<true, true><<<blocks, 256, 0, route_stream>>>(
-                        *input, keys, origins, ids);
+                        *input, keys, origins, ids, nullptr);
                     return;
                 }
             }
-            dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(*input, keys, origins, ids);
+            dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(
+                *input, keys, origins, ids, nullptr);
         }, prefilter);
 }
 
@@ -796,6 +819,18 @@ extern "C" int mgbfs_segmented_compact_mixed_rank_v1(
     const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
     uint32_t max_output_rows, void* stream) {
     return route_dense_product<true>(input, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_compact_mixed_weighted_rank_v1(
+    const DenseProductRankArgs* input, const uint64_t* owner_ends, void* scratch,
+    size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    if (!input || !input->program || !owner_ends) return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(input->base, input->generators, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            dense_prepare_product_ranks<true, false, true><<<blocks, 256, 0, route_stream>>>(
+                *input, keys, origins, ids, owner_ends);
+        });
 }
 
 extern "C" int mgbfs_dense_bitmap_mixed_rank_interval_abi_v1() { return 1; }
@@ -859,6 +894,20 @@ __global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
     }
 }
 
+template<bool Decode>
+__global__ void dense_global_rank_packet(uint32_t rows, uint64_t domain,
+                                         GenericRouteRecord* records, uint64_t* wire) {
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += blockDim.x * gridDim.x) {
+        if constexpr (Decode) {
+            const uint64_t rank = wire[row];
+            records[row] = {rank < domain ? rank : UINT64_MAX, 0, 0, 0, 0, 0};
+        } else {
+            wire[row] = records[row].hash;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" int mgbfs_segmented_dense_rank_packet_v1(
@@ -881,5 +930,20 @@ extern "C" int mgbfs_segmented_dense_rank_packet_v1(
         if (decode) dense_rank_packet<uint64_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
         else dense_rank_packet<uint64_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
     }
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
+    uint64_t domain, uint32_t world, uint32_t owner, uint32_t id_bytes, uint32_t rows,
+    GenericRouteRecord* records, void* payload, uint32_t decode, void* opaque_stream) {
+    if (!domain || world < 2 || world > 128 || owner >= world || id_bytes != 8 ||
+        rows >= 0x7fffffffU || decode > 1 || !records || !payload)
+        return int(cudaErrorInvalidValue);
+    if (!rows) return 0;
+    const auto stream = static_cast<cudaStream_t>(opaque_stream);
+    const auto blocks = std::min((rows + 255) / 256, 65535u);
+    auto* wire = static_cast<uint64_t*>(payload);
+    if (decode) dense_global_rank_packet<true><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
+    else dense_global_rank_packet<false><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
     return int(cudaGetLastError());
 }

@@ -347,7 +347,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import _pin_segmented_owner_weights, _rank_launch_config, _with_packet_job_token
-    from .memory_admission import (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, HASH_DEDUP_ARMS,
+    from .memory_admission import (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
+                                   HASH_DEDUP_ARMS,
                                    bitmap_owner_interval_kind, compact_hash_pilot_group)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
@@ -389,7 +390,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                         single = _execution_graph_plan(native, env, definition, directory, cold, 1)
                         if single is None:
                             return None
-                        shards = 1 if key in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL) else choose_segmented_shards(
+                        single_shard = key in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM)
+                        shards = 1 if single_shard else choose_segmented_shards(
                             graph, single, bitmap=bitmap, env=env,
                             target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']),
                         )['target_shards']

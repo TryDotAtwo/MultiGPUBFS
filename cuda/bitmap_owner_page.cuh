@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 // Internal layout tags reserved above the maximum ordinary owner page.
+constexpr uint32_t mgbfs_bitmap_weighted_rank_interval = 1u << 28;
 constexpr uint32_t mgbfs_bitmap_mixed_rank_interval = 1u << 29;
 constexpr uint32_t mgbfs_bitmap_rank_interval = 1u << 30;
 constexpr uint32_t mgbfs_bitmap_suffix_mask = 31;
@@ -36,6 +37,18 @@ __device__ __forceinline__ uint64_t mgbfs_interval_owner_id(uint64_t rank,
         local = (rank - wide_prefix) % rows;
     }
     return local * world + owner;
+}
+
+// The host agrees on complete, strictly increasing exclusive ends before use.
+__device__ __forceinline__ uint32_t mgbfs_weighted_bitmap_owner(
+    uint64_t rank, const uint64_t* ends, uint32_t world) {
+    uint32_t low = 0, high = world;
+    while (low < high) {
+        const uint32_t middle = low + (high - low) / 2;
+        if (rank < ends[middle]) high = middle;
+        else low = middle + 1;
+    }
+    return low;
 }
 
 __device__ __forceinline__ uint32_t mgbfs_suffix_coordinate(uint32_t i, uint32_t elements,

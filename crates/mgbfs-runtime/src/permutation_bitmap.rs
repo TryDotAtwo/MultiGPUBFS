@@ -600,6 +600,162 @@ impl BitmapPartition {
     }
 }
 
+/// Exact contiguous owner ranges, indexed by physical rank.
+///
+/// The ordered exclusive ends are the complete routing contract. A wire
+/// record can carry the original global rank even when a skewed owner has
+/// too many rows for the cyclic encoding `local * world + owner`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitmapOwnerIntervals {
+    ends: Vec<u64>,
+}
+
+impl BitmapOwnerIntervals {
+    pub fn from_ends(total: u64, ends: Vec<u64>) -> Result<Self, &'static str> {
+        if ends.is_empty() || ends.len() > 128 || ends.last() != Some(&total) {
+            return Err("BITMAP_OWNER_INTERVAL_SHAPE");
+        }
+        if ends[0] == 0 || ends.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("BITMAP_OWNER_INTERVAL_ORDER");
+        }
+        Ok(Self { ends })
+    }
+
+    /// Keep the range lengths as even as the hard per-rank capacities allow.
+    /// Capacities are expressed in rows after accounting for runtime buffers.
+    /// Equal candidates receive the residual rows in physical rank order.
+    pub fn fit(total: u64, capacities: &[u64]) -> Result<Self, &'static str> {
+        if capacities.is_empty() || capacities.len() > 128 || total < capacities.len() as u64 {
+            return Err("BITMAP_OWNER_INTERVAL_SHAPE");
+        }
+        let available_at = |rows| {
+            capacities
+                .iter()
+                .map(|&cap| u128::from(cap.min(rows)))
+                .sum::<u128>()
+        };
+        if capacities.contains(&0) || available_at(total) < u128::from(total) {
+            return Err("BITMAP_OWNER_INTERVAL_CAPACITY");
+        }
+        let (mut low, mut high) = (1, total);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if available_at(middle) <= u128::from(total) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        let mut remaining = total - available_at(low) as u64;
+        let mut end = 0u64;
+        let mut ends = Vec::with_capacity(capacities.len());
+        for &cap in capacities {
+            let extra = u64::from(cap > low && remaining != 0);
+            remaining -= extra;
+            end = end
+                .checked_add(cap.min(low) + extra)
+                .ok_or("BITMAP_OWNER_INTERVAL_OVERFLOW")?;
+            ends.push(end);
+        }
+        Self::from_ends(total, ends)
+    }
+
+    pub fn ends(&self) -> &[u64] {
+        &self.ends
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"mgbfs-bitmap-owner-intervals-v1");
+        for &end in &self.ends {
+            digest.update(end.to_le_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
+
+    pub fn range(&self, owner: u32) -> Result<std::ops::Range<u64>, &'static str> {
+        let owner = owner as usize;
+        let end = *self.ends.get(owner).ok_or("BITMAP_OWNER_RANGE")?;
+        let begin = if owner == 0 { 0 } else { self.ends[owner - 1] };
+        Ok(begin..end)
+    }
+
+    pub fn owner_bytes(&self, owner: u32) -> Result<u64, &'static str> {
+        let range = self.range(owner)?;
+        Ok((range.end - range.start).div_ceil(64) * 8)
+    }
+
+    pub fn locate(&self, rank: u64) -> Result<(u32, u64), &'static str> {
+        let owner = self.ends.partition_point(|&end| end <= rank) as u32;
+        let range = self.range(owner).map_err(|_| "BITMAP_RANK_RANGE")?;
+        Ok((owner, rank - range.start))
+    }
+
+    pub fn reconstruct(&self, owner: u32, local: u64) -> Result<u64, &'static str> {
+        let range = self.range(owner)?;
+        range
+            .start
+            .checked_add(local)
+            .filter(|rank| *rank < range.end)
+            .ok_or("BITMAP_LOCAL_RANGE")
+    }
+}
+
+#[test]
+fn bitmap_owner_intervals_balance_only_within_rank_capacity() {
+    let intervals = BitmapOwnerIntervals::fit(17, &[2, 9, 9]).unwrap();
+    assert_eq!(intervals.ends(), &[2, 10, 17]);
+    assert_eq!(
+        BitmapOwnerIntervals::fit(3, &[1, 1, 1]).unwrap().ends(),
+        &[1, 2, 3]
+    );
+    assert!(BitmapOwnerIntervals::fit(17, &[2, 9, 5]).is_err());
+    assert!(BitmapOwnerIntervals::fit(17, &[0, 18]).is_err());
+    assert!(BitmapOwnerIntervals::from_ends(17, vec![2, 2, 17]).is_err());
+    assert!(BitmapOwnerIntervals::from_ends(17, vec![2, 9, 16]).is_err());
+    for (owner, span) in [0..2, 2..10, 10..17].into_iter().enumerate() {
+        for (local, rank) in span.enumerate() {
+            assert_eq!(intervals.locate(rank), Ok((owner as u32, local as u64)));
+        }
+    }
+    assert!(intervals.locate(17).is_err());
+    assert!(intervals.reconstruct(1, 8).is_err());
+}
+
+#[test]
+fn bitmap_owner_intervals_round_trip_wide_ranks_and_unequal_capacities() {
+    let base: u64 = 1 << 33;
+    for world in [2usize, 8, 100, 128] {
+        let total = base * world as u64;
+        let mut capacities = vec![base; world];
+        capacities[0] /= 4;
+        capacities[world - 1] *= 2;
+        let intervals = BitmapOwnerIntervals::fit(total, &capacities).unwrap();
+        assert_eq!(intervals.ends()[0], base / 4);
+        assert_eq!(intervals.ends()[world - 1], total);
+        let mut start = 0;
+        for (index, &cap) in capacities.iter().enumerate() {
+            let owner = index as u32;
+            let range = intervals.range(owner).unwrap();
+            let len = range.end - range.start;
+            assert_eq!(range.start, start);
+            assert!(len <= cap);
+            assert_eq!(intervals.owner_bytes(owner).unwrap(), len.div_ceil(64) * 8);
+            for (rank, local) in [(range.start, 0), (range.end - 1, len - 1)] {
+                assert_eq!(intervals.locate(rank).unwrap(), (owner, local));
+                assert_eq!(intervals.reconstruct(owner, local).unwrap(), rank);
+            }
+            start = range.end;
+        }
+    }
+    let intervals = BitmapOwnerIntervals::fit(u64::MAX, &[1, u64::MAX]).unwrap();
+    let (owner, local) = intervals.locate(u64::MAX - 1).unwrap();
+    assert!(local.checked_mul(2).is_none());
+    assert_eq!(intervals.reconstruct(owner, local).unwrap(), u64::MAX - 1);
+    assert!(intervals.reconstruct(owner, u64::MAX).is_err());
+}
+
 /// A range-preserving permutation of exact IDs for optional bitmap ownership.
 /// Full world*page stripes are rotated; the final incomplete stripe keeps the
 /// cyclic layout. Thus the bitmap's size and rank-local lengths do not change.

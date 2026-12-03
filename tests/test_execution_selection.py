@@ -8,6 +8,44 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
+def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank():
+    from multigpubfs.execution_selection import _weighted_interval_ends, _weighted_interval_workspace
+    from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM
+    from multigpubfs.segmented_profile import batch_profile_geometry
+
+    ends = [1, 2**32 + 2]
+    ranks = [{"exact_exchange": True, "bitmap_domain": ends[-1], "bitmap_weighted_owner_ends": ends,
+              "bitmap_logical_owner": physical, "bitmap_owner_rows": end - begin,
+              "bitmap_owner_begin": begin, "bitmap_storage_bits_per_state": 3,
+              "bitmap_owner_layout": "weighted-rank-interval", "product_route_generators": 7,
+              "frontier_tile_index": {"prefix_layout": "flat", "capacity_tiles": 2, "prefix_bytes": 24,
+                                      "scan_workspace_bytes": 128, "sequential_layers": 1},
+              "packet_transport": {"protocol": "nccl_compact_credit_v1", "wire_record_bytes_per_row": 8,
+                                   "destination_global_rank_bytes": 8, "wire_state_bytes_per_row": 0,
+                                   "destination_rank_logical_owner": physical,
+                                   "mixed_rank_action": True, "product_rank_action": True}}
+             for physical, (begin, end) in enumerate(zip([0, ends[0]], ends))]
+    report = {"world": 2, "segment_memory_by_rank": ranks, "status": "COMPLETE", "layer_sizes": [1, 3]}
+    assert _weighted_interval_ends(report, ends[-1]) == ends
+    reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": DENSE_WEIGHTED_INTERVAL_ARM,
+                 "matched_layer_sizes": report["layer_sizes"],
+                 "product_rank_domains": {DENSE_WEIGHTED_INTERVAL_ARM: ends[-1]},
+                 "selected_dense_weighted_interval_ends": ends,
+                 "selected_dense_weighted_interval_workspace": _weighted_interval_workspace(report)}
+    ranks[1]["frontier_tile_index"]["sequential_layers"] = 3
+    assert confirms_execution(reference, report)
+    ranks[1]["frontier_tile_index"]["capacity_tiles"] = 0
+    assert not confirms_execution(reference, report)
+    assert reference["production_direct_rank_confirmed"] is False
+
+    plan = {"rank_plans": [{"batch": 4, "queue_capacity": 8}] * 2,
+            "weighted_dense_owner_ends": ends, "owner_cuts": [0, 2**31, 2**32]}
+    assert batch_profile_geometry(plan) == batch_profile_geometry(dict(plan, owner_cuts=None))
+    assert batch_profile_geometry(plan) != batch_profile_geometry(dict(plan, weighted_dense_owner_ends=[2, ends[-1]]))
+    ranks[1]["bitmap_weighted_owner_ends"] = [2, ends[-1]]
+    assert _weighted_interval_ends(report, ends[-1]) is None
+
+
 def _binary_graph(bits=30):
     # Its first coordinate follows x -> 2*x or 2*x+1. The optional
     # modulus limits the orbit earlier than the default i64 wrap.

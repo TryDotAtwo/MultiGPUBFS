@@ -875,9 +875,84 @@ fn admit(
     let shared_path_queue_bytes = bidirectional
         .then(|| plan.shared_path_queue_bytes())
         .transpose()?;
-    Ok(
-        serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":crate::generic_memory::admission_reserve_bytes()?,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"}),
-    )
+    let weighted_ends = match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL").as_deref() {
+        Ok("1") if segmented && !path_mode && !sorted && requested.is_none() => Some(
+            plan_weighted_dense_owners(g, &rank_plans, &inventory, reserve)?,
+        ),
+        Ok("1") => return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID".into()),
+    };
+    let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
+    if let Some(ends) = weighted_ends {
+        receipt["weighted_dense_owner_ends"] = serde_json::json!(ends);
+        receipt["weighted_dense_admission"] = "LIVE_RANK_ALLOCATION_REQUIRED".into();
+    }
+    Ok(receipt)
+}
+
+/// Assign fixed ranges before starting ranks. This uses CPU geometry and the
+/// saved inventory even when a peer's CUDA device is on another host.
+/// A rank still checks its full workspace and actually allocates before seed.
+fn plan_weighted_dense_owners(
+    graph: &GraphDefinitionV2,
+    plans: &[Plan],
+    inventory: &[serde_json::Value],
+    reserve: u64,
+) -> Result<Vec<u64>> {
+    use crate::permutation_bitmap::{BitmapOwnerIntervals, PositionOrbitDomain};
+
+    if plans.len() < 2
+        || plans.iter().any(|p| !p.compact_transport || p.shards != 1)
+        || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() != Ok("1")
+        || std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() != Ok("dense")
+        || std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() != Ok("1")
+    {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+    }
+    let GraphAction::Permutation { generators, .. } = &graph.action else {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+    };
+    let domain = PositionOrbitDomain::new(&graph.start, generators)?;
+    if domain.size() < plans.len() as u64 || domain.xor_generator_masks(generators).is_some() {
+        return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
+    }
+    let program = domain
+        .rank_transition_program(generators)
+        .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION")?;
+    let descriptor_bytes = 8 * (program.len() + plans.len()) as u64;
+    let capacities = |charge_workspace: bool| {
+        plans
+            .iter()
+            .zip(inventory)
+            .map(|(plan, row)| {
+                // The launch plan's state transport is a conservative shape
+                // estimate for global rank records. CUB and allocator usage
+                // are only known after the actual GPU workspace is prepared.
+                let available = row["free_bytes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(reserve);
+                let bytes = if charge_workspace {
+                    available
+                        .saturating_sub(plan.generator_bytes)
+                        .saturating_sub(plan.transport_bytes())
+                        .saturating_sub(8 * u64::from(plan.batch))
+                        .saturating_sub(descriptor_bytes)
+                } else {
+                    available
+                };
+                let word_bytes = if charge_workspace { 25 } else { 24 };
+                (bytes / word_bytes).saturating_mul(64)
+            })
+            .collect::<Vec<_>>()
+    };
+    // When the estimates are too tight, retain any possible exact layout at
+    // the compulsory plane floor. Actual readiness must still verify it.
+    let intervals = BitmapOwnerIntervals::fit(domain.size(), &capacities(true))
+        .or_else(|_| BitmapOwnerIntervals::fit(domain.size(), &capacities(false)))
+        .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
+    Ok(intervals.ends().to_vec())
 }
 /// Query only this rank's physical GPU; remote IDs must never be queried here.
 pub fn local_info(args: &[String]) -> Result<()> {
@@ -1022,6 +1097,8 @@ struct Launch {
     owner_cuts: Option<Vec<u64>>,
     #[serde(default)]
     segmented_owner_weights: Option<Vec<u64>>,
+    #[serde(default)]
+    weighted_dense_owner_ends: Option<Vec<u64>>,
     #[serde(default)]
     profile_max_layers: Option<u32>,
     #[serde(default)]
@@ -1229,6 +1306,32 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err("GRAPH_TRANSPORT_GEOMETRY".into());
             }
         }
+        let weighted = crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
+        if weighted != launch.weighted_dense_owner_ends.is_some() {
+            return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
+        }
+        if let Some(ends) = &launch.weighted_dense_owner_ends {
+            if !segmented
+                || segmented_path
+                || launch.path_targets.is_some()
+                || launch.path_bidirectional
+                || launch.path_window.is_some()
+                || launch.save_all_states
+                || launch.segmented_owner_weights.is_some()
+                || !launch.plan.compact_transport
+                || launch.plan.shards != 1
+                || packet_job_token.is_none()
+                || !(2..=128).contains(&plans.len())
+            {
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+            }
+            if ends.len() != plans.len()
+                || ends[0] == 0
+                || ends.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_INVALID".into());
+            }
+        }
         if let Some(weights) = &launch.segmented_owner_weights {
             if !segmented
                 || launch.plan.history_algorithm != "HASH"
@@ -1342,6 +1445,9 @@ pub fn run(args: &[String]) -> Result<()> {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
    if let Some(weights) = &launch.segmented_owner_weights {
     descriptor["segmented_owner_weights"] = serde_json::json!(weights);
+   }
+   if let Some(ends) = &launch.weighted_dense_owner_ends {
+    descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
    }
    // The layer cap bounds Dense owner migration's payback horizon and can
    // change whether ranks collectively enter migration before the next layer.
@@ -1788,6 +1894,9 @@ fn run_segmented(
         let identity = crate::segmented_host_ready::runtime_identity()?;
         let mut descriptor = serde_json::json!({"schema":1,"runtime":identity,"graph_digest":digest(g)?,"devices":launch.devices,"world":launch.plan.world,"shards":launch.plan.shards,"elements":launch.plan.elements,"state_bytes":launch.plan.state_bytes,"batch":launch.plan.batch,"queue_capacity":launch.plan.queue_capacity,"history_algorithm":launch.plan.history_algorithm,"history_layers":launch.plan.history_layers,"owner_cuts":launch.owner_cuts,"backend":backend,"external_reserve_bytes":if std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref()==Ok("1"){Some(crate::generic_memory::admission_reserve_bytes()?)}else{None}});
         descriptor["traversal_generators"] = traversal_graph.generator_count().into();
+        if let Some(ends) = &launch.weighted_dense_owner_ends {
+            descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
+        }
         crate::session_cache::begin(format!(
             "{}:{}",
             backend,
@@ -1893,6 +2002,7 @@ fn run_segmented(
             nearest,
             launch.save_all_states,
             launch.segmented_owner_weights.as_deref(),
+            launch.weighted_dense_owner_ends.as_deref(),
         )?;
         (bfs, None)
     };
