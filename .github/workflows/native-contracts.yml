@@ -118,6 +118,7 @@ jobs:
           tests/test_cayleypy_backend.py tests/test_bitmap_pack4_option.py tests/test_segmented_shard_policy.py
           tests/test_segment_strategy.py tests/test_segmented_capacity_policy.py tests/test_segmented_failure_supervisor.py
           tests/test_native_failure.py
+          tests/test_nccl_preflight.py tests/test_preflight_backend.py
           tests/test_profile_registry.py tests/test_profile_selection.py tests/test_atlas.py
           tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py
           tests/test_host_memory.py tests/test_external_pilots.py tests/test_external_pilot_deadline.py
