@@ -1037,6 +1037,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
     "tmpfs", "tmpfs-short", "tmpfs-different-cgroup", "tmpfs-explicit-over-budget",
+    "tmpfs-explicit-cgroup", "tmpfs-explicit-cgroup-unsupported",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -1047,6 +1048,10 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     tmpfs = case.startswith("tmpfs")
     admission_only = case in {"fallback", "tmpfs-short"}
     explicit_over_budget = case == "tmpfs-explicit-over-budget"
+    explicit_cgroup = case in {"tmpfs-explicit-cgroup", "tmpfs-explicit-cgroup-unsupported"}
+    cgroup_unsupported = case == "tmpfs-explicit-cgroup-unsupported"
+    cgroup_identity = "a" * 64 if explicit_cgroup else None
+    manual_tmpfs_limits = ("/dev/shm", str(3 << 20), None, None, str(9 << 20))
     arm = memory_admission.TMPFS_HISTORY_ARM if tmpfs else memory_admission.COLD_HISTORY_ARM
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
     for path in paths:
@@ -1083,6 +1088,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             "segmented_exact_cold_history_v1": True,
             "segmented_exact_cold_history_rank_budget_v1": case != "missing-abi" or current_thread() is coordinator,
             memory_admission.COLD_HISTORY_TMPFS_ABI: tmpfs,
+            memory_admission.COLD_HISTORY_TMPFS_CGROUP_ABI: explicit_cgroup and (
+                not cgroup_unsupported or current_thread() is coordinator
+            ),
             "graph_save_all_states_v1": True,
             "graph_profile_state_archive_v1": not archive_without_pilots or current_thread() is coordinator,
             "graph_state_archive_rank_budget_v1": case != "archive-old" or current_thread() is coordinator,
@@ -1098,7 +1106,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             rank = int(current_thread() is not coordinator)
             return {"node": "shared-kernel", "directory": str(paths[rank]), "ram_bytes": 128 << 20,
                     "tmpfs_bytes": 256 << 20, "tmpfs_device": "0:42",
-                    "tmpfs_group": "other" if rank and case == "tmpfs-different-cgroup" else "shared"}
+                    "tmpfs_group": "other" if rank and case == "tmpfs-different-cgroup" else "shared",
+                    "tmpfs_cgroup_identity": cgroup_identity}
         if explicit_archive:
             return {"node": "shared-kernel", "directory": str(path), "ram_bytes": 256 << 20,
                     "disk_bytes": (256 if current_thread() is coordinator else 384) << 20}
@@ -1136,7 +1145,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     def run_graph(_graph, output, *, device, _native_env, **options):
         limits = tuple(_native_env.get(key) for key in keys)
         if limits[0] is not None:
-            assert limits == expected_budget(device)
+            assert limits == (manual_tmpfs_limits if explicit_cgroup else expected_budget(device))
+            assert _native_env.get(host_memory.HISTORY_TMPFS_CGROUP_ENV) == cgroup_identity
             assert options["memory_backend"] == "segmented24"
             assert options["segment_strategy"] == "batch"
             assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
@@ -1204,6 +1214,8 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
                 (keys[0], keys[1], host_memory.HISTORY_TMPFS_ENV),
                 ("/dev/shm", str(4 << 20), str(12 << 20)),
             ))
+        if explicit_cgroup:
+            return "native", {key: value for key, value in zip(keys, manual_tmpfs_limits) if value is not None}
         if explicit_archive:
             rank = 0 if current_thread() is coordinator else 1
             return "native", {archive_env: str(budgets[rank].archive_disk_bytes)}
@@ -1246,8 +1258,10 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     try:
         with ThreadPoolExecutor(1) as pool:
             worker = pool.submit(peers[1].serve)
-            if explicit_over_budget:
-                with pytest.raises(RuntimeError, match="EXACT_HISTORY_TMPFS_EXCEEDS_SHARED_BUDGET"):
+            if explicit_over_budget or cgroup_unsupported:
+                reason = ("EXACT_HISTORY_TMPFS_CGROUP_NATIVE_UNAVAILABLE" if cgroup_unsupported
+                          else "EXACT_HISTORY_TMPFS_EXCEEDS_SHARED_BUDGET")
+                with pytest.raises(RuntimeError, match=reason):
                     peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", None)
                 peers[0].stop()
                 worker.result(timeout=5)
@@ -1259,6 +1273,11 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             )
             peers[0].stop()
             worker.result(timeout=5)
+        if explicit_cgroup:
+            assert report["status"] == "COMPLETE"
+            assert not prepared
+            assert production == dict.fromkeys(range(2), (manual_tmpfs_limits, None))
+            return
         assert (report["execution_selection"]["selected"] == arm) == enabled
         if admission_only:
             assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"

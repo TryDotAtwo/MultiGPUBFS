@@ -287,9 +287,10 @@ class Cluster:
         from .api import _traversal_exchange_env
         from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
-        from .host_memory import (ColdHistoryBudget, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
-                                  cold_history_budgets, cold_history_inventory, parse_archive_disk_budget,
-                                  tmpfs_history_budgets)
+        from .host_memory import (
+            ColdHistoryBudget, HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
+            cold_history_budgets, cold_history_inventory, parse_archive_disk_budget, tmpfs_history_budgets,
+        )
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
@@ -297,7 +298,8 @@ class Cluster:
         )
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
-                                       COLD_HISTORY_TMPFS_ABI, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
+                                       COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+                                       DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
@@ -542,6 +544,11 @@ class Cluster:
                 return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_INVALID_BUDGET"}
             if ram_request > tmpfs_budget.ram_bytes or file_request > tmpfs_budget.tmpfs_bytes:
                 return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_EXCEEDS_SHARED_BUDGET"}
+            if tmpfs_budget.tmpfs_cgroup_identity is not None:
+                if capabilities.get(COLD_HISTORY_TMPFS_CGROUP_ABI) is not True:
+                    return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_CGROUP_NATIVE_UNAVAILABLE"}
+                env = dict(env)
+                env.setdefault(HISTORY_TMPFS_CGROUP_ENV, tmpfs_budget.tmpfs_cgroup_identity)
         autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
