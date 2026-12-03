@@ -331,6 +331,7 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
 def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
     from dataclasses import replace
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+    from multigpubfs.segmented_profile import batch_profile_geometry
 
     coordinator = current_thread()
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
@@ -338,13 +339,17 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     variants = {f"geometry_{shards}": (shards, batch)
                 for shards, batch in [(2, 1024), (4, 512), (8, 256), (16, 128)]}
     winner = "geometry_16"
-    admitted_plan = {"plan": {"shards": 16, "batch": 128}, "segment_rows": 4096}
+    rank_plan = dict(shards=16, batch=128, world=2, queue_capacity=1024, capacity=4096, state_bytes=16)
+    admitted_plan = {"plan": rank_plan, "rank_plans": [rank_plan] * 2,
+                     "owner_cuts": [0, 1 << 31, 1 << 32], "segment_rows": 4096}
+    geometry = dict(shards=16, batch=128, admission=batch_profile_geometry(admitted_plan), segment_rows=4096)
+    physical_free = 9 << 30
     observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
 
     def derive(definition, _native, arm, env, inventory, deadline, *, scratch):
         assert current_thread() is coordinator and definition.digest() == graph.digest()
         assert arm.memory == baseline and env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
-        assert [row["free_bytes"] for row in inventory] == [9 << 30] * 2
+        assert [row["free_bytes"] for row in inventory] == [physical_free] * 2
         assert scratch == tmp_path
         observed["derive"].append(deadline)
         return {
@@ -365,14 +370,15 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         observed["pilot"].append((cluster.placement.rank, deadline))
-        return {"selected": winner, "geometry": dict(admitted_plan["plan"], admission=None, segment_rows=4096),
+        return {"selected": winner, "geometry": geometry,
                 "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
+                             "selected_rank_geometry": [rank_plan] * 2,
                              "matched_layer_sizes": [1, 2, 3]}}
 
-    def readmit(_graph, _native, env, _inventory, cluster, geometry):
+    def readmit(_graph, _native, env, inventory, cluster, requested_geometry):
         assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
-        assert geometry == dict(admitted_plan["plan"], admission=None, segment_rows=4096)
-        observed["live"].append(geometry)
+        assert requested_geometry == geometry
+        observed["live"].append([row["physical_free_bytes"] for row in inventory])
         return admitted_plan if live_accepts else None
 
     def run_graph(_graph, output, *, device, _native_env, **options):
@@ -384,7 +390,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         observed["production"][device] = tuple(options.get(name) for name in (
             "shards", "_batch", "owner_lanes", "_external_admission", "autotune", "segment_rows",
         ))
-        return {"status": "COMPLETE", "layer_sizes": [1, 2, 3]}
+        return {"status": "COMPLETE", "layer_sizes": [1, 2, 3],
+                "rank_plans": [rank_plan] * 2 if options.get("_external_admission") else None}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
@@ -400,7 +407,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: baseline)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
-        "device": device, "free_bytes": 10 << 30, "physical_free_bytes": 9 << 30,
+        "device": device, "free_bytes": 10 << 30, "physical_free_bytes": physical_free,
         "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
     })
 
@@ -412,10 +419,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     worker = Thread(target=peers[1].serve, daemon=True)
     worker.start()
     try:
-        report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "balanced", None)
-        peers[0].stop()
-        worker.join(5)
-        assert not worker.is_alive()
+        session = open_session(gpus=2)
+        report = peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None)
         assert len(observed["derive"]) == 1 and observed["derive"] == observed["preflight"]
         assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
         assert dict(observed["pilot"])[0] == observed["derive"][0]
@@ -423,11 +428,31 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         if live_accepts:
             binding = {"plan": admitted_plan, "artifacts": {"native": "bin", "cuda": "lib"}}
             assert report["execution_selection"]["selected"] == winner
+            assert report["execution_selection"]["production_geometry_confirmed"]
             assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
+
+            # Resident storage reduces physical free VRAM but the reusable
+            # allocation and current plan still fit on both ranks.
+            physical_free = 6 << 30
+            observed["production"].clear()
+            repeated = peers[0].traverse(session, graph, tmp_path / "repeated", "balanced", None)
+            assert repeated["execution_selection"]["reused"] is True
+            assert repeated["execution_selection"]["production_prefix_confirmed"] is True
+            assert len(observed["pilot"]) == 2
+            assert observed["live"] == [[9 << 30] * 2, [6 << 30] * 2]
+            assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
+
+            changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
+            assert "reused" not in changed["execution_selection"]
+            assert len(observed["pilot"]) == 4
         else:
             assert report["execution_selection"]["selected"] == "balanced_default"
             assert report["execution_selection"]["status"] == "LIVE_ADMISSION_FALLBACK"
             assert observed["production"] == dict.fromkeys(range(2), (None, None, None, None, False, None))
+            assert not peers[0]._execution_profiles
+        peers[0].stop()
+        worker.join(5)
+        assert not worker.is_alive()
     finally:
         for store in stores:
             store.close()
