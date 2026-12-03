@@ -1778,3 +1778,19 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     assert automatic_dense(rotating, caps, {}, {}, lambda: [{"free_bytes": 24}]) == (None, None)
     assert automatic_dense(graph, dict(caps, bitmap_dense_binary_matrix_v1=False), {}, {},
                            lambda: [{"free_bytes": 24}]) == (None, None)
+
+    # Cyclic ownership of 8192 ranks gives the first 64 owners one extra word
+    # on a 127-rank inventory. The remaining owners need only 24 bytes each.
+    identity = [int(row == col) for row in range(14) for col in range(14)]
+    signed_flips = []
+    for row in range(13):
+        move = identity.copy()
+        move[row * 14 + 13] = -1
+        signed_flips.append((move, 2))
+    distributed = GraphDefinition.matrix(14, 1, signed_flips, [0] * 13 + [1])
+    inventory = [{"free_bytes": 48}] * 64 + [{"free_bytes": 24}] * 63
+    assert automatic_dense(distributed, caps, {}, {}, lambda: inventory,
+                           compact_allowed=True)[1] == (8192, False)
+    inventory[0], inventory[-1] = inventory[-1], inventory[0]
+    assert automatic_dense(distributed, caps, {}, {}, lambda: inventory,
+                           compact_allowed=True) == (None, None)

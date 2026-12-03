@@ -360,9 +360,11 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
               or save_all_states and capabilities.get("bitmap_dense_product_archive_v1") is not True):
             return reject("BINARY_MATRIX_COMPACT_RANK_UNAVAILABLE")
         planes = [3 * size for size in bitmap_bytes_by_rank(domain, len(budgets))]
-        if min(budgets) < max(planes):
+        # Rank zero owns the compressed seed, so the native cyclic map is
+        # already in physical rank order, including the rounded final words.
+        if any(budget < required for budget, required in zip(budgets, planes)):
             return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
-                          minimum_plane_bytes=min(planes), available_bytes_by_rank=budgets)
+                          plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
         reason = "CERTIFIED_BINARY_MATRIX_RANK"
         if diagnostics is not None:
             diagnostics.update(status="CANDIDATE", reason=reason, rank_domain=domain,

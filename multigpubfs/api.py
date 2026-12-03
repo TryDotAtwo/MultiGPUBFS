@@ -252,6 +252,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
+            "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
         }[backend],
     })
 
