@@ -1530,6 +1530,43 @@ def test_maxmemory_uses_balanced_prefix_winner_for_slowdown(compact_peak, winner
     assert compact["slowdown_limit"] == slowdown_limit
 
 
+def test_maxmemory_uses_heavy_balanced_winner_but_compares_whole_prefix_peaks_and_time():
+    depth = 18
+    measurements = {
+        "current": (10.0, 8.0, 1400),
+        "ranked": (11.0, 2.0, 900),
+        "compact": (60.0, 55.0, 700),
+    }
+
+    def launch(candidate, target, checkpoint, phase_end):
+        assert checkpoint == depth
+        whole, heavy, peak = measurements[candidate]
+        early = whole - heavy
+        stamps = [early * layer / (depth - 2) for layer in range(depth - 1)]
+        stamps += [early + heavy / 2, whole]
+        return dict(_prefix_report(checkpoint, whole, [peak << 20, (peak - 20) << 20]),
+                    layer_committed_seconds=stamps, physical_devices_by_rank=["GPU-a", "GPU-b"],
+                    physical_peak_scope="device_wide", physical_baseline_bytes_by_rank=[100 << 20, 100 << 20])
+
+    def choose(preset):
+        return choose_execution(_binary_graph(), measurements, preset, monotonic() + 2, launch, pilot_depth=depth)
+
+    balanced, baseline = choose("balanced")
+    selected, evidence = choose("maxmemory")
+    assert balanced == selected == evidence["balanced_reference"] == "ranked"
+    assert baseline["heavy_window_checkpoints"] == [depth - 2, depth]
+    assert evidence["scope"] == baseline["scope"] == "MATCHED_PREFIX"
+    assert evidence["balanced_reference_work"] == {
+        "candidate": balanced, "timing_basis": "heavy_commit_seconds",
+        "expansion_checkpoints": baseline["heavy_window_checkpoints"],
+    }
+    assert evidence["timing_basis"] == "commit_seconds"
+    assert evidence["status"] == "NO_ADMISSIBLE_MEMORY_GAIN"
+    compact = next(row for row in evidence["attempts"] if row["candidate"] == "compact")
+    assert compact["slowdown_vs_balanced"] == pytest.approx(60.0 / 11.0)
+    assert compact["slowdown_limit"] == 4.0
+
+
 @pytest.mark.parametrize("stamped, depth_gap", [(False, 0), (True, 0), (True, 2)])
 def test_time_limited_prefix_compares_only_at_same_commit_boundary(stamped, depth_gap):
     def launch(candidate, target, depth, phase_end):

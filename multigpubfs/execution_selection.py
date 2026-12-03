@@ -318,6 +318,23 @@ def _wide_sender_counts_between(row, first, last):
 
 def _choose_measured(preset, reports, evidence, stamps=None):
     base, *alternatives = reports
+    balanced_reference_work = None
+    if preset == "maxmemory" and base["scope"] == "MATCHED_PREFIX" and stamps:
+        # Replay balanced's ranking on the original reports. Its
+        # representative window can choose a different reference, while the
+        # slowdown and physical peaks here still cover the whole common cap.
+        reference_evidence = {
+            "status": "INCONCLUSIVE",
+            "candidates": evidence["candidates"],
+            "product_rank_domains": evidence.get("product_rank_domains", {}),
+        }
+        reference, decision = _choose_measured("balanced", [dict(row) for row in reports], reference_evidence, stamps)
+        if decision.get("timing_basis") == "heavy_commit_seconds":
+            balanced_reference_work = {
+                "candidate": reference,
+                "timing_basis": decision["timing_basis"],
+                "expansion_checkpoints": decision["heavy_window_checkpoints"],
+            }
     # Both history policies can add substantial work or allocations after
     # a short probe. Only complete traversals establish their performance.
     full_history_arms = {"hash_full_history", *COLD_HISTORY_MEDIA}
@@ -734,8 +751,12 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
     margin = 0.9 if base["scope"] == "MATCHED_PREFIX" else 1.0
-    # Apply the balanced winner rule to the reference used for both presets.
     balanced = fastest if fastest[timing] < margin * base[timing] else base
+    if balanced_reference_work is not None:
+        evidence["balanced_reference_work"] = balanced_reference_work
+        balanced = next((row for row in comparable if row["candidate"] == balanced_reference_work["candidate"]), None)
+        if balanced is None:
+            return base["candidate"], evidence
     evidence.update(scope=base["scope"], timing_basis=timing, matched_depth=base["last_depth"],
                     matched_states=base["states"], balanced_reference=balanced["candidate"],
                     matched_layer_sizes=base["layer_sizes"], compared_candidates=[row["candidate"] for row in comparable],
