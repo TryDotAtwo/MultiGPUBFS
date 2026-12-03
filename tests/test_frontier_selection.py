@@ -882,8 +882,7 @@ def test_dense_delegation_reuses_the_certified_adjacent_control():
     assert DENSE_GENERATION_ARM not in compile_arms()
 
 
-def test_mixed_interval_generation_compiles_supported_schedule_only_on_one_host(monkeypatch):
-    from multigpubfs import owner_layout_evidence
+def test_mixed_interval_generation_compiles_supported_schedule_only_on_one_host():
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
         BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI, DENSE_INTERVAL_GENERATION_ARM,
@@ -891,14 +890,13 @@ def test_mixed_interval_generation_compiles_supported_schedule_only_on_one_host(
     )
 
     graph = GraphDefinition.permutation(
-        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)),
+        [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], [10, 11, 11, 20, 21, 21],
     )
     capabilities = dict.fromkeys((BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                   BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI), True)
     product = RankedDenseArm(TraversalMemory(
         "permutation_bitmap", "atomic", "TEST", {"transport": "compact"}, WorkerPlan(direct_rank="1"),
     ), 9)
-    monkeypatch.setattr(owner_layout_evidence, "mixed_rank_prefers_interval", lambda *args, **kwargs: True)
     flags = "MGBFS_SEGMENT_GENERATION_OVERLAP"
 
     def arms(on_one_host, env=None):
