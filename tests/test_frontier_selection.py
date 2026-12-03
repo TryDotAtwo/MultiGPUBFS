@@ -1391,7 +1391,7 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
     interval = arms[DENSE_MIXED_INTERVAL_ARM]
     control_args, control_env = control.memory.compile_launch({})
     interval_args, interval_env = interval.memory.compile_launch({})
-    assert control.domain == interval.domain == 16
+    assert control.rank_domain == interval.rank_domain == 16
     assert control_args == interval_args
     assert interval_env == {**control_env, MIXED_INTERVAL_ENV: "1"}
 
