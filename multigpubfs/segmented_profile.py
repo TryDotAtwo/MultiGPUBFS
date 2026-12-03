@@ -17,7 +17,10 @@ def _fixed_plan(plan):
 
 
 def batch_profile_geometry(admission):
-    return [admission["owner_cuts"], [
+    ownership = admission["owner_cuts"]
+    if "weighted_dense_owner_ends" in admission:
+        ownership = {"weighted_dense_owner_ends": admission["weighted_dense_owner_ends"]}
+    return [ownership, [
         dict(_fixed_plan(plan), batch=plan["batch"], queue_capacity=plan["queue_capacity"])
         for plan in admission["rank_plans"]
     ]]

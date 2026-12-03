@@ -803,7 +803,7 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_ends",
-                  "compact_carousel_shape", "compact_hash_pin_shape"):
+                  "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1202,13 +1202,26 @@ def _weighted_interval_ends(report, domain):
         return None
     begin = 0
     for device, (rank, end) in enumerate(zip(ranks, ends)):
+        packet = rank["packet_transport"]
         if (type(end) is not int or end <= begin or rank.get("bitmap_weighted_owner_ends") != ends
                 or rank.get("bitmap_owner_layout") != "weighted-rank-interval"
                 or rank.get("bitmap_logical_owner") != device or rank.get("bitmap_owner_rows") != end - begin
-                or rank["packet_transport"].get("wire_record_bytes_per_row") != 8):
+                or rank.get("bitmap_owner_begin") != begin or rank.get("bitmap_storage_bits_per_state") != 3
+                or packet.get("destination_rank_logical_owner") != device
+                or packet.get("destination_global_rank_bytes") != 8
+                or packet.get("wire_record_bytes_per_row") != 8 or packet.get("wire_state_bytes_per_row") != 0
+                or packet.get("mixed_rank_action") is not True or packet.get("product_rank_action") is not True):
             return None
         begin = end
     return ends
+
+
+def _weighted_interval_workspace(report):
+    indexes = _dense_prefix_indexes(report)
+    if indexes is None:
+        return None
+    # Counters accumulate as BFS advances. Only the allocated plan must match.
+    return [{key: value for key, value in index.items() if key != "sequential_layers"} for index in indexes]
 
 
 def _dense_color_layout(report, domain, candidate):
@@ -1766,7 +1779,10 @@ def confirms_execution(selection, report):
             confirmed = shape is not None and shape == selection.get("selected_dense_mixed_interval_shape")
         elif selected == DENSE_WEIGHTED_INTERVAL_ARM:
             ends = _weighted_interval_ends(report, domain)
-            confirmed = ends is not None and ends == selection.get("selected_dense_weighted_interval_ends")
+            workspace = _weighted_interval_workspace(report)
+            confirmed = (ends is not None and ends == selection.get("selected_dense_weighted_interval_ends")
+                         and workspace is not None
+                         and workspace == selection.get("selected_dense_weighted_interval_workspace"))
         else:
             confirmed = _product_rank_evidence(report, domain) is not None
         selection["production_direct_rank_confirmed"] = confirmed
@@ -2201,10 +2217,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["dense_mixed_interval_shape"] = shape
             if candidate == DENSE_WEIGHTED_INTERVAL_ARM:
                 ends = _weighted_interval_ends(report, product_domain)
-                if ends is None:
+                workspace = _weighted_interval_workspace(report)
+                if ends is None or workspace is None:
                     attempt["comparison_excluded"] = "WEIGHTED_INTERVAL_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_weighted_interval_ends"] = ends
+                attempt["dense_weighted_interval_workspace"] = workspace
             if candidate == LOCAL_DIRECT_RANK_ARM:
                 action = _local_direct_rank_evidence(report, local_domain)
                 if action is None:
