@@ -2001,7 +2001,7 @@ impl SegmentedDistributedBfs {
         &mut self,
         visited_count: u64,
         profile_max_layers: Option<u32>,
-        boundary_stop: impl FnOnce() -> u32,
+        boundary_stop: impl Fn() -> u32,
     ) -> Result<u32> {
         use mgbfs_cuda::ffi::mgbfs_nccl_all_gather_pair_u64;
 
@@ -2350,12 +2350,16 @@ impl SegmentedDistributedBfs {
         {
             return Err("BITMAP_MIGRATION_FRONTIER_COUNT".into());
         }
-        self.copy_dense_owner_planes(
+        let stop = self.copy_dense_owner_planes(
             planes.as_ref(),
             &copies,
             new_owner_len,
             [banks[0], banks[1]],
+            boundary_stop,
         )?;
+        if stop != 0 {
+            return Ok(stop);
+        }
         let updated_map: Vec<_> = after.into_iter().map(|rank| rank as u32).collect();
         let uploaded = (|| -> Result<()> {
             let map_bytes = std::mem::size_of_val(updated_map.as_slice());
@@ -2505,14 +2509,16 @@ impl SegmentedDistributedBfs {
     }
 
     /// Populate independently allocated bitmap planes at a drained layer boundary.
-    /// The caller publishes the destination only after every rank has completed.
+    /// Vote on stop after draining all copies. The caller can discard staged
+    /// planes without changing live ownership if any rank requests a stop.
     fn copy_dense_owner_planes(
         &mut self,
         staged: Option<&(RawBuffer, DenseBitmap)>,
         copies: &[BitmapOwnerCopy],
         owner_len: u64,
         counts: [u64; 2],
-    ) -> Result<()> {
+        boundary_stop: impl FnOnce() -> u32,
+    ) -> Result<u32> {
         self.connect_packet_control()?;
         let rank = self.rank as usize;
         let world = self.plan.world as usize;
@@ -2589,7 +2595,7 @@ impl SegmentedDistributedBfs {
             return Err("BITMAP_MIGRATION_PREPARE".into());
         }
         let (local, wire) = prepared?;
-        let transfer = (|| -> Result<()> {
+        let transfer = (|| -> Result<u32> {
             for (copy, from, to, width) in local {
                 if let (Some(from), Some(to)) = (from, to) {
                     crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
@@ -2612,8 +2618,7 @@ impl SegmentedDistributedBfs {
                 dense.rebuild_migrated_index(owner_len, counts, stream)?;
             }
             self.wait_boundary_stream()?;
-            self.vote(0)?;
-            Ok(())
+            self.vote(boundary_stop())
         })();
         if transfer.is_err() {
             self.signal_packet_failure();
