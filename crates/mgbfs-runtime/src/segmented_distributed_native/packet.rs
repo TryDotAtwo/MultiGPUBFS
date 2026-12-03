@@ -2452,7 +2452,9 @@ impl PacketRuntime {
         let preoffer = crate::segmented_packet_transport::successor_offer_enabled(
             plan.world,
             plan.parent_transport,
-            std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER").ok().as_deref(),
+            std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER")
+                .ok()
+                .as_deref(),
         );
         let mut transport = Self::new_exchange(
             config,
