@@ -2016,6 +2016,7 @@ pub struct SegmentedDistributedBfs {
     dense_pull_workspace: Option<dense::DensePullWorkspace>,
     reuse_dense_pull_workspace: bool,
     dense_pull_workspace_reused_layers: u64,
+    dense_pull_frontier_clear_bytes_avoided: u64,
     dense_first_pull_depth: Option<u64>,
     dense_pull_unseen_by_rank: Option<Vec<u64>>,
     dense_tail_pull_layers: u64,
@@ -4832,6 +4833,7 @@ impl SegmentedDistributedBfs {
             dense_pull_workspace: None,
             reuse_dense_pull_workspace: !save_all_states,
             dense_pull_workspace_reused_layers: 0,
+            dense_pull_frontier_clear_bytes_avoided: 0,
             dense_first_pull_depth: None,
             dense_pull_unseen_by_rank,
             dense_tail_pull_layers: 0,
@@ -5331,6 +5333,8 @@ impl SegmentedDistributedBfs {
             out["dense_pull_layers"] = self.dense_pull_layers.into();
             out["dense_pull_workspace_reused_layers"] =
                 self.dense_pull_workspace_reused_layers.into();
+            out["dense_pull_frontier_clear_bytes_avoided"] =
+                self.dense_pull_frontier_clear_bytes_avoided.into();
             if let Some(depth) = self.dense_first_pull_depth {
                 out["dense_first_pull_depth"] = depth.into();
             }
@@ -5726,12 +5730,14 @@ impl Drop for SegmentedDistributedBfs {
 impl SegmentedDistributedBfs {
     // The main stream and all owner lanes are drained before retiring or
     // rebuilding a segment. A shard has exactly one accepting lane at a time.
-    fn maintain(&mut self, bank: u32) -> Result<u32> {
+    fn maintain(&mut self, bank: u32, prepared_dense_pull: bool) -> Result<u32> {
         let st = self.base.stream.ptr;
         let error = self.control.at::<u32>(8);
         if let Some(bitmap) = &self.bitmap {
             if let Some(dense) = &bitmap.dense {
-                dense.clear(bank, bitmap.owner_len, self.bank_totals[bank as usize], st)?;
+                if !prepared_dense_pull || dense.full_pull_overwrite_bytes() == 0 {
+                    dense.clear(bank, bitmap.owner_len, self.bank_totals[bank as usize], st)?;
+                }
             }
             for bucket in &mut self.segments {
                 for seg in bucket {
@@ -7733,11 +7739,15 @@ impl SegmentedDistributedBfs {
         }
         // Both directions use the same committed frontiers. Release Pull's
         // scratch before Push can allocate storage or sample a retired bank.
-        let pull_request = self.dense_pull_request()?;
+        let pull_request = if self.packet.is_some() {
+            self.dense_pull_request()?
+        } else {
+            None
+        };
         if pull_request.is_none() {
             self.release_dense_pull_workspace();
         }
-        let defer_dense_index = pull_request.is_some();
+        let mut prepared_pull = None;
         let maintenance = (|| -> Result<u32> {
             self.snapshot_previous_before_reuse()?;
             if let Err(error) =
@@ -7752,9 +7762,15 @@ impl SegmentedDistributedBfs {
                 }));
                 return Ok(code);
             }
-            let code = self.maintain(future)?;
+            // Confirm admission before retiring the future bitmap. Once
+            // admitted, Pull writes every word. A declined request still
+            // clears the bitmap and builds the Push index as usual.
+            if let Some(request) = pull_request {
+                prepared_pull = self.prepare_dense_pull(request)?;
+            }
+            let code = self.maintain(future, prepared_pull.is_some())?;
             if code == 0 {
-                if !defer_dense_index {
+                if prepared_pull.is_none() {
                     self.index_dense_push_frontier(&self.current)?;
                 }
                 if let Some(eager_tail) = self.hash_eager_tail {
@@ -7850,11 +7866,8 @@ impl SegmentedDistributedBfs {
             let mut rank_prefilter_layer = None;
             let mut dense_pull = None;
             let layer_had_work = if self.packet.is_some() {
-                if let Some(request) = pull_request {
-                    dense_pull = self.try_dense_pull(future, request)?;
-                }
-                if defer_dense_index && dense_pull.is_none() {
-                    self.index_dense_push_frontier(&work)?;
+                if let Some(prepared) = prepared_pull {
+                    dense_pull = Some(self.execute_dense_pull(future, prepared)?);
                 }
                 let packet_work = if dense_pull.is_some() {
                     &[][..]

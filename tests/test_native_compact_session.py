@@ -228,7 +228,7 @@ def test_dense_pull_reuses_workspace_across_exact_layer_switches(tmp_path):
         env["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] = f"127.0.0.1:{reserve.getsockname()[1]}"
     env.update(MGBFS_DENSE_PRODUCT_RANK="1", MGBFS_DENSE_ADJACENT_RANK="0",
                MGBFS_DENSE_XOR_PULL="auto", MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE="1",
-               MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0")
+               MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0", MGBFS_BITMAP_DENSE_ACTIVE_INDEX="0")
     bits = 16
     start = list(range(2 * bits))
     generators = []
@@ -249,6 +249,15 @@ def test_dense_pull_reuses_workspace_across_exact_layer_switches(tmp_path):
     assert prefix["layer_sizes"] == expected[:9]
     assert complete["status"] == "COMPLETE" and complete["layer_sizes"] == expected
     assert complete["rank_worker_pids"] == prefix["rank_worker_pids"]
+    terminal = [value ^ 1 for value in start]
+    previous = []
+    for left in range(0, len(start), 2):
+        state = terminal.copy()
+        state[left:left + 2] = start[left:left + 2]
+        previous.append(state)
+    committed = json.loads((tmp_path / "complete" / "states.json").read_text())
+    assert committed["current"] == [terminal]
+    assert sorted(committed["previous_small"]) == sorted(previous)
     for report, layers in ((prefix, 1), (complete, 3)):
         ranks = report["segment_memory_by_rank"]
         assert len(ranks) == 2
@@ -257,6 +266,8 @@ def test_dense_pull_reuses_workspace_across_exact_layer_switches(tmp_path):
             assert rank["dense_first_pull_depth"] == 7
             assert rank["dense_pull_layers"] == layers
             assert rank["dense_pull_workspace_reused_layers"] == layers - 1
+            assert rank["frontier_tile_index"]["capacity_tiles"] == 0
+            assert rank["dense_pull_frontier_clear_bytes_avoided"] == layers * rank["bitmap_bytes"]
 
 
 @pytest.mark.skipif(

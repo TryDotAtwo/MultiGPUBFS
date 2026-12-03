@@ -943,6 +943,16 @@ impl DenseBitmap {
         }
     }
 
+    // An indexed Pull still uses the existing CUDA mark contract, which
+    // relies on zero words to register the tile's first discovery.
+    pub(super) fn full_pull_overwrite_bytes(&self) -> u64 {
+        if self.active.is_none() && self.colors.is_none() {
+            self.bank_bytes as u64
+        } else {
+            0
+        }
+    }
+
     pub(super) fn index_stats(&self) -> serde_json::Value {
         serde_json::json!({
             "capacity_tiles": self.active.as_ref().map_or(0, |active| active.layout.capacity),
@@ -1629,9 +1639,17 @@ pub(super) struct DensePullWorkspace {
     table: RawBuffer,
 }
 
+pub(super) struct DensePullPrepared {
+    workspace: DensePullWorkspace,
+    words: usize,
+    tail: bool,
+    reused_workspace: bool,
+}
+
 pub(super) struct DensePullExecution {
     tail: bool,
     reused_workspace: bool,
+    frontier_clear_bytes_avoided: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1905,11 +1923,10 @@ impl SegmentedDistributedBfs {
         }
     }
 
-    pub(super) fn try_dense_pull(
+    pub(super) fn prepare_dense_pull(
         &mut self,
-        future: u32,
         request: DensePullRequest,
-    ) -> Result<Option<DensePullExecution>> {
+    ) -> Result<Option<DensePullPrepared>> {
         let DensePullRequest { bytes, words, tail } = request;
         let cached = self.dense_pull_workspace.take();
         let reused_workspace = cached.is_some();
@@ -1923,11 +1940,31 @@ impl SegmentedDistributedBfs {
             };
             admitted
         };
+        Ok(Some(DensePullPrepared {
+            workspace,
+            words,
+            tail,
+            reused_workspace,
+        }))
+    }
+
+    pub(super) fn execute_dense_pull(
+        &mut self,
+        future: u32,
+        prepared: DensePullPrepared,
+    ) -> Result<DensePullExecution> {
+        let DensePullPrepared {
+            workspace,
+            words,
+            tail,
+            reused_workspace,
+        } = prepared;
         let DensePullWorkspace { frontiers, table } = &workspace;
         let world = self.plan.world as usize;
         let bitmap = self.bitmap.as_ref().ok_or("XOR_PULL_BITMAP")?;
         let plan = bitmap.dense_pull.as_ref().ok_or("DENSE_PULL_PLAN")?;
         let dense = bitmap.dense.as_ref().ok_or("XOR_PULL_FRONTIER")?;
+        let frontier_clear_bytes_avoided = dense.full_pull_overwrite_bytes();
         let (program, moves) = bitmap
             .product_program
             .as_ref()
@@ -2045,10 +2082,11 @@ impl SegmentedDistributedBfs {
         if self.reuse_dense_pull_workspace {
             self.dense_pull_workspace = Some(workspace);
         }
-        Ok(Some(DensePullExecution {
+        Ok(DensePullExecution {
             tail,
             reused_workspace,
-        }))
+            frontier_clear_bytes_avoided,
+        })
     }
 
     pub(super) fn record_committed_dense_pull(
@@ -2062,6 +2100,9 @@ impl SegmentedDistributedBfs {
         self.dense_pull_layers += 1;
         self.dense_first_pull_depth.get_or_insert(source_depth);
         self.dense_pull_workspace_reused_layers += u64::from(execution.reused_workspace);
+        self.dense_pull_frontier_clear_bytes_avoided = self
+            .dense_pull_frontier_clear_bytes_avoided
+            .saturating_add(execution.frontier_clear_bytes_avoided);
         if execution.tail {
             self.dense_tail_pull_layers += 1;
             self.dense_first_tail_pull_depth.get_or_insert(source_depth);
