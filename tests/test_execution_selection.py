@@ -2276,6 +2276,50 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+@pytest.mark.parametrize("fault", [None, "different-owner", "different-batch", "wrong-action"])
+def test_compiled_xor_pull_requires_the_same_push_geometry_and_committed_policy(preset, fault):
+    push, pull = "ranked_dense_product", "ranked_dense_xor_pull"
+    domain = 1 << 22
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
+
+    def launch(candidate, _target, depth, _deadline):
+        is_pull = candidate == pull
+        seconds = 2.5 if candidate == "current" else 1.0
+        if is_pull:
+            seconds = 0.5 if preset == "balanced" else 2.0
+        report = _prefix_report(depth, seconds, [(2 if is_pull else 4) << 30] * 2)
+        if candidate == "current":
+            return report
+        ranks = _mixed_pull_ranks(domain, swapped=is_pull and fault == "different-owner",
+                                  batch=256 if is_pull and fault == "different-batch" else 512)
+        for rank in ranks:
+            rank["bitmap_storage_bits_per_state"] = 3
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if is_pull:
+                rank.update(dense_first_pull_depth=1, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                            dense_pull_action="mixed-radix" if fault == "wrong-action" else "xor",
+                            dense_pull_peer_planes_per_rank=1, dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", push, pull), preset, monotonic() + 3, launch,
+        dense_domains={push: domain, pull: domain},
+    )
+    if fault:
+        assert selected == push
+        assert evidence["xor_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
+        return
+
+    assert selected == pull and evidence["xor_pull_comparison"]["control"] == push
+    production = launch(pull, None, evidence["matched_depth"] + 1, None)
+    assert confirms_execution(evidence, production)
+    for rank in production["segment_memory_by_rank"]:
+        rank.update(dense_pull_exchange="sparse_peers", dense_pull_exchange_workspace_bytes_per_rank=domain // 16)
+    assert not confirms_execution(evidence, production)
+    assert not evidence["production_adaptation_confirmed"]
+
+
 def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monkeypatch, tmp_path):
     import json
     from pathlib import Path
@@ -2761,7 +2805,7 @@ def test_external_trial_bound_includes_finalist_controls_only_on_external_ranks(
     )
     external = candidates[1:]
     assert execution_trial_bound(candidates, "balanced", external) == 12
-    assert execution_trial_bound(candidates, "maxmemory", external) == 11
+    assert execution_trial_bound(candidates, "maxmemory", external) == 12
     assert execution_trial_bound(candidates[:3], "balanced", external) == 2
 
 def test_direct_rank_timing_requires_observed_domain_and_program():
