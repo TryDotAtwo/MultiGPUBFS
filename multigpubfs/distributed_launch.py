@@ -490,6 +490,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
                 dense_domains=dense_domains, fallback=fallback, pilot_depth=depth, excluded=excluded,
                 admitted_fallback=admitted_fallback, pilot_layer_sizes=certified_layers if depth is not None else None,
+                save_all_states=save_all_states,
             )
             if depth is not None:
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
