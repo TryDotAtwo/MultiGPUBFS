@@ -1326,11 +1326,11 @@ class Cluster:
             if registry is not None:
                 job["profile_registry"] = registry
         report = self._dispatch(job, output)
-        if orbit_request is not None and "orbit_refusal" in report:
+        if isinstance(report, dict) and orbit_request is not None and "orbit_refusal" in report:
             from ._topspin import FrontierUnavailable
 
             raise FrontierUnavailable(report["orbit_refusal"])
-        if "tmpfs_refusal" in report:
+        if isinstance(report, dict) and "tmpfs_refusal" in report:
             raise RuntimeError(report["tmpfs_refusal"])
         return report
 
