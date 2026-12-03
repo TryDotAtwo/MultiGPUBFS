@@ -495,13 +495,15 @@ def _registry_topology(legs, resolve_indices):
     reference = legs["balanced"]
     snapshot = reference["before"]
     topology = snapshot["topology"]
+    devices = snapshot["devices"]
+    fallback = topology if len(devices) == 1 else None
     network = reference.get("profile_network")
     if (network is None or resolve_indices is None or
-            not all(gpu.get("pci_bus_id") for gpu in snapshot["devices"])):
-        return topology
+            not all(gpu.get("pci_bus_id") for gpu in devices)):
+        return fallback
     indices = resolve_indices()
-    slots = [indices.get(gpu["uuid"]) for gpu in snapshot["devices"]]
-    return local_profile_topology(topology, slots, network) or topology
+    slots = [indices.get(gpu["uuid"]) for gpu in devices]
+    return local_profile_topology(topology, slots, network) or fallback
 
 
 def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices=None):
@@ -516,6 +518,8 @@ def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices
     if nccl != legs["maxmemory"].get("profile_nccl_library_sha256"):
         return {"status": UNVERIFIED, "reason": "NCCL library provenance differs across preset runs"}
     topology = _registry_topology(legs, resolve_indices)
+    if topology is None:
+        return {"status": UNVERIFIED, "reason": "physical GPU slots could not be verified in rank order"}
     receipts = {}
     inventory = None
     pressure = legs["balanced"]["pressure"]

@@ -22,6 +22,7 @@ def registry_case(tmp_path):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     devices = (4, 2)
     topology = "GPU2 GPU4\nGPU2 X PHB\nGPU4 PHB X\n"
+    layout = local_profile_topology(topology, list(devices), {})
     driver = "535.14"
     reserve = 256 << 20
     inventory = [
@@ -55,7 +56,7 @@ def registry_case(tmp_path):
     catalog = tmp_path / "catalog.json"
     data = json.dumps({"schema": 2, "entries": [{
         "graph_digest": graph.digest(),
-        "hardware": hardware_key(inventory, devices, topology, driver_versions=driver),
+        "hardware": hardware_key(inventory, devices, layout, driver_versions=driver),
         "runtime": runtime,
         "profiles": {"balanced": profile, "max_capacity": dict(profile, bfs_seconds=3.0)},
         "evidence_sha256": evidence_digest,
@@ -64,7 +65,8 @@ def registry_case(tmp_path):
     }]}).encode("utf-8")
     catalog.write_bytes(data)
     return {
-        "graph": graph, "devices": devices, "topology": topology, "driver": driver, "inventory": inventory,
+        "graph": graph, "devices": devices, "topology": topology, "layout": layout,
+        "driver": driver, "inventory": inventory,
         "runtime": runtime, "plan": benchmark_plan, "cuts": cuts, "evidence": evidence_digest, "reserve": reserve,
         "catalog": catalog, "pin": hashlib.sha256(data).hexdigest(), "profile": profile,
         "capabilities": {
@@ -127,6 +129,46 @@ def test_local_profile_resolves_physical_slots_before_registry_lookup(monkeypatc
     assert layout["network"] == {"NCCL_P2P_DISABLE": hashlib.sha256(b"1").hexdigest()}
 
 
+def test_local_registry_never_replays_a_raw_topology_on_another_pair(monkeypatch, registry_case):
+    case = registry_case
+    devices = [0, 1]
+    inventory = [dict(case["inventory"][0], device=device) for device in devices]
+    topology = "GPU0 GPU1 GPU2\nGPU0 X NV2 PHB\nGPU1 NV2 X PHB\nGPU2 PHB PHB X"
+    nvlink = local_profile_topology(topology, [0, 1], {})
+    pcie = local_profile_topology(topology, [0, 2], {})
+    catalog = json.loads(case["catalog"].read_bytes())
+    entry = catalog["entries"][0]
+    entry["hardware"] = hardware_key(inventory, devices, topology, driver_versions=case["driver"])
+    catalog["entries"].append(dict(
+        entry, hardware=hardware_key(inventory, devices, nvlink, driver_versions=case["driver"]),
+        evidence_sha256="e" * 64,
+    ))
+    probes = []
+
+    def graph_plan(command, **_):
+        probes.append(command[1])
+        admission = {"plan": case["plan"], "owner_cuts": case["cuts"]}
+        return CompletedProcess(command, 0, stdout=json.dumps(admission))
+
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "query", graph_plan)
+
+    def select(layout):
+        return profile_selection.select_registry_recipe(
+            {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
+            {}, case["capabilities"], time.monotonic() + 5, catalog=catalog,
+            hardware=lambda: (inventory, devices, layout, case["driver"]), inventory=lambda: inventory,
+            packet_address=None,
+        )
+
+    for layout in (topology, pcie):
+        assert select(layout) == (None, {"status": "NO_COMPATIBLE_PROFILE"})
+    assert not probes
+    recipe, status = select(nvlink)
+    assert recipe is not None and status["evidence_sha256"] == "e" * 64
+    assert probes == ["graph-plan"]
+
+
 def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_case):
     case = registry_case
     inventory = [dict(row, device=0) for row in case["inventory"]]
@@ -155,7 +197,8 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
     ]
     assert metadata == expected_metadata
     catalog = json.loads(case["catalog"].read_bytes())
-    catalog["entries"][0]["hardware"] = hardware_key(inventory, [0, 0], {"rank_metadata": expected_metadata})
+    catalog["entries"][0]["hardware"] = hardware_key(inventory, [0, 0], {"rank_metadata": expected_metadata},
+                                                       require_rank_slots=True)
     case["catalog"].write_text(json.dumps(catalog), encoding="utf-8")
     monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
     admission = {"plan": case["plan"], "owner_cuts": case["cuts"]}
@@ -237,7 +280,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
     monkeypatch.setattr(api, "_require_memory_backend", lambda native, env, backend: case["capabilities"])
     monkeypatch.setattr(autotune, "_system_info", smi)
     monkeypatch.setattr(generic_session.Pool, "inventory", live_inventory)
-    monkeypatch.setattr(profile_selection, "_physical_gpu_slots", lambda *_: None)
+    monkeypatch.setattr(profile_selection, "_physical_gpu_slots", lambda devices, env: list(devices))
     monkeypatch.setattr(profile_selection, "query", graph_plan)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", unavailable_preflight)
     live_runtime = case["runtime"].copy()
@@ -294,7 +337,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
 
 
 @pytest.mark.parametrize("capacity_seconds, drift", [
-    (1.0, None), (3.0, None), (3.0, "geometry"), (3.0, "preflight"), (3.0, "legacy"), (3.0, "nccl"),
+    (1.0, None), (3.0, None), (3.0, "geometry"), (3.0, "preflight"), (3.0, "legacy-runtime"), (3.0, "nccl"),
 ])
 def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     tmp_path, monkeypatch, registry_case, capacity_seconds, drift,
@@ -323,8 +366,7 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
                                 profile_selection.nccl_profile_network({"NCCL_P2P_DISABLE": "1"})))
     nccl_digest = "d" * 64
     legacy_evidence = "e" * 64
-    if drift != "legacy":
-        entry["hardware"] = hardware(topology)
+    if drift != "legacy-runtime":
         entry["runtime"] = dict(case["runtime"], nccl_library_sha256=nccl_digest)
     entry.update(profiles={"balanced": balanced, "max_capacity": capacity},
                  capacity_verification="LOWER_PHYSICAL_PEAK")
@@ -415,21 +457,30 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     assert policy["cross_backend_slowdown_status"] == ("UNVERIFIED" if drift or capacity_faster else bound)
 
 
-@pytest.mark.parametrize("mode", ["rolling", "metadata-timeout", "full-history"])
+@pytest.mark.parametrize("mode", ["rolling", "metadata-timeout", "full-history", "legacy-placement"])
 def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypatch, registry_case, mode):
     case = registry_case
     metadata_timeout = mode == "metadata-timeout"
     retained_history = mode == "full-history"
+    legacy_placement = mode == "legacy-placement"
     if retained_history:
         case["profile"] = dict(case["profile"], banks=1, history_layers=1)
         case["plan"] = dict(case["plan"], history_layers=1)
-        catalog = json.loads(case["catalog"].read_bytes())
-        catalog["entries"][0]["profiles"] = {
-            "balanced": case["profile"], "max_capacity": dict(case["profile"], bfs_seconds=3.0),
-        }
-        data = json.dumps(catalog).encode("utf-8")
-        case["catalog"].write_bytes(data)
-        case["pin"] = hashlib.sha256(data).hexdigest()
+    catalog = json.loads(case["catalog"].read_bytes())
+    metadata = [dict(host=socket.gethostname(), topology=case["topology"], driver=case["driver"], network={})
+                for _ in case["devices"]]
+    if not legacy_placement:
+        for info, slot in zip(metadata, case["devices"], strict=True):
+            info["topology_device"] = slot
+    catalog["entries"][0]["hardware"] = hardware_key(
+        case["inventory"], case["devices"], {"rank_metadata": metadata}, require_rank_slots=not legacy_placement,
+    )
+    catalog["entries"][0]["profiles"] = {
+        "balanced": case["profile"], "max_capacity": dict(case["profile"], bfs_seconds=3.0),
+    }
+    data = json.dumps(catalog).encode("utf-8")
+    case["catalog"].write_bytes(data)
+    case["pin"] = hashlib.sha256(data).hexdigest()
     messages = defaultdict(Future)
 
     class Store:
@@ -500,9 +551,10 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     reports = peers[0].traverse(session, case["graph"], tmp_path / "cluster", "balanced", None)
     assert set(runs) == set(case["devices"])
     assert all(run["_external_inventory"] == cluster_inventory for run in runs.values())
-    if metadata_timeout:
+    if metadata_timeout or legacy_placement:
         assert not plans
-        assert all(report["cluster_profile_registry"]["status"] == "REGISTRY_STARTUP_DEADLINE" for report in reports)
+        expected = "REGISTRY_STARTUP_DEADLINE" if metadata_timeout else "NO_COMPATIBLE_PROFILE"
+        assert all(report["cluster_profile_registry"]["status"] == expected for report in reports)
         assert all(run["autotune"] and "queue_capacity" not in run for run in runs.values())
         return
     assert len(plans) == 1
@@ -610,7 +662,7 @@ def test_registry_skips_incompatible_profiles_without_spending_live_probes(monke
     recipe, status = profile_selection.select_registry_recipe(
         {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
         {"MGBFS_SEGMENT_MAX_ROWS": "2048"}, case["capabilities"], time.monotonic() + 5,
-        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
     )
     assert queried_segment_rows == ["2048"]
@@ -655,7 +707,7 @@ def test_registry_capacity_compares_against_fastest_live_recipe(
     recipe, status = profile_selection.select_registry_recipe(
         {"source": str(case["catalog"]), "sha256": None}, case["graph"], "maxmemory", "fake-native",
         {}, case["capabilities"], time.monotonic() + 5,
-        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
     )
     if reject_fastest:
@@ -705,7 +757,7 @@ def test_registry_replays_one_bank_hash_only_on_comparable_full_history(
         {"source": str(case["catalog"]), "sha256": None}, graph, "balanced", "fake-native",
         {"MGBFS_SEGMENT_FULL_HISTORY": "0"} if mode == "explicit-rolling" else {},
         capabilities, time.monotonic() + 5, catalog=catalog, save_all_states=mode == "archive",
-        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
     )
     if mode == "archive":
@@ -780,7 +832,7 @@ def test_registry_hash_replay_respects_live_lookup_bound(monkeypatch, registry_c
     recipe, status = profile_selection.select_registry_recipe(
         {"source": str(case["catalog"]), "sha256": None}, case["graph"], preset, "fake-native", env,
         capabilities, time.monotonic() + 5,
-        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
     )
     if disable_bound:
@@ -807,7 +859,7 @@ def test_registry_does_not_replay_with_unrecorded_worker_overrides(monkeypatch, 
     recipe, _ = profile_selection.select_registry_recipe(
         {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
         env, case["capabilities"], time.monotonic() + 5,
-        hardware=lambda: (case["inventory"], case["devices"], case["topology"], case["driver"]),
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
         catalog=json.loads(case["catalog"].read_bytes()),
     )

@@ -17,6 +17,7 @@ from multigpubfs.profile_registry import (
     _path,
     export_profiles,
     hardware_key,
+    local_profile_topology,
     main,
     matching_profile,
     publish_github_registry,
@@ -29,7 +30,8 @@ from multigpubfs.traversal_receipt import merge_terminal_evidence, read_terminal
 
 
 RUNTIME = {"native_sha256": "a" * 64, "cuda_library_sha256": "b" * 64}
-TOPOLOGY = "GPU4 GPU2\nGPU4 X PHB\nGPU2 PHB X\n"
+TOPOLOGY_TEXT = "GPU4 GPU2\nGPU4 X PHB\nGPU2 PHB X\n"
+TOPOLOGY = local_profile_topology(TOPOLOGY_TEXT, [4, 2], {})
 INVENTORY = {"devices": [4, 2], "driver_versions": ["535.14", "535.14"], "inventory": [
     {"device": 2, "compute_major": 8, "compute_minor": 6, "sm_count": 28, "total_bytes": 12 << 30},
     {"device": 4, "compute_major": 9, "compute_minor": 0, "sm_count": 132, "total_bytes": 80 << 30},
@@ -105,6 +107,9 @@ def test_pair_export_pin_cache_and_exact_matching(tmp_path, monkeypatch):
     rerun = _case(tmp_path / "maxmemory-rerun", graph, layers, seconds=3.0, pack4=True)
     catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
 
+    with pytest.raises(ValueError, match="RANK_PLACEMENT"):
+        export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY_TEXT, baseline, capacity, catalog, evidence)
+
     def export(candidate):
         return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, candidate, catalog, evidence)
 
@@ -113,8 +118,8 @@ def test_pair_export_pin_cache_and_exact_matching(tmp_path, monkeypatch):
     assert first == again
     verify_publication(catalog, evidence)
     assert len(read_profile_registry(catalog)["entries"]) == 2
-    key = hardware_key(INVENTORY["inventory"], INVENTORY["devices"], TOPOLOGY.replace("\n", "\r\n"),
-                       driver_versions="535.14")
+    normalized = local_profile_topology(TOPOLOGY_TEXT.replace("\n", "\r\n"), [4, 2], {})
+    key = hardware_key(INVENTORY["inventory"], INVENTORY["devices"], normalized, driver_versions="535.14")
     url = "https://raw.githubusercontent.com/owner/repo/" + "a" * 40 + "/profiles.json"
     data = catalog.read_bytes()
     calls = []
@@ -559,7 +564,7 @@ def test_cluster_export_matches_live_rank_topology_with_repeated_local_devices(t
     inventory = [dict(row, device=0) for row in reversed(INVENTORY["inventory"])]
     metadata = [
         {"host": host, "topology": "GPU0\nGPU0 X", "driver": driver,
-         "network": {"NCCL_NET": "Socket"}}
+         "network": {"NCCL_NET": hashlib.sha256(b"Socket").hexdigest()}, "topology_device": 0}
         for host, driver in (("node-a", "535.14"), ("node-b", "545.12"))
     ]
     topology = {"rank_metadata": metadata}
@@ -583,13 +588,23 @@ def test_cluster_export_matches_live_rank_topology_with_repeated_local_devices(t
     assert [rank["sm"] for rank in entry["hardware"]["ranks"]] == [90, 86]
     assert entry["hardware"]["driver_versions"] == ["535.14", "545.12"]
     assert entry["capacity_verification"] == "LOWER_PHYSICAL_PEAK"
+    witness = json.loads((evidence / (entry["evidence_sha256"] + ".json")).read_bytes())
+    # Old evidence can still be audited. Its inferred placements must not hash as bound ones.
+    witness.pop("rank_slots_version")
+    for rank in witness["topology"]["rank_metadata"]:
+        rank.pop("topology_device")
+    legacy = verify_evidence(json.dumps(witness).encode())
+    assert legacy["hardware"] != entry["hardware"]
+    with pytest.raises(ValueError, match="RANK_PLACEMENT"):
+        export_profiles(graph.to_dict(), launch, witness["topology"], baseline, capacity, catalog, evidence)
     # CUDA ordinals and host names are receipt data. Physical rank order determines lookup.
     renamed = [dict(rank, host=f"rack-new-{i}", topology_device=0) for i, rank in enumerate(metadata)]
     renumbered = [dict(row, device=i + 3) for i, row in enumerate(inventory)]
     rows, actual, layout, drivers = cluster_hardware(renamed, renumbered)
-    assert matching_profile(verified, graph.digest(),
-                            hardware_key(rows, actual, layout, driver_versions=drivers), RUNTIME) == entry
-    key = hardware_key(inventory[::-1], devices, {"rank_metadata": metadata[::-1]})
+    assert matching_profile(verified, graph.digest(), hardware_key(
+        rows, actual, layout, driver_versions=drivers, require_rank_slots=True,
+    ), RUNTIME) == entry
+    key = hardware_key(inventory[::-1], devices, {"rank_metadata": metadata[::-1]}, require_rank_slots=True)
     assert matching_profile(verified, graph.digest(), key, RUNTIME) is None
 
     def export():
@@ -622,6 +637,14 @@ def test_same_host_repeated_cuda_ordinals_need_distinct_topology_slots():
     assert hardware_key(rows, [0, 1], {"rank_metadata": ranks}) == key
     assert hardware_key(rows, [0, 1], {"rank_metadata": ranks}, legacy_cluster=True) == hardware_key(
         rows, [0, 1], topology, driver_versions="535.14",
+    )
+    strict_key = hardware_key(rows, [0, 1], ranked, require_rank_slots=True)
+    assert strict_key and strict_key != key
+    assert hardware_key(rows, [0, 1], {"rank_metadata": ranks}, require_rank_slots=True) is None
+    split_hosts = {"rank_metadata": [dict(rank, host=f"host-{i}") for i, rank in enumerate(ranked["rank_metadata"])]}
+    assert hardware_key(rows, [0, 1], split_hosts, require_rank_slots=True) != strict_key
+    assert hardware_key(rows[:1], [0], topology, driver_versions="535.14", require_rank_slots=True) == hardware_key(
+        rows[:1], [0], topology, driver_versions="535.14",
     )
 
 

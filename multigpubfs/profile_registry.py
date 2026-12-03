@@ -23,6 +23,7 @@ from .workload_geometry import (IndependentPermutationLayers, XorRelationLayers,
 
 SCHEMA = 3
 _GEOMETRY_SCHEMA = 2
+_RANK_SLOTS_VERSION = 1
 MAX_BYTES = 4 << 20
 _ACTIVATION_FILE = "active.json"
 _BACKENDS = {
@@ -136,7 +137,7 @@ def local_profile_topology(topology, slots, network):
     return {"local_topology": text, "topology_devices": slots, "network": network}
 
 
-def _cluster_topology(topology, devices):
+def _cluster_topology(topology, devices, *, require_rank_slots=False):
     metadata = topology["rank_metadata"]
     if set(topology) != {"rank_metadata"} or not isinstance(metadata, list) or len(metadata) != len(devices):
         return None
@@ -145,12 +146,17 @@ def _cluster_topology(topology, devices):
     for rank, device in zip(metadata, devices):
         if not isinstance(rank, dict) or set(rank) - {"host", "topology", "network", "driver", "topology_device"}:
             return None
+        if require_rank_slots and "topology_device" not in rank:
+            return None
         host, text, settings = rank.get("host"), _topology_text(rank.get("topology")), rank.get("network")
         slot = rank.get("topology_device", device)
         if (not isinstance(host, str) or not host.strip() or not text
                 or not _int(slot, 0, 4095) or f"GPU{slot}" not in text.splitlines()[0].split()
                 or not isinstance(settings, dict)
                 or any(not isinstance(key, str) or not isinstance(value, str) for key, value in settings.items())):
+            return None
+        if require_rank_slots and any(not key.startswith("NCCL_") or not _digest(value)
+                                      for key, value in settings.items()):
             return None
         if host not in hosts:
             hosts[host] = len(nodes)
@@ -171,25 +177,32 @@ def _cluster_topology(topology, devices):
     return nodes, placements, network, drivers
 
 
-def hardware_key(inventory, devices, topology, *, driver_versions=None, legacy_cluster=False):
+def hardware_key(inventory, devices, topology, *, driver_versions=None, legacy_cluster=False, require_rank_slots=False):
     """Fingerprint ordered ranks, the whole selected topology and driver versions."""
     if (not isinstance(devices, (list, tuple)) or not 1 <= len(devices) <= 128
             or any(not _int(device, 0, 4095) for device in devices)
             or not isinstance(inventory, (list, tuple))):
         return None
+    require_rank_slots = require_rank_slots and len(devices) > 1
     if isinstance(topology, dict) and "rank_metadata" in topology:
-        projected = _cluster_topology(topology, devices)
+        projected = _cluster_topology(topology, devices, require_rank_slots=require_rank_slots)
         if (projected is None or len(inventory) != len(devices)
                 or any(not isinstance(row, dict) or row.get("device") != device
                        for row, device in zip(inventory, devices))):
             return None
         nodes, placements, network, drivers = projected
         if legacy_cluster:
-            if len(nodes) != 1 or any(network) or [slot for _, slot in placements] != list(devices):
+            if (require_rank_slots or len(nodes) != 1 or any(network)
+                    or [slot for _, slot in placements] != list(devices)):
                 return None
             topology_bytes = nodes[0].encode("utf-8")
         else:
-            topology_bytes = _canonical({"nodes": nodes, "ranks": placements, "network": network})
+            layout = {"nodes": nodes, "ranks": placements, "network": network}
+            if require_rank_slots:
+                # Legacy keys used the CUDA ordinal when the physical slot was absent.
+                layout["rank_slots_version"] = _RANK_SLOTS_VERSION
+                layout["scope"] = "same-host" if len(nodes) == 1 else "multi-node"
+            topology_bytes = _canonical(layout)
         if driver_versions is not None and _rank_drivers(driver_versions, len(devices)) != drivers:
             return None
         driver_versions = drivers
@@ -204,6 +217,8 @@ def hardware_key(inventory, devices, topology, *, driver_versions=None, legacy_c
             if layout is None or len(layout["topology_devices"]) != len(devices):
                 return None
             topology_bytes = _canonical(layout)
+        elif require_rank_slots:
+            return None
         elif isinstance(topology, str):
             topology_bytes = _topology_text(topology).encode("utf-8")
         elif isinstance(topology, dict) and topology and driver_versions is not None:
@@ -972,6 +987,12 @@ def verify_evidence(data):
         raise ValueError("PROFILE_EVIDENCE_SCHEMA")
     if schema >= _GEOMETRY_SCHEMA:
         fields += " driver_versions"
+    rank_slots = isinstance(evidence, dict) and "rank_slots_version" in evidence
+    if rank_slots:
+        fields += " rank_slots_version"
+        if (schema < _GEOMETRY_SCHEMA or type(evidence["rank_slots_version"]) is not int
+                or evidence["rank_slots_version"] != _RANK_SLOTS_VERSION):
+            raise ValueError("PROFILE_EVIDENCE_SCHEMA")
     if not _mapping(evidence, fields):
         raise ValueError("PROFILE_EVIDENCE_SCHEMA")
     graph = GraphDefinition.from_dict(evidence["graph"])
@@ -982,8 +1003,10 @@ def verify_evidence(data):
             or any(not _int(x, 0, 4095) for x in devices)
             or (len(set(devices)) != len(devices) and not cluster)):
         raise ValueError("PROFILE_EVIDENCE_DEVICE_SET")
+    if rank_slots and (not cluster or len(devices) == 1):
+        raise ValueError("PROFILE_EVIDENCE_RANK_PLACEMENT")
     key = hardware_key(evidence["inventory"], devices, topology,
-                       driver_versions=evidence.get("driver_versions"))
+                       driver_versions=evidence.get("driver_versions"), require_rank_slots=rank_slots)
     if key is None or not _mapping(evidence["cases"], " ".join(_PRESETS)):
         raise ValueError("PROFILE_EVIDENCE_HARDWARE_OR_CASES")
     hosts = [rank["host"] for rank in topology["rank_metadata"]] if cluster else None
@@ -1119,15 +1142,22 @@ def _write_evidence(path, data):
 def export_profiles(graph, inventory, topology, baseline, capacity, registry, evidence_dir):
     """Add one independently checked pair of full traversals to a local catalog."""
     cluster = isinstance(topology, dict) and "rank_metadata" in topology
+    devices = inventory["devices"]
+    rank_inventory = _project_inventory(inventory["inventory"])
+    drivers = inventory.get("driver_versions")
+    if len(devices) > 1 and hardware_key(rank_inventory, devices, topology, driver_versions=drivers,
+                                         require_rank_slots=True) is None:
+        raise ValueError("PROFILE_EVIDENCE_RANK_PLACEMENT")
     definition = GraphDefinition.from_dict(graph)
     cases = {"balanced": _case(baseline, cluster=cluster, graph=definition),
              "max_capacity": _case(capacity, cluster=cluster, graph=definition)}
     schema = SCHEMA if any(row.get("resident_codec") == "dense-ranked-v1" for case in cases.values()
                            for row in case["report"]["segment_memory_by_rank"]) else _GEOMETRY_SCHEMA
-    data = _canonical({"schema": schema, "graph": graph, "devices": inventory["devices"],
-                       "inventory": _project_inventory(inventory["inventory"]),
-                       "driver_versions": inventory.get("driver_versions"), "topology": topology,
-                       "cases": cases})
+    evidence_payload = {"schema": schema, "graph": graph, "devices": devices, "inventory": rank_inventory,
+                        "driver_versions": drivers, "topology": topology, "cases": cases}
+    if cluster and len(devices) > 1:
+        evidence_payload["rank_slots_version"] = _RANK_SLOTS_VERSION
+    data = _canonical(evidence_payload)
     entry = verify_evidence(data)
     registry = _path(Path(registry).resolve())
     evidence = _path(evidence_dir) / (entry["evidence_sha256"] + ".json")
@@ -1230,7 +1260,8 @@ def main(argv=None):
     export = commands.add_parser("export")
     for field in ("graph", "inventory", "baseline", "capacity", "registry", "evidence-dir"):
         export.add_argument("--" + field, required=True)
-    export.add_argument("--topology", required=True, help="nvidia-smi topo -m output or rank metadata JSON")
+    export.add_argument("--topology", required=True,
+                        help="JSON with physical GPU slots in rank order (raw nvidia-smi topo -m for one GPU)")
     load = commands.add_parser("import")
     load.add_argument("source", nargs="?")
     load.add_argument("--sha256")

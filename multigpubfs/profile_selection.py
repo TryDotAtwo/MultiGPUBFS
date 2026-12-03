@@ -95,10 +95,10 @@ def local_profile_hardware(devices, env):
         return None
     topology, driver = result
     slots = _physical_gpu_slots(devices, env)
-    if slots is None:
-        return result
     layout = local_profile_topology(topology, slots, nccl_profile_network(env))
-    return (layout, driver) if layout is not None else result
+    if layout is not None:
+        return layout, driver
+    return result if len(devices) == 1 else None
 
 
 def cluster_hardware(rank_metadata, inventory):
@@ -503,16 +503,19 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             rank_inventory, devices, topology, drivers = supported
             rank_metadata = topology.get("rank_metadata") if isinstance(topology, dict) else None
             local_layout = isinstance(topology, dict) and "local_topology" in topology
-            local_multigpu = local_layout and len(devices) > 1
+            multigpu = len(devices) > 1
+            local_multigpu = local_layout and multigpu
+            key = hardware_key(rank_inventory, devices, topology, driver_versions=drivers,
+                               require_rank_slots=True)
+            if key is None:
+                return None, status
             graph_digest = graph.digest()
             verify_nccl = local_multigpu and any(
                 entry["graph_digest"] == graph_digest and _NCCL_RUNTIME in entry["runtime"]
                 for entry in catalog["entries"]
             )
             identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
-            matches = matching_profiles(catalog, graph_digest,
-                                        hardware_key(rank_inventory, devices, topology, driver_versions=drivers),
-                                        identity)
+            matches = matching_profiles(catalog, graph_digest, key, identity)
             historical_network = None
             if matches and local_layout:
                 historical_network = [topology["network"]] * len(devices)
@@ -520,11 +523,11 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 historical_network = [rank["network"] for rank in rank_metadata]
             elif matches and rank_metadata is None and nccl_profile_network(env):
                 return None, status
-            if not matches and local_layout and not topology["network"]:
+            if not matches and not multigpu and local_layout and not topology["network"]:
                 matches = matching_profiles(catalog, graph_digest, hardware_key(
                     rank_inventory, devices, topology["local_topology"], driver_versions=drivers), identity)
-            if not matches and rank_metadata is not None:
-                # Old single-host evidence has no explicit rank topology or NCCL settings.
+            if not matches and not multigpu and rank_metadata is not None:
+                # A singleton's legacy key has no peer topology to misidentify.
                 legacy_key = hardware_key(rank_inventory, devices, topology, driver_versions=drivers,
                                           legacy_cluster=True)
                 matches = matching_profiles(catalog, graph_digest, legacy_key, identity)

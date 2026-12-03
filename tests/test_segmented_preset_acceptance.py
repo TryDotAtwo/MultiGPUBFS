@@ -217,7 +217,7 @@ def test_native_metrics_are_scoped_and_do_not_invent_missing_values():
 
 @pytest.mark.parametrize("compare_transport, compact_presets, registry_export", [
     (None, False, False), ("balanced", False, False), ("maxmemory", False, False),
-    (None, True, False), (None, False, "verified"), (None, False, "drift"),
+    (None, True, False), (None, False, "verified"), (None, False, "drift"), (None, False, "unbound"),
 ])
 def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, compare_transport, compact_presets,
                                                      registry_export):
@@ -231,9 +231,10 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
 
         def snapshot(self):
             return {"devices": [
-                {"ordinal": ordinal, "uuid": f"GPU-{ordinal}", "free_bytes": 1000, "driver": "535.14"}
+                {"ordinal": ordinal, "uuid": f"GPU-{ordinal}", "free_bytes": 1000, "driver": "535.14",
+                 "pci_bus_id": f"0000:0{ordinal}:00.0"}
                 for ordinal in (2, 0)
-            ], "topology": "NVLink"}
+            ], "topology": "GPU0 GPU2\nGPU0 X NVLink\nGPU2 NVLink X"}
 
         @contextmanager
         def pressure(self, held):
@@ -298,6 +299,7 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
                 states_sha256=hashlib.sha256((output / "states.json").read_bytes()).hexdigest(),
                 terminal_states_sha256=hashlib.sha256(witness).hexdigest(), size_profile_count=0,
                 runtime_identity={key: "a" * 64 for key in bench.BUILD_KEYS}, plan=plan, rank_plans=[plan, plan],
+                communication_preflight={"status": "VERIFIED", "policy": {}},
             )
             (output / "report.json").write_text(json.dumps(result))
             (output / "launch.json").write_text(json.dumps({
@@ -315,6 +317,13 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
     if registry_export:
         from multigpubfs.profile_registry import read_profile_registry, verify_publication
 
+        for key in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setattr(bench, "_physical_indices_by_uuid",
+                            lambda: {} if registry_export == "unbound" else {"GPU-0": 0, "GPU-2": 2})
+        monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_, **__: {
+            **dict.fromkeys(bench.BUILD_KEYS, "a" * 64), "nccl_library_sha256": "b" * 64,
+        })
         monkeypatch.setattr(launch, "_native_key_info", lambda *args: {"graph_profile_terminal_evidence_v1": True})
         monkeypatch.setattr(sys, "argv", [
             "benchmark", "--output", str(tmp_path / "run"), "--n", "3", "--devices", "2,0",
@@ -326,6 +335,12 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
         pair = tmp_path / "run" / "pair-1"
         summary = json.loads((pair / "comparison.json").read_text())
         exported = summary["registry_evidence"]
+        if registry_export == "unbound":
+            assert summary["full"]["status"] == bench.WITHIN_BOUND
+            assert exported == {"status": bench.UNVERIFIED,
+                                "reason": "physical GPU slots could not be verified in rank order"}
+            assert not (pair / "profile").exists()
+            return
         if registry_export == "drift":
             assert summary["full"]["status"] == bench.WITHIN_BOUND
             assert exported["status"] == bench.UNVERIFIED
@@ -336,6 +351,7 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
             assert "profile_peak_vram_bytes_by_rank" not in report
             return
         assert exported["status"] == "EXPORTED"
+        assert exported["topology_verification"] == "PHYSICAL_SLOTS"
         assert exported["maxmemory_peak_gap_after_drift_bytes"] == 11
         catalog = pair / exported["catalog"]
         verify_publication(catalog, pair / "profile" / "evidence")
