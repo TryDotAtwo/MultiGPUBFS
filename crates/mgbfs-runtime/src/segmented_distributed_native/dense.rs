@@ -746,6 +746,20 @@ struct DenseSampleOutput {
     status: *mut u32,
 }
 
+impl DenseSampleOutput {
+    fn words(bitmap: &BitmapState, count: u32) -> Result<usize> {
+        // Rotation extracts one local u64 per state and decodes on the host.
+        let width = if bitmap.rotation.is_some() {
+            1
+        } else {
+            bitmap.domain.elements as usize
+        };
+        (count as usize)
+            .checked_mul(width)
+            .ok_or_else(|| "DENSE_BITMAP_SAMPLE_SIZE".into())
+    }
+}
+
 pub(super) struct DenseBitmap {
     fns: DenseFns,
     prefix_fns: DensePrefixFns,
@@ -1446,65 +1460,11 @@ impl DenseBitmap {
         if count == 0 {
             return Ok(vec![]);
         }
-        if let Some(rotation) = &bitmap.rotation {
-            self.index(*range, bitmap.owner_len, false, stream)?;
-            let bytes = (count as usize)
-                .checked_mul(size_of::<u64>())
-                .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
-            let ids = Buffer::new(bytes, device)?;
-            let status = Buffer::new(size_of::<u32>(), device)?;
-            let selection = (|| {
-                crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-                    cudaMemsetAsync(status.ptr, 0, status.bytes, stream)
-                })?;
-                self.select_locals_into(
-                    bitmap,
-                    range.bank,
-                    range.begin,
-                    count,
-                    ids.ptr.cast(),
-                    status.ptr.cast(),
-                    stream,
-                )
-            })();
-            // Both allocations stay reserved until the queued selection is
-            // finished, including when a launcher reports a failure.
-            let settled = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-                cudaStreamSynchronize(stream)
-            });
-            selection?;
-            settled?;
-            let mut error = 0u32;
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy((&mut error as *mut u32).cast(), status.ptr, status.bytes, 2)
-            })?;
-            if error != 0 {
-                return Err(format!("DENSE_BITMAP_SAMPLE_STATUS_{error}"));
-            }
-            let mut locals = vec![0u64; count as usize];
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(locals.as_mut_ptr().cast(), ids.ptr, bytes, 2)
-            })?;
-            let owners = bitmap
-                .weighted_owners
-                .as_ref()
-                .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
-            return locals
-                .into_iter()
-                .map(|local| {
-                    rotation
-                        .codec
-                        .decode(owners.intervals.reconstruct(bitmap.owner, local)?)
-                })
-                .collect();
-        }
-        let width = bitmap.domain.elements as usize;
-        let words = (count as usize)
-            .checked_mul(width)
+        let bytes = DenseSampleOutput::words(bitmap, count)?
+            .checked_mul(size_of::<i64>())
             .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
-        let bytes = words.checked_mul(8).ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
         let output = Buffer::new(bytes, device)?;
-        let error = Buffer::new(4, device)?;
+        let error = Buffer::new(size_of::<u32>(), device)?;
         self.index(*range, bitmap.owner_len, false, stream)?;
         self.sample_indexed(
             bitmap,
@@ -1529,33 +1489,48 @@ impl DenseBitmap {
         output: &DenseSampleOutput,
         stream: *mut c_void,
     ) -> Result<Vec<Vec<i64>>> {
-        let width = bitmap.domain.elements as usize;
-        let words = (count as usize)
-            .checked_mul(width)
-            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        let words = DenseSampleOutput::words(bitmap, count)?;
         let bytes = words
             .checked_mul(size_of::<i64>())
             .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
         if bytes > output.bytes {
             return Err("DENSE_BITMAP_SAMPLE_SIZE".into());
         }
-        crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-            cudaMemsetAsync(output.status.cast(), 0, 4, stream)
-        })?;
-        self.materialize(
-            bitmap,
-            world,
-            range.bank,
-            range.begin,
-            count,
-            8,
-            output.rows,
-            output.status,
-            stream,
-        )?;
-        crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+        let selected = (|| {
+            crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+                cudaMemsetAsync(output.status.cast(), 0, size_of::<u32>(), stream)
+            })?;
+            if bitmap.rotation.is_some() {
+                self.select_locals_into(
+                    bitmap,
+                    range.bank,
+                    range.begin,
+                    count,
+                    output.rows.cast(),
+                    output.status,
+                    stream,
+                )
+            } else {
+                self.materialize(
+                    bitmap,
+                    world,
+                    range.bank,
+                    range.begin,
+                    count,
+                    size_of::<i64>() as u32,
+                    output.rows,
+                    output.status,
+                    stream,
+                )
+            }
+        })();
+        // Output storage stays owned until queued writes settle, even if a
+        // selector or materializer reports a launch failure.
+        let settled = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
             cudaStreamSynchronize(stream)
-        })?;
+        });
+        selected?;
+        settled?;
         let mut status = 0u32;
         crate::generic_native::checked!(cudaMemcpy, unsafe {
             cudaMemcpy((&mut status as *mut u32).cast(), output.status.cast(), 4, 2)
@@ -1563,6 +1538,25 @@ impl DenseBitmap {
         if status != 0 {
             return Err(format!("DENSE_BITMAP_SAMPLE_STATUS_{status}"));
         }
+        if let Some(rotation) = &bitmap.rotation {
+            let mut locals = vec![0u64; words];
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(locals.as_mut_ptr().cast(), output.rows, bytes, 2)
+            })?;
+            let owners = bitmap
+                .weighted_owners
+                .as_ref()
+                .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+            return locals
+                .into_iter()
+                .map(|local| {
+                    rotation
+                        .codec
+                        .decode(owners.intervals.reconstruct(bitmap.owner, local)?)
+                })
+                .collect();
+        }
+        let width = bitmap.domain.elements as usize;
         let mut values = vec![0i64; words];
         crate::generic_native::checked!(cudaMemcpy, unsafe {
             cudaMemcpy(values.as_mut_ptr().cast(), output.rows, bytes, 2)

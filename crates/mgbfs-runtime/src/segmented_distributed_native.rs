@@ -2705,7 +2705,7 @@ impl SegmentedDistributedBfs {
                     || p.shards != 1
                     || local_rank
                     || route_provenance
-                    || save_all_states
+                    || (save_all_states && !matches!(action, WeightedDenseAction::Rotation { .. }))
                     || cold.is_some()
                     || pack4.is_some()
                     || relative_order

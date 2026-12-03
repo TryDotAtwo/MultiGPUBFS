@@ -1443,12 +1443,17 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
         }
         if let Some(ends) = &launch.weighted_dense_owner_ends {
+            let archive_supported = !launch.save_all_states
+                || matches!(
+                    crate::segmented_strategy::bitmap_dense_weighted_action()?,
+                    crate::segmented_strategy::WeightedDenseAction::Rotation { .. }
+                );
             if !segmented
                 || segmented_path
                 || launch.path_targets.is_some()
                 || launch.path_bidirectional
                 || launch.path_window.is_some()
-                || launch.save_all_states
+                || !archive_supported
                 || launch.segmented_owner_weights.is_some()
                 || !launch.plan.compact_transport
                 || launch.plan.shards != 1
