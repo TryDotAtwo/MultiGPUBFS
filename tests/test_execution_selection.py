@@ -8,9 +8,9 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
-@pytest.mark.parametrize("adjacent", (False, True))
-def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(adjacent):
-    from multigpubfs.execution_selection import _weighted_interval_ends, _weighted_interval_workspace
+@pytest.mark.parametrize("action", ("mixed", "adjacent", "ordinal"))
+def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank(action):
+    from multigpubfs.execution_selection import _weighted_interval_geometry, _weighted_interval_workspace
     from multigpubfs.launch import _check_weighted_bitmap_owner_receipt
     from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM
     from multigpubfs.segmented_profile import batch_profile_geometry
@@ -25,25 +25,33 @@ def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(a
               "packet_transport": {"protocol": "nccl_compact_credit_v1", "wire_record_bytes_per_row": 8,
                                    "destination_global_rank_bytes": 8, "wire_state_bytes_per_row": 0,
                                    "destination_rank_logical_owner": physical,
-                                   "adjacent_rank_action": adjacent, "mixed_rank_action": not adjacent,
-                                   "product_rank_action": not adjacent}}
+                                   "adjacent_rank_action": action == "adjacent",
+                                   "ordinal_rank_action": action == "ordinal", "mixed_rank_action": action == "mixed",
+                                   "product_rank_action": action == "mixed"}}
              for physical, (begin, end) in enumerate(zip([0, ends[0]], ends))]
-    if not adjacent:
+    if action == "mixed":
         for rank in ranks:
             rank["product_route_generators"] = 7
     report = {"world": 2, "segment_memory_by_rank": ranks, "status": "COMPLETE", "layer_sizes": [1, 3]}
-    assert _weighted_interval_ends(report, ends[-1]) == ends
-    assert _weighted_interval_ends(report, ends[-1], adjacent=not adjacent) is None
-    _check_weighted_bitmap_owner_receipt(report, ends, adjacent=adjacent)
+    observed = {"ends": ends, "action": action}
+    assert _weighted_interval_geometry(report, ends[-1]) == observed
+    _check_weighted_bitmap_owner_receipt(report, ends, action=action)
+    other_action = "adjacent" if action == "ordinal" else "ordinal"
     with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
-        _check_weighted_bitmap_owner_receipt(report, [2, ends[-1]], adjacent=adjacent)
+        _check_weighted_bitmap_owner_receipt(report, ends, action=other_action)
+    with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
+        _check_weighted_bitmap_owner_receipt(report, [2, ends[-1]], action=action)
     reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": DENSE_WEIGHTED_INTERVAL_ARM,
                  "matched_layer_sizes": report["layer_sizes"],
                  "product_rank_domains": {DENSE_WEIGHTED_INTERVAL_ARM: ends[-1]},
-                 "selected_dense_weighted_interval_ends": ends,
+                 "selected_dense_weighted_interval_geometry": observed,
                  "selected_dense_weighted_interval_workspace": _weighted_interval_workspace(report)}
     ranks[1]["frontier_tile_index"]["sequential_layers"] = 3
     assert confirms_execution(reference, report)
+    packet = ranks[1]["packet_transport"]
+    packet["ordinal_rank_action"] = not packet["ordinal_rank_action"]
+    assert not confirms_execution(reference, report)
+    packet["ordinal_rank_action"] = not packet["ordinal_rank_action"]
     ranks[1]["frontier_tile_index"]["capacity_tiles"] = 0
     assert not confirms_execution(reference, report)
     assert reference["production_direct_rank_confirmed"] is False
@@ -53,7 +61,7 @@ def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank(a
     assert batch_profile_geometry(plan) == batch_profile_geometry(dict(plan, owner_cuts=None))
     assert batch_profile_geometry(plan) != batch_profile_geometry(dict(plan, weighted_dense_owner_ends=[2, ends[-1]]))
     ranks[1]["bitmap_weighted_owner_ends"] = [2, ends[-1]]
-    assert _weighted_interval_ends(report, ends[-1]) is None
+    assert _weighted_interval_geometry(report, ends[-1]) is None
 
 
 def _binary_graph(bits=30):
@@ -2261,6 +2269,32 @@ def test_wide_balanced_screen_budgets_a_complete_comparison_and_reuses_full_repo
         ]
     else:
         assert "final_round" not in evidence
+
+
+def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
+    from multigpubfs import execution_selection
+
+    baseline, winner, challenger = "current", "early_winner", "untried"
+    pull, push = "ranked_dense_xor_pull", "ranked_dense_xor_push"
+    candidates = (baseline, winner, "early_runner_up", "early_fourth", pull, challenger, push, "last")
+    clock, calls = [0.0], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _target, depth, cutoff):
+        calls.append(candidate)
+        clock[0] += 4.3
+        assert clock[0] < cutoff
+        seconds = {winner: 2.0, "early_runner_up": 3.0, challenger: 1.0}.get(candidate, 4.0)
+        return _prefix_report(depth, seconds)
+
+    selected, evidence = choose_execution(
+        _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=39,
+    )
+    assert calls == [*candidates[:4], baseline, winner, challenger]
+    assert selected == evidence["screening"]["deferred_final_probe"] == challenger
+    assert evidence["screening"]["selected"] == winner
+    assert evidence["scope"] == "MATCHED_PREFIX" and evidence["matched_depth"] == 39
+    assert evidence["compared_seconds"] == {baseline: 4.0, winner: 2.0, challenger: 1.0}
 
 
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",

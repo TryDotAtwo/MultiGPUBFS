@@ -6,12 +6,12 @@ from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
- BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI,
+ BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
  DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
  WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
- require_bitmap_owner_interval_capability,
+ require_bitmap_owner_interval_capability, weighted_interval_action,
 )
 from .native_distribution import native_runtime
 
@@ -67,13 +67,14 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if save_all_states:config['save_all_states']=True
  return config
 
-def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, adjacent=False):
- from .execution_selection import _weighted_interval_ends
+def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action):
+ from .execution_selection import _weighted_interval_geometry
  ranks=report.get('segment_memory_by_rank')
  domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
  if admitted_ends:domain=admitted_ends[-1]
- ends=_weighted_interval_ends(report,domain,adjacent=adjacent) if type(domain) is int else None
- if ends is None or admitted_ends is not None and ends!=admitted_ends:
+ geometry=_weighted_interval_geometry(report,domain)
+ if (geometry is None or geometry['action']!=action
+     or admitted_ends is not None and geometry['ends']!=admitted_ends):
   raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
 
 def _with_packet_job_token(config,env):
@@ -477,6 +478,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   raise ValueError('SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL')
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
  weighted_interval=native_env.get(WEIGHTED_INTERVAL_ENV)=='1'
+ weighted_action=weighted_interval_action(native_env) if weighted_interval else None
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
   raise ValueError('BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT')
@@ -584,7 +586,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
   if weighted_interval:
-   weighted_abi=BITMAP_WEIGHTED_ADJACENT_ABI if native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1' else BITMAP_WEIGHTED_INTERVAL_ABI
+   weighted_abi={
+    'adjacent':BITMAP_WEIGHTED_ADJACENT_ABI,'mixed':BITMAP_WEIGHTED_INTERVAL_ABI,
+    'ordinal':BITMAP_WEIGHTED_ORDINAL_ABI,
+   }[weighted_action]
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
@@ -739,7 +744,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    check_relative_owner_receipts(ranks,owner_layout_selection['plan'],
                                  direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
   elif weighted_interval:
-   _check_weighted_bitmap_owner_receipt(report,weighted_ends,adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
+   _check_weighted_bitmap_owner_receipt(report,weighted_ends,action=weighted_action)
   elif mixed_interval:
    if not isinstance(ranks,list) or len(ranks)<2 or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0

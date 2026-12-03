@@ -346,10 +346,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .execution_selection import DORMANT_MIXED_PULL_STATUS, check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
-    from .launch import _pin_segmented_owner_weights, _rank_launch_config, _with_packet_job_token
+    from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
+                         _with_packet_job_token)
     from .memory_admission import (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
                                    HASH_DEDUP_ARMS,
-                                   bitmap_owner_interval_kind, compact_hash_pilot_group)
+                                   bitmap_owner_interval_kind, compact_hash_pilot_group, weighted_interval_action)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -470,6 +471,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     )
                 if key in HASH_DEDUP_ARMS:
                     check_hash_dedup_receipt(result, environments[key]['MGBFS_SEGMENT_STRATEGY'])
+                if key == DENSE_WEIGHTED_INTERVAL_ARM:
+                    _check_weighted_bitmap_owner_receipt(
+                        result, plan['weighted_dense_owner_ends'],
+                        action=weighted_interval_action(environments[key]),
+                    )
                 if environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_ORDER') == '1':
                     receipt = certified_relative_owner_plan(graph, world)
                     if receipt is None:

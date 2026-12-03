@@ -807,7 +807,7 @@ def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
-                  "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_ends",
+                  "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape"):
         key = f"selected_{field}"
         if field in attempt:
@@ -1198,14 +1198,16 @@ def _mixed_interval_work_shape(attempt):
             for rank in attempt["dense_mixed_interval_shape"]]
 
 
-def _weighted_interval_ends(report, domain, *, adjacent=None):
+def _weighted_interval_geometry(report, domain):
     if _segmented_exchange(report) != "compact" or type(domain) is not int:
         return None
     ranks = report["segment_memory_by_rank"]
-    actual_adjacent = ranks[0]["packet_transport"].get("adjacent_rank_action") is True
-    if adjacent is not None and adjacent != actual_adjacent:
+    first_packet = ranks[0]["packet_transport"]
+    ordinal = first_packet.get("ordinal_rank_action") is True
+    adjacent = first_packet.get("adjacent_rank_action") is True
+    if ordinal and adjacent:
         return None
-    product = not actual_adjacent
+    product = not (ordinal or adjacent)
     if product and _product_rank_evidence(report, domain) is None:
         return None
     ends = ranks[0].get("bitmap_weighted_owner_ends")
@@ -1221,12 +1223,13 @@ def _weighted_interval_ends(report, domain, *, adjacent=None):
                 or packet.get("destination_rank_logical_owner") != device
                 or packet.get("destination_global_rank_bytes") != 8
                 or packet.get("wire_record_bytes_per_row") != 8 or packet.get("wire_state_bytes_per_row") != 0
-                or packet.get("adjacent_rank_action", False) is not actual_adjacent
+                or packet.get("adjacent_rank_action", False) is not adjacent
+                or packet.get("ordinal_rank_action", False) is not ordinal
                 or packet.get("mixed_rank_action") is not product
                 or packet.get("product_rank_action") is not product):
             return None
         begin = end
-    return ends
+    return {"ends": ends, "action": "ordinal" if ordinal else "adjacent" if adjacent else "mixed"}
 
 
 def _weighted_interval_workspace(report):
@@ -1795,9 +1798,9 @@ def confirms_execution(selection, report):
             shape = _mixed_interval_shape(report, domain, selected)
             confirmed = shape is not None and shape == selection.get("selected_dense_mixed_interval_shape")
         elif selected == DENSE_WEIGHTED_INTERVAL_ARM:
-            ends = _weighted_interval_ends(report, domain)
+            weighted = _weighted_interval_geometry(report, domain)
             workspace = _weighted_interval_workspace(report)
-            confirmed = (ends is not None and ends == selection.get("selected_dense_weighted_interval_ends")
+            confirmed = (weighted is not None and weighted == selection.get("selected_dense_weighted_interval_geometry")
                          and workspace is not None
                          and workspace == selection.get("selected_dense_weighted_interval_workspace"))
         else:
@@ -2234,12 +2237,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["dense_mixed_interval_shape"] = shape
             if candidate == DENSE_WEIGHTED_INTERVAL_ARM:
-                ends = _weighted_interval_ends(report, product_domain)
+                weighted = _weighted_interval_geometry(report, product_domain)
                 workspace = _weighted_interval_workspace(report)
-                if ends is None or workspace is None:
+                if weighted is None or workspace is None:
                     attempt["comparison_excluded"] = "WEIGHTED_INTERVAL_PLAN_NOT_VERIFIED"
                     continue
-                attempt["dense_weighted_interval_ends"] = ends
+                attempt["dense_weighted_interval_geometry"] = weighted
                 attempt["dense_weighted_interval_workspace"] = workspace
             if candidate == LOCAL_DIRECT_RANK_ARM:
                 action = _local_direct_rank_evidence(report, local_domain)
@@ -2715,9 +2718,21 @@ def _cold_pilot_slots(seconds):
     return slots - int(slots >= 5)
 
 
-def _screening_cohort(candidates, slots):
+def _balanced_controls(candidates):
     controls = dict(_matched_controls(candidates))
     controls.update((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS if arm in candidates)
+    return controls
+
+
+def _comparison_group(arm, controls):
+    group = [arm]
+    while group[-1] in controls:
+        group.append(controls[group[-1]])
+    return tuple(reversed(group))
+
+
+def _screening_cohort(candidates, slots):
+    controls = _balanced_controls(candidates)
     order = candidates
     if DENSE_MIXED_INTERVAL_ARM in candidates:
         # This arm only exists when the compiler's structural owner forecast
@@ -2725,13 +2740,32 @@ def _screening_cohort(candidates, slots):
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
     chosen = [candidates[0]]
     for arm in order:
-        group = [arm]
-        while group[-1] in controls:
-            group.append(controls[group[-1]])
-        additions = [key for key in reversed(group) if key not in chosen]
+        additions = [key for key in _comparison_group(arm, controls) if key not in chosen]
         if len(chosen) + len(additions) <= slots and all(key in candidates for key in additions):
             chosen.extend(additions)
     return tuple(chosen)
+
+
+def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
+    """Fit one new plan and its controls in the existing finalist slots."""
+    available = set(final_order)
+    base = final_order[0]
+    if winner not in finalists:
+        return finalists, None
+    controls = _balanced_controls(candidates)
+    required = {base, *_comparison_group(winner, controls)}
+    for challenger in deferred:
+        if challenger in finalists:
+            return finalists, challenger
+        next_cohort = required.union(_comparison_group(challenger, controls))
+        if len(next_cohort) > len(finalists) or not next_cohort <= available:
+            continue
+        for previous in finalists:
+            group = next_cohort.union(_comparison_group(previous, controls))
+            if len(group) <= len(finalists) and group <= available:
+                next_cohort = group
+        return [key for key in final_order if key in next_cohort], challenger
+    return finalists, None
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -2857,6 +2891,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                  or attempts[key] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}]
         priorities = [winner, screening["balanced_reference"], *retry, *priorities]
     final_order = list(dict.fromkeys([candidates[0], *priorities, *candidates]))
+    late_probe = None
     if _MIXED_PULL_ARM not in final_order[:_FINAL_PILOT_COUNT]:
         late_probe = _mixed_pull_boundary_probe(preset, winner, screening, final_depth)
         if late_probe is not None:
@@ -2895,6 +2930,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             *(key for key in final_order if key in measured_full),
             *uncached,
         ]))
+    elif (bounded_screen and screening.get("scope") == "MATCHED_PREFIX" and ranked
+          and late_probe is None and len(finalists) == _FINAL_PILOT_COUNT
+          and _cold_pilot_slots(deadline - monotonic()) >= len(finalists)):
+        finalists, challenger = _deferred_final_probe(
+            final_order, finalists, screening["screening_deferred_candidates"], winner, candidates,
+        )
+        if challenger is not None:
+            screening["deferred_final_probe"] = challenger
     # When the hybrid advances, reserve its matched one-shard control.
     # If the product arm already uses one shard, the compiler omits the
     # duplicate push recipe and the product arm itself is the control.
@@ -3007,6 +3050,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
             fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
+                      "dense_weighted_interval_geometry", "dense_weighted_interval_workspace",
                       "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy")
             if len(final_times) > 1 and all(
                 key in earlier and not later[key].get("reused_full_pilot")

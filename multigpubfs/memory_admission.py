@@ -44,7 +44,9 @@ BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
+BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
+WEIGHTED_ORDINAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ORDINAL"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
@@ -448,16 +450,33 @@ def _weighted_dense_candidate(graph, domain, budgets, capabilities, env):
             workers = replace(base.workers, direct_rank="0", adjacent_rank="1", xor_pull="0",
                               dense_weighted_interval="1")
             return replace(base, launch_options=options, workers=workers)
-    if (capabilities.get(BITMAP_WEIGHTED_INTERVAL_ABI) is not True
-            or _native_xor_orbit(graph, capabilities) is not None):
-        return None
-    product = dense_product_candidate(graph, base, domain, capabilities, env,
-                                      compact_allowed=True, save_all_states=False)
-    if product is None:
-        return None
-    memory, _ = product
-    return replace(memory, workers=replace(memory.workers, dense_weighted_interval="1",
-                                           adjacent_rank="0", xor_pull="0"))
+    if (capabilities.get(BITMAP_WEIGHTED_INTERVAL_ABI) is True
+            and _native_xor_orbit(graph, capabilities) is None):
+        product = dense_product_candidate(graph, base, domain, capabilities, env,
+                                          compact_allowed=True, save_all_states=False)
+        if product is not None:
+            memory, _ = product
+            return replace(memory, workers=replace(memory.workers, dense_weighted_interval="1",
+                                                   adjacent_rank="0", xor_pull="0"))
+    degree = graph.state_elements
+    if (capabilities.get(BITMAP_WEIGHTED_ORDINAL_ABI) is True
+            and env.get("MGBFS_DENSE_ADJACENT_RANK", "auto") in ("auto", "0")
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "0")
+            and 2 <= degree <= 16 and sorted(graph.start) == list(range(degree))
+            and bitmap_domain(graph, position_orbits=True) == bitmap_domain(graph) == domain):
+        options = dict(base.launch_options, bitmap_owner_layout="cyclic", transport="compact")
+        workers = replace(base.workers, direct_rank="0", adjacent_rank="0", xor_pull="0",
+                          dense_weighted_interval="1", dense_weighted_ordinal="1")
+        return replace(base, launch_options=options, workers=workers)
+    return None
+
+
+def weighted_interval_action(env):
+    if env.get(WEIGHTED_ORDINAL_ENV) == "1":
+        return "ordinal"
+    if env.get("MGBFS_DENSE_ADJACENT_RANK") == "1":
+        return "adjacent"
+    return "mixed"
 
 
 @dataclass(frozen=True)
@@ -995,6 +1014,7 @@ class WorkerPlan:
     local_direct_rank: Literal["1"] | None = None
     dense_mixed_interval: Literal["1"] | None = None
     dense_weighted_interval: Literal["1"] | None = None
+    dense_weighted_ordinal: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1020,6 +1040,7 @@ class WorkerPlan:
             (LOCAL_DIRECT_RANK_ENV, self.local_direct_rank),
             (MIXED_INTERVAL_ENV, self.dense_mixed_interval),
             (WEIGHTED_INTERVAL_ENV, self.dense_weighted_interval),
+            (WEIGHTED_ORDINAL_ENV, self.dense_weighted_ordinal),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),

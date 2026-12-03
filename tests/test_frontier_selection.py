@@ -1210,6 +1210,30 @@ def test_weighted_adjacent_uses_exact_ordinal_actions_even_without_compiled_mixe
                            capabilities, {}, {}, inventory, compact_allowed=True) == (None, None)
 
 
+def test_weighted_dense_admits_a_certified_ordinal_domain_with_nonlocal_actions():
+    from math import factorial
+
+    from multigpubfs.memory_admission import BITMAP_WEIGHTED_ORDINAL_ABI, WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV
+
+    start = list(range(14))
+    swap = start.copy()
+    swap[3], swap[12] = swap[12], swap[3]
+    graph = GraphDefinition.permutation([start[1:] + start[:1], swap], start[::-1])
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "segmented_packet_transport_v1", BITMAP_WEIGHTED_ORDINAL_ABI,
+    ), True)
+    inventory = lambda: [{"free_bytes": gib << 30} for gib in (11, 40)]
+    candidate, geometry = automatic_dense(graph, capabilities, {}, {}, inventory, compact_allowed=True)
+    assert geometry == (factorial(14), False)
+    options, env = candidate.compile_launch({})
+    assert options["transport"] == "compact" and options["shards"] == 1
+    assert env[WEIGHTED_INTERVAL_ENV] == env[WEIGHTED_ORDINAL_ENV] == "1"
+    assert env["MGBFS_DENSE_ADJACENT_RANK"] == env["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+    capabilities[BITMAP_WEIGHTED_ORDINAL_ABI] = False
+    assert automatic_dense(graph, capabilities, {}, {}, inventory, compact_allowed=True) == (None, None)
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)
