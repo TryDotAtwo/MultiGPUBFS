@@ -4,7 +4,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -287,7 +287,8 @@ class Cluster:
         from .api import _traversal_exchange_env
         from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
-        from .host_memory import STATE_ARCHIVE_DISK_ENV
+        from .host_memory import (ColdHistoryBudget, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
+                                  cold_history_budgets, cold_history_inventory, tmpfs_history_budgets)
         from .launch import (
             _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX,
             _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
@@ -295,7 +296,7 @@ class Cluster:
         )
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
-                                       DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
+                                       COLD_HISTORY_TMPFS_ABI, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
@@ -335,6 +336,9 @@ class Cluster:
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
         policy_env["exact_cold_history"] = _COLD_HISTORY_ENV[0] in env
+        tmpfs_requested = HISTORY_TMPFS_ENV in env
+        if tmpfs_requested:
+            policy_env["exact_tmpfs_history"] = [env.get(_COLD_HISTORY_ENV[1]), env[HISTORY_TMPFS_ENV]]
         cold_history_limits = ([env.get(key) for key in _COLD_HISTORY_ENV[1:]]
                                if policy_env["exact_cold_history"] else None)
         if transport != "exact":
@@ -400,15 +404,19 @@ class Cluster:
             from .host_memory import mapped_hash_inventory
 
             host_memory = mapped_hash_inventory()
-        cold_history_storage = None
-        if (world > 1 and automatic_execution
-                and capabilities.get("segmented_exact_cold_history_rank_budget_v1") is True
-                and cold_history_available(capabilities, env, save_all_states=save_all_states)):
-            from .host_memory import cold_history_inventory
-
+        cold_history_storage = tmpfs_history_storage = None
+        auto_history = (world > 1 and automatic_execution
+                        and capabilities.get("segmented_exact_cold_history_rank_budget_v1") is True
+                        and cold_history_available(capabilities, env, save_all_states=save_all_states))
+        if auto_history:
             cold_history_storage = cold_history_inventory(output.parent if save_all_states else self.scratch)
             if cold_history_storage is not None and save_all_states and STATE_ARCHIVE_DISK_ENV in env:
                 cold_history_storage = dict(cold_history_storage, archive_disk_limit=env[STATE_ARCHIVE_DISK_ENV])
+        if (world > 1 and not save_all_states and (auto_history or tmpfs_requested)
+                and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True):
+            root = env.get(_COLD_HISTORY_ENV[0]) if tmpfs_requested else "/dev/shm"
+            if root is not None:
+                tmpfs_history_storage = cold_history_inventory(root, medium="tmpfs")
         self.store.put(prefix + f"preflight/{rank}", {
             "features": [key for key, value in capabilities.items() if value is True],
             "strategies": [key for key, value in strategies.items() if value is True]
@@ -422,6 +430,7 @@ class Cluster:
             "host_memory": host_memory,
             "cold_history_limits": cold_history_limits,
             "cold_history_storage": cold_history_storage,
+            "tmpfs_history_storage": tmpfs_history_storage,
             "dihedral_modes": capabilities.get("dihedral_frontier_arena_modes", 0) or 0,
         })
         registry = job.get("profile_registry")
@@ -472,10 +481,6 @@ class Cluster:
                 rows = [peer.get("host_memory") for peer in peers]
                 agreement["mapped_hash_index_budget"] = mapped_hash_index_budget(rows) if all(rows) else 0
             if cold_history_storage is not None and "segmented_exact_cold_history_rank_budget_v1" in features:
-                from dataclasses import asdict
-
-                from .host_memory import cold_history_budgets
-
                 observations = [peer.get("cold_history_storage") for peer in peers]
                 budgets = cold_history_budgets(
                     observations, archive_state_elements=graph.state_elements if save_all_states else None,
@@ -483,6 +488,11 @@ class Cluster:
                 ) if all(observations) else ()
                 if budgets:
                     agreement["cold_history_budgets"] = [asdict(budget) for budget in budgets]
+            if tmpfs_history_storage is not None and COLD_HISTORY_TMPFS_ABI in features:
+                observations = [peer.get("tmpfs_history_storage") for peer in peers]
+                budgets = tmpfs_history_budgets(observations, external=True)
+                if budgets:
+                    agreement["tmpfs_history_budgets"] = [asdict(budget) for budget in budgets]
             if orbit is not None or rotations:
                 if save_all_states:
                     agreement["orbit_excluded"] = "UNSUPPORTED_ARCHIVE"
@@ -513,11 +523,14 @@ class Cluster:
             raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")
         preset = job["preset"]
         pilot_refusal = output_contract.pilot_refusal(capabilities)
-        cold_budget = None
-        if preflight.get("cold_history_budgets") is not None:
-            from .host_memory import ColdHistoryBudget
+        if world > 1 and tmpfs_requested and "tmpfs_history_budgets" not in preflight:
+            raise RuntimeError("EXACT_HISTORY_TMPFS_REQUIRES_SHARED_GROUP")
 
-            cold_budget = ColdHistoryBudget(**preflight["cold_history_budgets"][rank])
+        def history_budget(medium):
+            budgets = preflight.get(f"{medium}_history_budgets")
+            return ColdHistoryBudget(**budgets[rank]) if budgets else None
+
+        cold_budget, tmpfs_budget = history_budget("cold"), history_budget("tmpfs")
         autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
@@ -684,7 +697,8 @@ class Cluster:
                         automatic=True, compact_allowed=compact_allowed, save_all_states=save_all_states,
                         world=world, dense=candidate, dense_geometry=geometry, dense_inventory=inventory,
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
-                        cold_budget=cold_budget, same_host=preflight.get("interval_generation_same_host", False),
+                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
+                        same_host=preflight.get("interval_generation_same_host", False),
                         rank_nodes=rank_nodes,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
@@ -824,6 +838,7 @@ class Cluster:
                                 sorted(preflight["features"]), sorted(preflight["strategies"]),
                                 preflight["execution_environments"], rank_nodes,
                                 preflight.get("mapped_hash_index_budget"), preflight.get("cold_history_budgets"),
+                                preflight.get("tmpfs_history_budgets"),
                                 hardware,
                             ], sort_keys=True)
                             self.store.put(label, self._execution_profiles.get(execution_cache_key))

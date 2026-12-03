@@ -885,6 +885,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-explicit", "archive-old",
     "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
+    "tmpfs", "tmpfs-different-cgroup",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -892,14 +893,15 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     from multigpubfs import artifact_paths, distributed_launch, host_memory, launch, memory_admission, native_distribution
 
     coordinator = current_thread()
-    arm = memory_admission.COLD_HISTORY_ARM
+    tmpfs = case.startswith("tmpfs")
+    arm = memory_admission.TMPFS_HISTORY_ARM if tmpfs else memory_admission.COLD_HISTORY_ARM
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
     for path in paths:
         path.mkdir()
     archive = case in {"archive", "archive-explicit", "archive-old", "archive-no-pilot"}
     archive_without_pilots = case == "archive-no-pilot"
     explicit_archive = case == "archive-explicit"
-    measured = case in {"pilot", "archive", "archive-explicit"}
+    measured = case in {"pilot", "archive", "archive-explicit", "tmpfs"}
     mapped = case.startswith("mapped-")
     mapped_quota = {"mapped-shared-kernel": 256 << 20, "mapped-separate-kernels": 512 << 20}.get(case)
     history_paths = [tmp_path, tmp_path / "state-archives" / ("b" * 32)] if archive else paths
@@ -911,9 +913,12 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     if explicit_archive:
         budgets = [host_memory.ColdHistoryBudget(str(path), 32 << 20, 24 << 20, cap << 20)
                    for path, cap in zip(history_paths, (72, 8))]
+    if tmpfs:
+        budgets = [host_memory.ColdHistoryBudget(str(path), 4 << 20, 0, tmpfs_bytes=11 << 20)
+                   for path in history_paths]
     enabled = case == "fallback" or measured
     archive_env = host_memory.STATE_ARCHIVE_DISK_ENV
-    keys = (*launch._COLD_HISTORY_ENV, archive_env)
+    keys = (*launch._COLD_HISTORY_ENV, archive_env, host_memory.HISTORY_TMPFS_ENV)
     prepared = {}
     production = {}
 
@@ -924,6 +929,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             "segmented_packet_transport_v1": archive_without_pilots,
             "segmented_exact_cold_history_v1": True,
             "segmented_exact_cold_history_rank_budget_v1": case != "missing-abi" or current_thread() is coordinator,
+            memory_admission.COLD_HISTORY_TMPFS_ABI: tmpfs,
             "graph_save_all_states_v1": True,
             "graph_profile_state_archive_v1": not archive_without_pilots or current_thread() is coordinator,
             "graph_state_archive_rank_budget_v1": case != "archive-old" or current_thread() is coordinator,
@@ -931,7 +937,15 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             "segmented_strategies_v1": {"batch": True},
         }
 
-    def observe(path):
+    def observe(path, *, medium="disk"):
+        if tmpfs:
+            if medium == "disk":
+                return None
+            assert path == "/dev/shm"
+            rank = int(current_thread() is not coordinator)
+            return {"node": "shared-kernel", "directory": str(paths[rank]), "ram_bytes": 128 << 20,
+                    "tmpfs_bytes": 256 << 20, "tmpfs_device": "0:42",
+                    "tmpfs_group": "other" if rank and case == "tmpfs-different-cgroup" else "shared"}
         if explicit_archive:
             return {"node": "shared-kernel", "directory": str(path), "ram_bytes": 256 << 20,
                     "disk_bytes": (256 if current_thread() is coordinator else 384) << 20}
@@ -952,10 +966,15 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     def expected_budget(rank):
         budget = budgets[rank]
-        return (budget.directory, str(budget.ram_bytes), str(budget.disk_bytes),
-                str(budget.archive_disk_bytes) if archive else None)
+        return (budget.directory, str(budget.ram_bytes), None if tmpfs else str(budget.disk_bytes),
+                str(budget.archive_disk_bytes) if archive else None,
+                str(budget.tmpfs_bytes) if tmpfs else None)
 
     def history_stats(budget):
+        if tmpfs:
+            return {"rows": 1, "ram_budget_bytes": budget.ram_bytes, "storage_medium": "tmpfs",
+                    "tmpfs_budget_bytes": budget.tmpfs_bytes, "tmpfs_page_reserve_bytes": 4096,
+                    "storage_bytes": 64, "peak_storage_bytes_upper_bound": 8192}
         return {
             "rows": 1, "ram_budget_bytes": budget.ram_bytes, "disk_budget_bytes": budget.disk_bytes,
             "disk_bytes": 64, "peak_disk_bytes_upper_bound": 128,

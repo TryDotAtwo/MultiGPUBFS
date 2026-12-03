@@ -1499,7 +1499,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                     )
     if automatic and cold_history_available(capabilities, env, save_all_states=save_all_states):
         budgets = {COLD_HISTORY_ARM: cold_budget}
-        if same_host and not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:
+        if not save_all_states and capabilities.get(COLD_HISTORY_TMPFS_ABI) is True:
             budgets[TMPFS_HISTORY_ARM] = tmpfs_budget
         for key, budget in budgets.items():
             if budget is not None and (not save_all_states or budget.archive_disk_bytes is not None):

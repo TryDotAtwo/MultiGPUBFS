@@ -1,5 +1,5 @@
 """External rank launch with network bootstrap and bounded collective tuning."""
-import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket
+import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket,shutil
 from pathlib import Path
 from .process_control import NativeGraphAdmissionError, query as native_query
 from .network_control import ControlStore, _deadline_remaining
@@ -925,7 +925,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
   path_compact=path_targets is not None and (segmented_nearest or segmented_window or native_env.get(_PATH_COMPACT)=='1')
   if path_compact:
    native_env=_compact_path_env(native,native_env,world,path_bidirectional,external=True)
-  from .host_memory import admit as admit_host
+  from .host_memory import admit as admit_host, private_tmpfs_history
   host_memory=admit_host(graph,world,True,output)
   store.put(f'host-memory/{rank}',host_memory)
   with tempfile.TemporaryDirectory(prefix=f'mgbfs-rank-{rank}-',dir=output.parent) as directory:
@@ -1061,12 +1061,13 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     from .gpu_memory import sample_local_peak
     sampling=ExitStack()
     sample={}
-    log=(folder/f'rank-{rank}.log').open('w');job=None;refusal=None
+    log=(folder/f'rank-{rank}.log').open('w');job=None;refusal=None;history_root=None
     try:
      command=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(folder/f'rank-{rank}'),str(wire(seconds))]
      job_env=dict(phase_env,RANK=str(rank),WORLD_SIZE=str(world),LOCAL_RANK=str(device),MGBFS_JOB_PHASE_PATH=str(folder/f'rank-{rank}.phase.json'))
      if resident_admission:job_env['MGBFS_GENERIC_VRAM_RESERVE_BYTES']=str(config['additional_reserve_bytes'])
      if path_targets is None:sample=sampling.enter_context(sample_local_peak((device,),job_env))
+     job_env,history_root=private_tmpfs_history(job_env)
      job=cluster.launch_rank(command,job_env,log) if cluster is not None else subprocess.Popen(command,env=job_env,stdout=log,stderr=subprocess.STDOUT)
      if rank==0 and not segmented:
       bootstrap_deadline=time.monotonic()+600
@@ -1108,6 +1109,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
         try:job.wait(timeout=5)
         except subprocess.TimeoutExpired as error:
          raise RuntimeError('EXTERNAL_NATIVE_RANK_CLEANUP_TIMEOUT_NO_RESTART') from error
+      if history_root is not None:shutil.rmtree(history_root)
      finally:
       sampling.close()
       log.close()

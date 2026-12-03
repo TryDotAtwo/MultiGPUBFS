@@ -1,5 +1,6 @@
 """Cold launch inventory; no host checks in the GPU iteration path."""
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import os
 import re,shutil,tempfile
@@ -153,7 +154,13 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
         result = {"node": node, "directory": str(path), "ram_bytes": ram}
         space = volume.f_frsize * volume.f_bavail
         if medium == "tmpfs":
-            return dict(result, tmpfs_bytes=space, tmpfs_device=device)
+            try:
+                namespace = os.readlink(proc / "self/ns/cgroup")
+                membership = (proc / "self/cgroup").read_text().strip()
+            except OSError:
+                namespace = membership = ""
+            group = sha256(f"{namespace}:{membership}".encode()).hexdigest() if namespace and membership else None
+            return dict(result, tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group)
         return dict(result, disk_bytes=space)
     except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
         return None
@@ -219,7 +226,7 @@ def cold_history_budgets(rank_observations, *, archive_state_elements=None, hist
     return tuple(budgets)
 
 
-def tmpfs_history_budgets(rank_observations):
+def tmpfs_history_budgets(rank_observations, *, external=False):
     """Share one observed filesystem and one host/cgroup memory pool among local ranks."""
     rows = tuple(rank_observations)
     if not rows or any(
@@ -231,6 +238,9 @@ def tmpfs_history_budgets(rank_observations):
         return ()
     if len({(row["node"], row["tmpfs_device"]) for row in rows}) != 1:
         return ()
+    if external and (not isinstance(rows[0].get("tmpfs_group"), str) or not rows[0]["tmpfs_group"]
+                     or any(row.get("tmpfs_group") != rows[0]["tmpfs_group"] for row in rows)):
+        return ()
     count = len(rows)
     # The quarter of available host/cgroup memory includes both userspace
     # scratch and tmpfs data pages. Leave additional room for file metadata.
@@ -241,6 +251,15 @@ def tmpfs_history_budgets(rank_observations):
     if scratch < 1 << 20 or files < 2 << 20:
         return ()
     return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files) for row in rows)
+
+
+def private_tmpfs_history(env):
+    """Give a launched rank private scratch without changing the admitted mount identity."""
+    if HISTORY_TMPFS_ENV not in env:
+        return env, None
+    key = "MGBFS_SEGMENT_HISTORY_DIRECTORY"
+    path = tempfile.mkdtemp(prefix="mgbfs-history-", dir=env[key])
+    return dict(env, **{key: path}), path
 
 
 def admit(graph,world=1,external=False,output=None):

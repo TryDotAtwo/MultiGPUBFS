@@ -370,8 +370,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  strategy_source=_native_env if _native_env is not None else os.environ
  cold_history=_COLD_HISTORY_ENV[0] in strategy_source
  tmpfs_history=HISTORY_TMPFS_ENV in strategy_source
- if tmpfs_history and (not cold_history or save_all_states or external):
-  raise ValueError('EXACT_HISTORY_TMPFS_REQUIRES_LOCAL_COUNTS')
+ if tmpfs_history and (not cold_history or save_all_states):
+  raise ValueError('EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS')
  if cold_history:
   if (_path_targets is not None or backend not in ('auto','generic')
       or memory_backend is not None and _normalize_memory_backend(memory_backend)!='segmented24'

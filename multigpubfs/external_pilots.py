@@ -1,6 +1,7 @@
 """Coordinate optional segmented trials without borrowing resident workers."""
 
 import json
+import shutil
 import subprocess
 import time
 
@@ -39,6 +40,7 @@ def _preseed_admission_refusal(proc, folder, rank):
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
                  native_seconds=1, soft_deadline=False, preserve_admission_refusal=False):
+    from .host_memory import private_tmpfs_history
     from .launch import _job_phase, _receipt
 
     stop_key = f"{label}/stop"
@@ -72,13 +74,16 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
             # Reserve time within the hard lease for startup, collective retirement,
             # receipt validation and the rank's reaped ACK.
             child_env[_SOFT_DEADLINE_ENV] = str(int((remaining - _CLEANUP_SECONDS) * 1000))
-        try:
-            proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
-        except OSError:
-            return None
+        proc = None
+        history_root = None
         delivered = False
         next_stop_poll = 0.0
         try:
+            try:
+                child_env, history_root = private_tmpfs_history(child_env)
+                proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
+            except OSError:
+                return None
             while proc.poll() is None:
                 now = time.perf_counter()
                 if now >= deadline:
@@ -106,7 +111,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
         except TimeoutError:
             return None
         finally:
-            if proc.poll() is None:
+            if proc is not None and proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=0.1)
@@ -116,6 +121,8 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                         proc.wait(timeout=_CHILD_KILL_GRACE_SECONDS)
                     except subprocess.TimeoutExpired as error:
                         raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
+            if history_root is not None:
+                shutil.rmtree(history_root)
 
 
 def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
