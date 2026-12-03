@@ -10,6 +10,7 @@ pub(crate) struct RotationRank {
     coordinates: Vec<usize>,
     labels: Vec<i64>,
     even: bool,
+    tail_counts: Option<Vec<u64>>,
     rings: u64,
     program: Vec<u32>,
 }
@@ -33,6 +34,58 @@ fn odd_permutation(tokens: &[usize]) -> bool {
         != 0
 }
 
+// For a prefix with `ways` completions, this token starts exactly
+// ways * copies / slots of them. All products fit u64 at degrees up to 16.
+fn rank_multiset_tail(
+    tokens: &[usize],
+    phase: usize,
+    counts: &[u64],
+    mut ways: u64,
+) -> Result<u64> {
+    let n = tokens.len();
+    let mut remaining = counts.to_vec();
+    let mut rank = 0;
+    for column in 1..n {
+        let token = tokens[(phase + column) % n];
+        if token == 0 || remaining[token - 1] == 0 {
+            return Err("BITMAP_ROTATION_RANK_STATE_DOMAIN".into());
+        }
+        let (lower, available) = remaining.split_at_mut(token - 1);
+        let slots = (n - column) as u64;
+        rank += ways * lower.iter().sum::<u64>() / slots;
+        ways = ways * available[0] / slots;
+        available[0] -= 1;
+    }
+    Ok(rank)
+}
+
+fn unrank_multiset_tail(
+    tail: &mut [usize],
+    counts: &[u64],
+    mut ways: u64,
+    mut rank: u64,
+) -> Result<()> {
+    let length = tail.len();
+    let mut remaining = counts.to_vec();
+    for (column, token) in tail.iter_mut().enumerate() {
+        let slots = (length - column) as u64;
+        for (symbol, copies) in remaining.iter_mut().enumerate() {
+            let bucket = ways * *copies / slots;
+            if rank < bucket {
+                *token = symbol + 1;
+                *copies -= 1;
+                ways = bucket;
+                break;
+            }
+            rank -= bucket;
+        }
+        if *token == 0 {
+            return Err("BITMAP_ROTATION_RANK_RANGE".into());
+        }
+    }
+    Ok(())
+}
+
 impl RotationRank {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub(crate) fn compile_for_native(graph: &GraphDefinitionV2) -> Result<Self> {
@@ -44,6 +97,21 @@ impl RotationRank {
     }
 
     fn compile(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
+        Self::compile_with_label_kind(graph, max_degree, false)
+    }
+
+    // The existing CUDA ABI only accepts distinct tokens. Native dispatch can
+    // use this entry point once it has verified a separate multiset ABI.
+    #[allow(dead_code)]
+    pub(crate) fn compile_multiset(graph: &GraphDefinitionV2, max_degree: u32) -> Result<Self> {
+        Self::compile_with_label_kind(graph, max_degree, true)
+    }
+
+    fn compile_with_label_kind(
+        graph: &GraphDefinitionV2,
+        max_degree: u32,
+        multiset: bool,
+    ) -> Result<Self> {
         let GraphAction::Permutation { degree, generators } = &graph.action else {
             return Err("BITMAP_ROTATION_RANK_REQUIRES_PERMUTATIONS".into());
         };
@@ -55,9 +123,20 @@ impl RotationRank {
         let mut distinct = graph.start.clone();
         distinct.sort_unstable();
         distinct.dedup();
-        if distinct.len() != n {
+        let anchor = if multiset {
+            if distinct.len() == n {
+                return Err("BITMAP_ROTATION_RANK_REQUIRES_REPEATED_LABELS".into());
+            }
+            graph
+                .start
+                .iter()
+                .position(|label| graph.start.iter().filter(|other| label == *other).count() == 1)
+                .ok_or("BITMAP_ROTATION_RANK_REQUIRES_SINGLETON_LABEL")?
+        } else if distinct.len() != n {
             return Err("BITMAP_ROTATION_RANK_REQUIRES_DISTINCT_LABELS".into());
-        }
+        } else {
+            0
+        };
 
         let cycle = generators
             .iter()
@@ -74,14 +153,14 @@ impl RotationRank {
             .ok_or("BITMAP_ROTATION_RANK_REQUIRES_FULL_CYCLE")?;
         let mut coordinates = Vec::with_capacity(n);
         let mut inverse = vec![0; n];
-        let mut pos = 0;
+        let mut pos = anchor;
         for i in 0..n {
             coordinates.push(pos);
             inverse[pos] = i;
             pos = cycle[pos] as usize;
         }
 
-        let mut even = n % 2 != 0;
+        let mut even = !multiset && n % 2 != 0;
         let mut program = Vec::new();
         for row in generators {
             let sources: Vec<_> = coordinates
@@ -107,13 +186,34 @@ impl RotationRank {
             program.extend(sources.iter().map(|&source| source as u32));
             program.extend(destinations);
         }
-        Ok(Self {
-            labels: coordinates.iter().map(|&pos| graph.start[pos]).collect(),
-            coordinates,
-            even,
+        let (labels, tail_counts, rings) = if multiset {
+            let mut labels = vec![graph.start[anchor]];
+            let mut counts = Vec::new();
+            for &pos in &coordinates[1..] {
+                let label = graph.start[pos];
+                if let Some(token) = labels.iter().position(|&known| known == label) {
+                    counts[token - 1] += 1;
+                } else {
+                    labels.push(label);
+                    counts.push(1u64);
+                }
+            }
+            let permutations = counts.iter().map(|&copies| factorial(copies as usize));
+            let rings = factorial(n - 1) / permutations.product::<u64>();
+            (labels, Some(counts), rings)
+        } else {
+            let labels = coordinates.iter().map(|&pos| graph.start[pos]).collect();
             // An odd-width rotation is even. Canonical anchors preserve
             // parity; the last two tail labels distinguish each lex pair.
-            rings: factorial(n - 1) / if even { 2 } else { 1 },
+            let rings = factorial(n - 1) / if even { 2 } else { 1 };
+            (labels, None, rings)
+        };
+        Ok(Self {
+            labels,
+            coordinates,
+            even,
+            tail_counts,
+            rings,
             program,
         })
     }
@@ -138,7 +238,21 @@ impl RotationRank {
         &self.program
     }
 
+    pub(crate) fn tail_counts(&self) -> Option<&[u64]> {
+        self.tail_counts.as_deref()
+    }
+
     pub(crate) fn describe(&self) -> serde_json::Value {
+        if let Some(counts) = self.tail_counts() {
+            return serde_json::json!({
+                "codec": "cyclic-anchored-multiset-v1",
+                "coordinates": self.coordinates,
+                "phases_per_orbit": self.phases(),
+                "orbit_count": self.rings(),
+                "even_domain": false,
+                "tail_counts": counts,
+            });
+        }
         serde_json::json!({
             "codec": "cyclic-anchored-v1",
             "coordinates": self.coordinates,
@@ -159,6 +273,14 @@ impl RotationRank {
             .map(|&pos| self.labels.iter().position(|&label| label == state[pos]))
             .collect::<Option<Vec<_>>>()
             .ok_or("BITMAP_ROTATION_RANK_STATE_LABEL")?;
+        if let Some(counts) = self.tail_counts() {
+            let phase = tokens
+                .iter()
+                .position(|&token| token == 0)
+                .ok_or("BITMAP_ROTATION_RANK_STATE_DOMAIN")?;
+            let ring = rank_multiset_tail(&tokens, phase, counts, self.rings())?;
+            return Ok(ring * self.phases() + phase as u64);
+        }
         if tokens.iter().fold(0u32, |mask, &token| mask | (1 << token)) != (1 << n) - 1
             || self.even && odd_permutation(&tokens)
         {
@@ -182,16 +304,21 @@ impl RotationRank {
         }
         let n = self.coordinates.len();
         let phase = (rank % n as u64) as usize;
-        let mut lex = rank / n as u64 * if self.even { 2 } else { 1 };
-        let mut remaining: Vec<_> = (1..n).collect();
         let mut tokens = vec![0; n];
-        for (i, token) in tokens.iter_mut().enumerate().skip(1) {
-            let scale = factorial(n - i - 1);
-            *token = remaining.remove((lex / scale) as usize);
-            lex %= scale;
-        }
-        if self.even && odd_permutation(&tokens) {
-            tokens.swap(n - 2, n - 1);
+        let ring = rank / self.phases();
+        if let Some(counts) = self.tail_counts() {
+            unrank_multiset_tail(&mut tokens[1..], counts, self.rings(), ring)?;
+        } else {
+            let mut lex = ring * if self.even { 2 } else { 1 };
+            let mut remaining: Vec<_> = (1..n).collect();
+            for (i, token) in tokens.iter_mut().enumerate().skip(1) {
+                let scale = factorial(n - i - 1);
+                *token = remaining.remove((lex / scale) as usize);
+                lex %= scale;
+            }
+            if self.even && odd_permutation(&tokens) {
+                tokens.swap(n - 2, n - 1);
+            }
         }
         let mut state = vec![0; n];
         for (column, &token) in tokens.iter().enumerate() {
@@ -244,6 +371,72 @@ mod tests {
             };
             generators[1] = vec![1, 0, 2, 3, 4];
         }
+    }
+
+    #[test]
+    fn anchored_multiset_rank_matches_exhaustive_raw_permutation_bfs() {
+        use std::collections::{HashSet, VecDeque};
+
+        let mut graph = GraphDefinitionV2 {
+            schema: 2,
+            name: "rotation-multiset".into(),
+            generator_names: vec!["rotate".into(), "swap".into()],
+            action: GraphAction::Permutation {
+                degree: 6,
+                generators: vec![vec![1, 2, 3, 4, 5, 0], vec![1, 0, 2, 3, 4, 5]],
+            },
+            start: vec![4, 1, 1, 4, 4, -7],
+            expected_max_unique_states: None,
+        };
+        let codec = RotationRank::compile_multiset(&graph, 16).unwrap();
+        assert_eq!(
+            codec.describe(),
+            serde_json::json!({
+                "codec": "cyclic-anchored-multiset-v1",
+                "coordinates": [5, 0, 1, 2, 3, 4],
+                "phases_per_orbit": 6,
+                "orbit_count": 10,
+                "even_domain": false,
+                "tail_counts": [3, 2],
+            })
+        );
+        assert_eq!(codec.total(), 60);
+        assert_eq!(codec.encode(&graph.start).unwrap(), 30);
+        assert_eq!(codec.decode(0).unwrap(), vec![4, 4, 4, 1, 1, -7]);
+        assert_eq!(codec.program()[0], 2);
+        assert_eq!(&codec.program()[13..20], &[0, 0, 2, 1, 3, 4, 5]);
+        assert_eq!(
+            RotationRank::compile(&graph, 16).unwrap_err(),
+            "BITMAP_ROTATION_RANK_REQUIRES_DISTINCT_LABELS"
+        );
+
+        let mut reached = HashSet::from([graph.start.clone()]);
+        let mut queue = VecDeque::from([graph.start.clone()]);
+        while let Some(state) = queue.pop_front() {
+            for generator in 0..graph.generator_count() {
+                let child = graph.successor(&state, generator).unwrap();
+                if reached.insert(child.clone()) {
+                    queue.push_back(child);
+                }
+            }
+        }
+        let mut decoded = HashSet::new();
+        for id in 0..codec.total() {
+            let state = codec.decode(id).unwrap();
+            assert!(decoded.insert(state.clone()));
+            assert_eq!(codec.encode(&state).unwrap(), id);
+            let rotated = graph.successor(&state, 0).unwrap();
+            assert_eq!(codec.encode(&rotated).unwrap(), id / 6 * 6 + (id + 5) % 6);
+        }
+        assert_eq!(decoded, reached);
+        assert!(codec.decode(60).is_err());
+        assert!(codec.encode(&[-7, 1, 1, 4, 4, -7]).is_err());
+        assert!(codec.encode(&[4, 4, 1, 4, 4, -7]).is_err());
+        graph.start[5] = 1;
+        assert_eq!(
+            RotationRank::compile_multiset(&graph, 16).unwrap_err(),
+            "BITMAP_ROTATION_RANK_REQUIRES_SINGLETON_LABEL"
+        );
     }
 
     #[test]
