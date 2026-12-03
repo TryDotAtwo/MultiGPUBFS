@@ -26,7 +26,10 @@ class PreflightBackendTests(unittest.TestCase):
    def digest(self):return 'same-graph'
   base={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_EXPERIMENTAL_BITMAP':'1'}
   with patch('multigpubfs.nccl_preflight._identity',return_value='same'):
-   keys=[_preflight_cache_key('native',[0,1],dict(base,**extra),Graph()) for extra in ({},{'MGBFS_SEGMENT_EXACT_EXCHANGE':'1'},{'MGBFS_SEGMENT_MAX_ROWS':'4096'},{'MGBFS_SEGMENT_OWNER_LANES':'8'})]
+   keys=[_preflight_cache_key('native',[0,1],dict(base,**extra),Graph()) for extra in (
+    {},{'MGBFS_SEGMENT_EXACT_EXCHANGE':'1'},{'MGBFS_SEGMENT_MAX_ROWS':'4096'},{'MGBFS_SEGMENT_OWNER_LANES':'8'},
+    {'MGBFS_DENSE_PRODUCT_RANK':'1'},{'MGBFS_DENSE_PRODUCT_RANK':'1','MGBFS_DENSE_XOR_SPAN':'0'},
+   )]
   self.assertEqual(len(set(keys)),len(keys))
  def test_prefix_passes_backend(self):
   from multigpubfs.nccl_preflight import _run_graph_prefix

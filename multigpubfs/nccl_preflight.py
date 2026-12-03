@@ -20,6 +20,8 @@ MiB = 1 << 20
 _MAX_PREFIX_RECEIPTS = 32
 _COLD_RESERVE_FLOOR = 2 << 30
 _PREFIX_HEADROOM = 'GENERIC_DISTRIBUTED_HEADROOM'
+_PREFIX_CAPACITY = 20_000
+_PREFIX_LAYERS = 4
 POLICY_KEYS = ('NCCL_NET_GDR_LEVEL', 'NCCL_IB_DISABLE', 'NCCL_P2P_DISABLE',
                'NCCL_SHM_DISABLE', 'NCCL_NET', 'NCCL_SOCKET_IFNAME')
 
@@ -124,7 +126,7 @@ def _preflight_cache_key(native, devices, env, graph):
     # these settings separate from the transport identity so a changed mode
     # can rerun just its prefix without recalibrating NCCL.
     execution_settings = tuple(sorted((k, v) for k, v in env.items()
-        if k.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', 'MGBFS_GENERIC_', 'MGBFS_EXPERIMENTAL_'))))
+        if k.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', 'MGBFS_DENSE_', 'MGBFS_GENERIC_', 'MGBFS_EXPERIMENTAL_'))))
     return (_identity(native, devices, env), _requested_memory_backend(env),
             None if graph is None else graph.digest(), execution_settings)
 
@@ -138,9 +140,9 @@ def _run_graph_prefix(root):
     if backend not in ('legacy', 'segmented24', 'permutation_bitmap'):
         raise ValueError('PREFLIGHT_MEMORY_BACKEND')
     try:
-        return run_graph(graph, root / 'prefix', devices=request['devices'], capacity=20000,
+        return run_graph(graph, root / 'prefix', devices=request['devices'], capacity=_PREFIX_CAPACITY,
                          max_seconds=20, shards=1, autotune=False, backend='generic',
-                         memory_backend=backend, _profile_layers=4)
+                         memory_backend=backend, _profile_layers=_PREFIX_LAYERS)
     except NativeGraphAdmissionError as error:
         if error.native_code == _PREFIX_HEADROOM:
             _write(root / 'prefix-admission.json', {'native_code': error.native_code})
@@ -154,6 +156,48 @@ def _check_prefix_exit(attempt, code):
     if isinstance(rejection, dict) and rejection.get('native_code') == _PREFIX_HEADROOM:
         raise NativeGraphAdmissionError('NCCL_PREFLIGHT_BFS_PREFIX_FAILED', _PREFIX_HEADROOM)
     raise RuntimeError('NCCL_PREFLIGHT_BFS_PREFIX_FAILED')
+
+
+def _prefix_evidence(report, devices):
+    sizes = report.get('layer_sizes') if isinstance(report, dict) else None
+    if (not isinstance(sizes, list) or not sizes or sizes[0] != 1
+            or any(type(size) is not int or size < 1 for size in sizes)):
+        raise RuntimeError('NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX')
+    evidence = {key: report.get(key) for key in ('status', 'reason', 'layer_sizes')}
+    if evidence['status'] == 'COMPLETE':
+        return evidence
+    if evidence['status'] == 'INCOMPLETE':
+        if evidence['reason'] == 'PROFILE_LAYER_LIMIT' and len(sizes) >= _PREFIX_LAYERS:
+            return evidence
+        if evidence['reason'] == 'RESOURCE_10' and len(sizes) > 1:
+            limited_ranks = _prefix_capacity_ranks(report.get('segment_memory_by_rank'), devices, len(sizes) - 1)
+            if limited_ranks:
+                return dict(evidence, coverage='DIAGNOSTIC_RANK_CAP',
+                            completed_depth=len(sizes) - 1, limited_ranks=limited_ranks,
+                            capacity_limit_per_rank=_PREFIX_CAPACITY)
+    raise RuntimeError('NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX')
+
+
+def _prefix_capacity_ranks(memory, devices, depth):
+    if not isinstance(memory, list) or len(memory) != len(devices):
+        return None
+    limited = []
+    for rank, (row, device) in enumerate(zip(memory, devices)):
+        if (not isinstance(row, dict) or row.get('rank') != rank or row.get('device') != device
+                or row.get('capacity_limit_per_rank') != _PREFIX_CAPACITY
+                or row.get('capacity_limit_is_hard') is not True
+                or row.get('capacity_limit_scope') != 'one next layer per rank'):
+            return None
+        resource = row.get('resource_detail')
+        if resource is not None:
+            if (not isinstance(resource, dict) or resource.get('reason') != 'user_capacity'
+                    or resource.get('rank') != rank or resource.get('completed_depth') != depth
+                    or resource.get('target_depth') != depth + 1 or resource.get('shard') != 0
+                    or resource.get('limit_states') != _PREFIX_CAPACITY
+                    or resource.get('observed_states') != _PREFIX_CAPACITY):
+                return None
+            limited.append(rank)
+    return limited
 
 
 def _stop_at_mandatory_reserve(root, env, reserve, failure, reports, *, cached=False):
@@ -194,14 +238,13 @@ def _cached_prefix(root, native, devices, env, patch, report, graph, memory_back
         from .launch import run_graph
         try:
             rehearsal = run_graph(graph, attempt / 'prefix', devices=devices,
-                                  capacity=20000, max_seconds=20, shards=1,
+                                  capacity=_PREFIX_CAPACITY, max_seconds=20, shards=1,
                                   autotune=False, backend='generic',
                                   memory_backend=memory_backend, executable=str(native),
-                                  _native_env=dict(env, **patch), _profile_layers=4)
-            if rehearsal['status'] != 'COMPLETE' and len(rehearsal.get('layer_sizes', [])) < 4:
-                raise RuntimeError('NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX')
+                                  _native_env=dict(env, **patch), _profile_layers=_PREFIX_LAYERS)
+            evidence = _prefix_evidence(rehearsal, devices)
             _write(attempt / 'prefix-execution.json', {'mode': 'resident', 'status': 'VERIFIED'})
-            return {k: rehearsal.get(k) for k in ('status', 'reason', 'layer_sizes')}
+            return evidence
         except BaseException as error:
             if isinstance(error, NativeGraphAdmissionError) and error.native_code == _PREFIX_HEADROOM:
                 _write(attempt / 'prefix-execution.json', {'mode':'resident', 'status':'REJECTED',
@@ -235,9 +278,7 @@ def _cached_prefix(root, native, devices, env, patch, report, graph, memory_back
                 raise TimeoutError('NCCL_PREFLIGHT_PREFIX_STARTUP_TIMEOUT') from error
         _check_prefix_exit(attempt, code)
         rehearsal = json.loads((attempt / 'prefix' / 'report.json').read_text())
-        if rehearsal['status'] != 'COMPLETE' and len(rehearsal.get('layer_sizes', [])) < 4:
-            raise RuntimeError('NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX')
-        return {k: rehearsal.get(k) for k in ('status', 'reason', 'layer_sizes')}
+        return _prefix_evidence(rehearsal, devices)
     finally:
         if process is not None and process.poll() is None:
             try:
@@ -292,7 +333,7 @@ def prepare(native, devices, env, output, graph=None):
             report = dict(old_report, cache_hit=True, transport_cache_hit=True,
                           cache_source_graph=old_report.get('rehearsal_graph'),
                           rehearsal_graph=graph.digest(), rehearsal_backend=memory_backend,
-                          rehearsal_geometry={'shards':1,'profile_max_layers':4,'capacity':20000},
+                          rehearsal_geometry={'shards':1,'profile_max_layers':_PREFIX_LAYERS,'capacity':_PREFIX_CAPACITY},
                           production_geometry_status='NOT_VERIFIED_BY_PREFLIGHT',
                           bfs_prefix=prefix, seconds=time.monotonic()-started,
                           evidence=str(root))
@@ -368,16 +409,15 @@ def prepare(native, devices, env, output, graph=None):
                 except subprocess.TimeoutExpired as error:
                     raise TimeoutError('NCCL_PREFLIGHT_PREFIX_STARTUP_TIMEOUT') from error
                 _check_prefix_exit(attempt, code)
-                rehearsal = json.loads((attempt / 'prefix' / 'report.json').read_text())
-                if rehearsal['status'] != 'COMPLETE' and len(rehearsal.get('layer_sizes', [])) < 4:
-                    raise RuntimeError('NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX')
+                rehearsal = _prefix_evidence(json.loads((attempt / 'prefix' / 'report.json').read_text()), devices)
             report = {'status': 'VERIFIED', 'selected': name, 'policy': policy,
                       'reserve_bytes': reserve, 'ranks': ranks,
                       'rehearsal_graph': graph.digest() if graph is not None else None,
                       'rehearsal_backend': memory_backend if graph is not None else None,
-                      'rehearsal_geometry': None if graph is None else {'shards':1,'profile_max_layers':4,'capacity':20000},
+                      'rehearsal_geometry': None if graph is None else {'shards':1,'profile_max_layers':_PREFIX_LAYERS,
+                                                                      'capacity':_PREFIX_CAPACITY},
                       'production_geometry_status': 'NOT_VERIFIED_BY_PREFLIGHT',
-                      'bfs_prefix': None if rehearsal is None else {k:rehearsal.get(k) for k in ('status','reason','layer_sizes')},
+                      'bfs_prefix': rehearsal,
                       'prior_attempts': reports, 'cache_hit': False,
                       'seconds': time.monotonic() - started,
                       'evidence': str(root),

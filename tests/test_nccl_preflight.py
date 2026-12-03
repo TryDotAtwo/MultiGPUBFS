@@ -111,13 +111,51 @@ class CoordinatorTests(unittest.TestCase):
    def __init__(self,code):self.returncode=code
    def poll(self):return self.returncode
    def wait(self,timeout=None):return self.returncode
-  def start(args,**kwargs):
-   root=Path(args[-2])
-   if args[-1]=='--prefix':return Process(1)
-   rank=int(args[-1]);(root/f'rank-{rank}.json').write_text(json.dumps(dict(verified=True,rank=rank,device=rank,nccl_device_bytes=0)))
-   return Process(0)
-  with tempfile.TemporaryDirectory() as d,patch('multigpubfs.nccl_preflight._identity',return_value='test'),patch('multigpubfs.nccl_preflight.subprocess.Popen',side_effect=start):
-   with self.assertRaisesRegex(RuntimeError,'NO_VERIFIED_TRANSPORT'):prepare('fake',[0,1],{},Path(d)/'run',Graph())
-   r=json.loads((Path(d)/'run-communication-evidence/report.json').read_text())
-   self.assertEqual(len(r['attempts']),3)
-   self.assertTrue(all(v['error']=='NCCL_PREFLIGHT_BFS_PREFIX_FAILED' for v in r['attempts']))
+  devices=[0,1]
+  detail=dict(reason='user_capacity',rank=0,shard=0,completed_depth=1,target_depth=2,
+              limit_states=20_000,observed_states=20_000)
+  def capped(detail):
+   return dict(status='INCOMPLETE',reason='RESOURCE_10',layer_sizes=[1,256],
+               segment_memory_by_rank=[
+                dict(rank=rank,device=device,capacity_limit_per_rank=20_000,capacity_limit_is_hard=True,
+                     capacity_limit_scope='one next layer per rank',resource_detail=detail if rank==0 else None)
+                for rank,device in enumerate(devices)])
+
+  for name,rehearsal,expected_failure in (
+   ('controlled cap',capped(detail),None),
+   ('failed worker',None,'NCCL_PREFLIGHT_BFS_PREFIX_FAILED'),
+   ('unproven resource',capped(dict(detail,reason='hash_lookup_series_limit')),
+    'NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX'),
+   ('different cap',capped(dict(detail,limit_states=19_999)),'NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX'),
+   ('no completed expansion',dict(capped(dict(detail,completed_depth=0,target_depth=1)),layer_sizes=[1]),
+    'NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX'),
+   ('deadline',dict(status='INCOMPLETE',reason='DEADLINE',layer_sizes=[1,2,3,4]),
+    'NCCL_PREFLIGHT_INSUFFICIENT_BFS_PREFIX'),
+  ):
+   def start(args,**kwargs):
+    root=Path(args[-2])
+    if args[-1]=='--prefix':
+     if rehearsal is None:return Process(1)
+     prefix=root/'prefix'
+     prefix.mkdir()
+     (prefix/'report.json').write_text(json.dumps(rehearsal))
+    else:
+     rank=int(args[-1])
+     (root/f'rank-{rank}.json').write_text(json.dumps(
+      dict(verified=True,rank=rank,device=devices[rank],nccl_device_bytes=0)))
+    return Process(0)
+   env={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_EXPERIMENTAL_BITMAP':'1'}
+   with self.subTest(name=name), tempfile.TemporaryDirectory() as d,patch('multigpubfs.nccl_preflight._identity',return_value='test'),patch('multigpubfs.nccl_preflight.subprocess.Popen',side_effect=start):
+    if expected_failure is None:
+     _,receipt=prepare('fake',devices,env,Path(d)/'run',Graph())
+     self.assertEqual(receipt['status'],'VERIFIED')
+     self.assertEqual(receipt['production_geometry_status'],'NOT_VERIFIED_BY_PREFLIGHT')
+     self.assertEqual(receipt['bfs_prefix'],dict(status='INCOMPLETE',reason='RESOURCE_10',
+       layer_sizes=[1,256],coverage='DIAGNOSTIC_RANK_CAP',completed_depth=1,limited_ranks=[0],
+       capacity_limit_per_rank=20_000))
+    else:
+     with self.assertRaisesRegex(RuntimeError,'NO_VERIFIED_TRANSPORT'):
+      prepare('fake',devices,env,Path(d)/'run',Graph())
+     r=json.loads((Path(d)/'run-communication-evidence/report.json').read_text())
+     self.assertEqual(len(r['attempts']),3)
+     self.assertTrue(all(v['error']==expected_failure for v in r['attempts']))
