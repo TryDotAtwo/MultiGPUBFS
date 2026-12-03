@@ -11,6 +11,7 @@ from .graph_definition import GraphDefinition
 # The loaded CUDA library reports which of these codecs it supports.
 _MAX_DEGREE = 17
 _MAX_OFF_ORBIT_MOVES = 16
+_MAX_COMPOSED_CYCLE_ROWS = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,18 @@ def _product_cycle(left, right, *, anchor=0):
     return None
 
 
+def _composed_cycle(moves, anchor):
+    # A nonidentity move commuting with a full cycle is a power of that
+    # cycle and has no fixed points. Bound the search over possible pairs.
+    rows = sorted({tuple(move) for move in moves
+                   if all(source != position for position, source in enumerate(move))})
+    for left, right in combinations(rows[:_MAX_COMPOSED_CYCLE_ROWS], 2):
+        if all(left[right[i]] == right[left[i]] for i in range(len(left))):
+            if (order := _product_cycle(left, right, anchor=anchor)) is not None:
+                return order
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class CyclicOrbit:
     coordinates: tuple[int, ...]
@@ -67,13 +80,16 @@ class CyclicOrbit:
         return descriptor
 
 
-def discover_cyclic_orbit(graph: GraphDefinition) -> CyclicOrbit | None:
+def discover_cyclic_orbit(graph: GraphDefinition, *, allow_composed=True) -> CyclicOrbit | None:
     """Certify an exact allocation domain, which may contain unreachable states.
 
     A singleton in every state uniquely determines its phase under the full
     cycle. After rotating the singleton to column zero, the remaining symbols
     can be ranked by their multiset. For distinct tokens only, an odd cycle
     width and exclusively even moves allow the usual parity half-domain.
+
+    A commuting pair can supply the coordinates even when neither member has
+    full order. Their product is only used to number positions.
     """
     action = graph.action
     degree = graph.state_elements
@@ -88,6 +104,8 @@ def discover_cyclic_orbit(graph: GraphDefinition) -> CyclicOrbit | None:
     moves = action["generators"]
     coordinates = next((order for move in sorted(moves)
                         if (order := _product_cycle(move, positions, anchor=anchor)) is not None), None)
+    if coordinates is None and allow_composed:
+        coordinates = _composed_cycle(moves, anchor)
     if coordinates is None:
         return None
     labels = tuple(dict.fromkeys(start[i] for i in coordinates))

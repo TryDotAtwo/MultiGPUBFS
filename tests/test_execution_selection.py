@@ -219,6 +219,51 @@ def test_cyclic_multiset_certificate_has_exact_anchored_rings():
     assert not weighted_rotation_admitted(dict(plan, weighted_dense_owner_ends=[31, 60]), 2, graph)
 
 
+@pytest.mark.parametrize("start, domain", [(list(range(6)), 720), ([4, 1, 1, 4, 4, -7], 60)])
+def test_weighted_cycle_can_use_two_original_shorter_rotations(start, domain):
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI,
+        BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE, distributed_rotation_arm, weighted_rotation_admitted,
+    )
+    from multigpubfs.orbit_actions import discover_cyclic_orbit
+
+    positions = list(range(6))
+    shift_two = [*positions[2:], *positions[:2]]
+    shift_three = [*positions[3:], *positions[:3]]
+    swap = [1, 0, *positions[2:]]
+    moves = [shift_three, swap, shift_two, shift_three]
+    graph = GraphDefinition.permutation(moves, start)
+    old = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
+                         "segmented_packet_transport_v1", "segmented_exact_exchange_v1"), True)
+    old[BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE] = 16
+    new = dict(old, **{BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI: True})
+    scope = {"world": 2, "compact_allowed": True, "save_all_states": False}
+    assert distributed_rotation_arm(graph, "balanced", old, {}, **scope) is None
+    assert distributed_rotation_arm(graph, "balanced", new, {}, **scope).rank_domain == domain
+
+    orbit = discover_cyclic_orbit(graph)
+    anchor = 5 if domain == 60 else 0
+    assert orbit.coordinates == tuple((anchor - i) % 6 for i in positions)
+    plan = {"weighted_dense_owner_ends": [domain // 2, domain], "bitmap_rotation_rank": orbit.describe()}
+    assert weighted_rotation_admitted(plan, 2, graph)
+
+    # The product is not a unit move. From the original start it is first
+    # reached at depth two, with both shorter rotations still at depth one.
+    def apply(state, sources):
+        return tuple(state[i] for i in sources)
+
+    source = tuple(start)
+    via_product = apply(apply(source, shift_two), shift_three)
+    depth_one = {apply(source, move) for move in moves} - {source}
+    assert via_product not in depth_one | {source}
+    assert any(apply(parent, move) == via_product for parent in depth_one for move in moves)
+
+    direct = [*positions[1:], 0]
+    explicit = GraphDefinition.permutation([*moves, direct], start)
+    assert discover_cyclic_orbit(explicit).coordinates == tuple((anchor + i) % 6 for i in positions)
+    assert distributed_rotation_arm(explicit, "balanced", old, {}, **scope) is not None
+
+
 def _binary_graph(bits=30):
     # Its first coordinate follows x -> 2*x or 2*x+1. The optional
     # modulus limits the orbit earlier than the default i64 wrap.

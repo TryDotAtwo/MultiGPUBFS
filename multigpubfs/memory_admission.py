@@ -50,6 +50,7 @@ BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
 BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI = "segmented_dense_weighted_rotation_archive_v1"
+BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI = "segmented_dense_weighted_rotation_composed_cycle_v1"
 BITMAP_WEIGHTED_ROTATION_MAX_DEGREE = "segmented_dense_weighted_rotation_max_degree"
 BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE = "segmented_dense_weighted_rotation_multiset_max_degree"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
@@ -1524,7 +1525,7 @@ class TraversalArm:
 
 
 def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact_allowed, save_all_states):
-    """Compile an explicit full cycle into a native, whole-orbit owner plan."""
+    """Compile certified full-cycle coordinates into a native whole-orbit plan."""
     degree = graph.state_elements
     distinct_limit = weighted_rotation_max_degree(capabilities)
     multiset_limit = weighted_rotation_max_degree(capabilities, multiset=True)
@@ -1540,7 +1541,9 @@ def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact
         return None
     from .orbit_actions import discover_cyclic_orbit
 
-    orbit = discover_cyclic_orbit(graph)
+    orbit = discover_cyclic_orbit(
+        graph, allow_composed=capabilities.get(BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI) is True,
+    )
     if (orbit is None or orbit.orbit_count < world
             or degree > (multiset_limit if orbit.multiset else distinct_limit)):
         return None
