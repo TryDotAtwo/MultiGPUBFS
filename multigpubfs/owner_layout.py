@@ -445,6 +445,7 @@ class _ResidentOwnerPilot:
     cancel_at: float
     cleanup_deadline: float
     communicator_warm: bool | None = None
+    save_all_states: bool = False
 
 
 def select_local_owner(graph, native, env, baseline, command, directory, preset, deadline, *, relative_order=False):

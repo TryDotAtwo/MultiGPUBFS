@@ -101,6 +101,86 @@ def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypa
         assert all(isolated and pilot is None for isolated, pilot, _rows in launches)
 
 
+@pytest.mark.parametrize("warm", [True, False])
+def test_balanced_archive_generator_pair_reuses_only_warm_ranks(tmp_path, monkeypatch, warm):
+    from contextlib import nullcontext
+
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, profile_selection
+    from multigpubfs.memory_admission import TraversalMemory
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0], [1, 0, 2]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    sizes = list(map(len, layers))
+    memory = TraversalMemory("segmented24", "atomic", "DEFAULT_HASH", {})
+    capabilities = dict.fromkeys(("segmented_exact_exchange_v1", "segmented_generator_reduction_v1",
+                                  "graph_save_all_states_v1", "graph_profile_state_archive_v1"), True)
+    pair = ("current", "hash_generator_reduced")
+    group = ("pinned",)
+    launches, refreshes = [], []
+
+    def inventory(*_args):
+        return [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30, nccl_warmed=warm,
+                     additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for device in (0, 1)]
+
+    def pin(_native, devices, settings, rows, *, warmed):
+        assert warm and warmed and devices == (0, 1) and rows == inventory()
+        assert settings["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        return group
+
+    def refresh(selection, settings, _end, *, release_storage):
+        assert selection == group
+        assert settings.get("MGBFS_SEGMENT_REDUCE_GENERATORS") == ("1" if release_storage else None)
+        refreshes.append(release_storage)
+        return inventory()
+
+    def launch(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        assert options["save_all_states"] is True
+        if "_profile_layers" in options:
+            launches.append((_native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS"),
+                             options["_profile_isolated"], options.get("_resident_owner_pilot")))
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return {"status": "COMPLETE", "layer_sizes": sizes, "graph_digest": actual.digest(),
+                "archive_layer_committed_seconds": list(map(float, range(len(layers))))}
+
+    def choose(_graph, candidates, _preset, end, probe, **options):
+        assert options["save_all_states"] is True and all(key in candidates for key in pair)
+        for index, key in enumerate(pair):
+            result = probe(key, tmp_path / f"pilot-{index}", 6, end)
+            assert result["layer_committed_seconds"] == result["archive_layer_committed_seconds"]
+        return "current", {"status": "INCONCLUSIVE", "selected": "current", "attempts": []}
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", launch)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    monkeypatch.setattr(api.generic_session, "owner_pilot_selection", pin)
+    monkeypatch.setattr(api.generic_session, "read_owner_pilot_inventory", refresh)
+
+    with open_session(devices=(0, 1), output_root=tmp_path) as session:
+        assert session.bfs(graph, save_all_states=True, max_seconds=27).bfs_completed
+
+    assert [requested for requested, _, _ in launches] == [None, "1"]
+    assert refreshes == ([False, True] if warm else [])
+    for _, isolated, resident in launches:
+        assert isolated is not warm
+        if warm:
+            assert resident.selection == group and resident.communicator_warm is True
+            assert resident.save_all_states is True
+        else:
+            assert resident is None
+
+
 def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     definition = tmp_path / "definition.json"

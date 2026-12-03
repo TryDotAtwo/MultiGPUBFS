@@ -1020,7 +1020,12 @@ class BfsSession:
                                     options['segment_rows'] = shared['segment_rows']
                                 return replace(memory, launch_options=options)
 
-                            resident_arms = (DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM)
+                            if save_all_states:
+                                resident_arms = ("current", "hash_generator_reduced")
+                                varying_setting = "MGBFS_SEGMENT_REDUCE_GENERATORS"
+                            else:
+                                resident_arms = (DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM)
+                                varying_setting = MIXED_INTERVAL_ENV
                             pilot_selection = None
                             pilot_used = False
 
@@ -1028,19 +1033,31 @@ class BfsSession:
                                 nonlocal pilot_selection
                                 from .owner_layout import _ResidentOwnerPilot
 
-                                if (key not in resident_arms or preset != "balanced" or save_all_states
+                                if (key not in resident_arms or preset != "balanced"
                                         or not all(arm in candidates for arm in resident_arms)):
                                     return None, probe_inventory
                                 if pilot_selection is None:
                                     pair = [prepare[arm]() for arm in resident_arms]
-                                    # Across the two arms only the owner layout may change.
-                                    scoped = [dict((name, value) for name, value in settings.items()
-                                                   if name != MIXED_INTERVAL_ENV) for settings in pair]
+                                    # Fix the worker settings across arms apart from the measured feature.
+                                    scoped = [{name: value for name, value in settings.items() if name != varying_setting}
+                                              for settings in pair]
                                     pilot_selection = False
-                                    if scoped[0] == scoped[1] and scoped[0].get(_PACKET_ADDR):
+                                    if save_all_states:
+                                        # The archive cohort borrows an already certified exact-exchange group.
+                                        compatible = (
+                                            len(devices) > 1 and not scoped[0].get(_PACKET_ADDR)
+                                            and scoped[0].get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"
+                                            and all(configurations[arm].memory.backend == "segmented24"
+                                                    for arm in resident_arms)
+                                            and pair[0].get(varying_setting) in (None, "0")
+                                            and pair[1].get(varying_setting) == "1"
+                                        )
+                                    else:
+                                        compatible = bool(scoped[0].get(_PACKET_ADDR))
+                                    if scoped[0] == scoped[1] and compatible:
                                         live = load_inventory()
                                         warmed = live[0].get("nccl_warmed") if live else None
-                                        if type(warmed) is bool:
+                                        if type(warmed) is bool and (warmed or not save_all_states):
                                             pilot_selection = generic_session.owner_pilot_selection(
                                                 native, devices, scoped[0], live, warmed=warmed,
                                             ) or False
@@ -1055,13 +1072,14 @@ class BfsSession:
                                     pilot_selection, launch_env, end, release_storage=pilot_used,
                                 )
                                 warmed = fresh[0].get("nccl_warmed") if fresh else None
-                                if (type(warmed) is not bool or pilot_used and not warmed
+                                if (type(warmed) is not bool or (pilot_used or save_all_states) and not warmed
                                         or generic_session.owner_pilot_selection(
                                             native, devices, launch_env, fresh, warmed=warmed,
                                         ) != pilot_selection):
                                     raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_UNAVAILABLE")
                                 return _ResidentOwnerPilot(
                                     None, pilot_selection, end - 0.40, phase_limit, communicator_warm=warmed,
+                                    save_all_states=save_all_states,
                                 ), fresh
 
                             def probe(key, target, depth, end):

@@ -872,8 +872,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   from .generic_session import take_launch_admission
   accepted=take_launch_admission(graph,native,native_env,devices,capacity,shards,_batch) if profile is not None and _profile_layers is None else None
   if _resident_owner_pilot is not None:
+   archive_pilot=_resident_owner_pilot.save_all_states
    if (_profile_isolated or _profile_layers is None or _path_targets is not None
-       or _profile_deadline is None or memory_backend!='permutation_bitmap'):
+       or _profile_deadline is None or save_all_states!=archive_pilot
+       or memory_backend!=('segmented24' if archive_pilot else 'permutation_bitmap')
+       or archive_pilot and (_resident_owner_pilot.communicator_warm is not True
+                             or len(devices or ())<2 or native_env.get(_PACKET_ADDR)
+                             or native_env.get('MGBFS_SEGMENT_EXACT_EXCHANGE')!='1')):
     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
    accepted=_resident_owner_pilot.admission
    if accepted is None and command[1]!='graph-plan':
