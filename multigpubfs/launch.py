@@ -8,10 +8,10 @@ from .memory_admission import (
  BITMAP_BINARY_MATRIX_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
- BITMAP_WEIGHTED_ROTATION_ABI,
  COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
  DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
- WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, BitmapOwnerLayout, TraversalOutput,
+ WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
+ BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability, weighted_interval_action, weighted_rotation_admitted,
@@ -498,6 +498,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
  weighted_interval=native_env.get(WEIGHTED_INTERVAL_ENV)=='1'
  weighted_action=weighted_interval_action(native_env) if weighted_interval else None
+ rotation_multiset_option=native_env.get(WEIGHTED_ROTATION_MULTISET_ENV,'0')
+ if rotation_multiset_option not in ('0','1'):
+  raise ValueError('BITMAP_WEIGHTED_ROTATION_MULTISET_OPTION_INVALID')
+ rotation_multiset=rotation_multiset_option=='1'
+ if rotation_multiset and weighted_action!='rotation':
+  raise ValueError('BITMAP_WEIGHTED_ROTATION_MULTISET_REQUIRES_WEIGHTED_ROTATION')
  if native_env.get(WEIGHTED_ROTATION_ENV)=='1' and (
      weighted_action!='rotation' or mixed_interval or native_env.get(WEIGHTED_ORDINAL_ENV)=='1'
      or memory_backend!='permutation_bitmap' or save_all_states or _path_targets is not None):
@@ -615,15 +621,19 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
-  if weighted_interval:
+  if weighted_action=='rotation':
+   limit=weighted_rotation_max_degree(capabilities,multiset=rotation_multiset)
+   if not limit:
+    raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
+   if not 3<=graph.state_elements<=limit:
+    raise RuntimeError('BITMAP_ROTATION_RANK_DEGREE_UNAVAILABLE')
+  elif weighted_interval:
    weighted_abi={
     'adjacent':BITMAP_WEIGHTED_ADJACENT_ABI,'mixed':BITMAP_WEIGHTED_INTERVAL_ABI,
-    'ordinal':BITMAP_WEIGHTED_ORDINAL_ABI,'rotation':BITMAP_WEIGHTED_ROTATION_ABI,
+    'ordinal':BITMAP_WEIGHTED_ORDINAL_ABI,
    }[weighted_action]
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
-   if weighted_action=='rotation' and not 3<=graph.state_elements<=weighted_rotation_max_degree(capabilities):
-    raise RuntimeError('BITMAP_ROTATION_RANK_DEGREE_UNAVAILABLE')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
@@ -960,7 +970,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
    path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
-  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices),graph):
+  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices),graph,multiset=rotation_multiset):
    raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
   if segmented:
    # Scale a known maximum frontier per bank to the admitted GPU and shard

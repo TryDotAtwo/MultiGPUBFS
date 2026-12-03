@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
-from math import factorial
+from math import factorial, prod
 from typing import Literal, TypeAlias, TypedDict
 
 from .host_memory import (
@@ -50,9 +50,11 @@ BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
 BITMAP_WEIGHTED_ROTATION_MAX_DEGREE = "segmented_dense_weighted_rotation_max_degree"
+BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE = "segmented_dense_weighted_rotation_multiset_max_degree"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
 WEIGHTED_ORDINAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ORDINAL"
 WEIGHTED_ROTATION_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION"
+WEIGHTED_ROTATION_MULTISET_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION_MULTISET"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
@@ -588,17 +590,21 @@ def weighted_interval_action(env):
     return "mixed"
 
 
-def weighted_rotation_max_degree(capabilities):
-    if capabilities.get(BITMAP_WEIGHTED_ROTATION_ABI) is not True:
-        return 0
-    degree = capabilities.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13)
+def weighted_rotation_max_degree(capabilities, *, multiset=False):
+    if multiset:
+        degree = capabilities.get(BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE, 0)
+    elif capabilities.get(BITMAP_WEIGHTED_ROTATION_ABI) is True:
+        degree = capabilities.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13)
+    else:
+        degree = 0
     return degree if type(degree) is int and 3 <= degree <= 16 else 0
 
 
 def valid_weighted_rotation_geometry(rotation, ends):
     """Validate the exact native codec and whole-orbit cuts before binding a plan."""
-    if not isinstance(rotation, dict) or rotation.get("codec") != "cyclic-anchored-v1":
+    if not isinstance(rotation, dict):
         return False
+    codec = rotation.get("codec")
     degree = rotation.get("phases_per_orbit")
     even = rotation.get("even_domain")
     coordinates = rotation.get("coordinates")
@@ -607,7 +613,17 @@ def valid_weighted_rotation_geometry(rotation, ends):
             or len(coordinates) != degree or any(type(i) is not int for i in coordinates)
             or set(coordinates) != set(range(degree))):
         return False
-    rings = factorial(degree - 1) // (2 if even else 1)
+    if codec == "cyclic-anchored-v1":
+        rings = factorial(degree - 1) // (2 if even else 1)
+    elif codec == "cyclic-anchored-multiset-v1":
+        counts = rotation.get("tail_counts")
+        if (even or not isinstance(counts, list) or not 1 <= len(counts) < degree - 1
+                or any(type(count) is not int or count <= 0 for count in counts)
+                or sum(counts) != degree - 1):
+            return False
+        rings = factorial(degree - 1) // prod(map(factorial, counts))
+    else:
+        return False
     return (type(rotation.get("orbit_count")) is int and rotation["orbit_count"] == rings
             and isinstance(ends, list) and 2 <= len(ends) <= 128
             and all(type(end) is int and end > 0 and end % degree == 0 for end in ends)
@@ -615,7 +631,7 @@ def valid_weighted_rotation_geometry(rotation, ends):
             and ends[-1] == degree * rings)
 
 
-def weighted_rotation_admitted(plan, world, graph):
+def weighted_rotation_admitted(plan, world, graph, *, multiset=None):
     from .orbit_actions import discover_cyclic_orbit
 
     ends = plan.get("weighted_dense_owner_ends")
@@ -625,7 +641,8 @@ def weighted_rotation_admitted(plan, world, graph):
             or rotation["phases_per_orbit"] != graph.state_elements):
         return False
     orbit = discover_cyclic_orbit(graph)
-    return orbit is not None and rotation == orbit.describe()
+    return (orbit is not None and (multiset is None or orbit.multiset == multiset)
+            and rotation == orbit.describe())
 
 
 @dataclass(frozen=True)
@@ -1248,6 +1265,7 @@ class WorkerPlan:
     dense_weighted_interval: Literal["1"] | None = None
     dense_weighted_ordinal: Literal["1"] | None = None
     dense_weighted_rotation: Literal["1"] | None = None
+    dense_weighted_rotation_multiset: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1275,6 +1293,7 @@ class WorkerPlan:
             (WEIGHTED_INTERVAL_ENV, self.dense_weighted_interval),
             (WEIGHTED_ORDINAL_ENV, self.dense_weighted_ordinal),
             (WEIGHTED_ROTATION_ENV, self.dense_weighted_rotation),
+            (WEIGHTED_ROTATION_MULTISET_ENV, self.dense_weighted_rotation_multiset),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -1506,22 +1525,26 @@ class TraversalArm:
 def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact_allowed, save_all_states):
     """Compile an explicit full cycle into a native, whole-orbit owner plan."""
     degree = graph.state_elements
+    distinct_limit = weighted_rotation_max_degree(capabilities)
+    multiset_limit = weighted_rotation_max_degree(capabilities, multiset=True)
     if (not 2 <= world <= 128 or not compact_allowed or save_all_states
-            or explicit_frontier_environment(env) or not 3 <= degree <= weighted_rotation_max_degree(capabilities)
+            or explicit_frontier_environment(env) or not 3 <= degree <= max(distinct_limit, multiset_limit)
             or not all(capabilities.get(key) is True for key in (
-                "bitmap_dense_frontier_v1", "segmented_packet_transport_v1",
+                "bitmap_dense_frontier_v1", "segmented_packet_transport_v1", "segmented_exact_exchange_v1",
             ))):
         return None
     from .orbit_actions import discover_cyclic_orbit
 
     orbit = discover_cyclic_orbit(graph)
-    if orbit is None or orbit.multiset or orbit.orbit_count < world:
+    if (orbit is None or orbit.orbit_count < world
+            or degree > (multiset_limit if orbit.multiset else distinct_limit)):
         return None
     memory = TraversalMemory("permutation_bitmap", "atomic", "WEIGHTED_DENSE_ROTATION_CANDIDATE", {
         "bitmap_frontier": "dense", "bitmap_owner_page": 0, "bitmap_owner_layout": "cyclic",
         "bitmap_pack4": False, "shards": 1, "transport": "compact",
     }, WorkerPlan(direct_rank="0", adjacent_rank="0", xor_pull="0",
-                  dense_weighted_interval="1", dense_weighted_rotation="1"))
+                  dense_weighted_interval="1", dense_weighted_rotation="1",
+                  dense_weighted_rotation_multiset="1" if orbit.multiset else None))
     return TraversalArm(memory, preset, orbit.rank_domain)
 
 
@@ -1624,7 +1647,7 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
-                           tmpfs_budget=None, same_host=False, rank_nodes=None):
+                           tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -1634,6 +1657,13 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
 
     alternate = None
     if automatic:
+        if rotation_arm is None:
+            rotation_arm = distributed_rotation_arm(
+                graph, preset, capabilities, env, world=world,
+                compact_allowed=compact_allowed, save_all_states=save_all_states,
+            )
+        if rotation_arm is not None:
+            arms[DENSE_WEIGHTED_ROTATION_ARM] = rotation_arm
         loop_free = _loop_free_hash_arm(
             graph, balanced, capabilities, env, world=world, save_all_states=save_all_states,
         )

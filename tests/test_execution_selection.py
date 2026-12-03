@@ -92,7 +92,7 @@ def test_external_rotation_candidate_requires_real_codec_and_count_only(other, d
     labels = [-32, 5, 300, -71, 16]
     graph = GraphDefinition.permutation([cycle, other], labels)
     capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
-                                 "segmented_packet_transport_v1"), True)
+                                 "segmented_packet_transport_v1", "segmented_exact_exchange_v1"), True)
     scope = {"world": 2, "compact_allowed": True, "save_all_states": False}
     arm = distributed_rotation_arm(graph, "balanced", capabilities, {}, **scope)
     assert arm.rank_domain == domain
@@ -126,7 +126,7 @@ def test_external_rotation_rank_width_follows_native_capability(degree, advertis
     swap = [1, 0, *range(2, degree)]
     graph = GraphDefinition.permutation([cycle, swap], list(range(degree)))
     capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
-                                 "segmented_packet_transport_v1"), True)
+                                 "segmented_packet_transport_v1", "segmented_exact_exchange_v1"), True)
     if advertised is not None:
         capabilities[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = advertised
     arm = distributed_rotation_arm(graph, "balanced", capabilities, {}, world=2, compact_allowed=True,
@@ -148,7 +148,12 @@ def test_cyclic_multiset_certificate_has_exact_anchored_rings():
     from collections import Counter
     from itertools import permutations
 
-    from multigpubfs.memory_admission import BITMAP_WEIGHTED_ROTATION_ABI, distributed_rotation_arm
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
+        DENSE_WEIGHTED_ROTATION_ARM, WEIGHTED_ROTATION_MULTISET_ENV, TraversalMemory,
+        compile_traversal_arms, distributed_rotation_arm, valid_weighted_rotation_geometry,
+        weighted_rotation_admitted,
+    )
     from multigpubfs.orbit_actions import discover_cyclic_orbit
 
     cycle = [1, 2, 3, 4, 5, 0]
@@ -172,9 +177,37 @@ def test_cyclic_multiset_certificate_has_exact_anchored_rings():
     periodic = GraphDefinition.permutation([cycle, swap], [4, 1, 4, 1, 4, 1])
     assert discover_cyclic_orbit(periodic) is None
     capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
-                                 "segmented_packet_transport_v1"), True)
+                                 "segmented_packet_transport_v1", "segmented_exact_exchange_v1"), True)
     assert distributed_rotation_arm(graph, "balanced", capabilities, {}, world=2, compact_allowed=True,
                                     save_all_states=False) is None
+    capabilities.pop(BITMAP_WEIGHTED_ROTATION_ABI)
+    capabilities[BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE] = 16
+    baseline = TraversalMemory("segmented24", "atomic", "TEST_EXACT_FALLBACK", {})
+
+    def recipes(definition, preset, *, env=None, save_all_states=False):
+        return compile_traversal_arms(
+            definition, preset, baseline, lambda _: baseline, capabilities, env or {}, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=save_all_states, world=2,
+        )
+
+    for preset in ("balanced", "maxmemory"):
+        arm = recipes(graph, preset)[DENSE_WEIGHTED_ROTATION_ARM]
+        assert arm.preset == preset and arm.rank_domain == 60
+        options, workers = arm.memory.compile_launch({})
+        assert options["transport"] == "compact" and options["shards"] == 1
+        assert workers[WEIGHTED_ROTATION_MULTISET_ENV] == "1"
+    assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(graph, "balanced", save_all_states=True)
+    assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(graph, "balanced", env={WEIGHTED_ROTATION_MULTISET_ENV: "0"})
+    assert DENSE_WEIGHTED_ROTATION_ARM not in recipes(periodic, "balanced")
+
+    cuts = [30, 60]
+    plan = {"weighted_dense_owner_ends": cuts, "bitmap_rotation_rank": orbit.describe()}
+    assert weighted_rotation_admitted(plan, 2, graph, multiset=True)
+    assert not weighted_rotation_admitted(plan, 2, graph, multiset=False)
+    wrong_counts = dict(orbit.describe(), tail_counts=[2, 3])
+    assert valid_weighted_rotation_geometry(wrong_counts, cuts)
+    assert not weighted_rotation_admitted(dict(plan, bitmap_rotation_rank=wrong_counts), 2, graph)
+    assert not weighted_rotation_admitted(dict(plan, weighted_dense_owner_ends=[31, 60]), 2, graph)
 
 
 def _binary_graph(bits=30):

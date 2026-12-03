@@ -300,6 +300,7 @@ class Cluster:
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
                                        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MAX_DEGREE,
+                                       BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
                                        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
                                        COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
@@ -307,6 +308,7 @@ class Cluster:
                                        DENSE_WEIGHTED_ROTATION_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
                                        WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
+                                       WEIGHTED_ROTATION_MULTISET_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory, weighted_rotation_max_degree)
@@ -341,7 +343,7 @@ class Cluster:
             "MGBFS_SEGMENT_REDUCE_GENERATORS", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
             "MGBFS_SEGMENT_WIDE_SENDER_FILTER",
             "MGBFS_SEGMENT_FULL_HISTORY",
-            WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
+            WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
             *BITMAP_OWNER_LAYOUT_ENV,
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
@@ -446,6 +448,7 @@ class Cluster:
             "tmpfs_history_storage": tmpfs_history_storage,
             "dihedral_modes": capabilities.get("dihedral_frontier_arena_modes", 0) or 0,
             BITMAP_WEIGHTED_ROTATION_MAX_DEGREE: weighted_rotation_max_degree(capabilities),
+            BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE: weighted_rotation_max_degree(capabilities, multiset=True),
         })
         registry = job.get("profile_registry")
         from .profile_selection import registry_output_refusal, registry_run_receipt
@@ -483,6 +486,9 @@ class Cluster:
                 agreement[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = min(
                     peer.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13) for peer in peers
                 )
+            agreement[BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE] = min(
+                peer.get(BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE, 0) for peer in peers
+            )
             owner_nodes = [peer.get("owner_node") for peer in peers]
             if all(owner_nodes):
                 node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
@@ -545,6 +551,9 @@ class Cluster:
         capabilities["dihedral_frontier_arena_modes"] = preflight.get("dihedral_modes", 0)
         if BITMAP_WEIGHTED_ROTATION_MAX_DEGREE in preflight:
             capabilities[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = preflight[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE]
+        capabilities[BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE] = preflight.get(
+            BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE, 0,
+        )
         network = capabilities.get("segmented_network_agreement_v1") is True
         if save_all_states and (capabilities.get("graph_save_all_states_v1") is not True or not network):
             raise RuntimeError("CLUSTER_NATIVE_STATE_ARCHIVE_UNAVAILABLE: update all ranks")
@@ -770,10 +779,13 @@ class Cluster:
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
                         same_host=preflight.get("interval_generation_same_host", False),
                         rank_nodes=rank_nodes,
+                        rotation_arm=distributed_rotation,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
-                    if distributed_rotation is not None:
-                        configs = {default: configs[default], DENSE_WEIGHTED_ROTATION_ARM: distributed_rotation, **configs}
+                    if DENSE_WEIGHTED_ROTATION_ARM in configs:
+                        # Admission checks the default and then the orbit on a shared deadline.
+                        configs = {default: configs[default],
+                                   DENSE_WEIGHTED_ROTATION_ARM: configs[DENSE_WEIGHTED_ROTATION_ARM], **configs}
                     owner_evidence = None
                     if (candidate is not None and compact_allowed
                             and candidate.launch_options.get("transport") == "compact"):

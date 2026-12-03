@@ -912,7 +912,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                       _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_check_weighted_bitmap_owner_receipt,
                       _compact_path_env,_rank_launch_config,
                       _receipt,_with_packet_job_token)
- from .memory_admission import WEIGHTED_INTERVAL_ENV, weighted_interval_action, weighted_rotation_admitted
+ from .memory_admission import (
+  WEIGHTED_INTERVAL_ENV, WEIGHTED_ROTATION_MULTISET_ENV, weighted_interval_action, weighted_rotation_admitted,
+ )
  from .cluster import current_cluster
  cluster=current_cluster()
  segmented=native_env.get('MGBFS_SEGMENT_EXTERNAL_LINK')=='1'
@@ -1082,9 +1084,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      store.put(label+'/config',_with_packet_job_token(config,phase_env))
     config=store.get(label+'/config')
     if config.get('owner_layout_selection')!=owner_selection:raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PHASE_MISMATCH')
-    if (phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation'
-        and not weighted_rotation_admitted(config,world,graph)):
-     raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
+    if phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation':
+     rotation_multiset=phase_env.get(WEIGHTED_ROTATION_MULTISET_ENV)=='1'
+     if not weighted_rotation_admitted(config,world,graph,multiset=rotation_multiset):
+      raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
     seconds=config['max_seconds'];folder=temporary/label if depth is not None else output;folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
     if rank!=0 and not segmented:bootstrap.write_bytes(base64.b64decode(store.get(label+'/nccl-id')))
     if segmented:
