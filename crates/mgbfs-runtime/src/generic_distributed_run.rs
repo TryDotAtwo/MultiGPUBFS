@@ -1098,6 +1098,8 @@ struct Launch {
     #[serde(default)]
     segmented_owner_weights: Option<Vec<u64>>,
     #[serde(default)]
+    weighted_dense_owner_ends: Option<Vec<u64>>,
+    #[serde(default)]
     profile_max_layers: Option<u32>,
     #[serde(default)]
     packet_job_token: Option<String>,
@@ -1304,6 +1306,32 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err("GRAPH_TRANSPORT_GEOMETRY".into());
             }
         }
+        let weighted = crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
+        if weighted != launch.weighted_dense_owner_ends.is_some() {
+            return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
+        }
+        if let Some(ends) = &launch.weighted_dense_owner_ends {
+            if !segmented
+                || segmented_path
+                || launch.path_targets.is_some()
+                || launch.path_bidirectional
+                || launch.path_window.is_some()
+                || launch.save_all_states
+                || launch.segmented_owner_weights.is_some()
+                || !launch.plan.compact_transport
+                || launch.plan.shards != 1
+                || packet_job_token.is_none()
+                || !(2..=128).contains(&plans.len())
+            {
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+            }
+            if ends.len() != plans.len()
+                || ends[0] == 0
+                || ends.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_INVALID".into());
+            }
+        }
         if let Some(weights) = &launch.segmented_owner_weights {
             if !segmented
                 || launch.plan.history_algorithm != "HASH"
@@ -1417,6 +1445,9 @@ pub fn run(args: &[String]) -> Result<()> {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
    if let Some(weights) = &launch.segmented_owner_weights {
     descriptor["segmented_owner_weights"] = serde_json::json!(weights);
+   }
+   if let Some(ends) = &launch.weighted_dense_owner_ends {
+    descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
    }
    // The layer cap bounds Dense owner migration's payback horizon and can
    // change whether ranks collectively enter migration before the next layer.
@@ -1863,6 +1894,9 @@ fn run_segmented(
         let identity = crate::segmented_host_ready::runtime_identity()?;
         let mut descriptor = serde_json::json!({"schema":1,"runtime":identity,"graph_digest":digest(g)?,"devices":launch.devices,"world":launch.plan.world,"shards":launch.plan.shards,"elements":launch.plan.elements,"state_bytes":launch.plan.state_bytes,"batch":launch.plan.batch,"queue_capacity":launch.plan.queue_capacity,"history_algorithm":launch.plan.history_algorithm,"history_layers":launch.plan.history_layers,"owner_cuts":launch.owner_cuts,"backend":backend,"external_reserve_bytes":if std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref()==Ok("1"){Some(crate::generic_memory::admission_reserve_bytes()?)}else{None}});
         descriptor["traversal_generators"] = traversal_graph.generator_count().into();
+        if let Some(ends) = &launch.weighted_dense_owner_ends {
+            descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
+        }
         crate::session_cache::begin(format!(
             "{}:{}",
             backend,
@@ -1968,6 +2002,7 @@ fn run_segmented(
             nearest,
             launch.save_all_states,
             launch.segmented_owner_weights.as_deref(),
+            launch.weighted_dense_owner_ends.as_deref(),
         )?;
         (bfs, None)
     };

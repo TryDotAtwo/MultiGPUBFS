@@ -664,6 +664,16 @@ impl BitmapOwnerIntervals {
         &self.ends
     }
 
+    pub(crate) fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"mgbfs-bitmap-owner-intervals-v1");
+        for &end in &self.ends {
+            digest.update(end.to_le_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
+
     pub fn range(&self, owner: u32) -> Result<std::ops::Range<u64>, &'static str> {
         let owner = owner as usize;
         let end = *self.ends.get(owner).ok_or("BITMAP_OWNER_RANGE")?;

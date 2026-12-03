@@ -4,6 +4,7 @@ use crate::{
     generic_distributed_native::DistributedAdvance,
     generic_memory::GenericMemoryPlan,
     generic_native::{Buffer, GenericNativeBfs, Stream},
+    permutation_bitmap::BitmapOwnerIntervals,
     segmented_history::{
         fit_packed_bitmap_segment_layout, fit_segment_layout_compact,
         fit_sorted_segment_layout_with_row_metadata, BitmapPack4Dictionary,
@@ -38,7 +39,7 @@ use cold_history::{ColdHistory, ColdHistorySpec};
 use dense::{
     adjacent_transpositions, balanced_interval_owner_id, interval_owner_id, ordinal_permutation,
     relative_order_id, DenseBitmap, DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT,
-    RELATIVE_ORDER_LAYOUT,
+    RELATIVE_ORDER_LAYOUT, WEIGHTED_RANK_INTERVAL_LAYOUT,
 };
 use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
 use nearest::{state_hash, NearestFns, NearestState, ParentLink, PathOwnership};
@@ -1647,6 +1648,11 @@ struct BitmapState {
     xor: Option<(CompactXorRouteFn, Buffer)>,
     product_program: Option<(Buffer, u32)>,
     dense_pull: Option<dense::DensePullPlan>,
+    weighted_owners: Option<WeightedBitmapOwners>,
+}
+struct WeightedBitmapOwners {
+    intervals: BitmapOwnerIntervals,
+    device_ends: Buffer,
 }
 struct DescriptorCache {
     data: RawBuffer,
@@ -2048,6 +2054,7 @@ impl SegmentedDistributedBfs {
         path: bool,
         save_all_states: bool,
         owner_weights: Option<&[u64]>,
+        weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
         let purpose = if path {
             ArenaPurpose::Nearest
@@ -2071,6 +2078,7 @@ impl SegmentedDistributedBfs {
             false,
             None,
             owner_weights,
+            weighted_dense_owner_ends,
         )
     }
     pub(crate) fn new_paired(
@@ -2145,6 +2153,7 @@ impl SegmentedDistributedBfs {
             true,
             None,
             None,
+            None,
         )?;
         let cuts = forward.admitted_owner_cuts.as_deref().unwrap_or(cuts);
         let reverse = Self::new_arena(
@@ -2163,6 +2172,7 @@ impl SegmentedDistributedBfs {
             RootSpec::Targets(targets),
             true,
             Some(&forward),
+            None,
             None,
         )?;
         Ok((forward, reverse))
@@ -2184,6 +2194,7 @@ impl SegmentedDistributedBfs {
         paired: bool,
         primary: Option<&Self>,
         owner_weights: Option<&[u64]>,
+        weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
         let path = purpose == ArenaPurpose::Nearest;
         let window = purpose == ArenaPurpose::Window;
@@ -2588,8 +2599,55 @@ impl SegmentedDistributedBfs {
                 Ok("1") => Some(true),
                 _ => return Err("BITMAP_ADJACENT_RANK_INVALID".into()),
             };
+            let weighted_requested =
+                crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
+            if weighted_requested != weighted_dense_owner_ends.is_some() {
+                return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
+            }
+            if weighted_requested {
+                if !crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready() {
+                    return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
+                }
+                if !bitmap_mode
+                    || dense_fns.is_none()
+                    || strategy_code != SegmentStrategy::Atomic.code()
+                    || !p.compact_transport
+                    || !(2..=128).contains(&p.world)
+                    || p.shards != 1
+                    || local_rank
+                    || route_provenance
+                    || save_all_states
+                    || cold.is_some()
+                    || pack4.is_some()
+                    || relative_order
+                    || owner_suffix.is_some()
+                    || page_code != 0
+                    || mixed_rank_interval
+                    || owner_weights.is_some()
+                    || dense::adaptive_owner_swap()
+                    || !dense::owner_swap_depths().is_empty()
+                    || packet::generation_transfer_cap() != 0
+                    || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1")
+                    || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
+                    || !matches!(
+                        std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("3")
+                    )
+                    || !matches!(
+                        std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                    || !matches!(
+                        std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                {
+                    return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
+                }
+            }
             let mut rank_packet = None;
             if !mixed_rank_interval
+                && !weighted_requested
                 && rank_route_requested != Some(false)
                 && !route_provenance
                 && dense_fns.is_some()
@@ -2645,11 +2703,15 @@ impl SegmentedDistributedBfs {
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
             }
+            if weighted_requested && product_requested != Some(true) {
+                return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_MIXED_RANK_ACTION".into());
+            }
             let mut product_program = None;
             let mut dense_pull = None;
             let mut mixed_rank_action = false;
             let mut certified_xor_domain = None;
             let mut xor_span_layout = None;
+            let mut weighted_owners = None;
             let span_available = std::env::var("MGBFS_DENSE_XOR_SPAN").as_deref() != Ok("0")
                 && !unsafe {
                     libc::dlsym(
@@ -2728,6 +2790,18 @@ impl SegmentedDistributedBfs {
                         } else {
                             (domain.size(), origin)
                         };
+                        if let Some(ends) = weighted_dense_owner_ends {
+                            if !mixed || ends.len() != world as usize {
+                                return Err(
+                                    "BITMAP_WEIGHTED_INTERVAL_REQUIRES_NONEMPTY_MIXED_OWNERS"
+                                        .into(),
+                                );
+                            }
+                            weighted_owners = Some(BitmapOwnerIntervals::from_ends(
+                                storage_domain,
+                                ends.to_vec(),
+                            )?);
+                        }
                         let root = if mixed_rank_interval {
                             if !mixed || storage_domain < u64::from(world) {
                                 return Err(
@@ -2747,12 +2821,22 @@ impl SegmentedDistributedBfs {
                             rank
                         };
                         if let Some(config) = packet_config.and_then(|config| {
-                            config.enable_product_ranks(storage_domain, world, logical_owner, mixed)
+                            if weighted_requested {
+                                config.enable_weighted_product_ranks(storage_domain, world, rank)
+                            } else {
+                                config.enable_product_ranks(
+                                    storage_domain,
+                                    world,
+                                    logical_owner,
+                                    mixed,
+                                )
+                            }
                         }) {
                             rank_packet = Some(config);
                             if !local_rank
                                 && mixed
                                 && !mixed_rank_interval
+                                && !weighted_requested
                                 && crate::permutation_bitmap::BitmapPartition::new(
                                     storage_domain,
                                     world,
@@ -2956,6 +3040,10 @@ impl SegmentedDistributedBfs {
             descriptor["exact_cold_history"] = serde_json::json!(cold.is_some());
             descriptor["packet_mixed_rank_action"] = serde_json::json!(mixed_rank_action);
             descriptor["bitmap_mixed_rank_interval"] = serde_json::json!(mixed_rank_interval);
+            if let Some(owners) = &weighted_owners {
+                descriptor["weighted_dense_owner_ends"] = serde_json::json!(owners.ends());
+                descriptor["bitmap_weighted_owner_digest"] = owners.digest().into();
+            }
             Ok((
                 p,
                 strategy_advertisement,
@@ -2983,6 +3071,7 @@ impl SegmentedDistributedBfs {
                 generation_parent_overlap,
                 color_fns,
                 mixed_rank_interval,
+                weighted_owners,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -3014,6 +3103,7 @@ impl SegmentedDistributedBfs {
             generation_parent_overlap,
             color_fns,
             mixed_rank_interval,
+            weighted_owners,
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -3324,6 +3414,8 @@ impl SegmentedDistributedBfs {
                         relative_order_id(ordinal, &g.start)?
                     } else if mixed_rank_interval {
                         balanced_interval_owner_id(ordinal, p.world, domain.size())?
+                    } else if weighted_owners.is_some() {
+                        ordinal
                     } else {
                         page_map
                             .ok_or("BITMAP_PAGE_MAP_MISSING")?
@@ -3347,7 +3439,9 @@ impl SegmentedDistributedBfs {
                 None
             };
             let cuts = cuts.or(provisional_cuts.as_deref());
-            let owner = if bitmap_mode {
+            let owner = if let Some(owners) = &weighted_owners {
+                owners.locate(h)?.0
+            } else if bitmap_mode {
                 (h % u64::from(p.world)) as u32
             } else if let Some(c) = cuts {
                 c.windows(2)
@@ -3357,7 +3451,7 @@ impl SegmentedDistributedBfs {
                 (((h >> 32) * u64::from(p.world)) >> 32) as u32
             };
             let mut owner_map = (0..p.world).collect::<Vec<_>>();
-            if cuts.is_none() {
+            if cuts.is_none() && weighted_owners.is_none() {
                 owner_map.swap(0, owner as usize);
             }
             let root = owner_map[owner as usize];
@@ -3605,14 +3699,33 @@ impl SegmentedDistributedBfs {
                 let storage_domain = xor_span_layout
                     .as_ref()
                     .map_or(domain.size(), |(size, _)| *size);
-                let partition =
-                    crate::permutation_bitmap::BitmapPartition::new(storage_domain, p.world)
-                        .map_err(str::to_owned)?;
-                let owner_len = partition.owner_len(logical).map_err(str::to_owned)?;
-                let bytes = partition
-                    .owner_bytes(logical)
-                    .map_err(str::to_owned)?
-                    .max(8);
+                let (owner_len, bytes, owner_boundary, weighted_owners) = if let Some(intervals) =
+                    &weighted_owners
+                {
+                    let range = intervals.range(logical)?;
+                    let ends = intervals.ends();
+                    let device_ends = Buffer::new(size_of_val(ends), d)?;
+                    device_ends.upload(ends)?;
+                    (
+                        range.end - range.start,
+                        intervals.owner_bytes(logical)?,
+                        range.start,
+                        Some(WeightedBitmapOwners {
+                            intervals: intervals.clone(),
+                            device_ends,
+                        }),
+                    )
+                } else {
+                    let partition =
+                        crate::permutation_bitmap::BitmapPartition::new(storage_domain, p.world)?;
+                    (
+                        partition.owner_len(logical)?,
+                        partition.owner_bytes(logical)?,
+                        page_map.ok_or("BITMAP_PAGE_MAP_MISSING")?.boundary(),
+                        None,
+                    )
+                };
+                let bytes = bytes.max(8);
                 let bank_bytes = usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?;
                 let archive_layout = (save_all_states && dense_fns.is_some() && owner_len > 0)
                     .then(|| dense::DenseArchiveLayout::new(p.elements, owner_len))
@@ -3644,8 +3757,13 @@ impl SegmentedDistributedBfs {
                         workspace.required(bytes)
                     }
                 });
+                let no_vram = if weighted_owners.is_some() {
+                    "DENSE_BITMAP_NO_VRAM"
+                } else {
+                    "BITMAP_DOMAIN_NO_VRAM"
+                };
                 if required > available {
-                    return Err("BITMAP_DOMAIN_NO_VRAM".into());
+                    return Err(no_vram.into());
                 }
                 let dense = if let (Some(fns), Some(workspace)) = (dense_fns, dense_workspace) {
                     let bank_bytes = if color_fns.is_some() {
@@ -3668,8 +3786,7 @@ impl SegmentedDistributedBfs {
                 let bit_storage = if color_fns.is_some() {
                     RawBuffer::empty(d)
                 } else {
-                    let storage =
-                        RawBuffer::try_new(bank_bytes, d)?.ok_or("BITMAP_DOMAIN_NO_VRAM")?;
+                    let storage = RawBuffer::try_new(bank_bytes, d)?.ok_or(no_vram)?;
                     crate::generic_native::checked!(cudaMemsetAsync, unsafe {
                         cudaMemsetAsync(storage.ptr, 0, storage.bytes, stream)
                     })?;
@@ -3748,7 +3865,9 @@ impl SegmentedDistributedBfs {
                     bits: bit_storage,
                     owner: logical,
                     owner_len,
-                    owner_page: if mixed_rank_interval {
+                    owner_page: if weighted_owners.is_some() {
+                        WEIGHTED_RANK_INTERVAL_LAYOUT
+                    } else if mixed_rank_interval {
                         MIXED_RANK_INTERVAL_LAYOUT
                     } else if let Some(suffix) = owner_suffix {
                         RANK_INTERVAL_LAYOUT | suffix
@@ -3757,11 +3876,12 @@ impl SegmentedDistributedBfs {
                     } else {
                         owner_page
                     },
-                    owner_boundary: page_map.ok_or("BITMAP_PAGE_MAP_MISSING")?.boundary(),
+                    owner_boundary,
                     immutable_routes,
                     xor,
                     product_program,
                     dense_pull,
+                    weighted_owners,
                 })
             } else {
                 None
@@ -4612,10 +4732,21 @@ impl SegmentedDistributedBfs {
                     let status = unsafe {
                         if let Some(b) = &result.bitmap {
                             if let Some(dense) = &b.dense {
+                                let local = if let Some(owners) = &b.weighted_owners {
+                                    let (owner, local) = owners.intervals.locate(h)?;
+                                    if owner != b.owner {
+                                        return Err(
+                                            "BITMAP_WEIGHTED_INTERVAL_ROOT_OWNER_MISMATCH".into()
+                                        );
+                                    }
+                                    local
+                                } else {
+                                    h / u64::from(p.world)
+                                };
                                 dense.seed(
                                     b.bits.ptr.cast(),
                                     b.owner_len,
-                                    h / u64::from(p.world),
+                                    local,
                                     seg.counts.ptr.cast(),
                                     stream,
                                 )?;
@@ -5057,7 +5188,13 @@ impl SegmentedDistributedBfs {
             &self.host_owner_map,
         );
         if let Some(bitmap) = &self.bitmap {
-            if bitmap.owner_page == MIXED_RANK_INTERVAL_LAYOUT {
+            if let Some(owners) = &bitmap.weighted_owners {
+                out["bitmap_owner_layout"] = "weighted-rank-interval".into();
+                out["bitmap_owner_page"] = 0.into();
+                out["bitmap_owner_begin"] = bitmap.owner_boundary.into();
+                out["bitmap_weighted_owner_ends"] = serde_json::json!(owners.intervals.ends());
+                out["bitmap_weighted_owner_digest"] = owners.intervals.digest().into();
+            } else if bitmap.owner_page == MIXED_RANK_INTERVAL_LAYOUT {
                 out["bitmap_owner_layout"] = "mixed-rank-interval".into();
                 out["bitmap_owner_page"] = 0.into();
             } else if bitmap.owner_page == RELATIVE_ORDER_LAYOUT {
@@ -6183,7 +6320,10 @@ impl SegmentedDistributedBfs {
                                         });
                                     let args = BitmapPacketOwnerArgs {
                                         state_bytes: p.state_bytes,
-                                        packed: u32::from(p.packed_candidates()),
+                                        // Rank records carry the destination ID directly.
+                                        packed: u32::from(
+                                            p.packed_candidates() && b.weighted_owners.is_none(),
+                                        ),
                                         elements: p.elements,
                                         states: local.states,
                                         records: local.records.cast(),
@@ -6215,7 +6355,9 @@ impl SegmentedDistributedBfs {
                                         scratch: scratch.0,
                                         scratch_bytes: scratch.1,
                                     };
-                                    if self.strategy == SegmentStrategy::Batch {
+                                    if let Some(f) = config.weighted_bitmap_owner {
+                                        f(&args, 0, b.owner_boundary, st)
+                                    } else if self.strategy == SegmentStrategy::Batch {
                                         let f = config
                                             .bitmap_batch
                                             .ok_or("SEGMENT_PACKET_BITMAP_OWNER_ABI_UNAVAILABLE")?;

@@ -867,6 +867,32 @@ pub fn bitmap_dense_mixed_rank_interval_abi_ready() -> bool {
     false
 }
 
+pub(crate) fn bitmap_dense_weighted_interval_requested() -> Result<bool, &'static str> {
+    match std::env::var("MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") => Ok(true),
+        _ => Err("BITMAP_WEIGHTED_INTERVAL_OPTION_INVALID"),
+    }
+}
+
+pub fn bitmap_dense_weighted_interval_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let symbols: &[&[u8]] = &[
+            b"mgbfs_dense_bitmap_weighted_rank_abi_v1\0",
+            b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0",
+            b"mgbfs_segmented_dense_global_rank_packet_v1\0",
+            b"mgbfs_bitmap_accept_weighted_packet_v1\0",
+        ];
+        bitmap_dense_mixed_rank_abi_ready()
+            && symbols.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_mixed_interval_generation_abi_ready() -> bool {
     bitmap_dense_mixed_rank_interval_abi_ready() && bitmap_dense_generation_transfer_abi_ready()
 }

@@ -15,6 +15,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 pub(super) const MIXED_RANK_INTERVAL_LAYOUT: u32 = 1 << 29;
+pub(super) const WEIGHTED_RANK_INTERVAL_LAYOUT: u32 = 1 << 28;
 pub(super) const RANK_INTERVAL_LAYOUT: u32 = 1 << 30;
 
 pub(super) fn owner_swap_depths() -> Vec<u64> {

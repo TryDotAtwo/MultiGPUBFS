@@ -1013,6 +1013,23 @@ const _: [(); 104] = [(); std::mem::size_of::<DenseProductRankArgs>()];
 type DenseProductRouteFn =
     unsafe extern "C" fn(*const DenseProductRankArgs, *mut c_void, usize, u32, *mut c_void) -> i32;
 
+type DenseWeightedProductRouteFn = unsafe extern "C" fn(
+    *const DenseProductRankArgs,
+    *const u64,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+type WeightedBitmapOwnerFn =
+    unsafe extern "C" fn(*const BitmapPacketOwnerArgs, u32, u64, *mut c_void) -> i32;
+
+#[derive(Clone, Copy)]
+enum DenseProductRoute {
+    Standard(DenseProductRouteFn),
+    Weighted(DenseWeightedProductRouteFn),
+}
+
 type DenseAdjacentRouteFn =
     unsafe extern "C" fn(*const DenseAdjacentRankArgs, *mut c_void, usize, u32, *mut c_void) -> i32;
 
@@ -1064,6 +1081,12 @@ pub(super) enum PacketCodec {
         id_bytes: u32,
         codec: PacketRankFn,
     },
+    RankGlobal {
+        domain: u64,
+        world: u32,
+        owner: u32,
+        codec: PacketRankFn,
+    },
 }
 
 impl PacketCodec {
@@ -1101,6 +1124,16 @@ impl PacketCodec {
                     domain, world, owner, id_bytes, rows, records, packet, decode, stream,
                 )
             },
+            Self::RankGlobal {
+                domain,
+                world,
+                owner,
+                codec,
+            } => unsafe {
+                codec(
+                    domain, world, owner, 8, rows, records, packet, decode, stream,
+                )
+            },
         }
     }
 }
@@ -1117,6 +1150,7 @@ pub(super) struct PacketConfig {
     pub(super) endpoint: Option<PacketEndpoint>,
     wire: Option<PacketWireFn>,
     pub(super) bitmap_owner: Option<BitmapPacketOwnerFn>,
+    pub(super) weighted_bitmap_owner: Option<WeightedBitmapOwnerFn>,
     pub(super) bitmap_batch: Option<BitmapPacketBatchFn>,
     pub(super) pack4_owner: Option<Pack4PacketOwnerFn>,
     pub(super) pack4_wire_owner: Option<Pack4PacketOwnerFn>,
@@ -1124,7 +1158,7 @@ pub(super) struct PacketConfig {
     compact_route: Option<CompactRouteFn>,
     pack4_route: Option<Pack4PacketRouteFn>,
     adjacent_rank_route: Option<DenseAdjacentRouteFn>,
-    product_rank_route: Option<DenseProductRouteFn>,
+    product_rank_route: Option<DenseProductRoute>,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
@@ -1188,6 +1222,7 @@ impl PacketConfig {
             endpoint: None,
             wire: None,
             bitmap_owner: None,
+            weighted_bitmap_owner: None,
             bitmap_batch: None,
             pack4_owner: None,
             pack4_wire_owner: None,
@@ -1248,6 +1283,38 @@ impl PacketConfig {
         self.enable_rank_wire(domain, world, owner, action)
     }
 
+    pub(super) fn enable_weighted_product_ranks(
+        mut self,
+        domain: u64,
+        world: u32,
+        owner: u32,
+    ) -> Option<Self> {
+        let get =
+            |name: &'static [u8]| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
+        let route = get(b"mgbfs_segmented_compact_mixed_weighted_rank_v1\0");
+        let codec = get(b"mgbfs_segmented_dense_global_rank_packet_v1\0");
+        let bitmap_owner = get(b"mgbfs_bitmap_accept_weighted_packet_v1\0");
+        if self.is_local_rank() || [route, codec, bitmap_owner].iter().any(|p| p.is_null()) {
+            return None;
+        }
+        self.product_rank_route = Some(DenseProductRoute::Weighted(unsafe {
+            std::mem::transmute::<*mut c_void, DenseWeightedProductRouteFn>(route)
+        }));
+        self.codec = Some(PacketCodec::RankGlobal {
+            domain,
+            world,
+            owner,
+            codec: unsafe { std::mem::transmute::<*mut c_void, PacketRankFn>(codec) },
+        });
+        self.weighted_bitmap_owner = Some(unsafe {
+            std::mem::transmute::<*mut c_void, WeightedBitmapOwnerFn>(bitmap_owner)
+        });
+        self.mixed_rank_action = true;
+        self.rank_action = Some(DenseRankAction::Mixed);
+        self.pack4_wire_owner = None;
+        Some(self)
+    }
+
     fn enable_rank_wire(
         mut self,
         domain: u64,
@@ -1276,8 +1343,9 @@ impl PacketConfig {
             return None;
         }
         if matches!(action, DenseRankAction::Binary | DenseRankAction::Mixed) {
-            self.product_rank_route =
-                Some(unsafe { std::mem::transmute::<*mut c_void, DenseProductRouteFn>(route) });
+            self.product_rank_route = Some(DenseProductRoute::Standard(unsafe {
+                std::mem::transmute::<*mut c_void, DenseProductRouteFn>(route)
+            }));
         } else {
             self.adjacent_rank_route =
                 Some(unsafe { std::mem::transmute::<*mut c_void, DenseAdjacentRouteFn>(route) });
@@ -1462,12 +1530,14 @@ impl PacketConfig {
     pub(super) fn rank_id_bytes(self) -> Option<u32> {
         match self.codec {
             Some(PacketCodec::RankLocal { id_bytes, .. }) => Some(id_bytes),
+            Some(PacketCodec::RankGlobal { .. }) => Some(8),
             _ => None,
         }
     }
 
     pub(super) fn supports_dense_owner_swap(self) -> bool {
         !self.is_local_rank()
+            && self.weighted_bitmap_owner.is_none()
             && (self.rank_id_bytes().is_none()
                 || (self.product_rank_route.is_some() && self.rank_prefilter.is_none()))
     }
@@ -1625,6 +1695,7 @@ impl PacketConfig {
             endpoint: Some(endpoint),
             wire: Some(wire),
             bitmap_owner,
+            weighted_bitmap_owner: None,
             bitmap_batch,
             pack4_owner,
             pack4_wire_owner,
@@ -2305,7 +2376,7 @@ impl PacketRuntime {
             Some(PacketCodec::Binary(..)) => 8,
             Some(PacketCodec::Range16(..)) => state_bytes / 4,
             Some(PacketCodec::Pack4(_)) => 0,
-            Some(PacketCodec::RankLocal { .. }) => 0,
+            Some(PacketCodec::RankLocal { .. } | PacketCodec::RankGlobal { .. }) => 0,
             None if local_rank => 0,
             None => state_bytes,
         };
@@ -2669,9 +2740,16 @@ impl PacketRuntime {
             "wide_sender_filter_raw_remote_rows": self.sent_rows.saturating_add(self.wide_sender_filter_removed),
             "wide_sender_filter_removed_remote_rows": self.wide_sender_filter_removed,
             "wide_sender_committed_counters": self.wide_sender_committed,
-            "destination_local_rank_bytes": self.config.rank_id_bytes(),
+            "destination_local_rank_bytes": match self.config.codec {
+                Some(PacketCodec::RankLocal { id_bytes, .. }) => Some(id_bytes),
+                _ => None,
+            },
+            "destination_global_rank_bytes": match self.config.codec {
+                Some(PacketCodec::RankGlobal { .. }) => Some(8),
+                _ => None,
+            },
             "destination_rank_logical_owner": match self.config.codec {
-                Some(PacketCodec::RankLocal { owner, .. }) => Some(owner),
+                Some(PacketCodec::RankLocal { owner, .. } | PacketCodec::RankGlobal { owner, .. }) => Some(owner),
                 _ => None,
             },
             "wire_record_bytes_per_row": self.wire_record_bytes,
@@ -3375,7 +3453,10 @@ impl SegmentedDistributedBfs {
             };
             let args = DenseAdjacentRankArgs {
                 parent_locals: parents,
-                owner_map: self.map.ptr.cast(),
+                owner_map: bitmap
+                    .weighted_owners
+                    .as_ref()
+                    .map_or(self.map.ptr.cast(), |_| ptr::null()),
                 domain: bitmap.domain.total,
                 owner_rows,
                 parents: count,
@@ -3435,15 +3516,39 @@ impl SegmentedDistributedBfs {
                     program: program.ptr.cast(),
                     generators: *generators,
                 };
-                crate::generic_native::checked!(mgbfs_segmented_compact_product_rank_v1, unsafe {
-                    route(
-                        &product,
-                        scratch.ptr,
-                        scratch.bytes,
-                        transport.producer_rows,
-                        stream,
-                    )
-                })?;
+                match route {
+                    DenseProductRoute::Standard(route) => crate::generic_native::checked!(
+                        mgbfs_segmented_compact_product_rank_v1,
+                        unsafe {
+                            route(
+                                &product,
+                                scratch.ptr,
+                                scratch.bytes,
+                                transport.producer_rows,
+                                stream,
+                            )
+                        }
+                    )?,
+                    DenseProductRoute::Weighted(route) => {
+                        let ends = bitmap
+                            .weighted_owners
+                            .as_ref()
+                            .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+                        crate::generic_native::checked!(
+                            mgbfs_segmented_compact_mixed_weighted_rank_v1,
+                            unsafe {
+                                route(
+                                    &product,
+                                    ends.device_ends.ptr.cast(),
+                                    scratch.ptr,
+                                    scratch.bytes,
+                                    transport.producer_rows,
+                                    stream,
+                                )
+                            }
+                        )?;
+                    }
+                }
             } else {
                 let route = transport
                     .config
