@@ -39,6 +39,22 @@ fn digest(g: &GraphDefinitionV2) -> Result<String> {
         .collect())
 }
 
+fn reduced_segmented_traversal(
+    graph: &GraphDefinitionV2,
+    enabled: bool,
+) -> Option<GraphDefinitionV2> {
+    if !enabled
+        || std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref() != Ok("1")
+        || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    match &graph.action {
+        GraphAction::Permutation { .. } => reduced_traversal_permutation(graph),
+        GraphAction::Matrix { .. } => reduced_traversal_matrix(graph),
+    }
+}
+
 fn reduced_traversal_permutation(g: &GraphDefinitionV2) -> Option<GraphDefinitionV2> {
     let GraphAction::Permutation { generators, .. } = &g.action else {
         return None;
@@ -709,6 +725,8 @@ fn admit(
     if path_mode && sorted {
         return Err("NATIVE_PATH_REQUIRES_APPEND_ONLY_HASH".into());
     }
+    let reduced = reduced_segmented_traversal(g, segmented && !path_mode && !sorted);
+    let route_generators = reduced.as_ref().unwrap_or(g).generator_count() as u32;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
             .iter()
@@ -838,8 +856,8 @@ fn admit(
             g.start.len() as u32,
             devices.len() as u32,
             shards,
-            g.generator_count() as u32,
-            graph_bytes(&g),
+            route_generators,
+            graph_bytes(g),
             available_for_history(minimum)?,
             Some(u64::from(capacity)),
             state_bytes,
@@ -864,8 +882,8 @@ fn admit(
             crate::generic_distributed_memory::heterogeneous_plans_with_history_memory(
                 g.start.len() as u32,
                 shards,
-                g.generator_count() as u32,
-                graph_bytes(&g),
+                route_generators,
+                graph_bytes(g),
                 &free,
                 upper,
                 state_bytes,
@@ -898,7 +916,7 @@ fn admit(
                 p.shards,
                 p.capacity,
                 batch,
-                g.generator_count() as u32,
+                route_generators,
                 p.generator_bytes,
                 state_bytes,
                 history_layers,
@@ -1363,8 +1381,22 @@ pub fn run(args: &[String]) -> Result<()> {
         if plans.len() != launch.devices.len() {
             return Err("GRAPH_RANK_PLANS".into());
         }
+        let full_traversal = segmented
+            && !segmented_path
+            && launch.path_targets.is_none()
+            && launch.path_window.is_none();
+        let reduced = reduced_segmented_traversal(&g, full_traversal);
+        let input_generators = g.generator_count() as u32;
+        let route_generators = reduced.as_ref().unwrap_or(&g).generator_count() as u32;
         for p in &plans {
-            p.validate(g.generator_count() as u32)?;
+            // Older launch manifests size the queues before folding. Both
+            // shapes are exact; the worker lowers the older shape before use.
+            if route_generators != input_generators && p.history_algorithm == "HASH" {
+                p.validate(route_generators)
+                    .or_else(|_| p.validate(input_generators))?;
+            } else {
+                p.validate(input_generators)?;
+            }
             if p.history_algorithm != launch.plan.history_algorithm
                 || p.history_layers != launch.plan.history_layers
                 || p.world != launch.plan.world
@@ -1508,6 +1540,8 @@ pub fn run(args: &[String]) -> Result<()> {
         std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
         Ok((
             g,
+            reduced,
+            route_generators,
             plans,
             seconds,
             packet_job_token,
@@ -1517,8 +1551,9 @@ pub fn run(args: &[String]) -> Result<()> {
         ))
     })();
     if let Some(agreement) = &ready {
-        let descriptor=validated.as_ref().ok().map(|(_,plans,seconds,packet_job_token,target_digest,terminal_depth,_)| {
+        let descriptor=validated.as_ref().ok().map(|(_,_,route_generators,plans,seconds,packet_job_token,target_digest,terminal_depth,_)| {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
+   descriptor["traversal_generators"] = (*route_generators).into();
    if let Some(weights) = &launch.segmented_owner_weights {
     descriptor["segmented_owner_weights"] = serde_json::json!(weights);
    }
@@ -1548,7 +1583,8 @@ pub fn run(args: &[String]) -> Result<()> {
   });
         agreement.agree("arguments", &validated, descriptor.as_ref())?;
     }
-    let (g, plans, seconds, packet_job_token, _, terminal_depth, soft_deadline) = validated?;
+    let (g, reduced, _, plans, seconds, packet_job_token, _, terminal_depth, soft_deadline) =
+        validated?;
     crate::native_fault::reset(Some(rank), Some(launch.devices[rank as usize]));
     let rank_plan = plans[rank as usize].clone();
     if let Some(agreement) = &ready {
@@ -1630,6 +1666,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if segmented {
         return run_segmented(
             &g,
+            reduced.as_ref(),
             &launch,
             rank,
             rank_plan,
@@ -1910,6 +1947,7 @@ fn decode_resident_alphabet(
 // Private opt-in used solely for integration tests; no public API promises yet.
 fn run_segmented(
     g: &GraphDefinitionV2,
+    reduced: Option<&GraphDefinitionV2>,
     launch: &Launch,
     rank: u32,
     rank_plan: Plan,
@@ -1926,19 +1964,7 @@ fn run_segmented(
     let alphabet = (!nearest && window.is_none() && rank_plan.state_bytes == 1)
         .then(|| segmented_byte_dictionary(g))
         .flatten();
-    let reduced = if !nearest
-        && window.is_none()
-        && std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref() == Ok("1")
-        && std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() != Ok("1")
-    {
-        match &g.action {
-            GraphAction::Permutation { .. } => reduced_traversal_permutation(g),
-            GraphAction::Matrix { .. } => reduced_traversal_matrix(g),
-        }
-    } else {
-        None
-    };
-    let traversal_graph = reduced.as_ref().unwrap_or(g);
+    let traversal_graph = reduced.unwrap_or(g);
     let encoded_graph = alphabet.as_ref().map(|symbols| {
         let mut graph = traversal_graph.clone();
         for value in &mut graph.start {
