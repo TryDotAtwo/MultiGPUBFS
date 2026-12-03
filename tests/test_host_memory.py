@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from multigpubfs.host_memory import (
     ColdHistoryBudget, admit, archive_finalization_reserve, cold_history_budgets, cold_history_inventory, inventory,
-    mapped_hash_inventory, tmpfs_history_budgets,
+    grouped_tmpfs_history, mapped_hash_inventory, tmpfs_history_budgets,
 )
 from multigpubfs.graph_definition import GraphDefinition
 class HostMemoryTests(unittest.TestCase):
@@ -71,6 +71,42 @@ class HostMemoryTests(unittest.TestCase):
     self.assertEqual(len(admit(graph,world=2,external=True,output=output)['disk']),1)
 
 class ColdHistoryBudgetTests(unittest.TestCase):
+    def test_grouped_tmpfs_uses_independent_boot_budgets_in_rank_order(self):
+        mib = 1 << 20
+        first = dict(node="a" * 32, directory="/scratch-a", ram_bytes=320 * mib, tmpfs_bytes=256 * mib,
+                     tmpfs_device="0:42", tmpfs_group="group-a", tmpfs_grouped_cgroup_identity="a" * 64)
+        second = dict(first, node="b" * 32, directory="/scratch-b", ram_bytes=64 * mib, tmpfs_bytes=32 * mib,
+                      tmpfs_group="group-b", tmpfs_grouped_cgroup_identity="b" * 64)
+        third = dict(first, directory="/scratch-c", ram_bytes=256 * mib)
+        budgets, manifest = grouped_tmpfs_history([first, second, third])
+        self.assertEqual(budgets, (
+            ColdHistoryBudget("/scratch-a", 8 * mib, 0, tmpfs_bytes=23 * mib, tmpfs_cgroup_identity="a" * 64),
+            ColdHistoryBudget("/scratch-b", 4 * mib, 0, tmpfs_bytes=11 * mib, tmpfs_cgroup_identity="b" * 64),
+            ColdHistoryBudget("/scratch-c", 8 * mib, 0, tmpfs_bytes=23 * mib, tmpfs_cgroup_identity="a" * 64),
+        ))
+        self.assertEqual(manifest, dict(version=1, group_by_rank=[0, 1, 0], groups=[
+            dict(boot_id="a" * 32, device="0:42", cgroup_identity="a" * 64, ram_bytes=8 * mib, tmpfs_bytes=23 * mib),
+            dict(boot_id="b" * 32, device="0:42", cgroup_identity="b" * 64, ram_bytes=4 * mib, tmpfs_bytes=11 * mib),
+        ]))
+        variants = (
+            dict(third, tmpfs_device="0:43"),
+            dict(third, tmpfs_group="distinct-membership"),
+            dict(third, tmpfs_grouped_cgroup_identity="b" * 64),
+            dict(second, tmpfs_grouped_cgroup_identity="UPPER"),
+            dict(second, node="0" * 32),
+            dict(second, node="not-a-kernel-id"),
+            dict(second, tmpfs_device="0:042"),
+            dict(second, tmpfs_device="4294967296:0"),
+            dict(second, ram_bytes=mib),
+        )
+        for mixed in variants:
+            with self.subTest(observation=mixed):
+                self.assertEqual(grouped_tmpfs_history([first, mixed]), ((), None))
+        old = dict(second)
+        old.pop("tmpfs_grouped_cgroup_identity")
+        self.assertTrue(tmpfs_history_budgets([old], external=True))
+        self.assertEqual(grouped_tmpfs_history([first, old]), ((), None))
+
     @unittest.skipUnless(hasattr(os, "statvfs"), "requires Linux-style filesystem inventory")
     def test_active_host_swap_requires_stable_private_zero_swap_cgroup_and_new_worker(self):
         from multigpubfs.host_memory import HISTORY_TMPFS_CGROUP_ENV
@@ -121,6 +157,11 @@ class ColdHistoryBudgetTests(unittest.TestCase):
                 self.assertEqual(len(budgets), 2)
                 self.assertEqual(budgets[0].tmpfs_cgroup_identity, original["tmpfs_cgroup_identity"])
                 self.assertEqual((budgets[0].ram_bytes, budgets[0].tmpfs_bytes), (8 << 20, 23 << 20))
+                (proc / "swaps").write_text("Filename Type Size Used Priority\n")
+                swapless = observe()
+                self.assertIsNone(swapless["tmpfs_cgroup_identity"])
+                self.assertEqual(grouped_tmpfs_history([swapless] * 2)[0], budgets)
+                (proc / "swaps").write_text("Filename Type Size Used Priority\n/dev/swap file 4096 0 -2\n")
                 for key, value in (("memory.swap.max", "max"), ("memory.swap.current", "4096")):
                     (group / key).write_text(value)
                     self.assertIsNone(observe(), key)

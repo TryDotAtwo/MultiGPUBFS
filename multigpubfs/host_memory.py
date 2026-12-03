@@ -81,6 +81,7 @@ _LOCAL_DISK_FILESYSTEMS = frozenset({
 STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
 HISTORY_TMPFS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
 HISTORY_TMPFS_CGROUP_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP"
+HISTORY_TMPFS_GROUPS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_GROUPS"
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
@@ -108,6 +109,7 @@ class ColdHistoryBudget:
     archive_disk_bytes: int | None = None
     tmpfs_bytes: int | None = None
     tmpfs_cgroup_identity: str | None = None
+    tmpfs_group_manifest: str | None = None
 
 
 def _zero_swap_cgroup(proc):
@@ -172,7 +174,7 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
         volume = os.statvfs(path)
         if volume.f_flag & os.ST_RDONLY:
             return None
-        cgroup_identity = None
+        cgroup_identity = grouped_identity = None
         if medium == "tmpfs":
             # Count base-page file storage only when swapping is disabled
             # globally or for the cgroup that allocates these fresh pages.
@@ -181,10 +183,14 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
                     or any(option.startswith("huge=") and option not in {"huge=never", "huge=0"}
                            for option in mount[3])):
                 return None
+            try:
+                grouped_identity = _zero_swap_cgroup(proc)
+            except (IndexError, OSError, ValueError):
+                pass
             if len(swaps) != 1:
-                cgroup_identity = _zero_swap_cgroup(proc)
-                if cgroup_identity is None:
+                if grouped_identity is None:
                     return None
+                cgroup_identity = grouped_identity
         ram = inventory(proc, require_cgroup=medium == "tmpfs")["available_bytes"]
         if ram is None:
             return None
@@ -197,8 +203,11 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
             except OSError:
                 namespace = membership = ""
             group = sha256(f"{namespace}:{membership}".encode()).hexdigest() if namespace and membership else None
-            return dict(result, tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group,
-                        tmpfs_cgroup_identity=cgroup_identity)
+            result.update(tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group,
+                          tmpfs_cgroup_identity=cgroup_identity)
+            if grouped_identity is not None:
+                result["tmpfs_grouped_cgroup_identity"] = grouped_identity
+            return result
         return dict(result, disk_bytes=space)
     except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
         return None
@@ -294,6 +303,50 @@ def tmpfs_history_budgets(rank_observations, *, external=False):
         return ()
     return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files, tmpfs_cgroup_identity=identity)
                  for row in rows)
+
+
+def grouped_tmpfs_history(rank_observations):
+    """Compile equal per-rank quotas within each independently guarded kernel."""
+    groups_by_boot = {}
+    group_by_rank = []
+    for rank, row in enumerate(rank_observations):
+        if not isinstance(row, dict):
+            return (), None
+        boot = row.get("node")
+        device = row.get("tmpfs_device")
+        identity = row.get("tmpfs_grouped_cgroup_identity")
+        if (not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{32}", boot) or boot == "0" * 32
+                or not isinstance(device, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9}):(?:0|[1-9][0-9]{0,9})", device)
+                or any(int(component) >= 1 << 32 for component in device.split(":"))
+                or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)
+                or row.get("tmpfs_cgroup_identity") not in (None, identity)
+                or not all(type(row.get(key)) is int and 0 < row[key] < 1 << 64
+                           for key in ("ram_bytes", "tmpfs_bytes"))):
+            return (), None
+        # A single kernel can expose multiple device and cgroup views of
+        # overlapping RAM. Admit one proved pool per boot.
+        if boot not in groups_by_boot:
+            groups_by_boot[boot] = (len(groups_by_boot), [])
+        group_id, members = groups_by_boot[boot]
+        members.append((rank, dict(row, tmpfs_cgroup_identity=identity)))
+        group_by_rank.append(group_id)
+
+    if not groups_by_boot:
+        return (), None
+    budgets = [None] * len(group_by_rank)
+    manifest_groups = []
+    for boot, (_, members) in groups_by_boot.items():
+        ranks, rows = zip(*members)
+        group_budgets = tmpfs_history_budgets(rows, external=True)
+        if not group_budgets:
+            return (), None
+        for rank, budget in zip(ranks, group_budgets, strict=True):
+            budgets[rank] = budget
+        common = group_budgets[0]
+        manifest_groups.append(dict(boot_id=boot, device=rows[0]["tmpfs_device"],
+                                    cgroup_identity=common.tmpfs_cgroup_identity,
+                                    ram_bytes=common.ram_bytes, tmpfs_bytes=common.tmpfs_bytes))
+    return tuple(budgets), dict(version=1, group_by_rank=group_by_rank, groups=manifest_groups)
 
 
 def private_tmpfs_history(env):
