@@ -13,7 +13,8 @@ def test_distributed_archive_disk_stop_preserves_both_prefixes(tmp_path):
     from multigpubfs.traversal_receipt import merge_rank_traversal, validate_state_archive_prefix
 
     plan = {"batch": 32, "elements": 2}
-    admission = {"graph_digest": "graph", "devices": [0, 1], "plan": plan, "rank_plans": [plan, plan]}
+    admission = {"graph_digest": "graph", "devices": [0, 1], "plan": plan, "rank_plans": [plan, plan],
+                 "owner_cuts": [0, 1 << 30, 1 << 32]}
     owner_cuts = [0, 1 << 31, 1 << 32]
     reports = [
         {"rank": rank, "world": 2, "device": rank, "graph_digest": "graph", "plan": plan,
@@ -45,6 +46,7 @@ def test_distributed_archive_disk_stop_preserves_both_prefixes(tmp_path):
     for result in (dict(pilot, graph_digest="graph"), production()):
         assert result["layer_sizes"] == [1, 4, 6]
         assert result["state_archive_failed_depth"] == 2
+        assert result["owner_cuts"] == owner_cuts
         assert validate_state_archive_prefix(result, rank_archives) == [1, 4]
 
     reports[1]["state_archive_failed_depth"] = 1

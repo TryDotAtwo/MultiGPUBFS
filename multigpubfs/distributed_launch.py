@@ -72,12 +72,14 @@ def _execution_prefix(admission, reports):
     from .segmented_profile import _pilot_evidence
     from .traversal_receipt import _agreed_archive_failed_depth
 
-    sizes, committed, _, _, _ = _pilot_evidence(admission, reports, admission['plan']['batch'])
+    sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports, admission['plan']['batch'])
     first = reports[0]
     timing = [report.get('bfs_seconds') for report in reports]
     result = dict(status=first['status'], reason=first['reason'], layer_sizes=sizes, world=len(reports),
                   rank_plans=admission.get('rank_plans', [admission['plan']] * len(reports)),
                   layer_committed_seconds=[max(times) for times in zip(*committed)])
+    if owner_cuts is not None:
+        result['owner_cuts'] = owner_cuts
     failed_depth = _agreed_archive_failed_depth(reports)
     if failed_depth is not None:
         result['state_archive_failed_depth'] = failed_depth
