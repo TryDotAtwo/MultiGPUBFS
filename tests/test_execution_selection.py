@@ -450,7 +450,8 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 
 
 @pytest.mark.parametrize("case", [
-    "matched", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints", "timed-late-policy", "slower",
+    "matched", "pinned", "pin-failed", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints",
+    "timed-late-policy", "slower",
 ])
 def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     from multigpubfs.memory_admission import WIDE_SENDER_FILTER_ARM as filtered, WIDE_SENDER_FILTER_CONTROL as control
@@ -467,7 +468,9 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                   "committed_policy_removed_rows": 800} if adaptive else None
         if policy is not None and case == "probe-only":
             policy.update(first_committed_policy_removal_depth=None, committed_policy_removed_rows=0)
-        packet = dict(protocol="nccl_compact_credit_v2", wide_sender_filter_enabled=adaptive,
+        pinned = case in ("pinned", "pin-failed")
+        packet = dict(protocol="nccl_compact_credit_v1" if pinned else "nccl_compact_credit_v2",
+                      wide_sender_filter_enabled=adaptive,
                       wide_sender_filter_policy="auto" if adaptive else "off", wide_sender_filter_auto=policy,
                       wide_sender_filter_raw_remote_rows=16_000 + int(adaptive and case == "different-work"),
                       wide_sender_filter_removed_remote_rows=1000 if adaptive else 0)
@@ -490,22 +493,37 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
         report = _prefix_report(depth, seconds)
         if trimmed:
             report["reason"] = "DEADLINE"
-        return dict(report, world=2, rank_plans=[plan, plan],
+        rank = dict(admitted_batch=512, exact_exchange=True, packet_transport=packet)
+        arm_plan = plan.copy()
+        if pinned:
+            cuts = [0, 1 << 31, 1 << 32]
+            report["owner_cuts"] = cuts
+            arm_plan.update(compact_transport=True, capacity=1 << (19 if adaptive else 20))
+            packet.update(tx_exchange_slots=1, rx_exchange_slots=1, producer_slots=1, tx_pack_stream_separate=False,
+                          rx_unpack_stream_separate=False)
+            rank.update(owner_weights_pinned=not (adaptive and case == "pin-failed"), admitted_owner_cuts=cuts,
+                        legacy_plan_capacity_is_not_the_segment_limit=True, rows_per_bank=512,
+                        slots_per_segment=1024, bytes_per_segment=16384)
+        return dict(report, world=2, rank_plans=[arm_plan.copy() for _ in range(2)],
                     layer_committed_seconds=[seconds * i / depth for i in range(depth + 1)],
-                    segment_memory_by_rank=[dict(admitted_batch=512, exact_exchange=True, packet_transport=dict(packet))
+                    segment_memory_by_rank=[dict(rank, packet_transport=packet.copy())
                                             for _ in range(2)])
 
     chosen, evidence = choose_execution(
         _binary_graph(), (control, filtered), "balanced", monotonic() + 3, launch,
         pilot_depth=16 if case in ("timed-checkpoints", "timed-late-policy") else 14,
     )
-    assert chosen == (filtered if case in ("matched", "timed-checkpoints") else control)
-    if case == "matched":
+    assert chosen == (filtered if case in ("matched", "pinned", "timed-checkpoints") else control)
+    if case in ("matched", "pinned"):
         comparison = evidence["wide_sender_filter_comparison"]
         assert comparison["policy_removed_by_rank"] == [800, 800]
         assert comparison["adaptive_seconds"] < comparison["control_seconds"]
         production = launch(filtered, None, 14, None)
         assert confirms_execution(evidence, production)
+        if case == "pinned":
+            production["segment_memory_by_rank"][1]["admitted_owner_cuts"] = [0, 1 << 30, 1 << 32]
+            assert not confirms_execution(evidence, production)
+            production = launch(filtered, None, 14, None)
         production["segment_memory_by_rank"][1]["packet_transport"]["wide_sender_filter_policy"] = "on"
         assert not confirms_execution(evidence, production)
         late = launch(filtered, None, 17, None)
@@ -728,6 +746,7 @@ def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport, al
 
 @pytest.mark.parametrize(("control_has_shape", "generation_transfer", "pinned"), [
     (False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, False, True),
+    (True, True, True),
 ])
 def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, generation_transfer, pinned):
     from dataclasses import replace
@@ -820,37 +839,41 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     assert not confirms_execution(evidence, production)
 
 
-def test_carousel_plans_one_batch_and_owner_weights_across_both_arms(monkeypatch, tmp_path):
+def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_path):
     from multigpubfs import distributed_launch, shard_policy
     from multigpubfs.launch import _pin_segmented_owner_weights
-    from multigpubfs.memory_admission import COMPACT_CAROUSEL_ARM
+    from multigpubfs.memory_admission import COMPACT_CAROUSEL_ARM, WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL
 
-    control = "segmented_exchange_compact"
-    capacities = {1: [900, 600], 3: [400, 700]}
+    control = WIDE_SENDER_FILTER_CONTROL
+    generation = "hash_generation_adaptive"
+    arms = [control, COMPACT_CAROUSEL_ARM, WIDE_SENDER_FILTER_ARM, generation]
+    plan_shape = dict(zip(arms, [(128, [900, 600]), (64, [400, 700]), (96, [710, 660]), (80, [880, 500])]))
     calls = []
 
     def plan(_native, env, _graph, _directory, inventory, shards, batch):
-        slots = env["slots"]
+        arm = env["arm"]
+        slots = 3 if arm == COMPACT_CAROUSEL_ARM else 1
+        native_batch, capacities = plan_shape[arm]
         assert len(inventory) == 2
-        calls.append((slots, shards, batch))
-        plans = [dict(shards=shards, batch=batch or (128 if slots == 1 else 64), capacity=capacity,
+        calls.append((arm, shards, batch))
+        plans = [dict(shards=shards, batch=batch or native_batch, capacity=capacity,
                       compact_transport=True, history_algorithm="HASH", compact_packet_slots=slots,
                       compact_receive_slots=slots)
-                 for capacity in capacities[slots]]
+                 for capacity in capacities]
         return dict(plan=plans[0], rank_plans=plans)
 
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
     monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *args, **kwargs: {"target_shards": 2})
-    environments = {key: {"slots": slots, "MGBFS_SEGMENT_MAX_ROWS": "1024"}
-                    for key, slots in ((control, 1), (COMPACT_CAROUSEL_ARM, 3))}
-    shared = distributed_launch.compact_carousel_geometry(
+    environments = {arm: {"arm": arm, "MGBFS_SEGMENT_MAX_ROWS": "1024"} for arm in (*arms, "unrelated")}
+    shared = distributed_launch.compact_hash_group_geometry(
         _binary_graph(), "native", environments, [{}, {}], monotonic() + 5, scratch=tmp_path,
     )
-    assert shared == dict(control=control, shards=2, batch=64, owner_weights=[400, 600])
-    assert calls == [(1, 1, None), (1, 2, None), (3, 2, None), (1, 2, 64)]
+    assert shared == dict(arms=arms, shards=2, batch=64, owner_weights=[400, 500])
+    assert calls == ([(control, 1, None)] + [(arm, 2, None) for arm in arms]
+                     + [(arm, 2, 64) for arm in arms if arm != COMPACT_CAROUSEL_ARM])
     recorded = {"rank_plans": [{"capacity": 900}, {"capacity": 600}]}
     pinned = _pin_segmented_owner_weights(recorded, shared["owner_weights"])
-    assert pinned["owner_cuts"] == [0, 1_717_986_919, 1 << 32]
+    assert pinned["owner_cuts"] == [0, 1_908_874_354, 1 << 32]
     assert pinned["rank_plans"] == recorded["rank_plans"]
 
 

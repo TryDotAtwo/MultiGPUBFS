@@ -203,60 +203,67 @@ def _execution_geometry_matches(report, geometry, world):
     )
 
 
-def compact_carousel_geometry(graph, native, environments, inventory, deadline, *, scratch=None):
-    """Choose one cold, jointly admitted launch geometry for compact exchange."""
-    from .memory_admission import COMPACT_CAROUSEL_ARM
+def compact_hash_group_geometry(graph, native, environments, inventory, deadline, *, scratch=None):
+    """Choose one cold, jointly admitted launch geometry for matched compact pilots."""
+    from .memory_admission import COMPACT_CAROUSEL_ARM, compact_hash_pilot_group
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
 
-    control = 'segmented_exchange_compact'
-    # A generation control is also timed against other mechanisms. Keep its
-    # geometry independent of a carousel-only comparison.
-    if not inventory or any(key not in environments for key in (control, COMPACT_CAROUSEL_ARM)):
+    group = compact_hash_pilot_group(environments)
+    if len(group) < 2 or not inventory:
         return None
+    control = group[0]
     baseline = environments[control]
-    challenger = environments[COMPACT_CAROUSEL_ARM]
     started = time.monotonic()
     if len(inventory) < 2 or deadline - started < 2:
         return None
-    with tempfile.TemporaryDirectory(prefix='execution-carousel-', dir=scratch) as temporary:
+    with tempfile.TemporaryDirectory(prefix='execution-compact-', dir=scratch) as temporary:
         directory = Path(temporary)
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
 
-        def plan(env, shards, batch=None):
-            return _execution_graph_plan(native, env, definition, directory, inventory, shards, batch)
+        def plan(key, shards, batch=None):
+            result = _execution_graph_plan(native, environments[key], definition, directory, inventory, shards, batch)
+            slots = 3 if key == COMPACT_CAROUSEL_ARM else 1
+            if result is None or len(result['rank_plans']) != len(inventory):
+                return None
+            if not all(row.get('compact_transport') is True and row.get('history_algorithm') == 'HASH'
+                       and not row.get('compact_route_lookahead')
+                       and row.get('compact_packet_slots', 1) == row.get('compact_receive_slots', 1) == slots
+                       for row in result['rank_plans']):
+                return None
+            return result
 
         try:
             with profile_budget(min(deadline, started + 2)):
-                seed = plan(baseline, 1)
+                seed = plan(control, 1)
                 if seed is None:
                     return None
                 shards = choose_segmented_shards(
                     graph, seed, bitmap=False, env=baseline,
                     target_rows=int(baseline['MGBFS_SEGMENT_MAX_ROWS']),
                 )['target_shards']
-                left = seed if shards == 1 else plan(baseline, shards)
-                right = plan(challenger, shards)
-                if left is None or right is None:
+                admitted = {}
+                for key in group:
+                    result = seed if key == control and shards == 1 else plan(key, shards)
+                    if result is not None:
+                        admitted[key] = result
+                if control not in admitted or len(admitted) < 2:
                     return None
-                if not all(len(item['rank_plans']) == len(inventory) for item in (left, right)):
-                    return None
-                batch = min(rank['batch'] for item in (left, right) for rank in item['rank_plans'])
+                batch = min(rank['batch'] for item in admitted.values() for rank in item['rank_plans'])
                 common = (shards, batch)
-                left = left if _execution_geometry_matches(left, common, len(inventory)) else plan(baseline, *common)
-                right = right if _execution_geometry_matches(right, common, len(inventory)) else plan(challenger, *common)
+                plans = {}
+                for key, result in admitted.items():
+                    if not _execution_geometry_matches(result, common, len(inventory)):
+                        result = plan(key, *common)
+                    if result is not None and _execution_geometry_matches(result, common, len(inventory)):
+                        plans[key] = result
         except (ProfileBudgetExpired, subprocess.TimeoutExpired):
             return None
-    if not all(item is not None and _execution_geometry_matches(item, common, len(inventory))
-               and all(row.get('compact_transport') is True and row.get('history_algorithm') == 'HASH'
-                       and not row.get('compact_route_lookahead')
-                       and row.get('compact_packet_slots', 1) == row.get('compact_receive_slots', 1) == slots
-                       for row in item['rank_plans'])
-               for item, slots in ((left, 1), (right, 3))):
+    if control not in plans or len(plans) < 2:
         return None
-    weights = [min(a['capacity'], b['capacity']) for a, b in zip(left['rank_plans'], right['rank_plans'])]
-    return {'control': control, 'shards': shards, 'batch': batch, 'owner_weights': weights}
+    weights = [min(row['capacity'] for row in ranks) for ranks in zip(*(p['rank_plans'] for p in plans.values()))]
+    return {'arms': list(plans), 'shards': shards, 'batch': batch, 'owner_weights': weights}
 
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
@@ -323,8 +330,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import _pin_segmented_owner_weights, _rank_launch_config, _with_packet_job_token
-    from .memory_admission import (COMPACT_CAROUSEL_ARM, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL,
-                                   HASH_DEDUP_ARMS, bitmap_owner_interval_kind)
+    from .memory_admission import (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, HASH_DEDUP_ARMS,
+                                   bitmap_owner_interval_kind, compact_hash_pilot_group)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -345,15 +352,14 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         definition.write_text(graph.to_json(), encoding='utf-8')
         digest = graph.digest()
         trial_plans = []
-        carousel_geometry = None
+        compact_geometry = None
 
         def admit_cold(variant, cutoff):
             key, depth, soft_deadline = variant
             env = environments[key]
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
             geometry = geometry_by_arm.get(key)
-            pin = (carousel_geometry if carousel_geometry is not None
-                   and key in (COMPACT_CAROUSEL_ARM, carousel_geometry['control']) else None)
+            pin = compact_geometry if compact_geometry is not None and key in compact_geometry['arms'] else None
             if pin is not None:
                 geometry = (pin['shards'], pin['batch'])
             try:
@@ -399,10 +405,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return report
 
         def choose(end, probe):
-            nonlocal carousel_geometry
-            if owner_pin_capable and COMPACT_CAROUSEL_ARM in candidates:
-                carousel_geometry = compact_carousel_geometry(
-                    graph, native, {key: environments[key] for key in candidates if key in environments}, cold,
+            nonlocal compact_geometry
+            group = compact_hash_pilot_group(candidates)
+            if preset == 'balanced' and owner_pin_capable and len(group) > 1:
+                compact_geometry = compact_hash_group_geometry(
+                    graph, native, {key: environments[key] for key in group}, cold,
                     time.monotonic() + max(0.0, end - time.perf_counter()), scratch=directory,
                 )
             depth, states, certified_layers = _execution_pilot_bound(graph)

@@ -324,7 +324,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         wide_end = wide_filter["last_depth"] + int(wide_filter["scope"] == "FULL_BFS")
         filtered = _wide_sender_counts_between(wide_filter, 0, wide_end)
         reference = _wide_sender_counts_between(wide_control, 0, wide_end) if wide_control else None
-        matched = (_matched_rank_geometry(wide_filter, wide_control)
+        matched = (_matched_compact_hash_geometry(wide_filter, wide_control, wide_filter=True)
                    and wide_filter.get("admitted_batches") is not None
                    and wide_filter["admitted_batches"] == wide_control.get("admitted_batches")
                    and filtered is not None and reference is not None
@@ -444,11 +444,9 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if carousel is not None:
         control_key = compact_carousel_control([row["candidate"] for row in comparable])
         control = next((row for row in comparable if row["candidate"] == control_key), None)
-        geometry = _carousel_rank_geometry(carousel.get("rank_geometry"), carousel["compact_carousel_shape"])
         if control is None:
             evidence["compact_carousel_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
-        elif (geometry is None
-                or geometry != _carousel_rank_geometry(control.get("rank_geometry"), control.get("compact_carousel_shape"))
+        elif (not _matched_compact_hash_geometry(carousel, control)
                 or carousel.get("admitted_batches") is None
                 or carousel["admitted_batches"] != control.get("admitted_batches")
                 or carousel["compact_carousel_shape"] != control.get("compact_carousel_shape")):
@@ -539,7 +537,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         first, last = evidence.get("heavy_window_checkpoints", (0, last_source_end))
         depth = delegation.get("generation_first_delegated_depth")
         control = next((row for row in comparable if row["candidate"] == "hash_generation_control"), None)
-        matched = _matched_rank_geometry(delegation, control)
+        matched = _matched_compact_hash_geometry(delegation, control)
         exercised = depth is not None and first <= depth < last
         if not exercised:
             evidence["hash_generation_comparison"] = "DELEGATION_NOT_VERIFIED_IN_WINDOW"
@@ -725,6 +723,27 @@ def _matched_rank_geometry(arm, control):
             and arm["rank_geometry"] == control.get("rank_geometry"))
 
 
+def _matched_compact_hash_geometry(arm, control, *, wide_filter=False):
+    if control is None:
+        return False
+    field = "compact_hash_pin_shape"
+    if field not in arm and field not in control:
+        return _matched_rank_geometry(arm, control)
+    left, right = arm.get(field), control.get(field)
+    if any(shape is None or shape.get("owner_weights_pinned") is not True for shape in (left, right)):
+        return False
+    geometry = _compact_hash_rank_geometry(arm.get("rank_geometry"), left)
+    if (geometry is None or geometry != _compact_hash_rank_geometry(control.get("rank_geometry"), right)
+            or arm.get("admitted_batches") is None or arm["admitted_batches"] != control.get("admitted_batches")):
+        return False
+    if wide_filter:
+        # Wide filtering changes the policy field while preserving packet shape.
+        left, right = [dict(shape, ranks=[{key: value for key, value in rank.items()
+                                         if key != "wide_sender_filter_policy"} for rank in shape["ranks"]])
+                       for shape in (left, right)]
+    return left == right
+
+
 def _rank_geometry(report):
     fields = ("world", "shards", "batch", "queue_capacity", "capacity", "state_bytes")
     plans = report.get("rank_plans")
@@ -788,7 +807,7 @@ def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
-                  "dense_color_layout", "dense_mixed_interval_shape", "compact_carousel_shape"):
+                  "dense_color_layout", "dense_mixed_interval_shape", "compact_carousel_shape", "compact_hash_pin_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1369,7 +1388,7 @@ def _compact_carousel_shape(report, slots):
     return result
 
 
-def _carousel_rank_geometry(geometry, shape):
+def _compact_hash_rank_geometry(geometry, shape):
     if geometry is not None and shape is not None and shape.get("owner_weights_pinned") is True:
         # Segmented hash allocates extents independently of this legacy estimate.
         return [{key: value for key, value in plan.items() if key != "capacity"} for plan in geometry]
@@ -1546,10 +1565,11 @@ def confirms_execution(selection, report):
         if realized != exchange:
             return False
     pilot_carousel = selection.get("selected_compact_carousel_shape")
-    if selected == COMPACT_CAROUSEL_ARM or (pilot_carousel and pilot_carousel.get("owner_weights_pinned") is True):
+    pilot_pin = selection.get("selected_compact_hash_pin_shape")
+    if selected == COMPACT_CAROUSEL_ARM or pilot_pin is not None:
         shape = _compact_carousel_shape(report, 3 if selected == COMPACT_CAROUSEL_ARM else 1)
         selection["production_transport_confirmed"] = (
-            shape is not None and shape == pilot_carousel
+            shape is not None and shape == (pilot_pin or pilot_carousel)
         )
         if not selection["production_transport_confirmed"]:
             selection["production_performance_status"] = "UNVERIFIED_GEOMETRY"
@@ -1614,8 +1634,8 @@ def confirms_execution(selection, report):
     geometry = selection.get("selected_rank_geometry")
     if geometry is not None:
         batches = selection.get("selected_admitted_batches")
-        matches = (_carousel_rank_geometry(_rank_geometry(report), pilot_carousel)
-                   == _carousel_rank_geometry(geometry, pilot_carousel)
+        matches = (_compact_hash_rank_geometry(_rank_geometry(report), pilot_pin)
+                   == _compact_hash_rank_geometry(geometry, pilot_pin)
                    and (batches is None or _admitted_batches(report) == batches))
         selection["production_geometry_confirmed"] = matches
         if not matches:
@@ -1948,13 +1968,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "SEGMENTED_EXCHANGE_NOT_VERIFIED"
                     continue
                 attempt["transport"] = realized
-            if candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
+            ranks = report.get("segment_memory_by_rank") or ()
+            reports_pin = any(isinstance(rank, dict) and "owner_weights_pinned" in rank for rank in ranks)
+            if reports_pin or candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
                 challenger = candidate == COMPACT_CAROUSEL_ARM
                 shape = _compact_carousel_shape(report, 3 if challenger else 1)
+                if reports_pin:
+                    attempt["compact_hash_pin_shape"] = shape
                 if challenger and shape is None:
                     attempt["comparison_excluded"] = "COMPACT_CAROUSEL_NOT_VERIFIED"
                     continue
-                if shape is not None:
+                if shape is not None and candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
                     attempt["compact_carousel_shape"] = shape
             if WIDE_SENDER_FILTER_ARM in candidates and candidate in (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL):
                 adaptive = candidate == WIDE_SENDER_FILTER_ARM
@@ -2627,6 +2651,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         rejected_in_final.add(DENSE_MIXED_INTERVAL_ARM)
     if final.get("compact_carousel_comparison") in ("CONTROL_GEOMETRY_UNVERIFIED", "MATCHED_CONTROL_FASTER_OR_EQUAL"):
         rejected_in_final.add(COMPACT_CAROUSEL_ARM)
+    for attempt in final["attempts"]:
+        candidate = attempt["candidate"]
+        if "compact_hash_pin_shape" not in attempt:
+            continue
+        if (candidate == WIDE_SENDER_FILTER_ARM and final.get("wide_sender_filter_comparison") == "MATCHED_CONTROL_UNAVAILABLE"
+                or candidate == "hash_generation_adaptive"
+                and final.get("hash_generation_comparison") == "CONTROL_GEOMETRY_UNVERIFIED"):
+            rejected_in_final.add(candidate)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
     recovery = _recover_screening_capacity(winner, screening, final) if retain_screening else None
@@ -2659,7 +2691,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
             fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
-                      "compact_carousel_shape")
+                      "compact_carousel_shape", "compact_hash_pin_shape")
             if len(final_times) > 1 and all(
                 key in earlier and all(earlier[key].get(field) == later[key].get(field) for field in fields)
                 for key in final_times

@@ -74,6 +74,17 @@ def compact_carousel_control(candidates):
                  if key in candidates), None)
 
 
+def compact_hash_pilot_group(candidates):
+    """Matched compact mechanisms that can share one timed reference."""
+    control = compact_carousel_control(candidates)
+    if control is None:
+        return ()
+    arms = (COMPACT_CAROUSEL_ARM,)
+    if control == WIDE_SENDER_FILTER_CONTROL:
+        arms += (WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive")
+    return (control, *(arm for arm in arms if arm in candidates))
+
+
 def bitmap_owner_interval_kind(graph) -> Literal["ordinal", "multiset"] | None:
     degree = graph.state_elements
     if not 2 <= degree <= 16 or graph.action["kind"] != "permutation":
