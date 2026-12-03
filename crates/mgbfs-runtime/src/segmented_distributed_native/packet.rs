@@ -3913,7 +3913,18 @@ impl SegmentedDistributedBfs {
         let metadata_words = queue_count + PACKET_ROUTE_STATUS_WORDS;
         let overlap_local_owner =
             std::env::var("MGBFS_SEGMENT_PACKET_OVERLAP_LOCAL").as_deref() != Ok("0");
-        let parent_ready = generation.and_then(|staging| staging.ready.as_ref());
+        // Capacity enables locality sampling on every layer. The event covers
+        // this epoch only on ranks participating in its parent exchange.
+        let borrowed = generation.and_then(|staging| staging.buffer.as_ref());
+        let parent_ready = generation.and_then(|staging| {
+            staging.ready.as_ref().filter(|_| {
+                let rank = self.rank as usize;
+                staging
+                    .pending_transfers
+                    .iter()
+                    .any(|transfer| transfer.source == rank || transfer.helper == rank)
+            })
+        });
         // Receive progress can overlap a route on the existing slot. Incoming
         // transfers and owner work do not touch the producer's pinned metadata.
         let ordinary_route_progress = transport.route_receive_progress;
@@ -3997,9 +4008,7 @@ impl SegmentedDistributedBfs {
             (filtered, leg)
         };
         let imported = if let Some(incoming) = incoming.as_ref() {
-            let buffer = generation
-                .and_then(|staging| staging.buffer.as_ref())
-                .ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
+            let buffer = borrowed.ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
             Some((
                 &incoming.range,
                 Some(ReceivedGeneration {
@@ -4469,7 +4478,7 @@ impl SegmentedDistributedBfs {
                 batch,
                 stats,
                 &mut scratch,
-                transfer.as_ref().and(staging.as_ref()),
+                staging.as_ref(),
                 incoming,
                 stop,
             )?;
