@@ -758,6 +758,7 @@ class Cluster:
                             dense_domains=dense_domains, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
                             archive_directory=output.parent if save_all_states else None,
+                            soft_deadline_capable=capabilities.get("graph_profile_soft_deadline_v1") is True,
                             **geometry_options,
                         )
                     else:

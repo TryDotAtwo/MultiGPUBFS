@@ -259,7 +259,7 @@ def _execution_pilot_bound(graph):
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
-                               geometry_by_arm=None):
+                               geometry_by_arm=None, soft_deadline_capable=False):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import DORMANT_MIXED_PULL_STATUS, check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
@@ -288,7 +288,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         trial_plans = []
 
         def admit_cold(variant, cutoff):
-            key, depth = variant
+            key, depth, soft_deadline = variant
             env = environments[key]
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
             geometry = geometry_by_arm.get(key)
@@ -315,7 +315,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             config = _with_packet_job_token(
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
-            return plan, {'recipe': key, 'native_config': config}
+            return plan, {'recipe': key, 'native_config': config, 'soft_deadline': soft_deadline}
 
         def launch(label, request, cutoff):
             from contextlib import nullcontext
@@ -327,19 +327,23 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 with storage as arm_directory:
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
                                           native=native, definition=definition, env=env, rank=rank, world=world,
-                                          device=device, native_seconds=0)
+                                          device=device, native_seconds=0, soft_deadline=request['soft_deadline'])
             if report is not None:
                 report['_execution_memory'] = _rank_peak(sample)
             return report
 
         def choose(end, probe):
             depth, states, certified_layers = _execution_pilot_bound(graph)
+            soft_deadline = (soft_deadline_capable and preset == 'balanced' and not save_all_states
+                             and certified_layers is None)
 
             def collect(key, target, depth, arm_end):
                 if key not in environments and local_probe is not None:
                     return local_probe(key, target, depth, arm_end)
                 cutoff = time.perf_counter() + max(0.0, arm_end - time.monotonic())
-                trial = probe((key, depth), cutoff)
+                cooperative = (soft_deadline and depth is not None
+                               and environments[key].get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
+                trial = probe((key, depth, cooperative), cutoff)
                 if trial is None:
                     raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
                 plan, reports = trial

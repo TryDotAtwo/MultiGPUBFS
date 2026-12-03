@@ -14,10 +14,11 @@ _EXECUTION_CONTROL_DRAIN_SECONDS = 2.5
 _CHILD_KILL_GRACE_SECONDS = 2.0
 _MIN_TRIAL_SECONDS = 0.25
 _PEER_WATCHDOG_GRACE_SECONDS = 1.5
+_SOFT_DEADLINE_ENV = "MGBFS_PROFILE_SOFT_DEADLINE_MS"
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
-                 native_seconds=1):
+                 native_seconds=1, soft_deadline=False):
     from .launch import _job_phase, _receipt
 
     stop_key = f"{label}/stop"
@@ -40,11 +41,17 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
     child_env = dict(env, RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(device),
                      MGBFS_JOB_PHASE_PATH=str(folder / f"rank-{rank}.phase.json"),
                      MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(config["additional_reserve_bytes"]))
-    for key in ("MGBFS_JOB_SEQUENCE", "MGBFS_JOB_CANCEL_PATH", "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH"):
+    for key in ("MGBFS_JOB_SEQUENCE", "MGBFS_JOB_CANCEL_PATH", "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH",
+                _SOFT_DEADLINE_ENV):
         child_env.pop(key, None)
     with (folder / f"rank-{rank}.log").open("w") as log:
-        if time.perf_counter() >= deadline:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
             return None
+        if soft_deadline and remaining >= _CLEANUP_SECONDS + _MIN_TRIAL_SECONDS:
+            # Reserve time within the hard lease for startup, collective retirement,
+            # receipt validation and the rank's reaped ACK.
+            child_env[_SOFT_DEADLINE_ENV] = str(int((remaining - _CLEANUP_SECONDS) * 1000))
         try:
             proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
         except OSError:

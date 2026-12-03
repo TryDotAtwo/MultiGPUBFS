@@ -1,13 +1,96 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
+import hashlib
+import json
 import os
+from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+
+import pytest
 
 from multigpubfs import external_pilots
 from multigpubfs.network_control import ControlStore
+
+
+@pytest.mark.parametrize("mode,lease,expected_ms", [
+    ("balanced", 2, "1125"), ("balanced", 1, None), ("no-capability", 2, None),
+    ("maxmemory", 2, None), ("certified", 2, None), ("archive", 2, None), ("legacy", 2, None),
+])
+def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_path, monkeypatch, mode, lease,
+                                                                         expected_ms):
+    from multigpubfs import distributed_launch, execution_selection, gpu_memory
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.process_control import ProfileBudgetExpired
+
+    class Store(dict):
+        def put(self, key, value, *, deadline):
+            self[key] = value
+
+        def try_get(self, key, *, deadline, ranks=None):
+            assert ranks in (None, 1)
+            if key.endswith("/stop"):
+                clock.now += 0.125  # The child must use the lease left after this delay.
+            return self.get(key) if ranks is None else [self[key + "0"]]
+
+    clock = SimpleNamespace(now=100.0, perf_counter=lambda: clock.now, monotonic=lambda: clock.now)
+    store = Store()
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=1), scratch=tmp_path,
+                              store=store, sequence=1, _local_device=lambda: 0)
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]] if mode == "certified" else [[1, 2, 0]],
+                                        [0, 1, 2])
+    sizes = [1, 2] if mode == "certified" else [1, 1]
+    plan = {"world": 1, "shards": 1, "batch": 64}
+    admission = dict(graph_digest=graph.digest(), devices=[0], plan=plan, rank_plans=[plan],
+                     additional_reserve_bytes=0)
+    inherited_key = "MGBFS_PROFILE_SOFT_DEADLINE_MS"
+    env = {"MGBFS_EXPERIMENTAL_SEGMENTED24": "0" if mode == "legacy" else "1", inherited_key: "9999"}
+    reason = "DEADLINE" if expected_ms is not None else "PROFILE_LAYER_LIMIT"
+    launches = []
+
+    def child(command, *, env, **_):
+        assert command[1] == "graph-rank" and command[-1] == "0"
+        launches.append(env.get(inherited_key))
+        if mode in ("archive", "legacy"):
+            return SimpleNamespace(poll=lambda: 1, returncode=1)
+        output = Path(command[6])
+        output.mkdir()
+        states = b"{}"
+        (output / "states.json").write_bytes(states)
+        report = dict(status="INCOMPLETE", reason=reason, layer_sizes=sizes, layer_committed_seconds=[0, 0.1],
+                      graph_digest=graph.digest(), rank=0, world=1, device=0, plan=plan,
+                      states_sha256=hashlib.sha256(states).hexdigest(), backend="EXPERIMENTAL_SEGMENTED24",
+                      segment_strategy="atomic", segment_memory={"admitted_owner_cuts": [0, 1 << 32],
+                                                                  "admitted_batch": 64})
+        (output / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        return SimpleNamespace(poll=lambda: 0, returncode=0)
+
+    def choose(_graph, _candidates, _preset, _deadline, collect, **_):
+        if mode in ("archive", "legacy"):
+            with pytest.raises(ProfileBudgetExpired):
+                collect("baseline", None, 2, clock.now + lease)
+        else:
+            result = collect("baseline", None, 2, clock.now + lease)
+            assert result["reason"] == reason and result["layer_sizes"] == sizes
+        return "baseline", {"status": "INCONCLUSIVE"}
+
+    monkeypatch.setattr(distributed_launch, "time", clock)
+    monkeypatch.setattr(external_pilots, "time", clock)
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_: admission)
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    monkeypatch.setattr(subprocess, "Popen", child)
+    distributed_launch.profile_external_execution(
+        graph, "mgbfs", {"baseline": env}, "maxmemory" if mode == "maxmemory" else "balanced", "baseline",
+        [{"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}], cluster, clock.now + 10,
+        dense_domains={}, geometry_by_arm={"baseline": (1, 64)}, soft_deadline_capable=mode != "no-capability",
+        archive_directory=tmp_path / "archive" if mode == "archive" else None,
+    )
+    assert launches == [expected_ms] and env[inherited_key] == "9999"
 
 
 def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monkeypatch):
@@ -58,8 +141,10 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
     deadlines = {}
 
     def child(command, **kwargs):
+        assert "MGBFS_PROFILE_SOFT_DEADLINE_MS" not in kwargs["env"]
         return real_popen([sys.executable, "-c", "import time; time.sleep(15)"], **kwargs)
 
+    monkeypatch.setenv("MGBFS_PROFILE_SOFT_DEADLINE_MS", "9999")
     monkeypatch.setattr(subprocess, "Popen", child)
     startup_deadline = time.monotonic() + 5
 
