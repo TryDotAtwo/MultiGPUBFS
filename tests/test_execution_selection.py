@@ -8,6 +8,21 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
+def test_weighted_interval_requires_same_complete_physical_ranges_on_each_rank():
+    from multigpubfs.execution_selection import _weighted_interval_ends
+
+    ends = [1, 2**32 + 2]
+    ranks = [{"exact_exchange": True, "bitmap_domain": ends[-1], "bitmap_weighted_owner_ends": ends,
+              "bitmap_logical_owner": physical, "bitmap_owner_rows": end - begin,
+              "bitmap_owner_layout": "weighted-rank-interval", "product_route_generators": 7,
+              "packet_transport": {"protocol": "nccl_compact_credit_v1", "wire_record_bytes_per_row": 8}}
+             for physical, (begin, end) in enumerate(zip([0, ends[0]], ends))]
+    report = {"world": 2, "segment_memory_by_rank": ranks}
+    assert _weighted_interval_ends(report, ends[-1]) == ends
+    ranks[1]["bitmap_weighted_owner_ends"] = [2, ends[-1]]
+    assert _weighted_interval_ends(report, ends[-1]) is None
+
+
 def _binary_graph(bits=30):
     # Its first coordinate follows x -> 2*x or 2*x+1. The optional
     # modulus limits the orbit earlier than the default i64 wrap.

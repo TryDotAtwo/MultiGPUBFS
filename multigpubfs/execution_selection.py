@@ -22,6 +22,7 @@ from .memory_admission import (
     DENSE_INTERVAL_GENERATION_ARM,
     DENSE_MIXED_INTERVAL_ARM,
     DENSE_MIXED_INTERVAL_CONTROL,
+    DENSE_WEIGHTED_INTERVAL_ARM,
     HASH_DEDUP_ALTERNATE,
     HASH_DEDUP_ARMS,
     HASH_DEDUP_EXCHANGES,
@@ -801,7 +802,8 @@ def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "cold_history_by_rank", "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
-                  "dense_color_layout", "dense_mixed_interval_shape", "compact_carousel_shape", "compact_hash_pin_shape"):
+                  "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_ends",
+                  "compact_carousel_shape", "compact_hash_pin_shape"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1189,6 +1191,24 @@ def _mixed_interval_work_shape(attempt):
     # different ranks. Transport, action and workspace policy still match.
     return [{key: value for key, value in rank.items() if key not in ("layout", "owner", "rows")}
             for rank in attempt["dense_mixed_interval_shape"]]
+
+
+def _weighted_interval_ends(report, domain):
+    if _segmented_exchange(report) != "compact" or _product_rank_evidence(report, domain) is None:
+        return None
+    ranks = report["segment_memory_by_rank"]
+    ends = ranks[0].get("bitmap_weighted_owner_ends")
+    if not isinstance(ends, list) or len(ends) != len(ranks) or ends[-1] != domain:
+        return None
+    begin = 0
+    for device, (rank, end) in enumerate(zip(ranks, ends)):
+        if (type(end) is not int or end <= begin or rank.get("bitmap_weighted_owner_ends") != ends
+                or rank.get("bitmap_owner_layout") != "weighted-rank-interval"
+                or rank.get("bitmap_logical_owner") != device or rank.get("bitmap_owner_rows") != end - begin
+                or rank["packet_transport"].get("wire_record_bytes_per_row") != 8):
+            return None
+        begin = end
+    return ends
 
 
 def _dense_color_layout(report, domain, candidate):
@@ -1744,6 +1764,9 @@ def confirms_execution(selection, report):
         elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
             shape = _mixed_interval_shape(report, domain, selected)
             confirmed = shape is not None and shape == selection.get("selected_dense_mixed_interval_shape")
+        elif selected == DENSE_WEIGHTED_INTERVAL_ARM:
+            ends = _weighted_interval_ends(report, domain)
+            confirmed = ends is not None and ends == selection.get("selected_dense_weighted_interval_ends")
         else:
             confirmed = _product_rank_evidence(report, domain) is not None
         selection["production_direct_rank_confirmed"] = confirmed
@@ -1998,7 +2021,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         for candidate in ("ranked_dense_product", "ranked_dense_product_prefilter",
                           "ranked_dense_xor_push", "ranked_dense_xor_pull",
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
-                          DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
+                          DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
@@ -2173,6 +2196,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "MIXED_INTERVAL_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_mixed_interval_shape"] = shape
+            if candidate == DENSE_WEIGHTED_INTERVAL_ARM:
+                ends = _weighted_interval_ends(report, product_domain)
+                if ends is None:
+                    attempt["comparison_excluded"] = "WEIGHTED_INTERVAL_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["dense_weighted_interval_ends"] = ends
             if candidate == LOCAL_DIRECT_RANK_ARM:
                 action = _local_direct_rank_evidence(report, local_domain)
                 if action is None:
@@ -2457,7 +2486,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", "ranked_dense", CYCLIC_ADJACENT_PREFILTER_ARM,
+    structural = ["dihedral_dense", "ranked_dense", DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, DENSE_GENERATION_ARM, "ranked_dense_grouped",
                   DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",

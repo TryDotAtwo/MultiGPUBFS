@@ -1144,6 +1144,43 @@ def test_ranked_dense_colors_only_uses_physical_owner_storage_floor():
     assert DENSE_COLOR_CONTROL in arms and "ranked_dense" in arms
 
 
+def test_weighted_dense_is_considered_when_equal_owners_do_not_fit():
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_ABI, DENSE_WEIGHTED_INTERVAL_ARM, WEIGHTED_INTERVAL_ENV,
+    )
+
+    identity = list(range(24))
+    moves = [identity[:i] + [i + 1, i + 2, i] + identity[i + 3:] for i in range(0, len(identity), 3)]
+    graph = GraphDefinition.permutation(moves, [0, 0, 1] * 8)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        DENSE_COLOR_ABI, BITMAP_WEIGHTED_INTERVAL_ABI,
+    ), True)
+
+    def candidate(*budgets, **options):
+        rows = [{"free_bytes": budget + 17, "additional_reserve_bytes": 17} for budget in budgets]
+        return automatic_dense(graph, capabilities, {}, {}, lambda: rows, compact_allowed=True, **options)
+
+    diagnostics = {}
+    memory, geometry = candidate(700, 2700, diagnostics=diagnostics)
+    assert geometry == (3 ** 8, False)
+    assert diagnostics["native_admission_required"] is True
+    assert diagnostics["available_bytes_by_rank"] == [700, 2700]
+    arms = ranked_dense_arms(graph, memory, geometry[0], capabilities, {}, world=2, compact_allowed=True,
+                            save_all_states=False)
+    assert list(arms) == [DENSE_WEIGHTED_INTERVAL_ARM]
+    options, env = arms[DENSE_WEIGHTED_INTERVAL_ARM].memory.compile_launch({})
+    assert options == {"bitmap_frontier": "dense", "bitmap_owner_page": 0, "bitmap_pack4": False,
+                       "bitmap_owner_layout": "cyclic", "shards": 1, "transport": "compact"}
+    assert env[WEIGHTED_INTERVAL_ENV] == "1" and env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+    assert candidate(700, 2700, save_all_states=True) == (None, None)
+    assert candidate(700, 1700) == (None, None)
+    assert candidate(1500, 2700)[0].workers.dense_weighted_interval is None
+    capabilities[BITMAP_WEIGHTED_INTERVAL_ABI] = False
+    assert candidate(700, 2700) == (None, None)
+
+
 def test_mixed_rank_candidate_checks_native_table_budget():
     start = list(range(6))
     graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], start)
