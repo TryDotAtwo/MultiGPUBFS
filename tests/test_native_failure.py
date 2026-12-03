@@ -63,6 +63,49 @@ class NativeFailureEvidenceTests(unittest.TestCase):
    self.assertLessEqual(len(data),1024);self.assertTrue(data.endswith(b'END-OF-FAILED-JOB'))
    self.assertTrue(report['ranks'][0]['files']['worker.log']['truncated'])
 
+ def test_admission_retry_retains_bounded_peer_evidence_after_peer_cleanup(self):
+  from multigpubfs.failure_evidence import (admission_retry_rank_evidence, prepare_admission_retry,
+    preserve_native_failure, write_admission_retry_rank_evidence)
+  from multigpubfs.process_control import NativeGraphAdmissionError
+
+  code='SEGMENTED_BATCH_ROUTE_ADMISSION'
+  with tempfile.TemporaryDirectory() as directory:
+   coordinator=Path(directory)/'result';coordinator.mkdir()
+   coordinator_row=admission_retry_rank_evidence(coordinator,0,code)
+   private='fixture secret must stay on its own rank'
+   with tempfile.TemporaryDirectory() as peer_directory:
+    peer=Path(peer_directory)/'result';job=self.fixture(Path(peer_directory))
+    job.worker.rank=1;job.worker.device=0
+    phase=dict(schema=1,pid=123,sequence='23',rank=1,device=0,native_secondary_error_count=0,
+               native_error=dict(phase='segmented-host-memory',message=(
+                f'SEGMENTED_HOST_FAILURE phase=memory rank=1 error={code} required_bytes=2048 private={private}')))
+    (job.worker.root/'phase-00000023.json').write_text(json.dumps(phase))
+    (job.worker.root/'response-00000023.json').write_text(json.dumps(dict(schema=1,sequence=23,ok=False,error=private)))
+    (job.worker.root/'worker.log').write_text('x'*8192+private)
+    preserve_native_failure([job],peer,'failed native rank',when='after_cleanup',max_bytes=1024)
+    peer_row=admission_retry_rank_evidence(peer,1,code)
+   self.assertFalse(peer.exists())
+   self.assertEqual(peer_row['phase']['memory_bytes'],{'required_bytes':2048})
+   self.assertTrue(peer_row['files']['worker.log']['truncated'])
+   self.assertEqual(peer_row['capture_status'],'CAPTURED')
+
+   local=coordinator/'rank-0.log';local.write_text('complete coordinator log')
+   error=NativeGraphAdmissionError('native allocation refused',code)
+   error.drained_rank_output=coordinator
+   self.assertTrue(prepare_admission_retry(coordinator,error))
+   retained=error.retained_rank_output
+   self.assertEqual((retained/local.name).read_text(),'complete coordinator log')
+   self.assertFalse(coordinator.exists())
+
+   path=write_admission_retry_rank_evidence(retained,[coordinator_row,peer_row])
+   self.assertEqual(path,retained/'failure-evidence'/'cluster-ranks.json')
+   raw=path.read_text()
+   self.assertNotIn(private,raw)
+   self.assertEqual(json.loads(raw)['ranks'][1]['process']['pid'],123)
+   self.assertLess(len(raw),4096)
+   self.assertIsNone(write_admission_retry_rank_evidence(retained,[coordinator_row,dict(peer_row,filler='x'*4096)]))
+   self.assertEqual(path.read_text(),raw)
+
 
 class DiagnosticFailureBundleTests(unittest.TestCase):
  def test_doctor_archive_keeps_native_phase_response_and_summary_without_job_environment(self):
