@@ -1697,12 +1697,12 @@ def _add_modular_shift(state, shift, modulus):
 
 
 @dataclass(frozen=True)
-class _ModularBoxDistances:
+class _ModularDistances:
     origin: tuple
     modulus: int
     strides: tuple
+    measure: Callable
     reverse: bool = False
-    axes: tuple = ()
 
     def phases(self, state):
         if len(state) != len(self.origin) or any(not 0 <= value < self.modulus for value in state):
@@ -1716,11 +1716,7 @@ class _ModularBoxDistances:
 
     def get(self, state):
         phases = self.phases(state)
-        if phases is None:
-            return None
-        if not self.axes:
-            return max(phases)
-        return max(axis.distances[phase] for axis, phase in zip(self.axes, phases))
+        return None if phases is None else self.measure(phases)
 
     def __getitem__(self, state):
         distance = self.get(state)
@@ -1790,7 +1786,7 @@ class _ModularBoxTranslationFactor:
                 ball = prod(min(period, depth + 1) for period in periods)
             sizes.append(ball - previous)
             previous = ball
-        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes), axes), local_states, expansions
+        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes), axes), local_states, expansions, 0
 
     def layer_sizes(self):
         return self.sizes
@@ -1826,8 +1822,13 @@ class _ModularBoxTranslationFactor:
             if depth < layer_count:
                 yield from visit(0, axis)
 
+    def phase_distance(self, phases):
+        if not self.axes:
+            return max(phases)
+        return max(axis.distances[phase] for axis, phase in zip(self.axes, phases))
+
     def start_distances(self, _check):
-        return _ModularBoxDistances(self.seed, self.modulus, self.strides, axes=self.axes)
+        return _ModularDistances(self.seed, self.modulus, self.strides, self.phase_distance)
 
     def target_distances(self, target, _check):
         # Two single-axis moves and their joint move give equal endpoints
@@ -1835,7 +1836,7 @@ class _ModularBoxTranslationFactor:
         period = 1
         if len(self.periods) == 1:
             period = self.axes[0].period if self.axes else self.periods[0]
-        return _ModularBoxDistances(target, self.modulus, self.strides, reverse=True, axes=self.axes), period
+        return _ModularDistances(target, self.modulus, self.strides, self.phase_distance, reverse=True), period
 
     def shortest_word(self, state, lookup, check):
         phases = lookup.phases(state)
@@ -1857,6 +1858,131 @@ class _ModularBoxTranslationFactor:
             yield self.labels[vector]
 
 
+def _best_synchronized_shift(counts, options):
+    return min((cost + sum(n * residual for n, residual in zip(counts, offsets)), shift)
+               for shift, cost, offsets in options)
+
+
+@dataclass(frozen=True)
+class _SynchronizedTranslationFactor:
+    """One-step coordinate moves plus uniform simultaneous modular shifts."""
+
+    positions: tuple
+    seed: tuple
+    modulus: int
+    strides: tuple
+    period: int
+    unit_labels: tuple
+    shared: "_CyclicFactor"
+    options: tuple
+    histograms: tuple
+    sizes: tuple
+
+    @classmethod
+    def compile(cls, positions, seed, modulus, strides, moves, state_limit, work_limit,
+                coefficient_limit, layer_cost, check):
+        width = len(positions)
+        period = modulus // strides[0]
+        if width < 2 or period > state_limit or any(modulus // stride != period for stride in strides):
+            return None
+        labels, shared = {}, {}
+        for shift, label in moves:
+            if check is not None:
+                check()
+            vector = tuple(delta // stride for delta, stride in zip(shift, strides))
+            active = [i for i, step in enumerate(vector) if step]
+            if len(active) == 1 and vector[active[0]] == 1:
+                labels[active[0]] = label
+            elif vector[0] and all(step == vector[0] for step in vector):
+                shared[vector[0]] = label
+            else:
+                return None
+        if len(labels) != width or not shared:
+            return None
+
+        # Shared shifts commute with local steps. For a net shared shift k,
+        # each remaining phase must advance (phase - k) modulo the period.
+        # The shortest word uses the best attainable k. Its cost depends
+        # only on how many coordinates have each target phase.
+        expansions = period * len(shared)
+        phase_options = period // gcd(period, *shared)
+        coefficient_work = comb(width + period - 1, width) * period * (1 + phase_options)
+        if expansions > work_limit or coefficient_work > coefficient_limit:
+            return None
+        cycle = _CyclicFactor.compile(period, shared, check)
+        options = tuple((shift, cost, tuple((phase - shift) % period for phase in range(period)))
+                        for shift, cost in enumerate(cycle.distances) if cost >= 0)
+
+        histograms, sizes = {}, Counter()
+        factorials = tuple(factorial(n) for n in range(width + 1))
+        end = width + period - 1
+        for bars in combinations(range(end), period - 1):
+            if check is not None:
+                check()
+            counts = tuple(right - left - 1 for left, right in zip((-1, *bars), (*bars, end)))
+            depth, _ = _best_synchronized_shift(counts, options)
+            histograms.setdefault(depth, []).append(counts)
+            sizes[depth] += factorials[width] // prod(factorials[count] for count in counts)
+        layer_count = max(sizes) + 1
+        if coefficient_work + layer_count * layer_cost > coefficient_limit:
+            return None
+        histograms = tuple(tuple(histograms.get(depth, ())) for depth in range(layer_count))
+        sizes = tuple(sizes[depth] for depth in range(layer_count))
+        factor = cls(positions, seed, modulus, strides, period, tuple(labels[i] for i in range(width)),
+                     cycle, options, histograms, sizes)
+        return factor, period, expansions, coefficient_work
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        state = list(self.seed)
+
+        def visit(axis, counts):
+            if axis == len(state):
+                yield tuple(state)
+                return
+            for phase, count in enumerate(counts):
+                if count:
+                    counts[phase] -= 1
+                    state[axis] = (self.seed[axis] + self.strides[axis] * phase) % self.modulus
+                    yield from visit(axis + 1, counts)
+                    counts[phase] += 1
+
+        for counts in self.histograms[depth]:
+            yield from visit(0, list(counts))
+
+    def best_shift(self, phases):
+        counts = [0] * self.period
+        for phase in phases:
+            counts[phase] += 1
+        return _best_synchronized_shift(counts, self.options)
+
+    def phase_distance(self, phases):
+        return self.best_shift(phases)[0]
+
+    def start_distances(self, _check):
+        return _ModularDistances(self.seed, self.modulus, self.strides, self.phase_distance)
+
+    def target_distances(self, target, _check):
+        return _ModularDistances(target, self.modulus, self.strides, self.phase_distance, reverse=True), 1
+
+    def shortest_word(self, state, lookup, check):
+        phases = lookup.phases(state)
+        _, shift = self.best_shift(phases)
+        backward = []
+        current = shift
+        while current:
+            check()
+            current, label = self.shared.parents[current]
+            backward.append(label)
+        yield from reversed(backward)
+        for phase, label in zip(phases, self.unit_labels):
+            for _ in range((phase - shift) % self.period):
+                check()
+                yield label
+
+
 @dataclass(frozen=True)
 class _IndependentProductPaths:
     backend = "analytic_independent_permutation"
@@ -1865,7 +1991,7 @@ class _IndependentProductPaths:
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
-        | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor, ...
+        | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor | _SynchronizedTranslationFactor, ...
     ]
     moves_by_label: tuple
 
@@ -2717,14 +2843,20 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
                 moves_by_label[label] = len(components), shift
             local_width = len(positions)
             moves = tuple(first_label.items())
-            certified_box = _ModularBoxTranslationFactor.compile(
+            certified_factor = _ModularBoxTranslationFactor.compile(
                 positions, seed, modulus, strides, moves,
                 remaining_coefficients // (local_width + len(sizes)),
                 min(remaining_states, remaining_elements), remaining_work, check,
             )
-            if certified_box is not None:
-                factor, local_states, expansions = certified_box
-                remaining_coefficients -= local_width * len(factor.layer_sizes())
+            if certified_factor is None:
+                certified_factor = _SynchronizedTranslationFactor.compile(
+                    positions, seed, modulus, strides, moves,
+                    min(remaining_states, remaining_elements), remaining_work,
+                    remaining_coefficients, local_width + len(sizes), check,
+                )
+            if certified_factor is not None:
+                factor, local_states, expansions, coefficient_work = certified_factor
+                remaining_coefficients -= local_width * len(factor.layer_sizes()) + coefficient_work
                 remaining_states -= local_states
                 remaining_elements -= local_states
                 remaining_work -= expansions

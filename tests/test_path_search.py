@@ -1351,6 +1351,69 @@ def test_session_certifies_complete_cyclic_step_catalogue(tmp_path, monkeypatch)
     assert workload_geometry.MatrixTranslationProductLayers.compile(box(128)) is None
 
 
+def test_session_certifies_synchronized_modular_shifts(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def translations(axes, *, modulus=4, shared_step=2, extra=None):
+        width = axes + 1
+        units = [tuple(int(row == axis) for row in range(axes)) for axis in range(axes)]
+        diagonal = (shared_step,) * axes
+        shifts = [(0,) * axes, *units, diagonal, diagonal]
+        if extra is not None:
+            shifts.append(extra)
+        matrices = [
+            ([
+                int(row == col) + (shift[row] if row < axes and col == axes else 0)
+                for row in range(width) for col in range(width)
+            ], modulus)
+            for shift in shifts
+        ]
+        start = [(i - 1) % modulus for i in range(axes)] + [1]
+        return GraphDefinition.matrix(width, 1, matrices, start)
+
+    # Over Z/4 the shared move can only reach phases 0 and 2.
+    graph = translations(3)
+    assert workload_geometry.CyclicTranslationLayers.compile(graph) is None
+    exact = graph.exact_layers(4**3)
+    targets = [[2, 2, 3, 0], [2, 2, 3, 1]]
+    expected = _oracle(graph, targets, 3)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window", extra_steps=1)
+
+    for result in (traversal, nearest, window):
+        assert result.report["backend"] == "analytic_matrix_translation_product"
+    assert traversal.bfs_completed and traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(traversal.iter_states(depth)) == set(map(tuple, layer))
+    assert nearest.status == window.status == "COMPLETE"
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert sum(_records(nearest).values()) == 1 and _records(nearest) <= expected
+    assert window.report["completed_through_length"] == 3
+    assert _records(window) == expected
+    assert {(1, (1, 4)), (1, (1, 5)), (1, (0, 1, 5))} <= expected.keys()
+
+    # The extra partial shift invalidates the shared-shift formula.
+    different = translations(3, extra=(1, 1, 0))
+    assert workload_geometry.MatrixTranslationProductLayers.compile(different) is None
+    assert (0, (6,)) in _oracle(different, [[0, 1, 1, 1]], 1)
+    assert not _oracle(graph, [[0, 1, 1, 1]], 1)
+
+    large = translations(18, modulus=3, shared_step=1)
+    plan = workload_geometry.MatrixTranslationProductLayers.compile(large)
+    assert plan.domain == sum(plan.layer_sizes()) == 3**18
+    assert plan.layer_sizes()[1] == 19
+    monkeypatch.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 100)
+    assert workload_geometry.MatrixTranslationProductLayers.compile(large) is None
+
+
 @pytest.mark.parametrize("columns", [1, 17])
 def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monkeypatch, columns):
     from multigpubfs.api import BfsSession
