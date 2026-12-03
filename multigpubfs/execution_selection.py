@@ -24,6 +24,8 @@ from .memory_admission import (
     LOCAL_DIRECT_RANK_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
+    WIDE_SENDER_FILTER_ARM,
+    WIDE_SENDER_FILTER_CONTROL,
 )
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
@@ -51,14 +53,16 @@ _MATCHED_CONTROLS = (
     ("ranked_dense_adaptive", "ranked_dense_adaptive_control"),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
     ("hash_generation_adaptive", "hash_generation_control"),
+    (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL),
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
-_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {DENSE_DIRECT_OWNER_ARM}
+_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM}
 _SEGMENTED_EXCHANGE_ARMS = {
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
     "hash_generation_control": "compact",
+    WIDE_SENDER_FILTER_ARM: "compact",
     "hash_generator_reduced_compact": "compact",
     "hash_generator_reduced_exact": "exact",
     DENSE_DIRECT_OWNER_ARM: "compact",
@@ -287,6 +291,26 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base not in comparable:
         return base["candidate"], evidence
 
+    wide_filter = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_ARM), None)
+    wide_control = next((row for row in comparable if row["candidate"] == WIDE_SENDER_FILTER_CONTROL), None)
+    if wide_filter is not None:
+        window = wide_filter["scope"], wide_filter["last_depth"]
+        filtered = wide_filter.get("wide_sender_filter")
+        reference = (wide_control or {}).get("wide_sender_filter")
+        matched = (_matched_rank_geometry(wide_filter, wide_control)
+                   and wide_filter.get("admitted_batches") is not None
+                   and wide_filter["admitted_batches"] == wide_control.get("admitted_batches")
+                   and filtered is not None and reference is not None
+                   and wide_filter.get("wide_sender_counter_boundary") == window
+                   and wide_control.get("wide_sender_counter_boundary") == window
+                   and filtered["raw_by_rank"] == reference["raw_by_rank"])
+        if not matched:
+            evidence["wide_sender_filter_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
+            if wide_filter is base:
+                return base["candidate"], evidence
+            comparable.remove(wide_filter)
+            wide_filter = None
+
     loop_free = next((row for row in compatible if row["candidate"] == LOOP_FREE_HASH_ARM), None)
     if loop_free is not None:
         end = base["last_depth"] + int(base["scope"] == "FULL_BFS")
@@ -360,6 +384,9 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 # first active wave. Charge them to the same prefix.
                 evidence["heavy_window_excluded"] = "SENDER_PREFILTER_PROBE_OUTSIDE_WINDOW"
                 window = None
+            elif wide_filter is not None:
+                evidence["heavy_window_excluded"] = "SENDER_PREFILTER_PROBE_OUTSIDE_WINDOW"
+                window = None
             elif any(row.get("dense_pull_layers_by_rank") and not first <= row.get("dense_first_pull_depth", -1) < last
                      for row in comparable):
                 evidence["heavy_window_excluded"] = "PULL_NOT_VERIFIED_IN_HEAVY_WINDOW"
@@ -387,6 +414,17 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base[timing] is None:
         return base["candidate"], evidence
     comparable = [row for row in comparable if row[timing] is not None]
+    if wide_filter is not None and wide_filter in comparable:
+        if wide_control not in comparable or wide_filter[timing] >= wide_control[timing]:
+            evidence["wide_sender_filter_comparison"] = "MATCHED_CONTROL_FASTER_OR_UNMEASURED"
+            if wide_filter is base:
+                return base["candidate"], evidence
+            comparable.remove(wide_filter)
+        else:
+            evidence["wide_sender_filter_comparison"] = dict(
+                wide_filter["wide_sender_filter"], timing_basis=timing,
+                adaptive_seconds=wide_filter[timing], control_seconds=wide_control[timing],
+            )
     if loop_free is not None and loop_free in comparable:
         end = base["last_depth"] + int(base["scope"] == "FULL_BFS")
         first, last = evidence.get("heavy_window_checkpoints", (0, end))
@@ -1212,6 +1250,41 @@ def _segmented_exchange(report):
     return None
 
 
+def _wide_sender_evidence(report, *, adaptive, expanded_depths):
+    if _segmented_exchange(report) != "compact":
+        return None
+    raw, removed, active_removed, depths = [], [], [], []
+    for rank in report["segment_memory_by_rank"]:
+        packet = rank["packet_transport"]
+        before = packet.get("wide_sender_filter_raw_remote_rows")
+        reduction = packet.get("wide_sender_filter_removed_remote_rows")
+        policy = packet.get("wide_sender_filter_auto")
+        if (packet.get("wide_sender_filter_enabled") is not adaptive
+                or packet.get("wide_sender_filter_policy") != ("auto" if adaptive else "off")
+                or type(before) is not int or type(reduction) is not int or not 0 <= reduction <= before):
+            return None
+        if not adaptive:
+            if policy is not None or reduction != 0:
+                return None
+        else:
+            if not isinstance(policy, dict):
+                return None
+            count = policy.get("committed_policy_removed_rows")
+            depth = policy.get("first_committed_policy_removal_depth")
+            if (type(count) is not int or not 0 <= count <= reduction
+                    or depth is not None and (type(depth) is not int or not 0 <= depth < expanded_depths)
+                    or (count == 0) != (depth is None)):
+                return None
+            active_removed.append(count)
+            depths.append(depth)
+        raw.append(before)
+        removed.append(reduction)
+    if adaptive and not any(active_removed):
+        return None
+    return {"raw_by_rank": raw, "removed_by_rank": removed, "policy_removed_by_rank": active_removed,
+            "first_policy_removal_depth_by_rank": depths}
+
+
 def _loop_route_evidence(report):
     if _segmented_exchange(report) != "exact":
         return None
@@ -1266,6 +1339,12 @@ def confirms_execution(selection, report):
             _check_prefix(actual, complete, earlier, earlier_complete)
     if selection.get("selected") == "hash_dedup_alternate":
         check_hash_dedup_receipt(report, selection.get("launch_segment_strategy"))
+    if selection.get("selected") == WIDE_SENDER_FILTER_ARM:
+        sender = _wide_sender_evidence(report, adaptive=True, expanded_depths=len(actual) - int(not complete))
+        selection["production_wide_sender_filter_confirmed"] = False
+        selection.pop("production_wide_sender_filter", None)
+        if sender is None:
+            return False
     if selection.get("selected") in _REDUCED_GENERATOR_ARMS:
         counts = _reduced_generator_counts(report)
         if counts is None:
@@ -1385,6 +1464,13 @@ def confirms_execution(selection, report):
             return False
     first, last = selection.get("heavy_window_checkpoints", (0, len(expected) - int(not pilot_complete)))
     last = min(last, len(actual) - int(not complete))
+    if selected == WIDE_SENDER_FILTER_ARM:
+        exercised = any(depth is not None and first <= depth < last
+                        for depth in sender["first_policy_removal_depth_by_rank"])
+        selection["production_wide_sender_filter_confirmed"] = exercised
+        if not exercised:
+            return False
+        selection["production_wide_sender_filter"] = sender
     if selected in DENSE_COLOR_ARMS:
         if expected_color_layout is None or not selection["production_dense_color_confirmed"]:
             return False
@@ -1547,6 +1633,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = control if control in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
+        if selected == WIDE_SENDER_FILTER_ARM and (
+            result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+            or not isinstance(result.get("wide_sender_filter_comparison"), dict)
+        ):
+            selected = result["selected"] = WIDE_SENDER_FILTER_CONTROL if WIDE_SENDER_FILTER_CONTROL in candidates else fallback
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
@@ -1691,6 +1782,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "SEGMENTED_EXCHANGE_NOT_VERIFIED"
                     continue
                 attempt["transport"] = realized
+            if WIDE_SENDER_FILTER_ARM in candidates and candidate in (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL):
+                adaptive = candidate == WIDE_SENDER_FILTER_ARM
+                sender = _wide_sender_evidence(report, adaptive=adaptive, expanded_depths=len(sizes) - int(not complete))
+                if adaptive and sender is None:
+                    attempt["comparison_excluded"] = "WIDE_SENDER_FILTER_NOT_EXERCISED"
+                    continue
+                if sender is not None:
+                    attempt["wide_sender_filter"] = sender
             if candidate in {"ranked_dense", "ranked_dense_grouped"}:
                 indexes = _dense_prefix_indexes(report)
                 if candidate == "ranked_dense_grouped" and (
@@ -1832,6 +1931,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                            commit_seconds=commit, layer_sizes=list(sizes))
             if "loop_route" in attempt and not timed:
                 attempt["loop_route_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
+            if "wide_sender_filter" in attempt and not timed:
+                attempt["wide_sender_counter_boundary"] = (attempt["scope"], attempt["last_depth"])
             rank_memory = report.get("segment_memory_by_rank", ())
             if rank_memory and all(isinstance(rank, dict) for rank in rank_memory):
                 if (_MIXED_PULL_ARM in candidates
@@ -1932,7 +2033,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # beyond the refused arm. Timing and physical peak remain unranked.
                 alternatives = [row for row in evidence["attempts"] if row["candidate"] in runnable
                                 and row["candidate"] not in {COLD_HISTORY_ARM, "hash_generation_adaptive",
-                                                             "ranked_dense_adaptive", *_DENSE_PULL_CONTROLS}]
+                                                             "ranked_dense_adaptive", WIDE_SENDER_FILTER_ARM,
+                                                             *_DENSE_PULL_CONTROLS}]
                 recovery = _recover_capacity(baseline_stop, alternatives, preferred=fallback)
                 if recovery is not None:
                     alternative, coverage = recovery
@@ -1989,6 +2091,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             candidates.remove(adaptive)
     if DENSE_DIRECT_OWNER_ARM in candidates and DENSE_DIRECT_OWNER_CONTROL not in candidates:
         candidates.remove(DENSE_DIRECT_OWNER_ARM)
+    if WIDE_SENDER_FILTER_ARM in candidates and WIDE_SENDER_FILTER_CONTROL not in candidates:
+        candidates.remove(WIDE_SENDER_FILTER_ARM)
     if DENSE_MIXED_INTERVAL_ARM in candidates and DENSE_MIXED_INTERVAL_CONTROL not in candidates:
         candidates.remove(DENSE_MIXED_INTERVAL_ARM)
         if DENSE_INTERVAL_GENERATION_ARM in candidates:
@@ -2012,15 +2116,17 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   "hash_generator_reduced_compact", "hash_generator_reduced_exact",
-                  "hash_generation_control", "hash_generation_adaptive"]
+                  "hash_generation_control", WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
     if preset == "maxmemory":
         # Generation delegation varies the expansion schedule. Try the plans
         # that actually change hash storage or the owner index first.
         generation_arms = (
-            "hash_generation_adaptive", "hash_generation_control", DENSE_GENERATION_ARM,
+            "hash_generation_adaptive", DENSE_GENERATION_ARM,
             DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
         )
+        if WIDE_SENDER_FILTER_ARM not in candidates:
+            generation_arms += (WIDE_SENDER_FILTER_CONTROL,)
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", "hash_dedup_alternate",

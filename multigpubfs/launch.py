@@ -7,6 +7,7 @@ from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
  BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
+ WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability,
 )
@@ -420,9 +421,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  host_memory=admit(graph,output=output) if not (external or _prepare_execution_env) else None
  native,native_env=native_selection or native_runtime(executable,devices=devices)
  if _native_env is not None:native_env=dict(_native_env)
- wide_filter_option=native_env.get('MGBFS_SEGMENT_WIDE_SENDER_FILTER','0')
- if wide_filter_option not in ('0','1'):raise ValueError('SEGMENT_WIDE_SENDER_FILTER_OPTION')
- wide_sender_filter=wide_filter_option=='1'
+ wide_filter_option=native_env.get(WIDE_SENDER_FILTER_ENV,'0')
+ if wide_filter_option not in ('0','1','auto'):raise ValueError('SEGMENT_WIDE_SENDER_FILTER_OPTION')
+ wide_sender_filter=wide_filter_option!='0'
  if wide_sender_filter and (memory_backend!='segmented24' or _path_targets is not None
                             or _PACKET_ADDR not in native_env or graph.action['kind']!='permutation'):
   raise ValueError('SEGMENT_WIDE_SENDER_FILTER_REQUIRES_COMPACT_I64_PERMUTATION_TRAVERSAL')
@@ -528,6 +529,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raise RuntimeError('SEGMENT_PACKET_CUDA_ABI_UNAVAILABLE: rebuild the native executable and CUDA library')
   if wide_sender_filter and capabilities.get('segmented_wide_sender_filter_v1') is not True:
    raise RuntimeError('SEGMENT_WIDE_SENDER_FILTER_ABI_UNAVAILABLE')
+  if wide_filter_option=='auto' and capabilities.get(WIDE_SENDER_FILTER_AUTO_ABI) is not True:
+   raise RuntimeError('SEGMENT_WIDE_SENDER_FILTER_AUTO_ABI_UNAVAILABLE')
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
@@ -654,7 +657,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   ranks=report.get('segment_memory_by_rank')
   if wide_sender_filter and (not isinstance(ranks,list) or not ranks or any(
    not isinstance(rank,dict) or not isinstance(rank.get('packet_transport'),dict)
-   or rank['packet_transport'].get('wide_sender_filter_enabled') is not True for rank in ranks
+   or rank['packet_transport'].get('wide_sender_filter_enabled') is not True
+   or wide_filter_option=='auto' and rank['packet_transport'].get('wide_sender_filter_policy')!='auto'
+   for rank in ranks
   )):
    raise RuntimeError('SEGMENT_WIDE_SENDER_FILTER_RECEIPT_MISMATCH')
   if cold_history and (not isinstance(ranks,list) or not ranks

@@ -55,6 +55,10 @@ LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
 COLD_HISTORY_ARM = "hash_cold_history"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
+WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
+WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
+WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
+WIDE_SENDER_FILTER_AUTO_ABI = "segmented_wide_sender_filter_auto_v1"
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
 
 
@@ -917,6 +921,7 @@ class WorkerPlan:
     hash_index_vram_bytes: str | None = None
     hash_index_host_bytes: str | None = None
     rank_prefilter: Literal["auto"] | None = None
+    wide_sender_filter: Literal["0", "auto"] | None = None
     hash_full_history: Literal["1"] | None = None
     dense_prefix: Literal["auto", "flat", "grouped"] | None = None
     dense_active_index: Literal["0"] | None = None
@@ -938,6 +943,7 @@ class WorkerPlan:
             ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", self.hash_index_vram_bytes),
             ("MGBFS_SEGMENT_HASH_HOST_BYTES", self.hash_index_host_bytes),
             ("MGBFS_SEGMENT_DENSE_RANK_PREFILTER", self.rank_prefilter),
+            (WIDE_SENDER_FILTER_ENV, self.wide_sender_filter),
             ("MGBFS_SEGMENT_FULL_HISTORY", self.hash_full_history),
             ("MGBFS_BITMAP_DENSE_PREFIX", self.dense_prefix),
             ("MGBFS_BITMAP_DENSE_ACTIVE_INDEX", self.dense_active_index),
@@ -1003,6 +1009,21 @@ def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save
         name: replace(memory, launch_options=dict(memory.launch_options, transport="compact"),
                       workers=replace(memory.workers, generation_transfer=transfer))
         for name, transfer in (("hash_generation_adaptive", "auto"), ("hash_generation_control", "0"))
+    }
+
+
+def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact_allowed, save_all_states):
+    if (world < 2 or not compact_allowed or save_all_states or explicit_frontier_environment(env)
+            or memory.backend != "segmented24" or memory.launch_options.get("resident_alphabet8")
+            or memory.launch_options.get("transport") not in (None, "compact")
+            or any(capabilities.get(key) is not True for key in (
+                "segmented_packet_transport_v1", "segmented_wide_sender_filter_v1", WIDE_SENDER_FILTER_AUTO_ABI,
+            )) or graph.action["kind"] != "permutation" or all(0 <= value <= 255 for value in graph.start)):
+        return {}
+    compact = replace(memory, launch_options=dict(memory.launch_options, transport="compact"))
+    return {
+        key: replace(compact, workers=replace(compact.workers, generation_transfer="0", wide_sender_filter=policy))
+        for key, policy in ((WIDE_SENDER_FILTER_CONTROL, "0"), (WIDE_SENDER_FILTER_ARM, "auto"))
     }
 
 
@@ -1222,6 +1243,10 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         generation = adaptive_hash_generation(
             baseline, capabilities, env, compact_allowed=compact_allowed, save_all_states=save_all_states,
         )
+        generation.update(_wide_sender_filter_arms(
+            graph, baseline, capabilities, env, world=world, compact_allowed=compact_allowed,
+            save_all_states=save_all_states,
+        ))
         exchange = _alternate_segmented_exchange(
             baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
         )
@@ -1298,7 +1323,7 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in DENSE_GENERATION_ARMS
-                          and key not in (COLD_HISTORY_ARM, DENSE_DIRECT_OWNER_ARM)), None)
+                          and key not in (COLD_HISTORY_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM)), None)
         if in_memory is not None:
             fallback = in_memory
         elif (COLD_HISTORY_ARM in candidates and not any(

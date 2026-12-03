@@ -121,6 +121,41 @@ def test_generic_loop_filter_uses_a_matched_batch_exact_recipe():
     assert "hash_loop_free" not in plans(archive=True)
 
 
+def test_wide_sender_filter_reuses_an_identical_compact_control():
+    from multigpubfs.memory_admission import (
+        WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ENV,
+    )
+
+    wide = GraphDefinition.permutation([[1, 2, 0]], [-2, 0, 1])
+    narrow = GraphDefinition.permutation([[1, 2, 0]], [2, 0, 1])
+    caps = dict.fromkeys(("segmented_packet_transport_v1", "segmented_generation_transfer_v1",
+                          "segmented_wide_sender_filter_v1", WIDE_SENDER_FILTER_AUTO_ABI), True)
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+
+    def plans(graph=wide, *, memory=baseline, preset="balanced", features=caps, env=None, world=2,
+              compact=True, archive=False):
+        return compile_traversal_arms(
+            graph, preset, memory, lambda _: memory, features, env or {},
+            balanced_key="current", automatic=True, compact_allowed=compact, save_all_states=archive, world=world,
+        )
+
+    for preset in ("balanced", "maxmemory"):
+        compiled = plans(preset=preset)
+        control, candidate = [compiled[key] for key in (WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM)]
+        assert control.preset == candidate.preset == preset
+        off, on = [arm.memory.compile_launch({}) for arm in (control, candidate)]
+        assert on[0] == off[0] == {"shards": 8, "transport": "compact"}
+        assert off[1].pop(WIDE_SENDER_FILTER_ENV) == "0"
+        assert on[1].pop(WIDE_SENDER_FILTER_ENV) == "auto"
+        assert on[1] == off[1] == {"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0"}
+    for options in (dict(graph=narrow), dict(world=1), dict(compact=False), dict(archive=True),
+                    dict(features=dict(caps, **{WIDE_SENDER_FILTER_AUTO_ABI: False})),
+                    dict(env={WIDE_SENDER_FILTER_ENV: "0"}), dict(memory=TraversalMemory(
+                        "segmented24", "batch", "DEFAULT", {"resident_alphabet8": True},
+                    ))):
+        assert WIDE_SENDER_FILTER_ARM not in plans(**options)
+
+
 def test_generator_projection_requires_native_support_for_invariant_components():
     graph = GraphDefinition.permutation(
         [[1, 0, 2, 3, 4], [1, 0, 2, 4, 3], [0, 1, 2, 4, 3], [1, 2, 0, 3, 4]],

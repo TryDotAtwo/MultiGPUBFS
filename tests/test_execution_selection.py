@@ -411,6 +411,59 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
     assert choose()[0] == direct
 
 
+@pytest.mark.parametrize("case", ["matched", "probe-only", "different-work", "trimmed-tail", "slower"])
+def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
+    from multigpubfs.memory_admission import WIDE_SENDER_FILTER_ARM as filtered, WIDE_SENDER_FILTER_CONTROL as control
+
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=8)
+
+    def launch(candidate, _target, depth, _end):
+        adaptive = candidate == filtered
+        trimmed = case == "trimmed-tail" and not adaptive
+        depth -= int(trimmed)
+        seconds = 1.0 if adaptive and case != "slower" else 2.0
+        policy = {"first_committed_policy_removal_depth": 8,
+                  "committed_policy_removed_rows": 800} if adaptive else None
+        if policy is not None and case == "probe-only":
+            policy.update(first_committed_policy_removal_depth=None, committed_policy_removed_rows=0)
+        packet = dict(protocol="nccl_compact_credit_v2", wide_sender_filter_enabled=adaptive,
+                      wide_sender_filter_policy="auto" if adaptive else "off", wide_sender_filter_auto=policy,
+                      wide_sender_filter_raw_remote_rows=16_000 + int(adaptive and case == "different-work"),
+                      wide_sender_filter_removed_remote_rows=1000 if adaptive else 0)
+        report = _prefix_report(depth, seconds)
+        if trimmed:
+            report["reason"] = "DEADLINE"
+        return dict(report, world=2, rank_plans=[plan, plan],
+                    layer_committed_seconds=[seconds * i / depth for i in range(depth + 1)],
+                    segment_memory_by_rank=[dict(admitted_batch=512, exact_exchange=True, packet_transport=dict(packet))
+                                            for _ in range(2)])
+
+    chosen, evidence = choose_execution(
+        _binary_graph(), (control, filtered), "balanced", monotonic() + 3, launch, pilot_depth=14,
+    )
+    assert chosen == (filtered if case == "matched" else control)
+    if case == "matched":
+        comparison = evidence["wide_sender_filter_comparison"]
+        assert comparison["policy_removed_by_rank"] == [800, 800]
+        assert comparison["adaptive_seconds"] < comparison["control_seconds"]
+        production = launch(filtered, None, 14, None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][1]["packet_transport"]["wide_sender_filter_policy"] = "on"
+        assert not confirms_execution(evidence, production)
+        late = launch(filtered, None, 17, None)
+        for rank in late["segment_memory_by_rank"]:
+            rank["packet_transport"]["wide_sender_filter_auto"] = dict(
+                committed_policy_removed_rows=800, first_committed_policy_removal_depth=15,
+            )
+        assert not confirms_execution(evidence, late)
+    elif case == "probe-only":
+        assert evidence["attempts"][1]["comparison_excluded"] == "WIDE_SENDER_FILTER_NOT_EXERCISED"
+    elif case == "slower":
+        assert evidence["wide_sender_filter_comparison"] == "MATCHED_CONTROL_FASTER_OR_UNMEASURED"
+    else:
+        assert evidence["wide_sender_filter_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
+
+
 @pytest.mark.parametrize("preset,control", [
     ("balanced", "ranked_dense"),
     ("maxmemory", "ranked_dense_product"),

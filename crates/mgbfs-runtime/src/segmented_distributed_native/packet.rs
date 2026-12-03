@@ -1874,6 +1874,7 @@ struct AutoSenderPrefilter {
     committed_filtered_waves: u64,
     committed_policy_layers: u64,
     committed_policy_removed_rows: u64,
+    first_committed_policy_removal_depth: Option<u64>,
     policy_switches: u64,
     first_committed_policy_depth: Option<u64>,
     last_decision: Option<RankPrefilterDecision>,
@@ -1908,6 +1909,7 @@ impl AutoSenderPrefilter {
             committed_filtered_waves: 0,
             committed_policy_layers: 0,
             committed_policy_removed_rows: 0,
+            first_committed_policy_removal_depth: None,
             policy_switches: 0,
             first_committed_policy_depth: None,
             last_decision: None,
@@ -1963,6 +1965,10 @@ impl AutoSenderPrefilter {
             self.committed_policy_removed_rows = self
                 .committed_policy_removed_rows
                 .saturating_add(layer.policy_removed_rows);
+            if layer.policy_removed_rows != 0 {
+                self.first_committed_policy_removal_depth
+                    .get_or_insert(source_depth);
+            }
             self.first_committed_policy_depth
                 .get_or_insert(source_depth);
         }
@@ -2544,6 +2550,7 @@ impl PacketRuntime {
             "committed_filtered_waves": auto.committed_filtered_waves,
             "committed_policy_layers": auto.committed_policy_layers,
             "committed_policy_removed_rows": auto.committed_policy_removed_rows,
+            "first_committed_policy_removal_depth": auto.first_committed_policy_removal_depth,
             "policy_switches": auto.policy_switches,
             "first_committed_policy_depth": auto.first_committed_policy_depth,
             "link_sample_attempts": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.attempts),
