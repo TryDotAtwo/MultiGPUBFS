@@ -1305,6 +1305,17 @@ def _alternate_segmented_exchange(memory, preset, capabilities, env, *, world, c
     return f"segmented_exchange_{transport}", TraversalArm(alternate, preset)
 
 
+def _certified_adjacent_boundaries(graph, symbols):
+    if (len(symbols) != 2 or graph.generator_count != graph.state_elements - 1
+            or 2 * min(symbols.values()) >= graph.generator_count
+            or graph.state_elements * graph.generator_count > 262_144):
+        return False
+    from .workload_geometry import transposition_path_components
+
+    paths = transposition_path_components(graph)
+    return paths is not None and len(paths) == 1 and paths[0][0] == tuple(range(graph.state_elements))
+
+
 def _loop_free_hash_arm(graph, memory, capabilities, env, *, world, save_all_states):
     if (world < 2 or save_all_states or explicit_frontier_environment(env)
             or memory.backend != "segmented24" or memory.strategy != "batch"
@@ -1315,16 +1326,9 @@ def _loop_free_hash_arm(graph, memory, capabilities, env, *, world, save_all_sta
     symbols = Counter(graph.start)
     if len(symbols) == graph.state_elements:
         return None
-    if (len(symbols) == 2 and graph.generator_count == graph.state_elements - 1
-            and 2 * min(symbols.values()) < graph.generator_count
-            and graph.state_elements * graph.generator_count <= 262_144):
-        from .workload_geometry import transposition_path_components
-
-        # Leave the already automatic adjacent-boundary specialization alone.
-        paths = transposition_path_components(graph)
-        if (paths is not None and len(paths) == 1
-                and paths[0][0] == tuple(range(graph.state_elements))):
-            return None
+    # Leave the already automatic adjacent-boundary specialization alone.
+    if _certified_adjacent_boundaries(graph, symbols):
+        return None
     return TraversalArm(replace(
         memory, launch_options=dict(memory.launch_options, transport="exact"),
         workers=replace(memory.workers, loop_free_route="1"),
@@ -1416,9 +1420,20 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         )
         if exchange is not None:
             key, arm = exchange
-            # The compact delegation control already runs this recipe with
-            # the native default of zero transferred parents.
-            if key != "segmented_exchange_compact" or "hash_generation_control" not in generation:
+            # Delegation's off arm pins the ordinary producer. Preserve a
+            # separate compact arm when its native route certifies fewer moves.
+            duplicates_control = (
+                key == "segmented_exchange_compact" and "hash_generation_control" in generation
+            )
+            compact_boundaries = (
+                duplicates_control and not save_all_states
+                and arm.memory.backend == "segmented24" and arm.memory.strategy == "batch"
+                and capabilities.get("segmented_compact_loop_free_route_v1") is True
+                and arm.memory.workers.generation_transfer is None and arm.memory.workers.wide_sender_filter is None
+                and "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" not in env and WIDE_SENDER_FILTER_ENV not in env
+                and _certified_adjacent_boundaries(graph, Counter(graph.start))
+            )
+            if not duplicates_control or compact_boundaries:
                 arms[key] = arm
         alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
         if alternate is not None:

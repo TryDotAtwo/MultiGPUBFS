@@ -1368,10 +1368,18 @@ pub fn batch_abi_ready() -> bool {
 }
 
 pub fn segmented_loop_free_route_abi_ready() -> bool {
+    loop_free_route_abi_ready(b"mgbfs_segmented_loop_free_route_v1\0")
+}
+
+pub fn segmented_compact_loop_free_route_abi_ready() -> bool {
+    loop_free_route_abi_ready(b"mgbfs_segmented_compact_loop_free_route_v1\0")
+}
+
+fn loop_free_route_abi_ready(_route: &[u8]) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
         let kernels: [&[u8]; 2] = [
-            b"mgbfs_segmented_loop_free_route_v1\0",
+            _route,
             b"mgbfs_segmented_loop_free_scratch_v1\0",
         ];
         batch_abi_ready()

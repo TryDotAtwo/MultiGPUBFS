@@ -3709,7 +3709,40 @@ impl SegmentedDistributedBfs {
         } else {
             0
         };
-        if let Some(packed) = self.pack4 {
+        if let Some(route) = &self.loop_free_route {
+            let route_bound = route.route_bound(self.base.generators);
+            if u64::from(count) * u64::from(route_bound) > u64::from(transport.producer_rows) {
+                return Err("SEGMENT_PACKET_PRODUCER_SIZE".into());
+            }
+            crate::generic_native::checked!(mgbfs_segmented_compact_loop_free_route_v1, unsafe {
+                (route.route)(
+                    p.state_bytes,
+                    p.elements,
+                    self.base.generators,
+                    parent.cast(),
+                    count,
+                    stride,
+                    self.base.perms.ptr.cast(),
+                    route.generator_by_edge(),
+                    route.moves,
+                    self.seed,
+                    self.bits,
+                    p.world,
+                    self.rank,
+                    p.shards,
+                    p.queue_capacity,
+                    self.map.ptr.cast(),
+                    self.cuts.as_ref().map_or(ptr::null(), |v| v.ptr.cast()),
+                    output.records.ptr.cast(),
+                    output.counts.ptr.cast(),
+                    error,
+                    output.states.ptr,
+                    scratch.ptr,
+                    scratch.bytes,
+                    stream,
+                )
+            })?;
+        } else if let Some(packed) = self.pack4 {
             let bitmap = self.bitmap.as_ref().ok_or("BITMAP_PACK4_REQUIRES_BITMAP")?;
             let route = transport
                 .config
@@ -4195,6 +4228,10 @@ impl SegmentedDistributedBfs {
         } else {
             self.base.generators
         };
+        let route_bound = self
+            .loop_free_route
+            .as_ref()
+            .map_or(route_generators, |route| route.route_bound(route_generators));
         let auto = transport.auto_prefilter.is_some();
         let wide_sender_filter = transport.config.wide_sender_filter_enabled();
         let fixed_filter =
@@ -4365,14 +4402,18 @@ impl SegmentedDistributedBfs {
                         .elapsed_ns()?;
                     stats.route_sample_parents = parents;
                 }
-                let upper = (u64::from(*batch) * u64::from(route_generators))
-                    .min(u64::from(p.queue_capacity)) as u32;
+                let bounded_rows = parents * u64::from(route_bound);
+                let upper = bounded_rows.min(u64::from(p.queue_capacity)) as u32;
                 spans.clear();
                 let (produced, max_bucket) = read_route_counts(counts, upper, spans)?;
                 let attempted = parents * u64::from(route_generators);
-                if produced > transport.producer_rows
-                    || u64::from(produced) + u64::from(removed) != attempted
-                {
+                let within_contract = if self.loop_free_route.is_some() {
+                    // Inactive sentinel rows never enter a shard span.
+                    removed == 0 && u64::from(produced) <= bounded_rows
+                } else {
+                    u64::from(produced) + u64::from(removed) == attempted
+                };
+                if produced > transport.producer_rows || !within_contract {
                     return Err("SEGMENT_PACKET_PRODUCER_COUNT".into());
                 }
                 if transport.config.rank_action.is_some() {

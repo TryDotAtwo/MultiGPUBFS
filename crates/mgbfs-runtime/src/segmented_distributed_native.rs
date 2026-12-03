@@ -1976,6 +1976,7 @@ pub struct SegmentedDistributedBfs {
     route_scratch: Option<RawBuffer>,
     loop_free_route: Option<LoopFreeRoute>,
     exact_batch_routed_candidates: u64,
+    compact_batch_routed_candidates: u64,
     batch_offsets: Option<Buffer>,
     batch_offsets_host: Vec<u32>,
     batch_dense_origins: Option<crate::segmented_strategy::DenseOriginsFn>,
@@ -2492,26 +2493,38 @@ impl SegmentedDistributedBfs {
             if p.compact_transport && packet_config.is_none() {
                 return Err("SEGMENT_PACKET_PLAN_REQUIRES_COMPACT_TRANSPORT".into());
             }
+            let exact_loop_free = packet_config.is_none()
+                && std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1");
+            let compact_loop_free = packet_config.is_some()
+                && p.compact_transport
+                && !save_all_states
+                // Each pair must compare the configured mechanism in isolation,
+                // including its explicit zero/off control.
+                && std::env::var_os("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS").is_none()
+                && std::env::var_os("MGBFS_SEGMENT_WIDE_SENDER_FILTER").is_none();
             let loop_free = if !route_provenance
                 && !bitmap_mode
                 && strategy_code == SegmentStrategy::Batch.code()
-                && packet_config.is_none()
-                && std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() == Ok("1")
+                && (exact_loop_free || compact_loop_free)
             {
                 match std::env::var("MGBFS_SEGMENT_LOOP_FREE_ROUTE").as_deref() {
                     Ok("0") => None,
-                    Ok("1") => LoopFreeRouteSpec::for_repeated_permutation(g, true)?,
+                    Ok("1") => {
+                        LoopFreeRouteSpec::for_repeated_permutation(g, true, compact_loop_free)?
+                    }
                     Ok("auto") | Err(std::env::VarError::NotPresent) => {
-                        LoopFreeRouteSpec::for_repeated_permutation(g, false)?
+                        LoopFreeRouteSpec::for_repeated_permutation(g, false, compact_loop_free)?
                     }
                     _ => return Err("SEGMENTED_LOOP_FREE_ROUTE_OPTION".into()),
                 }
             } else {
                 None
             };
-            if let Some(moves) = loop_free.as_ref().and_then(LoopFreeRouteSpec::moves) {
-                // No receiver or shard can get more rows than one source tile emits.
-                p.queue_capacity = p.queue_capacity.min(p.batch.saturating_mul(moves));
+            if exact_loop_free {
+                if let Some(moves) = loop_free.as_ref().and_then(LoopFreeRouteSpec::moves) {
+                    // No receiver or shard can get more rows than one source tile emits.
+                    p.queue_capacity = p.queue_capacity.min(p.batch.saturating_mul(moves));
+                }
             }
             let strategy_advertisement =
                 strategy_advertisement | (u64::from(p.queue_capacity) << 32);
@@ -3982,7 +3995,9 @@ impl SegmentedDistributedBfs {
                 .as_ref()
                 .and_then(LoopFreeRouteSpec::moves)
                 .unwrap_or(base.generators);
-            let mut admitted_batch = producer_rows.map_or(p.batch, |rows| rows / route_moves);
+            // Keep the compact tile and output window identical to the ordinary
+            // producer. The certified bound shrinks only its route workspace.
+            let mut admitted_batch = producer_rows.map_or(p.batch, |rows| rows / base.generators);
             let mut route_scratch = None;
             if strategy == SegmentStrategy::Batch || using_packet {
                 admitted_batch = admitted_batch
@@ -4699,6 +4714,7 @@ impl SegmentedDistributedBfs {
             route_scratch,
             loop_free_route,
             exact_batch_routed_candidates: 0,
+            compact_batch_routed_candidates: 0,
             batch_offsets,
             batch_offsets_host,
             batch_dense_origins,
@@ -5322,7 +5338,12 @@ impl SegmentedDistributedBfs {
         out.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        if let Some(routed) = self.exact_batch_route_count() {
+        let exact_batch_candidates = self.exact_batch_route_count();
+        let compact_batch = self.plan.compact_transport
+            && self.strategy == SegmentStrategy::Batch
+            && self.bitmap.is_none()
+            && self.ownership.is_none();
+        if exact_batch_candidates.is_some() || compact_batch {
             out["candidate_route"] = self
                 .loop_free_route
                 .as_ref()
@@ -5332,7 +5353,12 @@ impl SegmentedDistributedBfs {
                 .loop_free_route
                 .as_ref()
                 .and_then(|route| (route.moves != 0).then_some(route.moves)));
+        }
+        if let Some(routed) = exact_batch_candidates {
             out["exact_batch_routed_candidates"] = routed.into();
+        }
+        if compact_batch {
+            out["compact_batch_routed_candidates"] = self.compact_batch_routed_candidates.into();
         }
         if let Some((_, generators)) = self
             .bitmap
@@ -7890,16 +7916,12 @@ impl SegmentedDistributedBfs {
                             return Err(format!("SEGMENTED_ROUTE_{e}"))
                         }
                     }
-                    let moves =
-                        self.loop_free_route
-                            .as_ref()
-                            .map_or(self.base.generators, |route| {
-                                if route.moves == 0 {
-                                    self.base.generators
-                                } else {
-                                    route.moves
-                                }
-                            });
+                    let moves = self
+                        .loop_free_route
+                        .as_ref()
+                        .map_or(self.base.generators, |route| {
+                            route.route_bound(self.base.generators)
+                        });
                     let upper = (u64::from(batch) * u64::from(moves))
                         .min(u64::from(p.queue_capacity)) as u32;
                     if global_max > upper {
@@ -8252,6 +8274,10 @@ impl SegmentedDistributedBfs {
                 eprintln!("SEGMENT_LAYER_STATS {layer}");
             }
             if global == 0 {
+                if let Some(candidates) = packet_candidates {
+                    self.compact_batch_routed_candidates =
+                        self.compact_batch_routed_candidates.saturating_add(candidates);
+                }
                 self.record_committed_dense_pull(self.depth, dense_pull);
                 // This detached extent holds no live states and the exhausted search
                 // will never grow another shard. Leave only the committed output banks.
@@ -8288,6 +8314,10 @@ impl SegmentedDistributedBfs {
             }
             let source_depth = self.depth;
             let result = self.publish_layer(ready)?;
+            if let Some(candidates) = packet_candidates {
+                self.compact_batch_routed_candidates =
+                    self.compact_batch_routed_candidates.saturating_add(candidates);
+            }
             self.record_committed_dense_pull(source_depth, dense_pull);
             if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer) {
                 packet.commit_rank_prefilter(source_depth, observation);

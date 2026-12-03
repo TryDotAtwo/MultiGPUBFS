@@ -199,6 +199,42 @@ def test_wide_sender_filter_reuses_an_identical_compact_control():
         assert WIDE_SENDER_FILTER_ARM not in plans(**options)
 
 
+def test_compact_boundary_route_is_distinct_from_the_delegation_control():
+    width = 6
+    generators = []
+    for edge in reversed(range(width - 1)):
+        generator = list(range(width))
+        generator[edge:edge + 2] = [edge + 1, edge]
+        generators.append(generator)
+    sparse = GraphDefinition.permutation(generators, [0] * (width - 1) + [1])
+    dense = GraphDefinition.permutation(generators, [0, 1] * (width // 2))
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 8})
+    capabilities = {
+        "segmented_exact_exchange_v1": True,
+        "segmented_packet_transport_v1": True,
+        "segmented_generation_transfer_v1": True,
+        "segmented_hash_generation_receipt_v1": True,
+    }
+    compact_key = "segmented_exchange_compact"
+    transfer = "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS"
+
+    def plans(graph, *, route_abi):
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline,
+            dict(capabilities, segmented_compact_loop_free_route_v1=route_abi), {},
+            balanced_key="current", automatic=True, compact_allowed=True,
+            save_all_states=False, world=2,
+        )
+
+    assert compact_key not in plans(sparse, route_abi=False)
+    assert compact_key not in plans(dense, route_abi=True)
+    compiled = plans(sparse, route_abi=True)
+    options = {"shards": 8, "transport": "compact"}
+    assert compiled[compact_key].memory.compile_launch({}) == (options, {})
+    assert compiled["hash_generation_control"].memory.compile_launch({}) == (options, {transfer: "0"})
+    assert compiled["hash_generation_adaptive"].memory.compile_launch({}) == (options, {transfer: "auto"})
+
+
 def test_generator_projection_requires_native_support_for_invariant_components():
     graph = GraphDefinition.permutation(
         [[1, 0, 2, 3, 4], [1, 0, 2, 4, 3], [0, 1, 2, 4, 3], [1, 2, 0, 3, 4]],

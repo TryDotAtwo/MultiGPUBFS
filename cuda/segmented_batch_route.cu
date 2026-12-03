@@ -322,16 +322,17 @@ extern "C" int mgbfs_segmented_loop_free_scratch_v1(uint32_t children,uint32_t b
  return int(status);
 }
 
-template<class T,bool Packed>
+template<class T,bool Packed,bool Compact>
 int launch_loop_free(ActionT<T> action,uint32_t moves,const uint32_t* edge_to_generator,
  uint64_t seed,uint32_t bits,uint32_t world,uint32_t source,uint32_t shards,uint32_t capacity,
  const uint32_t* map,const uint64_t* cuts,GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,
  void* states,void* scratch,const BatchWorkspace& workspace,cudaStream_t stream){
- if(moves)return launch<T,false,Packed,false,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0,nullptr,edge_to_generator,moves);
- return launch<T,false,Packed,false,false,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0);
+ if(moves)return launch<T,false,Packed,false,Compact,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0,nullptr,edge_to_generator,moves);
+ return launch<T,false,Packed,false,Compact,false,false,true>(action,{},0,seed,bits,world,source,shards,capacity,0,map,cuts,queues,counts,error,states,scratch,workspace,stream,0,0);
 }
 
-extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
+template<bool Compact>
+int loop_free_route(uint32_t state_bytes,uint32_t elements,uint32_t generators,
  const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
  const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
  uint32_t source,uint32_t shards,uint32_t capacity,const uint32_t* map,const uint64_t* cuts,
@@ -352,11 +353,35 @@ extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t 
  const auto stream=static_cast<cudaStream_t>(opaque_stream);
  if(state_bytes==1){
   ActionT<uint8_t> action{0,elements,elements,1,generators,count,stride,static_cast<const uint8_t*>(parents),permutations,nullptr,nullptr};
-  if(elements<=packed_route_max_elements)return launch_loop_free<uint8_t,true>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
-  return launch_loop_free<uint8_t,false>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+  if(elements<=packed_route_max_elements)return launch_loop_free<uint8_t,true,Compact>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+  return launch_loop_free<uint8_t,false,Compact>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
  }
  ActionT<int64_t> action{0,elements,elements,1,generators,count,stride,static_cast<const int64_t*>(parents),permutations,nullptr,nullptr};
- return launch_loop_free<int64_t,false>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+ return launch_loop_free<int64_t,false,Compact>(action,moves,edge_to_generator,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,scratch,workspace,stream);
+}
+
+extern "C" int mgbfs_segmented_loop_free_route_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
+ const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
+ const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
+ uint32_t source,uint32_t shards,uint32_t capacity,const uint32_t* map,const uint64_t* cuts,
+ GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,void* states,
+ void* scratch,size_t scratch_bytes,void* opaque_stream){
+ return loop_free_route<false>(state_bytes,elements,generators,parents,count,stride,permutations,
+  edge_to_generator,moves,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,
+  scratch,scratch_bytes,opaque_stream);
+}
+
+// The compact caller bounds the full tile by its producer rows before dispatch.
+// Invalid/unused ranks sort last; the live spans remain contiguous from row zero.
+extern "C" int mgbfs_segmented_compact_loop_free_route_v1(uint32_t state_bytes,uint32_t elements,uint32_t generators,
+ const void* parents,uint32_t count,uint64_t stride,const uint32_t* permutations,
+ const uint32_t* edge_to_generator,uint32_t moves,uint64_t seed,uint32_t bits,uint32_t world,
+ uint32_t source,uint32_t shards,uint32_t capacity,const uint32_t* map,const uint64_t* cuts,
+ GenericRouteRecord* queues,uint32_t* counts,uint32_t* error,void* states,
+ void* scratch,size_t scratch_bytes,void* opaque_stream){
+ return loop_free_route<true>(state_bytes,elements,generators,parents,count,stride,permutations,
+  edge_to_generator,moves,seed,bits,world,source,shards,capacity,map,cuts,queues,counts,error,states,
+  scratch,scratch_bytes,opaque_stream);
 }
 template<bool Immutable,bool Compact=false,bool FilterWide=false>
 static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,BitmapDeviceDomain domain,

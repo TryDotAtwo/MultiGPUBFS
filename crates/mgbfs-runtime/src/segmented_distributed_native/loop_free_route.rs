@@ -98,6 +98,7 @@ impl LoopFreeRouteSpec {
     pub(super) fn for_repeated_permutation(
         graph: &GraphDefinitionV2,
         generic: bool,
+        compact: bool,
     ) -> Result<Option<Self>> {
         let boundary = adjacent_boundaries(graph);
         if boundary.is_none()
@@ -107,12 +108,12 @@ impl LoopFreeRouteSpec {
         {
             return Ok(None);
         }
-        let route = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"mgbfs_segmented_loop_free_route_v1\0".as_ptr().cast(),
-            )
+        let route_name: &[u8] = if compact {
+            b"mgbfs_segmented_compact_loop_free_route_v1\0"
+        } else {
+            b"mgbfs_segmented_loop_free_route_v1\0"
         };
+        let route = unsafe { libc::dlsym(libc::RTLD_DEFAULT, route_name.as_ptr().cast()) };
         let scratch = unsafe {
             libc::dlsym(
                 libc::RTLD_DEFAULT,
@@ -191,6 +192,14 @@ impl LoopFreeRoute {
         self.edges
             .as_ref()
             .map_or(ptr::null(), |buffer| buffer.ptr.cast())
+    }
+
+    pub(super) fn route_bound(&self, generators: u32) -> u32 {
+        if self.moves != 0 {
+            self.moves
+        } else {
+            generators
+        }
     }
 }
 
