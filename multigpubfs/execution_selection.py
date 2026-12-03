@@ -3107,6 +3107,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             rejected_in_final.add(candidate)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))
+    measured_statuses = {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+    if (screening.get("scope") == final.get("scope") == "MATCHED_PREFIX"
+            and screening["status"] in measured_statuses and final["status"] in measured_statuses):
+        earlier = tuple(screening["matched_layer_sizes"])
+        later = tuple(final["matched_layer_sizes"])
+        _check_prefix(later, False, earlier, False)
+        # A final launch can time out before the earlier common checkpoint.
+        # Its valid but shallower race cannot replace the deeper comparison.
+        retain_screening |= len(later) < len(earlier)
     final_recovery = final.get("capacity_recovery") or {}
     if final_recovery.get("candidate_stop"):
         earlier, earlier_complete = _screening_reference(screening)

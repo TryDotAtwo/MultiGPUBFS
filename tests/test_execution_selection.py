@@ -1622,6 +1622,40 @@ def test_screening_ranks_finalists_using_aligned_commit_times():
     assert selected == "runner_up"
 
 
+@pytest.mark.parametrize("final_commit,expected", [(16, "middle"), (34, "outer")])
+def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch, final_commit, expected):
+    from multigpubfs import execution_selection
+
+    candidates = ("baseline", "middle", "outer", "other")
+    default_rates = {"baseline": 0.08, "middle": 0.10, "outer": 0.10, "other": 0.14}
+    clock = [0.0]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _target, depth, cutoff):
+        clock[0] += 4.0
+        assert clock[0] < cutoff
+        committed = depth if depth == 32 else final_commit
+        stamps = [0.0]
+        for source in range(committed):
+            winner = "middle" if 16 <= source < 32 else "outer"
+            rate = 0.02 if candidate == winner else default_rates[candidate]
+            stamps.append(stamps[-1] + rate)
+        report = _prefix_report(committed, stamps[-1])
+        report["layer_committed_seconds"] = stamps
+        if depth != 32:
+            report["reason"] = "TIME_LIMIT"
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=39,
+    )
+    screen, final = evidence["screening"], evidence["final_round"]
+    assert (screen["status"], screen["selected"], screen["matched_depth"]) == ("MEASURED", "middle", 32)
+    assert (final["status"], final["selected"], final["matched_depth"]) == ("MEASURED", "outer", final_commit)
+    assert selected == expected
+    assert evidence["matched_layer_sizes"] == _layers(max(32, final_commit))
+
+
 def test_transposition_paths_certify_layers_beyond_oracle_capacity():
     from multigpubfs.execution_selection import _cpu_prefix
 
