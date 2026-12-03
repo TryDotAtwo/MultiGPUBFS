@@ -1299,18 +1299,6 @@ def solve(
         raise ValueError("NATIVE_PATH_REQUIRES_NEAREST")
     graph, states = _graph_and_targets(graph, start, targets)
     action = graph.action
-    # The product's reverse steps are already exact on its certified start
-    # orbit. A matrix can be singular on the full residue space outside it.
-    # An expired selection never expands reverse edges.
-    reverse = None
-    if direction == "bidirectional" and _analytic_product is None and not _selection_timed_out:
-        reverse = inverse_action(graph)
-    active_targets = _active_path_targets(graph, states, direction)
-    try:
-        import pyarrow as arrow
-        import pyarrow.parquet as pq
-    except ImportError as error:
-        raise RuntimeError("PATH_SEARCH_REQUIRES_PYARROW") from error
     analytic_backend = (
         getattr(_analytic_xor, "backend", "analytic_xor") if _analytic_xor is not None else
         "analytic_swap_path" if _analytic_swap else
@@ -1318,6 +1306,15 @@ def solve(
         _analytic_product.backend if _analytic_product is not None else
         "execution_selection" if _selection_timed_out else None
     )
+    # Analytic solvers use the certified start orbit directly. In particular,
+    # a binary action can be invertible on that orbit but singular outside it.
+    reverse = inverse_action(graph) if direction == "bidirectional" and analytic_backend is None else None
+    active_targets = _active_path_targets(graph, states, direction)
+    try:
+        import pyarrow as arrow
+        import pyarrow.parquet as pq
+    except ImportError as error:
+        raise RuntimeError("PATH_SEARCH_REQUIRES_PYARROW") from error
     torch = None
     if analytic_backend is not None:
         devices = ()
