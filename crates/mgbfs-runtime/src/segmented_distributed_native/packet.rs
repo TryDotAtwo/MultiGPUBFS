@@ -1,9 +1,9 @@
 //! Segmented BFS packet staging, device ownership and NCCL rendezvous.
 use super::{
     cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamQuery, cudaStreamSynchronize,
-    mgbfs_nccl_bind_cancel, BitmapDeviceDomain, BitmapPacketBatchFn, BitmapPacketOwnerFn, Buffer,
-    ByteWireOwnerFn, GenericRouteRecord, OwnerInputs, Pack4PacketOwnerFn, Pack4RouteArgs,
-    PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer, SegmentStrategy,
+    mgbfs_nccl_bind_cancel, BitmapDeviceDomain, BitmapPacketBatchFn, BitmapPacketOwnerArgs,
+    BitmapPacketOwnerFn, Buffer, ByteWireOwnerFn, GenericRouteRecord, OwnerInputs, Pack4PacketOwnerFn,
+    Pack4RouteArgs, PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer, SegmentStrategy,
     SegmentedDistributedBfs, Stream,
 };
 use crate::segmented_packet_transport::{
