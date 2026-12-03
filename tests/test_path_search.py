@@ -708,6 +708,12 @@ def test_binary_transposition_transport_matches_exact_layers_and_public_word(tmp
         assert IndependentPermutationLayers.compile_paths(graph) is None
         assert IndependentPermutationLayers.compile_paths(graph, nearest_targets=10**9) is None
 
+        fixed = list(range(6, 256))
+        wide = GraphDefinition.permutation([move + fixed for move in moves], start + fixed)
+        small_quote = IndependentPermutationLayers.compile_paths(wide, nearest_targets=4)
+        assert small_quote.backend == plan.backend
+        assert IndependentPermutationLayers.compile_paths(wide, nearest_targets=100_000) is None
+
     targets = [unreachable, first, first, tie]
     expected = {record for record in _oracle(graph, targets, 2) if len(record[1]) == 2}
     assert {index for index, _ in expected} == {1, 2}

@@ -1487,7 +1487,9 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
         remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
         remaining_work = _INDEPENDENT_EXPANSION_WORK
         remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
-        transport_work = _BINARY_NEAREST_WORK
+        # Every target is checked against fixed coordinates and projected onto
+        # the disjoint component positions before transport distances are used.
+        transport_work = _BINARY_NEAREST_WORK - (nearest_targets or 0) * width
         components = []
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
