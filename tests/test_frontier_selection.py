@@ -1586,7 +1586,7 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
         cross_rank = cross_node = 0
         for state in states:
             source = physical_ranks[owner(state)]
-            for label in range(len(moves)):
+            for label in range(graph.generator_count):
                 destination = physical_ranks[owner(graph.successor(state, label))]
                 cross_rank += source != destination
                 cross_node += nodes[source] != nodes[destination]
@@ -1610,6 +1610,20 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
     assert cuts(different_start, 4) == (32, 24)
     assert cuts(different_start, 0) == (32, 32)
     assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(different_start, nodes)
+
+    local_swap = [1, 0, 2, 3, 4, 5, 6, 7]
+    tradeoff = GraphDefinition.permutation([*moves, local_swap], states[-1])
+    assert cuts(tradeoff, 4) == (32, 24)
+    assert cuts(tradeoff, 0) == (40, 8)
+    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(tradeoff, None)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(tradeoff, nodes)
+
+    trailing_swaps = [0, 1, 2, 3, 5, 4, 7, 6]
+    rank_gain = GraphDefinition.permutation([moves[1], moves[3], trailing_swaps], states[3])
+    assert cuts(rank_gain, 4) == (32, 8)
+    assert cuts(rank_gain, 0) == (16, 16)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(rank_gain, None)
+    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(rank_gain, nodes)
 
 
 def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch):

@@ -119,7 +119,7 @@ def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int,
         cyclic_nodes[0], cyclic_nodes[cyclic_seed] = cyclic_nodes[cyclic_seed], cyclic_nodes[0]
         interval_nodes[0], interval_nodes[interval_seed] = interval_nodes[interval_seed], interval_nodes[0]
         node_layouts = (cyclic_nodes, interval_nodes)
-        node_traffic = (Counter(), Counter())
+        node_traffic = ((Counter(), Counter()), (Counter(), Counter()))
 
     cyclic_cut = interval_cut = 0
     for parent in parents:
@@ -132,28 +132,34 @@ def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int,
             cyclic_cut += cyclic_destination != cyclic_source
             interval_cut += interval_destination != interval_source
             if node_layouts:
-                for nodes, traffic, source, destination in zip(
+                for nodes, (sent, received), source, destination in zip(
                     node_layouts, node_traffic, (cyclic_source, interval_source),
                     (cyclic_destination, interval_destination),
                 ):
                     sender, receiver = nodes[source], nodes[destination]
                     if sender != receiver:
-                        traffic[sender, "send"] += 1
-                        traffic[receiver, "receive"] += 1
+                        sent[sender] += 1
+                        received[receiver] += 1
 
     # Require both a 25% relative improvement and 6.25 percentage points.
     saving = cyclic_cut - interval_cut
     edges = parent_count * generators
-    if 4 * saving >= cyclic_cut and 16 * saving >= edges:
-        return True
-    if not node_traffic or interval_cut > cyclic_cut:
-        return False
+    rank_gain = 4 * saving >= cyclic_cut and 16 * saving >= edges
+    if not node_traffic:
+        return rank_gain
     cyclic_traffic, interval_traffic = node_traffic
-    # Each cross-node edge contributes once at its source and destination.
-    cyclic_node_cut = sum(cyclic_traffic.values()) // 2
-    node_saving = cyclic_node_cut - sum(interval_traffic.values()) // 2
+    cyclic_peaks = tuple(max(direction.values(), default=0) for direction in cyclic_traffic)
+    interval_peaks = tuple(max(direction.values(), default=0) for direction in interval_traffic)
+    if any(alternate > baseline for alternate, baseline in zip(interval_peaks, cyclic_peaks)):
+        return False
+    if rank_gain:
+        return True
+    cyclic_node_cut = sum(cyclic_traffic[0].values())
+    node_saving = cyclic_node_cut - sum(interval_traffic[0].values())
+    # Extra rank crossings must fit within the inter-node traffic avoided.
     return (4 * node_saving >= cyclic_node_cut and 16 * node_saving >= edges
-            and max(interval_traffic.values(), default=0) < max(cyclic_traffic.values(), default=0))
+            and interval_cut - cyclic_cut <= node_saving
+            and max(interval_peaks) < max(cyclic_peaks))
 
 
 @dataclass(frozen=True)
