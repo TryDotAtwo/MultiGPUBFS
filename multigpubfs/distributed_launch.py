@@ -527,9 +527,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 unverified_pin = (capacity_fallback and weights is not None
                                   and pin_shape.get('owner_weights_pinned') is not True)
                 admission = None if completion_fallback or unverified_pin else batch_profile_geometry(selected_plan)
-                geometry = {'shards': selected_plan['plan']['shards'],
-                            'batch': selected_plan['plan']['batch'],
-                            'admission': admission}
+                shards = selected_plan['plan']['shards']
+                batch = selected_plan['plan']['batch']
+                # A batch override makes every rank use the same value. Replay
+                # heterogeneous auto sizing with the per-rank receipt instead.
+                if not _execution_geometry_matches(selected_plan, (shards, batch), world):
+                    batch = None
+                geometry = {'shards': shards, 'batch': batch, 'admission': admission}
                 if 'segment_rows' in selected_plan:
                     geometry['segment_rows'] = selected_plan['segment_rows']
                 if unverified_pin:
@@ -564,8 +568,9 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         plan = _execution_graph_plan(native, env, definition, directory, inventory, geometry['shards'], geometry['batch'])
     if plan is not None and geometry.get('owner_weights') is not None:
         plan = _pin_segmented_owner_weights(plan, geometry['owner_weights'])
-    if plan is None or (geometry['admission'] is not None and
-                        batch_profile_geometry(plan) != geometry['admission']):
+    if (plan is None or not _execution_geometry_matches(
+            plan, (geometry['shards'], geometry['batch']), len(inventory))
+            or (geometry['admission'] is not None and batch_profile_geometry(plan) != geometry['admission'])):
         return None
     if segment_rows is not None:
         plan = dict(plan, segment_rows=segment_rows)
