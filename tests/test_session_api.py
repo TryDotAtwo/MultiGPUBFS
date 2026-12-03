@@ -387,8 +387,8 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     assert selection["production_geometry_confirmed"] and selection["production_prefix_confirmed"]
 
 
-@pytest.mark.parametrize("separate_history_disk", [False, True])
-def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, monkeypatch, separate_history_disk):
+@pytest.mark.parametrize("changed_scope", ["output-quota", "separate-quota", "startup-budget"])
+def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monkeypatch, changed_scope):
     from contextlib import nullcontext
     from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, host_memory, profile_selection
     from multigpubfs.memory_admission import COLD_HISTORY_ARM, TraversalMemory
@@ -401,7 +401,11 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
         "segmented_exact_cold_history_v1": True, "segmented_exact_exchange_v1": True,
         "segmented_strategies_v1": {"batch": True},
     }
-    free_disk = iter(((2 << 30) + (1 << 20), 2 << 30, (2 << 30) - (1 << 20)))
+    budget_changes = changed_scope == "startup-budget"
+    separate_history_disk = changed_scope == "separate-quota"
+    disk_static = 2 << 30
+    free_disk = iter((disk_static,) * 3 if budget_changes else
+                     (disk_static + (1 << 20), disk_static, disk_static - (1 << 20)))
     quotas, pilots, releases = [], [], []
     scratch_root = tmp_path / "scratch"
     scratch_root.mkdir()
@@ -429,9 +433,11 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
 
     def choose(_graph, candidates, *_args, **_kwargs):
         assert COLD_HISTORY_ARM in candidates
+        prefix = budget_changes and not pilots
         pilots.append(quotas[-1])
-        return selected, {"selected": selected, "status": "MEASURED", "scope": "FULL_BFS",
-                          "matched_layer_sizes": sizes, "attempts": []}
+        return selected, {"selected": selected, "status": "MEASURED",
+                          "scope": "MATCHED_PREFIX" if prefix else "FULL_BFS",
+                          "matched_layer_sizes": sizes[:2] if prefix else sizes, "attempts": []}
 
     def run_graph(actual, output, *, _native_env, **options):
         nonlocal resident
@@ -480,14 +486,22 @@ def test_session_keeps_warm_arenas_until_the_live_ssd_quota_changes(tmp_path, mo
         history_directory = session._pool.root if separate_history_disk else result_root
         if separate_history_disk:
             assert history_directory.parent == scratch_root
-        results = [session.bfs(graph, output=result_root / f"run-{index}") for index in range(3)]
+        limits = (60, 60, None) if budget_changes else (None,) * 3
+        results = [session.bfs(graph, output=result_root / f"run-{index}", max_seconds=limit)
+                   for index, limit in enumerate(limits)]
 
-    assert quotas[:2] == [1 << 30, 1 << 30] and quotas[2] < quotas[1]
+    assert quotas[:2] == [1 << 30, 1 << 30]
+    if budget_changes:
+        assert quotas[2] == quotas[1]
+    else:
+        assert quotas[2] < quotas[1]
     assert pilots == [quotas[0], quotas[2]]
     assert releases == [False, True]
     selections = [result.report["execution_selection"] for result in results]
     assert all(item["production_prefix_confirmed"] for item in selections)
     assert [item.get("reused", False) for item in selections] == [False, True, False]
+    if budget_changes:
+        assert [item["scope"] for item in selections] == ["MATCHED_PREFIX", "MATCHED_PREFIX", "FULL_BFS"]
 
 
 def test_optional_atlas_publication_preserves_local_result(tmp_path, monkeypatch):

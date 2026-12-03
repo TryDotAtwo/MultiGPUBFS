@@ -696,9 +696,10 @@ class BfsSession:
             from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
 
             tuning = {"capacity_slowdown_limit": 4.0}
-            if self._tune == "auto":
+            startup_budget = automatic_selection_seconds(max_seconds) if self._tune == "auto" else None
+            if startup_budget is not None:
                 tuning.update(pilot_limit=3, pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
-                deadline = time.monotonic() + automatic_selection_seconds(max_seconds)
+                deadline = time.monotonic() + startup_budget
                 tuning["startup_deadline"] = deadline
 
             execution_selection = None
@@ -1136,7 +1137,8 @@ class BfsSession:
                                  arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True))
                                 for key, arm in configurations.items() if key in candidates
                             )
-                            identity = (graph.digest(), preset, save_all_states, tuple(candidates),
+                            # The deadline controls how many arms and layers a pilot can cover.
+                            identity = (graph.digest(), preset, save_all_states, startup_budget, tuple(candidates),
                                         recipes, orbit_recipes, archive_filesystem,
                                         self._pool.worker_identity(native, devices, env), _configuration_digest(env),
                                         json.dumps(compact_geometry, sort_keys=True))
