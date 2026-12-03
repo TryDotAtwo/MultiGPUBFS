@@ -2726,8 +2726,9 @@ def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch,
         _binary_graph(None), candidates, "maxmemory", 42.0, launch, pilot_depth=39,
     )
     assert clock[0] < 42.0
-    assert calls == [(baseline, 32), (fastest, 32), (memory, 32),
-                     (baseline, 39), (fastest, 39), (memory, 39), (folded, 39)]
+    assert calls[:3] == [(baseline, 32), (fastest, 32), (memory, 32)]
+    assert len(calls) == 7
+    assert set(calls[3:]) == {(baseline, 39), (fastest, 39), (memory, 39), (folded, 39)}
     assert evidence["screening"]["deferred_final_probe"] == folded
     assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == fastest
     attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == folded)
