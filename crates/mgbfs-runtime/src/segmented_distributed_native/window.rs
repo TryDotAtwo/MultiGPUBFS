@@ -188,7 +188,7 @@ impl SegmentedDistributedBfs {
         &mut self,
         span: PacketOwnerShard,
         source: u32,
-        checkpoint: impl FnMut() -> Result<()>,
+        checkpoint: impl FnMut(bool) -> Result<bool>,
     ) -> Result<()> {
         let shard = span.shard;
         let (view, directory, max_series) = self.window_catalog(shard)?;
