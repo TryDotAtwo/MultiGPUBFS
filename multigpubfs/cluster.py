@@ -1207,6 +1207,23 @@ class Cluster:
         devices = tuple(f"rank:{rank}" for rank in range(self.placement.world))
         return solve(graph, output=output, devices=devices, _native_receipt=receipt, _started=started, **options)
 
+    def _window_rank_directory(self, lineage, witness):
+        if lineage is not None:
+            if self.placement.rank == 0:
+                return tempfile.TemporaryDirectory(prefix="window-ranks-", dir=lineage)
+            if witness is not None:
+                path, token = witness
+                expected = token.encode("ascii")
+                try:
+                    with Path(path).open("rb") as stream:
+                        shared = stream.read(len(expected) + 1) == expected
+                    if shared:
+                        # Each rank owns its directory even on a shared mount.
+                        return tempfile.TemporaryDirectory(prefix="window-ranks-", dir=lineage)
+                except OSError:
+                    pass
+        return tempfile.TemporaryDirectory(prefix="window-ranks-", dir=self.scratch)
+
     def _run_external_window(self, job, graph, output):
         from math import ceil
         from time import perf_counter
@@ -1236,10 +1253,8 @@ class Cluster:
         deadline = _deadline(options.get("max_seconds"), started)
         prefix = f"job/{self.sequence}/window/"
 
-        lineage_parent = self.scratch
-        if rank == 0 and options.get("lineage_dir") is not None:
-            lineage_parent = Path(options["lineage_dir"])
-        with tempfile.TemporaryDirectory(prefix="window-ranks-", dir=lineage_parent) as directory:
+        with self._window_rank_directory(options.get("lineage_dir"),
+                                         job.get("window_lineage_witness")) as directory:
             root = Path(directory)
 
             def launch(folder, config, seconds):
@@ -1463,6 +1478,15 @@ class Cluster:
             job["segmented_nearest"] = True
         if segmented_window:
             job["segmented_window"] = True
+        if use_window and lineage is not None:
+            # A common path can refer to different disks on different nodes.
+            # Keep the witness readable until the workers have retired the job.
+            with tempfile.TemporaryDirectory(prefix=".window-placement-", dir=lineage) as directory:
+                witness = Path(directory) / "token"
+                token = secrets.token_hex(16)
+                witness.write_bytes(token.encode("ascii"))
+                job["window_lineage_witness"] = os.fspath(witness), token
+                return self._dispatch(job, output)
         return self._dispatch(job, output)
 
     def _check_generation(self):

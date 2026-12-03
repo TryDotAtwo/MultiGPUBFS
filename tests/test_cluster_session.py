@@ -1590,11 +1590,14 @@ def test_owner_csr_output(tmp_path, monkeypatch, direction):
     monkeypatch.setattr(launch, "_require_memory_backend",
                         lambda *args: {f"graph_path_window_{direction}_v1": True})
 
+    window_outputs = {}
+
     def fake_launch(graph, output, *, device, _path_window, **options):
         if _path_window is None:
             return dict(status="COMPLETE", stop_reason=None, d_min=1,
                         target_index=0, generator_ids=[0])
         assert _path_window["max_length"] == 3
+        window_outputs[device] = output
         root = output / f"rank-{device}"
         root.mkdir(parents=True)
 
@@ -1655,6 +1658,9 @@ def test_owner_csr_output(tmp_path, monkeypatch, direction):
 
                 output = tmp_path / "full"
                 full = peers[0].solve(session, graph, output, dict(options, lineage_dir=output))
+                assert {path.parent.parent for path in window_outputs.values()} == {output.resolve()}
+                assert len({path.parent for path in window_outputs.values()}) == 2
+                assert all(not path.parent.exists() for path in window_outputs.values())
                 assert full.report["completed_through_length"] == 3
                 assert full.report["lineage_read_mode"] == "rank_owned"
                 assert full.report["lineage_remote_read_bytes"] > 0
@@ -1663,7 +1669,20 @@ def test_owner_csr_output(tmp_path, monkeypatch, direction):
                 assert {(p["target_index"], tuple(p["generator_ids"])) for p in full.iter_paths()} == expected
 
                 output = tmp_path / "partial"
-                partial = peers[0].solve(session, graph, output, dict(options, max_paths=4, lineage_dir=output / "csr"))
+                open_path = Path.open
+
+                def without_shared_witness(path, mode="r", *args, **kwargs):
+                    if mode == "rb" and path.name == "token" and path.parent.name.startswith(".window-placement-"):
+                        raise FileNotFoundError(path)
+                    return open_path(path, mode, *args, **kwargs)
+
+                with monkeypatch.context() as unshared:
+                    unshared.setattr(Path, "open", without_shared_witness)
+                    partial = peers[0].solve(session, graph, output,
+                                             dict(options, max_paths=4, lineage_dir=output / "csr"))
+                assert window_outputs[0].parent.parent == (output / "csr").resolve()
+                assert window_outputs[1].parent.parent == peers[1].scratch
+                assert all(not path.parent.exists() for path in window_outputs.values())
                 assert partial.report["stop_reason"] == "PATH_LIMIT"
                 assert partial.report["completed_through_length"] == 2
                 found = {(p["target_index"], tuple(p["generator_ids"])) for p in partial.iter_paths()}
