@@ -962,6 +962,16 @@ class BfsSession:
                                     probe_inventory, phase_limit,
                                 )
 
+                            def apply_compact_geometry(memory):
+                                shared = compact_geometry
+                                options = dict(
+                                    memory.launch_options, shards=shared['shards'], _batch=shared['batch'],
+                                    _segmented_owner_weights=shared['owner_weights'],
+                                )
+                                if shared.get('segment_rows') is not None:
+                                    options['segment_rows'] = shared['segment_rows']
+                                return replace(memory, launch_options=options)
+
                             def probe(key, target, depth, end):
                                 sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
                                 with sampler as measured:
@@ -974,11 +984,7 @@ class BfsSession:
                                         arm = configurations[key]
                                         memory = arm.memory
                                         if compact_geometry is not None and key in compact_geometry['arms']:
-                                            memory = replace(memory, launch_options=dict(
-                                                memory.launch_options, shards=compact_geometry['shards'],
-                                                _batch=compact_geometry['batch'],
-                                                _segmented_owner_weights=compact_geometry['owner_weights'],
-                                            ))
+                                            memory = apply_compact_geometry(memory)
                                         actual = launch(memory, capabilities, target=target, phase_end=end,
                                                         probe_depth=depth, probe_inventory=probe_inventory,
                                                         preset_override=arm.preset)
@@ -1101,9 +1107,7 @@ class BfsSession:
                         if (compact_geometry is not None and selected in compact_geometry['arms']
                                 and selected == execution_selection['selected']
                                 and execution_selection.get('selected_compact_hash_pin_shape') is not None):
-                            memory = replace(memory, launch_options=dict(
-                                memory.launch_options, _segmented_owner_weights=compact_geometry['owner_weights'],
-                            ))
+                            memory = apply_compact_geometry(memory)
                         execution_selection["launch_segment_strategy"] = memory.strategy
                         fallback = default
                     elif excluded:

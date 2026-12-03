@@ -868,7 +868,7 @@ def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_
     shared = distributed_launch.compact_hash_group_geometry(
         _binary_graph(), "native", environments, [{}, {}], monotonic() + 5, scratch=tmp_path,
     )
-    assert shared == dict(arms=arms, shards=2, batch=64, owner_weights=[400, 500])
+    assert shared == dict(arms=arms, shards=2, batch=64, owner_weights=[400, 500], segment_rows=200)
     assert calls == ([(control, 1, None)] + [(arm, 2, None) for arm in arms]
                      + [(arm, 2, 64) for arm in arms if arm != COMPACT_CAROUSEL_ARM])
     recorded = {"rank_plans": [{"capacity": 900}, {"capacity": 600}]}
