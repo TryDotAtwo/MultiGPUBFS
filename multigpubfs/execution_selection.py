@@ -43,6 +43,8 @@ AUTO_SELECTION_SECONDS = 110
 _PILOT_DEPTH = 64
 _FINAL_PILOT_COUNT = 3
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
+_HASH_GENERATION_ARM = "hash_generation_adaptive"
+_HASH_GENERATION_CONTROL = "hash_generation_control"
 DORMANT_MIXED_PULL_STATUS = "DORMANT_POLICY_UNVERIFIED"
 _DENSE_PULL_CONTROLS = {
     "ranked_dense_xor_pull": ("ranked_dense_xor_push", "xor"),
@@ -63,7 +65,7 @@ _MATCHED_CONTROLS = (
     ("ranked_dense_grouped", "ranked_dense"),
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {
-    DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM,
+    DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_DEDUP_EXCHANGES,
@@ -531,40 +533,25 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             evidence["rank_prefilter_comparison"] = comparison
         if prefilter is not base and (not exercised or not matched or prefilter[timing] >= control[timing]):
             comparable.remove(prefilter)
-    delegation = next((row for row in comparable if row["candidate"] == "hash_generation_adaptive"), None)
+    delegation = next((row for row in comparable if row["candidate"] == _HASH_GENERATION_ARM), None)
     if delegation is not None:
-        last_source_end = delegation["last_depth"] + int(delegation["scope"] == "FULL_BFS")
-        first, last = evidence.get("heavy_window_checkpoints", (0, last_source_end))
-        depth = delegation.get("generation_first_delegated_depth")
-        control = next((row for row in comparable if row["candidate"] == "hash_generation_control"), None)
-        matched = _matched_compact_hash_geometry(delegation, control)
-        exercised = depth is not None and first <= depth < last
-        if not exercised:
-            evidence["hash_generation_comparison"] = "DELEGATION_NOT_VERIFIED_IN_WINDOW"
-        elif control is None:
-            evidence["hash_generation_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
-        elif not matched:
-            evidence["hash_generation_comparison"] = "CONTROL_GEOMETRY_UNVERIFIED"
+        control = next((row for row in comparable if row["candidate"] == _HASH_GENERATION_CONTROL), None)
+        if control is None:
+            comparison = "MATCHED_CONTROL_UNAVAILABLE"
+        elif not _matched_compact_hash_geometry(delegation, control):
+            comparison = "CONTROL_GEOMETRY_UNVERIFIED"
+        elif delegation[timing] >= control[timing]:
+            comparison = "MATCHED_CONTROL_FASTER_OR_EQUAL"
         else:
-            evidence["hash_generation_comparison"] = {
-                "first_delegated_depth": depth,
-                "timing_basis": timing,
-                "adaptive_seconds": delegation[timing],
-                "control_seconds": control[timing],
-            }
-        if (preset == "balanced" and delegation is not base
-                and (not exercised or not matched or delegation[timing] >= control[timing])):
+            comparison = _compare_generation_work(delegation, control, timing, stamps, evidence)
+        evidence["hash_generation_comparison"] = comparison
+        if isinstance(comparison, str):
             comparable.remove(delegation)
     for dense_delegation in tuple(row for row in comparable if row["candidate"] in DENSE_GENERATION_ARMS):
         candidate = dense_delegation["candidate"]
         control_name = _dense_generation_control(candidate, evidence["candidates"])
         control = next((row for row in comparable if row["candidate"] == control_name), None)
-        end = dense_delegation["last_depth"] + int(dense_delegation["scope"] == "FULL_BFS")
-        first, last = evidence.get("heavy_window_checkpoints", (0, end))
-        transfers = _dense_generation_window(dense_delegation.get("dense_generation_transfers"), first, last)
-        if not transfers:
-            comparison = "DELEGATION_NOT_VERIFIED_IN_WINDOW"
-        elif (not _matched_rank_geometry(dense_delegation, control)
+        if (not _matched_rank_geometry(dense_delegation, control)
               or dense_delegation.get("admitted_batches") is None
               or dense_delegation["admitted_batches"] != control.get("admitted_batches")
               or dense_delegation.get("dense_generation_shape") is None
@@ -573,12 +560,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         elif dense_delegation[timing] >= control[timing]:
             comparison = "MATCHED_CONTROL_FASTER_OR_EQUAL"
         else:
-            comparison = {
-                "control": control_name, "expansion_checkpoints": [first, last],
-                "transfers": len(transfers), "parents": sum(row[3] for row in transfers),
-                "timing_basis": timing, "adaptive_seconds": dense_delegation[timing],
-                "control_seconds": control[timing],
-            }
+            comparison = _compare_generation_work(dense_delegation, control, timing, stamps, evidence)
         evidence[_dense_generation_comparison_key(candidate)] = comparison
         if isinstance(comparison, str):
             comparable.remove(dense_delegation)
@@ -1196,13 +1178,20 @@ def _dense_mixed_tail_policy(ranks):
     return policy
 
 
-def _dense_generation_transfers(report, sizes, complete):
+def _generation_transfers(report, sizes, complete, *, dense):
     """Verify peer witnesses and account only expansions of committed layers."""
     end = len(sizes) - int(not complete)
-    ranks = report["segment_memory_by_rank"]
-    limit = ranks[0].get("generation_transfer_depth_limit")
-    if type(limit) is not int or limit <= 0:
+    ranks = report.get("segment_memory_by_rank") or ()
+    if (not isinstance(ranks, list) or not ranks or report.get("world") != len(ranks)
+            or not all(isinstance(rank, dict) for rank in ranks)):
         return None
+    limit = ranks[0].get("generation_transfer_depth_limit")
+    row_bytes = ranks[0].get("generation_parent_row_bytes")
+    if type(limit) is not int or limit <= 0 or type(row_bytes) is not int or row_bytes <= 0:
+        return None
+    if dense and row_bytes != 8:
+        return None
+    parent_format = "dense-local-rank-u64" if dense else "state-soa"
     witnesses, depth_totals = {}, {}
     sent_total, received_total = 0, 0
     for physical, rank in enumerate(ranks):
@@ -1212,13 +1201,13 @@ def _dense_generation_transfers(report, sizes, complete):
         entries = rank.get("generation_committed_transfers")
         slots = rank.get("generation_staging_rows")
         if (rank.get("generation_transfer_depth_limit") != limit
-                or rank.get("generation_parent_format") != "dense-local-rank-u64"
-                or rank.get("generation_parent_row_bytes") != 8
+                or rank.get("generation_parent_format") != parent_format
+                or rank.get("generation_parent_row_bytes") != row_bytes
                 or type(sent) is not int or sent < 0 or type(received) is not int or received < 0
-                or rank.get("generation_parent_payload_bytes_sent") != 8 * sent
-                or rank.get("generation_parent_payload_bytes_received") != 8 * received
+                or rank.get("generation_parent_payload_bytes_sent") != row_bytes * sent
+                or rank.get("generation_parent_payload_bytes_received") != row_bytes * received
                 or type(slots) is not int or slots < 0
-                or rank.get("generation_staging_bytes") != (8 * (slots + 1) if slots else 0)
+                or rank.get("generation_staging_bytes") != (row_bytes * (slots + int(dense)) if slots else 0)
                 or not isinstance(entries, list)
                 or len(entries) > min(end, limit)
                 or ((type(first) is not int or not 0 <= first < end) if received else first is not None)):
@@ -1259,10 +1248,72 @@ def _dense_generation_transfers(report, sizes, complete):
     return {"limit": limit, "rows": [list(row) for row in sorted(witnesses)]}
 
 
-def _dense_generation_window(transfers, first, last):
+def _generation_window(transfers, first, last):
     if transfers is None or not 0 <= first < last <= transfers["limit"]:
         return None
     return [row for row in transfers["rows"] if first <= row[0] < last]
+
+
+def _compare_generation_work(adaptive, control, timing, stamps, evidence):
+    sizes = adaptive["layer_sizes"]
+    last_commit = len(sizes) - 1
+    first, last = evidence.get("heavy_window_checkpoints", (0, last_commit))
+    heavy = _heavy_prefix_window(sizes)
+    if heavy is not None:
+        first, last = max(first, heavy[0]), min(last, heavy[1])
+    transfers = _generation_window(adaptive.get("generation_transfers"), first, last)
+    if not transfers:
+        return "DELEGATION_NOT_VERIFIED_IN_REPRESENTATIVE_WORK"
+    active = {row[0] for row in transfers}
+    idle = [depth for depth in range(first, last) if depth not in active]
+    stamps = stamps or {}
+    compared = [stamps.get(row["candidate"]) for row in (adaptive, control)]
+    if any(values is None or len(values) <= last for values in compared):
+        return "DELEGATION_LAYER_TIME_UNAVAILABLE"
+    whole_timing = "commit_seconds" if timing == "heavy_commit_seconds" else timing
+    if adaptive[whole_timing] >= control[whole_timing]:
+        return "MATCHED_WHOLE_CONTROL_FASTER_OR_EQUAL"
+
+    def elapsed(values, depths):
+        return sum(values[depth + 1] - values[depth] for depth in depths)
+
+    active_times = [elapsed(values, sorted(active)) for values in compared]
+    idle_times = [elapsed(values, idle) for values in compared]
+    # Control for drift that also improves layers where neither run moves parents.
+    faster = active_times[0] < active_times[1]
+    if min(idle_times) > 0:
+        faster = faster and active_times[0] * idle_times[1] < active_times[1] * idle_times[0]
+    if not faster:
+        return "DELEGATION_LAYER_GAIN_UNVERIFIED"
+    return {
+        "control": control["candidate"], "expansion_checkpoints": [first, last],
+        "transferred_source_depths": sorted(active), "transfers": len(transfers),
+        "measured_transfers": transfers,
+        "parents": sum(row[3] for row in transfers), "expanded_parents": sum(sizes[first:last]),
+        "transfer_layer_seconds": active_times, "other_layer_seconds": idle_times,
+        "timing_basis": timing, "adaptive_seconds": adaptive[timing], "control_seconds": control[timing],
+        "whole_work_comparison": {"timing_basis": whole_timing, "adaptive_seconds": adaptive[whole_timing],
+                                  "control_seconds": control[whole_timing]},
+    }
+
+
+def _confirm_generation_work(comparison, report, sizes, complete, first, last, *, dense):
+    if not isinstance(comparison, dict):
+        return None
+    checkpoints = comparison.get("expansion_checkpoints")
+    measured = comparison.get("measured_transfers")
+    if not checkpoints or len(checkpoints) != 2 or not measured:
+        return None
+    start, end = checkpoints
+    if not first <= start < end <= last:
+        return None
+    transfers = _generation_window(_generation_transfers(report, sizes, complete, dense=dense), start, end)
+    if transfers is None:
+        return None
+    actual_rows = {tuple(row[:3]): row[3] for row in transfers}
+    if any(actual_rows.get(tuple(row[:3]), 0) < row[3] for row in measured):
+        return None
+    return transfers
 
 
 def _local_direct_rank_evidence(report, domain):
@@ -1485,9 +1536,10 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
-    if selection.get("selected") in DENSE_GENERATION_ARMS:
+    if selected in DENSE_GENERATION_ARMS or selected == _HASH_GENERATION_ARM:
         selection["production_adaptation_confirmed"] = False
         selection.pop("production_dense_generation_parents", None)
+        selection.pop("production_hash_generation_parents", None)
     pilot_contract = selection.get("pilot_result_contract")
     if pilot_contract is not None:
         selection["archive_performance_status"] = "UNVERIFIED"
@@ -1675,14 +1727,20 @@ def confirms_execution(selection, report):
         domain = shape[0]["domain"] if shape else None
         actual_shape = (_mixed_interval_shape(report, domain, selected) if selected == DENSE_INTERVAL_GENERATION_ARM
                         else _dense_generation_shape(report, domain))
-        transfers = None
-        if (isinstance(comparison, dict) and comparison.get("expansion_checkpoints") == [first, last]
-                and shape is not None and actual_shape == shape):
-            transfers = _dense_generation_window(_dense_generation_transfers(report, actual, complete), first, last)
+        transfers = (_confirm_generation_work(comparison, report, actual, complete, first, last, dense=True)
+                     if shape is not None and actual_shape == shape else None)
         selection["production_adaptation_confirmed"] = bool(transfers)
         if not transfers:
             return False
         selection["production_dense_generation_parents"] = sum(row[3] for row in transfers)
+    if selected == _HASH_GENERATION_ARM:
+        transfers = _confirm_generation_work(
+            selection.get("hash_generation_comparison"), report, actual, complete, first, last, dense=False,
+        )
+        selection["production_adaptation_confirmed"] = bool(transfers)
+        if not transfers:
+            return False
+        selection["production_hash_generation_parents"] = sum(row[3] for row in transfers)
     if selected in _RANK_PREFILTER_CONTROLS:
         prefilter = _rank_prefilter_evidence(report)
         confirmed = prefilter is not None and first <= prefilter[0] < last
@@ -1706,35 +1764,27 @@ def confirms_execution(selection, report):
             selection["production_adaptation_confirmed"] = in_window
             if not in_window:
                 return False
-    elif selected in {"ranked_dense_adaptive", "hash_generation_adaptive", DENSE_DIRECT_OWNER_ARM}:
+    elif selected in {"ranked_dense_adaptive", DENSE_DIRECT_OWNER_ARM}:
         ranks = report.get("segment_memory_by_rank") or ()
         depth = None
         matching_migrations = True
         if ranks and all(isinstance(rank, dict) for rank in ranks):
-            if selected in ("ranked_dense_adaptive", DENSE_DIRECT_OWNER_ARM):
-                depths = _dense_owner_migration_depths(ranks, len(actual) - 1)
-                if depths:
-                    depth = depths[0]
-                    selection["production_dense_owner_migration_depths"] = depths
-                    measured = selection.get("selected_dense_owner_migration_depths")
-                    if measured is not None:
-                        matching_migrations = ([item for item in depths if item < last]
-                                               == [item for item in measured if item < last])
-                    if selected == DENSE_DIRECT_OWNER_ARM:
-                        pairs = _dense_owner_swap_pairs(ranks, depths)
-                        measured_pairs = selection.get("selected_dense_direct_owner_pairs")
-                        matching_migrations = (matching_migrations and pairs is not None
-                                               and measured is not None and measured_pairs is not None
-                                               and [pair for layer, pair in zip(depths, pairs) if layer < last]
-                                               == [pair for layer, pair in zip(measured, measured_pairs) if layer < last])
-                        selection["production_dense_direct_owner_pairs"] = pairs
-            else:
-                delegated = [rank.get("generation_delegated_parents_received") for rank in ranks]
-                depths = [rank.get("generation_first_delegated_depth") for rank in ranks]
-                if all(type(count) is int and count >= 0 and
-                       (type(value) is int if count else value is None)
-                       for count, value in zip(delegated, depths)) and any(delegated):
-                    depth = min(value for value in depths if value is not None)
+            depths = _dense_owner_migration_depths(ranks, len(actual) - 1)
+            if depths:
+                depth = depths[0]
+                selection["production_dense_owner_migration_depths"] = depths
+                measured = selection.get("selected_dense_owner_migration_depths")
+                if measured is not None:
+                    matching_migrations = ([item for item in depths if item < last]
+                                           == [item for item in measured if item < last])
+                if selected == DENSE_DIRECT_OWNER_ARM:
+                    pairs = _dense_owner_swap_pairs(ranks, depths)
+                    measured_pairs = selection.get("selected_dense_direct_owner_pairs")
+                    matching_migrations = (matching_migrations and pairs is not None
+                                           and measured is not None and measured_pairs is not None
+                                           and [pair for layer, pair in zip(depths, pairs) if layer < last]
+                                           == [pair for layer, pair in zip(measured, measured_pairs) if layer < last])
+                    selection["production_dense_direct_owner_pairs"] = pairs
         in_window = depth is not None and first <= depth < last and matching_migrations
         selection["production_adaptation_confirmed"] = in_window
         if not in_window:
@@ -1813,6 +1863,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         ):
             control = _dense_generation_control(selected, candidates)
             selected = result["selected"] = control if control in candidates else base
+        if selected == _HASH_GENERATION_ARM and (
+            result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+            or not isinstance(result.get("hash_generation_comparison"), dict)
+        ):
+            selected = result["selected"] = _HASH_GENERATION_CONTROL if _HASH_GENERATION_CONTROL in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
         if selected == WIDE_SENDER_FILTER_ARM and (
@@ -2047,16 +2102,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 else:
                     shape = _dense_generation_shape(report, generation_domain)
                 if candidate == adaptive:
-                    transfers = _dense_generation_transfers(report, sizes, complete) if shape is not None else None
+                    transfers = _generation_transfers(report, sizes, complete, dense=True) if shape is not None else None
                     if transfers is None:
                         attempt["comparison_excluded"] = "DENSE_GENERATION_PLAN_NOT_VERIFIED"
                         continue
-                    attempt["dense_generation_transfers"] = transfers
+                    attempt["generation_transfers"] = transfers
                 elif shape is not None and any("generation_parent_format" in rank
                                                for rank in report["segment_memory_by_rank"]):
                     shape = None
                 if shape is not None:
                     attempt["dense_generation_shape"] = shape
+            if candidate == _HASH_GENERATION_ARM:
+                transfers = _generation_transfers(report, sizes, complete, dense=False)
+                if transfers is None:
+                    attempt["comparison_excluded"] = "HASH_GENERATION_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["generation_transfers"] = transfers
             if candidate == "ranked_dense" and adjacent_domain is not None:
                 attempt["cyclic_adjacent_without_prefilter"] = _observed_cyclic_adjacent_rank(
                     report, adjacent_domain, "off",
@@ -2644,6 +2705,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     }
     rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
                              if isinstance(final.get(_dense_generation_comparison_key(arm)), str))
+    if isinstance(final.get("hash_generation_comparison"), str):
+        rejected_in_final.add(_HASH_GENERATION_ARM)
     rejected_in_final.update(arm for arm in DENSE_COLOR_CONTROLS
                              if isinstance(final.get(_dense_color_comparison_key(arm)), str))
     if isinstance(final.get("dense_direct_owner_comparison"), str):
@@ -2656,9 +2719,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         candidate = attempt["candidate"]
         if "compact_hash_pin_shape" not in attempt:
             continue
-        if (candidate == WIDE_SENDER_FILTER_ARM and final.get("wide_sender_filter_comparison") == "MATCHED_CONTROL_UNAVAILABLE"
-                or candidate == "hash_generation_adaptive"
-                and final.get("hash_generation_comparison") == "CONTROL_GEOMETRY_UNVERIFIED"):
+        if (candidate == WIDE_SENDER_FILTER_ARM
+                and final.get("wide_sender_filter_comparison") == "MATCHED_CONTROL_UNAVAILABLE"):
             rejected_in_final.add(candidate)
     retain_screening = (final_inconclusive or (screening_proved_full and not final_proved_full)
                         or (screening["status"] == "CAPACITY_FALLBACK_UNVERIFIED" and not final_proved_full))

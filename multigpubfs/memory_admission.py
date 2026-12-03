@@ -1037,10 +1037,13 @@ def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save
             or capabilities.get("segmented_generation_transfer_v1") is not True
             or "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" in env):
         return {}
+    transfers = {"hash_generation_control": "0"}
+    if capabilities.get("segmented_hash_generation_receipt_v1") is True:
+        transfers["hash_generation_adaptive"] = "auto"
     return {
         name: replace(memory, launch_options=dict(memory.launch_options, transport="compact"),
                       workers=replace(memory.workers, generation_transfer=transfer))
-        for name, transfer in (("hash_generation_adaptive", "auto"), ("hash_generation_control", "0"))
+        for name, transfer in transfers.items()
     }
 
 

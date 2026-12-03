@@ -1,3 +1,4 @@
+from itertools import accumulate
 from time import monotonic
 
 import pytest
@@ -573,6 +574,23 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
         if candidate == DENSE_MIXED_INTERVAL_CONTROL:
             seconds = 3.0
         report = _prefix_report(depth, seconds, [3 << 30] * world)
+        transfer_depth = 4 if proof in ("startup-only", "startup-only-full") else depth - 1
+        if proof == "startup-only-full":
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        durations = [1 / 16] * (depth - 1) + [1.0]
+        if candidate == DENSE_MIXED_INTERVAL_CONTROL:
+            durations = [duration * 2 for duration in durations]
+        if adaptive:
+            if proof == "uniform-gain":
+                durations = [duration / 2 for duration in durations]
+            elif proof == "gain-elsewhere":
+                durations[-2] /= 2
+            elif proof != "equal":
+                durations[transfer_depth] /= 4
+                if proof == "heavy-gain-full-loss":
+                    durations[0] += 2.0
+        if proof != "missing-layer-times":
+            report["layer_committed_seconds"] = list(accumulate(durations, initial=0))
         ranks = []
         for physical in range(world):
             slot = 16 if physical < 2 else 0
@@ -598,8 +616,10 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
                     rank["bitmap_owner_layout"] = "mixed-rank-interval"
             if adaptive:
                 activated = proof != "idle" and physical < 2
-                sent = 8 if activated and physical == 0 else 0
-                received = 8 if activated and physical == 1 else 0
+                rows = 1 if proof == "fewer-transferred" else 8
+                source, helper = (1, 0) if proof == "reverse-pair" else (0, 1)
+                sent = rows if activated and physical == source else 0
+                received = rows if activated and physical == helper else 0
                 rank.update(
                     generation_parent_format="dense-local-rank-u64", generation_parent_row_bytes=8,
                     generation_staging_rows=slot, generation_staging_bytes=8 * (slot + 1) if slot else 0,
@@ -608,12 +628,12 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
                     generation_parent_payload_bytes_sent=sent * (7 if proof == "wrong-bytes" else 8),
                     generation_parent_payload_bytes_received=received * 8,
                     generation_committed_transfers=(
-                        [[depth - 1, dict(source=0, helper=1, rows=8)]]
+                        [[transfer_depth, dict(source=source, helper=helper, rows=rows)]]
                         if activated and not (proof == "missing-peer" and received) else []
                     ),
                 )
                 if received:
-                    rank["generation_first_delegated_depth"] = depth - 1
+                    rank["generation_first_delegated_depth"] = transfer_depth
                 if proof == "different-control":
                     packet["producer_rows"] //= 2
             ranks.append(rank)
@@ -621,25 +641,41 @@ def test_dense_generation_requires_matched_direct_work_and_committed_parent_byte
 
     def choose():
         return choose_execution(
-            _binary_graph(), candidates, preset, monotonic() + 3, launch, pilot_depth=16,
+            _binary_graph(bits=16 if proof == "startup-only-full" else 30),
+            candidates, preset, monotonic() + 3, launch, pilot_depth=16,
             dense_domains=dict.fromkeys(candidates, domain),
         )
 
     selected, evidence = choose()
     assert selected == adaptive_key
     assert evidence[comparison]["parents"] == 8
+    assert evidence[comparison]["transferred_source_depths"] == [15]
+    assert evidence[comparison]["transfer_layer_seconds"] == [0.25, 1.0]
     assert evidence[comparison]["control"] == control
     assert confirms_execution(evidence, launch(selected, None, 16, None))
     assert evidence["production_dense_generation_parents"] == 8
-    invalid = ("idle", "wrong-bytes", "missing-peer", "different-control")
+    invalid = ("idle", "startup-only", "wrong-bytes", "missing-peer", "different-control")
     if interval:
         invalid += ("wrong-layout", "wrong-decoder")
     for proof in invalid:
         assert choose()[0] == control
         assert not confirms_execution(evidence, launch(selected, None, 16, None))
         assert "production_dense_generation_parents" not in evidence
-    proof = "equal"
-    assert choose()[0] == control
+    cases = {
+        "equal": "MATCHED_CONTROL_FASTER_OR_EQUAL",
+        "startup-only-full": "DELEGATION_NOT_VERIFIED_IN_REPRESENTATIVE_WORK",
+        "missing-layer-times": "DELEGATION_LAYER_TIME_UNAVAILABLE",
+        "uniform-gain": "DELEGATION_LAYER_GAIN_UNVERIFIED",
+        "gain-elsewhere": "DELEGATION_LAYER_GAIN_UNVERIFIED",
+    }
+    if preset == "balanced":
+        cases["heavy-gain-full-loss"] = "MATCHED_WHOLE_CONTROL_FASTER_OR_EQUAL"
+    for proof, reason in cases.items():
+        winner, receipt = choose()
+        assert winner == control
+        assert receipt[comparison] == reason
+    for proof in ("fewer-transferred", "reverse-pair"):
+        assert not confirms_execution(evidence, launch(selected, None, 16, None))
 
 
 def test_mixed_interval_requires_a_matching_cyclic_control_and_installed_layout():
@@ -877,20 +913,14 @@ def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_
     assert pinned["rank_plans"] == recorded["rank_plans"]
 
 
-@pytest.mark.parametrize("candidate", ["ranked_dense_adaptive", "hash_generation_adaptive", "ranked_dense_xor_pull"])
+@pytest.mark.parametrize("candidate", ["ranked_dense_adaptive", "ranked_dense_xor_pull"])
 @pytest.mark.parametrize("depth", [None, 1, 2, 3, 4])
 def test_production_adaptation_must_occur_in_measured_window(candidate, depth):
     production = _prefix_report(6, 1.0)
     if candidate == "ranked_dense_adaptive":
         ranks = [{"dense_owner_migrated_at": depth}] * 2
-    elif candidate == "ranked_dense_xor_pull":
-        ranks = [{"dense_pull_layers": 1, "dense_first_pull_depth": depth}] * 2
     else:
-        ranks = [
-            {"generation_delegated_parents_received": int(depth is not None),
-             "generation_first_delegated_depth": depth},
-            {"generation_delegated_parents_received": 0},
-        ]
+        ranks = [{"dense_pull_layers": 1, "dense_first_pull_depth": depth}] * 2
     production["segment_memory_by_rank"] = ranks
     selection = {"selected": candidate, "status": "MEASURED", "scope": "MATCHED_PREFIX",
                  "matched_layer_sizes": _layers(4), "heavy_window_checkpoints": [2, 4]}
@@ -898,6 +928,58 @@ def test_production_adaptation_must_occur_in_measured_window(candidate, depth):
     confirmed = depth in (2, 3)
     assert confirms_execution(selection, production) is confirmed
     assert selection["production_adaptation_confirmed"] is confirmed
+
+
+def test_hash_generation_uses_bilateral_evidence_and_affected_layer_timing():
+    control, adaptive = "hash_generation_control", "hash_generation_adaptive"
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=32768, state_bytes=8)
+    row_bytes, moved = 16, 512
+    proof = "measured"
+
+    def launch(candidate, _output, depth, _deadline):
+        active = candidate == adaptive
+        report = _prefix_report(depth, 1.0 if active else 2.0)
+        durations = [1 / 16] * (depth - 1) + [0.25 if active else 1.0]
+        report["layer_committed_seconds"] = list(accumulate(durations, initial=0))
+        ranks = [dict(admitted_batch=512, exact_exchange=True,
+                      packet_transport={"protocol": "nccl_compact_credit_v2"}) for _ in range(2)]
+        source_depth = 10 if proof == "startup-only" else depth - 1
+        if active:
+            for rank, row in enumerate(ranks):
+                sent, received = (moved, 0) if rank == 0 else (0, moved)
+                row.update(
+                    generation_transfer_depth_limit=65, generation_parent_format="state-soa",
+                    generation_parent_row_bytes=row_bytes, generation_staging_rows=512,
+                    generation_staging_bytes=512 * row_bytes, generation_delegated_parents_sent=sent,
+                    generation_delegated_parents_received=received,
+                    generation_parent_payload_bytes_sent=sent * row_bytes,
+                    generation_parent_payload_bytes_received=received * row_bytes,
+                    generation_first_delegated_depth=source_depth if received else None,
+                    generation_committed_transfers=[[source_depth, dict(source=0, helper=1, rows=moved)]],
+                )
+            if proof == "unilateral":
+                ranks[1]["generation_committed_transfers"].clear()
+        return dict(report, world=2, rank_plans=[plan] * 2, segment_memory_by_rank=ranks)
+
+    def choose():
+        return choose_execution(
+            _binary_graph(), (control, adaptive), "balanced", monotonic() + 3, launch, pilot_depth=16,
+        )
+
+    winner, receipt = choose()
+    assert winner == adaptive
+    assert receipt["hash_generation_comparison"]["transferred_source_depths"] == [15]
+    assert confirms_execution(receipt, launch(adaptive, None, 16, None))
+    assert receipt["production_hash_generation_parents"] == moved
+    proof = "startup-only"
+    selected, evidence = choose()
+    assert selected == control
+    assert evidence["hash_generation_comparison"] == "DELEGATION_NOT_VERIFIED_IN_REPRESENTATIVE_WORK"
+    assert not confirms_execution(receipt, launch(adaptive, None, 16, None))
+    proof = "unilateral"
+    selected, evidence = choose()
+    assert selected == control
+    assert evidence["attempts"][1]["comparison_excluded"] == "HASH_GENERATION_PLAN_NOT_VERIFIED"
 
 
 @pytest.mark.parametrize(("other", "measured", "confirmed"), [

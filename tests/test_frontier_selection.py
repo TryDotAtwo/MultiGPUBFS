@@ -71,6 +71,13 @@ def test_shared_portfolio_can_change_only_the_segmented_exchange(preset, expecte
         )
         assert key not in plans
         assert plans["hash_generation_control"].memory.launch_options == arm.memory.launch_options
+        assert "hash_generation_adaptive" not in plans
+        plans = compile_traversal_arms(
+            graph, preset, baseline, lambda _: baseline,
+            dict(caps, segmented_generation_transfer_v1=True, segmented_hash_generation_receipt_v1=True), {},
+            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        )
+        assert plans["hash_generation_adaptive"].memory.workers.generation_transfer == "auto"
 
 
 @pytest.mark.parametrize("preset,transport", [("balanced", "compact"), ("maxmemory", "exact")])
