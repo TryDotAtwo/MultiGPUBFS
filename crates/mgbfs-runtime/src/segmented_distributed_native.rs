@@ -2004,6 +2004,9 @@ pub struct SegmentedDistributedBfs {
     host_owner_map: Vec<u32>,
     dense_owner_migrations: dense::OwnerMigrations,
     dense_pull_layers: u64,
+    dense_pull_workspace: Option<dense::DensePullWorkspace>,
+    reuse_dense_pull_workspace: bool,
+    dense_pull_workspace_reused_layers: u64,
     dense_first_pull_depth: Option<u64>,
     dense_pull_unseen_by_rank: Option<Vec<u64>>,
     dense_tail_pull_layers: u64,
@@ -4511,6 +4514,9 @@ impl SegmentedDistributedBfs {
             host_owner_map: owner_map,
             dense_owner_migrations: dense::OwnerMigrations::new(),
             dense_pull_layers: 0,
+            dense_pull_workspace: None,
+            reuse_dense_pull_workspace: !save_all_states,
+            dense_pull_workspace_reused_layers: 0,
             dense_first_pull_depth: None,
             dense_pull_unseen_by_rank,
             dense_tail_pull_layers: 0,
@@ -4990,6 +4996,8 @@ impl SegmentedDistributedBfs {
         }
         if self.dense_pull_layers != 0 {
             out["dense_pull_layers"] = self.dense_pull_layers.into();
+            out["dense_pull_workspace_reused_layers"] =
+                self.dense_pull_workspace_reused_layers.into();
             if let Some(depth) = self.dense_first_pull_depth {
                 out["dense_first_pull_depth"] = depth.into();
             }
@@ -7369,13 +7377,13 @@ impl SegmentedDistributedBfs {
                 }
             };
         }
-        // Only a hybrid packet plan can consume the current bitmap directly.
-        // Keep the regular push path in maintenance, before its legacy vote.
-        let defer_dense_index = self.packet.is_some()
-            && self
-                .bitmap
-                .as_ref()
-                .is_some_and(|bitmap| bitmap.dense_pull.is_some());
+        // Both directions use the same committed frontiers. Release Pull's
+        // scratch before Push can allocate storage or sample a retired bank.
+        let pull_request = self.dense_pull_request()?;
+        if pull_request.is_none() {
+            self.release_dense_pull_workspace();
+        }
+        let defer_dense_index = pull_request.is_some();
         let maintenance = (|| -> Result<u32> {
             self.snapshot_previous_before_reuse()?;
             if let Err(error) =
@@ -7486,12 +7494,19 @@ impl SegmentedDistributedBfs {
             let mut generation_sample_parents = 0u64;
             let mut generation_transfer_ns = 0u64;
             let mut rank_prefilter_layer = None;
+            let mut dense_pull = None;
             let layer_had_work = if self.packet.is_some() {
-                let pulled = defer_dense_index && self.try_dense_pull(future)?;
-                if defer_dense_index && !pulled {
+                if let Some(request) = pull_request {
+                    dense_pull = self.try_dense_pull(future, request)?;
+                }
+                if defer_dense_index && dense_pull.is_none() {
                     self.index_dense_push_frontier(&work)?;
                 }
-                let packet_work = if pulled { &[][..] } else { work.as_slice() };
+                let packet_work = if dense_pull.is_some() {
+                    &[][..]
+                } else {
+                    work.as_slice()
+                };
                 let layer = match self.advance_packets(
                     packet_work,
                     future,
@@ -7994,6 +8009,7 @@ impl SegmentedDistributedBfs {
                 eprintln!("SEGMENT_LAYER_STATS {layer}");
             }
             if global == 0 {
+                self.record_committed_dense_pull(self.depth, dense_pull);
                 // This detached extent holds no live states and the exhausted search
                 // will never grow another shard. Leave only the committed output banks.
                 if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer)
@@ -8029,6 +8045,7 @@ impl SegmentedDistributedBfs {
             }
             let source_depth = self.depth;
             let result = self.publish_layer(ready)?;
+            self.record_committed_dense_pull(source_depth, dense_pull);
             if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer) {
                 packet.commit_rank_prefilter(source_depth, observation);
             }
@@ -8037,6 +8054,7 @@ impl SegmentedDistributedBfs {
         if matches!(result, Ok(DistributedAdvance::Layer { .. })) {
             self.previous = work;
         } else {
+            self.release_dense_pull_workspace();
             self.current = work;
         }
         result

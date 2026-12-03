@@ -2,6 +2,7 @@
 
 from itertools import combinations, permutations
 import json
+from math import comb
 import os
 import socket
 import time
@@ -214,6 +215,48 @@ def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_
     assert control[0] == filtered[0] == expanded * len(generators)
     assert control[1] == 0
     assert control[2] == filtered[2] + filtered[1]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGBFS_TEST_NATIVE_COMPACT_BINARY"),
+    reason="requires rebuilt native CUDA executable and two GPUs",
+)
+def test_dense_pull_reuses_workspace_across_exact_layer_switches(tmp_path):
+    executable, env = native_runtime(os.environ["MGBFS_TEST_NATIVE_COMPACT_BINARY"])
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        env["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] = f"127.0.0.1:{reserve.getsockname()[1]}"
+    env.update(MGBFS_DENSE_PRODUCT_RANK="1", MGBFS_DENSE_ADJACENT_RANK="0",
+               MGBFS_DENSE_XOR_PULL="auto", MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE="1",
+               MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0")
+    bits = 16
+    start = list(range(2 * bits))
+    generators = []
+    for left in range(0, len(start), 2):
+        move = start.copy()
+        move[left:left + 2] = [left + 1, left]
+        generators.append(move)
+    graph = GraphDefinition.permutation(generators, start)
+    expected = [comb(bits, depth) for depth in range(bits + 1)]
+    options = dict(devices=(0, 1), shards=1, _batch=512, queue_capacity=16384,
+                   executable=executable, autotune=False, memory_backend="permutation_bitmap",
+                   segment_strategy="atomic", bitmap_frontier="dense", bitmap_owner_layout="cyclic",
+                   bitmap_pack4=False, _native_env=env)
+    with persistent_graph_workers():
+        prefix = run_graph(graph, tmp_path / "stopped", _profile_layers=8, **options)
+        complete = run_graph(graph, tmp_path / "complete", **options)
+    assert prefix["status"] == "INCOMPLETE" and prefix["reason"] == "PROFILE_LAYER_LIMIT"
+    assert prefix["layer_sizes"] == expected[:9]
+    assert complete["status"] == "COMPLETE" and complete["layer_sizes"] == expected
+    assert complete["rank_worker_pids"] == prefix["rank_worker_pids"]
+    for report, layers in ((prefix, 1), (complete, 3)):
+        ranks = report["segment_memory_by_rank"]
+        assert len(ranks) == 2
+        for rank in ranks:
+            assert rank["dense_pull_action"] == "xor"
+            assert rank["dense_first_pull_depth"] == 7
+            assert rank["dense_pull_layers"] == layers
+            assert rank["dense_pull_workspace_reused_layers"] == layers - 1
 
 
 @pytest.mark.skipif(

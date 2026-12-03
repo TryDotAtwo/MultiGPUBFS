@@ -2053,6 +2053,7 @@ fn run_segmented(
             let current_count = *sizes.last().unwrap();
             let previous_count = sizes.iter().rev().nth(1).copied().unwrap_or(0);
             if terminal_evidence::fits(rank_plan.elements, current_count, previous_count) {
+                bfs.release_dense_pull_workspace();
                 // Both source banks are still committed here. The empty final expansion
                 // can overwrite the penultimate bank of the two-bank bitmap backend.
                 let captured = (|| {
@@ -2137,6 +2138,7 @@ fn run_segmented(
             }
         }
     };
+    bfs.release_dense_pull_workspace();
     let bfs_seconds = start.elapsed().as_secs_f64();
     let terminal_status = terminal_depth.map(|depth| {
         if status != "COMPLETE" {

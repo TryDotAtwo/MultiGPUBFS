@@ -1546,6 +1546,22 @@ pub(super) struct DensePullPlan {
     pub(super) peer_deltas: Vec<u32>,
 }
 
+pub(super) struct DensePullRequest {
+    bytes: usize,
+    words: usize,
+    tail: bool,
+}
+
+pub(super) struct DensePullWorkspace {
+    frontiers: Option<RawBuffer>,
+    table: RawBuffer,
+}
+
+pub(super) struct DensePullExecution {
+    tail: bool,
+    reused_workspace: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PullPolicy {
     Force,
@@ -1698,19 +1714,21 @@ impl SegmentedDistributedBfs {
         Ok(())
     }
 
-    pub(super) fn try_dense_pull(&mut self, future: u32) -> Result<bool> {
+    /// Use the last committed rank counts to agree on the next direction.
+    /// Rank-local memory admission follows separately.
+    pub(super) fn dense_pull_request(&self) -> Result<Option<DensePullRequest>> {
         if self.capacity_limit.is_some() || self.plan.shards != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         let Some((bitmap, plan)) = self
             .bitmap
             .as_ref()
             .and_then(|bitmap| bitmap.dense_pull.as_ref().map(|plan| (bitmap, plan)))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(row_bytes) = self.product_packet_rank_bytes(plan.mixed()) else {
-            return Ok(false);
+            return Ok(None);
         };
         let world = self.plan.world as usize;
         // Every rank must make the same choice before submitting collectives.
@@ -1720,10 +1738,10 @@ impl SegmentedDistributedBfs {
             if !BitmapPartition::new(bitmap.domain.total, self.plan.world)?
                 .has_equal_nonempty_word_slices()
             {
-                return Ok(false);
+                return Ok(None);
             }
         } else if bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total) {
-            return Ok(false);
+            return Ok(None);
         }
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
         let global = self.counts.iter().copied().sum::<u64>();
@@ -1743,12 +1761,12 @@ impl SegmentedDistributedBfs {
                 );
             }
             if !tail_pull {
-                return Ok(false);
+                return Ok(None);
             }
         }
         // Replicate only the current layer, with an independent hard cap.
         let Some(bytes) = plan.exchange_workspace_bytes(bitmap.owner_len, world) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !forced && !matches!(plan.exchange, PullFrontiers::Local) {
             // Compare logical payload delivered across ranks. Push is an
@@ -1759,10 +1777,19 @@ impl SegmentedDistributedBfs {
             let pull_bytes =
                 words as u128 * 8 * plan.received_slices(world) as u128 * world as u128;
             if push_bytes <= pull_bytes {
-                return Ok(false);
+                return Ok(None);
             }
         }
+        Ok(Some(DensePullRequest {
+            bytes,
+            words,
+            tail: tail_pull,
+        }))
+    }
+
+    fn admit_dense_pull_workspace(&mut self, bytes: usize) -> Result<Option<DensePullWorkspace>> {
         let device = self.base.device;
+        let world = self.plan.world as usize;
         let workspace = (|| -> Result<_> {
             let (free, _) = super::segment_sizing_memory_info()?;
             let pointers = world * size_of::<usize>();
@@ -1783,21 +1810,42 @@ impl SegmentedDistributedBfs {
             if self.segments[0].is_empty() && self.make_segment_prepared(0, false, 0)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some((frontiers, table)))
+            Ok(Some(DensePullWorkspace { frontiers, table }))
         })();
         match self.vote(match workspace.as_ref() {
             Ok(Some(_)) => 0,
             Ok(None) => 1,
             Err(_) => 2,
         })? {
-            0 => {}
-            1 => return Ok(false),
+            0 => Ok(Some(workspace?.ok_or("XOR_PULL_WORKSPACE")?)),
+            1 => Ok(None),
             _ => {
                 workspace?;
-                return Err("XOR_PULL_PEER_WORKSPACE".into());
+                Err("XOR_PULL_PEER_WORKSPACE".into())
             }
         }
-        let (frontiers, table) = workspace?.ok_or("XOR_PULL_WORKSPACE")?;
+    }
+
+    pub(super) fn try_dense_pull(
+        &mut self,
+        future: u32,
+        request: DensePullRequest,
+    ) -> Result<Option<DensePullExecution>> {
+        let DensePullRequest { bytes, words, tail } = request;
+        let cached = self.dense_pull_workspace.take();
+        let reused_workspace = cached.is_some();
+        // After unanimous admission, every rank retains its workspace
+        // through the same consecutive Pulls. The next Push drops it.
+        let workspace = if let Some(cached) = cached {
+            cached
+        } else {
+            let Some(admitted) = self.admit_dense_pull_workspace(bytes)? else {
+                return Ok(None);
+            };
+            admitted
+        };
+        let DensePullWorkspace { frontiers, table } = &workspace;
+        let world = self.plan.world as usize;
         let bitmap = self.bitmap.as_ref().ok_or("XOR_PULL_BITMAP")?;
         let plan = bitmap.dense_pull.as_ref().ok_or("DENSE_PULL_PLAN")?;
         let dense = bitmap.dense.as_ref().ok_or("XOR_PULL_FRONTIER")?;
@@ -1915,13 +1963,36 @@ impl SegmentedDistributedBfs {
         segment.banks[future as usize] = accepted;
         self.bank_totals[future as usize] = accepted;
         self.peak_live_rows = self.peak_live_rows.max(self.bank_totals.iter().sum());
-        self.dense_pull_layers += 1;
-        self.dense_first_pull_depth.get_or_insert(self.depth);
-        if tail_pull {
-            self.dense_tail_pull_layers += 1;
-            self.dense_first_tail_pull_depth.get_or_insert(self.depth);
+        if self.reuse_dense_pull_workspace {
+            self.dense_pull_workspace = Some(workspace);
         }
-        Ok(true)
+        Ok(Some(DensePullExecution {
+            tail,
+            reused_workspace,
+        }))
+    }
+
+    pub(super) fn record_committed_dense_pull(
+        &mut self,
+        source_depth: u64,
+        execution: Option<DensePullExecution>,
+    ) {
+        let Some(execution) = execution else {
+            return;
+        };
+        self.dense_pull_layers += 1;
+        self.dense_first_pull_depth.get_or_insert(source_depth);
+        self.dense_pull_workspace_reused_layers += u64::from(execution.reused_workspace);
+        if execution.tail {
+            self.dense_tail_pull_layers += 1;
+            self.dense_first_tail_pull_depth.get_or_insert(source_depth);
+        }
+    }
+
+    /// Consecutive Pulls reuse scratch only after the previous CUDA/NCCL
+    /// stream wait. This also releases it before terminal output sampling.
+    pub(crate) fn release_dense_pull_workspace(&mut self) {
+        self.dense_pull_workspace = None;
     }
 
     /// Reassign a pair of logical owners at a drained boundary.
