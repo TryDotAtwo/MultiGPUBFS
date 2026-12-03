@@ -2689,6 +2689,53 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
     assert challenger_report["slowdown_limit"] == (10 if challenger_peak == 450 else 4)
 
 
+@pytest.mark.parametrize("peak,win", [(450, True), (451, False)])
+def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch, peak, win):
+    from multigpubfs import execution_selection
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS
+
+    baseline, fastest, memory = "current", "fastest", "memory"
+    folded = COLD_HISTORY_REDUCED_ARMS[COLD_HISTORY_ARM]
+    candidates = (baseline, fastest, memory, "deferred", *(f"other_{i}" for i in range(8)),
+                  COLD_HISTORY_ARM, folded)
+    measurements = {baseline: (0.3, 1000), fastest: (0.25, 900), memory: (0.675, 620), folded: (2.25, peak)}
+    clock, calls = [0.0], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(candidate, _target, depth, cutoff):
+        calls.append((candidate, depth))
+        clock[0] += 5.15
+        assert clock[0] < cutoff
+        native, peak_mib = measurements[candidate]
+        complete = depth > 34
+        report = _prefix_report(34 if complete else depth, native, [peak_mib << 20] * 2)
+        report.update(physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                      physical_baseline_bytes_by_rank=[100 << 20] * 2)
+        if complete:
+            report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if candidate == folded:
+            report.update(world=2, segment_memory_by_rank=[{
+                "banks": 3, "segment_strategy": "batch", "exact_exchange": True, "packet_transport": None,
+                "traversal_input_generators": 12, "traversal_active_generators": 4,
+                "exact_cold_history": dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
+                                           ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20),
+            }] * 2)
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(34), candidates, "maxmemory", 42.0, launch, pilot_depth=39,
+    )
+    assert clock[0] < 42.0
+    assert calls == [(baseline, 32), (fastest, 32), (memory, 32),
+                     (baseline, 39), (fastest, 39), (memory, 39), (folded, 39)]
+    assert evidence["screening"]["deferred_final_probe"] == folded
+    assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == fastest
+    attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == folded)
+    assert attempt["generator_counts"] == [12, 4] and all(row["rows"] for row in attempt["cold_history_by_rank"])
+    assert attempt["slowdown_limit"] == (10 if win else 4)
+    assert selected == (folded if win else memory)
+
+
 @pytest.mark.parametrize("proof", ["matched", "screening", "not-installed", "different-owner", "different-batch",
                                    "slower", "full", "maxmemory"])
 def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof):

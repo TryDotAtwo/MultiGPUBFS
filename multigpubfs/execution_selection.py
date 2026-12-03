@@ -3034,6 +3034,32 @@ def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
     return finalists, None
 
 
+def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
+    """Give one different storage tier the existing spare final probe."""
+    if any(key in COLD_HISTORY_MEDIA for key in (*anchors, *reusable)):
+        return deferred
+    observed = {attempt["candidate"]: attempt for attempt in attempts}
+    eligible = []
+    for key in order:
+        if key not in COLD_HISTORY_MEDIA:
+            continue
+        attempt = observed.get(key)
+        if attempt is None or (
+            attempt["reason"] in _PILOT_TIMEOUTS | _PREFIX_REASONS | {"STARTUP_BUDGET"}
+            and not attempt.get("capacity_stop")
+            and not attempt.get("admission")
+            and attempt.get("comparison_excluded") in (None, "COLD_HISTORY_NOT_EXERCISED")
+        ):
+            eligible.append(key)
+    if not eligible:
+        return deferred
+
+    first = eligible[0]
+    folded = COLD_HISTORY_REDUCED_ARMS.get(first)
+    placement = folded if folded in eligible else first
+    return [placement, *(key for key in deferred if key != placement)]
+
+
 def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_slots):
     """Keep the memory comparison and use a spare cold slot on an untested arm."""
     available = set(order)
@@ -3217,8 +3243,11 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         reusable = {key for key, report in options["completed_pilots"].items()
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
         anchors = [*final_order[:1], screening["balanced_reference"], memory_choice] if ranked else final_order[:2]
+        challengers = _prioritize_cold_placement(
+            final_order, anchors, screening["attempts"], screening["screening_deferred_candidates"], reusable,
+        )
         finalists, challenger = _maxmemory_final_cohort(
-            final_order, anchors, screening["screening_deferred_candidates"], _comparison_controls(candidates),
+            final_order, anchors, challengers, _comparison_controls(candidates),
             reusable, _cold_pilot_slots(deadline - monotonic()),
         )
         if challenger is not None:
