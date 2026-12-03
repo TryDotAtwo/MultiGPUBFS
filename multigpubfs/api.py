@@ -157,6 +157,14 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                         backend="analytic_xor"):
     from hashlib import sha256
 
+    disk_budget = None
+    if save_all_states:
+        from .host_memory import STATE_ARCHIVE_DISK_ENV, parse_archive_disk_budget
+
+        if STATE_ARCHIVE_DISK_ENV in os.environ:
+            disk_budget = parse_archive_disk_budget(os.environ[STATE_ARCHIVE_DISK_ENV])
+            if disk_budget is None:
+                raise ValueError(f"STATE_ARCHIVE_DISK_BUDGET: expected positive {STATE_ARCHIVE_DISK_ENV}")
     sizes = orbit.layer_sizes()
     counted = time.perf_counter()
     complete = deadline is None or counted < deadline
@@ -174,6 +182,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
 
         archive, states["current"], states["previous_small"], disk_limited = write_analytic_state_archive(
             output, graph, orbit, sizes, deadline, count_complete=complete, sample_limit=sample_limit,
+            disk_budget=disk_budget,
         )
         sizes = sizes[:archive["completed_through_depth"] + 1]
         complete = archive["archive_status"] == "COMPLETE"
@@ -219,6 +228,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         from .traversal_receipt import write_state_archive
 
         report["world"] = 1
+        if disk_budget is not None:
+            report["state_archive_disk_budget_bytes"] = disk_budget
         write_state_archive(output, report, [archive])
     return _traversal_result(graph, output, report, {
         "preset": preset, "memory_backend": backend, "placement": "cpu",

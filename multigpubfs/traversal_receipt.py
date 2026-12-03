@@ -125,9 +125,12 @@ def _agreed_archive_failed_depth(reports):
     return depth
 
 
-def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *, count_complete, sample_limit):
+def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
+                                 count_complete, sample_limit, disk_budget=None):
     """Stream complete layers using the same index and locator as native ranks."""
     from time import perf_counter
+
+    from .host_memory import archive_finalization_reserve
 
     manifest_path = output / _RANK_MANIFEST
     manifest_path.parent.mkdir()
@@ -137,7 +140,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *, count
     committed = rows = index_bytes = 0
     disk_limited = False
     # Leave room for both terminal samples and the archive/report metadata.
-    metadata_reserve = 1024 * 1024 + 48 * sample_limit * graph.state_elements
+    metadata_reserve = archive_finalization_reserve(graph.state_elements)
     previous_small, current = [], []
     def write_all(stream, data):
         remaining = memoryview(data)
@@ -151,12 +154,18 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *, count
         manifest_path.parent / _RANK_FILES["layers"]
     ).open("wb", buffering=0) as index:
         for depth, expected in enumerate(sizes):
-            if disk_usage(manifest_path.parent).free < expected * codec.size + metadata_reserve:
+            offset = rows * codec.size
+            entry = {"depth": depth, "rows": expected, "byte_offset": offset,
+                     "bytes": expected * codec.size, "sha256": ""}
+            # The remaining bytes are the 64 ASCII hex digits and newline.
+            next_index_bytes = len(_JSON_ENCODER.encode(entry)) + 65
+            next_layer_bytes = entry["bytes"] + next_index_bytes + metadata_reserve
+            if ((disk_budget is not None and offset + index_bytes + next_layer_bytes > disk_budget)
+                    or disk_usage(manifest_path.parent).free < next_layer_bytes):
                 if depth == 0:
                     raise OSError("STATE_ARCHIVE_DISK_BUDGET")
                 disk_limited = True
                 break
-            offset = rows * codec.size
             layer_hash = hashlib.sha256()
             pending_hash = state_hash.copy()
             count = 0
@@ -188,8 +197,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *, count
                     if count != expected:
                         raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
                     flush_chunk()
-                    entry = {"depth": depth, "rows": count, "byte_offset": offset,
-                             "bytes": count * codec.size, "sha256": layer_hash.hexdigest()}
+                    entry["sha256"] = layer_hash.hexdigest()
                     line = (_JSON_ENCODER.encode(entry) + "\n").encode("utf-8")
                     write_all(index, line)
             except OSError as error:

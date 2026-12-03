@@ -71,6 +71,17 @@ _LOCAL_DISK_FILESYSTEMS = frozenset({
 STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
 
 
+def parse_archive_disk_budget(value):
+    """Match the native positive decimal u64 setting."""
+    if not isinstance(value, str) or not re.fullmatch(r"\+?[0-9]+", value):
+        return None
+    digits = value.removeprefix("+").lstrip("0")
+    if not digits or len(digits) > 20:
+        return None
+    budget = int(digits)
+    return budget if budget < 1 << 64 else None
+
+
 def archive_finalization_reserve(state_elements):
     # The native writer reserves blocks for terminal samples and metadata.
     return (1 << 20) + 44_000 * state_elements
@@ -144,14 +155,8 @@ def cold_history_budgets(rank_observations, *, archive_state_elements=None, hist
         explicit = row.get("archive_disk_limit") if minimum_archive else None
         archive_disk = None
         if explicit is not None:
-            # Match the native positive decimal u64 setting, including + and leading zeros.
-            if not isinstance(explicit, str) or not re.fullmatch(r"\+?[0-9]+", explicit):
-                return ()
-            digits = explicit.removeprefix("+").lstrip("0")
-            if not digits or len(digits) > 20:
-                return ()
-            archive_disk = int(digits)
-            if not minimum_archive <= archive_disk < 1 << 64:
+            archive_disk = parse_archive_disk_budget(explicit)
+            if archive_disk is None or archive_disk < minimum_archive:
                 return ()
         observation = row, archive_disk
         observations.append(observation)

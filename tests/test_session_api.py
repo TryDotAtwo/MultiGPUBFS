@@ -1125,6 +1125,60 @@ def test_analytic_xor_archive_commits_only_complete_layers(tmp_path, monkeypatch
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
 
 
+@pytest.mark.parametrize(("extra_byte", "expected_depth"), [(-1, 0), (0, 1)])
+def test_analytic_archive_applies_explicit_disk_quota(tmp_path, monkeypatch, extra_byte, expected_depth):
+    from types import SimpleNamespace
+
+    from multigpubfs import traversal_receipt
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve
+
+    graph = GraphDefinition.permutation(
+        [[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], [1, 0, 2, 3, 4, 5],
+    )
+    exact = graph.exact_layers(4)
+    row_bytes = 8 * graph.state_elements
+    layers = [
+        {"depth": 0, "rows": 1, "byte_offset": 0, "bytes": row_bytes, "sha256": "0" * 64},
+        {"depth": 1, "rows": 2, "byte_offset": row_bytes, "bytes": 2 * row_bytes, "sha256": "0" * 64},
+    ]
+    index_bytes = sum(len(json.dumps(layer, separators=(",", ":"))) + 1 for layer in layers)
+    reserve = archive_finalization_reserve(graph.state_elements)
+    quota = reserve + 3 * row_bytes + index_bytes + extra_byte
+    monkeypatch.setenv(STATE_ARCHIVE_DISK_ENV, f"+0{quota}")
+    monkeypatch.setattr(traversal_receipt, "disk_usage", lambda _: SimpleNamespace(free=1 << 30))
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+
+    assert result.report["backend"] == "analytic_xor"
+    assert result.report["status"] == "INCOMPLETE"
+    assert result.report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
+    assert result.report["state_archive_disk_budget_bytes"] == quota
+    assert result.archived_through_depth == expected_depth
+    expected = exact[:expected_depth + 1]
+    assert result.layer_sizes == list(map(len, expected))
+    for depth, layer in enumerate(expected):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+    rank, = result.state_archive["ranks"]
+    assert rank["states"]["bytes"] + rank["layers"]["bytes"] + reserve <= quota
+
+
+def test_analytic_archive_rejects_malformed_quota_only_when_requested(tmp_path, monkeypatch):
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV
+
+    graph = GraphDefinition.permutation([[1, 0]], [1, 0])
+    monkeypatch.setenv(STATE_ARCHIVE_DISK_ENV, "0")
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    output = tmp_path / "archive"
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        assert session.bfs(graph).bfs_completed
+        with pytest.raises(ValueError, match="STATE_ARCHIVE_DISK_BUDGET"):
+            session.bfs(graph, output=output, save_all_states=True)
+
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("filename", ["states.bin", "layers.jsonl"])
 def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, filename):
     import errno
