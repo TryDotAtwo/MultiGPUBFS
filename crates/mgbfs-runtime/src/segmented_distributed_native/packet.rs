@@ -27,6 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Explicit CSR graph launch does not call this producer adapter yet.
+#[allow(dead_code)]
+mod csr;
 mod owner_banks;
 mod raw;
 mod receive;
