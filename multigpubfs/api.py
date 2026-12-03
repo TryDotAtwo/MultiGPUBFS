@@ -749,7 +749,7 @@ class BfsSession:
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
                        probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None,
-                       soft_profile_deadline=False):
+                       soft_profile_deadline=False, work_seconds=max_seconds):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -787,7 +787,7 @@ class BfsSession:
                 def execute():
                     return run_graph(
                         graph, target, devices=devices, executable=native, backend="generic",
-                        autotune=autotune, max_seconds=None if probing else max_seconds,
+                        autotune=autotune, max_seconds=None if probing else work_seconds,
                         memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
                         _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
                     )
@@ -833,7 +833,8 @@ class BfsSession:
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
                                                      compact_hash_group_geometry, execution_geometry_arms,
                                                      preflight_execution_candidates)
-                    from .execution_selection import (check_hash_dedup_receipt, choose_execution,
+                    from .execution_selection import (admission_only_execution_eligible,
+                                                      check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
@@ -1219,15 +1220,26 @@ class BfsSession:
                                 and execution_selection.get('selected_compact_hash_pin_shape') is not None):
                             memory = apply_compact_geometry(memory)
                         execution_selection["launch_segment_strategy"] = memory.strategy
-                        # Prefer the unpinned, admitted fallback to a default
-                        # recipe whose preflight may already have refused it.
-                        retry_key = (fallback if fallback != selected and fallback in configurations
-                                     and admitted.get(fallback) else default)
-                        admission_retry = retry_key, configurations[retry_key]
+                        for key in dict.fromkeys((fallback, default, *candidates)):
+                            retry = configurations.get(key)
+                            if (key != selected and admitted.get(key) is True and retry is not None
+                                    and admission_only_execution_eligible(key)
+                                    and retry.memory.backend in {"segmented24", "permutation_bitmap"}
+                                    and (retry.preset != execution_preset
+                                         or replace(retry.memory, reason=memory.reason) != memory)):
+                                admission_retry = key, retry
+                                break
+                        if admission_retry is None:
+                            # Preserve the existing unpinned default retry as a last resort.
+                            retry = configurations[default]
+                            if (retry.preset != execution_preset
+                                    or replace(retry.memory, reason=memory.reason) != memory):
+                                admission_retry = default, retry
                     elif excluded:
                         frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
                 from .process_control import NativeGraphAdmissionError
 
+                started = time.perf_counter()
                 try:
                     report = launch(memory, capabilities, preset_override=execution_preset)
                 except NativeGraphAdmissionError as error:
@@ -1235,20 +1247,31 @@ class BfsSession:
 
                     if admission_retry is None:
                         raise
-                    retry_key, retry_arm = admission_retry
-                    if memory is retry_arm.memory and execution_preset == retry_arm.preset:
+                    production_end = None if max_seconds in (None, 0) else started + max_seconds
+                    if production_end is not None and production_end - time.perf_counter() < 1:
                         raise
                     if not prepare_admission_retry(output, error):
                         raise
+                    retry_seconds = max_seconds if production_end is None else int(production_end - time.perf_counter())
+                    if production_end is not None and retry_seconds <= 0:
+                        raise
+                    retry_key, retry_arm = admission_retry
                     memory = retry_arm.memory
+                    refused_candidate = execution_selection["selected"]
+                    execution_selection = {
+                        key: execution_selection[key] for key in ("cpu_prefix", "candidates", "excluded", "attempts")
+                        if key in execution_selection
+                    }
                     execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=retry_key,
-                                               admission=str(error), speed_status="UNVERIFIED",
+                                               refused_candidate=refused_candidate, admission=str(error),
+                                               native_admission_code=error.native_code, speed_status="UNVERIFIED",
+                                               launch_memory_preset=retry_arm.preset, launch_memory_backend=memory.backend,
                                                launch_segment_strategy=memory.strategy)
                     if retry_key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                         execution_selection["local_direct_rank_domain"] = retry_arm.rank_domain
                     if retry_key in DENSE_COLOR_ARMS:
                         execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain
-                    report = launch(memory, capabilities, preset_override=retry_arm.preset)
+                    report = launch(memory, capabilities, preset_override=retry_arm.preset, work_seconds=retry_seconds)
             if execution_selection is not None:
                 record_execution(report)
             if frontier_selection is not None:

@@ -136,7 +136,10 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     assert json.loads((first.output / "report.json").read_text()) == first.report
 
 
-@pytest.mark.parametrize("dense_start", ["admitted", "drained_refusal", "unsafe_refusal", "winner_refusal"])
+@pytest.mark.parametrize("dense_start", [
+    "admitted", "drained_refusal", "unsafe_refusal", "winner_refusal",
+    "third_arm", "third_arm_unlimited", "third_arm_expired",
+])
 def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, dense_start):
     from multigpubfs import _topspin, distributed_launch, execution_selection, memory_admission, profile_selection
     from multigpubfs.memory_admission import TraversalMemory
@@ -152,6 +155,12 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     launched = []
     attempted_outputs = []
     attempted_geometry = []
+    attempted_seconds = []
+    third_arm = dense_start.startswith("third_arm")
+    max_seconds = {"third_arm": 9, "third_arm_unlimited": 0, "third_arm_expired": 9}.get(dense_start)
+    clock = [100.0]
+    if third_arm:
+        monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
 
     def graph_plan(_native, env, *_args, **_options):
         planned.append(env["backend"])
@@ -168,10 +177,12 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         launched.append(memory_backend)
         attempted_outputs.append(output)
         attempted_geometry.append((options.get("_batch"), options["memory_preset"]))
+        attempted_seconds.append(options.get("max_seconds"))
         if dense_start == "winner_refusal" and memory_backend == "segmented24":
             raise NativeGraphAdmissionError("default hash still does not fit", "GENERIC_DISTRIBUTED_NO_CAPACITY")
         output.mkdir()
-        winner_refused = dense_start == "winner_refusal" and options.get("_batch") == 8
+        winner_refused = ((dense_start == "winner_refusal" and options.get("_batch") == 8)
+                          or (third_arm and options.get("_batch") is None))
         if memory_backend == "permutation_bitmap" and (dense_start in {"drained_refusal", "unsafe_refusal"} or winner_refused):
             logs = output / "failure-evidence"
             logs.mkdir()
@@ -179,6 +190,8 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
             error = NativeGraphAdmissionError("dense allocation refused", "DENSE_BITMAP_NO_VRAM")
             if dense_start == "drained_refusal" or winner_refused:
                 error.drained_rank_output = output
+            if third_arm:
+                clock[0] += 9 if dense_start == "third_arm_expired" else 3
             raise error
         layers = actual.exact_layers(6)
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1]), "previous_small": sorted(layers[-2])}))
@@ -193,7 +206,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
     monkeypatch.setattr(_topspin, "admit_frontier", admit_orbit)
-    if dense_start == "winner_refusal":
+    if dense_start == "winner_refusal" or third_arm:
         from dataclasses import replace
 
         compile_arms = memory_admission.compile_traversal_arms
@@ -208,8 +221,9 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         def choose_winner(_graph, candidates, *_args, fallback, admitted_fallback, excluded, **_options):
             assert fallback == "ranked_dense" and admitted_fallback
             assert "ranked_dense_grouped" in candidates
-            return "ranked_dense_grouped", {
-                "status": "MEASURED", "selected": "ranked_dense_grouped", "speed_status": "MEASURED",
+            selected = "ranked_dense" if third_arm else "ranked_dense_grouped"
+            return selected, {
+                "status": "MEASURED", "selected": selected, "speed_status": "MEASURED",
                 "excluded": excluded,
             }
 
@@ -217,21 +231,27 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         monkeypatch.setattr(execution_selection, "choose_execution", choose_winner)
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
-        if dense_start == "unsafe_refusal":
+        if dense_start in {"unsafe_refusal", "third_arm_expired"}:
             with pytest.raises(NativeGraphAdmissionError, match="dense allocation refused"):
-                session.bfs(graph)
+                session.bfs(graph, max_seconds=max_seconds)
             assert launched == ["permutation_bitmap"]
             assert (attempted_outputs[0] / "failure-evidence" / "summary.json").exists()
             return
-        result = session.bfs(graph)
+        result = session.bfs(graph, max_seconds=max_seconds)
     assert result.bfs_completed
     expected_plans = ["permutation_bitmap", "segmented24", "segmented24"]
-    if dense_start == "winner_refusal":
+    if dense_start == "winner_refusal" or third_arm:
         expected_plans.insert(1, "permutation_bitmap")
     assert planned == expected_plans
     selection = result.report["execution_selection"]
-    if dense_start in {"drained_refusal", "winner_refusal"}:
-        if dense_start == "winner_refusal":
+    if dense_start in {"drained_refusal", "winner_refusal"} or third_arm:
+        if third_arm:
+            assert launched == ["permutation_bitmap", "permutation_bitmap"]
+            assert attempted_geometry == [(None, "balanced"), (8, "maxmemory")]
+            assert attempted_seconds == [max_seconds, 6 if max_seconds else 0]
+            assert selection["refused_candidate"] == "ranked_dense"
+            assert selection["selected"] == "ranked_dense_grouped"
+        elif dense_start == "winner_refusal":
             assert launched == ["permutation_bitmap", "permutation_bitmap"]
             assert attempted_geometry == [(8, "maxmemory"), (None, "balanced")]
             assert selection["selected"] == "ranked_dense"
