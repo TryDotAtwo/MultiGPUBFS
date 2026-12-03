@@ -70,8 +70,9 @@ COLD_HISTORY_MEDIA = {COLD_HISTORY_ARM: "disk", TMPFS_HISTORY_ARM: "tmpfs"}
 COLD_HISTORY_TMPFS_ABI = "segmented_exact_cold_history_tmpfs_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
+HASH_DEDUP_REDUCED = "hash_dedup_alternate_reduced"
 HASH_DEDUP_EXCHANGES = {f"{HASH_DEDUP_ALTERNATE}_{exchange}": exchange for exchange in ("compact", "exact")}
-HASH_DEDUP_ARMS = frozenset((HASH_DEDUP_ALTERNATE, *HASH_DEDUP_EXCHANGES))
+HASH_DEDUP_ARMS = frozenset((HASH_DEDUP_ALTERNATE, HASH_DEDUP_REDUCED, *HASH_DEDUP_EXCHANGES))
 WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
 WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
 WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
@@ -1601,6 +1602,12 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                                           save_all_states=save_all_states)
         if reduced is not None:
             arms["hash_generator_reduced"] = TraversalArm(reduced, hash_preset)
+            if alternate is not None and not explicit_frontier_environment(env):
+                # The effective actions are compiled before native routing
+                # and owner deduplication. Their multiplicity can change
+                # which exact owner is faster at the same exchange setting.
+                workers = replace(alternate.workers, reduce_generators=reduced.workers.reduce_generators)
+                arms[HASH_DEDUP_REDUCED] = TraversalArm(replace(alternate, workers=workers), preset)
             reduced_exchange = _alternate_segmented_exchange(
                 reduced, hash_preset, capabilities, env, world=world, compact_allowed=compact_allowed,
             )

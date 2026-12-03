@@ -386,11 +386,15 @@ def test_full_archive_can_use_mapped_batch_when_pilots_also_archive(missing_feat
 @pytest.mark.parametrize("preset,base_transport", [("balanced", "compact"), ("maxmemory", "exact")])
 @pytest.mark.parametrize("kind", ["permutation", "matrix"])
 def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
+    from multigpubfs.memory_admission import HASH_DEDUP_ALTERNATE, HASH_DEDUP_REDUCED
+
     graph = (GraphDefinition.permutation([[1, 2, 0], [1, 2, 0], [2, 0, 1]], [0, 1, 2])
              if kind == "permutation" else GraphDefinition.matrix(1, 1, [([-1], 4), ([3], 4)], [1]))
     baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 4})
     features = dict.fromkeys(("segmented_generator_reduction_v1", "segmented_exact_exchange_v1",
                               "segmented_matrix_generator_reduction_v1", "segmented_packet_transport_v1"), True)
+    features.update(segmented_hash_series_v1=True, segmented_warp_hash_safe_v1=True,
+                    segmented_strategies_v1={"batch": True, "warp": True})
 
     def plans(world=2, archive=False, env=None):
         return compile_traversal_arms(
@@ -406,9 +410,17 @@ def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
     assert alternate.preset == control.preset == preset
     assert alternate.memory.launch_options == dict(control.memory.launch_options, transport=base_transport)
     assert alternate.memory.compile_launch({})[1]["MGBFS_SEGMENT_REDUCE_GENERATORS"] == "1"
+    combined = candidates[HASH_DEDUP_REDUCED]
+    assert combined.preset == control.preset == preset
+    assert combined.memory.strategy == candidates[HASH_DEDUP_ALTERNATE].memory.strategy == "warp"
+    assert combined.memory.launch_options == control.memory.launch_options == baseline.launch_options
+    assert combined.memory.compile_launch({})[1] == {"MGBFS_SEGMENT_REDUCE_GENERATORS": "1"}
     assert key not in plans(world=1)
     assert key not in plans(archive=True)
     assert key not in plans(env={"MGBFS_SEGMENT_EXACT_EXCHANGE": "1"})
+    assert HASH_DEDUP_REDUCED not in plans(archive=True)
+    assert HASH_DEDUP_REDUCED not in plans(env={"MGBFS_SEGMENT_STRATEGY": "batch"})
+    assert HASH_DEDUP_REDUCED not in plans(env={"MGBFS_SEGMENT_REDUCE_GENERATORS": "0"})
 
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():

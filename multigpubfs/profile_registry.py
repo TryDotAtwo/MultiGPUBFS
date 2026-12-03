@@ -17,6 +17,7 @@ from urllib.request import urlopen
 
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition
+from .memory_admission import HASH_DEDUP_REDUCED
 from .preset_policy import maxmemory_slowdown_limit
 from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers, XorRelationLayers,
                                 _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, coxeter_frontier_bound)
@@ -52,6 +53,7 @@ _MIXED_INTERVAL_LAYOUT = "mixed-rank-interval"
 _UNREPLAYABLE_WORKER_SELECTIONS = frozenset({
     "hash_index_mapped", "hash_index_hybrid", "hash_generation_adaptive", "hash_generator_reduced",
     "hash_generator_reduced_exact", "hash_generator_reduced_compact",
+    HASH_DEDUP_REDUCED,
     "ranked_dense_adaptive", "ranked_dense_xor_pull", "ranked_dense_mixed_pull", "ranked_dense_product_prefilter",
     "ranked_dense_adjacent_prefilter", "ranked_dense_generation_adaptive", "ranked_dense_local_rank",
     "ranked_dense_direct_owner_adaptive", "ranked_dense_direct_owner_control",

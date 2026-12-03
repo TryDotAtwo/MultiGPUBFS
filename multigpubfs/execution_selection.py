@@ -30,6 +30,7 @@ from .memory_admission import (
     HASH_DEDUP_ALTERNATE,
     HASH_DEDUP_ARMS,
     HASH_DEDUP_EXCHANGES,
+    HASH_DEDUP_REDUCED,
     LOCAL_DIRECT_RANK_ARM,
     LOCAL_MIXED_PULL_ARM,
     LOCAL_PULL_ARMS,
@@ -95,6 +96,7 @@ _SEGMENTED_EXCHANGE_ARMS = {
 }
 _REDUCED_GENERATOR_ARMS = frozenset({
     "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
+    HASH_DEDUP_REDUCED,
 })
 _MIN_WORK = 4096
 _PHYSICAL_BASELINE_TOLERANCE = 64 << 20
@@ -883,7 +885,7 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
-                  "boundary_filter_shape"):
+                  "boundary_filter_shape", "generator_counts"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1889,6 +1891,9 @@ def confirms_execution(selection, report):
         if counts is None:
             raise RuntimeError("EXECUTION_REDUCED_GENERATOR_PLAN_NOT_VERIFIED")
         selection["production_generator_counts"] = counts
+        expected_counts = selection.get("selected_generator_counts")
+        if expected_counts is not None and counts != expected_counts:
+            return False
     if selection.get("selected") == LOOP_FREE_HASH_ARM:
         route = _loop_route_evidence(report)
         confirmed = route is not None and route[0] == "permutation-self-loop"
@@ -2804,7 +2809,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
-                  "hash_generator_reduced_compact", "hash_generator_reduced_exact",
+                  HASH_DEDUP_REDUCED, "hash_generator_reduced_compact", "hash_generator_reduced_exact",
                   BOUNDARY_WIDE_FILTER_CONTROL, _HASH_GENERATION_CONTROL,
                   *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural

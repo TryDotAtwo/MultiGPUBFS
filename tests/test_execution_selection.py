@@ -423,6 +423,36 @@ def test_reduced_generator_arm_requires_measured_win_and_runtime_receipt(seconds
         assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
 
 
+def test_folded_alternate_hash_requires_both_production_receipts():
+    from multigpubfs.memory_admission import HASH_DEDUP_REDUCED
+
+    def launch(candidate, _target, depth, _deadline):
+        alternate = candidate == HASH_DEDUP_REDUCED
+        report = _prefix_report(depth, 1.0 if alternate else 2.0)
+        if alternate:
+            report.update(world=2, segment_memory_by_rank=[
+                dict(segment_strategy="warp", traversal_input_generators=20, traversal_active_generators=9)
+                for _ in range(2)
+            ])
+        return report
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", HASH_DEDUP_REDUCED), "balanced", monotonic() + 3, launch,
+    )
+    assert selected == HASH_DEDUP_REDUCED
+    assert evidence["selected_generator_counts"] == [20, 9]
+    evidence["launch_segment_strategy"] = "warp"
+    production = launch(selected, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+
+    for rank in production["segment_memory_by_rank"]:
+        rank["traversal_active_generators"] = 10
+    assert not confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][-1]["segment_strategy"] = "batch"
+    with pytest.raises(RuntimeError, match="EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH"):
+        confirms_execution(evidence, production)
+
+
 @pytest.mark.parametrize("missing_archive", [None, "current", "hash_generator_reduced"])
 def test_reduced_generator_archive_compares_only_exported_layers(missing_archive):
     reduced = "hash_generator_reduced"
