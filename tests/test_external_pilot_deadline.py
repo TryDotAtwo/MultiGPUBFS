@@ -117,6 +117,76 @@ def test_external_portfolio_requires_all_rank_admission_refusals(other):
         _execution_prefix({"plan": {"world": 2}}, reports)
 
 
+@pytest.mark.parametrize("matching", [True, False])
+def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matching):
+    from threading import Event
+
+    from multigpubfs.distributed_launch import _retire_external_preseed_refusal
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    coordinator = ControlStore("127.0.0.1", port, 0, "preseed-production", 5)
+    peer = ControlStore("127.0.0.1", port, 1, "preseed-production", 5)
+    peer_waiting, peer_exit = Event(), Event()
+    coordinator_exit = Event()
+    coordinator_exit.set()
+
+    class Process:
+        returncode = None
+
+        def __init__(self, release, waiting):
+            self.release = release
+            self.waiting = waiting
+
+        def wait(self, timeout=None):
+            self.waiting.set()
+            if not self.release.wait(timeout):
+                raise subprocess.TimeoutExpired("fixture", timeout)
+            self.returncode = 1
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    def run(rank, store, process, code):
+        job = SimpleNamespace(returncode=1, worker=SimpleNamespace(process=process))
+
+        def close_worker():
+            assert process.poll() == 1
+
+        cluster = SimpleNamespace(_close_worker=close_worker)
+        return _retire_external_preseed_refusal(
+            store, "production", rank, 2, job, cluster, code, tmp_path / str(rank),
+        )
+
+    code = "DENSE_BITMAP_NO_VRAM"
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(run, 0, coordinator, Process(coordinator_exit, Event()), code)
+            second = pool.submit(run, 1, peer, Process(peer_exit, peer_waiting),
+                                 code if matching else "BITMAP_DOMAIN_NO_VRAM")
+            try:
+                assert peer_waiting.wait(2)
+                prefix = "production/preseed-refusal/retired/"
+                assert coordinator.get(prefix + "0", timeout=2) == code
+                assert coordinator.try_get(prefix + "1") is None and not first.done()
+            finally:
+                peer_exit.set()
+            for rank, result in enumerate((first, second)):
+                if matching:
+                    error = result.result(timeout=5)
+                    assert isinstance(error, NativeGraphAdmissionError)
+                    assert error.native_code == code and error.drained_rank_output == tmp_path / str(rank)
+                else:
+                    with pytest.raises(RuntimeError, match="EXTERNAL_PRESEED_REFUSAL_CONSENSUS_MISMATCH"):
+                        result.result(timeout=5)
+    finally:
+        coordinator.close()
+        peer.close()
+
+
 def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypatch):
     from multigpubfs import distributed_launch
     from multigpubfs.graph_definition import GraphDefinition

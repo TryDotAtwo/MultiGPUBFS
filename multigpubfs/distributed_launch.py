@@ -1,7 +1,7 @@
 """External rank launch with network bootstrap and bounded collective tuning."""
 import os,json,time,tempfile,subprocess,hashlib,statistics,base64,socket
 from pathlib import Path
-from .process_control import query as native_query
+from .process_control import NativeGraphAdmissionError, query as native_query
 from .network_control import ControlStore
 from .autotune import _dependency_identity,_transport_variants
 
@@ -833,7 +833,36 @@ def _native_rank_failure(code, rank, job, log_path):
     return RuntimeError(f'{message}: {detail}' if detail else message)
 
 
-def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None):
+def _retire_external_preseed_refusal(store, label, rank, world, job, cluster, code, output):
+    deadline = time.perf_counter() + 15
+    # Resident Job.wait() observes a reply before the failed worker has exited.
+    worker = job.worker if cluster is not None else None
+    process = worker.process if worker is not None else job
+    try:
+        process.wait(timeout=max(0, deadline - time.perf_counter()))
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('EXTERNAL_PRESEED_WORKER_EXIT_UNCONFIRMED_NO_RESTART') from error
+    if process.poll() is None:
+        raise RuntimeError('EXTERNAL_PRESEED_WORKER_EXIT_UNCONFIRMED_NO_RESTART')
+    if worker is not None:
+        cluster._close_worker()
+
+    prefix = f'{label}/preseed-refusal/'
+    store.put(prefix + f'retired/{rank}', code, deadline=deadline)
+    refusals = [store.get(prefix + f'retired/{peer}', deadline=deadline) for peer in range(world)]
+    if any(refusal != code for refusal in refusals):
+        raise RuntimeError('EXTERNAL_PRESEED_REFUSAL_CONSENSUS_MISMATCH')
+    store.put(prefix + f'consumed/{rank}', True, deadline=deadline)
+    if rank == 0:
+        # Rank zero owns the store. Keep it alive until all peers read the verdict.
+        for peer in range(1, world):
+            store.get(prefix + f'consumed/{peer}', deadline=deadline)
+    error = NativeGraphAdmissionError(f'EXTERNAL_NATIVE_ADMISSION_REFUSED: {code}', code)
+    error.drained_rank_output = output
+    return error
+
+
+def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None,recover_preseed=False,attempt_token=None):
  from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
                       _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_check_weighted_bitmap_owner_receipt,
@@ -844,6 +873,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
  cluster=current_cluster()
  segmented=native_env.get('MGBFS_SEGMENT_EXTERNAL_LINK')=='1'
  resident_admission=cluster is not None and (segmented or path_targets is not None)
+ if recover_preseed and (not segmented or path_targets is not None or path_window is not None or save_all_states):
+  raise ValueError('EXTERNAL_PRESEED_RECOVERY_REQUIRES_SEGMENTED_COUNTS')
  if owner_auto:
   if (not resident_admission or not segmented or path_targets is not None or admitted_plan is not None
       or native_env.get('MGBFS_EXPERIMENTAL_BITMAP')!='1' or native_env.get('MGBFS_BITMAP_FRONTIER')!='dense'
@@ -866,7 +897,13 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
  if output.exists():raise FileExistsError(output)
  output.parent.mkdir(parents=True,exist_ok=True)
  digest=graph.digest();host=os.environ['MASTER_ADDR'];port=int(os.environ.get('MGBFS_CONTROL_PORT',str(int(os.environ['MASTER_PORT'])+1)))
- session=os.environ.get('MGBFS_RUN_ID','mgbfs-'+os.environ['MASTER_PORT']+'-'+str(world));store=ControlStore(host,port,rank,session,600 if max_seconds is None else max_seconds+180,os.environ.get('MGBFS_CONTROL_TOKEN',''))
+ session=os.environ.get('MGBFS_RUN_ID','mgbfs-'+os.environ['MASTER_PORT']+'-'+str(world))
+ if attempt_token is not None:
+  if (not isinstance(attempt_token,str) or len(attempt_token)!=32
+      or any(character not in '0123456789abcdef' for character in attempt_token)):
+   raise ValueError('EXTERNAL_ATTEMPT_TOKEN_INVALID')
+  session+=f'-attempt-{attempt_token}'
+ store=ControlStore(host,port,rank,session,600 if max_seconds is None else max_seconds+180,os.environ.get('MGBFS_CONTROL_TOKEN',''))
  started=time.monotonic();profile=None
  try:
   segmented_nearest=path_targets is not None and native_env.get(_PATH_SEGMENTED_NEAREST)=='1'
@@ -894,6 +931,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
    identity={'graph':digest,'world':world,'capacity':capacity,'seconds':max_seconds,'shards':shards,'autotune':autotune,'transport':native_env.get('MGBFS_GENERIC_TRANSPORT'),'candidate_order':native_env.get('MGBFS_GENERIC_SORT'),'history_algorithm':native_env.get('MGBFS_GENERIC_HISTORY','hash'),'owner_lanes':native_env.get('MGBFS_GENERIC_OWNER_LANES','1'),'generator_backend':native_env.get('MGBFS_GENERIC_GENERATOR','cuda'),'gemm_variant':native_env.get('MGBFS_GEMM_VARIANT','auto'),**artifacts}
    identity['batch']=batch
    identity['owner_auto']=owner_auto
+   identity['recover_preseed']=recover_preseed
    if fixed_owner_selection is not None:identity['owner_layout_plan_sha256']=fixed_owner_selection['plan_sha256']
    if save_all_states:identity['save_all_states']=True
    if owner_auto:
@@ -1009,7 +1047,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     from .gpu_memory import sample_local_peak
     sampling=ExitStack()
     sample={}
-    log=(folder/f'rank-{rank}.log').open('w');job=None
+    log=(folder/f'rank-{rank}.log').open('w');job=None;refusal=None
     try:
      command=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(folder/f'rank-{rank}'),str(wire(seconds))]
      job_env=dict(phase_env,RANK=str(rank),WORLD_SIZE=str(world),LOCAL_RANK=str(device),MGBFS_JOB_PHASE_PATH=str(folder/f'rank-{rank}.phase.json'))
@@ -1040,7 +1078,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
        raise RuntimeError('EXTERNAL_BOOTSTRAP_TIMEOUT_NO_RESTART')
       if (deadline is not None and time.monotonic()>deadline) or (observed is not None and phase_expired(observed,time.time(),seconds)) or (observed is None and time.monotonic()-observed_start>600):raise RuntimeError('EXTERNAL_WORKER_OBSERVATION_TIMEOUT_NO_RESTART')
       time.sleep(.02 if segmented and (not bootstrap_done or host_phase.startswith('segmented-host-')) else .05)
-     if job.returncode:raise _native_rank_failure('EXTERNAL_NATIVE_RANK_FAILED',rank,job,log.name)
+     if job.returncode:
+      if recover_preseed and label=='production' and depth is None:
+       from .external_pilots import PILOT_ADMISSION_REFUSAL, _preseed_admission_refusal
+       fault=_preseed_admission_refusal(job,folder,rank)
+       if fault is not None:refusal=fault[PILOT_ADMISSION_REFUSAL]
+      if refusal is None:raise _native_rank_failure('EXTERNAL_NATIVE_RANK_FAILED',rank,job,log.name)
     finally:
      try:
       if job is not None:
@@ -1054,6 +1097,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      finally:
       sampling.close()
       log.close()
+    if refusal is not None:
+     raise _retire_external_preseed_refusal(store,label,rank,world,job,cluster,refusal,output)
     if path_targets is not None:
      local=json.loads((folder/f'rank-{rank}'/'path.json').read_text(encoding='utf-8'))
      from .generic_session import path_workspace
@@ -1295,8 +1340,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     for i in range(world):store.get(f'finished/{i}')
    return result if path_targets is not None else _receipt(output,digest)
  except BaseException as error:
-  try:
-   store.report_error(error,world)
-  except Exception:pass
+  if not (isinstance(error,NativeGraphAdmissionError) and error.drained_rank_output==output):
+   try:
+    store.report_error(error,world)
+   except Exception:pass
   raise
  finally:store.close()
