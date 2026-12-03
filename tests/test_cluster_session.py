@@ -946,7 +946,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     "fallback", "pilot", "missing-disk", "missing-abi", "archive", "archive-explicit", "archive-old",
     "archive-no-pilot",
     "mapped-shared-kernel", "mapped-separate-kernels", "mapped-unknown-kernel",
-    "tmpfs", "tmpfs-different-cgroup", "tmpfs-explicit-over-budget",
+    "tmpfs", "tmpfs-short", "tmpfs-different-cgroup", "tmpfs-explicit-over-budget",
 ])
 def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -955,6 +955,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
 
     coordinator = current_thread()
     tmpfs = case.startswith("tmpfs")
+    admission_only = case in {"fallback", "tmpfs-short"}
     explicit_over_budget = case == "tmpfs-explicit-over-budget"
     arm = memory_admission.TMPFS_HISTORY_ARM if tmpfs else memory_admission.COLD_HISTORY_ARM
     paths = [tmp_path / f"rank-{rank}" for rank in range(2)]
@@ -978,7 +979,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     if tmpfs:
         budgets = [host_memory.ColdHistoryBudget(str(path), 4 << 20, 0, tmpfs_bytes=11 << 20)
                    for path in history_paths]
-    enabled = case == "fallback" or measured
+    enabled = admission_only or measured
     archive_env = host_memory.STATE_ARCHIVE_DISK_ENV
     keys = (*launch._COLD_HISTORY_ENV, archive_env, host_memory.HISTORY_TMPFS_ENV)
     prepared = {}
@@ -1075,7 +1076,7 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
         if archive_without_pilots:
             assert {"balanced_default", "capacity_default", "segmented_exchange_exact"} <= prepare.keys()
             return {key: key != "capacity_default" for key in prepare}, {}
-        return {key: case != "fallback" or key == arm for key in prepare}, {}
+        return {key: not admission_only or key == arm for key in prepare}, {}
 
     def profile(_graph, _native, environments, _preset, fallback, inventory, cluster, *_args, **_kwargs):
         assert not archive_without_pilots
@@ -1163,13 +1164,13 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
                 assert not prepared and not production
                 return
             report = peers[0].traverse(
-                open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", 5 if case == "tmpfs" else None,
+                open_session(gpus=2), graph, tmp_path / "walk", "maxmemory", 5 if case == "tmpfs-short" else None,
                 save_all_states=archive,
             )
             peers[0].stop()
             worker.result(timeout=5)
         assert (report["execution_selection"]["selected"] == arm) == enabled
-        if case == "fallback":
+        if admission_only:
             assert report["execution_selection"]["status"] == "ADMISSION_ONLY_UNVERIFIED"
             assert report["execution_selection"]["speed_status"] == "UNVERIFIED"
         if archive_without_pilots:

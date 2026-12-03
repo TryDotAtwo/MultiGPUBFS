@@ -4231,7 +4231,9 @@ impl SegmentedDistributedBfs {
         let route_bound = self
             .loop_free_route
             .as_ref()
-            .map_or(route_generators, |route| route.route_bound(route_generators));
+            .map_or(route_generators, |route| {
+                route.route_bound(route_generators)
+            });
         let auto = transport.auto_prefilter.is_some();
         let wide_sender_filter = transport.config.wide_sender_filter_enabled();
         let fixed_filter =

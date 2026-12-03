@@ -8275,8 +8275,9 @@ impl SegmentedDistributedBfs {
             }
             if global == 0 {
                 if let Some(candidates) = packet_candidates {
-                    self.compact_batch_routed_candidates =
-                        self.compact_batch_routed_candidates.saturating_add(candidates);
+                    self.compact_batch_routed_candidates = self
+                        .compact_batch_routed_candidates
+                        .saturating_add(candidates);
                 }
                 self.record_committed_dense_pull(self.depth, dense_pull);
                 // This detached extent holds no live states and the exhausted search
@@ -8315,8 +8316,9 @@ impl SegmentedDistributedBfs {
             let source_depth = self.depth;
             let result = self.publish_layer(ready)?;
             if let Some(candidates) = packet_candidates {
-                self.compact_batch_routed_candidates =
-                    self.compact_batch_routed_candidates.saturating_add(candidates);
+                self.compact_batch_routed_candidates = self
+                    .compact_batch_routed_candidates
+                    .saturating_add(candidates);
             }
             self.record_committed_dense_pull(source_depth, dense_pull);
             if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer) {

@@ -1378,10 +1378,7 @@ pub fn segmented_compact_loop_free_route_abi_ready() -> bool {
 fn loop_free_route_abi_ready(_route: &[u8]) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        let kernels: [&[u8]; 2] = [
-            _route,
-            b"mgbfs_segmented_loop_free_scratch_v1\0",
-        ];
+        let kernels: [&[u8]; 2] = [_route, b"mgbfs_segmented_loop_free_scratch_v1\0"];
         batch_abi_ready()
             && kernels.iter().all(|name| unsafe {
                 !libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()).is_null()
