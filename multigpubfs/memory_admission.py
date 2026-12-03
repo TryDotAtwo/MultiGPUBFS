@@ -60,6 +60,9 @@ LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
 LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
 LOCAL_DIRECT_RANK_ENV = "MGBFS_DENSE_LOCAL_DIRECT_RANK"
 LOCAL_DIRECT_RANK_ARM = "ranked_dense_local_rank"
+LOCAL_XOR_PULL_ARM = "ranked_dense_local_xor_pull"
+LOCAL_MIXED_PULL_ARM = "ranked_dense_local_mixed_pull"
+LOCAL_PULL_ARMS = frozenset((LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM))
 COLD_HISTORY_ARM = "hash_cold_history"
 TMPFS_HISTORY_ARM = "hash_tmpfs_history"
 COLD_HISTORY_MEDIA = {COLD_HISTORY_ARM: "disk", TMPFS_HISTORY_ARM: "tmpfs"}
@@ -536,6 +539,20 @@ def _local_rank_candidate(graph, memory, domain, capabilities, env, *, save_all_
     return replace(memory, launch_options=options, workers=workers), domain
 
 
+def _local_dense_pull_arm(graph, local, capabilities, env):
+    if (local is None or local.memory.workers.direct_rank != "1"
+            or "MGBFS_DENSE_XOR_PULL" in env):
+        return {}
+    if _native_xor_orbit(graph, capabilities) is not None:
+        capability, arm, mode = "bitmap_dense_local_direct_xor_pull_v1", LOCAL_XOR_PULL_ARM, "auto"
+    else:
+        capability, arm, mode = "bitmap_dense_local_direct_mixed_pull_v1", LOCAL_MIXED_PULL_ARM, "mixed-auto"
+    if capabilities.get(capability) is not True:
+        return {}
+    memory = replace(local.memory, workers=replace(local.memory.workers, xor_pull=mode))
+    return {arm: RankedDenseArm(memory, local.domain)}
+
+
 def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, nodes, *, deadline, relative_env=None):
     """Compile the qualified owner layouts for the same exact Dense workload."""
     if candidate.workers.dense_color_bits == "2":
@@ -869,6 +886,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms = {LOCAL_DIRECT_RANK_ARM: local}
         if world == 1 and not save_all_states:
             arms.update(_dense_color_arms(graph, candidate, domain, local, capabilities, env, world))
+            arms.update(_local_dense_pull_arm(graph, local, capabilities, env))
         return arms
     pinned = candidate.workers.direct_rank == "1"
     direct = dense_product_candidate(
@@ -888,9 +906,11 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             arms[LOCAL_DIRECT_RANK_ARM] = RankedDenseArm(*local)
     product = arms.get("ranked_dense_product")
     if world == 1 and not save_all_states:
+        local = arms.get(LOCAL_DIRECT_RANK_ARM)
         arms.update(_dense_color_arms(
-            graph, materialized, domain, arms.get(LOCAL_DIRECT_RANK_ARM), capabilities, env, world,
+            graph, materialized, domain, local, capabilities, env, world,
         ))
+        arms.update(_local_dense_pull_arm(graph, local, capabilities, env))
     if compact_allowed and not save_all_states:
         arms.update(_dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes))
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
@@ -1468,7 +1488,7 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in DENSE_GENERATION_ARMS
-                          and key not in (*COLD_HISTORY_MEDIA, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
+                          and key not in (*COLD_HISTORY_MEDIA, *LOCAL_PULL_ARMS, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
                                           COMPACT_CAROUSEL_ARM)), None)
         if in_memory is not None:
             fallback = in_memory

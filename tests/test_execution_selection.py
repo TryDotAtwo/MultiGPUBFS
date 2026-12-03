@@ -2694,6 +2694,47 @@ def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exch
     assert evidence["production_direct_rank_confirmed"] is False
 
 
+@pytest.mark.parametrize("action", ("xor", "mixed-radix"))
+def test_singleton_pull_needs_an_exercised_local_path_and_same_push_geometry(action):
+    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ARM, LOCAL_MIXED_PULL_ARM, LOCAL_XOR_PULL_ARM
+
+    pull = LOCAL_XOR_PULL_ARM if action == "xor" else LOCAL_MIXED_PULL_ARM
+    domain = 1 << 24
+    geometry = dict(world=1, shards=1, batch=512, queue_capacity=4096, capacity=4096, state_bytes=8)
+    rank = dict(dense_local_direct_rank=True, dense_local_direct_action="product" if action == "xor" else "mixed",
+                bitmap_frontier="dense", resident_codec="dense-ranked-v1", bitmap_logical_owner=0,
+                bitmap_owner_page=0, bitmap_domain=domain, bitmap_owner_rows=domain,
+                remote_records_sent=0, admitted_batch=512)
+
+    def launch(candidate, _target, depth, _deadline, *, changed_batch=False):
+        active = candidate == pull
+        observed = rank.copy()
+        if active:
+            observed.update(dense_pull_layers=2, dense_first_pull_depth=5, dense_pull_action=action,
+                            dense_pull_exchange="local", dense_pull_peer_planes_per_rank=0,
+                            dense_pull_peer_payload_received_bytes=0, dense_pull_exchange_workspace_bytes_per_rank=0)
+            if changed_batch:
+                observed["admitted_batch"] = 256
+        return dict(_prefix_report(depth, 1.0 if active else 2.0), world=1,
+                    rank_plans=[geometry], segment_memory_by_rank=[observed])
+
+    def select(launch_arm):
+        return choose_execution(
+            _binary_graph(24), (LOCAL_DIRECT_RANK_ARM, pull), "balanced", monotonic() + 3,
+            launch_arm, dense_domains={LOCAL_DIRECT_RANK_ARM: domain, pull: domain}, pilot_depth=14,
+        )
+
+    winner, evidence = select(launch)
+    assert winner == pull and evidence["local_pull_comparison"] == {"control": LOCAL_DIRECT_RANK_ARM, "action": action}
+    result = launch(pull, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, result)
+    result["segment_memory_by_rank"][0]["dense_pull_peer_planes_per_rank"] = 1
+    assert not confirms_execution(evidence, result)
+    chosen, mismatched = select(lambda *args: launch(*args, changed_batch=True))
+    assert chosen == LOCAL_DIRECT_RANK_ARM
+    assert mismatched["local_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
+
+
 def test_singleton_two_bit_receipt_confirms_storage_without_measured_speed():
     from multigpubfs.memory_admission import DENSE_COLOR_ARM
 

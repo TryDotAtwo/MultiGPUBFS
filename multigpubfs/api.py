@@ -22,7 +22,7 @@ from .launch import (
     _supports_segmented_path, run_graph,
 )
 from .memory_admission import (
-    DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, TraversalOutput, automatic_dense,
+    DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS, TraversalOutput, automatic_dense,
     configure_bitmap_owner_layout, explicit_frontier_environment,
     resolve_traversal_memory,
 )
@@ -1174,7 +1174,7 @@ class BfsSession:
                                 record_execution(report)
                                 return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
-                        if selected == LOCAL_DIRECT_RANK_ARM:
+                        if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                             execution_selection["local_direct_rank_domain"] = arm.rank_domain
                         if selected in DENSE_COLOR_ARMS:
                             execution_selection["dense_color_rank_domain"] = arm.rank_domain
@@ -1221,7 +1221,7 @@ class BfsSession:
                     execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=retry_key,
                                                admission=str(error), speed_status="UNVERIFIED",
                                                launch_segment_strategy=memory.strategy)
-                    if retry_key == LOCAL_DIRECT_RANK_ARM:
+                    if retry_key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                         execution_selection["local_direct_rank_domain"] = retry_arm.rank_domain
                     if retry_key in DENSE_COLOR_ARMS:
                         execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain

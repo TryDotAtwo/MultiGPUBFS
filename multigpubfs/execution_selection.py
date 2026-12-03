@@ -27,6 +27,9 @@ from .memory_admission import (
     HASH_DEDUP_ARMS,
     HASH_DEDUP_EXCHANGES,
     LOCAL_DIRECT_RANK_ARM,
+    LOCAL_MIXED_PULL_ARM,
+    LOCAL_PULL_ARMS,
+    LOCAL_XOR_PULL_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
     WIDE_SENDER_FILTER_ARM,
@@ -54,6 +57,8 @@ DORMANT_MIXED_PULL_STATUS = "DORMANT_POLICY_UNVERIFIED"
 _DENSE_PULL_CONTROLS = {
     "ranked_dense_xor_pull": ("ranked_dense_xor_push", "xor"),
     "ranked_dense_mixed_pull": ("ranked_dense_mixed_push", "mixed-radix"),
+    LOCAL_XOR_PULL_ARM: (LOCAL_DIRECT_RANK_ARM, "xor"),
+    LOCAL_MIXED_PULL_ARM: (LOCAL_DIRECT_RANK_ARM, "mixed-radix"),
 }
 _RANK_PREFILTER_CONTROLS = {
     "ranked_dense_product_prefilter": "ranked_dense_product",
@@ -69,7 +74,7 @@ _MATCHED_CONTROLS = (
     *_RANK_PREFILTER_CONTROLS.items(),
     ("ranked_dense_grouped", "ranked_dense"),
 )
-_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | {
+_ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | LOCAL_PULL_ARMS | {
     DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
@@ -110,7 +115,7 @@ EXECUTION_MEMORY_REFUSALS = frozenset({
 
 def _dense_pull_control(candidate, candidates):
     control, _ = _DENSE_PULL_CONTROLS[candidate]
-    return control if control in candidates else "ranked_dense_product"
+    return control if candidate in LOCAL_PULL_ARMS or control in candidates else "ranked_dense_product"
 
 
 def _dense_generation_control(candidate, candidates):
@@ -646,8 +651,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 and (not matched or not exercised
                      or adaptive[timing] >= control[timing])):
             comparable.remove(adaptive)
-    if preset == "balanced":
+    if preset == "balanced" or LOCAL_PULL_ARMS.intersection(evidence["candidates"]):
         for candidate, (_, action) in _DENSE_PULL_CONTROLS.items():
+            local = candidate in LOCAL_PULL_ARMS
+            if preset != "balanced" and not local:
+                continue
             pull = next((row for row in comparable if row["candidate"] == candidate), None)
             if pull is None:
                 continue
@@ -659,14 +667,18 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                 pull_executed = not pull.get("pull_tail_trimmed")
             else:
                 pull_executed = pull_depth < pull["last_depth"] + int(pull["scope"] == "FULL_BFS")
-            matched = push is not None and (action == "xor" or (
+            matched = push is not None and (action == "xor" and not local or (
                 _matched_rank_geometry(pull, push)
                 and pull.get("admitted_batches") == push.get("admitted_batches")
             ))
+            if local and matched:
+                matched = (pull["dense_local_direct_action"] == push["dense_local_direct_action"]
+                           and pull.get("admitted_batches") is not None
+                           and not push.get("dense_pull_layers_by_rank"))
             checked_mixed = action == "mixed-radix" and candidate in evidence.get("product_rank_domains", {})
             if checked_mixed and matched:
                 matched = _matched_mixed_pull_shape(pull, push)
-            key = "xor_pull_comparison" if action == "xor" else "mixed_pull_comparison"
+            key = "local_pull_comparison" if local else "xor_pull_comparison" if action == "xor" else "mixed_pull_comparison"
             if not pull_executed or not matched or pull[timing] >= push[timing]:
                 evidence[key] = (
                     "PULL_NOT_EXERCISED_IN_PREFIX" if not pull_executed else
@@ -679,6 +691,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             elif checked_mixed:
                 evidence[key] = {"control": control_name, "push_shape": pull["mixed_push_shape"],
                                  "policy": pull["dense_mixed_tail_policy"]}
+            elif local:
+                evidence[key] = {"control": control_name, "action": action}
     if len(comparable) < 2:
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
@@ -993,7 +1007,15 @@ def _dense_pull_layers_by_rank(report, candidate=None):
     if not ranks or not all(isinstance(rank, dict) for rank in ranks):
         return None
     _, action = _DENSE_PULL_CONTROLS.get(candidate, (None, None))
-    if action == "mixed-radix":
+    if candidate in LOCAL_PULL_ARMS:
+        rank = ranks[0]
+        expected_route = "product" if action == "xor" else "mixed"
+        if (_local_direct_rank_evidence(report, None) != expected_route
+                or rank.get("dense_pull_exchange") != "local"
+                or any(rank.get(field) != 0 for field in ("dense_pull_peer_planes_per_rank",
+                        "dense_pull_peer_payload_received_bytes", "dense_pull_exchange_workspace_bytes_per_rank"))):
+            return None
+    if action == "mixed-radix" or candidate in LOCAL_PULL_ARMS:
         depth = ranks[0].get("dense_first_pull_depth")
         if type(depth) is not int or depth < 0 or any(
                 rank.get("dense_pull_action") != action
@@ -1744,7 +1766,7 @@ def confirms_execution(selection, report):
             if not same_quotas or (complete and not any(row["rows"] for row in history)):
                 selection["production_performance_status"] = "UNVERIFIED_COLD_HISTORY"
                 return False
-    if selection.get("selected") == LOCAL_DIRECT_RANK_ARM:
+    if selection.get("selected") in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
         route = _local_direct_rank_evidence(report, selection.get("local_direct_rank_domain"))
         expected_route = selection.get("selected_dense_local_direct_action")
         confirmed = route is not None and (expected_route is None or expected_route == route)
@@ -2038,6 +2060,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             result["status"] != "MEASURED" or not isinstance(result.get("compact_carousel_comparison"), dict)
         ):
             selected = result["selected"] = carousel_control or base
+        if selected in LOCAL_PULL_ARMS and not isinstance(result.get("local_pull_comparison"), dict):
+            selected = result["selected"] = LOCAL_DIRECT_RANK_ARM if LOCAL_DIRECT_RANK_ARM in candidates else base
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
@@ -2260,8 +2284,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["dense_weighted_interval_geometry"] = weighted
                 attempt["dense_weighted_interval_workspace"] = workspace
-            if candidate == LOCAL_DIRECT_RANK_ARM:
-                action = _local_direct_rank_evidence(report, local_domain)
+            if candidate in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
+                action = _local_direct_rank_evidence(report, dense_domains.get(candidate, local_domain))
                 if action is None:
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
@@ -2536,6 +2560,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 def order_execution_candidates(candidates, rotations, *, preset="balanced"):
     """Keep the comparison reference and give different execution strategies pilot time."""
     candidates = list(dict.fromkeys(candidates))
+    if LOCAL_DIRECT_RANK_ARM not in candidates:
+        candidates = [candidate for candidate in candidates if candidate not in LOCAL_PULL_ARMS]
     for adaptive in DENSE_GENERATION_ARMS:
         if adaptive in candidates and _dense_generation_control(adaptive, candidates) not in candidates:
             candidates.remove(adaptive)
@@ -2560,7 +2586,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
     structural = ["dihedral_dense", "ranked_dense", DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
-                  "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, DENSE_GENERATION_ARM, "ranked_dense_grouped",
+                  "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
+                  DENSE_GENERATION_ARM, "ranked_dense_grouped",
                   DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,
                   "ranked_dense_product_prefilter", "ranked_dense_xor_push",
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
@@ -2605,9 +2632,9 @@ def execution_trial_bound(candidates, preset, external_candidates, *, certified_
         return len(external)
     controls = sum(alternate in candidates and control in external
                    for alternate, control in _matched_controls(candidates))
-    if preset == "balanced":
-        controls += sum(_dense_pull_control(candidate, candidates) in external
-                        for candidate in _DENSE_PULL_CONTROLS if candidate in candidates)
+    controls += sum(_dense_pull_control(candidate, candidates) in external
+                    for candidate in _DENSE_PULL_CONTROLS
+                    if candidate in candidates and (preset == "balanced" or candidate in LOCAL_PULL_ARMS))
     return len(external) + min(len(external), _FINAL_PILOT_COUNT + controls)
 
 
@@ -2960,12 +2987,11 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # When the hybrid advances, reserve its matched one-shard control.
     # If the product arm already uses one shard, the compiler omits the
     # duplicate push recipe and the product arm itself is the control.
-    if preset == "balanced":
-        for candidate in _DENSE_PULL_CONTROLS:
-            if candidate in finalists:
-                push = _dense_pull_control(candidate, candidates)
-                if push in final_order and push not in finalists:
-                    finalists.append(push)
+    for candidate in _DENSE_PULL_CONTROLS:
+        if candidate in finalists and (preset == "balanced" or candidate in LOCAL_PULL_ARMS):
+            push = _dense_pull_control(candidate, candidates)
+            if push in final_order and push not in finalists:
+                finalists.append(push)
     for alternate, control in _matched_controls(candidates):
         if alternate in finalists and control in final_order and control not in finalists:
             finalists.append(control)
@@ -3021,6 +3047,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         rejected_in_final.add(COMPACT_CAROUSEL_ARM)
     if final.get("mixed_pull_comparison") == "CONTROL_GEOMETRY_UNVERIFIED":
         rejected_in_final.add(_MIXED_PULL_ARM)
+    if isinstance(final.get("local_pull_comparison"), str):
+        rejected_in_final.update(LOCAL_PULL_ARMS)
     for attempt in final["attempts"]:
         candidate = attempt["candidate"]
         if "compact_hash_pin_shape" not in attempt:

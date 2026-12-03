@@ -652,6 +652,7 @@ def test_xor_constant_cycle_preserves_ranked_dense_and_old_wheel_control():
 def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
     from multigpubfs.memory_admission import (
         LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+        LOCAL_XOR_PULL_ARM,
     )
 
     start = list(range(24))
@@ -692,6 +693,14 @@ def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain(
     assert compile_arms(1024, archive=True, features=archive_features) == compressed
     assert compile_arms(1 << 20, archive=True, features=archive_features) == normal
     assert LOCAL_DIRECT_RANK_ARM not in compile_arms(1 << 20, {"MGBFS_DENSE_PRODUCT_RANK": "0"})
+    pull_features = {**archive_features, "bitmap_dense_local_direct_xor_pull_v1": True}
+    for bytes_free in (1024, 1 << 20):
+        arms = compile_arms(bytes_free, features=pull_features)
+        push, pull = arms[LOCAL_DIRECT_RANK_ARM], arms[LOCAL_XOR_PULL_ARM]
+        assert push.domain == pull.domain == 2048
+        options, env = push.memory.compile_launch({})
+        assert pull.memory.compile_launch({}) == (options, dict(env, MGBFS_DENSE_XOR_PULL="auto"))
+        assert LOCAL_XOR_PULL_ARM not in compile_arms(bytes_free, features=pull_features, archive=True)
 
 
 def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
@@ -984,6 +993,12 @@ def test_wide_mixed_rank_offers_live_candidates_only_with_matching_abi():
         assert options["transport"] == "compact" and env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
     singleton = compile_arms(capabilities, 1)["ranked_dense_local_rank"]
     assert singleton.domain == domain and singleton.memory.workers.local_direct_rank == "1"
+    assert "ranked_dense_local_mixed_pull" not in compile_arms(capabilities, 1)
+    capabilities["bitmap_dense_local_direct_mixed_pull_v1"] = True
+    pull = compile_arms(capabilities, 1)["ranked_dense_local_mixed_pull"]
+    options, env = singleton.memory.compile_launch({})
+    assert pull.domain == singleton.domain
+    assert pull.memory.compile_launch({}) == (options, dict(env, MGBFS_DENSE_XOR_PULL="mixed-auto"))
 
 
 def test_signed_mixed_rank_uses_unpacked_capability_and_keeps_materialized_control():
