@@ -2449,6 +2449,11 @@ impl PacketRuntime {
                     && (plan.compact_route_lookahead
                         || std::env::var("MGBFS_SEGMENT_PACKET_ROUTE_PROGRESS").as_deref()
                             == Ok("1"))));
+        let preoffer = crate::segmented_packet_transport::successor_offer_enabled(
+            plan.world,
+            plan.parent_transport,
+            std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER").ok().as_deref(),
+        );
         let mut transport = Self::new_exchange(
             config,
             id,
@@ -2460,6 +2465,7 @@ impl PacketRuntime {
             } else {
                 [plan.compact_packet_slots, plan.compact_receive_slots]
             },
+            preoffer,
             device,
         )?;
         transport.route_metadata = route_metadata;
@@ -2477,6 +2483,7 @@ impl PacketRuntime {
         queue_capacity: u32,
         state_bytes: usize,
         slots: [u32; 2],
+        preoffer: bool,
         device: i32,
     ) -> Result<Self> {
         let [tx_slots, rx_slots] = slots;
@@ -2526,8 +2533,7 @@ impl PacketRuntime {
                 progress: TransmitProgress::Ready,
                 next_slot: 0,
                 peak_live: 0,
-                preoffer_enabled: rx_slots == 3
-                    && std::env::var("MGBFS_SEGMENT_PACKET_TX_PREOFFER").as_deref() == Ok("1"),
+                preoffer_enabled: rx_slots == 3 && preoffer,
                 successor_offers: 0,
             })
         } else {

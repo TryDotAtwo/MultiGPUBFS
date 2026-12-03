@@ -28,6 +28,15 @@ pub(crate) const PACKET_LINEAGE_IO: u32 = 105;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) type PacketJobToken = [u8; 16];
 
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn successor_offer_enabled(
+    world: u32,
+    parent_transport: bool,
+    override_value: Option<&str>,
+) -> bool {
+    override_value.map_or(world == 2 && !parent_transport, |value| value == "1")
+}
+
 /// Independent of the CUDA-calling thread, which can stall during a local
 /// owner pass even when the hub has no transfer credit to time out.
 pub(crate) struct OwnerWaveWatchdog {
@@ -1397,6 +1406,15 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(hub.active_count, 0);
+    }
+
+    #[test]
+    fn default_successor_offer_covers_two_rank_traversal() {
+        assert!(super::successor_offer_enabled(2, false, None));
+        assert!(!super::successor_offer_enabled(2, false, Some("0")));
+        assert!(!super::successor_offer_enabled(2, true, None));
+        assert!(!super::successor_offer_enabled(4, false, None));
+        assert!(super::successor_offer_enabled(4, false, Some("1")));
     }
 
     #[test]
