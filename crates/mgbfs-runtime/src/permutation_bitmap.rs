@@ -686,6 +686,53 @@ impl BitmapOwnerIntervals {
         Self::from_ends(total, ends)
     }
 
+    /// Fit whole orbits into row capacities. The exact ID of a phase is
+    /// `orbit * phases_per_orbit + phase`, so every owner end must lie on an
+    /// orbit boundary. Partial room for an orbit cannot be pooled across ranks.
+    pub fn fit_orbits(
+        orbit_count: u64,
+        phases_per_orbit: u64,
+        row_capacities: &[u64],
+    ) -> Result<Self, &'static str> {
+        let total = Self::orbit_rows(orbit_count, phases_per_orbit)?;
+        let capacities: Vec<_> = row_capacities
+            .iter()
+            .map(|rows| rows / phases_per_orbit)
+            .collect();
+        let mut intervals = Self::fit(orbit_count, &capacities)?;
+        // Every fitted end is at most orbit_count, whose product was checked.
+        for end in &mut intervals.ends {
+            *end *= phases_per_orbit;
+        }
+        debug_assert_eq!(intervals.ends.last(), Some(&total));
+        Ok(intervals)
+    }
+
+    /// Check an agreed orbit layout. Ends use the existing global row units
+    /// and rank order, so packet routing and the interval digest are unchanged.
+    /// The caller must also agree on the exact codec and its phase count.
+    pub fn from_orbit_aligned_ends(
+        orbit_count: u64,
+        phases_per_orbit: u64,
+        ends: Vec<u64>,
+    ) -> Result<Self, &'static str> {
+        let total = Self::orbit_rows(orbit_count, phases_per_orbit)?;
+        let intervals = Self::from_ends(total, ends)?;
+        if intervals.ends.iter().any(|end| end % phases_per_orbit != 0) {
+            return Err("BITMAP_OWNER_ORBIT_ALIGNMENT");
+        }
+        Ok(intervals)
+    }
+
+    fn orbit_rows(orbit_count: u64, phases_per_orbit: u64) -> Result<u64, &'static str> {
+        if phases_per_orbit == 0 {
+            return Err("BITMAP_OWNER_ORBIT_PHASE_COUNT");
+        }
+        orbit_count
+            .checked_mul(phases_per_orbit)
+            .ok_or("BITMAP_OWNER_INTERVAL_OVERFLOW")
+    }
+
     pub fn ends(&self) -> &[u64] {
         &self.ends
     }
@@ -780,6 +827,57 @@ fn bitmap_owner_intervals_round_trip_wide_ranks_and_unequal_capacities() {
     assert!(local.checked_mul(2).is_none());
     assert_eq!(intervals.reconstruct(owner, local).unwrap(), u64::MAX - 1);
     assert!(intervals.reconstruct(owner, u64::MAX).is_err());
+}
+
+#[test]
+fn bitmap_owner_intervals_fit_indivisible_orbits_in_physical_rank_order() {
+    let fitted = BitmapOwnerIntervals::fit_orbits(8, 6, &[7, 29, 29]).unwrap();
+    assert_eq!(fitted.ends(), &[6, 30, 48]);
+    let agreed = BitmapOwnerIntervals::from_orbit_aligned_ends(8, 6, vec![6, 30, 48]).unwrap();
+    assert_eq!(fitted.digest(), agreed.digest());
+    for orbit in 0..8 {
+        let first = orbit * 6;
+        let (owner, _) = fitted.locate(first).unwrap();
+        for rank in first..first + 6 {
+            let (phase_owner, local) = agreed.locate(rank).unwrap();
+            assert_eq!(phase_owner, owner);
+            assert_eq!(agreed.reconstruct(owner, local), Ok(rank));
+        }
+    }
+
+    assert!(BitmapOwnerIntervals::fit(18, &[11, 7]).is_ok());
+    assert_eq!(
+        BitmapOwnerIntervals::fit_orbits(3, 6, &[11, 7]),
+        Err("BITMAP_OWNER_INTERVAL_CAPACITY")
+    );
+    assert_eq!(
+        BitmapOwnerIntervals::fit_orbits(1, 6, &[12, 12]),
+        Err("BITMAP_OWNER_INTERVAL_SHAPE")
+    );
+    assert_eq!(
+        BitmapOwnerIntervals::from_orbit_aligned_ends(8, 6, vec![7, 30, 48]),
+        Err("BITMAP_OWNER_ORBIT_ALIGNMENT")
+    );
+    assert!(BitmapOwnerIntervals::from_orbit_aligned_ends(8, 6, vec![6, 6, 48]).is_err());
+}
+
+#[test]
+fn bitmap_owner_orbit_intervals_check_wide_phase_rows() {
+    let orbit_count = u64::MAX / 2;
+    let fitted = BitmapOwnerIntervals::fit_orbits(orbit_count, 2, &[2, u64::MAX]).unwrap();
+    assert_eq!(fitted.ends(), &[2, u64::MAX - 1]);
+    let last = u64::MAX - 2;
+    let (owner, local) = fitted.locate(last).unwrap();
+    assert_eq!((owner, local), (1, last - 2));
+    assert_eq!(fitted.reconstruct(owner, local), Ok(last));
+    assert_eq!(
+        BitmapOwnerIntervals::fit_orbits(orbit_count + 1, 2, &[2, u64::MAX]),
+        Err("BITMAP_OWNER_INTERVAL_OVERFLOW")
+    );
+    assert_eq!(
+        BitmapOwnerIntervals::fit_orbits(8, 0, &[u64::MAX]),
+        Err("BITMAP_OWNER_ORBIT_PHASE_COUNT")
+    );
 }
 
 /// A range-preserving permutation of exact IDs for optional bitmap ownership.
