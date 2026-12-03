@@ -2029,6 +2029,73 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
+def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+    from subprocess import CompletedProcess
+    from types import SimpleNamespace
+    from multigpubfs import execution_selection, launch
+
+    graph = _binary_graph(20)
+    clock, children = [0.0], []
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1000.0 + clock[0]))
+    monkeypatch.setattr(launch, "native_runtime", lambda *args, **kwargs: ("fixture-native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *args: {"graph_profile_soft_deadline_v1": True})
+    admission = {"graph_digest": graph.digest(), "devices": [0, 1], "plan": {"world": 2}}
+    monkeypatch.setattr(launch, "native_query", lambda *args, **kwargs:
+                        CompletedProcess(args, 0, json.dumps(admission), ""))
+
+    class Child:
+        returncode = None
+
+        def __init__(self, rank):
+            self.pid = 11 + rank
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+    def probe(candidate, target, depth, end):
+        if candidate != "current":
+            return _prefix_report(depth, 2.0)
+
+        def spawn(argv, *, env, **_):
+            rank = int(env["RANK"])
+            child = Child(rank)
+            children.append(child)
+            expected = int((end - clock[0] - 0.75) * 1000)
+            assert env["MGBFS_PROFILE_SOFT_DEADLINE_MS"] == str(expected)
+            assert argv[-1] == "0"
+            Path(env["MGBFS_JOB_PHASE_PATH"]).write_text(json.dumps(dict(
+                schema=1, pid=child.pid + rank, rank=rank, device=rank, phase="bfs",
+                entered={"bfs": 1000.25}, last_completed_layer=7,
+            )), encoding="utf-8")
+            if rank == 1:
+                clock[0] = end
+            return child
+
+        monkeypatch.setattr(launch, "subprocess", SimpleNamespace(Popen=spawn, STDOUT=-2))
+        return launch.run_graph(graph, target, devices=[0, 1], shards=1, autotune=False,
+                                backend="generic", memory_backend="segmented24",
+                                _profile_layers=depth, _profile_isolated=True,
+                                _profile_deadline=end, _profile_soft_deadline=True)
+
+    _, evidence = choose_execution(graph, ("current", "alternative"), "balanced", 15.0, probe,
+                                   pilot_depth=10, pilot_directory=tmp_path)
+    attempt = evidence["attempts"][0]
+    assert attempt["candidate"] == "current" and attempt["reason"] == "PILOT_DEADLINE"
+    assert "last_depth" not in attempt
+    assert attempt["pilot_deadline_diagnostics"]["rank_phases"] == [
+        {"rank": 0, "phase": "bfs", "last_reported_completed_depth": 7, "bfs_ready_seconds": 0.25},
+        {"rank": 1, "phase": None},
+    ]
+    assert [child.returncode for child in children] == [-15, -15]
+
+
 @pytest.mark.parametrize("budget", [25.0, 42.0])
 def test_wide_balanced_screen_budgets_a_complete_comparison_and_reuses_full_reports(monkeypatch, budget):
     from multigpubfs import execution_selection
