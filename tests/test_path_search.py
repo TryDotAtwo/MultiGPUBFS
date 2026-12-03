@@ -783,7 +783,7 @@ def test_binary_transposition_transport_matches_exact_layers_and_public_word(tmp
     expected = {record for record in _oracle(graph, targets, 2) if len(record[1]) == 2}
     assert {index for index, _ in expected} == {1, 2}
     with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
-        result = session.solve(graph, targets=targets, direction="bidirectional")
+        result = session.solve(graph, targets=iter(targets), direction="bidirectional")
         missed = session.solve(graph, targets=[unreachable])
     assert result.status == "COMPLETE" and result.report["backend"] == plan.backend
     assert result.report["d_min"] == result.report["completed_through_length"] == 2
@@ -844,14 +844,15 @@ def test_binary_transposition_window_preserves_labels_and_coverage(tmp_path, mon
     window = {"direction": direction, "goal_mode": "window", "extra_steps": 2, "max_lineage_bytes": 0}
 
     with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
-        full = session.solve(graph, targets=targets, **window)
-        partial = session.solve(graph, targets=targets, max_paths=3, **window)
+        full = session.solve(graph, targets=iter(targets), **window)
+        partial = session.solve(graph, targets=iter(targets), preset="maxmemory", max_paths=3, **window)
 
     assert full.status == "COMPLETE" and full.report["backend"] == "analytic_binary_transposition_window"
     assert full.report["lineage_storage"] == "none"
     assert full.report["d_min"] == 1 and full.report["completed_through_length"] == 3
     assert _records(full) == expected
     assert partial.status == "INCOMPLETE" and partial.report["stop_reason"] == "PATH_LIMIT"
+    assert partial.report["backend"] == full.report["backend"]
     assert partial.report["completed_through_length"] == 1 and partial.report["path_count"] == 3
     partial_records = _records(partial)
     assert first_layer <= partial_records <= expected
@@ -1237,7 +1238,7 @@ def test_bidirectional_analytic_matrix_preflight_timeout_saves_report(tmp_path, 
         with pytest.raises(ValueError, match="PATH_TARGET_SHAPE"):
             session.solve(graph, targets=[[1]], max_seconds=1.0, **options)
         with pytest.raises(ValueError, match="PATH_MAX_PATHS"):
-            session.solve(graph, targets=targets, max_seconds=1.0, max_paths=-1, **options)
+            session.solve(graph, targets=iter([[1]]), max_seconds=1.0, max_paths=-1, **options)
 
     assert stopped.status == "INCOMPLETE" and stopped.report["stop_reason"] == "TIME_LIMIT"
     assert stopped.report["targets"] == targets[:2] and stopped.report["max_seconds"] == 1.0

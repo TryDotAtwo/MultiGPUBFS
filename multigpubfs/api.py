@@ -1289,7 +1289,7 @@ class BfsSession:
                 return cluster.solve(self, graph, output, options)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
-            from .path_search import _select_analytic_path, solve
+            from .path_search import _deadline, _graph_and_targets, _path_options, _select_analytic_path, solve
 
             devices = self._devices or self._local_devices
             if devices is None and self._gpus is not None:
@@ -1313,10 +1313,19 @@ class BfsSession:
                 native = self._native_nearest(devices, direction, window=goal_mode == "window",
                                               maxmemory=preset == "maxmemory")
             distributed = native is not None and isinstance(native[2], tuple) and len(native[2]) > 1
+            native_requested = compact or path_setting == "1" or distributed
+            target_count = None
+            if self._tune == "auto" and native_mode and not native_requested:
+                # Quote the same distinct goals that solve will search. The
+                # callers may supply a one-shot iterable rather than a list.
+                _deadline(max_seconds, selection_started)
+                _path_options(**{key: value for key, value in options.items()
+                                 if key not in ("max_seconds", "lineage_dir")})
+                graph, targets = _graph_and_targets(graph, None, targets)
+                target_count = len(targets)
             deadline, analytic = _select_analytic_path(
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
-                native_requested=compact or path_setting == "1" or distributed,
-                target_count=len(targets) if type(targets) in (list, tuple) else None,
+                native_requested=native_requested, target_count=target_count,
             )
             started = selection_started if deadline is not None else None
             if analytic:
