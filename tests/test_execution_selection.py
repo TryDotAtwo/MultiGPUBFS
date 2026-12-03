@@ -2827,6 +2827,50 @@ def test_final_round_can_disqualify_direct_rank_screening_winner():
     assert evidence["speed_status"] == "UNVERIFIED"
 
 
+@pytest.mark.parametrize("final_schedule", ["unchanged", "different", "missing", "dormant"])
+def test_balanced_full_dense_owner_finalists_bind_the_actual_schedule(final_schedule):
+    adaptive, control = "ranked_dense_adaptive", "ranked_dense_adaptive_control"
+    times = {"baseline": (1.2, 1.0), adaptive: (1.0, 0.85), control: (1.4, 1.35), "other": (5.0, 5.0)}
+    calls = dict.fromkeys(times, 0)
+    geometry = dict(world=3, shards=1, batch=512, queue_capacity=4096, capacity=32768, state_bytes=8)
+
+    def launch(candidate, target, depth, phase_end):
+        final = calls[candidate] > 0
+        calls[candidate] += 1
+        seconds = times[candidate][final]
+        if candidate != adaptive and final and final_schedule in ("missing", "dormant"):
+            return _prefix_report(0, seconds)
+        rank = {"admitted_batch": 512}
+        if candidate == adaptive:
+            rank["dense_owner_adaptation_enabled"] = True
+            if not final or final_schedule != "dormant":
+                rank.update(dense_owner_migrated_at=2, dense_owner_migration_depths=[2])
+                if not final or final_schedule != "missing":
+                    rank["dense_owner_migration_pairs"] = [[0, 2 if final and final_schedule == "different" else 1]]
+        return dict(_prefix_report(32, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    world=3, rank_plans=[geometry] * 3, segment_memory_by_rank=[rank] * 3)
+
+    winner, evidence = choose_execution(_binary_graph(), times, "balanced", monotonic() + 30, launch)
+    assert evidence["screening"]["selected"] == adaptive
+    if final_schedule in ("missing", "dormant"):
+        assert winner == evidence["selected"] == "baseline"
+        assert evidence["speed_status"] == "UNVERIFIED"
+        attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == adaptive)
+        if final_schedule == "missing":
+            assert attempt["comparison_excluded"] == "DENSE_OWNER_SCHEDULE_NOT_VERIFIED"
+        else:
+            assert attempt.get("comparison_excluded") is None
+            assert attempt["dense_owner_migration_pairs"] == []
+    else:
+        assert winner == evidence["selected"] == adaptive
+        if final_schedule == "unchanged":
+            assert evidence["timing_basis"] == "two_round_mean_native_seconds"
+            assert evidence["selected_dense_owner_migration_pairs"] == [[0, 1]]
+        else:
+            assert evidence["compared_seconds"][adaptive] == pytest.approx(0.85)
+            assert evidence["selected_dense_owner_migration_pairs"] == [[0, 2]]
+
+
 def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exchange():
     from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ARM
 

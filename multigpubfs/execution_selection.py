@@ -3094,7 +3094,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "DIRECT_RANK_PLAN_NOT_VERIFIED", "SEGMENTED_EXCHANGE_NOT_VERIFIED", "HASH_FULL_HISTORY_NOT_VERIFIED",
             "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED", "DENSE_COLOR_PLAN_NOT_VERIFIED",
             "LOOP_FREE_ROUTE_NOT_VERIFIED", "DENSE_GENERATION_PLAN_NOT_VERIFIED",
-            "MIXED_INTERVAL_PLAN_NOT_VERIFIED", "COMPACT_CAROUSEL_NOT_VERIFIED",
+            "MIXED_INTERVAL_PLAN_NOT_VERIFIED", "COMPACT_CAROUSEL_NOT_VERIFIED", "DENSE_OWNER_SCHEDULE_NOT_VERIFIED",
         }
     }
     rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
@@ -3105,6 +3105,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                              if isinstance(final.get(_dense_color_comparison_key(arm)), str))
     if isinstance(final.get("dense_direct_owner_comparison"), str):
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
+    if winner == DENSE_OWNER_ARM:
+        migration_depths = screening.get("selected_dense_owner_migration_depths") or ()
+        if migration_depths and any(
+            row["candidate"] == winner and row.get("dense_owner_adaptation_enabled") is True
+            and row.get("dense_owner_migration_pairs") == []
+            and row.get("rank_geometry") == screening.get("selected_rank_geometry")
+            and row.get("admitted_batches") == screening.get("selected_admitted_batches")
+            and row["last_depth"] + int(row.get("scope") == "FULL_BFS") > migration_depths[0]
+            for row in final["attempts"]
+        ):
+            rejected_in_final.add(winner)
     if isinstance(final.get("dense_mixed_interval_comparison"), str):
         rejected_in_final.add(DENSE_MIXED_INTERVAL_ARM)
     if final.get("compact_carousel_comparison") in ("CONTROL_GEOMETRY_UNVERIFIED", "MATCHED_CONTROL_FASTER_OR_EQUAL"):
@@ -3171,6 +3182,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
             fields = ("rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
                       "dense_weighted_interval_geometry", "dense_weighted_interval_workspace",
+                      "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
                       "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy")
             if len(final_times) > 1 and all(
                 key in earlier and not later[key].get("reused_full_pilot")
