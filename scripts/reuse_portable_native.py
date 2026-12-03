@@ -68,6 +68,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             ".github/workflows/package-native.yml",
             ".github/workflows/upload-existing-native-release.yml",
             ".github/workflows/verify-pip-release.yml",
+            "scripts/benchmark_segmented_presets.py",
             "scripts/reuse_portable_native.py",
         }:
             continue

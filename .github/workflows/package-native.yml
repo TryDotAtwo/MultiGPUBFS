@@ -77,6 +77,8 @@ jobs:
         run: |
           python3 -m pip install pytest
           python3 -m pytest -q tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py -k "loop_filter or dense_pull or hash_hybrid or reused_for_the_same_definition or direct_owner_adaptation or two_bit_storage"
+      - name: Check paired benchmark and Registry export contracts
+        run: python3 -m pytest -q tests/test_segmented_preset_acceptance.py
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
         env:
@@ -198,7 +200,7 @@ jobs:
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
                   required += ('bitmap_dense_xor_i64_states_v1',)
                   if os.environ['FRESH_TARGET'] or os.environ.get('REUSE_MATCHING_CUDA') == '1':
-                      required += ('bitmap_dense_local_ranked_colors_v1',)
+                      required += ('bitmap_dense_local_ranked_colors_v1', 'segmented_wide_sender_filter_auto_v1')
               missing=[key for key in required if capabilities.get(key) is not True]
               assert not missing, (missing, capabilities)
           if os.environ['FRESH_TARGET'] in {'sm70', 'universal'}:
