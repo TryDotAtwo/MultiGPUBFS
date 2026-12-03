@@ -1098,7 +1098,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       sampling.close()
       log.close()
     if refusal is not None:
-     raise _retire_external_preseed_refusal(store,label,rank,world,job,cluster,refusal,output)
+     error=_retire_external_preseed_refusal(store,label,rank,world,job,cluster,refusal,output)
+     from .failure_evidence import preserve_native_failure
+     preserve_native_failure([job],output,error,when='after_cleanup')
+     raise error
     if path_targets is not None:
      local=json.loads((folder/f'rank-{rank}'/'path.json').read_text(encoding='utf-8'))
      from .generic_session import path_workspace
