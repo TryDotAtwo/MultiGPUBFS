@@ -203,6 +203,62 @@ def _execution_geometry_matches(report, geometry, world):
     )
 
 
+def compact_carousel_geometry(graph, native, environments, inventory, deadline, *, scratch=None):
+    """Choose one cold, jointly admitted launch geometry for compact exchange."""
+    from .memory_admission import COMPACT_CAROUSEL_ARM
+    from .process_control import ProfileBudgetExpired, profile_budget
+    from .shard_policy import choose_segmented_shards
+
+    control = 'segmented_exchange_compact'
+    # A generation control is also timed against other mechanisms. Keep its
+    # geometry independent of a carousel-only comparison.
+    if not inventory or any(key not in environments for key in (control, COMPACT_CAROUSEL_ARM)):
+        return None
+    baseline = environments[control]
+    challenger = environments[COMPACT_CAROUSEL_ARM]
+    started = time.monotonic()
+    if len(inventory) < 2 or deadline - started < 2:
+        return None
+    with tempfile.TemporaryDirectory(prefix='execution-carousel-', dir=scratch) as temporary:
+        directory = Path(temporary)
+        definition = directory / 'graph.json'
+        definition.write_text(graph.to_json(), encoding='utf-8')
+
+        def plan(env, shards, batch=None):
+            return _execution_graph_plan(native, env, definition, directory, inventory, shards, batch)
+
+        try:
+            with profile_budget(min(deadline, started + 2)):
+                seed = plan(baseline, 1)
+                if seed is None:
+                    return None
+                shards = choose_segmented_shards(
+                    graph, seed, bitmap=False, env=baseline,
+                    target_rows=int(baseline['MGBFS_SEGMENT_MAX_ROWS']),
+                )['target_shards']
+                left = seed if shards == 1 else plan(baseline, shards)
+                right = plan(challenger, shards)
+                if left is None or right is None:
+                    return None
+                if not all(len(item['rank_plans']) == len(inventory) for item in (left, right)):
+                    return None
+                batch = min(rank['batch'] for item in (left, right) for rank in item['rank_plans'])
+                common = (shards, batch)
+                left = left if _execution_geometry_matches(left, common, len(inventory)) else plan(baseline, *common)
+                right = right if _execution_geometry_matches(right, common, len(inventory)) else plan(challenger, *common)
+        except (ProfileBudgetExpired, subprocess.TimeoutExpired):
+            return None
+    if not all(item is not None and _execution_geometry_matches(item, common, len(inventory))
+               and all(row.get('compact_transport') is True and row.get('history_algorithm') == 'HASH'
+                       and not row.get('compact_route_lookahead')
+                       and row.get('compact_packet_slots', 1) == row.get('compact_receive_slots', 1) == slots
+                       for row in item['rank_plans'])
+               for item, slots in ((left, 1), (right, 3))):
+        return None
+    weights = [min(a['capacity'], b['capacity']) for a, b in zip(left['rank_plans'], right['rank_plans'])]
+    return {'control': control, 'shards': shards, 'batch': batch, 'owner_weights': weights}
+
+
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
                                    geometry_by_arm=None):
     """Validate each arm's complete GPU allocations before spending a pilot slot."""
@@ -261,13 +317,14 @@ def _execution_pilot_bound(graph):
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
-                               geometry_by_arm=None, soft_deadline_capable=False):
+                               geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import DORMANT_MIXED_PULL_STATUS, check_hash_dedup_receipt, choose_execution, execution_trial_bound
     from .external_pilots import launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
-    from .launch import _rank_launch_config, _with_packet_job_token
-    from .memory_admission import DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, HASH_DEDUP_ARMS, bitmap_owner_interval_kind
+    from .launch import _pin_segmented_owner_weights, _rank_launch_config, _with_packet_job_token
+    from .memory_admission import (COMPACT_CAROUSEL_ARM, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL,
+                                   HASH_DEDUP_ARMS, bitmap_owner_interval_kind)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -288,12 +345,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         definition.write_text(graph.to_json(), encoding='utf-8')
         digest = graph.digest()
         trial_plans = []
+        carousel_geometry = None
 
         def admit_cold(variant, cutoff):
             key, depth, soft_deadline = variant
             env = environments[key]
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
             geometry = geometry_by_arm.get(key)
+            pin = (carousel_geometry if carousel_geometry is not None
+                   and key in (COMPACT_CAROUSEL_ARM, carousel_geometry['control']) else None)
+            if pin is not None:
+                geometry = (pin['shards'], pin['batch'])
             try:
                 with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
                     if geometry is None:
@@ -314,6 +376,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 return None
             if plan is None:
                 return None
+            if pin is not None:
+                plan = _pin_segmented_owner_weights(plan, pin['owner_weights'])
             config = _with_packet_job_token(
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
@@ -335,6 +399,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return report
 
         def choose(end, probe):
+            nonlocal carousel_geometry
+            if owner_pin_capable and COMPACT_CAROUSEL_ARM in candidates:
+                carousel_geometry = compact_carousel_geometry(
+                    graph, native, {key: environments[key] for key in candidates if key in environments}, cold,
+                    time.monotonic() + max(0.0, end - time.perf_counter()), scratch=directory,
+                )
             depth, states, certified_layers = _execution_pilot_bound(graph)
             soft_deadline = (soft_deadline_capable and preset == 'balanced' and not save_all_states
                              and certified_layers is None)
@@ -400,6 +470,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 geometry = {'shards': selected_plan['plan']['shards'],
                             'batch': selected_plan['plan']['batch'],
                             'admission': None if completion_fallback else batch_profile_geometry(selected_plan)}
+                if selected_plan.get('segmented_owner_weights') is not None:
+                    geometry['owner_weights'] = selected_plan['segmented_owner_weights']
             return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
@@ -414,6 +486,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
 def readmit_external_execution(graph, native, env, inventory, cluster, geometry):
     """Recheck live capacity for the measured shard and batch geometry."""
+    from .launch import _pin_segmented_owner_weights
     from .segmented_profile import batch_profile_geometry
 
     with tempfile.TemporaryDirectory(prefix='execution-admit-', dir=cluster.scratch) as temp:
@@ -421,6 +494,8 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
         plan = _execution_graph_plan(native, env, definition, directory, inventory, geometry['shards'], geometry['batch'])
+    if plan is not None and geometry.get('owner_weights') is not None:
+        plan = _pin_segmented_owner_weights(plan, geometry['owner_weights'])
     if plan is None or (geometry['admission'] is not None and
                         batch_profile_geometry(plan) != geometry['admission']):
         return None

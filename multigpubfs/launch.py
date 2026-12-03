@@ -32,6 +32,21 @@ _COLD_HISTORY_ENV = ('MGBFS_SEGMENT_HISTORY_DIRECTORY', 'MGBFS_SEGMENT_HISTORY_R
                      'MGBFS_SEGMENT_HISTORY_DISK_BYTES')
 _COLD_HISTORY_RANK_BUDGET = '_MGBFS_EXACT_HISTORY_RANK_BUDGET_CAPABLE'
 
+def _pin_segmented_owner_weights(admission, weights):
+ if (not 2<=len(weights)<=128 or len(weights)!=len(admission['rank_plans'])
+     or any(type(weight) is not int or not 0<weight<1<<64 for weight in weights)):
+  raise ValueError('SEGMENTED_OWNER_PIN_WEIGHTS')
+ total=sum(weights)
+ domain=1<<32
+ cuts=[0]
+ prefix=0
+ for index,weight in enumerate(weights):
+  prefix+=weight
+  nominal=(prefix*domain+total-1)//total
+  cuts.append(min(domain-len(weights)+index+1,max(cuts[-1]+1,nominal)))
+ return dict(admission,owner_cuts=cuts,segmented_owner_weights=weights)
+
+
 def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_targets=None,
                         path_bidirectional=False, path_window=None, path_max_depth=None, save_all_states=False):
  if admission['graph_digest']!=digest:raise RuntimeError('GRAPH_ADMISSION_IDENTITY')
@@ -278,7 +293,7 @@ def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0):
 
 from .work_limits import normalize, wire, remaining as remaining_work, phase_expired
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -834,6 +849,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if _registry_recipe is not None:
    from .profile_selection import registry_launch_admission
    raw_admission=registry_launch_admission(raw_admission,_registry_recipe)
+  if _segmented_owner_weights is not None:
+   raw_admission=_pin_segmented_owner_weights(raw_admission,_segmented_owner_weights)
   admission=_rank_launch_config(
    raw_admission,digest,bitmap=memory_backend=='permutation_bitmap',depth=_profile_layers,
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,

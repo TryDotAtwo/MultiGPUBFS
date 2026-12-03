@@ -444,9 +444,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if carousel is not None:
         control_key = compact_carousel_control([row["candidate"] for row in comparable])
         control = next((row for row in comparable if row["candidate"] == control_key), None)
+        geometry = _carousel_rank_geometry(carousel.get("rank_geometry"), carousel["compact_carousel_shape"])
         if control is None:
             evidence["compact_carousel_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
-        elif (not _matched_rank_geometry(carousel, control)
+        elif (geometry is None
+                or geometry != _carousel_rank_geometry(control.get("rank_geometry"), control.get("compact_carousel_shape"))
                 or carousel.get("admitted_batches") is None
                 or carousel["admitted_batches"] != control.get("admitted_batches")
                 or carousel["compact_carousel_shape"] != control.get("compact_carousel_shape")):
@@ -1332,6 +1334,20 @@ def _compact_carousel_shape(report, slots):
                    "batch_hash_merge_rows", "batch_hash_prefix_probe")
     packet_fields = ("producer_rows", "wire_record_bytes_per_row", "wire_state_bytes_per_row", "pack4_direct_owner",
                      "byte_direct_owner", "wide_sender_filter_policy", "rank_prefilter_policy")
+    pin_requested = any("owner_weights_pinned" in rank for rank in ranks)
+    cuts = report.get("owner_cuts")
+    if pin_requested:
+        # A stale pin is a valid exact run, but isn't the requested transport comparison.
+        if (not isinstance(cuts, list) or len(cuts) != len(ranks) + 1
+                or any(rank.get("owner_weights_pinned") is not True
+                       or rank.get("legacy_plan_capacity_is_not_the_segment_limit") is not True
+                       or rank.get("admitted_owner_cuts") != cuts
+                       or any(type(rank.get(key)) is not int or rank[key] <= 0
+                              for key in ("rows_per_bank", "slots_per_segment", "bytes_per_segment"))
+                       for rank in ranks)):
+            return None
+        rank_fields += ("rows_per_bank", "slots_per_segment", "bytes_per_segment",
+                        "capacity_limit_per_rank", "capacity_limit_scope")
     ring = slots == 3
     shape = []
     for plan, rank in zip(plans, ranks):
@@ -1347,7 +1363,17 @@ def _compact_carousel_shape(report, slots):
             return None
         shape.append(dict({key: rank.get(key) for key in rank_fields},
                           **{key: packet.get(key) for key in packet_fields}))
-    return {"owner_cuts": report.get("owner_cuts"), "ranks": shape}
+    result = {"owner_cuts": cuts, "ranks": shape}
+    if pin_requested:
+        result["owner_weights_pinned"] = True
+    return result
+
+
+def _carousel_rank_geometry(geometry, shape):
+    if geometry is not None and shape is not None and shape.get("owner_weights_pinned") is True:
+        # Segmented hash allocates extents independently of this legacy estimate.
+        return [{key: value for key, value in plan.items() if key != "capacity"} for plan in geometry]
+    return geometry
 
 
 def _wide_sender_checkpoints(checkpoints, expanded_depths, totals):
@@ -1439,6 +1465,7 @@ def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
+    selected = selection.get("selected")
     if selection.get("selected") in DENSE_GENERATION_ARMS:
         selection["production_adaptation_confirmed"] = False
         selection.pop("production_dense_generation_parents", None)
@@ -1518,12 +1545,14 @@ def confirms_execution(selection, report):
         selection["production_transport_confirmed"] = realized == exchange
         if realized != exchange:
             return False
-    if selection.get("selected") == COMPACT_CAROUSEL_ARM:
-        shape = _compact_carousel_shape(report, 3)
+    pilot_carousel = selection.get("selected_compact_carousel_shape")
+    if selected == COMPACT_CAROUSEL_ARM or (pilot_carousel and pilot_carousel.get("owner_weights_pinned") is True):
+        shape = _compact_carousel_shape(report, 3 if selected == COMPACT_CAROUSEL_ARM else 1)
         selection["production_transport_confirmed"] = (
-            shape is not None and shape == selection.get("selected_compact_carousel_shape")
+            shape is not None and shape == pilot_carousel
         )
         if not selection["production_transport_confirmed"]:
+            selection["production_performance_status"] = "UNVERIFIED_GEOMETRY"
             return False
     if selection.get("selected") == "ranked_dense_grouped":
         indexes = _dense_prefix_indexes(report)
@@ -1539,7 +1568,6 @@ def confirms_execution(selection, report):
         selection["production_dense_prefix_confirmed"] = confirmed
         if not confirmed:
             return False
-    selected = selection.get("selected")
     expected_color_layout = None
     if selected in DENSE_COLOR_ARMS:
         expected_color_layout = selection.get("selected_dense_color_layout")
@@ -1586,7 +1614,8 @@ def confirms_execution(selection, report):
     geometry = selection.get("selected_rank_geometry")
     if geometry is not None:
         batches = selection.get("selected_admitted_batches")
-        matches = (_rank_geometry(report) == geometry
+        matches = (_carousel_rank_geometry(_rank_geometry(report), pilot_carousel)
+                   == _carousel_rank_geometry(geometry, pilot_carousel)
                    and (batches is None or _admitted_batches(report) == batches))
         selection["production_geometry_confirmed"] = matches
         if not matches:

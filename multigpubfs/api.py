@@ -782,12 +782,14 @@ class BfsSession:
                                            traverse as orbit_traverse)
                     from .autotune import _configuration_digest
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
-                                                     execution_geometry_arms, preflight_execution_candidates)
+                                                     compact_carousel_geometry, execution_geometry_arms,
+                                                     preflight_execution_candidates)
                     from .execution_selection import (check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
-                    from .memory_admission import (TraversalArm, choose_traversal_fallback, cold_history_available,
-                                                   cold_history_coordinate_bytes, compile_traversal_arms, mapped_hash_index_budget,
+                    from .memory_admission import (COMPACT_CAROUSEL_ARM, TraversalArm, choose_traversal_fallback,
+                                                   cold_history_available, cold_history_coordinate_bytes,
+                                                   compile_traversal_arms, mapped_hash_index_budget,
                                                    ranked_dense_owner_arms)
                     from .process_control import ProfileBudgetExpired
 
@@ -938,8 +940,16 @@ class BfsSession:
                         )
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback
+                        carousel_geometry = None
                         if len(candidates) > 1 and time_for_probe and time.monotonic() < phase_limit:
                             pilot_attempted = True
+                            if (COMPACT_CAROUSEL_ARM in candidates and 'segmented_exchange_compact' in candidates
+                                    and capabilities.get('graph_segmented_owner_pin_v1') is True):
+                                carousel_geometry = compact_carousel_geometry(
+                                    graph, native, {key: prepare[key]() for key in (
+                                        COMPACT_CAROUSEL_ARM, 'segmented_exchange_compact',
+                                    )}, probe_inventory, phase_limit,
+                                )
 
                             def probe(key, target, depth, end):
                                 sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
@@ -951,7 +961,15 @@ class BfsSession:
                                                                 pilot_deadline=end)
                                     else:
                                         arm = configurations[key]
-                                        actual = launch(arm.memory, capabilities, target=target, phase_end=end,
+                                        memory = arm.memory
+                                        if (carousel_geometry is not None
+                                                and key in (COMPACT_CAROUSEL_ARM, carousel_geometry['control'])):
+                                            memory = replace(memory, launch_options=dict(
+                                                memory.launch_options, shards=carousel_geometry['shards'],
+                                                _batch=carousel_geometry['batch'],
+                                                _segmented_owner_weights=carousel_geometry['owner_weights'],
+                                            ))
+                                        actual = launch(memory, capabilities, target=target, phase_end=end,
                                                         probe_depth=depth, probe_inventory=probe_inventory,
                                                         preset_override=arm.preset)
                                         requested = geometry_by_arm.get(key)
@@ -997,7 +1015,8 @@ class BfsSession:
                             )
                             identity = (graph.digest(), preset, save_all_states, tuple(candidates),
                                         recipes, orbit_recipes, archive_filesystem,
-                                        self._pool.worker_identity(native, devices, env), _configuration_digest(env))
+                                        self._pool.worker_identity(native, devices, env), _configuration_digest(env),
+                                        json.dumps(carousel_geometry, sort_keys=True))
 
                             def cache_key(rows):
                                 if rows is None:
@@ -1069,6 +1088,12 @@ class BfsSession:
                                 options.setdefault("shards", shards.pop())
                                 options.setdefault("_batch", batches.pop())
                                 memory = replace(memory, launch_options=options)
+                        if (carousel_geometry is not None and selected == execution_selection['selected']
+                                and execution_selection.get('selected_compact_carousel_shape', {}).get(
+                                    'owner_weights_pinned') is True):
+                            memory = replace(memory, launch_options=dict(
+                                memory.launch_options, _segmented_owner_weights=carousel_geometry['owner_weights'],
+                            ))
                         execution_selection["launch_segment_strategy"] = memory.strategy
                         fallback = default
                     elif excluded:

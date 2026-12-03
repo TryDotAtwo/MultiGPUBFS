@@ -726,9 +726,10 @@ def test_segmented_exchange_must_match_every_ranks_receipt(preset, transport, al
     assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
 
 
-@pytest.mark.parametrize("control_has_shape", [False, True])
-@pytest.mark.parametrize("generation_transfer", [False, True])
-def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, generation_transfer):
+@pytest.mark.parametrize(("control_has_shape", "generation_transfer", "pinned"), [
+    (False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, False, True),
+])
+def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, generation_transfer, pinned):
     from dataclasses import replace
 
     from multigpubfs.api import _traversal_exchange_env
@@ -767,6 +768,8 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     def launch(candidate, _target, depth, _deadline):
         ring = candidate == COMPACT_CAROUSEL_ARM
         packet = None
+        cuts = None
+        pin_evidence = {}
         plan = dict(world=2, shards=1, batch=128, queue_capacity=256, capacity=4096, state_bytes=8)
         if candidate != "current":
             plan["compact_transport"] = True
@@ -778,10 +781,18 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
                               producer_rows=256, wire_record_bytes_per_row=32, wire_state_bytes_per_row=16)
                 if ring:
                     plan.update(compact_packet_slots=3, compact_receive_slots=3)
+            if pinned:
+                cuts = [0, 1 << 31, 1 << 32]
+                plan["capacity"] = 2048 if ring else 4096
+                pin_evidence = dict(owner_weights_pinned=True, admitted_owner_cuts=cuts,
+                                    legacy_plan_capacity_is_not_the_segment_limit=True,
+                                    rows_per_bank=512, slots_per_segment=1024, bytes_per_segment=16_384,
+                                    capacity_limit_per_rank=None, capacity_limit_scope="all visited states per rank")
         elapsed = 1.0 if ring else 2.0 if candidate == control else 3.0
-        return dict(_prefix_report(depth, elapsed), world=2, rank_plans=[plan.copy() for _ in range(2)],
+        return dict(_prefix_report(depth, elapsed), world=2, owner_cuts=cuts, rank_plans=[plan.copy() for _ in range(2)],
                     segment_memory_by_rank=[dict(exact_exchange=True, packet_transport=packet.copy() if packet else None,
-                                                 admitted_batch=128, segment_strategy="warp", resident_codec="unpacked-soa")
+                                                 admitted_batch=128, segment_strategy="warp", resident_codec="unpacked-soa",
+                                                 **pin_evidence)
                                             for _ in range(2)])
 
     candidates = order_execution_candidates(("current", COMPACT_CAROUSEL_ARM, control), {})
@@ -794,9 +805,53 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     assert selected == COMPACT_CAROUSEL_ARM
     assert evidence["compact_carousel_comparison"]["control"] == control
     production = launch(selected, None, 16, None)
+    if pinned:
+        production["rank_plans"][0]["capacity"] = 3072
     assert confirms_execution(evidence, production)
+    if pinned:
+        rank = production["segment_memory_by_rank"][-1]
+        rank["rows_per_bank"] = 256
+        assert not confirms_execution(evidence, production)
+        rank["rows_per_bank"] = 512
+        rank["owner_weights_pinned"] = False
+        assert not confirms_execution(evidence, production)
+        rank["owner_weights_pinned"] = True
     production["segment_memory_by_rank"][-1]["packet_transport"]["rx_exchange_slots"] = 1
     assert not confirms_execution(evidence, production)
+
+
+def test_carousel_plans_one_batch_and_owner_weights_across_both_arms(monkeypatch, tmp_path):
+    from multigpubfs import distributed_launch, shard_policy
+    from multigpubfs.launch import _pin_segmented_owner_weights
+    from multigpubfs.memory_admission import COMPACT_CAROUSEL_ARM
+
+    control = "segmented_exchange_compact"
+    capacities = {1: [900, 600], 3: [400, 700]}
+    calls = []
+
+    def plan(_native, env, _graph, _directory, inventory, shards, batch):
+        slots = env["slots"]
+        assert len(inventory) == 2
+        calls.append((slots, shards, batch))
+        plans = [dict(shards=shards, batch=batch or (128 if slots == 1 else 64), capacity=capacity,
+                      compact_transport=True, history_algorithm="HASH", compact_packet_slots=slots,
+                      compact_receive_slots=slots)
+                 for capacity in capacities[slots]]
+        return dict(plan=plans[0], rank_plans=plans)
+
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *args, **kwargs: {"target_shards": 2})
+    environments = {key: {"slots": slots, "MGBFS_SEGMENT_MAX_ROWS": "1024"}
+                    for key, slots in ((control, 1), (COMPACT_CAROUSEL_ARM, 3))}
+    shared = distributed_launch.compact_carousel_geometry(
+        _binary_graph(), "native", environments, [{}, {}], monotonic() + 5, scratch=tmp_path,
+    )
+    assert shared == dict(control=control, shards=2, batch=64, owner_weights=[400, 600])
+    assert calls == [(1, 1, None), (1, 2, None), (3, 2, None), (1, 2, 64)]
+    recorded = {"rank_plans": [{"capacity": 900}, {"capacity": 600}]}
+    pinned = _pin_segmented_owner_weights(recorded, shared["owner_weights"])
+    assert pinned["owner_cuts"] == [0, 1_717_986_919, 1 << 32]
+    assert pinned["rank_plans"] == recorded["rank_plans"]
 
 
 @pytest.mark.parametrize("candidate", ["ranked_dense_adaptive", "hash_generation_adaptive", "ranked_dense_xor_pull"])
