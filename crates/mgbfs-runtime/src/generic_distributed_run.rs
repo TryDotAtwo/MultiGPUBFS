@@ -1050,6 +1050,7 @@ mod bucket_width_tests {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
+    let rank_started = Instant::now();
     let segmented = std::env::var("MGBFS_EXPERIMENTAL_SEGMENTED24").as_deref() == Ok("1");
     if !segmented {
         let value = match std::env::var("MGBFS_SEGMENT_STRATEGY") {
@@ -1264,6 +1265,33 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err("SIZE_PROFILE_BASE_MISSING".into());
         }
         let seconds: u64 = args[5].parse().map_err(|_| "CLI_GRAPH_SECONDS")?;
+        // Each supervisor derives this budget from the rank's local wall lease.
+        // Only the resulting stop vote is collective.
+        let soft_deadline = match std::env::var("MGBFS_PROFILE_SOFT_DEADLINE_MS") {
+            Ok(value) => {
+                if !segmented
+                    || launch.profile_max_layers.is_none()
+                    || launch.path_targets.is_some()
+                    || launch.save_all_states
+                {
+                    return Err("PROFILE_SOFT_DEADLINE_REQUIRES_SEGMENTED_COUNT_PILOT".into());
+                }
+                let millis = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&millis| millis > 0)
+                    .ok_or("PROFILE_SOFT_DEADLINE_INVALID")?;
+                Some(
+                    rank_started
+                        .checked_add(Duration::from_millis(millis))
+                        .ok_or("PROFILE_SOFT_DEADLINE_INVALID")?,
+                )
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("PROFILE_SOFT_DEADLINE_INVALID".into());
+            }
+        };
         // Profiles and routes can run inside the same resident worker. Only a full
         // segmented traversal is eligible for a terminal witness.
         let terminal_depth =
@@ -1283,10 +1311,11 @@ pub fn run(args: &[String]) -> Result<()> {
             packet_job_token,
             target_digest,
             terminal_depth,
+            soft_deadline,
         ))
     })();
     if let Some(agreement) = &ready {
-        let descriptor=validated.as_ref().ok().map(|(_,plans,seconds,packet_job_token,target_digest,terminal_depth)| {
+        let descriptor=validated.as_ref().ok().map(|(_,plans,seconds,packet_job_token,target_digest,terminal_depth,_)| {
    let mut descriptor = serde_json::json!({"schema":1,"graph_digest":launch.graph_digest,"devices":launch.devices,"plan":launch.plan,"owner_cuts":launch.owner_cuts,"packet_job_token":packet_job_token});
    if let Some(depth) = terminal_depth {
     descriptor["terminal_evidence_depth"] = serde_json::json!(depth);
@@ -1306,7 +1335,7 @@ pub fn run(args: &[String]) -> Result<()> {
   });
         agreement.agree("arguments", &validated, descriptor.as_ref())?;
     }
-    let (g, plans, seconds, packet_job_token, _, terminal_depth) = validated?;
+    let (g, plans, seconds, packet_job_token, _, terminal_depth, soft_deadline) = validated?;
     crate::native_fault::reset(Some(rank), Some(launch.devices[rank as usize]));
     let rank_plan = plans[rank as usize].clone();
     if let Some(agreement) = &ready {
@@ -1394,6 +1423,7 @@ pub fn run(args: &[String]) -> Result<()> {
             &id,
             packet_job_token,
             seconds,
+            soft_deadline,
             output,
             ready.as_ref().ok_or("SEGMENTED_HOST_AGREEMENT_MISSING")?,
             segmented_nearest,
@@ -1673,6 +1703,7 @@ fn run_segmented(
     id: &[u8; 128],
     packet_job_token: Option<PacketJobToken>,
     seconds: u64,
+    soft_deadline: Option<Instant>,
     output: &Path,
     ready: &crate::segmented_host_ready::HostAgreement,
     nearest: bool,
@@ -1928,7 +1959,9 @@ fn run_segmented(
             .is_some_and(|limit| layers > limit as usize)
         {
             3
-        } else if seconds != 0 && start.elapsed() >= Duration::from_secs(seconds) {
+        } else if (seconds != 0 && start.elapsed() >= Duration::from_secs(seconds))
+            || soft_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             2
         } else {
             0
