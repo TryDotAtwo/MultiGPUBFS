@@ -83,10 +83,11 @@ class Worker:
  def submit(self,command,args,env):
   if self.job is not None and self.job.poll() is None:raise RuntimeError('GENERIC_SESSION_CONCURRENT_JOB')
   if self.process.poll() is not None or _job_failed(self.job):raise RuntimeError('GENERIC_SESSION_FAILED_NO_RESTART')
-  job=Job(self,self.sequence);job.command=command;self.job=job
+  job=Job(self,self.sequence);job.command=command
   path=self.root/f'job-{self.sequence:08}.json';tmp=path.with_suffix('.tmp')
   env=dict(env,MGBFS_JOB_PHASE_PATH=str(self.root/f'phase-{self.sequence:08}.json'),MGBFS_JOB_SEQUENCE=str(self.sequence),MGBFS_JOB_CANCEL_PATH=str(self.root/f'cancel-{self.sequence:08}'))
-  tmp.write_text(json.dumps(dict(schema=1,sequence=self.sequence,command=command,args=args,env={k:v for k,v in env.items() if k.startswith(('MGBFS_','NCCL_'))})));os.replace(tmp,path);self.sequence+=1
+  tmp.write_text(json.dumps(dict(schema=1,sequence=self.sequence,command=command,args=args,env={k:v for k,v in env.items() if k.startswith(('MGBFS_','NCCL_'))})));os.replace(tmp,path)
+  self.job=job;self.sequence+=1
   return job
  def close(self):
   (self.root/'shutdown').touch()
@@ -329,12 +330,12 @@ def launch_group_selection(native,devices,env):
  _active.select(native,devices,env)
  return (_active,_active.generation,tuple(_active.workers),str(native),tuple(devices))
 
-def warm_owner_pilot_selection(native, devices, env, inventory):
- """Pin an already idle, all-rank warm group without activating or replacing it."""
+def owner_pilot_selection(native, devices, env, inventory, *, warmed=True):
+ """Pin an idle group with uniform communicator state, without replacing it."""
  pool=_active
  if (pool is None or pool.poisoned or pool.active_kind!='generic' or pool.nearest_active
      or len(inventory)!=len(devices) or not devices
-     or any(row.get('device')!=device or row.get('nccl_warmed') is not True
+     or any(row.get('device')!=device or row.get('nccl_warmed') is not warmed
             for row,device in zip(inventory,devices))
      or pool.identity!=pool.worker_identity(native,devices,env)):
   return None
@@ -344,8 +345,8 @@ def warm_owner_pilot_selection(native, devices, env, inventory):
   return None
  return (pool,pool.generation,workers,str(native),tuple(devices))
 
-def read_owner_pilot_inventory(selection, env, deadline):
- """Read current memory after both safe pilot retirement acknowledgments."""
+def read_owner_pilot_inventory(selection, env, deadline, *, release_storage=False):
+ """Read current memory from the pinned generation under the pilot deadline."""
  pool,generation,workers,_,_=selection
  if _active is not pool or generation!=pool.generation or workers!=tuple(pool.workers):
   raise RuntimeError('OWNER_LAYOUT_RESIDENT_GENERATION_CHANGED')
@@ -353,10 +354,12 @@ def read_owner_pilot_inventory(selection, env, deadline):
   from .process_control import ProfileBudgetExpired
   raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
  try:
-  jobs=[worker.submit('inventory',[],env) for worker in workers]
-  for job in jobs:
-   if job.wait(max(0.,deadline-.15-time.monotonic())):
-    raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED '+repr(job.response))
+  commands=('release-memory','inventory') if release_storage else ('inventory',)
+  for command in commands:
+   jobs=[worker.submit(command,[],env) for worker in workers]
+   for job in jobs:
+    if job.wait(max(0.,deadline-.15-time.monotonic())):
+     raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED '+repr(job.response))
  except BaseException as error:
   survivors=invalidate_launch_group(selection,deadline)
   if not isinstance(error,Exception):raise

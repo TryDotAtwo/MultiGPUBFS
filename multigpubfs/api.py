@@ -726,7 +726,7 @@ class BfsSession:
                     self._execution_profiles.pop(execution_cache_key, None)
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
-                       probe_inventory=None, preset_override=None, prepare_execution=False):
+                       probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -740,7 +740,9 @@ class BfsSession:
                     options.setdefault("bitmap_owner_layout", "auto")
                 kwargs = {} if not probing else {"_profile_layers": probe_depth,
                                                   "_profile_deadline": phase_end,
-                                                  "_profile_isolated": True}
+                                                  "_profile_isolated": resident_pilot is None}
+                if resident_pilot is not None:
+                    kwargs["_resident_owner_pilot"] = resident_pilot
                 if prepare_execution:
                     kwargs["_prepare_execution_env"] = True
                 if save_all_states and not prepare_execution:
@@ -809,11 +811,13 @@ class BfsSession:
                     from .execution_selection import (check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
-                    from .memory_admission import (TraversalArm, choose_traversal_fallback, compact_hash_pilot_group,
+                    from .memory_admission import (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
+                                                   MIXED_INTERVAL_ENV, TraversalArm, choose_traversal_fallback,
+                                                   compact_hash_pilot_group,
                                                    cold_history_available, cold_history_coordinate_bytes,
                                                    compile_traversal_arms, mapped_hash_index_budget,
                                                    ranked_dense_owner_arms)
-                    from .process_control import ProfileBudgetExpired
+                    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
                     dense_status = {}
                     candidate, geometry = automatic_dense(
@@ -983,7 +987,52 @@ class BfsSession:
                                     options['segment_rows'] = shared['segment_rows']
                                 return replace(memory, launch_options=options)
 
+                            resident_arms = (DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM)
+                            pilot_selection = None
+                            pilot_used = False
+
+                            def resident_setup(key, end):
+                                nonlocal pilot_selection
+                                from .owner_layout import _ResidentOwnerPilot
+
+                                if (key not in resident_arms or preset != "balanced" or save_all_states
+                                        or not all(arm in candidates for arm in resident_arms)):
+                                    return None, probe_inventory
+                                if pilot_selection is None:
+                                    pair = [prepare[arm]() for arm in resident_arms]
+                                    # Across the two arms only the owner layout may change.
+                                    scoped = [dict((name, value) for name, value in settings.items()
+                                                   if name != MIXED_INTERVAL_ENV) for settings in pair]
+                                    pilot_selection = False
+                                    if scoped[0] == scoped[1] and scoped[0].get(_PACKET_ADDR):
+                                        live = load_inventory()
+                                        warmed = live[0].get("nccl_warmed") if live else None
+                                        if type(warmed) is bool:
+                                            pilot_selection = generic_session.owner_pilot_selection(
+                                                native, devices, scoped[0], live, warmed=warmed,
+                                            ) or False
+                                if pilot_selection is False:
+                                    return None, probe_inventory
+                                if not pilot_selection:
+                                    raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_RETIRED")
+                                if end - time.monotonic() < 0.8:
+                                    raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+                                launch_env = prepare[key]()
+                                fresh = generic_session.read_owner_pilot_inventory(
+                                    pilot_selection, launch_env, end, release_storage=pilot_used,
+                                )
+                                warmed = fresh[0].get("nccl_warmed") if fresh else None
+                                if (type(warmed) is not bool or pilot_used and not warmed
+                                        or generic_session.owner_pilot_selection(
+                                            native, devices, launch_env, fresh, warmed=warmed,
+                                        ) != pilot_selection):
+                                    raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_UNAVAILABLE")
+                                return _ResidentOwnerPilot(
+                                    None, pilot_selection, end - 0.40, phase_limit, communicator_warm=warmed,
+                                ), fresh
+
                             def probe(key, target, depth, end):
+                                nonlocal pilot_selection, pilot_used
                                 sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
                                 with sampler as measured:
                                     if key in orbit_requests:
@@ -996,15 +1045,25 @@ class BfsSession:
                                         memory = arm.memory
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
-                                        actual = launch(memory, capabilities, target=target, phase_end=end,
-                                                        probe_depth=depth, probe_inventory=probe_inventory,
-                                                        preset_override=arm.preset)
+                                        resident, arm_inventory = resident_setup(key, end)
+                                        try:
+                                            actual = launch(memory, capabilities, target=target, phase_end=end,
+                                                            probe_depth=depth, probe_inventory=arm_inventory,
+                                                            preset_override=arm.preset, resident_pilot=resident)
+                                        except NativeGraphAdmissionError as error:
+                                            if resident is not None:
+                                                if self._pool.poisoned:
+                                                    raise RuntimeError("EXECUTION_RESIDENT_PILOT_GROUP_UNHEALTHY") from error
+                                                if error.drained_rank_output is not None:
+                                                    # This generation is gone. Do not score the other arm with
+                                                    # different processes after a certified preseed refusal.
+                                                    pilot_selection = ()
+                                            raise
+                                        pilot_used = pilot_used or resident is not None
                                         requested = geometry_by_arm.get(key)
                                         if requested is not None and not _execution_geometry_matches(
                                             actual, requested, len(devices),
                                         ):
-                                            from .process_control import NativeGraphAdmissionError
-
                                             raise NativeGraphAdmissionError("EXECUTION_REQUESTED_GEOMETRY_MISMATCH")
                                         if key in HASH_DEDUP_ARMS:
                                             check_hash_dedup_receipt(actual, arm.memory.strategy)

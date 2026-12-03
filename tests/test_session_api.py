@@ -7,6 +7,100 @@ import multigpubfs.api as api
 from multigpubfs import GraphDefinition, open_session
 
 
+@pytest.mark.parametrize("all_ranks_cold", [True, False])
+def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypatch, all_ranks_cold):
+    from contextlib import nullcontext
+
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, memory_admission
+    from multigpubfs import profile_selection
+    from multigpubfs.memory_admission import (
+        DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
+        TraversalArm, TraversalMemory,
+    )
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    generic = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    dense = TraversalMemory("permutation_bitmap", "atomic", "DENSE_CANDIDATE", {})
+    capabilities = {"segmented_packet_transport_v1": True, "segmented_exact_exchange_v1": True}
+    group = ("pinned",)
+    pair = (DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM)
+    prepared = {"current": TraversalArm(generic, "balanced")}
+    for key in pair:
+        prepared[key] = TraversalArm(dense, "balanced", 6)
+    phases = []
+    launches = []
+
+    def inventory(warm_flags):
+        return [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                     cold_additional_reserve_bytes=256 << 20,
+                     additional_reserve_bytes=(64 if warm else 256) << 20, nccl_warmed=warm)
+                for device, warm in enumerate(warm_flags)]
+
+    def pin(_native, devices, settings, rows, *, warmed):
+        assert devices == (0, 1) and settings[api._PACKET_ADDR] == "127.0.0.1:8000"
+        return group if all(row["nccl_warmed"] is warmed for row in rows) else None
+
+    def refresh(pinned, settings, _end, *, release_storage):
+        assert pinned == group
+        phases.append(release_storage)
+        assert settings.get(MIXED_INTERVAL_ENV) == ("1" if release_storage else None)
+        return inventory([release_storage] * 2)
+
+    def launch(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            if options["memory_backend"] == "permutation_bitmap":
+                _native_env = dict(_native_env, **{api._PACKET_ADDR: "127.0.0.1:8000"})
+                if options.pop("interval_fixture", False):
+                    _native_env[MIXED_INTERVAL_ENV] = "1"
+            return _native_env
+        if "_profile_layers" in options:
+            launches.append((options.get("_profile_isolated"), options.get("_resident_owner_pilot"),
+                             json.loads(_native_env["_MGBFS_PROFILE_INVENTORY"])))
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": actual.digest()}
+
+    def choose(_graph, candidates, _preset, end, probe, **_kwargs):
+        assert set(candidates) == {"current", *pair}
+        for index, key in enumerate(("current", *pair)):
+            probe(key, tmp_path / f"pilot-{index}", 6, end)
+        return "current", {"status": "INCONCLUSIVE", "selected": "current", "attempts": []}
+
+    from dataclasses import replace
+
+    prepared[pair[1]] = replace(prepared[pair[1]], memory=replace(dense, launch_options={"interval_fixture": True}))
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", launch)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory([False, not all_ranks_cold]))
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, capabilities))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
+    monkeypatch.setattr(memory_admission, "compile_traversal_arms", lambda *_a, **_k: dict(prepared))
+    monkeypatch.setattr(memory_admission, "ranked_dense_owner_arms", lambda *_a, **_k: ({}, None))
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    monkeypatch.setattr(api.generic_session, "owner_pilot_selection", pin)
+    monkeypatch.setattr(api.generic_session, "read_owner_pilot_inventory", refresh)
+
+    with open_session(devices=(0, 1), output_root=tmp_path) as session:
+        assert session.bfs(graph).bfs_completed
+
+    assert launches[0][:2] == (True, None)
+    assert phases == ([False, True] if all_ranks_cold else [])
+    if all_ranks_cold:
+        for launch_record, warm in zip(launches[1:], (False, True), strict=True):
+            isolated, pilot, rows = launch_record
+            assert not isolated and pilot.selection == group and pilot.communicator_warm is warm
+            assert [row["nccl_warmed"] for row in rows] == [warm, warm]
+    else:
+        assert all(isolated and pilot is None for isolated, pilot, _rows in launches)
+
+
 def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     definition = tmp_path / "definition.json"

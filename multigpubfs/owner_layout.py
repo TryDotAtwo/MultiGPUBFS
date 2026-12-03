@@ -440,17 +440,18 @@ def _adjacent_pilot_depth(degree):
 
 @dataclass(frozen=True)
 class _ResidentOwnerPilot:
-    admission: dict
+    admission: dict | None
     selection: tuple
     cancel_at: float
     cleanup_deadline: float
+    communicator_warm: bool | None = None
 
 
 def select_local_owner(graph, native, env, baseline, command, directory, preset, deadline, *, relative_order=False):
     from pathlib import Path
 
     from .distributed_launch import _cold_profile_inventory, _match_resident_reserve
-    from .generic_session import read_owner_pilot_inventory, warm_owner_pilot_selection
+    from .generic_session import owner_pilot_selection, read_owner_pilot_inventory
     from .launch import run_graph
     from .native_distribution import runtime_identity
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
@@ -477,7 +478,7 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
     cache = None
     try:
         with profile_budget(min(monotonic() + 0.40, deadline)):
-            selection = warm_owner_pilot_selection(native, devices, env, baseline["inventory"])
+            selection = owner_pilot_selection(native, devices, env, baseline["inventory"])
             hardware = local_profile_hardware(devices, env)
             if hardware is not None:
                 runtime = runtime_identity(native, env)

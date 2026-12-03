@@ -808,10 +808,17 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
        or _profile_deadline is None or memory_backend!='permutation_bitmap'):
     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
    accepted=_resident_owner_pilot.admission
+   if accepted is None and command[1]!='graph-plan':
+    raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_INVENTORY_REQUIRED')
   from .process_control import NativeGraphAdmissionError
   admission_started=time.monotonic()
   try:
-   probe=subprocess.CompletedProcess(command,0,json.dumps(accepted),'') if accepted is not None else native_query(command,capture_output=True,text=True,env=native_env,**({'resident':False} if _profile_isolated else {}))
+   if accepted is not None:
+    probe=subprocess.CompletedProcess(command,0,json.dumps(accepted),'')
+   else:
+    isolated_admission=_profile_isolated or _resident_owner_pilot is not None
+    probe=native_query(command,capture_output=True,text=True,env=native_env,
+                       **({'resident':False} if isolated_admission else {}))
    check_graph_admission(probe)
   except NativeGraphAdmissionError as error:
    if _registry_recipe is None:raise
@@ -929,12 +936,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
    raise
   finally:
+   portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
    preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
-                   and _profile_layers is None and _path_targets is None)
+                   and (_profile_layers is None or portfolio_pilot) and _path_targets is None)
    if failure is not None and selection is not None and jobs:
     from .generic_session import invalidate_launch_group
     if _resident_owner_pilot is not None:
-     survivors=invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
+     survivors=invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline,
+                                       recover_preseed=preseed_refusal)
      if isinstance(failure,RuntimeError) and str(failure)=='AUTOTUNE_PILOT_WALL_DEADLINE':
       # A resident pilot that did not acknowledge cancellation invalidated
       # the production group; the selector must not continue with cyclic.
@@ -1004,10 +1013,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                  launch_wall_seconds=time.monotonic()-started,rank_worker_pids=[p.pid for p in jobs],
                  scope='single host general exact retained-history path; bounded profile evidence in autotune receipt when enabled; larger hardware not verified')
    if _profile_isolated:
-    report['pilot_admission_wall_seconds']=admission_seconds
+    report.update(pilot_admission_wall_seconds=admission_seconds,pilot_launch_mode='isolated')
    if _resident_owner_pilot is not None:
-    report['pilot_communicator_reused_by_rank']=[
-     (job.response or {}).get('cache',{}).get('comm_hits')==1 for job in jobs]
+    hits=[(job.response or {}).get('cache',{}).get('comm_hits') for job in jobs]
+    expected=_resident_owner_pilot.communicator_warm
+    if expected is not None and any(type(hit) is not int or hit!=int(expected) for hit in hits):
+     raise RuntimeError('OWNER_LAYOUT_RESIDENT_COMMUNICATOR_MISMATCH')
+    report.update(pilot_admission_wall_seconds=admission_seconds,pilot_launch_mode='resident',
+                  pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
    return finish(_receipt(output,digest))
