@@ -63,26 +63,55 @@ impl Transition {
     }
 }
 
+struct MergeRun {
+    reader: BufReader<File>,
+    reclaim: Option<(PathBuf, u64)>,
+}
+
+impl MergeRun {
+    fn advance(slot: &mut Option<Self>) -> Result<(Option<Transition>, u64)> {
+        let run = slot.as_mut().expect("merge head owns an open run");
+        if let Some(next) = Transition::read(&mut run.reader)? {
+            return Ok((Some(next), 0));
+        }
+        let Self { reader, reclaim } = slot.take().unwrap();
+        drop(reader);
+        let released = match reclaim {
+            Some((path, bytes)) => {
+                fs::remove_file(path).map_err(io_error)?;
+                bytes
+            }
+            None => 0,
+        };
+        Ok((None, released))
+    }
+}
+
 struct Merge {
-    readers: Vec<BufReader<File>>,
+    readers: Vec<Option<MergeRun>>,
     heads: BinaryHeap<Reverse<(Transition, usize)>>,
     tail: std::vec::IntoIter<Transition>,
 }
 
 impl Merge {
-    fn new(paths: &[PathBuf]) -> Result<Self> {
+    fn new(paths: &[PathBuf], reclaim_consumed: bool) -> Result<Self> {
         let mut merge = Self {
             readers: Vec::new(),
             heads: BinaryHeap::new(),
             tail: Vec::new().into_iter(),
         };
         for path in paths {
-            let mut reader =
-                BufReader::with_capacity(64 << 10, File::open(path).map_err(io_error)?);
+            let file = File::open(path).map_err(io_error)?;
+            let reclaim = if reclaim_consumed {
+                Some((path.clone(), file.metadata().map_err(io_error)?.len()))
+            } else {
+                None
+            };
+            let mut reader = BufReader::with_capacity(64 << 10, file);
             if let Some(item) = Transition::read(&mut reader)? {
                 merge.heads.push(Reverse((item, merge.readers.len())));
+                merge.readers.push(Some(MergeRun { reader, reclaim }));
             }
-            merge.readers.push(reader);
         }
         Ok(merge)
     }
@@ -98,28 +127,32 @@ impl Merge {
 }
 
 impl Iterator for Merge {
-    type Item = Result<Transition>;
+    type Item = Result<(Transition, u64)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut head = self.heads.peek_mut()?;
         let Reverse((edge, source)) = *head;
-        let next = if source == self.readers.len() {
-            Ok(self.tail.next())
+        let advance = if source == self.readers.len() {
+            Ok((self.tail.next(), 0))
         } else {
-            Transition::read(&mut self.readers[source])
+            MergeRun::advance(&mut self.readers[source])
         };
-        match next {
-            Ok(Some(next)) => *head = Reverse((next, source)),
-            Ok(None) => {
+        let released = match advance {
+            Ok((Some(next), released)) => {
+                *head = Reverse((next, source));
+                released
+            }
+            Ok((None, released)) => {
                 std::collections::binary_heap::PeekMut::pop(head);
+                released
             }
             Err(error) => {
                 drop(head);
                 self.heads.clear();
                 return Some(Err(error));
             }
-        }
-        Some(Ok(edge))
+        };
+        Some(Ok((edge, released)))
     }
 }
 
@@ -233,10 +266,10 @@ impl TransitionSpool {
         mut checkpoint: impl FnMut() -> Result<()>,
     ) -> Result<(u64, u64)> {
         let (prefixes, rows) = shard_prefixes(rows_by_shard)?;
-        let dense = |edge: Result<Transition>| {
-            let mut edge = edge?;
+        let dense = |item: Result<(Transition, u64)>| {
+            let (mut edge, released) = item?;
             if prefixes.len() == 1 {
-                return Ok(edge);
+                return Ok((edge, released));
             }
             let shard = (edge.child >> SHARD_ROW_BITS) as usize;
             let row = edge.child & (SHARD_ROW_LIMIT - 1);
@@ -244,7 +277,7 @@ impl TransitionSpool {
                 return Err("PATH_LINEAGE_SHARD_ROW".into());
             }
             edge.child = prefixes[shard] + row;
-            Ok(edge)
+            Ok((edge, released))
         };
         if self.runs == 0 {
             // All edges fit in the bounded pending buffer. Sort once and
@@ -262,8 +295,11 @@ impl TransitionSpool {
                 committed,
                 rows,
                 edges,
-                self.budget,
-                self.pending.iter().copied().map(Ok).map(dense),
+                self.pending
+                    .iter()
+                    .copied()
+                    .map(|edge| dense(Ok((edge, 0)))),
+                |_, _| Ok(()),
                 checkpoint,
             )?;
             self.pending.clear();
@@ -289,11 +325,11 @@ impl TransitionSpool {
                 })?;
                 self.reserve(output_size)?;
                 let mut writer = BufWriter::new(File::create(destination).map_err(io_error)?);
-                for (index, edge) in Merge::new(&inputs)?.enumerate() {
+                for (index, edge) in Merge::new(&inputs, false)?.enumerate() {
                     if index % CHECK_ROWS == 0 {
                         checkpoint()?;
                     }
-                    edge?.write(&mut writer)?;
+                    edge?.0.write(&mut writer)?;
                 }
                 writer.flush().map_err(io_error)?;
                 drop(writer);
@@ -307,26 +343,23 @@ impl TransitionSpool {
         let inputs = (0..count)
             .map(|i| self.path(generation, i))
             .collect::<Vec<_>>();
-        // The merge preserves every transition. Admit the full CSR while
-        // the sorted runs still exist, even if writing is later interrupted.
+        // Count every transition before the final merge starts retiring runs.
         let edges = (self.live / RECORD_BYTES as u64)
             .checked_add(self.pending.len() as u64)
             .ok_or("PATH_LINEAGE_SIZE")?;
-        let index_bytes = csr_index_bytes(rows)?;
-        let csr_bytes = edges
-            .checked_mul(CSR_EDGE_BYTES)
-            .and_then(|size| size.checked_add(index_bytes))
-            .ok_or("PATH_LINEAGE_SIZE")?;
-        self.reserve(csr_bytes)?;
+        let merge = Merge::new(&inputs, true)?.with_tail(std::mem::take(&mut self.pending));
         let bytes = write_owner_csr(
             staging,
             committed,
             rows,
             edges,
-            self.budget - self.live,
-            Merge::new(&inputs)?
-                .with_tail(std::mem::take(&mut self.pending))
-                .map(dense),
+            merge.map(dense),
+            |staged, released| {
+                // Run credit returns only after its reader closed and unlink
+                // succeeded, even when the last edge is still buffered.
+                self.live = self.live.checked_sub(released).ok_or("PATH_LINEAGE_SIZE")?;
+                self.reserve(staged)
+            },
             checkpoint,
         )?;
         Ok((bytes, self.peak))
@@ -369,14 +402,14 @@ fn csr_index_bytes(rows: u64) -> Result<u64> {
 
 /// Consume one owner layer's externally sorted transitions. The directory is
 /// published atomically only after both files are closed. The budget includes
-/// their full on-disk size and is supplied by the owner of the disk allocation.
+/// their full on-disk size, including bytes buffered for writing.
 fn write_owner_csr(
     staging: &Path,
     committed: &Path,
     rows: u64,
     expected_edges: u64,
-    budget: u64,
-    transitions: impl IntoIterator<Item = Result<Transition>>,
+    transitions: impl IntoIterator<Item = Result<(Transition, u64)>>,
+    mut account: impl FnMut(u64, u64) -> Result<()>,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<u64> {
     checkpoint()?;
@@ -384,9 +417,7 @@ fn write_owner_csr(
         return Err("PATH_LINEAGE_ALREADY_COMMITTED".into());
     }
     let index_bytes = csr_index_bytes(rows)?;
-    if index_bytes > budget {
-        return Err("LINEAGE_LIMIT".into());
-    }
+    account(index_bytes, 0)?;
     fs::create_dir(staging).map_err(io_error)?;
     let result = (|| {
         let mut offsets = BufWriter::with_capacity(
@@ -404,20 +435,21 @@ fn write_owner_csr(
             if index % CHECK_ROWS == 0 {
                 checkpoint()?;
             }
-            let edge = item?;
+            let (edge, released) = item?;
+            if count == expected_edges {
+                return Err("PATH_LINEAGE_EDGE_COUNT".into());
+            }
             let child = edge.child;
             if child >= rows || child > next_child || child + 1 < next_child {
                 return Err("PATH_LINEAGE_CHILD_ORDER".into());
             }
-            if child == next_child {
-                offsets.write_all(&count.to_le_bytes()).map_err(io_error)?;
-                next_child += 1;
-            }
             bytes = bytes
                 .checked_add(CSR_EDGE_BYTES)
                 .ok_or("PATH_LINEAGE_SIZE")?;
-            if bytes > budget {
-                return Err("LINEAGE_LIMIT".into());
+            account(bytes, released)?;
+            if child == next_child {
+                offsets.write_all(&count.to_le_bytes()).map_err(io_error)?;
+                next_child += 1;
             }
             let mut record = [0u8; CSR_EDGE_BYTES as usize];
             record[..8].copy_from_slice(&edge.parent.to_le_bytes());
@@ -643,7 +675,7 @@ mod tests {
             spool
                 .finish(&root.join("stage"), &committed, &[1, 0, 1], || Ok(()))
                 .unwrap(),
-            (final_bytes, budget),
+            (final_bytes, budget - CSR_EDGE_BYTES),
         );
         let offsets = fs::read(committed.join("offsets")).unwrap();
         assert_eq!(
@@ -684,18 +716,92 @@ mod tests {
         spool.add(&mut [low]).unwrap();
         let path = spool.path(0, 0);
         assert_eq!(path.metadata().unwrap().len(), (RUN_ROWS * 24) as u64);
-        let mut merge = Merge::new(&[path])
+        let mut merge = Merge::new(&[path], false)
             .unwrap()
             .with_tail(std::mem::take(&mut spool.pending));
-        assert_eq!(merge.next().unwrap().unwrap(), low);
+        assert_eq!(merge.next().unwrap().unwrap().0, low);
         for _ in 1..RUN_ROWS {
-            assert_eq!(merge.next().unwrap().unwrap(), high);
+            assert_eq!(merge.next().unwrap().unwrap().0, high);
         }
-        assert_eq!(merge.next().unwrap().unwrap(), parallel);
+        assert_eq!(merge.next().unwrap().unwrap().0, parallel);
         assert!(merge.next().is_none());
         drop(merge);
         drop(spool);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn final_merge_releases_consumed_runs_under_the_shared_disk_limit() {
+        let root = std::env::temp_dir().join(format!("mgbfs-csr-reclaim-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let work = root.join("spool");
+        let staging = root.join("stage");
+        let committed = root.join("csr");
+        let live_runs = (3 * RUN_ROWS * RECORD_BYTES) as u64;
+        // Just before the first run is exhausted, its last row and all
+        // later runs are still on disk, together with the staged prefix.
+        let peak = live_runs + 40 + (RUN_ROWS as u64 - 1) * CSR_EDGE_BYTES;
+        let row_counts = [4];
+        let edge_count = 3 * RUN_ROWS as u64 + 1;
+        let final_bytes = 40 + edge_count * CSR_EDGE_BYTES;
+        assert!(peak < live_runs + final_bytes);
+        let build = |budget| {
+            let mut spool = TransitionSpool::new(work.clone(), budget).unwrap();
+            for child in 0..3 {
+                let mut run = (0..RUN_ROWS as u64)
+                    .rev()
+                    .map(|parent| Transition {
+                        child,
+                        parent_rank: child as u32,
+                        parent,
+                        generator: parent as u32,
+                    })
+                    .collect::<Vec<_>>();
+                spool.add(&mut run).unwrap();
+            }
+            spool
+                .add(&mut [Transition {
+                    child: 3,
+                    parent_rank: 3,
+                    parent: 0,
+                    generator: 7,
+                }])
+                .unwrap();
+            assert_eq!(spool.runs, 3);
+            let result = spool.finish(&staging, &committed, &row_counts, || Ok(()));
+            if result.is_ok() {
+                assert_eq!(spool.live, 0);
+                assert!(fs::read_dir(&work).unwrap().next().is_none());
+            }
+            result
+        };
+        assert_eq!(build(peak - 1).unwrap_err(), "LINEAGE_LIMIT");
+        assert!(!work.exists() && !staging.exists() && !committed.exists());
+        assert_eq!(build(peak).unwrap(), (final_bytes, peak));
+        let offsets = fs::read(committed.join("offsets")).unwrap();
+        assert_eq!(
+            offsets,
+            [
+                0,
+                RUN_ROWS as u64,
+                2 * RUN_ROWS as u64,
+                3 * RUN_ROWS as u64,
+                edge_count
+            ]
+            .map(u64::to_le_bytes)
+            .concat()
+        );
+        let edges = fs::read(committed.join("edges")).unwrap();
+        assert_eq!(edges.len() as u64, edge_count * CSR_EDGE_BYTES);
+        for (index, record) in edges.chunks_exact(CSR_EDGE_BYTES as usize).enumerate() {
+            let child = index / RUN_ROWS;
+            let parent = index % RUN_ROWS;
+            let generator = if child == 3 { 7 } else { parent as u32 };
+            assert_eq!(&record[..8], &(parent as u64).to_le_bytes());
+            assert_eq!(&record[8..12], &(child as u32).to_le_bytes());
+            assert_eq!(&record[12..], &generator.to_le_bytes());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -802,18 +908,52 @@ mod tests {
                 generator: 3,
             },
         ];
-        let records = || links.into_iter().map(Ok);
+        let records = || links.into_iter().map(|edge| Ok((edge, 0)));
+        let account = |budget| {
+            move |bytes, _| {
+                if bytes > budget {
+                    Err("LINEAGE_LIMIT".into())
+                } else {
+                    Ok(())
+                }
+            }
+        };
         assert_eq!(
-            write_owner_csr(&staging, &committed, 2, 3, 71, records(), || Ok(())).unwrap_err(),
+            write_owner_csr(
+                &staging,
+                &committed,
+                2,
+                3,
+                records(),
+                account(71),
+                || Ok(())
+            )
+            .unwrap_err(),
             "LINEAGE_LIMIT"
         );
         assert!(!staging.exists() && !committed.exists());
-        assert!(
-            write_owner_csr(&staging, &committed, 2, 3, 72, [Ok(links[2])], || Ok(())).is_err()
-        );
+        assert!(write_owner_csr(
+            &staging,
+            &committed,
+            2,
+            3,
+            [Ok((links[2], 0))],
+            account(72),
+            || Ok(())
+        )
+        .is_err());
         assert!(!staging.exists() && !committed.exists());
         assert_eq!(
-            write_owner_csr(&staging, &committed, 2, 3, 72, records(), || Ok(())).unwrap(),
+            write_owner_csr(
+                &staging,
+                &committed,
+                2,
+                3,
+                records(),
+                account(72),
+                || Ok(())
+            )
+            .unwrap(),
             72
         );
         let offsets = fs::read(committed.join("offsets")).unwrap();
