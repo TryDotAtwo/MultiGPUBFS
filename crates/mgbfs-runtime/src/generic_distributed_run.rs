@@ -1343,6 +1343,11 @@ pub fn run(args: &[String]) -> Result<()> {
    if let Some(weights) = &launch.segmented_owner_weights {
     descriptor["segmented_owner_weights"] = serde_json::json!(weights);
    }
+   // The layer cap bounds Dense owner migration's payback horizon and can
+   // change whether ranks collectively enter migration before the next layer.
+   if let Some(layers) = launch.profile_max_layers {
+    descriptor["profile_max_layers"] = serde_json::json!(layers);
+   }
    if let Some(depth) = terminal_depth {
     descriptor["terminal_evidence_depth"] = serde_json::json!(depth);
    }
