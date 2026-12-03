@@ -945,6 +945,62 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
             store.close()
 
 
+@pytest.mark.parametrize(("boots", "hostnames", "peak_exchange", "node_source"), [
+    (("a", "a"), ("worker-a", "worker-b"), 0, "KERNEL_BOOT_ID"),
+    (("a", "b"), ("worker", "worker"), 0.3, "KERNEL_BOOT_ID"),
+    (("a", None), ("worker", "worker"), 0.3, "ASSUME_DISTINCT_RANK_NODES"),
+])
+def test_cluster_dense_owner_forecast_uses_physical_nodes(tmp_path, monkeypatch, boots, hostnames,
+                                                        peak_exchange, node_source):
+    from multigpubfs import _topspin, distributed_launch, launch, native_distribution, owner_layout
+
+    coordinator = current_thread()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: hostnames[current_thread() is not coordinator])
+    monkeypatch.setattr(distributed_launch, "_owner_node_boot_id",
+                        lambda: boots[current_thread() is not coordinator])
+    # The three-position fixture can also generate a dihedral action.
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *a, **k: ("native", {}))
+    caps = dict.fromkeys(("segmented_network_agreement_v1", "segmented_exact_exchange_v1",
+                          "segmented_packet_transport_v1", "permutation_bitmap_v1",
+                          "bitmap_dense_frontier_v1", "bitmap_dense_rank_interval_v1",
+                          "bitmap_pack4_experimental_v1"), True)
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: caps)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(Cluster, "inventory", lambda self, native, env, device: {"free_bytes": 1 << 30})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda graph, native, prepare, *a, **k: (dict.fromkeys(prepare, True), {}))
+    monkeypatch.setattr(launch, "run_graph", lambda graph, output, *, _native_env, **opts:
+                        _native_env if output is None else {"status": "COMPLETE", "layer_sizes": [1, 2, 2, 1]})
+
+    def screen(graph, inventory, nodes, **options):
+        traffic = {"generated_by_rank": [10, 10], "owner_candidates_by_rank": [9, 11],
+                   "remote_pairs": [(0, 1, 6), (1, 0, 5)]}
+        return None, owner_layout._score(traffic, [1, 1], nodes)
+
+    monkeypatch.setattr(owner_layout, "rank_layout_candidates", screen)
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 2, 1])
+    port = _port()
+    session_id = "dense-owner-nodes"
+    stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id, port + 3),
+                     stores[rank], tmp_path) for rank in range(2)]
+    worker = Thread(target=peers[1].serve, daemon=True)
+    worker.start()
+    try:
+        report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "balanced", None)
+        evidence = report["execution_selection"]["owner_layout_screening"]
+        assert evidence["rank_node_source"] == node_source
+        assert evidence["peak_node_exchange_per_candidate"] == pytest.approx(peak_exchange)
+        peers[0].stop()
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_path, monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     from multigpubfs import distributed_launch, launch, native_distribution

@@ -375,8 +375,12 @@ class Cluster:
         if (orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
             orbit_identity = _orbit_rank_devices(self._local_device(), env, min(selection_deadline, time.monotonic() + 1.25))
         owner_node = None
-        if (world > 2 and automatic_execution and not save_all_states
-                and graph.action["kind"] == "permutation" and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True):
+        owner_placement = (
+            world > 1 and automatic_execution and graph.action["kind"] == "permutation"
+            and (capabilities.get("bitmap_dense_rank_interval_v1") is True
+                 or world > 2 and not save_all_states and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True)
+        )
+        if owner_placement:
             owner_node = _owner_node_boot_id()
         host_memory = None
         if (automatic_execution and job["preset"] == "maxmemory"
@@ -437,11 +441,10 @@ class Cluster:
                 for peer in peers[1:]:
                     modes &= int(peer.get("dihedral_modes", 0))
             agreement["dihedral_modes"] = modes
-            if BITMAP_MIXED_INTERVAL_ABI in features:
-                owner_nodes = [peer.get("owner_node") for peer in peers]
-                if all(owner_nodes):
-                    node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
-                    agreement["mixed_interval_rank_nodes"] = [node_indexes[node] for node in owner_nodes]
+            owner_nodes = [peer.get("owner_node") for peer in peers]
+            if all(owner_nodes):
+                node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
+                agreement["owner_rank_nodes"] = [node_indexes[node] for node in owner_nodes]
             if two_way_interval_generation and BITMAP_MIXED_INTERVAL_GENERATION_ABI in features:
                 identities = [peer["orbit_identity"] for peer in peers]
                 agreement["interval_generation_same_host"] = (
@@ -484,6 +487,7 @@ class Cluster:
             self.store.put(prefix + "preflight", agreement)
         preflight = self.store.get(prefix + "preflight")
         rotations = preflight.get("rotations", {})
+        rank_nodes = preflight.get("owner_rank_nodes")
         if not preflight["env_agrees"]:
             raise RuntimeError("CLUSTER_MEMORY_POLICY_ENV_MISMATCH")
         capabilities = dict.fromkeys(preflight["features"], True)
@@ -651,7 +655,7 @@ class Cluster:
                         world=world, dense=candidate, dense_geometry=geometry,
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
                         cold_budget=cold_budget, same_host=preflight.get("interval_generation_same_host", False),
-                        rank_nodes=preflight.get("mixed_interval_rank_nodes"),
+                        rank_nodes=rank_nodes,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     owner_evidence = None
@@ -661,10 +665,17 @@ class Cluster:
                         ranks = load_inventory()
                         owner_label = prefix + "execution-owner-arm"
                         if rank == 0:
+                            # Hostnames can differ on one kernel or collide across kernels.
+                            # Without physical identity, charge every remote edge as cross-node.
+                            nodes = rank_nodes if rank_nodes is not None else list(range(world))
                             owner_arms, owner_evidence = ranked_dense_owner_arms(
-                                graph, candidate, geometry[0], capabilities, ranks,
-                                [row["hostname"] for row in ranks], deadline=deadline, relative_env=policy_env,
+                                graph, candidate, geometry[0], capabilities, ranks, nodes,
+                                deadline=deadline, relative_env=policy_env,
                             )
+                            if owner_evidence is not None:
+                                owner_evidence["rank_node_source"] = (
+                                    "KERNEL_BOOT_ID" if rank_nodes is not None else "ASSUME_DISTINCT_RANK_NODES"
+                                )
                             self.store.put(owner_label, {
                                 "arms": {key: {"options": arm.memory.launch_options, "domain": arm.domain,
                                                "adjacent_rank": arm.memory.workers.adjacent_rank}
