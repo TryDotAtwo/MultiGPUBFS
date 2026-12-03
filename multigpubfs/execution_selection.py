@@ -697,7 +697,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
     margin = 0.9 if base["scope"] == "MATCHED_PREFIX" else 1.0
-    balanced = fastest if preset == "maxmemory" or fastest[timing] < margin * base[timing] else base
+    # Apply the balanced winner rule to the reference used for both presets.
+    balanced = fastest if fastest[timing] < margin * base[timing] else base
     evidence.update(scope=base["scope"], timing_basis=timing, matched_depth=base["last_depth"],
                     matched_states=base["states"], balanced_reference=balanced["candidate"],
                     matched_layer_sizes=base["layer_sizes"], compared_candidates=[row["candidate"] for row in comparable],

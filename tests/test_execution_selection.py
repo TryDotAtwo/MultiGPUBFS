@@ -1401,6 +1401,35 @@ def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
     assert evidence["status"] == ("PHYSICAL_PEAK_UNAVAILABLE" if drift else "NO_ADMISSIBLE_MEMORY_GAIN")
 
 
+@pytest.mark.parametrize(("compact_peak", "winner", "slowdown_limit", "status"), [
+    (1000, "current", 4, "NO_ADMISSIBLE_MEMORY_GAIN"),
+    (700, "compact", 10, "MEASURED"),
+])
+def test_maxmemory_uses_balanced_prefix_winner_for_slowdown(compact_peak, winner, slowdown_limit, status):
+    measurements = {"current": (10.0, 1400), "marginally_faster": (9.5, 3000), "compact": (60.0, compact_peak)}
+
+    def launch(candidate, target, depth, phase_end):
+        seconds, peak = measurements[candidate]
+        return dict(_prefix_report(depth, seconds, [peak << 20, (peak - 20) << 20]),
+                    physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                    physical_baseline_bytes_by_rank=[100 << 20, 100 << 20])
+
+    def choose(preset):
+        return choose_execution(_binary_graph(), measurements, preset, monotonic() + 2, launch)
+
+    balanced, baseline = choose("balanced")
+    selected, evidence = choose("maxmemory")
+    assert balanced == "current"
+    assert evidence["scope"] == baseline["scope"] == "MATCHED_PREFIX"
+    assert evidence["compared_seconds"] == baseline["compared_seconds"]
+    assert evidence["balanced_reference"] == balanced
+    assert selected == winner
+    assert evidence["status"] == status
+    compact = next(row for row in evidence["attempts"] if row["candidate"] == "compact")
+    assert compact["slowdown_vs_balanced"] == 6.0
+    assert compact["slowdown_limit"] == slowdown_limit
+
+
 @pytest.mark.parametrize("stamped, depth_gap", [(False, 0), (True, 0), (True, 2)])
 def test_time_limited_prefix_compares_only_at_same_commit_boundary(stamped, depth_gap):
     def launch(candidate, target, depth, phase_end):
