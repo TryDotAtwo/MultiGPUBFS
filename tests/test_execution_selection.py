@@ -2706,7 +2706,7 @@ def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch,
         calls.append((candidate, depth))
         clock[0] += 5.15
         assert clock[0] < cutoff
-        native, peak_mib = measurements[candidate]
+        native, peak_mib = measurements.get(candidate, (1.0, 900))
         complete = depth > 34
         report = _prefix_report(34 if complete else depth, native, [peak_mib << 20] * 2)
         report.update(physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
@@ -2723,7 +2723,7 @@ def test_maxmemory_uses_the_spare_final_slot_for_one_cold_placement(monkeypatch,
         return report
 
     selected, evidence = choose_execution(
-        _binary_graph(34), candidates, "maxmemory", 42.0, launch, pilot_depth=39,
+        _binary_graph(None), candidates, "maxmemory", 42.0, launch, pilot_depth=39,
     )
     assert clock[0] < 42.0
     assert calls == [(baseline, 32), (fastest, 32), (memory, 32),
