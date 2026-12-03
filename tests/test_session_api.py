@@ -111,11 +111,12 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
             arms["ranked_dense_grouped"] = replace(fallback, memory=memory, preset="maxmemory")
             return arms
 
-        def choose_winner(_graph, candidates, *_args, fallback, admitted_fallback, **_options):
+        def choose_winner(_graph, candidates, *_args, fallback, admitted_fallback, excluded, **_options):
             assert fallback == "ranked_dense" and admitted_fallback
             assert "ranked_dense_grouped" in candidates
             return "ranked_dense_grouped", {
                 "status": "MEASURED", "selected": "ranked_dense_grouped", "speed_status": "MEASURED",
+                "excluded": excluded,
             }
 
         monkeypatch.setattr(memory_admission, "compile_traversal_arms", add_challenger)
