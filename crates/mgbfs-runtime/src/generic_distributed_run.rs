@@ -386,6 +386,55 @@ fn traversal_reduction_preserves_inverse_closed_history() {
     );
 }
 
+#[test]
+fn folded_frozen_moves_can_enable_three_layer_history() {
+    let graph = GraphDefinitionV2 {
+        schema: 2,
+        name: "inverse graph after removing frozen moves".into(),
+        generator_names: ["forward combined", "reverse combined", "frozen only"]
+            .map(String::from)
+            .to_vec(),
+        action: GraphAction::Permutation {
+            degree: 6,
+            generators: vec![
+                vec![1, 2, 0, 4, 5, 3],
+                vec![2, 0, 1, 4, 5, 3],
+                vec![0, 1, 2, 4, 5, 3],
+            ],
+        },
+        start: vec![0, 1, 2, 3, 3, 3],
+        expected_max_unique_states: Some(3),
+    };
+    let folded = reduced_traversal_permutation(&graph).unwrap();
+    assert!(!graph.inverse_closed().unwrap());
+    assert!(folded.inverse_closed().unwrap());
+    assert_eq!(
+        graph.exact_layers(4).unwrap(),
+        folded.exact_layers(4).unwrap()
+    );
+
+    assert_eq!(
+        traversal_history_layers(&graph, false, false, false).unwrap(),
+        1
+    );
+    assert_eq!(
+        traversal_history_layers(&folded, false, false, false).unwrap(),
+        3
+    );
+    assert_eq!(
+        traversal_history_layers(&folded, false, true, false).unwrap(),
+        1
+    );
+    assert_eq!(
+        traversal_history_layers(&graph, false, true, true).unwrap(),
+        3
+    );
+    assert_eq!(
+        traversal_history_layers(&folded, true, false, true).unwrap(),
+        1
+    );
+}
+
 fn graph_bytes(g: &GraphDefinitionV2) -> u64 {
     match &g.action {
         GraphAction::Permutation { generators, .. } => {
@@ -581,6 +630,24 @@ pub fn info(args: &[String]) -> Result<()> {
     );
     Ok(())
 }
+
+fn traversal_history_layers(
+    effective_graph: &GraphDefinitionV2,
+    path_mode: bool,
+    full_segment_history: bool,
+    cold_segment_history: bool,
+) -> Result<u32> {
+    // Cold history retires the oldest of three device banks to exact storage,
+    // including when the effective graph has no inverse generator.
+    if !path_mode
+        && (cold_segment_history || (!full_segment_history && effective_graph.inverse_closed()?))
+    {
+        Ok(3)
+    } else {
+        Ok(1)
+    }
+}
+
 fn admit(
     g: &GraphDefinitionV2,
     devices: Vec<u32>,
@@ -636,16 +703,8 @@ fn admit(
     }
     let full_segment_history =
         segmented && std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref() == Ok("1");
-    // The segmented worker retires the oldest of three GPU banks to exact
-    // disk storage. This also applies to graphs without inverse generators.
     let cold_segment_history =
         segmented && std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY").is_some();
-    let history_layers =
-        if !path_mode && (cold_segment_history || (!full_segment_history && g.inverse_closed()?)) {
-            3
-        } else {
-            1
-        };
     // Byte states with more than 24 elements already use separate full
     // route metadata. Forward targets are compared as signed int64 and never
     // inserted in the byte arena. Recheck reverse roots at worker launch.
@@ -726,7 +785,14 @@ fn admit(
         return Err("NATIVE_PATH_REQUIRES_APPEND_ONLY_HASH".into());
     }
     let reduced = reduced_segmented_traversal(g, segmented && !path_mode && !sorted);
-    let route_generators = reduced.as_ref().unwrap_or(g).generator_count() as u32;
+    let effective_graph = reduced.as_ref().unwrap_or(g);
+    let history_layers = traversal_history_layers(
+        effective_graph,
+        path_mode,
+        full_segment_history,
+        cold_segment_history,
+    )?;
+    let route_generators = effective_graph.generator_count() as u32;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
             .iter()
