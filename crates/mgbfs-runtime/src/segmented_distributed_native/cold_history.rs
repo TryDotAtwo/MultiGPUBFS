@@ -909,7 +909,8 @@ mod tests {
         let spec = ColdHistorySpec {
             parent: std::env::temp_dir(),
             ram_bytes: 1 << 20,
-            disk_bytes: 1 << 20,
+            file_bytes: 1 << 20,
+            tmpfs: None,
         };
         let mut cold = ColdHistory::new(&spec, 0, 1, 1).unwrap();
         cold.chunk_rows = 2;
