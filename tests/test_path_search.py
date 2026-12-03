@@ -316,6 +316,36 @@ def test_session_analytic_xor_relations_count_distinct_deltas(tmp_path, monkeypa
     assert _records(window) == expected and (0, (16, 11, 15)) in expected
 
 
+def test_session_analytic_product_archives_xor_graph_without_bounded_xor_distances(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.workload_geometry import XorRelationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    width = 9
+    # Seven independent redundant directions require 128 XOR deltas. Only
+    # the first eight pairs are coupled, so their 256 states form one factor.
+    triples = [*(3 | (1 << bit) for bit in range(2, 8)), 0b1101]
+    masks = [*(1 << bit for bit in range(width)), *triples]
+    start = [0, 1] * width
+    moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks]
+    graph = GraphDefinition.permutation(moves, start)
+    orbit = graph.xor_orbit()
+    assert orbit.domain == 512 and not orbit.has_analytic_distance
+    assert XorRelationLayers.compile(orbit, lambda: None) is None
+    exact = graph.exact_layers(512)
+    assert sum(map(len, exact)) == 512
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, preset="maxmemory", save_all_states=True)
+
+    assert traversal.bfs_completed and traversal.report["backend"] == "analytic_independent_permutation"
+    assert traversal.archived_through_depth == len(exact) - 1
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        archived = list(traversal.iter_states(depth))
+        assert len(archived) == len(layer) and set(archived) == set(map(tuple, layer))
+
+
 def _directed_product_fixture():
     start = [0, 1, 2, 3, 4, 5, 7, 7]
     first = [1, 2, 0, 3, 4, 5, 7, 6]

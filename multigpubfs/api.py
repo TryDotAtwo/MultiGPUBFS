@@ -564,23 +564,27 @@ class BfsSession:
                         raise ProfileBudgetExpired("ANALYTIC_TRAVERSAL_DEADLINE")
 
                 orbit = graph.xor_orbit()
-                if orbit is not None:
-                    if not save_all_states or orbit.domain * graph.state_elements * 8 < 1 << 64:
-                        if orbit.has_analytic_distance:
-                            return _analytic_traversal(graph, orbit, output, preset, started, deadline,
-                                                       save_all_states=save_all_states)
-                        from .workload_geometry import XorRelationLayers
+                archive_offsets_fit = (
+                    not save_all_states or orbit is None or orbit.domain * graph.state_elements * 8 < 1 << 64
+                )
+                if orbit is not None and archive_offsets_fit:
+                    if orbit.has_analytic_distance:
+                        return _analytic_traversal(graph, orbit, output, preset, started, deadline,
+                                                   save_all_states=save_all_states)
+                    from .workload_geometry import XorRelationLayers
 
-                        try:
-                            relations = XorRelationLayers.compile(orbit, check_analysis)
-                        except ProfileBudgetExpired:
-                            relations = None
-                        if relations is not None:
-                            return _analytic_traversal(
-                                graph, relations, output, preset, started, deadline,
-                                save_all_states=save_all_states, backend=relations.backend,
-                            )
-                else:
+                    try:
+                        relations = XorRelationLayers.compile(orbit, check_analysis)
+                    except ProfileBudgetExpired:
+                        relations = None
+                    if relations is not None:
+                        return _analytic_traversal(
+                            graph, relations, output, preset, started, deadline,
+                            save_all_states=save_all_states, backend=relations.backend,
+                        )
+                # A known XOR rank can lack a bounded certificate for distances.
+                # Independent components may still certify every layer.
+                if archive_offsets_fit and (deadline is None or time.perf_counter() < deadline):
                     from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
                                                     StarTranspositionLayers, TranspositionPathLayers)
 
