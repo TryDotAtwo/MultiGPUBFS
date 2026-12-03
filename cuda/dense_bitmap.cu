@@ -325,6 +325,8 @@ __global__ void materialize_locals(const uint64_t* bits, uint64_t owner_len,
 
 __device__ uint64_t restore_rank(uint64_t local, uint32_t world, uint32_t owner,
                                   uint32_t page, uint64_t boundary, uint64_t total) {
+    if (page == mgbfs_bitmap_weighted_rank_interval)
+        return boundary + local;
     if (page == mgbfs_bitmap_mixed_rank_interval)
         return mgbfs_interval_owner_begin(owner, world, total) + local;
     const uint64_t mapped = local * world + owner;
@@ -600,6 +602,7 @@ extern "C" int mgbfs_dense_color_retire_v1(uint64_t* state, uint64_t owner_len, 
 extern "C" int mgbfs_dense_bitmap_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_multiset_rank_interval_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_wide_index_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_weighted_rank_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_color_mixed_interval_abi_v1() { return 1; }
 
 template<bool Colored = false>
@@ -613,11 +616,20 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
-        || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64 || domain.total <= owner
-        || owner_len != 1 + (domain.total - 1 - owner) / world || start > UINT64_MAX - (rows - 1)
+        || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64
+        || start > UINT64_MAX - (rows - 1)
         || !tiles || tiles > tiles_for(owner_len)
         ) return int(cudaErrorInvalidValue);
-    if (page == mgbfs_bitmap_relative_order) {
+    const bool weighted = page == mgbfs_bitmap_weighted_rank_interval;
+    if (weighted) {
+        if (Colored || world < 2 || (domain.distinct & bitmap_xor_span_flag) ||
+            boundary >= domain.total || owner_len > domain.total - boundary ||
+            (owner == 0) != (boundary == 0) ||
+            (owner == world - 1) != (owner_len == domain.total - boundary))
+            return int(cudaErrorInvalidValue);
+    } else if (domain.total <= owner || owner_len != 1 + (domain.total - 1 - owner) / world) {
+        return int(cudaErrorInvalidValue);
+    } else if (page == mgbfs_bitmap_relative_order) {
         if (world != 2 || boundary || domain.elements < 2 || domain.elements > 16 ||
             domain.elements != domain.distinct ||
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);

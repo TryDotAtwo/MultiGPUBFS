@@ -283,6 +283,66 @@ extern "C" int mgbfs_bitmap_accept_packet_v1(const MgbfsBitmapPacketOwnerArgs* a
 
 namespace {
 
+using WeightedBitmapInput = MgbfsBoundedIncomingAction<uint8_t, false>;
+
+__global__ void accept_weighted_bitmap_packet(
+    WeightedBitmapInput input, uint64_t owner_begin, uint64_t owner_len,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    const uint32_t* selection, uint32_t selected, uint32_t* error) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < selected;
+         i += blockDim.x * gridDim.x) {
+        const uint32_t child = selection ? selection[i] : i;
+        if (!input.valid(child, error)) continue;
+        if (cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(*error).load(cuda::memory_order_relaxed))
+            return;
+        const uint64_t rank = input.route(child).hash;
+        if (rank < owner_begin || rank - owner_begin >= owner_len) {
+            atomicOr(error, uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));
+            continue;
+        }
+        const uint64_t local = rank - owner_begin;
+        auto* word = reinterpret_cast<unsigned long long*>(visited) + local / 64;
+        const auto mask = 1ull << (local % 64);
+        if (atomicOr(word, mask) & mask) continue;
+        mgbfs_dense_mark(frontier, banks, local);
+        const unsigned winners = __activemask();
+        if ((threadIdx.x & 31u) == unsigned(__ffs(int(winners)) - 1))
+            atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
+    }
+}
+
+}  // namespace
+
+extern "C" int mgbfs_bitmap_accept_weighted_packet_v1(
+    const MgbfsBitmapPacketOwnerArgs* args, uint32_t grouped, uint64_t owner_begin, void* stream) {
+    if (!args || grouped) return int(cudaErrorInvalidValue);
+    const auto& a = *args;
+    if (!a.elements || a.elements > 64 || (a.state_bytes != 1 && a.state_bytes != 8) || a.packed ||
+        a.world < 2 || a.world > 128 || a.owner >= a.world ||
+        a.shards != 1 || a.shard || a.raw_begin || a.bank > 1 || a.global_count || a.limit ||
+        !a.owner_len || owner_begin >= a.total || a.owner_len > a.total - owner_begin ||
+        (a.owner == 0) != (owner_begin == 0) ||
+        (a.owner == a.world - 1) != (a.owner_len == a.total - owner_begin) ||
+        !a.capacity || a.capacity >= 0x80000000u || a.visible > a.capacity || a.selected > a.capacity ||
+        (!a.selection && a.selected != a.visible) || !a.records || !a.counts ||
+        !a.bits || !a.active.states || !mgbfs_dense_banks(a.active.banks) ||
+        a.active.capacity != a.owner_len || !a.accepted || !a.error)
+        return int(cudaErrorInvalidValue);
+    if (!a.selected) return 0;
+    const WeightedBitmapInput input{{
+        a.elements, a.capacity, a.capacity, 1, 0, 1, 0, 1,
+        nullptr, nullptr, a.records, a.records, a.counts, a.counts, nullptr,
+    }, a.visible};
+    uint32_t blocks = (a.selected + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    accept_weighted_bitmap_packet<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        input, owner_begin, a.owner_len, a.bits, static_cast<uint64_t*>(a.active.states),
+        a.active.banks, a.accepted, a.selection, a.selected, a.error);
+    return int(cudaGetLastError());
+}
+
+namespace {
+
 using ColorPacketInput = MgbfsBoundedIncomingAction<uint8_t, false>;
 
 __global__ void accept_color_packet(ColorPacketInput input, uint32_t world, uint32_t owner,

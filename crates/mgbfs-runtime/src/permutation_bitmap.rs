@@ -652,7 +652,9 @@ impl BitmapOwnerIntervals {
         for &cap in capacities {
             let extra = u64::from(cap > low && remaining != 0);
             remaining -= extra;
-            end += cap.min(low) + extra;
+            end = end
+                .checked_add(cap.min(low) + extra)
+                .ok_or("BITMAP_OWNER_INTERVAL_OVERFLOW")?;
             ends.push(end);
         }
         Self::from_ends(total, ends)
