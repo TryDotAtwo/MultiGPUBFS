@@ -7927,12 +7927,7 @@ impl SegmentedDistributedBfs {
                 generation_transfer_ns = layer.generation_transfer_ns;
                 packet_pipeline_timing = layer.pipeline_timing;
                 generation_sample_parents = layer.route_sample_parents;
-                if generation_sample_parents != 0 && layer.route_ns != 0 {
-                    generation_rate = layer
-                        .route_ns
-                        .div_ceil(generation_sample_parents)
-                        .min(u64::from(u32::MAX)) as u32;
-                }
+                generation_rate = layer.generation_rate;
                 layer_peak_queue = layer.max_bucket;
                 if stats {
                     sent_counts = layer.sent;

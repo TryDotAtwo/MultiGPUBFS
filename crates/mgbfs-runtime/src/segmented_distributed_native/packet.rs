@@ -12,7 +12,10 @@ use crate::segmented_packet_transport::{
     PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
     REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
-use crate::segmented_strategy::{SenderPrefilterBatch, SENDER_PREFILTER_MIN_REMOTE_ROWS};
+use crate::segmented_strategy::{
+    generation_rate_sample, SenderPrefilterBatch, MIN_GENERATION_TIMED_PARENTS,
+    SENDER_PREFILTER_MIN_REMOTE_ROWS,
+};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
     cudaEventCreateWithFlags, cudaEventDestroy, cudaEventRecord, cudaStreamWaitEvent,
@@ -3118,7 +3121,7 @@ pub(super) struct PacketLayerStats {
     pub(super) max_received_bucket: u32,
     pub(super) sent: Vec<u64>,
     pub(super) received: Vec<u64>,
-    pub(super) route_ns: u64,
+    pub(super) generation_rate: u32,
     pub(super) route_sample_parents: u64,
     pub(super) generation_transfer_ns: u64,
     pub(super) pipeline_timing: Option<serde_json::Value>,
@@ -4363,21 +4366,19 @@ impl SegmentedDistributedBfs {
         ];
         let eager_route = transport.route_prefetch.is_some();
         let has_local_work = !work.is_empty();
-        let timing = if self.generation_rates.is_empty() || (!has_local_work && incoming.is_none())
-        {
-            None
+        let longest_range = if self.generation_rates.is_empty() {
+            0
         } else {
-            let device = self.send[0].states.device;
-            Some(RouteTiming::new(device)?)
-        };
-        let longest_range = if timing.is_some() {
             work.iter()
                 .map(|range| range.end - range.begin)
                 .max()
                 .or_else(|| incoming.map(|incoming| incoming.range.end - incoming.range.begin))
                 .unwrap_or(0)
+        };
+        let timing = if longest_range.min(u64::from(*batch)) >= MIN_GENERATION_TIMED_PARENTS {
+            Some(RouteTiming::new(self.send[0].states.device)?)
         } else {
-            0
+            None
         };
         local_owner.clear();
         let mut stats = PacketLayerStats::default();
@@ -4472,12 +4473,14 @@ impl SegmentedDistributedBfs {
                 let previous_prefetch = prefetched.take();
                 // A borrowed hash row has the same route cost. A borrowed
                 // Dense ID omits selection and cannot calibrate resident work.
+                let expected_sample = longest_range.min(u64::from(*batch));
                 let timer = if stats.route_sample_parents == 0
                     && (received.is_none()
                         || (!has_local_work
                             && received.is_some_and(|parents| parents.rank_owner.is_none())))
                     && previous_prefetch.is_none()
-                    && range.end - cursor >= longest_range.min(u64::from(*batch))
+                    && expected_sample >= MIN_GENERATION_TIMED_PARENTS
+                    && range.end - cursor >= expected_sample
                 {
                     timing.as_ref()
                 } else {
@@ -4568,10 +4571,11 @@ impl SegmentedDistributedBfs {
                     status => return Err(format!("SEGMENTED_ROUTE_{status}").into()),
                 }
                 if let Some(timing) = timer {
-                    stats.route_ns = transport
+                    let elapsed = transport
                         .rank_prefilter_timing(probe_leg)
                         .unwrap_or(timing)
                         .elapsed_ns()?;
+                    stats.generation_rate = generation_rate_sample(elapsed, parents);
                     stats.route_sample_parents = parents;
                 }
                 let bounded_rows = parents * u64::from(route_bound);
@@ -4946,7 +4950,13 @@ impl SegmentedDistributedBfs {
                 layer.generation_transfer_ns = timing.elapsed_ns().unwrap_or(0);
             }
             if let Some(staging) = &mut staging {
-                staging.local_route_sample = layer.generation_route.encode(self.plan.world);
+                // Keep the age of the last real rate/locality observation.
+                // Tiny tiles must not renew it for automatic transfer.
+                staging.local_route_sample = if layer.generation_rate == 0 {
+                    0
+                } else {
+                    layer.generation_route.encode(self.plan.world)
+                };
             }
             Ok(layer)
         });

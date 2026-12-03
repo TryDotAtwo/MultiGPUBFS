@@ -11,6 +11,34 @@ pub struct BitmapOwnerCopy {
     pub words: u64,
 }
 
+// Tiny tiles mostly measure fixed launch/setup cost. Avoid extrapolating
+// their apparent per-parent time into the next layer's larger frontier.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) const MIN_GENERATION_TIMED_PARENTS: u64 = 32;
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn generation_rate_sample(elapsed_ns: u64, parents: u64) -> u32 {
+    if parents < MIN_GENERATION_TIMED_PARENTS {
+        return 0;
+    }
+    elapsed_ns.div_ceil(parents).min(u64::from(u32::MAX)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn compact_generation_feedback_rejects_fixed_cost_micro_samples() {
+    let elapsed = 64_000;
+    for parents in [1, 10, MIN_GENERATION_TIMED_PARENTS - 1] {
+        let word = encode_boundary_generation_rate(generation_rate_sample(elapsed, parents), true);
+        assert_eq!(decode_boundary_generation_rate(word, true), 0);
+    }
+    assert_eq!(
+        generation_rate_sample(elapsed, MIN_GENERATION_TIMED_PARENTS),
+        2_000
+    );
+    assert_eq!(generation_rate_sample(0, MIN_GENERATION_TIMED_PARENTS), 0);
+}
+
 /// The second packet boundary word has a 32-bit status and a 32-bit rate.
 /// Parent delegation shares the upper half with its 16-bit locality sample.
 pub(crate) fn encode_boundary_generation_rate(rate: u32, staged: bool) -> u64 {
