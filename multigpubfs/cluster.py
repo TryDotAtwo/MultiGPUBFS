@@ -533,7 +533,12 @@ class Cluster:
                 return inventory
             label = prefix + (receipt if refresh else "inventory")
             wait = {} if deadline is None else {"deadline": deadline}
-            probe = {} if deadline is None else {"timeout": max(0, min(60, deadline - time.perf_counter()))}
+            probe = {}
+            if deadline is not None:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError("CLUSTER_INVENTORY_DEADLINE")
+                probe["timeout"] = min(60, remaining)
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = dict(self.inventory(native, inventory_env, self._local_device(), **probe), hostname=socket.gethostname())
             if admission_evidence is not None:
