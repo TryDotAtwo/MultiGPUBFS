@@ -97,6 +97,19 @@ impl GenerationParentFormat {
             Self::DenseLocalRanks => "dense-local-rank-u64",
         }
     }
+
+    fn staging_rows(self, requested: u32, batch: u32, row_bytes: u64, headroom: u64) -> u32 {
+        let row_bytes = row_bytes.max(1);
+        let limit = match (self, requested) {
+            (_, u32::MAX) => ((256 * 1024) / row_bytes).min(u64::from(batch)),
+            // A Dense donor stages immutable ranks independently of the
+            // producer tile. The helper routes that suffix in ordinary tiles.
+            (Self::DenseLocalRanks, rows) => u64::from(rows),
+            (Self::StateRows, rows) => u64::from(rows.min(batch)),
+        };
+        let available = headroom.saturating_sub(self.status_bytes() as u64) / row_bytes;
+        limit.min(available) as u32
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -213,14 +226,7 @@ impl GenerationStaging {
         }
         let row_bytes = format.row_bytes(plan);
         let status_bytes = format.status_bytes() as u64;
-        let requested = match generation_transfer_cap() {
-            u32::MAX => ((256 * 1024) / row_bytes.max(1)) as u32,
-            rows => rows,
-        };
-        let mut rows = requested.min(batch).min(
-            (headroom.saturating_sub(status_bytes) / row_bytes.max(1)).min(u64::from(u32::MAX))
-                as u32,
-        );
+        let mut rows = format.staging_rows(generation_transfer_cap(), batch, row_bytes, headroom);
         let mut buffer = None;
         while rows != 0 {
             let bytes = u64::from(rows)
@@ -599,6 +605,41 @@ fn borrowed_dense_rank_uses_the_donor_logical_owner_and_capacity() {
         (0, 5)
     );
     assert!(borrowed_dense_rank_owner(9, 2, &logical_to_physical, 2).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_dense_generation_staging_can_span_producer_tiles() {
+    let dense = GenerationParentFormat::DenseLocalRanks;
+    let hash = GenerationParentFormat::StateRows;
+    let batch = 8_192;
+    let requested = 65_536;
+    let headroom = 8 * (1 + u64::from(requested));
+    let rows = dense.staging_rows(requested, batch, 8, headroom);
+    assert_eq!(rows, requested);
+    assert_eq!(
+        dense.staging_rows(requested, batch, 8, headroom - 1),
+        requested - 1
+    );
+    assert_eq!(dense.staging_rows(requested, batch, 8, 15), 0);
+    assert_eq!(dense.staging_rows(u32::MAX, batch, 8, headroom), batch);
+    assert_eq!(dense.staging_rows(u32::MAX, requested, 8, headroom), 32_768);
+    assert_eq!(hash.staging_rows(requested, batch, 16, headroom), batch);
+
+    let peers = [GenerationPeer { rows, lanes: 120 }; 2];
+    let counts = [180_000, 10];
+    let rates = [30, 30];
+    assert_eq!(
+        generation_transfer_plan(&counts, &rates, &peers, |_, _| Some((100_000, 8))),
+        vec![GenerationTransfer {
+            source: 0,
+            helper: 1,
+            rows: requested,
+        }]
+    );
+    assert!(
+        generation_transfer_plan(&counts, &rates, &peers, |_, _| Some((100_000, 30))).is_empty()
+    );
 }
 
 #[cfg(test)]
