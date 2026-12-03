@@ -305,8 +305,14 @@ def _wide_sender_counts_between(row, first, last):
         return {key: evidence[key] for key in keys}
     checkpoints = evidence.get("committed_by_rank")
     if checkpoints and last < len(checkpoints[0]):
-        return {key: [counts[last][i] - counts[first][i] for counts in checkpoints]
-                for i, key in enumerate(keys)}
+        result = {key: [counts[last][i] - counts[first][i] for counts in checkpoints]
+                  for i, key in enumerate(keys)}
+        if "generated_by_rank" in evidence:
+            generated = evidence.get("committed_generated_by_rank")
+            if generated is None:
+                return None
+            result["generated_by_rank"] = [counts[last] - counts[first] for counts in generated]
+        return result
     return None
 
 
@@ -516,6 +522,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
                     ]
                     if (filtered_work is not None and reference_work is not None
                             and filtered_work["raw_by_rank"] == reference_work["raw_by_rank"]
+                            and filtered_work.get("generated_by_rank") == reference_work.get("generated_by_rank")
                             and len(durations) == 2 and all(durations)):
                         comparison["heavy_window"] = dict(
                             filtered_work, expansion_checkpoints=[first, last],
@@ -1709,7 +1716,8 @@ def _boundary_filter_shape(report):
 def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
     if expanded_depths < 0 or _segmented_exchange(report) != "compact":
         return None
-    raw, removed, active_removed, depths, committed, generated = [], [], [], [], [], []
+    raw, removed, active_removed, depths, committed = [], [], [], [], []
+    generated, committed_generated = [], []
     for rank in report["segment_memory_by_rank"]:
         packet = rank["packet_transport"]
         before = packet.get("wide_sender_filter_raw_remote_rows")
@@ -1719,11 +1727,6 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
                 or packet.get("wide_sender_filter_policy") != ("auto" if adaptive else "off")
                 or type(before) is not int or type(reduction) is not int or not 0 <= reduction <= before):
             return None
-        if boundary:
-            routed = rank.get("compact_batch_routed_candidates")
-            if type(routed) is not int or not 0 <= before - reduction <= routed:
-                return None
-            generated.append(routed + reduction)
         if not adaptive:
             if policy is not None or reduction != 0:
                 return None
@@ -1742,6 +1745,29 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
             checkpoints, expanded_depths, (before, reduction, count),
         ):
             return None
+        if boundary:
+            # Send counters can include an interrupted expansion. The
+            # compact route total, like these checkpoints, stops at Commit.
+            covers_end = checkpoints is not None and expanded_depths < len(checkpoints)
+            if covers_end:
+                before, reduction, policy_removed = checkpoints[-1]
+                if policy_removed != count:
+                    return None
+            routed = rank.get("compact_batch_routed_candidates")
+            if type(routed) is not int or not 0 <= before - reduction <= routed:
+                return None
+            total = routed + reduction
+            generated.append(total)
+            rows = packet.get("wide_sender_committed_generated_rows")
+            if rows is not None:
+                if (checkpoints is None or not isinstance(rows, list) or len(rows) != len(checkpoints)
+                        or rows[0] != 0 or any(type(value) is not int for value in rows)
+                        or rows[-1] > total or (covers_end and rows[-1] != total)
+                        or any(next_count - count < next_remote[0] - remote[0]
+                               for count, next_count, remote, next_remote in
+                               zip(rows, rows[1:], checkpoints, checkpoints[1:]))):
+                    return None
+            committed_generated.append(rows)
         committed.append(checkpoints)
         active_removed.append(count)
         depths.append(depth)
@@ -1754,6 +1780,8 @@ def _wide_sender_evidence(report, *, adaptive, expanded_depths, boundary=False):
               "committed_by_rank": committed if all(value is not None for value in committed) else None}
     if boundary:
         result["generated_by_rank"] = generated
+        if all(rows is not None for rows in committed_generated):
+            result["committed_generated_by_rank"] = committed_generated
     return result
 
 
@@ -1977,7 +2005,8 @@ def confirms_execution(selection, report):
         if not exercised:
             return False
         selection["production_wide_sender_filter"] = {
-            key: value for key, value in sender.items() if key != "committed_by_rank"
+            key: value for key, value in sender.items()
+            if key not in {"committed_by_rank", "committed_generated_by_rank"}
         }
     if selected in DENSE_COLOR_ARMS:
         if expected_color_layout is None or not selection["production_dense_color_confirmed"]:

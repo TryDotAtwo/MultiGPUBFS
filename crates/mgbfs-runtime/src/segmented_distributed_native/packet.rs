@@ -2333,7 +2333,7 @@ pub(super) struct PacketRuntime {
     rank_route_candidates: u64,
     rank_prefilter_removed: u64,
     wide_sender_filter_removed: u64,
-    wide_sender_committed: Option<Vec<[u64; 3]>>,
+    wide_sender_committed: Option<Vec<[u64; 4]>>,
     auto_prefilter: Option<AutoSenderPrefilter>,
     source_scratch: PacketSourceScratch,
     route_metadata: Option<PinnedStatus>,
@@ -2534,7 +2534,7 @@ impl PacketRuntime {
             rank_route_candidates: 0,
             rank_prefilter_removed: 0,
             wide_sender_filter_removed: 0,
-            wide_sender_committed: config.wide_sender_checkpoints.then(|| vec![[0; 3]]),
+            wide_sender_committed: config.wide_sender_checkpoints.then(|| vec![[0; 4]]),
             auto_prefilter: config
                 .rank_prefilter
                 .filter(|prefilter| prefilter.adaptive)
@@ -2807,7 +2807,10 @@ impl PacketRuntime {
             "wide_sender_filter_auto": wide_sender_filter_auto,
             "wide_sender_filter_raw_remote_rows": self.sent_rows.saturating_add(self.wide_sender_filter_removed),
             "wide_sender_filter_removed_remote_rows": self.wide_sender_filter_removed,
-            "wide_sender_committed_counters": self.wide_sender_committed,
+            "wide_sender_committed_counters": self.wide_sender_committed.as_ref().map(|rows|
+                rows.iter().map(|&[raw, removed, policy, _]| [raw, removed, policy]).collect::<Vec<_>>()),
+            "wide_sender_committed_generated_rows": self.wide_sender_committed.as_ref().map(|rows|
+                rows.iter().map(|row| row[3]).collect::<Vec<_>>()),
             "destination_local_rank_bytes": match self.config.codec {
                 Some(PacketCodec::RankLocal { id_bytes, .. }) => Some(id_bytes),
                 _ => None,
@@ -2969,6 +2972,7 @@ impl PacketRuntime {
         &mut self,
         source_depth: u64,
         layer: RankPrefilterLayerStats,
+        routed_candidates: u64,
     ) {
         if let Some(auto) = &mut self.auto_prefilter {
             let wide = self.config.wide_sender_filter_enabled();
@@ -2980,13 +2984,16 @@ impl PacketRuntime {
         if source_depth < 64 {
             let removed = self.wide_sender_filter_removed;
             let raw = self.sent_rows.checked_add(removed);
+            let generated = routed_candidates.checked_add(removed);
             if let Some(checkpoints) = &mut self.wide_sender_committed {
-                if let Some(raw) = raw.filter(|_| checkpoints.len() as u64 == source_depth + 1) {
+                if let Some((raw, generated)) = raw.zip(generated).filter(|&(raw, generated)| {
+                    raw <= generated && checkpoints.len() as u64 == source_depth + 1
+                }) {
                     let policy = self
                         .auto_prefilter
                         .as_ref()
                         .map_or(0, |auto| auto.committed_policy_removed_rows);
-                    checkpoints.push([raw, removed, policy]);
+                    checkpoints.push([raw, removed, policy, generated]);
                 } else {
                     self.wide_sender_committed = None;
                 }

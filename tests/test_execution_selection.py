@@ -591,6 +591,7 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 @pytest.mark.parametrize("case", [
     "matched", "pinned", "pin-failed", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints",
     "timed-late-policy", "slower", "boundary-matched", "boundary-mismatched-route", "boundary-different-generated",
+    "boundary-timed", "boundary-timed-different-generated", "boundary-timed-legacy",
 ])
 def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     from multigpubfs.memory_admission import (
@@ -598,13 +599,14 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     )
 
     boundary = case.startswith("boundary-")
+    boundary_timed = case.startswith("boundary-timed")
     filtered, control = ((BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL) if boundary
                          else (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL))
     plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=8)
 
     def launch(candidate, _target, depth, _end):
         adaptive = candidate == filtered
-        checkpointed = case in ("timed-checkpoints", "timed-late-policy")
+        checkpointed = boundary_timed or case in ("timed-checkpoints", "timed-late-policy")
         trimmed = (case == "trimmed-tail" or checkpointed) and not adaptive
         depth -= int(trimmed)
         seconds = 1.0 if adaptive and case != "slower" else 2.0
@@ -635,7 +637,7 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 # The control may already have sent part of its next layer.
                 packet["wide_sender_filter_raw_remote_rows"] = 1100 * depth + 987
         report = _prefix_report(depth, seconds)
-        if trimmed:
+        if trimmed or boundary_timed:
             report["reason"] = "DEADLINE"
         rank = dict(admitted_batch=512, exact_exchange=True, packet_transport=packet)
         if boundary:
@@ -647,6 +649,21 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 compact_batch_routed_candidates=24_000 - packet["wide_sender_filter_removed_remote_rows"]
                 + int(adaptive and case == "boundary-different-generated"),
                 actual_queue_capacity=16_384, owner_lanes=2, banks=3, admitted_owner_cuts=[0, 1 << 31, 1 << 32])
+            if boundary_timed:
+                rank["compact_batch_routed_candidates"] = (
+                    1400 * depth - packet["wide_sender_filter_removed_remote_rows"]
+                )
+                if adaptive:
+                    # A failed expansion may submit and filter more rows
+                    # than the preceding prefix alone could have produced.
+                    packet["wide_sender_filter_raw_remote_rows"] += 12_000
+                    packet["wide_sender_filter_removed_remote_rows"] += 300
+                if case != "boundary-timed-legacy":
+                    packet["wide_sender_committed_generated_rows"] = [
+                        i * 1400 + int(adaptive and case == "boundary-timed-different-generated"
+                                       and 0 < i < depth)
+                        for i in range(depth + 1)
+                    ]
         arm_plan = plan.copy()
         if pinned:
             cuts = [0, 1 << 31, 1 << 32]
@@ -664,9 +681,11 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
 
     chosen, evidence = choose_execution(
         _binary_graph(), (control, filtered), "balanced", monotonic() + 3, launch,
-        pilot_depth=16 if case in ("timed-checkpoints", "timed-late-policy") else 14,
+        pilot_depth=16 if boundary_timed or case in ("timed-checkpoints", "timed-late-policy") else 14,
     )
-    assert chosen == (filtered if case in ("matched", "pinned", "timed-checkpoints", "boundary-matched") else control)
+    assert chosen == (filtered if case in (
+        "matched", "pinned", "timed-checkpoints", "boundary-matched", "boundary-timed",
+    ) else control)
     if case in ("matched", "pinned", "boundary-matched"):
         comparison = evidence["wide_sender_filter_comparison"]
         assert comparison["policy_removed_by_rank"] == [800, 800]
@@ -697,6 +716,15 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
         assert comparison["policy_removed_by_rank"] == [700, 700]
         assert comparison["timing_basis"] == "commit_seconds"
         assert comparison["heavy_window"]["expansion_checkpoints"] == [13, 15]
+    elif case == "boundary-timed":
+        comparison = evidence["wide_sender_filter_comparison"]
+        assert comparison["expansion_checkpoints"] == [0, 15]
+        assert comparison["raw_by_rank"] == [16_500, 16_500]
+        assert comparison["generated_by_rank"] == [21_000, 21_000]
+        assert comparison["timing_basis"] == "commit_seconds"
+        production = launch(filtered, None, 17, None)
+        assert confirms_execution(evidence, production)
+        assert evidence["production_wide_sender_filter"]["generated_by_rank"] == [23_800, 23_800]
     elif case == "probe-only":
         assert evidence["attempts"][1]["comparison_excluded"] == "WIDE_SENDER_FILTER_NOT_EXERCISED"
     elif case == "boundary-mismatched-route":

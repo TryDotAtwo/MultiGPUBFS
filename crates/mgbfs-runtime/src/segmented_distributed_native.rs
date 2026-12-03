@@ -8382,7 +8382,11 @@ impl SegmentedDistributedBfs {
                 // will never grow another shard. Leave only the committed output banks.
                 if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer)
                 {
-                    packet.commit_rank_prefilter(self.depth, observation);
+                    packet.commit_rank_prefilter(
+                        self.depth,
+                        observation,
+                        self.compact_batch_routed_candidates,
+                    );
                 }
                 self.release_spare_hash_segment();
                 return Ok(DistributedAdvance::Complete);
@@ -8420,7 +8424,11 @@ impl SegmentedDistributedBfs {
             }
             self.record_committed_dense_pull(source_depth, dense_pull);
             if let (Some(packet), Some(observation)) = (&mut self.packet, rank_prefilter_layer) {
-                packet.commit_rank_prefilter(source_depth, observation);
+                packet.commit_rank_prefilter(
+                    source_depth,
+                    observation,
+                    self.compact_batch_routed_candidates,
+                );
             }
             Ok(result)
         })();
