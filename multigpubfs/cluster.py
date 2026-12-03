@@ -246,10 +246,10 @@ class Cluster:
         job.log_offset = offset
         return job
 
-    def inventory(self, native, env, device):
+    def inventory(self, native, env, device, *, timeout=60):
         worker = self._worker(native, env, device)
         job = worker.submit("inventory", [], env)
-        if job.wait(60):
+        if job.wait(timeout):
             raise RuntimeError(f"CLUSTER_RESIDENT_INVENTORY_FAILED: {job.response!r}")
         return job.response["result"]
 
@@ -525,18 +525,25 @@ class Cluster:
             raise RuntimeError("CLUSTER_MAXMEMORY_REQUIRES_SEGMENTED_NETWORK_RUNTIME: rebuild or update the native runtime")
 
         inventory = None
+        refused_rank_evidence = []
 
-        def load_inventory(refresh=False, *, receipt="post-pilot-inventory", deadline=None):
+        def load_inventory(refresh=False, *, receipt="post-pilot-inventory", deadline=None, admission_evidence=None):
             nonlocal inventory
             if inventory is not None and not refresh:
                 return inventory
             label = prefix + (receipt if refresh else "inventory")
             wait = {} if deadline is None else {"deadline": deadline}
+            probe = {} if deadline is None else {"timeout": max(0, min(60, deadline - time.perf_counter()))}
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
-            local = dict(self.inventory(native, inventory_env, self._local_device()), hostname=socket.gethostname())
+            local = dict(self.inventory(native, inventory_env, self._local_device(), **probe), hostname=socket.gethostname())
+            if admission_evidence is not None:
+                local["admission_evidence"] = admission_evidence
             self.store.put(label + f"/{rank}", local, **wait)
             if rank == 0:
-                self.store.put(label, [self.store.get(label + f"/{peer}", **wait) for peer in range(world)], **wait)
+                records = [self.store.get(label + f"/{peer}", **wait) for peer in range(world)]
+                if admission_evidence is not None:
+                    refused_rank_evidence[:] = [record.pop("admission_evidence") for record in records]
+                self.store.put(label, records, **wait)
             inventory = self.store.get(label, **wait)
             return inventory
 
@@ -931,7 +938,7 @@ class Cluster:
                     execution["launch_memory_backend"] = memory.backend
                     execution["launch_segment_strategy"] = memory.strategy
                     if world > 1 and not save_all_states and memory.backend in {"segmented24", "permutation_bitmap"}:
-                        for key in (fallback, default):
+                        for key in dict.fromkeys((fallback, default, *candidates)):
                             retry = configs.get(key)
                             if (key != selected and admitted.get(key) is True and retry is not None
                                     and retry.memory.backend in {"segmented24", "permutation_bitmap"}
@@ -977,10 +984,13 @@ class Cluster:
         try:
             report = run_graph(graph, output, **settings)
         except NativeGraphAdmissionError as error:
-            from .failure_evidence import prepare_admission_retry
+            from .failure_evidence import (admission_retry_rank_evidence, prepare_admission_retry,
+                                           write_admission_retry_rank_evidence)
 
-            if (admission_retry is None or error.drained_rank_output != Path(output).absolute()
-                    or not prepare_admission_retry(output, error)):
+            if admission_retry is None or error.drained_rank_output != Path(output).absolute():
+                raise
+            local_evidence = admission_retry_rank_evidence(output, rank, error.native_code)
+            if not prepare_admission_retry(output, error):
                 raise
             seconds = job["max_seconds"]
             production_end = None if seconds in (None, 0) else started + seconds
@@ -989,10 +999,13 @@ class Cluster:
                 deadline = min(deadline, production_end)
             # Every inventory row is published after that rank closed the old
             # native store and moved its failed output out of the launch path.
-            live = load_inventory(refresh=True, receipt="preseed-retry-inventory", deadline=deadline)
+            live = load_inventory(refresh=True, receipt="preseed-retry-inventory", deadline=deadline,
+                                  admission_evidence=local_evidence)
             label = prefix + "preseed-retry-launch"
             if rank == 0:
-                remaining = seconds if production_end is None else production_end - time.perf_counter()
+                if error.retained_rank_output is not None:
+                    write_admission_retry_rank_evidence(error.retained_rank_output, refused_rank_evidence)
+                remaining = seconds if production_end is None else int(production_end - time.perf_counter())
                 if production_end is not None and remaining <= 0:
                     raise
                 self.store.put(label, {"token": secrets.token_hex(16), "seconds": remaining}, deadline=deadline)

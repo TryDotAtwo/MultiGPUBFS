@@ -2207,8 +2207,11 @@ impl AutoSenderPrefilter {
         // Charge the preceding committed scale which admitted the trial,
         // even if the two tiles provided no comparable timing.
         self.highest_attempted_scale = self.highest_attempted_scale.max(trial_remote_rows.ilog2());
-        self.next_trial =
-            source_depth.saturating_add(if self.batch_policy.applies(batch) { 4 } else { 8 });
+        self.next_trial = source_depth.saturating_add(if self.batch_policy.applies(batch) {
+            4
+        } else {
+            8
+        });
         let [Some(unfiltered), Some(filtered)] = layer.samples else {
             return;
         };

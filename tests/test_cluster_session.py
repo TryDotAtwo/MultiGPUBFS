@@ -327,13 +327,18 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             store.close()
 
 
-def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selected", ["ranked_dense", "balanced_default"])
+def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp_path, monkeypatch, selected):
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
     from multigpubfs.process_control import NativeGraphAdmissionError
+    from multigpubfs.work_limits import normalize
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    initial, alternate = ((dense, hashed) if selected == "ranked_dense" else (hashed, dense))
+    fallback = "balanced_default" if selected == "ranked_dense" else "ranked_dense"
+    code = "DENSE_BITMAP_NO_VRAM" if selected == "ranked_dense" else "SEGMENTED_BATCH_ROUTE_ADMISSION"
     refused_plan = {"plan": {"shards": 2, "batch": 413}, "weighted_dense_owner_ends": [1, 2]}
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
@@ -347,20 +352,22 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
                         lambda _g, _n, candidates, *_a, **_k: (dict.fromkeys(candidates, True), {}))
     monkeypatch.setattr(distributed_launch, "readmit_external_execution", lambda *_a, **_k: refused_plan)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", lambda *_a, **_k: {
-        "selected": "ranked_dense", "geometry": {"admission": refused_plan},
-        "evidence": {"status": "MEASURED", "selected": "ranked_dense", "selected_admitted_batches": [413, 413],
+        "selected": selected, "geometry": {"admission": refused_plan},
+        "evidence": {"status": "MEASURED", "selected": selected, "selected_admitted_batches": [413, 413],
                      "cpu_prefix": {"layer_sizes": [1, 1], "stop": "EXHAUSTED"}},
     })
 
     launch_calls = [[], []]
-    inventory_calls = [0, 0]
+    retry_timeouts = [None, None]
     rank_zero_retired = Event()
+    rank_one_started = Event()
     release_rank_one = Event()
 
-    def inventory(_cluster, _native, _env, rank):
-        inventory_calls[rank] += 1
-        if launch_calls[rank] and rank == 0:
-            rank_zero_retired.set()
+    def inventory(_cluster, _native, _env, rank, *, timeout=60):
+        if launch_calls[rank]:
+            retry_timeouts[rank] = timeout
+            if rank == 0:
+                rank_zero_retired.set()
         return {"device": rank, "free_bytes": ((6 if launch_calls[rank] else 8) << 30),
                 "physical_free_bytes": 8 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
@@ -368,18 +375,24 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
         if output is None:
             return {"MGBFS_MEMORY_PRESET": options["memory_preset"], "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
         launch_calls[device].append(options)
-        if memory_backend == "permutation_bitmap":
+        if memory_backend == initial.backend:
             assert options["_external_admission"]["plan"] == refused_plan
             assert options["_external_recover_preseed"] is True
             evidence = output / "failure-evidence" / "test.json"
             evidence.parent.mkdir(parents=True)
             evidence.write_text("refused", encoding="utf-8")
+            capture = {"rank": device, "device": device, "pid": 1000 + device,
+                       "sequence": 1, "exit_code": 1, "files": {}}
+            evidence.with_name("summary.json").write_text(
+                json.dumps({"captures": [{"ranks": [capture]}]}), encoding="utf-8")
             if device == 1:
+                rank_one_started.set()
                 assert release_rank_one.wait(5)
-            failure = NativeGraphAdmissionError("DENSE_BITMAP_NO_VRAM", "DENSE_BITMAP_NO_VRAM")
+            failure = NativeGraphAdmissionError(code, code)
             failure.drained_rank_output = output.absolute()
             raise failure
-        assert memory_backend == "segmented24" and not output.exists()
+        assert memory_backend == alternate.backend and not output.exists()
+        assert 0 < normalize(options["max_seconds"]) < 60
         return {"status": "COMPLETE", "layer_sizes": [1, 1]}
 
     monkeypatch.setattr(Cluster, "inventory", inventory)
@@ -398,38 +411,53 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
         except BaseException as error:
             outcome["error"] = error
 
-    follower = Thread(target=peers[1].serve, daemon=True)
+    def serve():
+        try:
+            peers[1].serve()
+        except BaseException as error:
+            outcome["follower_error"] = error
+
+    follower = Thread(target=serve, daemon=True)
     leader = Thread(target=coordinator, daemon=True)
     follower.start()
     leader.start()
     try:
         assert rank_zero_retired.wait(5), outcome
+        assert rank_one_started.wait(5), outcome
         assert [len(calls) for calls in launch_calls] == [1, 1]
         release_rank_one.set()
         leader.join(5)
         follower.join(5)
         assert not (leader.is_alive() or follower.is_alive())
-        assert "error" not in outcome, outcome
+        assert "error" not in outcome and "follower_error" not in outcome, outcome
         assert all(len(calls) == 2 for calls in launch_calls)
+        assert all(0 < timeout <= 30 for timeout in retry_timeouts)
         retry = [calls[1] for calls in launch_calls]
         assert retry[0]["_external_attempt_token"] == retry[1]["_external_attempt_token"]
         assert retry[0]["max_seconds"] == retry[1]["max_seconds"] < 60
         assert all("_external_admission" not in row and "_batch" not in row and "_external_recover_preseed" not in row
                    for row in retry)
         assert all([rank["free_bytes"] for rank in row["_external_inventory"]] == [6 << 30, 6 << 30] for row in retry)
+        assert all("admission_evidence" not in row for row in retry[0]["_external_inventory"])
         report = outcome["report"]
         evidence = report["execution_selection"]
-        assert report["cluster_memory_backend"] == "segmented24"
+        assert report["cluster_memory_backend"] == alternate.backend
         assert evidence["status"] == "LIVE_ADMISSION_FALLBACK" and evidence["speed_status"] == "UNVERIFIED"
-        assert evidence["refused_candidate"] == "ranked_dense" and evidence["selected"] == "balanced_default"
+        assert evidence["refused_candidate"] == selected and evidence["selected"] == fallback
         assert "selected_admitted_batches" not in evidence and not evidence["production_prefix_confirmed"]
         assert not peers[0]._execution_profiles
         retained = list(tmp_path.glob("mgbfs-admission-*/attempt/failure-evidence/test.json"))
         assert len(retained) == 1 and retained[0].read_text(encoding="utf-8") == "refused"
+        captured = json.loads(retained[0].with_name("cluster-ranks.json").read_text(encoding="utf-8"))
+        assert [(row["rank"], row["native_code"], row["process"]["pid"]) for row in captured["ranks"]] == [
+            (0, code, 1000), (1, code, 1001),
+        ]
     finally:
         release_rank_one.set()
         for store in stores:
             store.close()
+        leader.join(5)
+        follower.join(5)
 
 
 @pytest.mark.parametrize("live_accepts", [True, False])

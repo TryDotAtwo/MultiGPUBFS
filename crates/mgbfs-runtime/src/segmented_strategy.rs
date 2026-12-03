@@ -434,7 +434,13 @@ impl SenderPrefilterBatch {
         self.accepted == Some(batch)
     }
 
-    pub(crate) fn can_probe(self, batch: u32, trials: u32, highest_volume: u32, remote: u64) -> bool {
+    pub(crate) fn can_probe(
+        self,
+        batch: u32,
+        trials: u32,
+        highest_volume: u32,
+        remote: u64,
+    ) -> bool {
         const INITIAL_TRIALS: u32 = 6;
         const RETRY_VOLUME_LOG2_GAP: u32 = 2;
         remote >= SENDER_PREFILTER_MIN_REMOTE_ROWS
