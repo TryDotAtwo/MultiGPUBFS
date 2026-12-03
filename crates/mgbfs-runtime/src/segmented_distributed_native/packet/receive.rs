@@ -649,27 +649,36 @@ impl SegmentedDistributedBfs {
         if self.window.is_some() {
             for lease in &wave {
                 let source = transport.owner_source_rank(lease, self.rank)?;
-                let client = transport.client()?;
-                let mut peer_abort = 0;
-                self.window_record_edges(lease.span, source, || {
-                    peer_abort = client.terminal_code();
+                let mut packet_error = None;
+                let recorded = self.window_record_edges(lease.span, source, |waiting_for_slot| {
+                    let peer_abort = transport.client()?.terminal_code();
                     if peer_abort != 0 {
+                        packet_error = Some(PacketError::Terminal(peer_abort));
                         return Err("SEGMENTED_WINDOW_PEER_ABORT".into());
                     }
                     match stop() {
-                        1 => Err("CANCELLED".into()),
-                        2 => Err("TIME_LIMIT".into()),
-                        _ => Ok(()),
+                        1 => return Err("CANCELLED".into()),
+                        2 => return Err("TIME_LIMIT".into()),
+                        _ => {}
                     }
-                })
-                .map_err(|error| {
-                    if error == "SEGMENTED_WINDOW_PEER_ABORT" {
-                        return PacketError::Terminal(peer_abort);
+                    if !waiting_for_slot {
+                        return Ok(false);
                     }
-                    match artifact_stop_code(&error) {
-                        Some(code) => PacketError::Terminal(code),
-                        None => PacketError::Failure(error),
-                    }
+                    // The running wave still owns its source buffers. Only
+                    // advance the carousel, without accepting another wave.
+                    transport
+                        .progress_carousel(ctx, stats, &transport_stop, &[], sealed)
+                        .map_err(|error| {
+                            packet_error = Some(error);
+                            "SEGMENTED_WINDOW_PACKET_PROGRESS".into()
+                        })
+                });
+                if let Some(error) = packet_error {
+                    return Err(error);
+                }
+                recorded.map_err(|error| match artifact_stop_code(&error) {
+                    Some(code) => PacketError::Terminal(code),
+                    None => PacketError::Failure(error),
                 })?;
             }
         }
