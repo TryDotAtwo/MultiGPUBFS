@@ -830,8 +830,10 @@ def _native_rank_failure(code, rank, job, log_path):
 def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None):
  from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
-                      _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_compact_path_env,_rank_launch_config,
+                      _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_check_weighted_bitmap_owner_receipt,
+                      _compact_path_env,_rank_launch_config,
                       _receipt,_with_packet_job_token)
+ from .memory_admission import WEIGHTED_INTERVAL_ENV, weighted_interval_action
  from .cluster import current_cluster
  cluster=current_cluster()
  segmented=native_env.get('MGBFS_SEGMENT_EXTERNAL_LINK')=='1'
@@ -1089,6 +1091,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       raise RuntimeError('EXTERNAL_OWNER_LAYOUT_RANK_CONSENSUS_MISMATCH')
      result,states=merge_rank_traversal(reports,[part['states'] for part in parts],config,error_prefix='EXTERNAL',
          segmented=segmented,bitmap=native_env.get('MGBFS_EXPERIMENTAL_BITMAP')=='1',require_admitted_cuts=True)
+     if phase_env.get(WEIGHTED_INTERVAL_ENV)=='1':
+      weighted_ends=config.get('weighted_dense_owner_ends')
+      if weighted_ends is None:
+       raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
+      _check_weighted_bitmap_owner_receipt(result,weighted_ends,action=weighted_interval_action(phase_env))
      if owner_selection is not None and owner_selection['status'] in (
              'OWNER_LAYOUT_MEASURED_PREFIX_WINNER','OWNER_LAYOUT_BASELINE_FASTER','OWNER_LAYOUT_REUSED_MEASURED_PREFIX'):
       batches=[row.get('admitted_batch') for row in result['segment_memory_by_rank']]
