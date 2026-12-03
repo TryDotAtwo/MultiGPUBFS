@@ -547,6 +547,40 @@ impl BitmapPartition {
             .checked_mul(8)
             .ok_or("BITMAP_SIZE_OVERFLOW")
     }
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn has_equal_nonempty_word_slices(self) -> bool {
+        let world = u64::from(self.world);
+        let shortest = self.total / world;
+        let longest = self.total.div_ceil(world);
+        shortest != 0
+            && longest <= u64::MAX / world
+            && shortest.div_ceil(64) == longest.div_ceil(64)
+    }
+
+    /// Place each logical owner's unseen capacity at its rank in the agreed bijection.
+    #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+    pub(crate) fn unseen_by_rank(
+        self,
+        owner_map: &[u32],
+        visited_by_rank: &[u64],
+    ) -> Result<Vec<u64>, &'static str> {
+        let world = self.world as usize;
+        if owner_map.len() != world || visited_by_rank.len() != world {
+            return Err("DENSE_PULL_VISITED_COUNT");
+        }
+        let mut remaining = vec![0; world];
+        for (owner, &rank) in owner_map.iter().enumerate() {
+            let seen = *visited_by_rank
+                .get(rank as usize)
+                .ok_or("DENSE_PULL_VISITED_COUNT")?;
+            remaining[rank as usize] = self
+                .owner_len(owner as u32)?
+                .checked_sub(seen)
+                .ok_or("DENSE_PULL_VISITED_COUNT")?;
+        }
+        Ok(remaining)
+    }
+
     pub fn locate(self, rank: u64) -> Result<(u32, u64), &'static str> {
         if rank >= self.total {
             return Err("BITMAP_RANK_RANGE");
@@ -704,6 +738,32 @@ mod page_map_tests {
 #[cfg(test)]
 mod position_orbit_tests {
     use super::{mixed_predecessor_peers, xor_span, BitmapPartition, PositionOrbitDomain};
+
+    #[test]
+    fn mixed_pull_partitions_match_words_and_track_uneven_owners_in_physical_order() {
+        let partition = BitmapPartition::new(243, 8).unwrap();
+        assert!(partition.has_equal_nonempty_word_slices());
+        assert!(BitmapPartition::new(512, 8)
+            .unwrap()
+            .has_equal_nonempty_word_slices());
+        assert!(!BitmapPartition::new(513, 8)
+            .unwrap()
+            .has_equal_nonempty_word_slices());
+        assert!(!BitmapPartition::new(7, 8)
+            .unwrap()
+            .has_equal_nonempty_word_slices());
+
+        // The start was owned by logical rank 7 before its move to rank 0.
+        let owners = [7, 1, 2, 3, 4, 5, 6, 0];
+        let visited = [30, 30, 31, 30, 30, 30, 29, 31];
+        assert_eq!(
+            partition.unseen_by_rank(&owners, &visited).unwrap(),
+            [0, 1, 0, 0, 0, 0, 1, 0]
+        );
+        let mut invalid = visited;
+        invalid[0] += 1;
+        assert!(partition.unseen_by_rank(&owners, &invalid).is_err());
+    }
 
     #[test]
     fn mixed_predecessor_peers_match_exact_edges_and_their_reciprocals() {

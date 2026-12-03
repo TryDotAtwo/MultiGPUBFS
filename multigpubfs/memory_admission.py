@@ -44,6 +44,7 @@ BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
+BITMAP_MIXED_UNEVEN_PULL_ABI = "bitmap_dense_mixed_uneven_pull_v1"
 MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
@@ -538,7 +539,14 @@ def _mixed_pull_workspace_fits(graph, domain, world, capabilities, env):
     exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
     if exchange not in ("0", "1", "auto"):
         return False
-    slice_bytes = ((domain // world + 63) // 64) * 8
+    shortest, remainder = divmod(domain, world)
+    longest = shortest + bool(remainder)
+    words = (shortest + 63) // 64
+    if not shortest or longest * world >= 1 << 64 or words != (longest + 63) // 64:
+        return False
+    if remainder and capabilities.get(BITMAP_MIXED_UNEVEN_PULL_ABI) is not True:
+        return False
+    slice_bytes = words * 8
     if slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES:
         return True
     if exchange == "0" or capabilities.get("bitmap_dense_mixed_sparse_pull_v1") is not True:
@@ -828,7 +836,6 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             arms["ranked_dense_xor_push"] = RankedDenseArm(push, product.domain)
         arms["ranked_dense_xor_pull"] = RankedDenseArm(hybrid, product.domain)
     if (product is not None and compact_allowed and 1 < world <= 128
-            and product.domain % world == 0
             and capabilities.get("bitmap_dense_mixed_pull_v1") is True
             and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
             and _native_xor_orbit(graph, capabilities) is None

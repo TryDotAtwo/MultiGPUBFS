@@ -2003,7 +2003,7 @@ pub struct SegmentedDistributedBfs {
     dense_owner_migrations: dense::OwnerMigrations,
     dense_pull_layers: u64,
     dense_first_pull_depth: Option<u64>,
-    dense_pull_visited_by_rank: Option<Vec<u64>>,
+    dense_pull_unseen_by_rank: Option<Vec<u64>>,
     dense_tail_pull_layers: u64,
     dense_first_tail_pull_depth: Option<u64>,
     dense_owner_adaptation_enabled: bool,
@@ -2773,7 +2773,11 @@ impl SegmentedDistributedBfs {
                             if !local_rank
                                 && mixed
                                 && !mixed_rank_interval
-                                && storage_domain % u64::from(world) == 0
+                                && crate::permutation_bitmap::BitmapPartition::new(
+                                    storage_domain,
+                                    world,
+                                )?
+                                .has_equal_nonempty_word_slices()
                             {
                                 dense_pull = dense::DensePullPlan::load_mixed(
                                     &mut program,
@@ -4368,11 +4372,20 @@ impl SegmentedDistributedBfs {
         let counts = (0..p.world)
             .map(|rank| u64::from(rank == root))
             .collect::<Vec<_>>();
-        let dense_pull_visited_by_rank = bitmap
+        let dense_pull_unseen_by_rank = bitmap
             .as_ref()
-            .and_then(|bitmap| bitmap.dense_pull.as_ref())
-            .filter(|pull| pull.uses_tail_policy() && capacity_limit.is_none())
-            .map(|_| counts.clone());
+            .filter(|bitmap| {
+                capacity_limit.is_none()
+                    && bitmap
+                        .dense_pull
+                        .as_ref()
+                        .is_some_and(dense::DensePullPlan::uses_tail_policy)
+            })
+            .map(|bitmap| {
+                crate::permutation_bitmap::BitmapPartition::new(bitmap.domain.total, p.world)?
+                    .unseen_by_rank(&owner_map, &counts)
+            })
+            .transpose()?;
         let mut result = Self {
             nearest,
             ownership,
@@ -4492,7 +4505,7 @@ impl SegmentedDistributedBfs {
             dense_owner_migrations: dense::OwnerMigrations::new(),
             dense_pull_layers: 0,
             dense_first_pull_depth: None,
-            dense_pull_visited_by_rank,
+            dense_pull_unseen_by_rank,
             dense_tail_pull_layers: 0,
             dense_first_tail_pull_depth: None,
             dense_owner_adaptation_enabled: measure_dense_owner && packet_config.is_some(),
@@ -4949,7 +4962,7 @@ impl SegmentedDistributedBfs {
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
         }
-        if self.dense_pull_visited_by_rank.is_some() && self.plan.shards == 1 {
+        if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self
                 .bitmap
                 .as_ref()

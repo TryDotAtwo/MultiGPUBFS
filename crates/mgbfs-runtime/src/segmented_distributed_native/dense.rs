@@ -5,7 +5,7 @@ use super::{
     SegmentLayout, SegmentedDistributedBfs, SEGMENT_COUNTER_BYTES,
 };
 use crate::generic_native::Buffer;
-use crate::permutation_bitmap::{mixed_predecessor_peers, PositionOrbitDomain};
+use crate::permutation_bitmap::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
 use crate::segmented_strategy::BitmapOwnerCopy;
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
@@ -1713,6 +1713,18 @@ impl SegmentedDistributedBfs {
             return Ok(false);
         };
         let world = self.plan.world as usize;
+        // Every rank must make the same choice before submitting collectives.
+        // The mixed kernel masks its own final word and the inverse is closed
+        // over the exact domain, so only the exchanged word counts must match.
+        if plan.mixed() {
+            if !BitmapPartition::new(bitmap.domain.total, self.plan.world)?
+                .has_equal_nonempty_word_slices()
+            {
+                return Ok(false);
+            }
+        } else if bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total) {
+            return Ok(false);
+        }
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
         let global = self.counts.iter().copied().sum::<u64>();
         let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
@@ -1720,11 +1732,8 @@ impl SegmentedDistributedBfs {
         let below_density = global < bitmap.domain.total.div_ceil(minimum_density_divisor);
         let mut tail_pull = false;
         if !forced && below_density {
-            if let Some(visited) = &self.dense_pull_visited_by_rank {
-                let max_unseen = bitmap
-                    .owner_len
-                    .checked_sub(visited.iter().copied().min().unwrap_or(0))
-                    .ok_or("DENSE_PULL_VISITED_COUNT")?;
+            if let Some(unseen) = &self.dense_pull_unseen_by_rank {
+                let max_unseen = unseen.iter().copied().max().unwrap_or(0);
                 let max_frontier = self.counts.iter().copied().max().unwrap_or(0);
                 tail_pull = crate::segmented_strategy::dense_mixed_tail_worth_trying(
                     words as u64,
@@ -1741,9 +1750,6 @@ impl SegmentedDistributedBfs {
         let Some(bytes) = plan.exchange_workspace_bytes(bitmap.owner_len, world) else {
             return Ok(false);
         };
-        if bitmap.owner_len.checked_mul(world as u64) != Some(bitmap.domain.total) {
-            return Ok(false);
-        }
         if !forced && !matches!(plan.exchange, PullFrontiers::Local) {
             // Compare logical payload delivered across ranks. Push is an
             // upper bound before dedup; pull receives just the selected slices.

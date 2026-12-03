@@ -1140,6 +1140,35 @@ def test_mixed_rank_candidate_checks_native_table_budget():
                      pull_arms(pull_capabilities, archive=True)):
         assert "ranked_dense_mixed_pull" not in rejected
 
+    # A rank can own one more row without requiring a longer message. Include
+    # an eight-rank orbit with a partial final word and a six-rank word split.
+    wide_mixed = dict(pull_capabilities, bitmap_dense_mixed_wide_states_v1=True)
+    uneven = dict(wide_mixed, bitmap_dense_mixed_uneven_pull_v1=True)
+    for lengths, world, expected_domain, elects_pull in (
+        ((3,) * 16, 8, 43_046_721, True), ((5, 7, 11), 6, 385, False),
+    ):
+        start = []
+        moves = []
+        identity = list(range(sum(lengths)))
+        for length in lengths:
+            offset = len(start)
+            start.extend([1] + [0] * (length - 1))
+            moves.append(identity[:offset] + identity[offset + 1:offset + length] + [offset]
+                         + identity[offset + length:])
+        graph = GraphDefinition.permutation(moves, start)
+        candidate, (domain, _) = automatic_dense(
+            graph, uneven, {}, {}, lambda: [{"free_bytes": 1 << 30}] * world,
+        )
+        assert domain == expected_domain
+        assert "ranked_dense_mixed_pull" not in pull_arms(wide_mixed, world=world)
+        options = pull_arms(uneven, world=world)
+        assert options["ranked_dense_product"].domain == expected_domain
+        assert ("ranked_dense_mixed_pull" in options) == elects_pull
+        if elects_pull:
+            push, pull = options["ranked_dense_mixed_push"], options["ranked_dense_mixed_pull"]
+            assert push.domain == pull.domain == domain
+            assert push.memory.launch_options == pull.memory.launch_options
+
     # Only the last factor changes rank parity. A two-rank peer exchange needs
     # one slice while all-gather reserves two, even though the remote peer is the same.
     start = list(range(24))
