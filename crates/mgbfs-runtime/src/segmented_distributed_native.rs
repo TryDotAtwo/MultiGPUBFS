@@ -2903,6 +2903,20 @@ impl SegmentedDistributedBfs {
                         None
                     }
                 });
+            let generation_parent_overlap =
+                match std::env::var("MGBFS_SEGMENT_GENERATION_OVERLAP").as_deref() {
+                    Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                    Ok("1") => true,
+                    _ => return Err("SEGMENTED_GENERATION_OVERLAP_INVALID".into()),
+                };
+            if generation_parent_overlap
+                && !matches!(
+                    generation_parent_format,
+                    Some(packet::GenerationParentFormat::DenseLocalRanks)
+                )
+            {
+                return Err("SEGMENTED_GENERATION_OVERLAP_REQUIRES_DENSE_DELEGATION".into());
+            }
             descriptor["generation_transfer_rows"] = serde_json::json!(generation_transfer_rows);
             descriptor["generation_parent_format"] = generation_parent_format
                 .map(packet::GenerationParentFormat::name)
@@ -2910,6 +2924,7 @@ impl SegmentedDistributedBfs {
             descriptor["generation_link_ns"] = serde_json::json!(packet::generation_link_cost());
             if generation_transfer_rows != 0 {
                 descriptor["generation_cost_model"] = "route-locality-v2".into();
+                descriptor["generation_parent_overlap"] = generation_parent_overlap.into();
             }
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
@@ -2965,6 +2980,7 @@ impl SegmentedDistributedBfs {
                 dense_pull,
                 cold,
                 generation_parent_format,
+                generation_parent_overlap,
                 color_fns,
                 mixed_rank_interval,
             ))
@@ -2995,6 +3011,7 @@ impl SegmentedDistributedBfs {
             dense_pull,
             cold,
             generation_parent_format,
+            generation_parent_overlap,
             color_fns,
             mixed_rank_interval,
         ) = config?;
@@ -4162,6 +4179,7 @@ impl SegmentedDistributedBfs {
                     admitted_batch,
                     d,
                     remaining_bytes.saturating_sub(layout.device_bytes),
+                    generation_parent_overlap,
                 )?;
                 remaining_bytes = remaining_bytes.saturating_sub(staging.bytes());
                 let advertisement = staging.advertisement();

@@ -186,6 +186,7 @@ impl GenerationRouteSample {
 
 pub(super) struct GenerationStaging {
     buffer: Option<RawBuffer>,
+    ready: Option<PacketEvent>,
     format: GenerationParentFormat,
     local: GenerationPeer,
     peers: Vec<GenerationPeer>,
@@ -204,6 +205,7 @@ impl GenerationStaging {
         batch: u32,
         device: i32,
         headroom: u64,
+        overlap: bool,
     ) -> Result<Self> {
         extern "C" {
             fn mgbfs_generic_hardware_info(device: i32, values: *mut u64) -> i32;
@@ -240,6 +242,9 @@ impl GenerationStaging {
             .saturating_mul(hardware[5])
             .min(u64::from(u32::MAX)) as u32;
         Ok(Self {
+            ready: (overlap && buffer.is_some())
+                .then(|| PacketEvent::new(device))
+                .transpose()?,
             buffer,
             format,
             local: GenerationPeer { rows, lanes },
@@ -291,6 +296,7 @@ impl GenerationStaging {
     pub(super) fn report(&self, plan: &Plan, out: &mut serde_json::Value) {
         let row_bytes = self.format.row_bytes(plan);
         out["generation_parent_format"] = self.format.name().into();
+        out["generation_parent_overlap"] = self.ready.is_some().into();
         out["generation_parent_row_bytes"] = row_bytes.into();
         out["generation_delegated_parents_sent"] = self.committed.sent.into();
         out["generation_delegated_parents_received"] = self.committed.received.into();
@@ -672,6 +678,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     };
     let mut staging = GenerationStaging {
         buffer: None,
+        ready: None,
         format: GenerationParentFormat::DenseLocalRanks,
         local: peer,
         peers: vec![peer; 3],
@@ -739,6 +746,7 @@ fn raw_generation_witnesses_match_both_endpoints_and_bound_report_size() {
     for rank in 0..3 {
         let mut staging = GenerationStaging {
             buffer: None,
+            ready: None,
             format: GenerationParentFormat::StateRows,
             local: peer,
             peers: vec![peer; 3],
@@ -779,6 +787,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
     };
     let mut staging = GenerationStaging {
         buffer: None,
+        ready: None,
         format: GenerationParentFormat::StateRows,
         local: peer,
         peers: vec![peer; 2],
@@ -2909,29 +2918,38 @@ fn wait_packet_stream(
     stream: *mut c_void,
     stop: &impl Fn() -> u32,
 ) -> PacketResult<()> {
+    wait_packet_completion(client, stop, || match unsafe { cudaStreamQuery(stream) } {
+        0 => Ok(true),
+        600 => Ok(false),
+        status => Err(format!("SEGMENT_PACKET_DEVICE_STATUS_{status}")),
+    })
+}
+
+fn wait_packet_completion(
+    client: &PacketClient,
+    stop: &impl Fn() -> u32,
+    ready: impl Fn() -> Result<bool>,
+) -> PacketResult<()> {
     let started = Instant::now();
     loop {
         let terminal = client.terminal_code();
         if terminal != 0 {
             return Err(PacketError::Terminal(terminal));
         }
-        match unsafe { cudaStreamQuery(stream) } {
-            0 => return Ok(()),
-            600 => {
-                check_packet_stop(stop)?;
-                let elapsed = started.elapsed();
-                if elapsed >= PACKET_TIMEOUT {
-                    return Err("SEGMENT_PACKET_DEVICE_TIMEOUT".into());
-                }
-                // Fast completions stay on the polling path. Under a delayed peer,
-                // release the CPU so the control and NCCL progress threads can run.
-                if elapsed < Duration::from_micros(100) {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(Duration::from_micros(50));
-                }
-            }
-            status => return Err(format!("SEGMENT_PACKET_DEVICE_STATUS_{status}").into()),
+        if ready()? {
+            return Ok(());
+        }
+        check_packet_stop(stop)?;
+        let elapsed = started.elapsed();
+        if elapsed >= PACKET_TIMEOUT {
+            return Err("SEGMENT_PACKET_DEVICE_TIMEOUT".into());
+        }
+        // Fast completions stay on the polling path. Under a delayed peer,
+        // release the CPU so the control and NCCL progress threads can run.
+        if elapsed < Duration::from_micros(100) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
 }
@@ -3098,8 +3116,8 @@ impl SegmentedDistributedBfs {
     }
 
     /// Both peers use the same row count and agreed parent format.
-    /// The receiver can enqueue route kernels on this stream immediately after
-    /// the exchange. Keep the buffer alive until the stream drains on error too.
+    /// The receiver reads after the exchange on the same stream or after its
+    /// completion event. Keep the buffer alive until the stream drains on error.
     fn submit_generation_parents(
         &self,
         source: u32,
@@ -3107,6 +3125,7 @@ impl SegmentedDistributedBfs {
         rows: u32,
         parents: &RawBuffer,
         format: GenerationParentFormat,
+        stream: &Stream,
     ) -> Result<()> {
         use mgbfs_cuda::ffi::mgbfs_nccl_send_recv;
 
@@ -3129,7 +3148,6 @@ impl SegmentedDistributedBfs {
         } else {
             (ptr::null(), 0, source, parents.ptr, bytes)
         };
-        let stream = self.route_stream.ptr;
         crate::generic_native::checked!(mgbfs_nccl_send_recv, unsafe {
             mgbfs_nccl_send_recv(
                 self.comm.ptr,
@@ -3138,7 +3156,7 @@ impl SegmentedDistributedBfs {
                 peer,
                 receive,
                 receive_bytes,
-                stream,
+                stream.ptr,
             )
         })
     }
@@ -3202,13 +3220,22 @@ impl SegmentedDistributedBfs {
                 .ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
             let mut retained = work.to_vec();
             let incoming = if rank == source {
+                let stream = if let Some(ready) = &staging.ready {
+                    let exchange = packet.exchange_stream()?;
+                    // The prefix and active-tile list were enqueued on route.
+                    ready.record(&self.route_stream)?;
+                    ready.wait_on(exchange)?;
+                    exchange
+                } else {
+                    &self.route_stream
+                };
                 if pinned.is_none() && staging.needs_link_sample(transfer, self.depth) {
                     *link_timing = RouteTiming::new(buffer.device)
                         .ok()
-                        .filter(|timing| timing.begin.record(&self.route_stream).is_ok());
+                        .filter(|timing| timing.begin.record(stream).is_ok());
                 }
                 let suffix = Range::split_suffix(&mut retained, u64::from(rows))?;
-                self.stage_generation_parents(&suffix, rows, buffer, format, &self.route_stream)?;
+                self.stage_generation_parents(&suffix, rows, buffer, format, stream)?;
                 None
             } else {
                 let rank_owner = if matches!(format, GenerationParentFormat::DenseLocalRanks) {
@@ -3253,10 +3280,22 @@ impl SegmentedDistributedBfs {
         let local = if let Some((source, helper, rows, buffer, retained, incoming)) = prepared? {
             // The deterministic plan uses each rank at most once. Each
             // participant submits its end of the same two-sided operation.
-            self.submit_generation_parents(source, helper, rows, buffer, format)?;
+            let stream = if staging.ready.is_some() {
+                self.packet
+                    .as_ref()
+                    .ok_or("SEGMENT_PACKET_CONFIG_MISSING")?
+                    .exchange_stream()?
+            } else {
+                &self.route_stream
+            };
+            self.submit_generation_parents(source, helper, rows, buffer, format, stream)?;
             *link_timing = link_timing
                 .take()
-                .filter(|timing| timing.end.record(&self.route_stream).is_ok());
+                .filter(|timing| timing.end.record(stream).is_ok());
+            if let Some(ready) = &staging.ready {
+                // The donor's earlier wait captured the prefix record.
+                ready.record(stream)?;
+            }
             Some((retained, incoming))
         } else {
             None
@@ -3793,9 +3832,10 @@ impl SegmentedDistributedBfs {
         future: u32,
         stats: &mut PacketLayerStats,
         stop: &impl Fn() -> u32,
+        progress_during_route: bool,
     ) -> PacketResult<()> {
         let stream = self.route_stream.ptr;
-        if !transport.route_receive_progress {
+        if !progress_during_route {
             crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(stream)
             })?;
@@ -3863,7 +3903,7 @@ impl SegmentedDistributedBfs {
         batch: &mut u32,
         stats_on: bool,
         scratch: &mut PacketSourceScratch,
-        borrowed: Option<&RawBuffer>,
+        generation: Option<&GenerationStaging>,
         incoming: Option<BorrowedRange>,
         stop: &impl Fn() -> u32,
     ) -> PacketResult<PacketLayerStats> {
@@ -3873,9 +3913,10 @@ impl SegmentedDistributedBfs {
         let metadata_words = queue_count + PACKET_ROUTE_STATUS_WORDS;
         let overlap_local_owner =
             std::env::var("MGBFS_SEGMENT_PACKET_OVERLAP_LOCAL").as_deref() != Ok("0");
+        let parent_ready = generation.and_then(|staging| staging.ready.as_ref());
         // Receive progress can overlap a route on the existing slot. Incoming
         // transfers and owner work do not touch the producer's pinned metadata.
-        let progress_during_route = transport.route_receive_progress;
+        let ordinary_route_progress = transport.route_receive_progress;
         let PacketSourceScratch {
             pageable_metadata,
             spans,
@@ -3956,7 +3997,9 @@ impl SegmentedDistributedBfs {
             (filtered, leg)
         };
         let imported = if let Some(incoming) = incoming.as_ref() {
-            let buffer = borrowed.ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
+            let buffer = generation
+                .and_then(|staging| staging.buffer.as_ref())
+                .ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
             Some((
                 &incoming.range,
                 Some(ReceivedGeneration {
@@ -3969,10 +4012,24 @@ impl SegmentedDistributedBfs {
         };
         let mut sequence = 0u64;
         for (range_index, (range, received)) in imported
+            .filter(|_| parent_ready.is_none())
             .into_iter()
             .chain(work.iter().map(|range| (range, None)))
+            .chain(imported.filter(|_| parent_ready.is_some()))
             .enumerate()
         {
+            let borrowed_ready = parent_ready.filter(|_| received.is_some());
+            if let Some(ready) = borrowed_ready {
+                if transport.route_metadata.is_some() {
+                    ready.wait_on(&self.route_stream)?;
+                } else {
+                    // Pageable route readback can block the host while enqueueing
+                    // the copy. Stay abort-aware until the peer transfer finishes.
+                    wait_packet_completion(transport.client()?, stop, || ready.is_ready())?;
+                }
+            }
+            // A route waiting on its peer must stay cancellable even on TX1/RX1.
+            let progress_during_route = ordinary_route_progress || borrowed_ready.is_some();
             let mut cursor = range.begin;
             let mut prefetched = None;
             while cursor < range.end {
@@ -4045,7 +4102,14 @@ impl SegmentedDistributedBfs {
                         metadata_words,
                     )?;
                 }
-                self.wait_for_source_route(transport, slot, future, &mut stats, stop)?;
+                self.wait_for_source_route(
+                    transport,
+                    slot,
+                    future,
+                    &mut stats,
+                    stop,
+                    progress_during_route,
+                )?;
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
@@ -4351,6 +4415,11 @@ impl SegmentedDistributedBfs {
             return Ok(stats);
         }
         self.wait_for_transmit_room(transport, 1, future, &mut stats, stop)?;
+        // Parent transfers do not hold a hub credit. Even a donor that sent
+        // no candidate packets must finish reading its staging arena before Seal.
+        if let Some(ready) = parent_ready.filter(|_| incoming.is_none()) {
+            wait_packet_completion(transport.client()?, stop, || ready.is_ready())?;
+        }
         let epoch = transport.epoch;
         transport.client()?.send(PacketFrame::Seal(epoch))?;
         if transport.receive.is_some() {
@@ -4393,7 +4462,6 @@ impl SegmentedDistributedBfs {
                 .map_or((work, None), |(ranges, incoming)| {
                     (ranges.as_slice(), *incoming)
                 });
-            let borrowed = staging.as_ref().and_then(|storage| storage.buffer.as_ref());
             let mut layer = self.advance_packets_inner(
                 &mut transport,
                 retained,
@@ -4401,11 +4469,11 @@ impl SegmentedDistributedBfs {
                 batch,
                 stats,
                 &mut scratch,
-                borrowed,
+                transfer.as_ref().and(staging.as_ref()),
                 incoming,
                 stop,
             )?;
-            // The donor retains work and its route stream has passed the send.
+            // The donor has completed the parent send before Seal.
             // Profiling is best effort after Commit, so it cannot reject this layer.
             if let Some(timing) = link_timing.as_ref() {
                 layer.generation_transfer_ns = timing.elapsed_ns().unwrap_or(0);
