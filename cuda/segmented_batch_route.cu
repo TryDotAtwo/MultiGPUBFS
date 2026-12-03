@@ -851,13 +851,83 @@ __device__ __forceinline__ uint64_t rank_rotation_child(
 }
 
 template<uint32_t Degree>
-__global__ void dense_prepare_weighted_rotation_ranks(
+__device__ __forceinline__ uint64_t rotation_pack_tail_counts(
+    const uint32_t* tail_counts, uint32_t tail_symbols, uint64_t domain) {
+    uint32_t total = 0;
+    uint64_t packed = 0, denominator = 1;
+    for (uint32_t token = 0; token < tail_symbols; ++token) {
+        const uint32_t count = tail_counts[token];
+        if (!count || count > Degree - 1 - total) return 0;
+        total += count;
+        packed |= uint64_t(count) << (4 * token);
+        // The product is bounded by total!, because the quotient counts permutations.
+        denominator *= mgbfs_bitmap_factorials[count];
+    }
+    constexpr uint64_t tail_factorial = mgbfs_bitmap_order_domain(Degree - 1);
+    return total == Degree - 1 && tail_factorial / denominator * Degree == domain ? packed : 0;
+}
+
+template<uint32_t Degree>
+__device__ __forceinline__ uint64_t decode_rotation_multiset_ring(
+    uint64_t rank, uint64_t counts, uint64_t ways, uint32_t tail_symbols) {
+    uint64_t tokens = 0;
+    for (uint32_t position = 1; position < Degree; ++position) {
+        const uint32_t remaining = Degree - position;
+        // Each symbol's block has ways * count / remaining completions.
+        // Search by its cumulative count with one division for the whole position.
+        const uint32_t slot = uint32_t(rank * remaining / ways);
+        uint32_t before = 0, count = 0, token = 1;
+        for (; token <= tail_symbols; ++token) {
+            count = uint32_t(counts >> (4 * (token - 1))) & 15u;
+            if (slot < before + count) break;
+            before += count;
+        }
+        if (token > tail_symbols) return 0;
+        rank -= ways * before / remaining;
+        ways = ways * count / remaining;
+        counts -= 1ull << (4 * (token - 1));
+        tokens |= uint64_t(token) << (4 * position);
+    }
+    return tokens;
+}
+
+template<uint32_t Degree>
+__device__ __forceinline__ uint64_t rank_rotation_multiset_child(
+    uint64_t tokens, uint32_t phase, const uint32_t* sources, const uint32_t* inverse,
+    uint64_t counts, uint64_t ways) {
+    const uint32_t next_phase = inverse[phase];
+    if (next_phase >= Degree || sources[next_phase] != phase) return UINT64_MAX;
+    uint64_t lex = 0;
+    for (uint32_t i = 1; i < Degree; ++i) {
+        const uint32_t source = sources[(i + next_phase) % Degree];
+        if (source >= Degree) return UINT64_MAX;
+        const uint32_t canonical = (Degree + source - phase) % Degree;
+        const uint32_t token = uint32_t(tokens >> (4 * canonical)) & 15u;
+        if (!token) return UINT64_MAX;
+        const uint32_t shift = 4 * (token - 1);
+        const uint32_t count = uint32_t(counts >> shift) & 15u;
+        if (!count) return UINT64_MAX;
+        uint32_t before = 0;
+        for (uint32_t nibble = 0; nibble < shift; nibble += 4)
+            before += uint32_t(counts >> nibble) & 15u;
+        const uint32_t remaining = Degree - i;
+        lex += ways * before / remaining;
+        ways = ways * count / remaining;
+        counts -= 1ull << shift;
+    }
+    return lex * Degree + next_phase;
+}
+
+template<uint32_t Degree, bool Multiset = false>
+__device__ __forceinline__ void prepare_weighted_rotation_ranks(
     DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators, bool even,
-    const uint64_t* owner_ends, uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    const uint64_t* owner_ends, uint32_t* keys, uint32_t* origins, uint64_t* identities,
+    uint64_t tail_counts = 0, uint32_t tail_symbols = 0) {
     const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
     const uint64_t end = owner_ends[args.owner];
     const bool valid_owner = end > begin && end <= args.domain && end - begin == args.owner_rows &&
-        begin % Degree == 0 && end % Degree == 0 && owner_ends[args.world - 1] == args.domain;
+        begin % Degree == 0 && end % Degree == 0 && owner_ends[args.world - 1] == args.domain &&
+        (!Multiset || tail_counts != 0);
     for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
          parent += blockDim.x * gridDim.x) {
         const uint64_t local = args.parent_locals[parent];
@@ -876,6 +946,13 @@ __global__ void dense_prepare_weighted_rotation_ranks(
                 if (shift) {
                     if (shift <= Degree)
                         rank = id - phase + (Degree + phase - (shift - 1)) % Degree;
+                } else if constexpr (Multiset) {
+                    const uint64_t ways = args.domain / Degree;
+                    if (!tokens)
+                        tokens = decode_rotation_multiset_ring<Degree>(ring, tail_counts, ways, tail_symbols);
+                    if (tokens)
+                        rank = rank_rotation_multiset_child<Degree>(
+                            tokens, phase, move + 1, move + 1 + Degree, tail_counts, ways);
                 } else {
                     if (!tokens) tokens = decode_rotation_ring<Degree>(ring, even);
                     rank = rank_rotation_child<Degree>(tokens, phase, move + 1, move + 1 + Degree, even);
@@ -894,16 +971,47 @@ __global__ void dense_prepare_weighted_rotation_ranks(
     }
 }
 
-template<uint32_t Degree = 3>
+template<uint32_t Degree>
+__global__ void dense_prepare_weighted_rotation_ranks(
+    DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators, bool even,
+    const uint64_t* owner_ends, uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    prepare_weighted_rotation_ranks<Degree>(args, program, generators, even, owner_ends, keys, origins, identities);
+}
+
+template<uint32_t Degree>
+__global__ void dense_prepare_weighted_rotation_multiset_ranks(
+    DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators,
+    const uint32_t* tail_counts, uint32_t tail_symbols, const uint64_t* owner_ends,
+    uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    __shared__ uint64_t packed;
+    if (threadIdx.x == 0) {
+        packed = rotation_pack_tail_counts<Degree>(tail_counts, tail_symbols, args.domain);
+        if (!packed) atomicOr(args.error, 8u);
+    }
+    __syncthreads();
+    // An invalid table is empty. The shared producer still initializes every
+    // key and origin before the compact route retires this failed wave.
+    prepare_weighted_rotation_ranks<Degree, true>(
+        args, program, generators, false, owner_ends, keys, origins, identities, packed, tail_symbols);
+}
+
+template<uint32_t Degree = 3, bool Multiset = false>
 void launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators,
                              bool even, const uint64_t* owner_ends, uint32_t blocks, cudaStream_t stream,
-                             uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+                             uint32_t* keys, uint32_t* origins, uint64_t* identities,
+                             const uint32_t* tail_counts = nullptr, uint32_t tail_symbols = 0) {
     if (args.degree == Degree) {
-        dense_prepare_weighted_rotation_ranks<Degree><<<blocks, 256, 0, stream>>>(
-            args, program, generators, even, owner_ends, keys, origins, identities);
+        if constexpr (Multiset) {
+            dense_prepare_weighted_rotation_multiset_ranks<Degree><<<blocks, 256, 0, stream>>>(
+                args, program, generators, tail_counts, tail_symbols, owner_ends, keys, origins, identities);
+        } else {
+            dense_prepare_weighted_rotation_ranks<Degree><<<blocks, 256, 0, stream>>>(
+                args, program, generators, even, owner_ends, keys, origins, identities);
+        }
     } else if constexpr (Degree < kRotationRankMaxDegree) {
-        launch_rotation_prepare<Degree + 1>(
-            args, program, generators, even, owner_ends, blocks, stream, keys, origins, identities);
+        launch_rotation_prepare<Degree + 1, Multiset>(
+            args, program, generators, even, owner_ends, blocks, stream, keys, origins, identities,
+            tail_counts, tail_symbols);
     }
 }
 
@@ -1116,6 +1224,28 @@ extern "C" int mgbfs_segmented_compact_rotation_weighted_rank_v1(
 }
 
 extern "C" int mgbfs_segmented_compact_rotation_rank_max_degree_v1() {
+    return kRotationRankMaxDegree;
+}
+
+extern "C" int mgbfs_segmented_compact_rotation_multiset_rank_route_v1(
+    const DenseAdjacentRankArgs* input, const uint32_t* program, uint32_t generators,
+    const uint32_t* tail_counts, uint32_t tail_symbols, const uint64_t* owner_ends,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    if (!input || !program || !tail_counts || !owner_ends || input->degree < 3 ||
+        input->degree > kRotationRankMaxDegree || !tail_symbols || tail_symbols >= input->degree - 1 ||
+        input->domain < input->degree || input->domain % input->degree ||
+        input->domain > mgbfs_bitmap_order_domain(input->degree) / 2)
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
+        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+                                    uint32_t* keys, uint32_t* origins, uint64_t* ids) {
+            launch_rotation_prepare<3, true>(
+                *input, program, generators, false, owner_ends, blocks, route_stream, keys, origins, ids,
+                tail_counts, tail_symbols);
+        });
+}
+
+extern "C" int mgbfs_segmented_compact_rotation_multiset_rank_max_degree_v1() {
     return kRotationRankMaxDegree;
 }
 
