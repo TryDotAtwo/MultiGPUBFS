@@ -138,9 +138,43 @@ def test_external_rotation_rank_width_follows_native_capability(degree, advertis
         rotation = {"codec": "cyclic-anchored-v1", "coordinates": list(range(degree)),
                     "phases_per_orbit": degree, "even_domain": False, "orbit_count": factorial(degree - 1)}
         plan = {"weighted_dense_owner_ends": cuts, "bitmap_rotation_rank": rotation}
-        assert weighted_rotation_admitted(plan, 2, degree)
-        assert not weighted_rotation_admitted(plan, 2, degree - 1)
-        assert not weighted_rotation_admitted(dict(plan, weighted_dense_owner_ends=[cuts[0] + 1, cuts[1]]), 2, degree)
+        assert weighted_rotation_admitted(plan, 2, graph)
+        wrong_coordinates = dict(rotation, coordinates=[0, 2, 1, *range(3, degree)])
+        assert not weighted_rotation_admitted(dict(plan, bitmap_rotation_rank=wrong_coordinates), 2, graph)
+        assert not weighted_rotation_admitted(dict(plan, weighted_dense_owner_ends=[cuts[0] + 1, cuts[1]]), 2, graph)
+
+
+def test_cyclic_multiset_certificate_has_exact_anchored_rings():
+    from collections import Counter
+    from itertools import permutations
+
+    from multigpubfs.memory_admission import BITMAP_WEIGHTED_ROTATION_ABI, distributed_rotation_arm
+    from multigpubfs.orbit_actions import discover_cyclic_orbit
+
+    cycle = [1, 2, 3, 4, 5, 0]
+    inverse = [5, 0, 1, 2, 3, 4]
+    swap = [1, 0, 2, 3, 4, 5]
+    start = [4, 1, 1, 4, 4, -7]
+    graph = GraphDefinition.permutation([inverse, swap, cycle], start)
+    orbit = discover_cyclic_orbit(graph)
+    assert orbit.multiset and orbit.labels == (-7, 4, 1) and orbit.start_tokens == (0, 1, 2, 2, 1, 1)
+    assert orbit.describe() == {"codec": "cyclic-anchored-multiset-v1", "coordinates": [5, 0, 1, 2, 3, 4],
+                                "phases_per_orbit": 6, "orbit_count": 10, "even_domain": False,
+                                "tail_counts": [3, 2]}
+    rings = Counter()
+    for state in set(permutations(start)):
+        phase = state.index(-7)
+        rings[state[phase:] + state[:phase]] += 1
+    assert len(rings) == orbit.orbit_count and set(rings.values()) == {6}
+    assert sum(rings.values()) == orbit.rank_domain == 60
+
+    # With no singleton, states can have shorter rotation periods.
+    periodic = GraphDefinition.permutation([cycle, swap], [4, 1, 4, 1, 4, 1])
+    assert discover_cyclic_orbit(periodic) is None
+    capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
+                                 "segmented_packet_transport_v1"), True)
+    assert distributed_rotation_arm(graph, "balanced", capabilities, {}, world=2, compact_allowed=True,
+                                    save_all_states=False) is None
 
 
 def _binary_graph(bits=30):

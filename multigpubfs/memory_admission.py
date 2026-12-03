@@ -615,11 +615,17 @@ def valid_weighted_rotation_geometry(rotation, ends):
             and ends[-1] == degree * rings)
 
 
-def weighted_rotation_admitted(plan, world, degree):
+def weighted_rotation_admitted(plan, world, graph):
+    from .orbit_actions import discover_cyclic_orbit
+
     ends = plan.get("weighted_dense_owner_ends")
     rotation = plan.get("bitmap_rotation_rank")
-    return (isinstance(ends, list) and len(ends) == world
-            and valid_weighted_rotation_geometry(rotation, ends) and rotation["phases_per_orbit"] == degree)
+    if (not isinstance(ends, list) or len(ends) != world
+            or not valid_weighted_rotation_geometry(rotation, ends)
+            or rotation["phases_per_orbit"] != graph.state_elements):
+        return False
+    orbit = discover_cyclic_orbit(graph)
+    return orbit is not None and rotation == orbit.describe()
 
 
 @dataclass(frozen=True)
@@ -1500,33 +1506,23 @@ class TraversalArm:
 def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact_allowed, save_all_states):
     """Compile an explicit full cycle into a native, whole-orbit owner plan."""
     degree = graph.state_elements
-    action = graph.action
     if (not 2 <= world <= 128 or not compact_allowed or save_all_states
-            or explicit_frontier_environment(env) or action["kind"] != "permutation"
-            or not 3 <= degree <= weighted_rotation_max_degree(capabilities) or len(set(graph.start)) != degree
+            or explicit_frontier_environment(env) or not 3 <= degree <= weighted_rotation_max_degree(capabilities)
             or not all(capabilities.get(key) is True for key in (
                 "bitmap_dense_frontier_v1", "segmented_packet_transport_v1",
             ))):
         return None
-    from .orbit_actions import _product_cycle
+    from .orbit_actions import discover_cyclic_orbit
 
-    positions = tuple(range(degree))
-    moves = action["generators"]
-    if not any(_product_cycle(move, positions) is not None for move in moves):
-        return None
-    even = degree % 2 == 1 and all(
-        sum(move[i] > move[j] for i in positions for j in range(i + 1, degree)) % 2 == 0
-        for move in moves
-    )
-    rings = factorial(degree - 1) // (2 if even else 1)
-    if rings < world:
+    orbit = discover_cyclic_orbit(graph)
+    if orbit is None or orbit.multiset or orbit.orbit_count < world:
         return None
     memory = TraversalMemory("permutation_bitmap", "atomic", "WEIGHTED_DENSE_ROTATION_CANDIDATE", {
         "bitmap_frontier": "dense", "bitmap_owner_page": 0, "bitmap_owner_layout": "cyclic",
         "bitmap_pack4": False, "shards": 1, "transport": "compact",
     }, WorkerPlan(direct_rank="0", adjacent_rank="0", xor_pull="0",
                   dense_weighted_interval="1", dense_weighted_rotation="1"))
-    return TraversalArm(memory, preset, degree * rings)
+    return TraversalArm(memory, preset, orbit.rank_domain)
 
 
 def _alternate_segmented_exchange(memory, preset, capabilities, env, *, world, compact_allowed):

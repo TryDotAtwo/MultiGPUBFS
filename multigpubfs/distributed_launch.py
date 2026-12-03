@@ -330,7 +330,7 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED",
                                           "reason": "NO_WEIGHTED_OWNER_PLANE_SAVINGS_ON_WEAKEST_RANKS"}
                     elif name == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(
-                            plan, len(inventory), graph.state_elements):
+                            plan, len(inventory), graph):
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "ROTATION_OWNER_PLAN_UNVERIFIED"}
                     else:
@@ -431,7 +431,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 return None
             if plan is None:
                 return None
-            if key == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(plan, world, graph.state_elements):
+            if key == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(plan, world, graph):
                 return None
             if pin is not None:
                 plan = _pin_segmented_owner_weights(plan, pin['owner_weights'])
@@ -1083,7 +1083,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     config=store.get(label+'/config')
     if config.get('owner_layout_selection')!=owner_selection:raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PHASE_MISMATCH')
     if (phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation'
-        and not weighted_rotation_admitted(config,world,graph.state_elements)):
+        and not weighted_rotation_admitted(config,world,graph)):
      raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
     seconds=config['max_seconds'];folder=temporary/label if depth is not None else output;folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
     if rank!=0 and not segmented:bootstrap.write_bytes(base64.b64decode(store.get(label+'/nccl-id')))

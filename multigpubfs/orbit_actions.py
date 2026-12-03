@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from itertools import combinations
-from math import factorial, gcd
+from math import factorial, gcd, prod
 
 from .graph_definition import GraphDefinition
 
@@ -29,16 +29,77 @@ class DihedralOrbit:
         return self.rank_domain if self.local_generators < len(self.moves) else 2 * len(self.coordinates)
 
 
-def _product_cycle(left, right):
+def _product_cycle(left, right, *, anchor=0):
     """Number positions by successive applications of the product left∘right."""
     order = []
-    position = 0
+    position = anchor
     for _ in left:
         order.append(position)
         position = left[right[position]]
-    if position == 0 and len(set(order)) == len(left):
+    if position == anchor and len(set(order)) == len(left):
         return tuple(order)
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class CyclicOrbit:
+    coordinates: tuple[int, ...]
+    labels: tuple[int, ...]
+    start_tokens: tuple[int, ...]
+    tail_counts: tuple[int, ...]
+    orbit_count: int
+    even_domain: bool
+
+    @property
+    def multiset(self):
+        return len(self.labels) != len(self.coordinates)
+
+    @property
+    def rank_domain(self):
+        return len(self.coordinates) * self.orbit_count
+
+    def describe(self):
+        descriptor = {"codec": "cyclic-anchored-v1", "coordinates": list(self.coordinates),
+                      "phases_per_orbit": len(self.coordinates), "orbit_count": self.orbit_count,
+                      "even_domain": self.even_domain}
+        if self.multiset:
+            descriptor.update(codec="cyclic-anchored-multiset-v1", tail_counts=list(self.tail_counts))
+        return descriptor
+
+
+def discover_cyclic_orbit(graph: GraphDefinition) -> CyclicOrbit | None:
+    """Certify an exact allocation domain, which may contain unreachable states.
+
+    A singleton in every state uniquely determines its phase under the full
+    cycle. After rotating the singleton to column zero, the remaining symbols
+    can be ranked by their multiset. For distinct tokens only, an odd cycle
+    width and exclusively even moves allow the usual parity half-domain.
+    """
+    action = graph.action
+    degree = graph.state_elements
+    if action["kind"] != "permutation" or degree < 3:
+        return None
+    start = graph.start
+    counts = Counter(start)
+    anchor = next((i for i, label in enumerate(start) if counts[label] == 1), None)
+    if anchor is None:
+        return None
+    positions = tuple(range(degree))
+    moves = action["generators"]
+    coordinates = next((order for move in sorted(moves)
+                        if (order := _product_cycle(move, positions, anchor=anchor)) is not None), None)
+    if coordinates is None:
+        return None
+    labels = tuple(dict.fromkeys(start[i] for i in coordinates))
+    token_of = {label: token for token, label in enumerate(labels)}
+    start_tokens = tuple(token_of[start[i]] for i in coordinates)
+    even = degree % 2 == 1 and len(labels) == degree and all(
+        sum(move[i] > move[j] for i in positions for j in range(i + 1, degree)) % 2 == 0
+        for move in moves
+    )
+    tail_counts = tuple(counts[label] for label in labels[1:])
+    rings = factorial(degree - 1) // prod(map(factorial, tail_counts))
+    return CyclicOrbit(coordinates, labels, start_tokens, tail_counts, rings // 2 if even else rings, even)
 
 
 def _is_dihedral_move(row):

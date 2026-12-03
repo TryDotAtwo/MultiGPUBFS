@@ -960,7 +960,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
    path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
-  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices),graph.state_elements):
+  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices),graph):
    raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
   if segmented:
    # Scale a known maximum frontier per bank to the admitted GPU and shard
