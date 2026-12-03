@@ -20,6 +20,8 @@ def batch_profile_geometry(admission):
     ownership = admission["owner_cuts"]
     if "weighted_dense_owner_ends" in admission:
         ownership = {"weighted_dense_owner_ends": admission["weighted_dense_owner_ends"]}
+        if "bitmap_rotation_rank" in admission:
+            ownership["bitmap_rotation_rank"] = admission["bitmap_rotation_rank"]
     return [ownership, [
         dict(_fixed_plan(plan), batch=plan["batch"], queue_capacity=plan["queue_capacity"])
         for plan in admission["rank_plans"]

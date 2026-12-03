@@ -303,9 +303,11 @@ class Cluster:
                                        COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
+                                       DENSE_WEIGHTED_ROTATION_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
+                                       WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
-                                       explicit_frontier_environment, mapped_hash_index_available,
+                                       distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory)
         from .native_distribution import native_runtime
 
@@ -338,6 +340,7 @@ class Cluster:
             "MGBFS_SEGMENT_REDUCE_GENERATORS", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
             "MGBFS_SEGMENT_WIDE_SENDER_FILTER",
             "MGBFS_SEGMENT_FULL_HISTORY",
+            WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
             *BITMAP_OWNER_LAYOUT_ENV,
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
@@ -711,6 +714,10 @@ class Cluster:
             if dispatch_auto:
                 dense_status = {}
                 compact_allowed = world > 1 and packet_address is not None
+                distributed_rotation = distributed_rotation_arm(
+                    graph, preset, capabilities, policy_env, world=world,
+                    compact_allowed=compact_allowed, save_all_states=save_all_states,
+                )
                 candidate, geometry = automatic_dense(
                     graph, capabilities, policy_env, manual, load_inventory,
                     compact_allowed=compact_allowed, certified_only=job["tune"] != "auto",
@@ -726,7 +733,8 @@ class Cluster:
                 local_portfolio = (world == 1 and candidate is not None
                                    and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
                 portfolio = (world > 1 or local_portfolio) and job["tune"] == "auto" and (
-                    enough_time or candidate is not None or bool(orbit_devices) or host_history
+                    enough_time or candidate is not None or distributed_rotation is not None
+                    or bool(orbit_devices) or host_history
                 )
                 if portfolio:
                     from .distributed_launch import _cold_profile_inventory, profile_external_execution, readmit_external_execution
@@ -735,7 +743,7 @@ class Cluster:
 
                     cold_inventory = _cold_profile_inventory(load_inventory())
                     portfolio = (cold_inventory is not None or candidate is not None
-                                 or bool(orbit_devices) or host_history)
+                                 or distributed_rotation is not None or bool(orbit_devices) or host_history)
                 if portfolio:
                     from .memory_admission import (
                         TraversalArm, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
@@ -756,6 +764,8 @@ class Cluster:
                         rank_nodes=rank_nodes,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
+                    if distributed_rotation is not None:
+                        configs = {default: configs[default], DENSE_WEIGHTED_ROTATION_ARM: distributed_rotation, **configs}
                     owner_evidence = None
                     if (candidate is not None and compact_allowed
                             and candidate.launch_options.get("transport") == "compact"):

@@ -1,4 +1,5 @@
 from itertools import accumulate
+from math import factorial
 from time import monotonic
 
 import pytest
@@ -8,14 +9,17 @@ from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
 
-@pytest.mark.parametrize("action", ("mixed", "adjacent", "ordinal"))
+@pytest.mark.parametrize("action", ("mixed", "adjacent", "ordinal", "rotation"))
 def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank(action):
     from multigpubfs.execution_selection import _weighted_interval_geometry, _weighted_interval_workspace
     from multigpubfs.launch import _check_weighted_bitmap_owner_receipt
-    from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM
+    from multigpubfs.memory_admission import DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM
     from multigpubfs.segmented_profile import batch_profile_geometry
 
-    ends = [1, 2**32 + 2]
+    rotation = action == "rotation"
+    ends = [13 * 12345, factorial(13)] if rotation else [1, 2**32 + 2]
+    descriptor = {"codec": "cyclic-anchored-v1", "coordinates": list(range(13)),
+                  "even_domain": False, "phases_per_orbit": 13, "orbit_count": factorial(12)}
     ranks = [{"exact_exchange": True, "bitmap_domain": ends[-1], "bitmap_weighted_owner_ends": ends,
               "bitmap_logical_owner": physical, "bitmap_owner_rows": end - begin,
               "bitmap_owner_begin": begin, "bitmap_storage_bits_per_state": 3,
@@ -26,24 +30,32 @@ def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank
                                    "destination_global_rank_bytes": 8, "wire_state_bytes_per_row": 0,
                                    "destination_rank_logical_owner": physical,
                                    "adjacent_rank_action": action == "adjacent",
+                                   "rotation_rank_action": rotation,
                                    "ordinal_rank_action": action == "ordinal", "mixed_rank_action": action == "mixed",
                                    "product_rank_action": action == "mixed"}}
              for physical, (begin, end) in enumerate(zip([0, ends[0]], ends))]
     if action == "mixed":
         for rank in ranks:
             rank["product_route_generators"] = 7
+    if rotation:
+        for rank in ranks:
+            rank["bitmap_rotation_rank"] = descriptor
     report = {"world": 2, "segment_memory_by_rank": ranks, "status": "COMPLETE", "layer_sizes": [1, 3]}
     observed = {"ends": ends, "action": action}
+    if rotation:
+        observed["rotation"] = descriptor
     assert _weighted_interval_geometry(report, ends[-1]) == observed
-    _check_weighted_bitmap_owner_receipt(report, ends, action=action)
+    _check_weighted_bitmap_owner_receipt(report, ends, action=action,
+                                        admitted_rotation=descriptor if rotation else None)
     other_action = "adjacent" if action == "ordinal" else "ordinal"
     with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
         _check_weighted_bitmap_owner_receipt(report, ends, action=other_action)
     with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
         _check_weighted_bitmap_owner_receipt(report, [2, ends[-1]], action=action)
-    reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": DENSE_WEIGHTED_INTERVAL_ARM,
+    selected = DENSE_WEIGHTED_ROTATION_ARM if rotation else DENSE_WEIGHTED_INTERVAL_ARM
+    reference = {"status": "MEASURED", "scope": "FULL_BFS", "selected": selected,
                  "matched_layer_sizes": report["layer_sizes"],
-                 "product_rank_domains": {DENSE_WEIGHTED_INTERVAL_ARM: ends[-1]},
+                 "product_rank_domains": {selected: ends[-1]},
                  "selected_dense_weighted_interval_geometry": observed,
                  "selected_dense_weighted_interval_workspace": _weighted_interval_workspace(report)}
     ranks[1]["frontier_tile_index"]["sequential_layers"] = 3
@@ -58,10 +70,46 @@ def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank
 
     plan = {"rank_plans": [{"batch": 4, "queue_capacity": 8}] * 2,
             "weighted_dense_owner_ends": ends, "owner_cuts": [0, 2**31, 2**32]}
+    if rotation:
+        changed = dict(descriptor, coordinates=[0, 2, 1, *range(3, 13)])
+        plan["bitmap_rotation_rank"] = descriptor
+        assert batch_profile_geometry(plan) != batch_profile_geometry(dict(plan, bitmap_rotation_rank=changed))
+        with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
+            _check_weighted_bitmap_owner_receipt(report, ends, action=action, admitted_rotation=changed)
     assert batch_profile_geometry(plan) == batch_profile_geometry(dict(plan, owner_cuts=None))
     assert batch_profile_geometry(plan) != batch_profile_geometry(dict(plan, weighted_dense_owner_ends=[2, ends[-1]]))
     ranks[1]["bitmap_weighted_owner_ends"] = [2, ends[-1]]
     assert _weighted_interval_geometry(report, ends[-1]) is None
+
+
+@pytest.mark.parametrize("other, domain", (([1, 0, 2, 3, 4], 120), ([1, 2, 0, 3, 4], 60)))
+def test_external_rotation_candidate_requires_real_codec_and_count_only(other, domain):
+    from multigpubfs.memory_admission import (
+        BITMAP_WEIGHTED_ROTATION_ABI, WEIGHTED_ROTATION_ENV, distributed_rotation_arm, weighted_interval_action,
+    )
+
+    cycle = [1, 2, 3, 4, 0]
+    labels = [-32, 5, 300, -71, 16]
+    graph = GraphDefinition.permutation([cycle, other], labels)
+    capabilities = dict.fromkeys((BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1",
+                                 "segmented_packet_transport_v1"), True)
+    scope = {"world": 2, "compact_allowed": True, "save_all_states": False}
+    arm = distributed_rotation_arm(graph, "balanced", capabilities, {}, **scope)
+    assert arm.rank_domain == domain
+    options, env = arm.memory.compile_launch({})
+    assert (options["shards"], options["transport"], options["bitmap_frontier"]) == (1, "compact", "dense")
+    assert weighted_interval_action(env) == "rotation"
+    assert env[WEIGHTED_ROTATION_ENV] == "1"
+    assert distributed_rotation_arm(graph, "balanced", capabilities, {},
+                                    **dict(scope, save_all_states=True)) is None
+    assert distributed_rotation_arm(graph, "balanced", capabilities, {WEIGHTED_ROTATION_ENV: "0"},
+                                    **scope) is None
+    assert distributed_rotation_arm(graph, "balanced", dict(capabilities, **{BITMAP_WEIGHTED_ROTATION_ABI: False}),
+                                    {}, **scope) is None
+    repeated = GraphDefinition.permutation([cycle, other], [labels[1], *labels[1:]])
+    without_cycle = GraphDefinition.permutation([other], labels)
+    for unsupported in (repeated, without_cycle):
+        assert distributed_rotation_arm(unsupported, "balanced", capabilities, {}, **scope) is None
 
 
 def _binary_graph(bits=30):

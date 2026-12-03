@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
+from math import factorial
 from typing import Literal, TypeAlias, TypedDict
 
 from .host_memory import (
@@ -47,8 +48,10 @@ BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
+BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
 WEIGHTED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_INTERVAL"
 WEIGHTED_ORDINAL_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ORDINAL"
+WEIGHTED_ROTATION_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
@@ -575,11 +578,39 @@ def _weighted_dense_candidate(graph, domain, budgets, capabilities, env):
 
 
 def weighted_interval_action(env):
+    if env.get(WEIGHTED_ROTATION_ENV) == "1":
+        return "rotation"
     if env.get(WEIGHTED_ORDINAL_ENV) == "1":
         return "ordinal"
     if env.get("MGBFS_DENSE_ADJACENT_RANK") == "1":
         return "adjacent"
     return "mixed"
+
+
+def valid_weighted_rotation_geometry(rotation, ends):
+    """Validate the exact native codec and whole-orbit cuts before binding a plan."""
+    if not isinstance(rotation, dict) or rotation.get("codec") != "cyclic-anchored-v1":
+        return False
+    degree = rotation.get("phases_per_orbit")
+    even = rotation.get("even_domain")
+    coordinates = rotation.get("coordinates")
+    if (type(degree) is not int or not 3 <= degree <= 13 or type(even) is not bool
+            or (even and degree % 2 == 0) or not isinstance(coordinates, list)
+            or len(coordinates) != degree or any(type(i) is not int for i in coordinates)
+            or set(coordinates) != set(range(degree))):
+        return False
+    rings = factorial(degree - 1) // (2 if even else 1)
+    return (type(rotation.get("orbit_count")) is int and rotation["orbit_count"] == rings
+            and isinstance(ends, list) and 2 <= len(ends) <= 128
+            and all(type(end) is int and end > 0 and end % degree == 0 for end in ends)
+            and all(left < right for left, right in zip(ends, ends[1:]))
+            and ends[-1] == degree * rings)
+
+
+def weighted_rotation_admitted(plan, world):
+    ends = plan.get("weighted_dense_owner_ends")
+    return (isinstance(ends, list) and len(ends) == world
+            and valid_weighted_rotation_geometry(plan.get("bitmap_rotation_rank"), ends))
 
 
 @dataclass(frozen=True)
@@ -606,6 +637,7 @@ DENSE_COLOR_ARMS = frozenset((*DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.value
 DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
 DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
 DENSE_WEIGHTED_INTERVAL_ARM = "ranked_dense_weighted_interval"
+DENSE_WEIGHTED_ROTATION_ARM = "ranked_dense_weighted_rotation"
 DENSE_INTERVAL_GENERATION_ARM = "ranked_dense_product_interval_generation"
 DENSE_GENERATION_ARMS = frozenset((DENSE_GENERATION_ARM, DENSE_INTERVAL_GENERATION_ARM))
 
@@ -1200,6 +1232,7 @@ class WorkerPlan:
     dense_mixed_interval: Literal["1"] | None = None
     dense_weighted_interval: Literal["1"] | None = None
     dense_weighted_ordinal: Literal["1"] | None = None
+    dense_weighted_rotation: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1226,6 +1259,7 @@ class WorkerPlan:
             (MIXED_INTERVAL_ENV, self.dense_mixed_interval),
             (WEIGHTED_INTERVAL_ENV, self.dense_weighted_interval),
             (WEIGHTED_ORDINAL_ENV, self.dense_weighted_ordinal),
+            (WEIGHTED_ROTATION_ENV, self.dense_weighted_rotation),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -1452,6 +1486,38 @@ class TraversalArm:
     memory: TraversalMemory
     preset: Literal["balanced", "maxmemory"]
     rank_domain: int | None = None
+
+
+def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact_allowed, save_all_states):
+    """Compile an explicit full cycle into a native, whole-orbit owner plan."""
+    degree = graph.state_elements
+    action = graph.action
+    if (not 2 <= world <= 128 or not compact_allowed or save_all_states
+            or explicit_frontier_environment(env) or action["kind"] != "permutation"
+            or not 3 <= degree <= 13 or len(set(graph.start)) != degree
+            or not all(capabilities.get(key) is True for key in (
+                BITMAP_WEIGHTED_ROTATION_ABI, "bitmap_dense_frontier_v1", "segmented_packet_transport_v1",
+            ))):
+        return None
+    from .orbit_actions import _product_cycle
+
+    positions = tuple(range(degree))
+    moves = action["generators"]
+    if not any(_product_cycle(move, positions) is not None for move in moves):
+        return None
+    even = degree % 2 == 1 and all(
+        sum(move[i] > move[j] for i in positions for j in range(i + 1, degree)) % 2 == 0
+        for move in moves
+    )
+    rings = factorial(degree - 1) // (2 if even else 1)
+    if rings < world:
+        return None
+    memory = TraversalMemory("permutation_bitmap", "atomic", "WEIGHTED_DENSE_ROTATION_CANDIDATE", {
+        "bitmap_frontier": "dense", "bitmap_owner_page": 0, "bitmap_owner_layout": "cyclic",
+        "bitmap_pack4": False, "shards": 1, "transport": "compact",
+    }, WorkerPlan(direct_rank="0", adjacent_rank="0", xor_pull="0",
+                  dense_weighted_interval="1", dense_weighted_rotation="1"))
+    return TraversalArm(memory, preset, degree * rings)
 
 
 def _alternate_segmented_exchange(memory, preset, capabilities, env, *, world, compact_allowed):

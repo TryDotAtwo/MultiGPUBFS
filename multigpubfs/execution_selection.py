@@ -27,6 +27,7 @@ from .memory_admission import (
     DENSE_OWNER_ARM,
     DENSE_OWNER_CONTROL,
     DENSE_WEIGHTED_INTERVAL_ARM,
+    DENSE_WEIGHTED_ROTATION_ARM,
     BOUNDARY_WIDE_FILTER_ARM,
     BOUNDARY_WIDE_FILTER_CONTROL,
     HASH_DEDUP_ALTERNATE,
@@ -1321,19 +1322,25 @@ def _mixed_interval_work_shape(attempt):
 
 
 def _weighted_interval_geometry(report, domain):
+    from .memory_admission import valid_weighted_rotation_geometry
+
     if _segmented_exchange(report) != "compact" or type(domain) is not int:
         return None
     ranks = report["segment_memory_by_rank"]
     first_packet = ranks[0]["packet_transport"]
     ordinal = first_packet.get("ordinal_rank_action") is True
     adjacent = first_packet.get("adjacent_rank_action") is True
-    if ordinal and adjacent:
+    rotation = first_packet.get("rotation_rank_action") is True
+    if sum((ordinal, adjacent, rotation)) > 1:
         return None
-    product = not (ordinal or adjacent)
+    product = not (ordinal or adjacent or rotation)
     if product and _product_rank_evidence(report, domain) is None:
         return None
     ends = ranks[0].get("bitmap_weighted_owner_ends")
     if not isinstance(ends, list) or len(ends) != len(ranks) or ends[-1] != domain:
+        return None
+    rotation_codec = ranks[0].get("bitmap_rotation_rank") if rotation else None
+    if rotation and not valid_weighted_rotation_geometry(rotation_codec, ends):
         return None
     begin = 0
     for device, (rank, end) in enumerate(zip(ranks, ends)):
@@ -1347,10 +1354,14 @@ def _weighted_interval_geometry(report, domain):
                 or packet.get("wire_record_bytes_per_row") != 8 or packet.get("wire_state_bytes_per_row") != 0
                 or packet.get("adjacent_rank_action", False) is not adjacent
                 or packet.get("ordinal_rank_action", False) is not ordinal
+                or packet.get("rotation_rank_action", False) is not rotation
+                or (rotation and rank.get("bitmap_rotation_rank") != rotation_codec)
                 or packet.get("mixed_rank_action") is not product
                 or packet.get("product_rank_action") is not product):
             return None
         begin = end
+    if rotation:
+        return {"ends": ends, "action": "rotation", "rotation": rotation_codec}
     return {"ends": ends, "action": "ordinal" if ordinal else "adjacent" if adjacent else "mixed"}
 
 
@@ -2045,7 +2056,7 @@ def confirms_execution(selection, report):
         elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
             shape = _mixed_interval_shape(report, domain, selected)
             confirmed = shape is not None and shape == selection.get("selected_dense_mixed_interval_shape")
-        elif selected == DENSE_WEIGHTED_INTERVAL_ARM:
+        elif selected in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM):
             weighted = _weighted_interval_geometry(report, domain)
             workspace = _weighted_interval_workspace(report)
             confirmed = (weighted is not None and weighted == selection.get("selected_dense_weighted_interval_geometry")
@@ -2325,6 +2336,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                           "ranked_dense_xor_push", _XOR_PULL_ARM,
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                           DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
+                          DENSE_WEIGHTED_ROTATION_ARM,
                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
@@ -2499,7 +2511,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DENSE_COLOR_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_color_layout"] = layout
-            if product_domain is not None and candidate != DENSE_WEIGHTED_INTERVAL_ARM:
+            weighted_arm = candidate in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM)
+            if product_domain is not None and not weighted_arm:
                 generators = _product_rank_evidence(report, product_domain)
                 if generators is None:
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
@@ -2517,10 +2530,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "MIXED_INTERVAL_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_mixed_interval_shape"] = shape
-            if candidate == DENSE_WEIGHTED_INTERVAL_ARM:
+            if weighted_arm:
                 weighted = _weighted_interval_geometry(report, product_domain)
                 workspace = _weighted_interval_workspace(report)
-                if weighted is None or workspace is None:
+                if (weighted is None or workspace is None
+                        or (weighted["action"] == "rotation") != (candidate == DENSE_WEIGHTED_ROTATION_ARM)):
                     attempt["comparison_excluded"] = "WEIGHTED_INTERVAL_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_weighted_interval_geometry"] = weighted
@@ -2849,7 +2863,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", "ranked_dense", DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
+    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, "ranked_dense",
+                  DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
                   DENSE_GENERATION_ARM, "ranked_dense_grouped",
                   DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,

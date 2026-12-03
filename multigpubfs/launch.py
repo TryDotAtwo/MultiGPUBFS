@@ -8,12 +8,13 @@ from .memory_admission import (
  BITMAP_BINARY_MATRIX_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
+ BITMAP_WEIGHTED_ROTATION_ABI,
  COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
  DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
- WEIGHTED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
+ WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
- require_bitmap_owner_interval_capability, weighted_interval_action,
+ require_bitmap_owner_interval_capability, weighted_interval_action, weighted_rotation_admitted,
 )
 from .native_distribution import native_runtime
 
@@ -69,14 +70,15 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if save_all_states:config['save_all_states']=True
  return config
 
-def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action):
+def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action, admitted_rotation=None):
  from .execution_selection import _weighted_interval_geometry
  ranks=report.get('segment_memory_by_rank')
  domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
  if admitted_ends:domain=admitted_ends[-1]
  geometry=_weighted_interval_geometry(report,domain)
  if (geometry is None or geometry['action']!=action
-     or admitted_ends is not None and geometry['ends']!=admitted_ends):
+     or admitted_ends is not None and geometry['ends']!=admitted_ends
+     or admitted_rotation is not None and geometry.get('rotation')!=admitted_rotation):
   raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
 
 def _with_packet_job_token(config,env):
@@ -495,6 +497,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
  weighted_interval=native_env.get(WEIGHTED_INTERVAL_ENV)=='1'
  weighted_action=weighted_interval_action(native_env) if weighted_interval else None
+ if native_env.get(WEIGHTED_ROTATION_ENV)=='1' and (
+     weighted_action!='rotation' or mixed_interval or native_env.get(WEIGHTED_ORDINAL_ENV)=='1'
+     or memory_backend!='permutation_bitmap' or save_all_states or _path_targets is not None):
+  raise ValueError('BITMAP_WEIGHTED_ROTATION_REQUIRES_COUNT_ONLY_WEIGHTED_DENSE')
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
   raise ValueError('BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT')
@@ -611,7 +617,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if weighted_interval:
    weighted_abi={
     'adjacent':BITMAP_WEIGHTED_ADJACENT_ABI,'mixed':BITMAP_WEIGHTED_INTERVAL_ABI,
-    'ordinal':BITMAP_WEIGHTED_ORDINAL_ABI,
+    'ordinal':BITMAP_WEIGHTED_ORDINAL_ABI,'rotation':BITMAP_WEIGHTED_ROTATION_ABI,
    }[weighted_action]
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
@@ -738,7 +744,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    capacity=min(geometry_bound['maximum_frontier'],bound_admission['plan']['capacity'])
 
  native_env=dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
- def finish(report, weighted_ends=None):
+ def finish(report, weighted_ends=None, weighted_rotation=None):
   _check_memory_backend_receipt(report,memory_backend)
   ranks=report.get('segment_memory_by_rank')
   if binary_matrix_dense and (not isinstance(ranks,list) or not ranks or any(
@@ -777,7 +783,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    check_relative_owner_receipts(ranks,owner_layout_selection['plan'],
                                  direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
   elif weighted_interval:
-   _check_weighted_bitmap_owner_receipt(report,weighted_ends,action=weighted_action)
+   _check_weighted_bitmap_owner_receipt(report,weighted_ends,action=weighted_action,
+                                       admitted_rotation=weighted_rotation)
   elif mixed_interval:
    if not isinstance(ranks,list) or len(ranks)<2 or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0
@@ -825,8 +832,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   recovery={'recover_preseed':True} if _external_recover_preseed else {}
   if _external_attempt_token is not None:recovery['attempt_token']=_external_attempt_token
   report=run_external(graph,output,devices=devices,capacity=capacity,max_seconds=max_seconds,native=native,native_env=native_env,shards=shards,autotune=autotune,batch=_batch,inventory_snapshot=_external_inventory,admitted_plan=_external_admission,profile_deadline=_external_profile_deadline,**({'owner_auto':True} if owner_auto else {}),**({'save_all_states':True} if save_all_states else {}),**fixed_owner,**recovery)
-  pinned_weighted_ends=(_external_admission or {}).get('plan',{}).get('weighted_dense_owner_ends')
-  return finish(report,pinned_weighted_ends)
+  pinned=(_external_admission or {}).get('plan',{})
+  return finish(report,pinned.get('weighted_dense_owner_ends'),pinned.get('bitmap_rotation_rank'))
  output=Path(output).absolute()
  if output.exists():raise FileExistsError(output)
  profile=None
@@ -950,6 +957,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
    path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
+  if weighted_action=='rotation' and not weighted_rotation_admitted(admission,len(devices)):
+   raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
   if segmented:
    # Scale a known maximum frontier per bank to the admitted GPU and shard
    # count. Other graph families are sized natively from their orbit bound.
@@ -1154,7 +1163,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                   pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
-   return finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'))
+   return finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'),admission.get('bitmap_rotation_rank'))
   except BaseException:
    from .generic_session import invalidate_launch_group
    if _resident_owner_pilot is not None:invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)

@@ -296,7 +296,10 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                                    geometry_by_arm=None):
     """Check native launch plans before spending a pilot slot."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
-    from .memory_admission import DENSE_WEIGHTED_INTERVAL_ARM, weighted_reduces_weak_rank_planes
+    from .memory_admission import (
+        DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM,
+        weighted_reduces_weak_rank_planes, weighted_rotation_admitted,
+    )
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
 
     admitted, excluded = {}, {}
@@ -326,6 +329,9 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED",
                                           "reason": "NO_WEIGHTED_OWNER_PLANE_SAVINGS_ON_WEAKEST_RANKS"}
+                    elif name == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(plan, len(inventory)):
+                        admitted[name] = None
+                        excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "ROTATION_OWNER_PLAN_UNVERIFIED"}
                     else:
                         admitted[name] = True
             except NativeGraphAdmissionError as error:
@@ -366,9 +372,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .gpu_memory import sample_local_peak
     from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
                          _with_packet_job_token)
-    from .memory_admission import (DENSE_WEIGHTED_INTERVAL_ARM,
+    from .memory_admission import (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM,
                                    HASH_DEDUP_ARMS,
-                                   bitmap_owner_interval_kind, compact_hash_pilot_group, weighted_interval_action)
+                                   bitmap_owner_interval_kind, compact_hash_pilot_group,
+                                   weighted_interval_action, weighted_rotation_admitted)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -422,6 +429,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             except ProfileBudgetExpired:
                 return None
             if plan is None:
+                return None
+            if key == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(plan, world):
                 return None
             if pin is not None:
                 plan = _pin_segmented_owner_weights(plan, pin['owner_weights'])
@@ -491,10 +500,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     )
                 if key in HASH_DEDUP_ARMS:
                     check_hash_dedup_receipt(result, environments[key]['MGBFS_SEGMENT_STRATEGY'])
-                if key == DENSE_WEIGHTED_INTERVAL_ARM:
+                if key in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM):
                     _check_weighted_bitmap_owner_receipt(
                         result, plan['weighted_dense_owner_ends'],
                         action=weighted_interval_action(environments[key]),
+                        admitted_rotation=plan.get('bitmap_rotation_rank'),
                     )
                 if environments[key].get('MGBFS_SEGMENT_BITMAP_OWNER_ORDER') == '1':
                     receipt = certified_relative_owner_plan(graph, world)
@@ -901,7 +911,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                       _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_check_weighted_bitmap_owner_receipt,
                       _compact_path_env,_rank_launch_config,
                       _receipt,_with_packet_job_token)
- from .memory_admission import WEIGHTED_INTERVAL_ENV, weighted_interval_action
+ from .memory_admission import WEIGHTED_INTERVAL_ENV, weighted_interval_action, weighted_rotation_admitted
  from .cluster import current_cluster
  cluster=current_cluster()
  segmented=native_env.get('MGBFS_SEGMENT_EXTERNAL_LINK')=='1'
@@ -1071,6 +1081,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      store.put(label+'/config',_with_packet_job_token(config,phase_env))
     config=store.get(label+'/config')
     if config.get('owner_layout_selection')!=owner_selection:raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PHASE_MISMATCH')
+    if (phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation'
+        and not weighted_rotation_admitted(config,world)):
+     raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
     seconds=config['max_seconds'];folder=temporary/label if depth is not None else output;folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
     if rank!=0 and not segmented:bootstrap.write_bytes(base64.b64decode(store.get(label+'/nccl-id')))
     if segmented:
@@ -1184,7 +1197,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       weighted_ends=config.get('weighted_dense_owner_ends')
       if weighted_ends is None:
        raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
-      _check_weighted_bitmap_owner_receipt(result,weighted_ends,action=weighted_interval_action(phase_env))
+      _check_weighted_bitmap_owner_receipt(result,weighted_ends,action=weighted_interval_action(phase_env),
+                                           admitted_rotation=config.get('bitmap_rotation_rank'))
      if owner_selection is not None and owner_selection['status'] in (
              'OWNER_LAYOUT_MEASURED_PREFIX_WINNER','OWNER_LAYOUT_BASELINE_FASTER','OWNER_LAYOUT_REUSED_MEASURED_PREFIX'):
       batches=[row.get('admitted_batch') for row in result['segment_memory_by_rank']]
