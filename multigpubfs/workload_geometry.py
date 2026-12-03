@@ -1119,6 +1119,162 @@ def _transposition_labels(moves, check):
 
 
 @dataclass(frozen=True)
+class _BinaryBipartiteDistances:
+    reference: tuple
+    symbols: tuple
+    sides: tuple
+    check: Callable[[], None]
+
+    def get(self, state):
+        self.check()
+        if len(state) != len(self.reference):
+            return None
+        token = self.symbols[0]
+        mismatches = [0, 0]
+        balance = 0
+        for value, wanted, side in zip(state, self.reference, self.sides):
+            if value not in self.symbols:
+                return None
+            if value != wanted:
+                mismatches[side] += 1
+                balance += 1 if value == token else -1
+        # A cross swap corrects at most one mismatch on either side.
+        # The factor's witness attains this bound for equal populations.
+        return max(mismatches) if balance == 0 else None
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _BinaryBipartiteFactor:
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    sides: tuple
+    representatives: tuple
+    labels: dict
+
+    @classmethod
+    def compile(cls, positions, seed, moves, check):
+        width = len(positions)
+        if width < 4 or len(moves) < 2 * (width - 2):
+            return None
+        symbols = tuple(dict.fromkeys(seed))
+        if len(symbols) != 2:
+            return None
+        labels = _transposition_labels(moves, check)
+        if labels is None:
+            return None
+        # In a complete bipartite graph the neighbors of any vertex
+        # constitute the entire other side. Check every possible cross edge.
+        right = {b for a, b in labels if a == 0}
+        if not 2 <= len(right) <= width - 2 or len(labels) != len(right) * (width - len(right)):
+            return None
+        sides = tuple(int(i in right) for i in range(width))
+        if any(sides[a] == sides[b] for a, b in labels):
+            return None
+        return cls(positions, seed, symbols, sides, (0, min(right)), labels)
+
+    def start_distances(self, check):
+        return self.target_distances(self.seed, check)[0]
+
+    def target_distances(self, target, check):
+        # All placements of a fixed population are reachable. With at
+        # least four positions an equal pair can occupy a cross edge.
+        return _BinaryBipartiteDistances(target, self.symbols, self.sides, check), 1
+
+    def shortest_word(self, target, _lookup, check):
+        check()
+        token = self.symbols[0]
+        surplus, deficit = ([], []), ([], [])
+        for position, (value, wanted, side) in enumerate(zip(self.seed, target, self.sides)):
+            if value != wanted:
+                (surplus if value == token else deficit)[side].append(position)
+
+        def label(a, b):
+            return self.labels[min(a, b), max(a, b)]
+
+        for side in range(2):
+            while surplus[side] and deficit[1 - side]:
+                check()
+                yield label(surplus[side].pop(), deficit[1 - side].pop())
+        # Any remaining surplus and deficit lie on one side. Borrow a
+        # correct slot on the other side and restore it after each pair.
+        for side in range(2):
+            bridge = self.representatives[1 - side]
+            while surplus[side]:
+                check()
+                source, destination = surplus[side].pop(), deficit[side].pop()
+                if target[bridge] == token:
+                    source, destination = destination, source
+                yield label(source, bridge)
+                yield label(bridge, destination)
+
+
+@dataclass(frozen=True)
+class _BinaryBipartiteLayers(_BinaryBipartiteFactor):
+    populations: tuple
+    strata: tuple
+    sizes: tuple
+
+    @classmethod
+    def from_factor(cls, factor, budget, check):
+        populations = ([], [], [], [])
+        for position, (symbol, side) in enumerate(zip(factor.seed, factor.sides)):
+            populations[2 * side + int(symbol == factor.symbols[1])].append(position)
+        a, b, c, d = map(len, populations)
+        # Enumerate counts for three populations; conservation determines
+        # the fourth. Charge all trials before allocating the coefficients.
+        work = (a + 1) * (b + 1) * (c + 1)
+        if work > budget:
+            return None, budget
+        choices = tuple(tuple(comb(size, k) for k in range(size + 1)) for size in (a, b, c, d))
+        strata = [[] for _ in range(len(factor.seed) + 1)]
+        sizes = [0] * len(strata)
+        for lost_left in range(a + 1):
+            for gained_left in range(b + 1):
+                if check is not None:
+                    check()
+                balance = lost_left - gained_left
+                for lost_right in range(max(0, -balance), min(c, d - balance) + 1):
+                    gained_right = balance + lost_right
+                    depth = max(lost_left + gained_left, lost_right + gained_right)
+                    counts = (lost_left, gained_left, lost_right, gained_right)
+                    strata[depth].append(counts)
+                    sizes[depth] += prod(weights[count] for weights, count in zip(choices, counts))
+        stop = max(i for i, size in enumerate(sizes) if size) + 1
+        plan = cls(factor.positions, factor.seed, factor.symbols, factor.sides, factor.representatives,
+                   factor.labels, tuple(map(tuple, populations)), tuple(map(tuple, strata[:stop])), tuple(sizes[:stop]))
+        return plan, budget - work
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.seed)
+
+        def emit(group, counts):
+            if group == len(self.populations):
+                yield tuple(state)
+                return
+            for changed in combinations(self.populations[group], counts[group]):
+                for position in changed:
+                    state[position] = self.symbols[1 - group % 2]
+                yield from emit(group + 1, counts)
+                for position in changed:
+                    state[position] = self.seed[position]
+
+        for counts in self.strata[depth]:
+            yield from emit(0, counts)
+
+
+@dataclass(frozen=True)
 class _BinaryTransportFactor:
     """Exact nearest certificate for a connected position graph with two symbols."""
 
@@ -1478,7 +1634,7 @@ class _IndependentPermutationPaths:
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
-        | _BinaryTransportFactor | _BinaryTranspositionWindowFactor, ...
+        | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor, ...
     ]
     moves_by_label: tuple
 
@@ -1614,6 +1770,12 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                     factor, remaining_coefficients = _BinaryTreeTranspositionLayers.from_tree(
                         factor, remaining_coefficients, check,
                     )
+                if factor is None:
+                    factor = _BinaryBipartiteFactor.compile(positions, seed, moves, check)
+                    if factor is not None and not paths_only:
+                        factor, remaining_coefficients = _BinaryBipartiteLayers.from_factor(
+                            factor, remaining_coefficients, check,
+                        )
                 if factor is None and paths_only and nearest_targets:
                     factor, transport_work = _BinaryTransportFactor.compile(
                         positions, seed, moves, check, target_count=nearest_targets,
@@ -1658,7 +1820,8 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
                 factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
             # These factors certify distances without providing a layer table.
             if not (paths_only and isinstance(factor, (
-                _BinaryTreeTranspositionFactor, _BinaryTransportFactor, _BinaryTranspositionWindowFactor,
+                _BinaryTreeTranspositionFactor, _BinaryBipartiteFactor, _BinaryTransportFactor,
+                _BinaryTranspositionWindowFactor,
             ))):
                 counts = factor.layer_sizes()
                 if len(counts) < 2:
@@ -1676,7 +1839,8 @@ class IndependentPermutationLayers(_IndependentPermutationPaths):
             components.append(factor)
 
         standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
-                              _BinaryTreeTranspositionFactor, _BinaryTransportFactor, _BinaryTranspositionWindowFactor)
+                              _BinaryTreeTranspositionFactor, _BinaryBipartiteFactor, _BinaryTransportFactor,
+                              _BinaryTranspositionWindowFactor)
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):

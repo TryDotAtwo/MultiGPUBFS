@@ -437,6 +437,71 @@ def test_session_analytic_binary_tree_keeps_exact_layers_and_words(tmp_path, mon
     assert words[1, (6,)] == words[1, (6, 0)] == 1
 
 
+def test_session_analytic_binary_bipartite_swaps_keep_exact_layers_and_words(tmp_path, monkeypatch):
+    from math import comb
+    from multigpubfs import workload_geometry
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in ("MGBFS_NATIVE_DISTRIBUTED_NEAREST", _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def cross_swaps(width, split):
+        for left, right in product(range(split), range(split, width)):
+            move = list(range(width))
+            move[left], move[right] = right, left
+            yield move
+
+    token, gap = 17, -5
+    start = [gap, token, gap, token, gap, token]
+    moves = list(cross_swaps(len(start), 3))
+    graph = GraphDefinition.permutation([moves[0], list(range(len(start))), *moves], start)
+    assert IndependentPermutationLayers.compile(GraphDefinition.permutation(moves[1:], start)) is None
+    exact_layers = graph.exact_layers(20)
+    paths = IndependentPermutationLayers.compile_paths(graph)
+    for depth, layer in enumerate(exact_layers):
+        for target in layer:
+            distance, index, state, labels = paths.nearest([(3, tuple(target))], lambda: None)
+            word = tuple(labels)
+            end = start
+            for label in word:
+                end = graph.successor(end, label)
+            assert index == 3 and distance == depth == len(word) and tuple(end) == state == tuple(target)
+
+    wide = GraphDefinition.permutation(list(cross_swaps(40, 20)), [token] * 20 + [gap] * 20)
+    wide_plan = IndependentPermutationLayers.compile(wide)
+    assert wide_plan.domain == comb(40, 20)
+    assert wide_plan.layer_sizes() == tuple(comb(20, depth) ** 2 for depth in range(21))
+    with monkeypatch.context() as limits:
+        limits.setattr(workload_geometry, "_INDEPENDENT_COEFFICIENT_WORK", 100)
+        assert IndependentPermutationLayers.compile(wide) is None
+        assert IndependentPermutationLayers.compile_paths(wide) is not None
+
+    nearby = graph.successor(start, 0)
+    same_side = [token, gap, *start[2:]]
+    targets = [[gap] * len(start), nearby, nearby, same_side]
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=[same_side], direction="bidirectional")
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert all(result.report["backend"] == "analytic_independent_permutation"
+               for result in (traversal, nearest, window))
+    assert traversal.layer_sizes == list(map(len, exact_layers))
+    for depth, layer in enumerate(exact_layers):
+        assert sorted(traversal.iter_states(depth)) == sorted(map(tuple, layer))
+    assert nearest.report["d_min"] == 2 and nearest.report["path_count"] == 1
+    assert _records(nearest) <= _oracle(graph, [same_side], 2)
+    words = _records(window)
+    assert window.report["d_min"] == 1 and window.report["completed_through_length"] == 2
+    assert words == _oracle(graph, targets, 2)
+    assert words[1, (0,)] == words[1, (2,)] == words[1, (1, 0)] == words[1, (3, 0)] == 1
+
+
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
 def test_session_analytic_product_nearest_preserves_directed_labels(tmp_path, monkeypatch, direction):
     from multigpubfs.api import BfsSession
