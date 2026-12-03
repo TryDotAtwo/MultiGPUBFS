@@ -1697,6 +1697,112 @@ def _add_modular_shift(state, shift, modulus):
 
 
 @dataclass(frozen=True)
+class _ForwardBoxDistances:
+    origin: tuple
+    modulus: int
+    strides: tuple
+    reverse: bool = False
+
+    def phases(self, state):
+        if len(state) != len(self.origin) or any(not 0 <= value < self.modulus for value in state):
+            return None
+        sign = -1 if self.reverse else 1
+        phases = tuple(divmod((sign * (value - origin)) % self.modulus, stride)
+                       for value, origin, stride in zip(state, self.origin, self.strides))
+        if any(remainder for _, remainder in phases):
+            return None
+        return tuple(phase for phase, _ in phases)
+
+    def get(self, state):
+        phases = self.phases(state)
+        return None if phases is None else max(phases)
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+@dataclass(frozen=True)
+class _ForwardBoxTranslationFactor:
+    """Every nonempty subset can advance by one phase in a single move."""
+
+    positions: tuple
+    seed: tuple
+    modulus: int
+    strides: tuple
+    periods: tuple
+    labels: dict
+    sizes: tuple
+
+    @classmethod
+    def compile(cls, positions, seed, modulus, strides, moves, layer_limit, check):
+        if len(moves) != (1 << len(positions)) - 1:
+            return None
+        periods = tuple(modulus // stride for stride in strides)
+        if max(periods) > layer_limit:
+            return None
+        labels = {}
+        for shift, label in moves:
+            if check is not None:
+                check()
+            if any(delta not in (0, stride) for delta, stride in zip(shift, strides)):
+                return None
+            mask = sum(1 << axis for axis, delta in enumerate(shift) if delta)
+            labels[mask] = label
+        if 0 in labels or len(labels) != len(moves):
+            return None
+        # A coordinate must advance at least its forward phase offset.
+        # Advancing all unfinished coordinates attains their maximum.
+        sizes, previous = [], 0
+        for depth in range(max(periods)):
+            if check is not None:
+                check()
+            ball = prod(min(period, depth + 1) for period in periods)
+            sizes.append(ball - previous)
+            previous = ball
+        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes))
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        state = list(self.seed)
+
+        def visit(axis, first_maximum):
+            if axis == len(state):
+                yield tuple(state)
+                return
+            # Split the shell into boxes by the first axis attaining depth.
+            phases = ((depth,) if axis == first_maximum else
+                      range(min(self.periods[axis], depth + (axis > first_maximum))))
+            for phase in phases:
+                state[axis] = (self.seed[axis] + phase * self.strides[axis]) % self.modulus
+                yield from visit(axis + 1, first_maximum)
+
+        for axis, period in enumerate(self.periods):
+            if depth < period:
+                yield from visit(0, axis)
+
+    def start_distances(self, _check):
+        return _ForwardBoxDistances(self.seed, self.modulus, self.strides)
+
+    def target_distances(self, target, _check):
+        # Two single-axis moves and their joint move give equal endpoints
+        # with lengths differing by one. A singleton has its cycle period.
+        period = self.periods[0] if len(self.periods) == 1 else 1
+        return _ForwardBoxDistances(target, self.modulus, self.strides, reverse=True), period
+
+    def shortest_word(self, state, lookup, check):
+        phases = lookup.phases(state)
+        for depth in range(max(phases)):
+            check()
+            mask = sum(1 << axis for axis, phase in enumerate(phases) if phase > depth)
+            yield self.labels[mask]
+
+
+@dataclass(frozen=True)
 class _IndependentProductPaths:
     backend = "analytic_independent_permutation"
     start: tuple
@@ -1704,7 +1810,7 @@ class _IndependentProductPaths:
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
         | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
-        | _EnumeratedTranslationFactor, ...
+        | _EnumeratedTranslationFactor | _ForwardBoxTranslationFactor, ...
     ]
     moves_by_label: tuple
 
@@ -2513,7 +2619,7 @@ class _ModularPhaseValues:
 
 @dataclass(frozen=True)
 class MatrixTranslationProductLayers(_IndependentProductLayers):
-    """Cartesian products of bounded modular translation orbits."""
+    """Cartesian products of exact modular translation factors."""
 
     backend = "analytic_matrix_translation_product"
     modulus: int
@@ -2534,7 +2640,7 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
         cycles, vectors = phases
         supports = ([axis for axis, shift in enumerate(vector) if shift] for vector in vectors)
         groups = [(indices, labels) for indices, labels in _move_support_groups(len(cycles), supports, check) if labels]
-        if len(groups) < 2:
+        if not groups:
             return None
 
         components, sizes = [], [1]
@@ -2555,16 +2661,25 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
                 first_label.setdefault(shift, label)
                 moves_by_label[label] = len(components), shift
             local_width = len(positions)
-            expansion_work = local_width * len(first_label)
-            state_limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
-            factor = _EnumeratedTranslationFactor.compile(positions, seed, modulus, tuple(first_label.items()),
-                                                          state_limit, check)
-            if factor is None:
-                return None
-            states = len(factor.distances)
-            remaining_states -= states
-            remaining_elements -= states * local_width
-            remaining_work -= states * expansion_work
+            moves = tuple(first_label.items())
+            factor = _ForwardBoxTranslationFactor.compile(
+                positions, seed, modulus, strides, moves,
+                remaining_coefficients // (local_width + len(sizes)), check,
+            )
+            if factor is not None:
+                remaining_coefficients -= local_width * len(factor.layer_sizes())
+            else:
+                if len(groups) == 1:
+                    return None
+                expansion_work = local_width * len(first_label)
+                state_limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
+                factor = _EnumeratedTranslationFactor.compile(positions, seed, modulus, moves, state_limit, check)
+                if factor is None:
+                    return None
+                states = len(factor.distances)
+                remaining_states -= states
+                remaining_elements -= states * local_width
+                remaining_work -= states * expansion_work
             counts = factor.layer_sizes()
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
