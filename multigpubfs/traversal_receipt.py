@@ -160,9 +160,10 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
             # The remaining bytes are the 64 ASCII hex digits and newline.
             next_index_bytes = len(_JSON_ENCODER.encode(entry)) + 65
             next_layer_bytes = entry["bytes"] + next_index_bytes + metadata_reserve
+            free_bytes = disk_usage(manifest_path.parent).free
             if ((disk_budget is not None and offset + index_bytes + next_layer_bytes > disk_budget)
-                    or disk_usage(manifest_path.parent).free < next_layer_bytes):
-                if depth == 0:
+                    or free_bytes < next_layer_bytes):
+                if depth == 0 and free_bytes < metadata_reserve:
                     raise OSError("STATE_ARCHIVE_DISK_BUDGET")
                 disk_limited = True
                 break
@@ -201,7 +202,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
                     line = (_JSON_ENCODER.encode(entry) + "\n").encode("utf-8")
                     write_all(index, line)
             except OSError as error:
-                if depth == 0 or error.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                if error.errno not in {errno.ENOSPC, errno.EDQUOT}:
                     raise
                 disk_limited = True
             if disk_limited or line is None:
@@ -223,7 +224,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
         "graph_digest": graph.digest(), "state_width": graph.state_elements,
         "state_encoding": _STATE_ENCODING,
         "archive_status": "COMPLETE" if count_complete and committed == len(sizes) else "INCOMPLETE",
-        "completed_through_depth": committed - 1, "rows": rows,
+        "completed_through_depth": committed - 1 if committed else None, "rows": rows,
         "states": {"file": _RANK_FILES["states"], "bytes": rows * codec.size,
                    "sha256": state_hash.hexdigest()},
         "layers": {"file": _RANK_FILES["layers"], "bytes": index_bytes,

@@ -159,12 +159,14 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
 
     disk_budget = None
     if save_all_states:
-        from .host_memory import STATE_ARCHIVE_DISK_ENV, parse_archive_disk_budget
+        from .host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, parse_archive_disk_budget
 
         if STATE_ARCHIVE_DISK_ENV in os.environ:
             disk_budget = parse_archive_disk_budget(os.environ[STATE_ARCHIVE_DISK_ENV])
             if disk_budget is None:
                 raise ValueError(f"STATE_ARCHIVE_DISK_BUDGET: expected positive {STATE_ARCHIVE_DISK_ENV}")
+            if disk_budget < archive_finalization_reserve(graph.state_elements):
+                raise OSError("STATE_ARCHIVE_DISK_BUDGET: limit is below the finalization reserve")
     sizes = orbit.layer_sizes()
     counted = time.perf_counter()
     complete = deadline is None or counted < deadline
@@ -184,7 +186,13 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             output, graph, orbit, sizes, deadline, count_complete=complete, sample_limit=sample_limit,
             disk_budget=disk_budget,
         )
-        sizes = sizes[:archive["completed_through_depth"] + 1]
+        archived_depth = archive["completed_through_depth"]
+        if archived_depth is None:
+            # The traversal knows the root, even if the archive could not store it.
+            sizes = sizes[:1]
+            states["current"] = [list(graph.start)]
+        else:
+            sizes = sizes[:archived_depth + 1]
         complete = archive["archive_status"] == "COMPLETE"
     else:
         from itertools import islice
@@ -230,6 +238,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         report["world"] = 1
         if disk_budget is not None:
             report["state_archive_disk_budget_bytes"] = disk_budget
+        if archive["completed_through_depth"] is None:
+            report["state_archive_failed_depth"] = 0
         write_state_archive(output, report, [archive])
     return _traversal_result(graph, output, report, {
         "preset": preset, "memory_backend": backend, "placement": "cpu",

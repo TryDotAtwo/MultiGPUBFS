@@ -1125,8 +1125,8 @@ def test_analytic_xor_archive_commits_only_complete_layers(tmp_path, monkeypatch
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
 
 
-@pytest.mark.parametrize(("extra_byte", "expected_depth"), [(-1, 0), (0, 1)])
-def test_analytic_archive_applies_explicit_disk_quota(tmp_path, monkeypatch, extra_byte, expected_depth):
+@pytest.mark.parametrize(("budget_through", "extra_byte", "expected_depth"), [(0, -1, None), (1, -1, 0), (1, 0, 1)])
+def test_analytic_archive_applies_explicit_disk_quota(tmp_path, monkeypatch, budget_through, extra_byte, expected_depth):
     from types import SimpleNamespace
 
     from multigpubfs import traversal_receipt
@@ -1141,9 +1141,10 @@ def test_analytic_archive_applies_explicit_disk_quota(tmp_path, monkeypatch, ext
         {"depth": 0, "rows": 1, "byte_offset": 0, "bytes": row_bytes, "sha256": "0" * 64},
         {"depth": 1, "rows": 2, "byte_offset": row_bytes, "bytes": 2 * row_bytes, "sha256": "0" * 64},
     ]
-    index_bytes = sum(len(json.dumps(layer, separators=(",", ":"))) + 1 for layer in layers)
+    funded = layers[:budget_through + 1]
+    index_bytes = sum(len(json.dumps(layer, separators=(",", ":"))) + 1 for layer in funded)
     reserve = archive_finalization_reserve(graph.state_elements)
-    quota = reserve + 3 * row_bytes + index_bytes + extra_byte
+    quota = reserve + sum(layer["bytes"] for layer in funded) + index_bytes + extra_byte
     monkeypatch.setenv(STATE_ARCHIVE_DISK_ENV, f"+0{quota}")
     monkeypatch.setattr(traversal_receipt, "disk_usage", lambda _: SimpleNamespace(free=1 << 30))
     monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
@@ -1156,8 +1157,14 @@ def test_analytic_archive_applies_explicit_disk_quota(tmp_path, monkeypatch, ext
     assert result.report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
     assert result.report["state_archive_disk_budget_bytes"] == quota
     assert result.archived_through_depth == expected_depth
-    expected = exact[:expected_depth + 1]
-    assert result.layer_sizes == list(map(len, expected))
+    expected = [] if expected_depth is None else exact[:expected_depth + 1]
+    assert result.layer_sizes == (list(map(len, expected)) or [1])
+    if expected_depth is None:
+        assert result.report["state_archive_failed_depth"] == 0
+        assert result.state_archive["layer_sizes"] == [] and result.state_archive["rows"] == 0
+        assert result.last_layer() == [list(graph.start)]
+        with pytest.raises(IndexError, match="STATE_ARCHIVE_DEPTH_UNAVAILABLE"):
+            list(result.iter_states(0))
     for depth, layer in enumerate(expected):
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
     rank, = result.state_archive["ranks"]
@@ -1179,14 +1186,14 @@ def test_analytic_archive_rejects_malformed_quota_only_when_requested(tmp_path, 
     assert not output.exists()
 
 
-@pytest.mark.parametrize("filename", ["states.bin", "layers.jsonl"])
-def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, filename):
+@pytest.mark.parametrize(("filename", "failed_depth"), [("states.bin", 0), ("states.bin", 2), ("layers.jsonl", 2)])
+def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, filename, failed_depth):
     import errno
 
     graph = GraphDefinition.permutation(
         [[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], [1, 0, 2, 3, 4, 5],
     )
-    expected = graph.exact_layers(4)[:2]
+    expected = graph.exact_layers(4)[:failed_depth]
     original_open = Path.open
     writes = 0
 
@@ -1207,9 +1214,9 @@ def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, fil
         def write(self, data):
             nonlocal writes
             writes += 1
-            if writes == 3:
+            if writes == failed_depth + 1:
                 return self.stream.write(data[:1])
-            if writes == 4:
+            if writes == failed_depth + 2:
                 raise OSError(errno.ENOSPC, "injected partial layer write")
             return self.stream.write(data)
 
@@ -1221,11 +1228,12 @@ def test_analytic_archive_discards_partial_file_write(tmp_path, monkeypatch, fil
     with open_session(gpus=2, output_root=tmp_path) as session:
         result = session.traverse(graph, save_all_states=True)
 
-    assert writes == 4
+    assert writes == failed_depth + 2
     assert result.report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
-    assert result.layer_sizes == list(map(len, expected))
+    assert result.layer_sizes == (list(map(len, expected)) or [1])
+    assert result.archived_through_depth == (failed_depth - 1 if failed_depth else None)
     archive = result.output / "states-all"
-    assert len((archive / "layers.jsonl").read_bytes().splitlines()) == 2
+    assert len((archive / "layers.jsonl").read_bytes().splitlines()) == failed_depth
     assert (archive / "states.bin").stat().st_size == sum(map(len, expected)) * 48
     for depth, layer in enumerate(expected):
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
