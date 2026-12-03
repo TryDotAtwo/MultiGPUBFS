@@ -1738,7 +1738,7 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
 def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     from multigpubfs.memory_admission import (
         DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_LOCAL_COLOR_ABI,
-        LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense, ranked_dense_arms,
+        LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
     )
     from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
 
@@ -1755,9 +1755,11 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
         "bitmap_dense_binary_matrix_v1", "bitmap_dense_local_direct_rank_v1",
         "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1",
     ), True)
+    pull_caps = {**caps, "bitmap_dense_xor_pull_v1": True, "bitmap_dense_local_direct_xor_pull_v1": True}
     assert binary_matrix_rank_domain(graph) == 4
-    for world, key in ((1, "ranked_dense_local_rank"), (2, "ranked_dense_product")):
+    for world in (1, 2, 3, 4, 8):
         diagnostics = {}
+        key = "ranked_dense_local_rank" if world == 1 else "ranked_dense_product"
         inventory = [{"free_bytes": 24}] * world
         candidate, geometry = automatic_dense(
             graph, caps, {}, {}, lambda: inventory, compact_allowed=world > 1, diagnostics=diagnostics,
@@ -1773,6 +1775,28 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
         assert automatic_dense(graph, caps, {}, {}, lambda: [{"free_bytes": 23}] * world,
                                compact_allowed=world > 1) == (None, None)
 
+        def pull_arms(env=None, *, archive=False):
+            return ranked_dense_arms(
+                graph, candidate, 4, pull_caps, env or {}, world=world,
+                compact_allowed=world > 1, save_all_states=archive,
+            )
+
+        if world in (1, 2, 4):
+            pull_name = LOCAL_XOR_PULL_ARM if world == 1 else "ranked_dense_xor_pull"
+            push_name = key if world == 1 else "ranked_dense_xor_push"
+            candidates = pull_arms()
+            assert set(candidates) == {key, push_name, pull_name}
+            assert candidates[push_name].domain == candidates[pull_name].domain == 4
+            push_args, push_env = candidates[push_name].memory.compile_launch({})
+            assert push_args["shards"] == 1 and push_args["bitmap_pack4"] is False
+            assert candidates[pull_name].memory.compile_launch({}) == (
+                push_args, {**push_env, "MGBFS_DENSE_XOR_PULL": "auto"},
+            )
+        else:
+            assert set(pull_arms()) == {key}  # Uneven or empty owner slices.
+        assert set(pull_arms({"MGBFS_DENSE_XOR_PULL": "0"})) == {key}
+        assert set(pull_arms(archive=True)) == {key}
+
     # The last generator fixes the seed but rotates a reachable direction.
     matrices[-1][5], matrices[-1][6] = 0, 1
     matrices[-1][9], matrices[-1][10] = 1, 0
@@ -1784,19 +1808,34 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
 
     # Cyclic ownership of 8192 ranks gives the first 64 owners one extra word
     # on a 127-rank inventory. The remaining owners need only 24 bytes each.
-    identity = [int(row == col) for row in range(14) for col in range(14)]
-    signed_flips = []
-    for row in range(13):
-        move = identity.copy()
-        move[row * 14 + 13] = -1
-        signed_flips.append((move, 2))
-    distributed = GraphDefinition.matrix(14, 1, signed_flips, [0] * 13 + [1])
+    def signed_flips(axes):
+        width = axes + 1
+        identity = [int(row == col) for row in range(width) for col in range(width)]
+        generators = []
+        for row in range(axes):
+            move = identity.copy()
+            move[row * width + axes] = -1
+            generators.append((move, 2))
+        return GraphDefinition.matrix(width, 1, generators, [0] * axes + [1])
+
+    distributed = signed_flips(13)
     inventory = [{"free_bytes": 48}] * 64 + [{"free_bytes": 24}] * 63
     assert automatic_dense(distributed, caps, {}, {}, lambda: inventory,
                            compact_allowed=True)[1] == (8192, False)
     inventory[0], inventory[-1] = inventory[-1], inventory[0]
     assert automatic_dense(distributed, caps, {}, {}, lambda: inventory,
                            compact_allowed=True) == (None, None)
+
+    # The four owners can fit their own planes, but the conservative
+    # exchange bound includes all four slices and exceeds 32 MiB.
+    large = signed_flips(29)
+    candidate, (large_domain, _) = automatic_dense(
+        large, pull_caps, {}, {}, lambda: [{"free_bytes": 1 << 30}] * 4, compact_allowed=True,
+    )
+    assert large_domain == 1 << 29
+    assert set(ranked_dense_arms(
+        large, candidate, large_domain, pull_caps, {}, world=4, compact_allowed=True, save_all_states=False,
+    )) == {"ranked_dense_product"}
 
     colors_caps = {**caps, DENSE_COLOR_ABI: True, DENSE_LOCAL_COLOR_ABI: True, LOCAL_DIRECT_ARCHIVE_ABI: True}
     for world, key, floor in ((1, "ranked_dense_local_rank", 2184), (2, "ranked_dense_product", 1096)):

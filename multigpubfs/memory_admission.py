@@ -632,7 +632,8 @@ def _local_dense_pull_arm(graph, local, capabilities, env):
     if (local is None or local.memory.workers.direct_rank != "1"
             or "MGBFS_DENSE_XOR_PULL" in env):
         return {}
-    if _native_xor_orbit(graph, capabilities) is not None:
+    if (local.memory.reason == "CERTIFIED_BINARY_MATRIX_RANK"
+            or _native_xor_orbit(graph, capabilities) is not None):
         capability, arm, mode = "bitmap_dense_local_direct_xor_pull_v1", LOCAL_XOR_PULL_ARM, "auto"
     else:
         capability, arm, mode = "bitmap_dense_local_direct_mixed_pull_v1", LOCAL_MIXED_PULL_ARM, "mixed-auto"
@@ -696,13 +697,19 @@ def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, n
 
 
 def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
+    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
+    if exchange not in ("0", "1", "auto"):
+        return False
+    slice_bytes = ((domain // world + 63) // 64) * 8
+    if graph.action["kind"] == "matrix":
+        # The certified matrix program uses its own pivot coordinates.
+        # Bound any sparse exchange by a full gather; native admission
+        # checks the actual exchange and workspace before a layer uses it.
+        return slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES
     orbit = _native_xor_orbit(graph, capabilities)
     if orbit is None:
         return False
     slices = world
-    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
-    if exchange not in ("0", "1", "auto"):
-        return False
     if exchange != "0" and capabilities.get("bitmap_dense_xor_sparse_pull_v1") is True:
         # With span storage native CUDA uses descending pivot-row coordinates.
         # The CPU distance codec can use original basis generators instead.
@@ -723,7 +730,22 @@ def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
                 deltas.add(delta)
         if exchange == "1" or len(deltas) <= world // 2:
             slices = len(deltas)
-    return ((domain // world + 63) // 64) * 8 * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
+    return slice_bytes * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
+
+
+def _distributed_dense_xor_pull_arms(graph, product, world, capabilities, env):
+    if (product is None or not 1 < world <= 128 or world & (world - 1)
+            or product.domain < world or product.domain & (product.domain - 1)
+            or capabilities.get("bitmap_dense_xor_pull_v1") is not True
+            or "MGBFS_DENSE_XOR_PULL" in env
+            or not _xor_pull_workspace_fits(graph, product.domain, world, capabilities, env)):
+        return {}
+    push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
+    hybrid = replace(push, workers=replace(push.workers, xor_pull="auto"))
+    arms = {"ranked_dense_xor_pull": RankedDenseArm(hybrid, product.domain)}
+    if push != product.memory:
+        arms["ranked_dense_xor_push"] = RankedDenseArm(push, product.domain)
+    return arms
 
 
 def _mixed_pull_workspace_fits(graph, domain, world, capabilities, env):
@@ -972,6 +994,18 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms = {key: product}
         if not save_all_states:
             arms.update(_dense_color_arms(graph, candidate, domain, product, capabilities, env, world))
+            if world == 1 and key == LOCAL_DIRECT_RANK_ARM:
+                # Local native Pull requires one shard. Compare against
+                # the same local direct Push with that same geometry.
+                push = replace(product, memory=replace(
+                    candidate, launch_options=dict(candidate.launch_options, shards=1),
+                ))
+                local_pull = _local_dense_pull_arm(graph, push, capabilities, env)
+                if local_pull:
+                    arms[key] = push
+                    arms.update(local_pull)
+            elif compact_allowed and key == "ranked_dense_product":
+                arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
         return arms
     if candidate.workers.dense_weighted_interval == "1":
         if compact_allowed and not save_all_states:
@@ -1039,16 +1073,8 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         adjacent = _cyclic_adjacent_prefilter(graph, materialized, capabilities, env, world)
         if adjacent is not None:
             arms[CYCLIC_ADJACENT_PREFILTER_ARM] = RankedDenseArm(adjacent, domain)
-    if (product is not None and compact_allowed and 1 < world <= 128 and world & (world - 1) == 0
-            and product.domain >= world and product.domain & (product.domain - 1) == 0
-            and capabilities.get("bitmap_dense_xor_pull_v1") is True
-            and _xor_pull_workspace_fits(graph, product.domain, world, capabilities, env)
-            and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states):
-        push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
-        hybrid = replace(push, workers=replace(push.workers, xor_pull="auto"))
-        if push != product.memory:
-            arms["ranked_dense_xor_push"] = RankedDenseArm(push, product.domain)
-        arms["ranked_dense_xor_pull"] = RankedDenseArm(hybrid, product.domain)
+    if compact_allowed and not save_all_states:
+        arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
     if (product is not None and compact_allowed and 1 < world <= 128
             and capabilities.get("bitmap_dense_mixed_pull_v1") is True
             and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
