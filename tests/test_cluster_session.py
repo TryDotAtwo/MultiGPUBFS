@@ -816,7 +816,9 @@ def test_cluster_auto_host_history_uses_the_agreed_rank_budget(tmp_path, monkeyp
     port = _port()
     session_id = "automatic-disk-history"
     stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
-    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
+    packet_port = port + 3 if archive_without_pilots else None
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id,
+                               packet_port=packet_port),
                      stores[rank], paths[rank]) for rank in range(2)]
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4)], [0, 1])
     try:
