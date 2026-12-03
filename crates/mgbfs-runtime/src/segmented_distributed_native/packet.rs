@@ -12,6 +12,7 @@ use crate::segmented_packet_transport::{
     PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
     REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
+use crate::segmented_strategy::{SenderPrefilterBatch, SENDER_PREFILTER_MIN_REMOTE_ROWS};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
     cudaEventCreateWithFlags, cudaEventDestroy, cudaEventRecord, cudaStreamWaitEvent,
@@ -1880,9 +1881,6 @@ impl RouteTiming {
 }
 
 const PREFILTER_MIN_TILE_ROWS: u64 = 4096;
-const PREFILTER_MIN_REMOTE_ROWS: u64 = 1024;
-const PREFILTER_INITIAL_TRIALS: u32 = 6;
-const PREFILTER_RETRY_LOG2_GAP: u32 = 2;
 const PREFILTER_UNMEASURED_LINK_NS_PER_KIB: u64 = 4;
 const PREFILTER_MAX_LINK_SAMPLES: usize = 12;
 
@@ -2053,6 +2051,7 @@ struct RankPrefilterSample {
 #[derive(serde::Serialize)]
 struct RankPrefilterDecision {
     epoch: u64,
+    batch: u32,
     unfiltered: RankPrefilterSample,
     filtered: RankPrefilterSample,
     avoided_payload_bytes: u64,
@@ -2062,33 +2061,9 @@ struct RankPrefilterDecision {
     accepted: bool,
 }
 
-fn prefilter_can_probe_volume(trials: u32, highest_attempted_scale: u32, remote_rows: u64) -> bool {
-    remote_rows >= PREFILTER_MIN_REMOTE_ROWS
-        && (trials < PREFILTER_INITIAL_TRIALS
-            || remote_rows.ilog2() >= highest_attempted_scale + PREFILTER_RETRY_LOG2_GAP)
-}
-
-#[cfg(test)]
-#[test]
-fn prefilter_reopens_only_after_growth_when_initial_trials_are_spent() {
-    let spent = PREFILTER_INITIAL_TRIALS;
-    assert!(!prefilter_can_probe_volume(
-        0,
-        0,
-        PREFILTER_MIN_REMOTE_ROWS - 1
-    ));
-    assert!(prefilter_can_probe_volume(spent - 1, 12, 1 << 12));
-    assert!(!prefilter_can_probe_volume(spent, 12, (1 << 14) - 1));
-    assert!(prefilter_can_probe_volume(spent, 12, 1 << 14));
-    assert!(!prefilter_can_probe_volume(spent + 1, 14, 1 << 14));
-    assert!(!prefilter_can_probe_volume(spent + 1, 14, 1 << 13));
-    assert!(prefilter_can_probe_volume(spent + 1, 14, 1 << 16));
-    assert!(!prefilter_can_probe_volume(spent + 25, 63, u64::MAX));
-}
-
 struct AutoSenderPrefilter {
     timing: [RouteTiming; 2],
-    enabled: bool,
+    batch_policy: SenderPrefilterBatch,
     previous_remote_rows: u64,
     next_trial: u64,
     trials: u32,
@@ -2123,7 +2098,7 @@ impl AutoSenderPrefilter {
         };
         Ok(Self {
             timing: [RouteTiming::new(device)?, RouteTiming::new(device)?],
-            enabled: false,
+            batch_policy: SenderPrefilterBatch::default(),
             previous_remote_rows: 0,
             next_trial: 0,
             trials: 0,
@@ -2153,7 +2128,8 @@ impl AutoSenderPrefilter {
         let rows = u64::from(batch) * u64::from(degree);
         if epoch < self.next_trial
             || rows < PREFILTER_MIN_TILE_ROWS
-            || !prefilter_can_probe_volume(
+            || !self.batch_policy.can_probe(
+                batch,
                 self.trials,
                 self.highest_attempted_scale,
                 self.previous_remote_rows,
@@ -2197,45 +2173,49 @@ impl AutoSenderPrefilter {
             self.first_committed_policy_depth
                 .get_or_insert(source_depth);
         }
-        let was_enabled = self.enabled;
+        let was_accepted = self.batch_policy.accepted;
         // A later layer can have little duplication even when a previous pair won.
-        if layer.filtered_remote_rows >= PREFILTER_MIN_REMOTE_ROWS
+        if layer.filtered_remote_rows >= SENDER_PREFILTER_MIN_REMOTE_ROWS
             && layer.filtered_removed.saturating_mul(8) < layer.filtered_remote_rows
         {
-            self.enabled = false;
+            self.batch_policy.accepted = None;
         }
-        if layer.trial_attempted {
+        if let Some(batch) = layer.trial_batch {
             self.decide(
                 source_depth,
+                batch,
                 layer,
                 trial_remote_rows,
                 wire_row_bytes,
                 require_same_peer,
             );
         }
-        self.policy_switches += u64::from(was_enabled != self.enabled);
+        self.policy_switches += u64::from(was_accepted != self.batch_policy.accepted);
     }
 
     fn decide(
         &mut self,
         source_depth: u64,
+        batch: u32,
         layer: RankPrefilterLayerStats,
         trial_remote_rows: u64,
         wire_row_bytes: u64,
         require_same_peer: bool,
     ) {
         self.trials += 1;
+        self.batch_policy.record_attempt(batch);
         // Charge the preceding committed scale which admitted the trial,
         // even if the two tiles provided no comparable timing.
         self.highest_attempted_scale = self.highest_attempted_scale.max(trial_remote_rows.ilog2());
-        self.next_trial = source_depth.saturating_add(if self.enabled { 4 } else { 8 });
+        self.next_trial =
+            source_depth.saturating_add(if self.batch_policy.applies(batch) { 4 } else { 8 });
         let [Some(unfiltered), Some(filtered)] = layer.samples else {
             return;
         };
         if !crate::segmented_strategy::sender_prefilter_comparable_volume(
             unfiltered.raw_remote_rows,
             filtered.raw_remote_rows,
-            PREFILTER_MIN_REMOTE_ROWS,
+            SENDER_PREFILTER_MIN_REMOTE_ROWS,
         ) {
             return;
         }
@@ -2264,9 +2244,10 @@ impl AutoSenderPrefilter {
                 <= unfiltered
                     .route_ns
                     .saturating_add(estimated_saved_wire_ns / 2);
-        self.enabled = accepted;
+        self.batch_policy.accepted = accepted.then_some(batch);
         self.last_decision = Some(RankPrefilterDecision {
             epoch: source_depth,
+            batch,
             unfiltered,
             filtered,
             avoided_payload_bytes,
@@ -2757,7 +2738,8 @@ impl PacketRuntime {
             .filter(|_| self.config.rank_prefilter_enabled()).map(|auto| serde_json::json!({
             "trial_attempts": auto.trials,
             "highest_trial_remote_rows_log2": (auto.trials > 0).then_some(auto.highest_attempted_scale),
-            "active_after_last_commit": auto.enabled,
+            "active_after_last_commit": auto.batch_policy.accepted.is_some(),
+            "accepted_batch": auto.batch_policy.accepted,
             "committed_filtered_waves": auto.committed_filtered_waves,
             "link_ns_per_kib": auto.last_decision.as_ref().map(|decision| decision.link_ns_per_kib)
                 .or(auto.link_override_ns_per_kib).unwrap_or(PREFILTER_UNMEASURED_LINK_NS_PER_KIB),
@@ -2772,7 +2754,8 @@ impl PacketRuntime {
             "trials": auto.trials,
             "comparable_trials": auto.comparable_trials,
             "unmatched_peer_trials": auto.unmatched_peer_trials,
-            "active_after_last_commit": auto.enabled,
+            "active_after_last_commit": auto.batch_policy.accepted.is_some(),
+            "accepted_batch": auto.batch_policy.accepted,
             "committed_filtered_layers": auto.committed_filtered_layers,
             "committed_filtered_waves": auto.committed_filtered_waves,
             "committed_policy_layers": auto.committed_policy_layers,
@@ -3034,7 +3017,7 @@ pub(super) struct RankPrefilterLayerStats {
     filtered_removed: u64,
     policy_filter_used: bool,
     policy_removed_rows: u64,
-    trial_attempted: bool,
+    trial_batch: Option<u32>,
     samples: [Option<RankPrefilterSample>; 2],
 }
 
@@ -4213,16 +4196,16 @@ impl SegmentedDistributedBfs {
         let wide_sender_filter = transport.config.wide_sender_filter_enabled();
         let fixed_filter =
             (transport.config.rank_prefilter_enabled() || wide_sender_filter) && !auto;
-        let auto_filter = transport
+        let batch_policy = transport
             .auto_prefilter
             .as_ref()
-            .is_some_and(|auto| auto.enabled);
+            .map(|auto| auto.batch_policy);
         let trial = transport
             .auto_prefilter
             .as_ref()
             .filter(|_| incoming.is_none())
             .and_then(|auto| auto.trial(self.depth, work, *batch, route_generators));
-        stats.rank_prefilter.trial_attempted = trial.is_some();
+        stats.rank_prefilter.trial_batch = trial.map(|trial| trial.batch);
         let choose_prefilter = |range_index, cursor, batch, parents: u64| {
             if !auto {
                 return (fixed_filter, None);
@@ -4231,7 +4214,8 @@ impl SegmentedDistributedBfs {
             let filtered = match leg {
                 Some(leg) => leg == 1,
                 None => {
-                    auto_filter && parents * u64::from(route_generators) >= PREFILTER_MIN_TILE_ROWS
+                    batch_policy.is_some_and(|policy| policy.applies(batch))
+                        && parents * u64::from(route_generators) >= PREFILTER_MIN_TILE_ROWS
                 }
             };
             (filtered, leg)
