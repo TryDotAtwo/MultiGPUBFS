@@ -1954,14 +1954,16 @@ fn run_segmented(
     let stop_reason = |layers: usize| {
         if CANCELLED.load(Ordering::Relaxed) || crate::job_phase::cancelled() {
             1
+        } else if soft_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // The prospective layer cap is ignored during in-flight work.
+            // Let a soft deadline interrupt even the final allowed expansion.
+            2
         } else if launch
             .profile_max_layers
             .is_some_and(|limit| layers > limit as usize)
         {
             3
-        } else if (seconds != 0 && start.elapsed() >= Duration::from_secs(seconds))
-            || soft_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        } else if seconds != 0 && start.elapsed() >= Duration::from_secs(seconds) {
             2
         } else {
             0
