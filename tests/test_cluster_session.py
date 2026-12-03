@@ -338,7 +338,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     variants = {f"geometry_{shards}": (shards, batch)
                 for shards, batch in [(2, 1024), (4, 512), (8, 256), (16, 128)]}
     winner = "geometry_16"
-    admitted_plan = {"plan": {"shards": 16, "batch": 128}}
+    admitted_plan = {"plan": {"shards": 16, "batch": 128}, "segment_rows": 4096}
     observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
 
     def derive(definition, _native, arm, env, inventory, deadline, *, scratch):
@@ -365,13 +365,13 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         observed["pilot"].append((cluster.placement.rank, deadline))
-        return {"selected": winner, "geometry": dict(admitted_plan["plan"], admission=None),
+        return {"selected": winner, "geometry": dict(admitted_plan["plan"], admission=None, segment_rows=4096),
                 "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
                              "matched_layer_sizes": [1, 2, 3]}}
 
     def readmit(_graph, _native, env, _inventory, cluster, geometry):
         assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
-        assert geometry == dict(admitted_plan["plan"], admission=None)
+        assert geometry == dict(admitted_plan["plan"], admission=None, segment_rows=4096)
         observed["live"].append(geometry)
         return admitted_plan if live_accepts else None
 
@@ -382,7 +382,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 env["MGBFS_SEGMENT_OWNER_LANES"] = str(options["owner_lanes"])
             return env
         observed["production"][device] = tuple(options.get(name) for name in (
-            "shards", "_batch", "owner_lanes", "_external_admission", "autotune",
+            "shards", "_batch", "owner_lanes", "_external_admission", "autotune", "segment_rows",
         ))
         return {"status": "COMPLETE", "layer_sizes": [1, 2, 3]}
 
@@ -423,11 +423,11 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         if live_accepts:
             binding = {"plan": admitted_plan, "artifacts": {"native": "bin", "cuda": "lib"}}
             assert report["execution_selection"]["selected"] == winner
-            assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False))
+            assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
         else:
             assert report["execution_selection"]["selected"] == "balanced_default"
             assert report["execution_selection"]["status"] == "LIVE_ADMISSION_FALLBACK"
-            assert observed["production"] == dict.fromkeys(range(2), (None, None, None, None, False))
+            assert observed["production"] == dict.fromkeys(range(2), (None, None, None, None, False, None))
     finally:
         for store in stores:
             store.close()
@@ -435,18 +435,21 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
 @pytest.mark.parametrize("pin_verified", [True, False])
 def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypatch, pin_verified):
-    from time import monotonic
+    from contextlib import nullcontext
+    from time import monotonic, perf_counter
     from types import SimpleNamespace
 
-    from multigpubfs import distributed_launch, execution_selection, external_pilots
+    from multigpubfs import distributed_launch, execution_selection, external_pilots, gpu_memory
     from multigpubfs.launch import _pin_segmented_owner_weights
+    from multigpubfs.memory_admission import COMPACT_CAROUSEL_ARM
     from multigpubfs.segmented_profile import batch_profile_geometry
 
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 127), ([2, 1, 0, 1], 127)], [0, 1])
     cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), sequence=1,
                               scratch=tmp_path, store=None, _local_device=lambda: 0)
     rank_plan = {"world": 2, "shards": 8, "batch": 128, "queue_capacity": 512}
-    admission = {"plan": rank_plan, "rank_plans": [rank_plan] * 2, "owner_cuts": [0, 1 << 31, 1 << 32]}
+    admission = {"plan": rank_plan, "rank_plans": [rank_plan] * 2, "owner_cuts": [0, 1 << 31, 1 << 32],
+                 "graph_digest": graph.digest()}
     weights = [1920, 1080]
     pinned_plan = _pin_segmented_owner_weights(admission, weights)
     control = "hash_generation_control"
@@ -456,8 +459,13 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
     )}
     inventory = [{"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}] * 2
 
-    def trials(_store, _rank, _world, _deadline, _admit, _launch, choose, **_):
-        return choose(monotonic() + 10, lambda *_: (pinned_plan, []))
+    def trials(_store, _rank, _world, _deadline, admit, launch, choose, **_):
+        def probe(variant, cutoff):
+            plan, request = admit(variant, cutoff)
+            assert request["native_config"]["segment_rows"] == 135
+            return plan, [launch("trial", request, cutoff)]
+
+        return choose(perf_counter() + 10, probe)
 
     def select(_graph, _candidates, _preset, deadline, launch, **_):
         report = launch(control, None, 4, deadline)
@@ -466,27 +474,39 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
         execution_selection._bind_selected_pilot(evidence, report)
         return control, evidence
 
+    def plan(_native, env, _graph_path, _directory, live, shards, batch):
+        assert env["MGBFS_SEGMENT_MAX_ROWS"] == "135"
+        assert len(live) == 2 and (shards, batch) == (8, 128)
+        return admission
+
+    def launch_trial(_store, _label, _config, _cutoff, *, env, **_):
+        assert env["MGBFS_SEGMENT_MAX_ROWS"] == "135"
+        return {}
+
     monkeypatch.setattr(external_pilots, "run_execution_trials", trials)
+    monkeypatch.setattr(external_pilots, "launch_trial", launch_trial)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     monkeypatch.setattr(execution_selection, "choose_execution", select)
     monkeypatch.setattr(distributed_launch, "_execution_prefix", lambda *_: receipt.copy())
+    monkeypatch.setattr(distributed_launch, "compact_hash_group_geometry", lambda *_a, **_k: {
+        "arms": [control, COMPACT_CAROUSEL_ARM], "shards": 8, "batch": 128,
+        "owner_weights": weights, "segment_rows": 135,
+    })
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    environments = dict.fromkeys((control, COMPACT_CAROUSEL_ARM), {"MGBFS_SEGMENT_MAX_ROWS": "4294967296"})
     result = distributed_launch.profile_external_execution(
-        graph, "mgbfs", {control: {}}, "balanced", "balanced_default", inventory, cluster, monotonic() + 10,
-        dense_domains={},
+        graph, "mgbfs", environments, "balanced", "balanced_default", inventory, cluster, monotonic() + 10,
+        dense_domains={}, owner_pin_capable=True,
     )
     geometry = result["geometry"]
-    assert geometry["shards"] == 8 and geometry["batch"] == 128
+    assert (geometry["shards"], geometry["batch"], geometry["segment_rows"]) == (8, 128, 135)
     evidence = result["evidence"]
     assert result["selected"] == control and evidence["speed_status"] == "UNVERIFIED"
 
-    def plan(_native, _env, _graph_path, _directory, live, shards, batch):
-        assert live is inventory and (shards, batch) == (8, 128)
-        return admission
-
-    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
     fresh = distributed_launch.readmit_external_execution(graph, "mgbfs", {}, inventory, cluster, geometry)
     if pin_verified:
         assert geometry["admission"] == batch_profile_geometry(pinned_plan)
-        assert geometry["owner_weights"] == weights and fresh == pinned_plan
+        assert geometry["owner_weights"] == weights and fresh == dict(pinned_plan, segment_rows=135)
         rejected_rank = {"owner_weights_pinned": False, "exact_exchange": True,
                          "packet_transport": {"protocol": "nccl_compact_credit_v1"}}
         production = {"status": "INCOMPLETE", "world": 2, "layer_sizes": depth_sizes,
@@ -496,7 +516,8 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
         assert evidence["production_performance_status"] == "UNVERIFIED_GEOMETRY"
     else:
         assert evidence["capacity_recovery_replay_status"] == "PILOT_OWNER_PIN_UNVERIFIED"
-        assert "owner_weights" not in geometry and geometry["admission"] is None and fresh == admission
+        assert "owner_weights" not in geometry and geometry["admission"] is None
+        assert fresh == dict(admission, segment_rows=135)
 
 
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):

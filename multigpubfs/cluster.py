@@ -853,6 +853,8 @@ class Cluster:
             elif execution_admission is not None:
                 prepared.update(_external_admission={"plan": execution_admission, "artifacts": artifacts},
                                 shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
+                if "segment_rows" in execution_admission:
+                    prepared["segment_rows"] = execution_admission["segment_rows"]
             elif autotune and (selection_deadline is not None or profile_deadline is not None):
                 prepared["_external_profile_deadline"] = selection_deadline or profile_deadline
         elif world == 1 and execution_admission is not None:

@@ -263,7 +263,13 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
     if control not in plans or len(plans) < 2:
         return None
     weights = [min(row['capacity'] for row in ranks) for ranks in zip(*(p['rank_plans'] for p in plans.values()))]
-    return {'arms': list(plans), 'shards': shards, 'batch': batch, 'owner_weights': weights}
+    geometry = {'arms': list(plans), 'shards': shards, 'batch': batch, 'owner_weights': weights}
+    if not any('MGBFS_SEGMENT_ROWS' in environments[key] for key in plans):
+        # Native extent sizing runs after workspace allocation. Apply a shared
+        # conservative ceiling, leaving native free to shrink under pressure.
+        configured = min(int(environments[key]['MGBFS_SEGMENT_MAX_ROWS']) for key in plans)
+        geometry['segment_rows'] = min(configured, (min(weights) + shards - 1) // shards)
+    return geometry
 
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
@@ -361,6 +367,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
             geometry = geometry_by_arm.get(key)
             pin = compact_geometry if compact_geometry is not None and key in compact_geometry['arms'] else None
+            segment_rows = None if pin is None else pin.get('segment_rows')
+            if segment_rows is not None:
+                env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
             if pin is not None:
                 geometry = (pin['shards'], pin['batch'])
             try:
@@ -385,6 +394,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 return None
             if pin is not None:
                 plan = _pin_segmented_owner_weights(plan, pin['owner_weights'])
+            if segment_rows is not None:
+                plan = dict(plan, segment_rows=segment_rows)
             config = _with_packet_job_token(
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
@@ -394,6 +405,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             from contextlib import nullcontext
 
             env = environments[request['recipe']]
+            segment_rows = request['native_config'].get('segment_rows')
+            if segment_rows is not None:
+                env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
             storage = (tempfile.TemporaryDirectory(dir=archive_directory, prefix='archive-arm-')
                        if save_all_states else nullcontext(directory))
             with sample_local_peak((device,), env) as sample:
@@ -483,6 +497,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 geometry = {'shards': selected_plan['plan']['shards'],
                             'batch': selected_plan['plan']['batch'],
                             'admission': admission}
+                if 'segment_rows' in selected_plan:
+                    geometry['segment_rows'] = selected_plan['segment_rows']
                 if unverified_pin:
                     # These were the requested cuts, but the pilot used its live owner map.
                     evidence['capacity_recovery_replay_status'] = 'PILOT_OWNER_PIN_UNVERIFIED'
@@ -501,10 +517,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
 
 def readmit_external_execution(graph, native, env, inventory, cluster, geometry):
-    """Recheck live capacity for the measured shard and batch geometry."""
+    """Recheck live capacity for the measured launch geometry."""
     from .launch import _pin_segmented_owner_weights
     from .segmented_profile import batch_profile_geometry
 
+    segment_rows = geometry.get('segment_rows')
+    if segment_rows is not None:
+        env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
     with tempfile.TemporaryDirectory(prefix='execution-admit-', dir=cluster.scratch) as temp:
         directory = Path(temp)
         definition = directory / 'graph.json'
@@ -515,6 +534,8 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
     if plan is None or (geometry['admission'] is not None and
                         batch_profile_geometry(plan) != geometry['admission']):
         return None
+    if segment_rows is not None:
+        plan = dict(plan, segment_rows=segment_rows)
     return plan
 
 
@@ -838,6 +859,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
         or admitted_plan['inventory']!=inventory_snapshot
         or admitted_plan['devices']!=[item['device'] for item in inventory_snapshot]
         or admitted_plan['plan']['world']!=world
+         or ('segment_rows' in admitted_plan and native_env.get('MGBFS_SEGMENT_MAX_ROWS')!=str(admitted_plan['segment_rows']))
         or admitted_plan['plan']['shards']!=shards or admitted_plan['plan']['batch']!=batch):
      raise RuntimeError('EXTERNAL_ADMISSION_SNAPSHOT_MISMATCH')
    identity={'graph':digest,'world':world,'capacity':capacity,'seconds':max_seconds,'shards':shards,'autotune':autotune,'transport':native_env.get('MGBFS_GENERIC_TRANSPORT'),'candidate_order':native_env.get('MGBFS_GENERIC_SORT'),'history_algorithm':native_env.get('MGBFS_GENERIC_HISTORY','hash'),'owner_lanes':native_env.get('MGBFS_GENERIC_OWNER_LANES','1'),'generator_backend':native_env.get('MGBFS_GENERIC_GENERATOR','cuda'),'gemm_variant':native_env.get('MGBFS_GEMM_VARIANT','auto'),**artifacts}
