@@ -806,6 +806,11 @@ void launch_ordinal_prepare(DenseAdjacentRankArgs args, const uint32_t* permutat
     }
 }
 
+// The anchored permutation stores one four-bit token per position in a u64.
+constexpr uint32_t kRotationRankMaxDegree = 16;
+static_assert(4 * kRotationRankMaxDegree <= std::numeric_limits<uint64_t>::digits);
+static_assert(kRotationRankMaxDegree < std::numeric_limits<uint32_t>::digits);
+
 template<uint32_t Degree>
 __device__ __forceinline__ uint64_t decode_rotation_ring(uint64_t ring, bool even) {
     uint32_t parity = 0;
@@ -896,7 +901,7 @@ void launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program
     if (args.degree == Degree) {
         dense_prepare_weighted_rotation_ranks<Degree><<<blocks, 256, 0, stream>>>(
             args, program, generators, even, owner_ends, keys, origins, identities);
-    } else if constexpr (Degree < 13) {
+    } else if constexpr (Degree < kRotationRankMaxDegree) {
         launch_rotation_prepare<Degree + 1>(
             args, program, generators, even, owner_ends, blocks, stream, keys, origins, identities);
     }
@@ -1097,7 +1102,7 @@ extern "C" int mgbfs_segmented_compact_rotation_weighted_rank_v1(
     const DenseAdjacentRankArgs* input, const uint32_t* program, uint32_t generators,
     uint32_t even_domain, const uint64_t* owner_ends, void* scratch, size_t scratch_bytes,
     uint32_t max_output_rows, void* stream) {
-    if (!input || !program || !owner_ends || input->degree < 3 || input->degree > 13 ||
+    if (!input || !program || !owner_ends || input->degree < 3 || input->degree > kRotationRankMaxDegree ||
         even_domain > 1 || (even_domain && input->degree % 2 == 0) ||
         input->domain != (mgbfs_bitmap_order_domain(input->degree) >> even_domain))
         return int(cudaErrorInvalidValue);
@@ -1108,6 +1113,10 @@ extern "C" int mgbfs_segmented_compact_rotation_weighted_rank_v1(
                 *input, program, generators, even_domain != 0, owner_ends, blocks,
                 route_stream, keys, origins, ids);
         });
+}
+
+extern "C" int mgbfs_segmented_compact_rotation_rank_max_degree_v1() {
+    return kRotationRankMaxDegree;
 }
 
 extern "C" int mgbfs_dense_bitmap_mixed_rank_interval_abi_v1() { return 1; }
