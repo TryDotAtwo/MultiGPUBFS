@@ -586,6 +586,13 @@ fn borrowed_dense_rank_uses_the_donor_logical_owner_and_capacity() {
         (0, 5)
     );
     assert!(borrowed_dense_rank_owner(9, 2, &logical_to_physical, 2).is_err());
+    let logical_to_physical = [2, 0, 3, 1];
+    for (donor, expected) in [(1, 2), (3, 2), (0, 3), (2, 2)].into_iter().enumerate() {
+        assert_eq!(
+            borrowed_dense_rank_owner(9, 4, &logical_to_physical, donor).unwrap(),
+            expected
+        );
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +662,23 @@ fn generation_transfer_relaxes_both_critical_ranks_in_one_layer() {
     // Each transfer by itself is worthwhile at this price. On a shared
     // link their serialized costs erase the benefit of the paired plan.
     assert!(generation_transfer_plan(&skewed, &rates, &peers, |_, _| Some((4_000, 0))).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn generation_transfer_uses_disjoint_leases_with_heterogeneous_rank_costs() {
+    let peers = [GenerationPeer {
+        rows: 5_000,
+        lanes: 120,
+    }; 4];
+    let pairs =
+        generation_transfer_plan(&[10_000, 5_000, 100, 100], &[1, 2, 1, 1], &peers, |_, _| {
+            Some((100, 0))
+        });
+    assert_eq!(pairs.len(), 2);
+    assert_eq!((pairs[0].source, pairs[0].helper), (0, 2));
+    assert_eq!((pairs[1].source, pairs[1].helper), (1, 3));
+    assert!(pairs[0].rows > pairs[1].rows);
 }
 
 #[cfg(test)]

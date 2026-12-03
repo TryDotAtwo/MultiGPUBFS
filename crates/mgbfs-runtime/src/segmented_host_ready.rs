@@ -77,8 +77,28 @@ impl HostAgreement {
         local: &Result<T>,
         descriptor: Option<&Value>,
     ) -> Result<()> {
+        self.agree_with_device_check(phase, local, descriptor, false)
+    }
+
+    pub(crate) fn agree_same_node_devices(&self, local: &Result<(String, String)>) -> Result<()> {
+        let identity = local.as_ref().ok().map(|(boot, pci)| json!([boot, pci]));
+        self.agree_with_device_check(
+            "mixed-interval-generation-node",
+            local,
+            identity.as_ref(),
+            true,
+        )
+    }
+
+    fn agree_with_device_check<T>(
+        &self,
+        phase: &str,
+        local: &Result<T>,
+        descriptor: Option<&Value>,
+        check_devices: bool,
+    ) -> Result<()> {
         let phase = format!("{}{phase}", self.prefix);
-        let result = self.agree_inner(&phase, local, descriptor);
+        let result = self.agree_inner(&phase, local, descriptor, check_devices);
         if let Err(error) = &result {
             crate::native_fault::fatal_host("host-agreement", error);
         }
@@ -89,6 +109,7 @@ impl HostAgreement {
         phase: &str,
         local: &Result<T>,
         descriptor: Option<&Value>,
+        check_devices: bool,
     ) -> Result<()> {
         if phase.is_empty()
             || !phase
@@ -149,6 +170,24 @@ impl HostAgreement {
                     "SEGMENTED_HOST_FAILURE phase={phase} rank={rank} error={error}"
                 ));
             }
+        }
+        if check_devices {
+            let devices: Option<Vec<_>> = records
+                .iter()
+                .map(|record| {
+                    let identity = record["descriptor"].as_array()?;
+                    let [boot, pci] = identity.as_slice() else {
+                        return None;
+                    };
+                    Some((boot.as_str()?, pci.as_str()?))
+                })
+                .collect();
+            if !devices.is_some_and(crate::segmented_strategy::same_node_distinct_devices) {
+                return Err(
+                    "BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS".into(),
+                );
+            }
+            return Ok(());
         }
         let first = &records[0]["descriptor"];
         for (rank, record) in records.iter().enumerate().skip(1) {

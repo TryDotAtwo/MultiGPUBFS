@@ -284,7 +284,8 @@ class Cluster:
         from .memory_admission import (BITMAP_MIXED_INTERVAL_GENERATION_ABI, BITMAP_OWNER_LAYOUT_ENV,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM,
-                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
+                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
+                                       TraversalOutput,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory)
@@ -313,6 +314,7 @@ class Cluster:
             "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV,
             "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL",
             "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+            MIXED_INTERVAL_GENERATION_ENV,
             "MGBFS_SEGMENT_EXACT_EXCHANGE", "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY",
             "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
             "MGBFS_SEGMENT_REDUCE_GENERATORS", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",

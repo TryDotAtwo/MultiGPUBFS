@@ -5,8 +5,9 @@ from .process_control import check_graph_admission, query as native_query, run a
 from .graph_definition import _normalize_graph
 from .host_memory import STATE_ARCHIVE_DISK_ENV
 from .memory_admission import (
- BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
- BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, BitmapOwnerLayout, TraversalOutput,
+ BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
+ BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV, BITMAP_RELATIVE_ADJACENT_ABI, DENSE_COLOR_BITS_ENV,
+ MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV, BitmapOwnerLayout, TraversalOutput,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  require_bitmap_owner_interval_capability,
 )
@@ -424,6 +425,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if mixed_interval and (memory_backend!='permutation_bitmap' or _owner_layout_plan is not None
                         or bitmap_owner_layout not in (None,'auto')):
   raise ValueError('BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT')
+ interval_generation=native_env.get(MIXED_INTERVAL_GENERATION_ENV,'0')
+ if interval_generation not in ('0','2'):raise ValueError('BITMAP_MIXED_INTERVAL_GENERATION_VERSION')
+ interval_generation_v2=interval_generation=='2'
+ if interval_generation_v2:
+  if not mixed_interval or save_all_states or _path_targets is not None:
+   raise ValueError('BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_MIXED_INTERVAL')
+  autotune=False
  if cold_history:native_env=dict(native_env,MGBFS_SEGMENT_EXACT_EXCHANGE='1')
  if _PATH_SEGMENTED_NEAREST in native_env or _PATH_SEGMENTED_WINDOW in native_env:
   native_env=dict(native_env)
@@ -523,6 +531,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
+  if interval_generation_v2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is not True:
+   raise RuntimeError('BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
@@ -580,7 +590,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      bitmap_owner_layout is None and autotune and frontier_format=='dense' and _registry_recipe is None)
  owner_kind=bitmap_owner_interval_kind(graph) if owner_auto_requested or owner_suffix is not None else None
  owner_world=int(os.environ['WORLD_SIZE']) if external else len(selected or devices or ())
- owner_auto=(owner_auto_requested and output_contract.allows_layer_count_pilots
+ owner_auto=(owner_auto_requested and not interval_generation_v2 and output_contract.allows_layer_count_pilots
              and _profile_layers is None and _path_targets is None
              and _registry_recipe is None and _external_admission is None
              and segmented and owner_world>1 and frontier_format=='dense' and packed=='1'
@@ -673,6 +683,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     or rank.get('bitmap_owner_layout')!='mixed-rank-interval' for rank in ranks
    ):
     raise RuntimeError('BITMAP_OWNER_MIXED_INTERVAL_RECEIPT_MISMATCH')
+   if interval_generation_v2 and (len(ranks)<3 or any(
+    rank.get('bitmap_mixed_interval_generation_version')!=2
+    or rank.get('generation_parent_format')!='dense-local-rank-u64' for rank in ranks
+   )):
+    raise RuntimeError('BITMAP_MIXED_INTERVAL_GENERATION_V2_RECEIPT_MISMATCH')
   elif bitmap_owner_layout=='cyclic' and memory_backend=='permutation_bitmap':
    if not isinstance(ranks,list) or not ranks or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0 or rank.get('bitmap_owner_layout')

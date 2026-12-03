@@ -56,6 +56,25 @@ pub(crate) fn dense_colors_capability() -> bool {
     dense_bitmap_capability() && dense::DenseColorFns::load().is_some()
 }
 
+fn generation_device_identity(device: u32) -> Result<(String, String)> {
+    use std::ffi::{c_char, CStr};
+
+    extern "C" {
+        fn cudaDeviceGetPCIBusId(bus_id: *mut c_char, len: i32, device: i32) -> i32;
+    }
+
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|_| "BITMAP_MIXED_INTERVAL_GENERATION_V2_BOOT_ID_UNAVAILABLE")?;
+    let mut bus_id = [0 as c_char; 32];
+    crate::generic_native::checked!(cudaDeviceGetPCIBusId, unsafe {
+        cudaDeviceGetPCIBusId(bus_id.as_mut_ptr(), bus_id.len() as i32, device as i32)
+    })?;
+    let pci = unsafe { CStr::from_ptr(bus_id.as_ptr()) }
+        .to_str()
+        .map_err(|_| "BITMAP_MIXED_INTERVAL_GENERATION_V2_PCI_ID_UNAVAILABLE")?;
+    Ok((boot.trim().to_owned(), pci.to_ascii_lowercase()))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SegmentDescriptor {
@@ -1933,6 +1952,7 @@ pub struct SegmentedDistributedBfs {
     counts: Vec<u64>,
     generation_rates: Vec<u32>,
     generation_staging: Option<packet::GenerationStaging>,
+    interval_generation_v2: bool,
     depth: u64,
     source_retries: u64,
     active_batch: u32,
@@ -2556,6 +2576,16 @@ impl SegmentedDistributedBfs {
                 }
                 Err(_) => return Err("BITMAP_OWNER_SUFFIX_INVALID".into()),
             };
+            let generation_transfer_rows = packet::generation_transfer_cap();
+            let interval_generation_v2 =
+                match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL_GENERATION").as_deref() {
+                    Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                    Ok("2") if (3..=128).contains(&p.world) && generation_transfer_rows != 0 => {
+                        true
+                    }
+                    Ok("2") => return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY".into()),
+                    _ => return Err("BITMAP_MIXED_INTERVAL_GENERATION_VERSION".into()),
+                };
             let mixed_rank_interval = match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
                 .as_deref()
             {
@@ -2564,9 +2594,10 @@ impl SegmentedDistributedBfs {
                     if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
                         return Err("BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
                     }
-                    // The combined policy uses the two-rank locality estimate.
-                    let generation_supported = packet::generation_transfer_cap() == 0
-                        || (p.world == 2
+                    // V1 is the two-rank policy. V2 uses the existing multi-peer
+                    // scheduler after same-node agreement.
+                    let generation_supported = generation_transfer_rows == 0
+                        || ((p.world == 2 || interval_generation_v2)
                             && crate::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready());
                     if !bitmap_mode
                         || dense_fns.is_none()
@@ -2599,6 +2630,9 @@ impl SegmentedDistributedBfs {
                 }
                 _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
             };
+            if interval_generation_v2 && !mixed_rank_interval {
+                return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_MIXED_INTERVAL".into());
+            }
             let rank_route_requested = match std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("auto") => None,
                 Ok("0") => Some(false),
@@ -2879,7 +2913,6 @@ impl SegmentedDistributedBfs {
                     .and_then(PacketConfig::direct_rank_action)
                     .into();
             }
-            let generation_transfer_rows = packet::generation_transfer_cap();
             let generation_parent_format = packet_config
                 .filter(|_| p.world > 1 && !route_provenance && generation_transfer_rows != 0)
                 .and_then(|config| {
@@ -2898,6 +2931,14 @@ impl SegmentedDistributedBfs {
                         None
                     }
                 });
+            if interval_generation_v2
+                && !matches!(
+                    generation_parent_format,
+                    Some(packet::GenerationParentFormat::DenseLocalRanks)
+                )
+            {
+                return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_RANK_PACKETS".into());
+            }
             descriptor["generation_transfer_rows"] = serde_json::json!(generation_transfer_rows);
             descriptor["generation_parent_format"] = generation_parent_format
                 .map(packet::GenerationParentFormat::name)
@@ -2936,6 +2977,9 @@ impl SegmentedDistributedBfs {
             descriptor["exact_cold_history"] = serde_json::json!(cold.is_some());
             descriptor["packet_mixed_rank_action"] = serde_json::json!(mixed_rank_action);
             descriptor["bitmap_mixed_rank_interval"] = serde_json::json!(mixed_rank_interval);
+            if interval_generation_v2 {
+                descriptor["bitmap_mixed_interval_generation_version"] = 2.into();
+            }
             Ok((
                 p,
                 strategy_advertisement,
@@ -2962,6 +3006,7 @@ impl SegmentedDistributedBfs {
                 generation_parent_format,
                 color_fns,
                 mixed_rank_interval,
+                interval_generation_v2,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -2992,7 +3037,11 @@ impl SegmentedDistributedBfs {
             generation_parent_format,
             color_fns,
             mixed_rank_interval,
+            interval_generation_v2,
         ) = config?;
+        if interval_generation_v2 {
+            ready.agree_same_node_devices(&generation_device_identity(device))?;
+        }
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
             let base = GenericNativeBfs::new_unseeded(g, device, tiny, seed, bits)?;
@@ -4412,6 +4461,7 @@ impl SegmentedDistributedBfs {
                 Vec::new()
             },
             generation_staging,
+            interval_generation_v2,
             depth: 0,
             source_retries: 0,
             active_batch: admitted_batch,
@@ -4927,6 +4977,9 @@ impl SegmentedDistributedBfs {
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
+        }
+        if self.interval_generation_v2 {
+            out["bitmap_mixed_interval_generation_version"] = 2.into();
         }
         if self.dense_pull_visited_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self
