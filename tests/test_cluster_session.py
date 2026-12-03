@@ -363,8 +363,14 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             store.close()
 
 
-@pytest.mark.parametrize("selected", ["ranked_dense", "balanced_default"])
-def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp_path, monkeypatch, selected):
+@pytest.mark.parametrize(("selected", "adaptive_available"), [
+    ("ranked_dense", False),
+    ("balanced_default", False),
+    ("balanced_default", True),
+])
+def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
+    tmp_path, monkeypatch, selected, adaptive_available,
+):
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
     from multigpubfs.process_control import NativeGraphAdmissionError
     from multigpubfs.work_limits import normalize
@@ -374,24 +380,40 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
     initial, alternate = ((dense, hashed) if selected == "ranked_dense" else (hashed, dense))
     fallback = "balanced_default" if selected == "ranked_dense" else "ranked_dense"
+    if adaptive_available:
+        fallback = memory_admission.DENSE_OWNER_CONTROL
     code = "DENSE_BITMAP_NO_VRAM" if selected == "ranked_dense" else "SEGMENTED_BATCH_ROUTE_ADMISSION"
     refused_plan = {"plan": {"shards": 2, "batch": 413}, "weighted_dense_owner_ends": [1, 2]}
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
-    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+    capabilities = {
         "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
-    })
+        "segmented_packet_transport_v1": adaptive_available,
+        "bitmap_dense_owner_adaptation_v1": adaptive_available,
+    }
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: hashed)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (2, False)))
-    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
-                        lambda _g, _n, candidates, *_a, **_k: (dict.fromkeys(candidates, True), {}))
+    def preflight(_graph, _native, candidates, *_args, **_kwargs):
+        if not adaptive_available:
+            return dict.fromkeys(candidates, True), {}
+        admitted = {selected, memory_admission.DENSE_OWNER_ARM, fallback}
+        assert admitted <= candidates.keys()
+        return {key: key in admitted for key in candidates}, {}
+
+    def profile(*_args, candidates, **_kwargs):
+        if adaptive_available:
+            assert candidates == [selected, memory_admission.DENSE_OWNER_ARM, fallback]
+        return {
+            "selected": selected, "geometry": {"admission": refused_plan},
+            "evidence": {"status": "MEASURED", "selected": selected, "selected_admitted_batches": [413, 413],
+                         "cpu_prefix": {"layer_sizes": [1, 1], "stop": "EXHAUSTED"}},
+        }
+
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "readmit_external_execution", lambda *_a, **_k: refused_plan)
-    monkeypatch.setattr(distributed_launch, "profile_external_execution", lambda *_a, **_k: {
-        "selected": selected, "geometry": {"admission": refused_plan},
-        "evidence": {"status": "MEASURED", "selected": selected, "selected_admitted_batches": [413, 413],
-                     "cpu_prefix": {"layer_sizes": [1, 1], "stop": "EXHAUSTED"}},
-    })
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
 
     launch_calls = [[], []]
     retry_timeouts = [None, None]
@@ -428,6 +450,8 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
             failure.drained_rank_output = output.absolute()
             raise failure
         assert memory_backend == alternate.backend and not output.exists()
+        if adaptive_available:
+            assert options["_native_env"]["MGBFS_SEGMENT_DENSE_OWNER_ADAPT"] == "0"
         assert 0 < normalize(options["max_seconds"]) < 60
         return {"status": "COMPLETE", "layer_sizes": [1, 1]}
 
@@ -435,7 +459,8 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(tmp
     monkeypatch.setattr(launch, "run_graph", launch_graph)
     port = _port()
     stores = [ControlStore("127.0.0.1", port, rank, "preseed-retry", 5) for rank in range(2)]
-    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "preseed-retry"),
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "preseed-retry",
+                               packet_port=port + 3 if adaptive_available else None),
                      stores[rank], tmp_path) for rank in range(2)]
     outcome = {}
 

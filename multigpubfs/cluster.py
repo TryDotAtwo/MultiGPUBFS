@@ -708,16 +708,15 @@ class Cluster:
                 )
                 if portfolio:
                     from .distributed_launch import _cold_profile_inventory, profile_external_execution, readmit_external_execution
-                    from .execution_selection import order_execution_candidates, prefer_admitted_orbit
+                    from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
+                                                      prefer_admitted_orbit)
 
                     cold_inventory = _cold_profile_inventory(load_inventory())
                     portfolio = (cold_inventory is not None or candidate is not None
                                  or bool(orbit_devices) or cold_budget is not None)
                 if portfolio:
                     from .memory_admission import (
-                        COMPACT_CAROUSEL_ARM, DENSE_DIRECT_OWNER_ARM, DENSE_GENERATION_ARMS, DENSE_OWNER_ARM,
-                        WIDE_SENDER_FILTER_ARM, TraversalArm,
-                        choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
+                        TraversalArm, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
                     )
 
                     # The preset arms use the same graph, ranks and full assignment.
@@ -938,10 +937,7 @@ class Cluster:
                         if report is not None:
                             return report
                         selected = next((key for key in (fallback, default, *configs)
-                                         if key not in DENSE_GENERATION_ARMS
-                                         and key not in (DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM,
-                                                         COMPACT_CAROUSEL_ARM)
-                                         and admitted.get(key)), default)
+                                         if admission_only_execution_eligible(key) and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
                     if geometry is None and selected in geometry_by_arm:
@@ -994,6 +990,7 @@ class Cluster:
                         for key in dict.fromkeys((fallback, default, *candidates)):
                             retry = configs.get(key)
                             if (key != selected and admitted.get(key) is True and retry is not None
+                                    and admission_only_execution_eligible(key)
                                     and retry.memory.backend in {"segmented24", "permutation_bitmap"}
                                     and (retry.preset != launch_preset
                                          or replace(retry.memory, reason=memory.reason) != memory)):

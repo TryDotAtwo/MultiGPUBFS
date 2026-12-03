@@ -116,6 +116,11 @@ EXECUTION_MEMORY_REFUSALS = frozenset({
 })
 
 
+def admission_only_execution_eligible(candidate):
+    """Whether an admitted recipe can run without a matched execution comparison."""
+    return candidate not in _ADAPTATION_REQUIRES_CONTROL
+
+
 def _dense_pull_control(candidate, candidates):
     control, _ = _DENSE_PULL_CONTROLS[candidate]
     return control if candidate in LOCAL_PULL_ARMS or control in candidates else "ranked_dense_product"
@@ -2072,7 +2077,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         raise ValueError("EXECUTION_PRESET_INVALID")
     if pilot_depth is not None and (type(pilot_depth) is not int or not 1 <= pilot_depth <= _PILOT_DEPTH):
         raise ValueError("EXECUTION_PILOT_DEPTH_INVALID")
-    base = next((candidate for candidate in candidates if candidate not in _ADAPTATION_REQUIRES_CONTROL), None)
+    base = next((candidate for candidate in candidates if admission_only_execution_eligible(candidate)), None)
     if base is None:
         raise ValueError("EXECUTION_DENSE_GENERATION_REQUIRES_REFERENCE")
     fallback = base if fallback is None else fallback
@@ -2589,7 +2594,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     return finish(coverage["candidate"])
         if baseline_refusal:
             evidence["baseline_refusal"] = baseline_refusal
-            admitted_runnable = runnable - _ADAPTATION_REQUIRES_CONTROL
+            admitted_runnable = {candidate for candidate in runnable if admission_only_execution_eligible(candidate)}
             admitted_runnable.difference_update(key for key in COLD_HISTORY_MEDIA
                                                 if not (admitted_fallback and fallback == key))
             if admitted_runnable or admitted_fallback:

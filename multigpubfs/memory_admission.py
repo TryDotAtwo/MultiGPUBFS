@@ -1511,6 +1511,8 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
 
 def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, certified_dense):
     """Choose an exact production fallback from the shared admission outcomes."""
+    from .execution_selection import admission_only_execution_eligible
+
     fallback = default
     if certified_dense:
         for key in ("ranked_dense", "ranked_dense_product", LOCAL_DIRECT_RANK_ARM):
@@ -1520,9 +1522,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
     if admitted.get(fallback) is False:
         in_memory = next((key for key in candidates
                           if key not in rotations
-                          and key not in DENSE_GENERATION_ARMS
-                          and key not in (*COLD_HISTORY_MEDIA, *LOCAL_PULL_ARMS, DENSE_OWNER_ARM,
-                                          DENSE_DIRECT_OWNER_ARM, WIDE_SENDER_FILTER_ARM, COMPACT_CAROUSEL_ARM)), None)
+                          and key not in COLD_HISTORY_MEDIA
+                          and admission_only_execution_eligible(key)), None)
         if in_memory is not None:
             fallback = in_memory
         elif not any(admitted.get(key) is None for key in arms if key not in COLD_HISTORY_MEDIA):
