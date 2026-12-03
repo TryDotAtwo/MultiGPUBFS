@@ -210,7 +210,11 @@ def _execution_geometry_matches(report, geometry, world):
     shards, batch = geometry
     plans = report.get('rank_plans') or ()
     return len(plans) == world and all(
-        isinstance(plan, dict) and plan.get('shards') == shards and plan.get('batch') == batch for plan in plans
+        isinstance(plan, dict)
+        and all(type(plan.get(key)) is int and plan[key] > 0
+                and (value is None or plan[key] == value)
+                for key, value in (('shards', shards), ('batch', batch)))
+        for plan in plans
     )
 
 
@@ -296,17 +300,20 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
         definition = directory / "graph.json"
         definition.write_text(graph.to_json(), encoding="utf-8")
         for name, prepare in candidates.items():
-            geometry = (geometry_by_arm or {}).get(name)
+            shards, batch = (geometry_by_arm or {}).get(name, (None, None))
+            requested = (1 if shards is None else shards,)
+            if batch is not None:
+                requested += (batch,)
             try:
                 with profile_budget(deadline):
                     plan = _execution_graph_plan(
-                        native, prepare(), definition, directory, inventory,
-                        *(geometry if geometry is not None else (1,)), raise_refusal=True,
+                        native, prepare(), definition, directory, inventory, *requested, raise_refusal=True,
                     )
                     if plan is None:
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "MISSING_GRAPH_PLAN"}
-                    elif geometry is not None and not _execution_geometry_matches(plan, geometry, len(inventory)):
+                    elif ((shards is not None or batch is not None)
+                          and not _execution_geometry_matches(plan, (shards, batch), len(inventory))):
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "REQUESTED_GEOMETRY_MISMATCH"}
                     elif (name == DENSE_WEIGHTED_INTERVAL_ARM and "ranked_dense" in candidates
@@ -318,7 +325,7 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                         admitted[name] = True
             except NativeGraphAdmissionError as error:
                 rejected = error.native_code in EXECUTION_MEMORY_REFUSALS or (
-                    geometry is not None and error.native_code == 'REQUESTED_BATCH_EXCEEDS_ADMISSION'
+                    batch is not None and error.native_code == 'REQUESTED_BATCH_EXCEEDS_ADMISSION'
                 )
                 admitted[name] = False if rejected else None
                 excluded[name] = {"status": "NATIVE_ADMISSION_REFUSED" if rejected else "ADMISSION_UNVERIFIED",
@@ -354,7 +361,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     from .gpu_memory import sample_local_peak
     from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
                          _with_packet_job_token)
-    from .memory_admission import (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
+    from .memory_admission import (DENSE_WEIGHTED_INTERVAL_ARM,
                                    HASH_DEDUP_ARMS,
                                    bitmap_owner_interval_kind, compact_hash_pilot_group, weighted_interval_action)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
@@ -384,30 +391,29 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             key, depth, soft_deadline = variant
             env = environments[key]
             bitmap = env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'
-            geometry = geometry_by_arm.get(key)
+            shards, batch = geometry_by_arm.get(key, (None, None))
             pin = compact_geometry if compact_geometry is not None and key in compact_geometry['arms'] else None
             segment_rows = None if pin is None else pin.get('segment_rows')
             if segment_rows is not None:
                 env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
             if pin is not None:
-                geometry = (pin['shards'], pin['batch'])
+                shards, batch = pin['shards'], pin['batch']
             try:
                 with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
-                    if geometry is None:
-                        single = _execution_graph_plan(native, env, definition, directory, cold, 1)
+                    if shards is None:
+                        single = _execution_graph_plan(native, env, definition, directory, cold, 1, batch)
                         if single is None:
                             return None
-                        single_shard = key in (DENSE_COLOR_ARM, DENSE_COLOR_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM)
-                        shards = 1 if single_shard else choose_segmented_shards(
+                        shards = choose_segmented_shards(
                             graph, single, bitmap=bitmap, env=env,
                             target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']),
                         )['target_shards']
                         plan = single if shards == 1 else _execution_graph_plan(
-                            native, env, definition, directory, cold, shards)
+                            native, env, definition, directory, cold, shards, batch)
                     else:
-                        plan = _execution_graph_plan(native, env, definition, directory, cold, *geometry)
-                        if plan is not None and not _execution_geometry_matches(plan, geometry, world):
-                            return None
+                        plan = _execution_graph_plan(native, env, definition, directory, cold, shards, batch)
+                    if plan is not None and not _execution_geometry_matches(plan, (shards, batch), world):
+                        return None
             except ProfileBudgetExpired:
                 return None
             if plan is None:
@@ -442,7 +448,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
         def choose(end, probe):
             nonlocal compact_geometry
-            group = compact_hash_pilot_group(candidates)
+            group = compact_hash_pilot_group(tuple(key for key in candidates if key not in geometry_by_arm))
             if preset == 'balanced' and owner_pin_capable and len(group) > 1:
                 compact_geometry = compact_hash_group_geometry(
                     graph, native, {key: environments[key] for key in group}, cold,

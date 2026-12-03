@@ -772,7 +772,7 @@ class Cluster:
                                          **launch_settings(arm.memory, preset_override or arm.preset, False, env))
 
                     prepared_baseline = None
-                    geometry_by_arm = {}
+                    geometry_challengers = set()
                     if (world > 1 and enough_time and cold_inventory is not None and candidate is None
                             and orbit is None and not rotations and configs[default].memory.backend == "segmented24"):
                         from .distributed_launch import execution_geometry_arms
@@ -796,7 +796,12 @@ class Cluster:
                         for key, options in self.store.get(label).items():
                             memory_option = replace(base.memory, launch_options=dict(base.memory.launch_options, **options))
                             configs[key] = replace(base, memory=memory_option)
-                            geometry_by_arm[key] = (options["shards"], options["_batch"])
+                            geometry_challengers.add(key)
+                    geometry_by_arm = {
+                        key: (options.get("shards"), options.get("_batch"))
+                        for key, arm in configs.items()
+                        if (options := arm.memory.launch_options).keys() & {"shards", "_batch"}
+                    }
                     geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
                     dense_domains = {key: arm.rank_domain for key, arm in configs.items() if arm.rank_domain is not None}
                     arm_envs = {
@@ -941,7 +946,7 @@ class Cluster:
                                          if admission_only_execution_eligible(key) and admitted.get(key)), default)
                         execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
-                    if geometry is None and selected in geometry_by_arm:
+                    if geometry is None and selected in geometry_challengers:
                         shards, batch = geometry_by_arm[selected]
                         geometry = {"shards": shards, "batch": batch, "admission": None}
                     balanced_dense_env = None
@@ -969,8 +974,8 @@ class Cluster:
                             else:
                                 execution["fallback_reason"] = "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
                         elif execution_admission is None:
-                            if selected in geometry_by_arm:
-                                selected = fallback if fallback not in geometry_by_arm else default
+                            if selected in geometry_challengers:
+                                selected = fallback if fallback not in geometry_challengers else default
                             elif fallback in configs and (selected != fallback or admitted.get(default) is False):
                                 selected = fallback
                             else:

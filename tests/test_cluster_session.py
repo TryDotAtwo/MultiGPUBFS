@@ -400,11 +400,14 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
             return dict.fromkeys(candidates, True), {}
         admitted = {selected, memory_admission.DENSE_OWNER_ARM, fallback}
         assert admitted <= candidates.keys()
+        assert _kwargs["geometry_by_arm"][memory_admission.DENSE_OWNER_ARM] == (1, None)
+        assert _kwargs["geometry_by_arm"][fallback] == (1, None)
         return {key: key in admitted for key in candidates}, {}
 
     def profile(*_args, candidates, **_kwargs):
         if adaptive_available:
             assert candidates == [selected, memory_admission.DENSE_OWNER_ARM, fallback]
+            assert _kwargs["geometry_by_arm"][fallback] == (1, None)
         return {
             "selected": selected, "geometry": {"admission": refused_plan},
             "evidence": {"status": "MEASURED", "selected": selected, "selected_admitted_batches": [413, 413],
@@ -737,6 +740,55 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
         assert evidence["capacity_recovery_replay_status"] == "PILOT_OWNER_PIN_UNVERIFIED"
         assert "owner_weights" not in geometry and geometry["admission"] is None
         assert fresh == dict(admission, segment_rows=135)
+
+
+def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypatch):
+    from time import monotonic, perf_counter
+    from types import SimpleNamespace
+
+    from multigpubfs import distributed_launch, external_pilots, shard_policy
+
+    graph = GraphDefinition.permutation([[1, 0, 2]], [0, 1, 2])
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), sequence=1,
+                              scratch=tmp_path, store=None, _local_device=lambda: 0)
+    inventory = [{"free_bytes": 1024, "physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}] * 2
+    requests = []
+
+    def plan(_native, env, _definition, _directory, _inventory, shards, batch=None, **_options):
+        arm = env["arm"]
+        requests.append((arm, shards, batch))
+        local = [dict(world=2, shards=shards, batch=rows) for rows in (
+            (batch, batch) if batch is not None else (32, 64)
+        )]
+        if arm == "mismatch":
+            local[1]["shards"] += 1
+        return dict(graph_digest=graph.digest(), plan=local[0], rank_plans=local)
+
+    def trials(_store, _rank, _world, _deadline, admit, _launch, _choose, **_options):
+        for arm, expected in (("auto", (8, 32)), ("pinned", (1, 32)), ("explicit", (4, 16))):
+            admission, request = admit((arm, 1, False), perf_counter() + 5)
+            assert (admission["plan"]["shards"], admission["plan"]["batch"]) == expected
+            assert request["native_config"]["rank_plans"] == admission["rank_plans"]
+        assert admit(("mismatch", 1, False), perf_counter() + 5) is None
+        return "checked"
+
+    geometry = {"pinned": (1, None), "explicit": (4, 16), "mismatch": (1, None)}
+    environments = {arm: {"arm": arm, "MGBFS_SEGMENT_MAX_ROWS": "32"} for arm in ("auto", *geometry)}
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    monkeypatch.setattr(external_pilots, "run_execution_trials", trials)
+    monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_args, **_options: {"target_shards": 8})
+    admitted, excluded = distributed_launch.preflight_execution_candidates(
+        graph, "mgbfs", {key: lambda env=env: env for key, env in environments.items()}, inventory,
+        monotonic() + 10, scratch=tmp_path, geometry_by_arm=geometry,
+    )
+    assert admitted == dict.fromkeys(("auto", "pinned", "explicit"), True) | {"mismatch": None}
+    assert excluded["mismatch"]["reason"] == "REQUESTED_GEOMETRY_MISMATCH"
+    assert distributed_launch.profile_external_execution(
+        graph, "mgbfs", environments, "balanced", "auto", inventory, cluster, monotonic() + 10,
+        dense_domains={}, geometry_by_arm=geometry,
+    ) == "checked"
+    preflight = [("auto", 1, None), ("pinned", 1, None), ("explicit", 4, 16), ("mismatch", 1, None)]
+    assert requests == preflight + [preflight[0], ("auto", 8, None), *preflight[1:]]
 
 
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):
