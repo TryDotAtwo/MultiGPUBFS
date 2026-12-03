@@ -145,16 +145,43 @@ class GraphDefinition:
    seen.update(future);frontier=future
   return layers
 
-def _flatten(value):
- if hasattr(value,'tolist'):value=value.tolist()
- if isinstance(value,(list,tuple)):
-  return [x for item in value for x in _flatten(item)]
+def _as_python_values(value):
+ return value.tolist() if hasattr(value,'tolist') else value
+
+def _lossless_scalar(value):
  # CayleyPy/NumPy scalar conversion must not silently change the graph.
  if isinstance(value,bool):raise ValueError('GRAPH_NONINTEGER_SCALAR')
  try:converted=int(value)
  except (TypeError,ValueError,OverflowError):raise ValueError('GRAPH_NONINTEGER_SCALAR') from None
  if converted!=value:raise ValueError('GRAPH_NONINTEGER_SCALAR')
- return [_integer(converted)]
+ return _integer(converted)
+
+def _flatten(value):
+ value=_as_python_values(value)
+ if isinstance(value,(list,tuple)):
+  return [x for item in value for x in _flatten(item)]
+ return [_lossless_scalar(value)]
+
+def _cayleypy_matrix(generators, start, options):
+ dimension = None
+ actions = []
+ for generator in generators:
+  matrix = _as_python_values(generator.matrix)
+  if not isinstance(matrix, (list, tuple)) or not matrix:
+   raise ValueError('GRAPH_MATRIX_GENERATOR')
+  if dimension is None:
+   dimension = len(matrix)
+  rows = [_as_python_values(row) for row in matrix]
+  if len(rows) != dimension or any(not isinstance(row, (list, tuple)) or len(row) != dimension for row in rows):
+   raise ValueError('GRAPH_MATRIX_GENERATOR')
+  coefficients = [_lossless_scalar(_as_python_values(value)) for row in rows for value in row]
+  modulo = _lossless_scalar(_as_python_values(generator.modulo))
+  actions.append((coefficients, modulo))
+ if dimension is None:
+  raise ValueError('GRAPH_GENERATORS')
+ if len(start) % dimension:
+  raise ValueError('GRAPH_MATRIX_SHAPE')
+ return GraphDefinition.matrix(dimension, len(start) // dimension, actions, start, **options)
 
 def from_cayleypy(definition):
  """Preserve CayleyGraphDef generators and start; never substitute a family."""
@@ -164,11 +191,7 @@ def from_cayleypy(definition):
  kind=definition.generators_type.name;start=_flatten(definition.central_state)
  options={'name':definition.name,'generator_names':list(definition.generator_names)}
  if kind=='PERMUTATION':return GraphDefinition.permutation([_flatten(g) for g in definition.generators_permutations],start,**options)
- if kind=='MATRIX':
-  generators=definition.generators_matrices;first=generators[0].matrix
-  n=int(first.shape[0]) if hasattr(first,'shape') else len(first)
-  if len(start)%n:raise ValueError('GRAPH_MATRIX_SHAPE')
-  return GraphDefinition.matrix(n,len(start)//n,[(_flatten(g.matrix),int(g.modulo)) for g in generators],start,**options)
+ if kind=='MATRIX':return _cayleypy_matrix(definition.generators_matrices,start,options)
  raise ValueError('GRAPH_ACTION_KIND')
 
 

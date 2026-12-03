@@ -34,6 +34,24 @@ class GraphDefinitionTests(unittest.TestCase):
   g=from_cayleypy(x);self.assertEqual(g.start,[0,0]);self.assertEqual(g.generator_names,['x'])
   x=SimpleNamespace(generators_type=SimpleNamespace(name='MATRIX'),generators_matrices=[SimpleNamespace(matrix=[[1,1],[0,1]],modulo=257)],central_state=[1,2],name='rect',generator_names=['t'])
   self.assertEqual(from_cayleypy(x).successor([1,2],0),[3,2])
+ def test_cayleypy_matrix_requires_lossless_moduli_and_square_source_shapes(self):
+  first=SimpleNamespace(matrix=SimpleNamespace(tolist=lambda: [[2,1],[0,1]]),
+                        modulo=SimpleNamespace(tolist=lambda: 3))
+  second=SimpleNamespace(matrix=((1,0),(1,2)),modulo=7.0)
+  definition=SimpleNamespace(generators_type=SimpleNamespace(name='MATRIX'),generators_matrices=[first,second],
+                             central_state=[4,1],name='mixed-moduli',generator_names=['a','b'])
+  graph=from_cayleypy(definition)
+  self.assertEqual(graph.generator_names,['a','b'])
+  self.assertEqual([graph.successor(graph.start,i) for i in range(2)],[[0,1],[4,6]])
+  for bad in (7.5,'7',True,SimpleNamespace(tolist=lambda: [7])):
+   with self.subTest(modulo=bad),self.assertRaisesRegex(ValueError,'GRAPH_NONINTEGER_SCALAR'):
+    second.modulo=bad
+    from_cayleypy(definition)
+  second.modulo=7
+  for bad in ([[1,0,1,2]],[[1],[0,1,2]],[[[1],[0]],[[1],[2]]]):
+   with self.subTest(matrix=bad),self.assertRaisesRegex(ValueError,'GRAPH_MATRIX_GENERATOR'):
+    second.matrix=bad
+    from_cayleypy(definition)
  def test_bounded_oracle_stops_without_claiming_complete(self):
   g=GraphDefinition.permutation([[1,0,2],[0,2,1]],[0,1,2])
   with patch.object(g,'successor',wraps=g.successor) as successor:
