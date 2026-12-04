@@ -510,7 +510,11 @@ impl SegmentedDistributedBfs {
                 tile_rows,
                 stream,
             )
+        }?;
+        if let Some(diagnostics) = &self.packet_pipeline_timing {
+            diagnostics.end_route(slot, stream);
         }
+        Ok(())
     }
 }
 
