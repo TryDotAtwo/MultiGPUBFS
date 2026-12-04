@@ -25,6 +25,9 @@ pub(super) struct Producer {
     edges: Vec<CsrEdge>,
     device_ids: RawBuffer,
     tile_rows: u32,
+    sender_filter: bool,
+    committed_removed_remote_rows: u64,
+    first_committed_removal_depth: Option<u64>,
 }
 
 impl Producer {
@@ -33,6 +36,7 @@ impl Producer {
         queue_capacity: u32,
         producer_rows: u32,
         device: i32,
+        sender_filter: bool,
     ) -> Result<Self> {
         let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
         if tile_rows == 0 {
@@ -46,6 +50,25 @@ impl Producer {
             edges: vec![CsrEdge::default(); tile_rows as usize],
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
+            sender_filter,
+            committed_removed_remote_rows: 0,
+            first_committed_removal_depth: None,
+        })
+    }
+
+    pub(super) fn commit_sender_filter(&mut self, source_depth: u64, removed: u64) {
+        if removed != 0 {
+            self.committed_removed_remote_rows += removed;
+            self.first_committed_removal_depth
+                .get_or_insert(source_depth);
+        }
+    }
+
+    pub(super) fn sender_filter_receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.sender_filter,
+            "committed_removed_remote_rows": self.committed_removed_remote_rows,
+            "first_committed_removal_depth": self.first_committed_removal_depth,
         })
     }
 }
@@ -101,7 +124,7 @@ pub(super) fn read_destinations<'a, 'b>(
     destinations: &'b mut [u64],
     queue_capacity: u32,
     producer_rows: u32,
-) -> Result<(&'b [u64], CsrEdgeCursor<'a>)> {
+) -> Result<(&'b mut [u64], CsrEdgeCursor<'a>)> {
     let cap = (route_rows(queue_capacity, producer_rows) as usize)
         .min(edges.len())
         .min(destinations.len());
@@ -109,7 +132,33 @@ pub(super) fn read_destinations<'a, 'b>(
     for (destination, edge) in destinations[..count].iter_mut().zip(&edges[..count]) {
         *destination = edge.destination;
     }
-    Ok((&destinations[..count], next))
+    Ok((&mut destinations[..count], next))
+}
+
+/// Preserve the local wave and submit one exact ID for each remote
+/// destination in this tile. A global CSR ID determines its sole owner.
+fn filter_remote_destinations(rows: &mut [u64], local_begin: u64, local_end: u64) -> usize {
+    let mut local_rows = 0;
+    for index in 0..rows.len() {
+        if (local_begin..local_end).contains(&rows[index]) {
+            rows.swap(local_rows, index);
+            local_rows += 1;
+        }
+    }
+    let remote = &mut rows[local_rows..];
+    if remote.len() < 2 {
+        return rows.len();
+    }
+    remote.sort_unstable();
+    let mut kept = 1;
+    for index in 1..remote.len() {
+        let id = remote[index];
+        if id != remote[kept - 1] {
+            remote[kept] = id;
+            kept += 1;
+        }
+    }
+    local_rows + kept
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +264,8 @@ impl SegmentedDistributedBfs {
             edges,
             device_ids,
             tile_rows: allocated_rows,
+            sender_filter,
+            ..
         } = producer;
         // The arena can negotiate smaller route scratch during GPU admission.
         let tile_rows = (*allocated_rows).min(self.admitted_batch);
@@ -225,6 +276,7 @@ impl SegmentedDistributedBfs {
         let destinations = unsafe {
             slice::from_raw_parts_mut(destinations.ptr.cast::<u64>(), tile_rows as usize)
         };
+        let extent = shard.spec();
 
         for range in work {
             let mut source = range.begin;
@@ -267,8 +319,16 @@ impl SegmentedDistributedBfs {
                         cursor = next;
                         continue;
                     }
-                    let edges_count = rows.len() as u32;
-                    self.start_csr_route(transport, route, slot, ids, rows, tile_rows)?;
+                    let edges_count = rows.len();
+                    let retained = if *sender_filter {
+                        let kept =
+                            filter_remote_destinations(rows, extent.source_begin, extent.source_end);
+                        stats.rank_prefilter.csr_removed_remote_rows += (edges_count - kept) as u64;
+                        kept
+                    } else {
+                        edges_count
+                    };
+                    self.start_csr_route(transport, route, slot, ids, &rows[..retained], tile_rows)?;
                     self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
                     self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
                     if let Some(diagnostics) = &self.packet_pipeline_timing {
@@ -284,14 +344,15 @@ impl SegmentedDistributedBfs {
                         );
                     }
                     spans.clear();
-                    let (produced, max_bucket) = read_route_counts(counts, edges_count, spans)?;
-                    if produced != edges_count {
+                    let routed_rows = retained as u32;
+                    let (produced, max_bucket) = read_route_counts(counts, routed_rows, spans)?;
+                    if produced != routed_rows {
                         return Err("CSR_PACKET_PRODUCER_COUNT".into());
                     }
                     stats.max_bucket = stats.max_bucket.max(max_bucket);
                     stats.candidates = stats
                         .candidates
-                        .checked_add(u64::from(produced))
+                        .checked_add(edges_count as u64)
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                     stats.waves = stats
                         .waves
@@ -299,7 +360,7 @@ impl SegmentedDistributedBfs {
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                     transport.rank_route_candidates = transport
                         .rank_route_candidates
-                        .checked_add(u64::from(produced))
+                        .checked_add(edges_count as u64)
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                     if stats_on {
                         for span in spans.iter() {
@@ -475,5 +536,29 @@ mod tests {
         assert_eq!(route_rows(24, 58), 24);
         assert_eq!(route_rows(58, 24), 24);
         assert_eq!(route_rows(u32::MAX, u32::MAX), i32::MAX as u32 - 1);
+    }
+
+    #[test]
+    fn filters_only_exact_remote_ids_with_full_width() {
+        let begin = (1 << 40) + 10;
+        let end = begin + 3;
+        let other = (1 << 32) + 7;
+        let mut rows = [
+            7,
+            begin + 1,
+            other,
+            end,
+            7,
+            begin,
+            other,
+            begin + 1,
+            begin - 1,
+            end,
+        ];
+        let kept = filter_remote_destinations(&mut rows, begin, end);
+        assert_eq!(
+            rows[..kept],
+            [begin + 1, begin, begin + 1, 7, other, begin - 1, end],
+        );
     }
 }

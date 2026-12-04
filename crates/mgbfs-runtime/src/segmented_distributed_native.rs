@@ -2093,7 +2093,11 @@ enum ArenaPurpose {
 
 enum ArenaInput<'a> {
     Implicit(&'a GraphDefinitionV2),
-    Csr { shard: CsrShard, root: u64 },
+    Csr {
+        shard: CsrShard,
+        root: u64,
+        sender_filter: bool,
+    },
 }
 
 pub fn explicit_csr_abi_ready() -> bool {
@@ -2118,10 +2122,15 @@ impl SegmentedDistributedBfs {
         plan: Plan,
         id: &[u8; 128],
         packet_job_token: PacketJobToken,
+        sender_filter: bool,
         ready: &crate::segmented_host_ready::HostAgreement,
     ) -> Result<Self> {
         Self::new_arena_input(
-            ArenaInput::Csr { shard, root },
+            ArenaInput::Csr {
+                shard,
+                root,
+                sender_filter,
+            },
             device,
             rank,
             plan,
@@ -2337,9 +2346,13 @@ impl SegmentedDistributedBfs {
         owner_weights: Option<&[u64]>,
         weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
-        let (g, csr_shard, csr_root) = match input {
-            ArenaInput::Implicit(graph) => (Some(graph), None, None),
-            ArenaInput::Csr { shard, root } => (None, Some(shard), Some(root)),
+        let (g, csr_shard, csr_root, csr_sender_filter) = match input {
+            ArenaInput::Implicit(graph) => (Some(graph), None, None, false),
+            ArenaInput::Csr {
+                shard,
+                root,
+                sender_filter,
+            } => (None, Some(shard), Some(root), sender_filter),
         };
         let csr = csr_shard.as_ref().map(CsrShard::spec);
         let graph = || g.ok_or("SEGMENTED_IMPLICIT_ACTION_REQUIRED".to_owned());
@@ -3605,7 +3618,7 @@ impl SegmentedDistributedBfs {
                 packet
                     .as_mut()
                     .ok_or("SEGMENTED_CSR_COMPACT_TRANSPORT_REQUIRED")?
-                    .install_csr(shard, p.queue_capacity, d)?;
+                    .install_csr(shard, p.queue_capacity, d, csr_sender_filter)?;
             }
             let transport = packet
                 .as_ref()

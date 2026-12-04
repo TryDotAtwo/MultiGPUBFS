@@ -2522,6 +2522,7 @@ impl PacketRuntime {
         shard: mgbfs_core::csr::CsrShard,
         queue_capacity: u32,
         device: i32,
+        sender_filter: bool,
     ) -> Result<()> {
         if self.csr.is_some()
             || self.config.csr_rank_route.is_none()
@@ -2536,6 +2537,7 @@ impl PacketRuntime {
             queue_capacity,
             self.producer_rows,
             device,
+            sender_filter,
         )?);
         Ok(())
     }
@@ -3064,8 +3066,9 @@ impl PacketRuntime {
         if self.config.rotation_rank_route.is_some() {
             receipt.insert("rotation_rank_action".into(), true.into());
         }
-        if self.config.csr_rank_route.is_some() {
+        if let Some(csr) = &self.csr {
             receipt.insert("csr_rank_action".into(), true.into());
+            receipt.insert("csr_sender_filter".into(), csr.sender_filter_receipt());
         }
         serde_json::Value::Object(receipt)
     }
@@ -3236,6 +3239,9 @@ impl PacketRuntime {
         layer: RankPrefilterLayerStats,
         routed_candidates: u64,
     ) {
+        if let Some(csr) = &mut self.csr {
+            csr.commit_sender_filter(source_depth, layer.csr_removed_remote_rows);
+        }
         if let Some(auto) = &mut self.auto_prefilter {
             let wide = self.config.wide_sender_filter_enabled();
             let bytes = (self.wire_record_bytes + self.wire_payload_bytes) as u64;
@@ -3284,6 +3290,7 @@ pub(super) struct PacketLayerStats {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct RankPrefilterLayerStats {
+    csr_removed_remote_rows: u64,
     raw_remote_rows: u64,
     filtered_waves: u64,
     filtered_remote_rows: u64,

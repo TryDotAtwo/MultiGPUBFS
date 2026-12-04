@@ -117,6 +117,11 @@ pub fn run_rank(
         if std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some() {
             return Err("CSR_WEIGHTED_RANK_CAPACITY_LIMIT_UNSUPPORTED".into());
         }
+        let sender_filter = match std::env::var("MGBFS_SEGMENT_CSR_SENDER_FILTER").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => return Err("CSR_SENDER_FILTER_OPTION".into()),
+        };
         fs::create_dir_all(output).map_err(|error| format!("CSR_REPORT_DIRECTORY {error}"))?;
         let dataset = manifest.dataset()?;
         let root_owner = dataset.owner_of(manifest.root).ok_or("CSR_ROOT_RANGE")?;
@@ -151,12 +156,13 @@ pub fn run_rank(
             "max_seconds": manifest.max_seconds,
             "packet_job_token": token,
             "archive_layers": manifest.archive_layers,
+            "csr_sender_filter": sender_filter,
         });
         let archive = manifest
             .archive_layers
             .then(|| LayerArchive::new(output, rank))
             .transpose()?;
-        Ok((shard, owner_ends, plan, token, descriptor, archive))
+        Ok((shard, owner_ends, plan, token, descriptor, archive, sender_filter))
     })();
     ready.agree(
         "arguments",
@@ -164,9 +170,9 @@ pub fn run_rank(
         prepared
             .as_ref()
             .ok()
-            .map(|(_, _, _, _, descriptor, _)| descriptor),
+            .map(|(_, _, _, _, descriptor, _, _)| descriptor),
     )?;
-    let (shard, owner_ends, plan, token, descriptor, mut archive) = prepared?;
+    let (shard, owner_ends, plan, token, descriptor, mut archive, sender_filter) = prepared?;
     agree_segmented_communicator(&ready, &manifest.devices, rank)?;
     let id = distributed_bootstrap_id(bootstrap, rank)?;
     let mut bfs = SegmentedDistributedBfs::new_csr(
@@ -178,6 +184,7 @@ pub fn run_rank(
         plan,
         &id,
         token,
+        sender_filter,
         &ready,
     )?;
 
