@@ -1,10 +1,12 @@
 """Explicit outgoing CSR datasets and exact unsigned vertex IDs."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import accumulate
 import json
 from math import isfinite
+from operator import index
 import os
 from pathlib import Path
 from stat import S_ISREG
@@ -34,6 +36,50 @@ def _hex(value, length):
     return isinstance(value, str) and len(value) == length and all(c in hexdigits for c in value)
 
 
+def _shard_bytes(begin, end, edges):
+    return _HEADER.size + _WORD.size * (end - begin + 1 + edges)
+
+
+def _csr_integer(value, lower, upper, error, position=None):
+    if type(value) is not int:
+        try:
+            # Some array scalar types expose an integer index for boolean values.
+            if isinstance(value, bool) or getattr(getattr(value, "dtype", None), "kind", None) == "b":
+                raise TypeError
+            value = index(value)
+        except TypeError as cause:
+            where = "" if position is None else f" index={position}"
+            raise ValueError(f"{error}{where}") from cause
+    if not lower <= value <= upper:
+        where = "" if position is None else f" index={position}"
+        raise ValueError(f"{error}{where}")
+    return value
+
+
+def _local_offsets(offsets, begin, end, first, last):
+    yield 0
+    previous = first
+    for row in range(begin + 1, end):
+        previous = _csr_integer(offsets[row], previous, last, "CSR_INPUT_OFFSET", row)
+        yield previous - first
+    yield last - first
+
+
+def _write_words(stream, digest, words, scratch):
+    position = 0
+    for value in words:
+        _WORD.pack_into(scratch, position, value)
+        position += _WORD.size
+        if position == len(scratch):
+            stream.write(scratch)
+            digest.update(scratch)
+            position = 0
+    if position:
+        tail = scratch[:position]
+        stream.write(tail)
+        digest.update(tail)
+
+
 @dataclass(frozen=True)
 class CsrShard:
     """One immutable MGCSR1 file and the contiguous vertex interval it owns."""
@@ -59,7 +105,7 @@ class CsrShard:
 
     @property
     def _byte_length(self):
-        return _HEADER.size + _WORD.size * (self.source_end - self.source_begin + 1 + self.edge_count)
+        return _shard_bytes(self.source_begin, self.source_end, self.edge_count)
 
     def _check_local_header(self, vertex_count):
         # The native rank verifies the SHA-256, offsets and destinations in
@@ -135,7 +181,7 @@ class CsrDataset:
                 if (begin != (shards[-1].source_end if shards else 0)
                         or (rank == len(paths) - 1 and end != domain)):
                     raise ValueError("CSR_DATASET_OWNERS")
-                length = _HEADER.size + _WORD.size * (end - begin + 1 + edges)
+                length = _shard_bytes(begin, end, edges)
                 if length > _U64_MAX or info.st_size != length:
                     raise ValueError(f"CSR_SHARD_LENGTH path={path}")
                 vertex_count = domain
@@ -150,6 +196,63 @@ class CsrDataset:
                     raise ValueError(f"CSR_SHARD_LENGTH path={path}")
             shards.append(CsrShard(path, begin, end, edges, digest.hexdigest()))
         return cls(vertex_count, tuple(shards))
+
+    @classmethod
+    def from_csr(cls, offsets, destinations, directory, *, shards):
+        """Write ordinary outgoing CSR arrays as rank-local MGCSR1 files.
+
+        Inputs must be stable, sized, indexable sequences of integers. The
+        partition balances vertex counts across nonempty contiguous intervals.
+        The directory must not exist. Its parent must already exist.
+        """
+        vertex_count = len(offsets) - 1
+        if not 1 <= vertex_count <= _U64_MAX:
+            raise ValueError("CSR_DATASET_BOUNDS")
+        edge_count = len(destinations)
+        rank_count = _csr_integer(shards, 1, min(vertex_count, 128), "CSR_DATASET_SHARDS")
+        first = _csr_integer(offsets[0], 0, 0, "CSR_INPUT_OFFSET", 0)
+        terminal = _csr_integer(
+            offsets[vertex_count], edge_count, edge_count, "CSR_INPUT_OFFSET", vertex_count,
+        )
+        width, remainder = divmod(vertex_count, rank_count)
+        directory = Path(directory).absolute()
+        written = []
+        begin = 0
+        scratch = memoryview(bytearray(_CHUNK_BYTES))
+        with ExitStack() as rollback:
+            directory.mkdir()
+            rollback.callback(directory.rmdir)
+            for rank in range(rank_count):
+                end = begin + width + (rank < remainder)
+                # The end offset is needed for the header. Each boundary is
+                # read once and carried to the next shard as its start offset.
+                last = terminal if end == vertex_count else _csr_integer(
+                    offsets[end], first, terminal, "CSR_INPUT_OFFSET", end,
+                )
+                local_edges = last - first
+                length = _shard_bytes(begin, end, local_edges)
+                if length > _U64_MAX:
+                    raise ValueError("CSR_SHARD_LENGTH")
+                path = directory / f"rank-{rank}.mgcsr"
+                header = _HEADER.pack(_MAGIC, vertex_count, begin, end, local_edges)
+                digest = sha256(header)
+                with path.open("xb") as stream:
+                    rollback.callback(path.unlink, missing_ok=True)
+                    stream.write(header)
+                    _write_words(stream, digest, _local_offsets(offsets, begin, end, first, last), scratch)
+                    ids = (
+                        _csr_integer(destinations[edge], 0, vertex_count - 1, "CSR_INPUT_DESTINATION", edge)
+                        for edge in range(first, last)
+                    )
+                    _write_words(stream, digest, ids, scratch)
+                    stream.flush()
+                    if os.fstat(stream.fileno()).st_size != length:
+                        raise ValueError(f"CSR_SHARD_LENGTH path={path}")
+                written.append(CsrShard(path, begin, end, local_edges, digest.hexdigest()))
+                begin, first = end, last
+            dataset = cls(vertex_count, tuple(written))
+            rollback.pop_all()
+        return dataset
 
     def _root_owner(self, root):
         if not _uint(root) or root >= self.vertex_count:
