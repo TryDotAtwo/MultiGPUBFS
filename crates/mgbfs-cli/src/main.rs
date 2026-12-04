@@ -80,6 +80,17 @@ fn native_window_bidirectional_ready() -> bool {
     }
 }
 
+fn explicit_csr_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        mgbfs_runtime::generic_distributed_run::explicit_csr_abi_ready()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 fn execute() -> Result<(), (i32, String)> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     mgbfs_runtime::generic_distributed_run::startup_trace("cli-main-enter").map_err(|e| (1, e))?;
@@ -95,6 +106,7 @@ fn execute() -> Result<(), (i32, String)> {
             | Some("graph-plan")
             | Some("graph-local-plan")
             | Some("graph-rank")
+            | Some("csr-rank")
             | Some("graph-session")
             | Some("graph-count")
             | Some("graph-path-nearest")
@@ -115,7 +127,9 @@ fn execute() -> Result<(), (i32, String)> {
             Ok(false) => (),
             Err(error) => {
                 // Ranks report rejected settings through configuration agreement.
-                if std::env::var_os("RANK").is_none() {
+                if std::env::var_os("RANK").is_none()
+                    && args.first().and_then(|arg| arg.to_str()) != Some("csr-rank")
+                {
                     return Err((2, error));
                 }
             }
@@ -142,6 +156,23 @@ fn execute() -> Result<(), (i32, String)> {
             return Err((2,"CLI_GRAPH_REQUIRES_LINUX_CUDA".into()));
         }
         Some("key-info") if args.len() == 1 => println!("{}", key_info()),
+
+        Some("csr-rank") => {
+            if args.len() != 6 {
+                return Err((2, "CLI_USAGE: mgbfs csr-rank <manifest.json> <rank> <rank-local.csr> <bootstrap> <output-dir>".into()));
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            {
+                let rank = args[2].to_str().and_then(|value| value.parse().ok())
+                    .ok_or((2, "CLI_CSR_RANK".into()))?;
+                mgbfs_runtime::generic_distributed_run::run_csr_rank(
+                    std::path::Path::new(&args[1]), rank, std::path::Path::new(&args[3]),
+                    std::path::Path::new(&args[4]), std::path::Path::new(&args[5]),
+                ).map_err(|error| (1, error))?;
+            }
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            return Err((2, "CLI_CSR_REQUIRES_LINUX_CUDA".into()));
+        }
 
         Some("graph-path-nearest") if args.len()==2 => {
             #[cfg(all(feature="cuda",target_os="linux"))]
@@ -330,6 +361,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_generation_transfer_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_hash_generation_receipt_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_packet_transport_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
+        ("segmented_explicit_csr_v1", Value::from(explicit_csr_ready())),
         ("graph_segmented_owner_pin_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_wide_sender_filter_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),
         ("segmented_wide_sender_filter_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),

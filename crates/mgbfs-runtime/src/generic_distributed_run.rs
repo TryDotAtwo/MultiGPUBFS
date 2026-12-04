@@ -1,4 +1,8 @@
 //! Single-host distributed launch worker. No CPU state generation or dedup.
+mod csr;
+pub use crate::segmented_distributed_native::explicit_csr_abi_ready;
+pub use csr::run_rank as run_csr_rank;
+
 use crate::segmented_packet_transport::{parse_job_token, PacketEndpoint, PacketJobToken};
 use crate::terminal_evidence::{self, TerminalEvidence};
 use crate::{
@@ -1246,6 +1250,95 @@ mod bucket_width_tests {
     }
 }
 
+fn agree_segmented_communicator(
+    agreement: &crate::segmented_host_ready::HostAgreement,
+    devices: &[u32],
+    rank: u32,
+) -> Result<()> {
+    // This host-only vote precedes both bootstrap-ID reuse and comm_take/create.
+    // The ordered device list and transport environment are part of the epoch.
+    let mode: Result<_> = (|| {
+        crate::segmented_host_ready::injected("comm-mode")?;
+        crate::session_cache::test_drop_parked_segmented_comm()?;
+        let external = std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref() == Ok("1");
+        // Rank-local ordinals, loader paths, and NIC names may differ across hosts.
+        // The runtime byte hashes in the descriptor still cover the loaded libraries.
+        let transport = std::env::vars()
+            .filter(|(key, _)| {
+                let local = matches!(
+                    key.as_str(),
+                    "CUDA_VISIBLE_DEVICES"
+                        | "CUDA_DEVICE_ORDER"
+                        | "LD_LIBRARY_PATH"
+                        | "LD_PRELOAD"
+                        | "LD_AUDIT"
+                        | "NCCL_SOCKET_IFNAME"
+                        | "NCCL_IB_HCA"
+                        | "MGBFS_SEGMENT_PACKET_BIND_ADDR"
+                );
+                let relevant = local
+                    || key.starts_with("NCCL_")
+                    || matches!(
+                        key.as_str(),
+                        "CUDA_MODULE_LOADING"
+                            | "CUDA_DISABLE_PTX_JIT"
+                            | "MGBFS_SEGMENT_PACKET_CONTROL_ADDR"
+                    );
+                relevant && !(external && local)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        Ok(serde_json::json!({
+            "schema": 1,
+            "communicator": crate::session_cache::segmented_comm_identity()?,
+            "runtime": crate::segmented_host_ready::runtime_identity()?,
+            "devices": devices,
+            "transport": transport,
+        }))
+    })();
+    agreement.agree("comm-mode", &mode, mode.as_ref().ok())?;
+    eprintln!(
+        "SEGMENTED_COMM_AGREEMENT rank={rank} {}",
+        mode.as_ref().map_err(Clone::clone)?["communicator"]
+    );
+    Ok(())
+}
+
+fn distributed_bootstrap_id(bootstrap: &Path, rank: u32) -> Result<[u8; 128]> {
+    let mut id = [0u8; 128];
+    if rank == 0 {
+        if bootstrap.exists() {
+            return Err("GRAPH_BOOTSTRAP_ALREADY_EXISTS".into());
+        }
+        id = crate::session_cache::bootstrap_id(|| {
+            let mut fresh = [0u8; 128];
+            crate::generic_native::checked!(mgbfs_nccl_unique_id, unsafe {
+                mgbfs_nccl_unique_id(fresh.as_mut_ptr().cast())
+            })?;
+            Ok(fresh)
+        })?;
+        let temporary = bootstrap.with_extension("tmp");
+        std::fs::write(&temporary, id).map_err(|e| e.to_string())?;
+        std::fs::rename(temporary, bootstrap).map_err(|e| e.to_string())?;
+    } else {
+        let waiter = crate::session_wait::FileWaiter::new(
+            bootstrap.parent().ok_or("GRAPH_BOOTSTRAP_PARENT")?,
+        );
+        if !waiter.wait(bootstrap, None, Some(Duration::from_secs(60)))? {
+            return Err("GRAPH_BOOTSTRAP_TIMEOUT".into());
+        }
+        let raw = std::fs::read(bootstrap).map_err(|e| e.to_string())?;
+        if raw.len() != 128 {
+            return Err("GRAPH_BOOTSTRAP_SIZE".into());
+        }
+        id.copy_from_slice(&raw);
+        let cached = crate::session_cache::bootstrap_id(|| Ok(id))?;
+        if cached != id {
+            return Err("GENERIC_SESSION_COMM_ID_MISMATCH".into());
+        }
+    }
+    Ok(id)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let rank_started = Instant::now();
     let segmented = std::env::var("MGBFS_EXPERIMENTAL_SEGMENTED24").as_deref() == Ok("1");
@@ -1617,81 +1710,9 @@ pub fn run(args: &[String]) -> Result<()> {
     crate::native_fault::reset(Some(rank), Some(launch.devices[rank as usize]));
     let rank_plan = plans[rank as usize].clone();
     if let Some(agreement) = &ready {
-        // This host-only vote precedes both bootstrap-ID reuse and comm_take/create.
-        // The ordered device list and transport environment are part of the epoch.
-        let mode: Result<_> = (|| {
-            crate::segmented_host_ready::injected("comm-mode")?;
-            crate::session_cache::test_drop_parked_segmented_comm()?;
-            let external = std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref() == Ok("1");
-            // Rank-local ordinals, loader paths, and NIC names may differ across hosts.
-            // The runtime byte hashes in the descriptor still cover the loaded libraries.
-            let transport = std::env::vars()
-                .filter(|(key, _)| {
-                    let local = matches!(
-                        key.as_str(),
-                        "CUDA_VISIBLE_DEVICES"
-                            | "CUDA_DEVICE_ORDER"
-                            | "LD_LIBRARY_PATH"
-                            | "LD_PRELOAD"
-                            | "LD_AUDIT"
-                            | "NCCL_SOCKET_IFNAME"
-                            | "NCCL_IB_HCA"
-                            | "MGBFS_SEGMENT_PACKET_BIND_ADDR"
-                    );
-                    let relevant = local
-                        || key.starts_with("NCCL_")
-                        || matches!(
-                            key.as_str(),
-                            "CUDA_MODULE_LOADING"
-                                | "CUDA_DISABLE_PTX_JIT"
-                                | "MGBFS_SEGMENT_PACKET_CONTROL_ADDR"
-                        );
-                    relevant && !(external && local)
-                })
-                .collect::<std::collections::BTreeMap<_, _>>();
-            Ok(
-                serde_json::json!({"schema":1,"communicator":crate::session_cache::segmented_comm_identity()?,
-      "runtime":crate::segmented_host_ready::runtime_identity()?,"devices":launch.devices,"transport":transport}),
-            )
-        })();
-        agreement.agree("comm-mode", &mode, mode.as_ref().ok())?;
-        eprintln!(
-            "SEGMENTED_COMM_AGREEMENT rank={rank} {}",
-            mode.as_ref().map_err(Clone::clone)?["communicator"]
-        );
+        agree_segmented_communicator(agreement, &launch.devices, rank)?;
     }
-    let mut id = [0u8; 128];
-    if rank == 0 {
-        if bootstrap.exists() {
-            return Err("GRAPH_BOOTSTRAP_ALREADY_EXISTS".into());
-        }
-        id = crate::session_cache::bootstrap_id(|| {
-            let mut fresh = [0u8; 128];
-            crate::generic_native::checked!(mgbfs_nccl_unique_id, unsafe {
-                mgbfs_nccl_unique_id(fresh.as_mut_ptr().cast())
-            })?;
-            Ok(fresh)
-        })?;
-        let temporary = bootstrap.with_extension("tmp");
-        std::fs::write(&temporary, id).map_err(|e| e.to_string())?;
-        std::fs::rename(temporary, bootstrap).map_err(|e| e.to_string())?;
-    } else {
-        let waiter = crate::session_wait::FileWaiter::new(
-            bootstrap.parent().ok_or("GRAPH_BOOTSTRAP_PARENT")?,
-        );
-        if !waiter.wait(bootstrap, None, Some(Duration::from_secs(60)))? {
-            return Err("GRAPH_BOOTSTRAP_TIMEOUT".into());
-        }
-        let raw = std::fs::read(bootstrap).map_err(|e| e.to_string())?;
-        if raw.len() != 128 {
-            return Err("GRAPH_BOOTSTRAP_SIZE".into());
-        }
-        id.copy_from_slice(&raw);
-        let cached = crate::session_cache::bootstrap_id(|| Ok(id))?;
-        if cached != id {
-            return Err("GENERIC_SESSION_COMM_ID_MISMATCH".into());
-        }
-    }
+    let id = distributed_bootstrap_id(bootstrap, rank)?;
     if segmented {
         return run_segmented(
             &g,
