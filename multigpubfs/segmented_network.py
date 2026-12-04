@@ -12,13 +12,14 @@ _PHASE = re.compile(r"[A-Za-z0-9-]+")
 
 
 class AgreementRelay:
-    def __init__(self, store, label, bootstrap, rank, world):
+    def __init__(self, store, label, bootstrap, rank, world, *, combined=False):
         self.store = store
         self.label = label
         self.root = Path(str(bootstrap) + ".segmented-host")
         self.rank = rank
         self.world = world
-        self.pending = set()
+        self.combined = combined
+        self.pending = {}
         self.finished = set()
 
     def _verify(self, item, phase, rank):
@@ -42,10 +43,16 @@ class AgreementRelay:
                 raise RuntimeError("SEGMENTED_NETWORK_RECORD_PHASE")
             record = json.loads(path.read_text(encoding="utf-8"))
             self._verify(record, name, self.rank)
-            self.store.put(f"{self.label}/agreement/{name}/{self.rank}", record, **wait)
-            self.pending.add(name)
-        for phase in tuple(self.pending):
-            records = self.store.try_get(f"{self.label}/agreement/{phase}/", ranks=self.world, **wait)
+            if not self.combined:
+                self.store.put(f"{self.label}/agreement/{name}/{self.rank}", record, **wait)
+            self.pending[name] = record
+        issued = bool(self.pending)
+        for phase, local in tuple(self.pending.items()):
+            key = f"{self.label}/agreement/{phase}/"
+            if self.combined:
+                records = self.store.exchange_ranks(key, local, ranks=self.world, **wait)
+            else:
+                records = self.store.try_get(key, ranks=self.world, **wait)
             if records is None:
                 continue
             for rank, record in enumerate(records):
@@ -57,8 +64,9 @@ class AgreementRelay:
                     temporary = path.with_suffix(".relay-tmp")
                     temporary.write_text(json.dumps(record), encoding="utf-8")
                     temporary.replace(path)
-            self.pending.remove(phase)
+            del self.pending[phase]
             self.finished.add(phase)
+        return issued
 
     def bootstrap(self, path, observed_phase, delivered, *, deadline=None):
         """Relay both host agreement and the bootstrap ID for a live rank."""

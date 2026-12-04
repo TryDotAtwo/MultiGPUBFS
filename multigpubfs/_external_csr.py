@@ -254,7 +254,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
     setup_deadline = min(hard_deadline, started + setup_timeout)
     with tempfile.TemporaryDirectory(prefix="csr-network-", dir=scratch) as directory:
         bootstrap = Path(directory) / "nccl-id"
-        relay = AgreementRelay(store, label, bootstrap, rank, len(devices))
+        relay = AgreementRelay(store, label, bootstrap, rank, len(devices), combined=True)
         command = [str(executable), "csr-rank", str(manifest), str(rank),
                    str(Path(shard).absolute()), str(bootstrap), str(output)]
         store.check_error(deadline=min(setup_deadline, time.perf_counter() + 10))
@@ -275,11 +275,16 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                     control_deadline = min(hard_deadline, now + 10)
                     if "bfs" not in entered:
                         control_deadline = min(control_deadline, setup_deadline)
-                    if now >= next_error_poll:
-                        store.check_error(deadline=control_deadline)
-                        next_error_poll = now + 0.2
                     active = "" if phase is None else phase["phase"]
-                    delivered = relay.bootstrap(bootstrap, active, delivered, deadline=control_deadline)
+                    exchanged = active.startswith("segmented-host-") and relay.step(
+                        active.removeprefix("segmented-host-"), deadline=control_deadline,
+                    )
+                    if exchanged:
+                        next_error_poll = time.perf_counter() + 0.2
+                    elif now >= next_error_poll:
+                        store.check_error(deadline=control_deadline)
+                        next_error_poll = time.perf_counter() + 0.2
+                    delivered = relay.bootstrap(bootstrap, "", delivered, deadline=control_deadline)
                     time.sleep(0.02 if not delivered or active.startswith("segmented-host-") else 0.05)
                 if job.returncode:
                     from .distributed_launch import _native_rank_failure

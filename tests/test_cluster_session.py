@@ -1533,10 +1533,13 @@ def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_p
             store.close()
 
 
-def test_segmented_agreement_relays_rank_local_commits(tmp_path):
+@pytest.mark.parametrize("combined", [False, True])
+def test_segmented_agreement_relays_rank_local_commits(tmp_path, combined):
     port = _port()
     stores = [ControlStore("127.0.0.1", port, rank, "test-relay", 5) for rank in range(2)]
-    relays = [AgreementRelay(stores[rank], "production", tmp_path / str(rank) / "nccl-id", rank, 2) for rank in range(2)]
+    label = "job/7/production"
+    relays = [AgreementRelay(stores[rank], label, tmp_path / str(rank) / "nccl-id", rank, 2,
+                            combined=combined) for rank in range(2)]
     records = [{"schema": 1, "phase": "comm-mode", "rank": rank, "world": 2,
                 "descriptor": {"mode": "cold"}, "error": None} for rank in range(2)]
     try:
@@ -1551,6 +1554,14 @@ def test_segmented_agreement_relays_rank_local_commits(tmp_path):
         for relay in relays:
             assert not relay.pending
             assert [json.loads((relay.root / f"comm-mode-rank-{rank}.json").read_text()) for rank in range(2)] == records
+        if combined:
+            key = label + "/agreement/comm-mode/"
+            assert stores[0].exchange_ranks(key, records[0], ranks=2) == records
+            with pytest.raises(RuntimeError, match="DISTRIBUTED_CONTROL_REJECTED_409"):
+                stores[0].exchange_ranks(key, dict(records[0], error="new error"), ranks=2)
+            stores[0].release_prefix("job/7/")
+            assert stores[0].exchange_ranks(key, records[0], ranks=2) is None
+            assert stores[0].try_get(key + "0") is None
     finally:
         for store in stores:
             store.close()

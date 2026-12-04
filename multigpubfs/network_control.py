@@ -107,10 +107,20 @@ class ControlStore:
           if old.startswith(key):del registry[old]
         result={'present':True}
         lock.notify_all()
-       elif self.path=='/collect-ranks':
-        count=body['value']
+       elif self.path in ('/collect-ranks','/exchange-ranks'):
+        exchanging=self.path=='/exchange-ranks'
+        if exchanging:
+         rank,count,record=body['value']
+         if type(rank) is not int or type(count) is not int or not 0<=rank<count:
+          self.send_error(400);return
+        else:count=body['value']
         if type(count) is not int or not 1<=count<=128:self.send_error(400);return
         keys=[f'{key}{rank}' for rank in range(count)]
+        if exchanging and 'error' not in values and (job is None or job>retired_job):
+         rank_key=keys[rank]
+         if rank_key in values and values[rank_key]!=record:self.send_error(409);return
+         values[rank_key]=record
+         lock.notify_all()
         complete=all(item in values for item in keys)
         result={'present':complete,'value':[values[item] for item in keys] if complete else None,'error':values.get('error')}
        elif self.path=='/await':
@@ -174,8 +184,13 @@ class ControlStore:
   if deadline is not None:_deadline_remaining(deadline)
  def try_get(self,key,*,ranks=None,deadline=None):
   path='/get' if ranks is None else '/collect-ranks'
+  return self._try_value(path,key,ranks,deadline)
+ def exchange_ranks(self,key,record,*,ranks,deadline=None):
+  """Publish one immutable vote and read the complete rank-ordered vote set."""
+  return self._try_value('/exchange-ranks',key,(self.rank,ranks,record),deadline)
+ def _try_value(self,path,key,value,deadline):
   wait={} if deadline is None else {'timeout':self._request_timeout(deadline)}
-  try:v=self._request(path,key,ranks,**wait)
+  try:v=self._request(path,key,value,**wait)
   except urllib.error.HTTPError as error:raise RuntimeError('DISTRIBUTED_CONTROL_REJECTED_'+str(error.code)) from error
   except (OSError,urllib.error.URLError):
    if deadline is not None:_deadline_remaining(deadline)
