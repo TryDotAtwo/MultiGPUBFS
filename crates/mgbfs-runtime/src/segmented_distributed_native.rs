@@ -1919,6 +1919,7 @@ pub struct SegmentedDistributedBfs {
     strategy: SegmentStrategy,
     compact_positions: bool,
     pack4: Option<Pack4State>,
+    terminal_samples: TerminalSamples,
     previous_snapshot: Option<Buffer>,
     previous_snapshot_rows: usize,
     dense_previous_snapshot: Option<Vec<Vec<i64>>>,
@@ -2043,6 +2044,23 @@ pub struct SegmentedDistributedBfs {
     remote_records_sent: u64,
     remote_padded_records: u64,
     test_count_payload: bool,
+}
+
+// Controls the bounded current/previous state samples in a traversal receipt.
+// Path results and full state archives have separate output contracts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalSamples {
+    SignedVectors,
+    Omitted,
+}
+
+impl TerminalSamples {
+    fn require_signed_vectors(self) -> Result<()> {
+        match self {
+            Self::SignedVectors => Ok(()),
+            Self::Omitted => Err("SEGMENTED_TERMINAL_SAMPLES_OMITTED".into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2212,6 +2230,10 @@ impl SegmentedDistributedBfs {
         let path = purpose == ArenaPurpose::Nearest;
         let window = purpose == ArenaPurpose::Window;
         let route_provenance = purpose != ArenaPurpose::Traversal;
+        let terminal_samples = match purpose {
+            ArenaPurpose::Traversal => TerminalSamples::SignedVectors,
+            ArenaPurpose::Nearest | ArenaPurpose::Window => TerminalSamples::Omitted,
+        };
         let target_roots = matches!(roots, RootSpec::Targets(_));
         let metadata_bytes = if path { PATH_PARENT_BYTES } else { 0 };
         let requested_path_cuts = if route_provenance {
@@ -4135,7 +4157,11 @@ impl SegmentedDistributedBfs {
             // Preserve only the previous layer when its global size is <1000; the
             // next bank would otherwise overwrite it before a resource stop. This
             // bounded device snapshot is admitted before segment sizing.
-            let previous_snapshot = if bitmap_mode && bitmap_banks == 2 && dense_fns.is_none() {
+            let previous_snapshot = if terminal_samples == TerminalSamples::SignedVectors
+                && bitmap_mode
+                && bitmap_banks == 2
+                && dense_fns.is_none()
+            {
                 let row_bytes = if pack4.is_some() {
                     8
                 } else {
@@ -4809,6 +4835,7 @@ impl SegmentedDistributedBfs {
             strategy,
             compact_positions,
             pack4,
+            terminal_samples,
             previous_snapshot,
             previous_snapshot_rows: 0,
             dense_previous_snapshot: None,
@@ -8560,6 +8587,9 @@ impl SegmentedDistributedBfs {
         result
     }
     fn snapshot_previous_before_reuse(&mut self) -> Result<()> {
+        if self.terminal_samples == TerminalSamples::Omitted {
+            return Ok(());
+        }
         if self
             .bitmap
             .as_ref()
@@ -8757,6 +8787,7 @@ impl SegmentedDistributedBfs {
         Ok(result)
     }
     pub fn sample_global(&self, limit: u32) -> Result<Vec<Vec<i64>>> {
+        self.terminal_samples.require_signed_vectors()?;
         let preceding = self.counts[..self.rank as usize].iter().sum::<u64>();
         let quota = u64::from(limit)
             .saturating_sub(preceding)
@@ -8802,6 +8833,7 @@ impl SegmentedDistributedBfs {
     }
 
     pub fn previous_small_sample(&self, previous: u64) -> Result<Vec<Vec<i64>>> {
+        self.terminal_samples.require_signed_vectors()?;
         if previous >= 1000 {
             Ok(vec![])
         } else if let Some(snapshot) = &self.dense_previous_snapshot {
@@ -8816,6 +8848,7 @@ impl SegmentedDistributedBfs {
     // Call only at a committed boundary, before advance can reuse a rolling bank.
     // The caller has already bounded the global serialized size of both layers.
     pub(crate) fn terminal_layer_samples(&self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i64>>)> {
+        self.terminal_samples.require_signed_vectors()?;
         let count_error = || "PROFILE_TERMINAL_EVIDENCE_COUNT".to_owned();
         let sample = |ranges: &[Range], committed_count: Option<u64>| -> Result<_> {
             let count = ranges
