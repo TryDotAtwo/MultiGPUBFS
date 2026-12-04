@@ -25,6 +25,7 @@ use std::{
     rc::Rc,
 };
 mod cold_history;
+mod csr_output;
 mod dense;
 mod hash_index;
 mod layer;
@@ -2078,7 +2079,9 @@ enum ArenaInput<'a> {
 pub fn explicit_csr_abi_ready() -> bool {
     DenseFns::load().is_some()
         && [
+            b"mgbfs_dense_bitmap_select_local_v1\0".as_slice(),
             b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0".as_slice(),
+            b"mgbfs_segmented_dense_global_rank_packet_v1\0".as_slice(),
             b"mgbfs_bitmap_accept_weighted_packet_v1\0".as_slice(),
         ]
         .into_iter()
