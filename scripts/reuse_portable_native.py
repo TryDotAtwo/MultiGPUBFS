@@ -83,12 +83,12 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             version = old[1].decode(), new[1].decode()
             continue
         if (
-            status == b"M"
+            status in (b"A", b"M")
             and path.parent == PurePosixPath("multigpubfs")
             and path.suffix == ".py"
             and path.name not in {"architecture_support.py", "artifact_metadata.py"}
         ):
-            modules.append(path)
+            modules.append((status, path))
             continue
         raise ValueError(f"Cannot reuse the portable wheel with a source change to {path}")
     return modules, version
@@ -226,9 +226,12 @@ def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False):
             expected_native["bin/mgbfs"] = digest, size, expected_native["bin/mgbfs"][2]
             receipt["status"] = "BUILT_NEEDS_GPU_ACCEPTANCE"
 
-        for path in modules:
+        for status, path in modules:
             destination = package / path.name
-            if not destination.is_file() or destination.read_bytes() != git("show", f"{source}:{path}"):
+            if status == b"A":
+                if destination.exists() or destination.is_symlink():
+                    raise ValueError(f"New module already exists in the wheel: {path}")
+            elif not destination.is_file() or destination.read_bytes() != git("show", f"{source}:{path}"):
                 raise ValueError(f"Wheel module differs from the recorded source: {path}")
             destination.write_bytes(git("show", f"{target}:{path}"))
 
