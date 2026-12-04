@@ -2121,7 +2121,9 @@ pub fn explicit_csr_local_abi_ready() -> bool {
             )
         }
         .is_null()
-        && PacketConfig::local_rank().enable_local_csr_ranks().is_some()
+        && PacketConfig::local_rank()
+            .enable_local_csr_ranks()
+            .is_some()
 }
 
 impl SegmentedDistributedBfs {

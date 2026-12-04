@@ -167,7 +167,15 @@ pub fn run_rank(
             .archive_layers
             .then(|| LayerArchive::new(output, rank))
             .transpose()?;
-        Ok((shard, owner_ends, plan, token, descriptor, archive, sender_filter))
+        Ok((
+            shard,
+            owner_ends,
+            plan,
+            token,
+            descriptor,
+            archive,
+            sender_filter,
+        ))
     })();
     ready.agree(
         "arguments",

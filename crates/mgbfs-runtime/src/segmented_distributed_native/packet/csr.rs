@@ -211,7 +211,8 @@ impl PreexpandedRankRoute {
             "mgbfs_segmented_compact_preexpanded_weighted_rank_v1"
         };
         crate::native_fault::begin(symbol, file!(), line!());
-        let status = unsafe { (self.0)(&args, owner_ends, scratch, scratch_bytes, max_rows, stream) };
+        let status =
+            unsafe { (self.0)(&args, owner_ends, scratch, scratch_bytes, max_rows, stream) };
         crate::native_fault::finish(status)
     }
 }
@@ -323,14 +324,24 @@ impl SegmentedDistributedBfs {
                     }
                     let edges_count = rows.len();
                     let retained = if *sender_filter {
-                        let kept =
-                            filter_remote_destinations(rows, extent.source_begin, extent.source_end);
+                        let kept = filter_remote_destinations(
+                            rows,
+                            extent.source_begin,
+                            extent.source_end,
+                        );
                         stats.rank_prefilter.csr_removed_remote_rows += (edges_count - kept) as u64;
                         kept
                     } else {
                         edges_count
                     };
-                    self.start_csr_route(transport, route, slot, ids, &rows[..retained], tile_rows)?;
+                    self.start_csr_route(
+                        transport,
+                        route,
+                        slot,
+                        ids,
+                        &rows[..retained],
+                        tile_rows,
+                    )?;
                     self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
                     self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
                     if let Some(diagnostics) = &self.packet_pipeline_timing {
