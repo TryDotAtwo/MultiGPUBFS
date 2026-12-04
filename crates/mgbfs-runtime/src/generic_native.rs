@@ -161,7 +161,16 @@ impl GenericNativeBfs {
         seed: u64,
         hash_bits: u32,
     ) -> Result<Self> {
-        Self::new_internal(graph, device, plan, seed, hash_bits, true, false, true)
+        Self::new_internal(
+            Some(graph),
+            device,
+            plan,
+            seed,
+            hash_bits,
+            true,
+            false,
+            true,
+        )
     }
     pub(crate) fn new_unseeded(
         graph: &GraphDefinitionV2,
@@ -170,7 +179,16 @@ impl GenericNativeBfs {
         seed: u64,
         hash_bits: u32,
     ) -> Result<Self> {
-        Self::new_internal(graph, device, plan, seed, hash_bits, false, false, true)
+        Self::new_internal(
+            Some(graph),
+            device,
+            plan,
+            seed,
+            hash_bits,
+            false,
+            false,
+            true,
+        )
     }
     pub(crate) fn new_unseeded_rolling(
         graph: &GraphDefinitionV2,
@@ -179,7 +197,16 @@ impl GenericNativeBfs {
         seed: u64,
         hash_bits: u32,
     ) -> Result<Self> {
-        Self::new_internal(graph, device, plan, seed, hash_bits, false, true, true)
+        Self::new_internal(
+            Some(graph),
+            device,
+            plan,
+            seed,
+            hash_bits,
+            false,
+            true,
+            true,
+        )
     }
     pub(crate) fn new_unseeded_sorted(
         graph: &GraphDefinitionV2,
@@ -189,10 +216,29 @@ impl GenericNativeBfs {
         hash_bits: u32,
         rolling: bool,
     ) -> Result<Self> {
-        Self::new_internal(graph, device, plan, seed, hash_bits, false, rolling, false)
+        Self::new_internal(
+            Some(graph),
+            device,
+            plan,
+            seed,
+            hash_bits,
+            false,
+            rolling,
+            false,
+        )
+    }
+    pub(crate) fn new_rank_buffer_base(device: u32, plan: GenericMemoryPlan) -> Result<Self> {
+        if (plan.elements, plan.state_bytes, plan.capacity) != (1, 8, 1) {
+            return Err("GENERIC_RANK_BUFFER_BASE_SHAPE".into());
+        }
+        // This base contributes shared device and stream resources. Explicit ranks
+        // are seeded and routed by the segmented arena, with no uploaded action.
+        let mut base = Self::new_internal(None, device, plan, 0, 64, false, false, false)?;
+        base.terminal = true;
+        Ok(base)
     }
     fn new_internal(
-        graph: &GraphDefinitionV2,
+        graph: Option<&GraphDefinitionV2>,
         device: u32,
         plan: GenericMemoryPlan,
         seed: u64,
@@ -201,14 +247,19 @@ impl GenericNativeBfs {
         rolling: bool,
         hashed: bool,
     ) -> Result<Self> {
-        graph.validate()?;
-        if plan.elements as usize != graph.start.len() || hash_bits > 64 {
+        if hash_bits > 64 {
             return Err("GENERIC_GRAPH_PLAN".into());
         }
-        // Recompute the public plan contract before admitting any allocation.
-        if plan.state_bytes == 1 && crate::generic_memory::preferred_state_bytes(graph) != 1 {
-            return Err("GENERIC_COMPACT_ALPHABET".into());
+        if let Some(graph) = graph {
+            graph.validate()?;
+            if plan.elements as usize != graph.start.len() {
+                return Err("GENERIC_GRAPH_PLAN".into());
+            }
+            if plan.state_bytes == 1 && crate::generic_memory::preferred_state_bytes(graph) != 1 {
+                return Err("GENERIC_COMPACT_ALPHABET".into());
+            }
         }
+        // Recompute the public plan contract before admitting any allocation.
         let checked =
             GenericMemoryPlan::with_storage(plan.elements, plan.capacity, plan.state_bytes)?;
         if checked.table_slots != plan.table_slots
@@ -222,8 +273,8 @@ impl GenericNativeBfs {
         crate::generic_native::checked!(cudaSetDevice, unsafe { cudaSetDevice(device) })?;
         #[cfg(target_os = "linux")]
         crate::cuda_loading::verify_driver_before_allocations()?;
-        let (kind, rows, cols, ps, ms, mods) = match &graph.action {
-            GraphAction::Permutation { degree, generators } => (
+        let (kind, rows, cols, ps, ms, mods) = match graph.map(|graph| &graph.action) {
+            Some(GraphAction::Permutation { degree, generators }) => (
                 0,
                 *degree,
                 1,
@@ -231,11 +282,11 @@ impl GenericNativeBfs {
                 vec![],
                 vec![],
             ),
-            GraphAction::Matrix {
+            Some(GraphAction::Matrix {
                 rows,
                 cols,
                 generators,
-            } => (
+            }) => (
                 1,
                 *rows,
                 *cols,
@@ -246,9 +297,10 @@ impl GenericNativeBfs {
                     .collect::<Vec<i64>>(),
                 generators.iter().map(|g| g.modulo).collect::<Vec<u32>>(),
             ),
+            None => (0, 1, 1, vec![], vec![], vec![]),
         };
-        let generators =
-            u32::try_from(graph.generator_count()).map_err(|_| "GENERIC_GENERATOR_COUNT")?;
+        let generators = u32::try_from(graph.map_or(1, GraphDefinitionV2::generator_count))
+            .map_err(|_| "GENERIC_GENERATOR_COUNT")?;
         if generators == 0 || generators >= 0x7fff_ffff {
             return Err("GENERIC_GENERATOR_COUNT".into());
         }
@@ -294,7 +346,8 @@ impl GenericNativeBfs {
         moduli.upload(&mods)?;
         front.upload(&[0u32])?;
         control.upload(&[1u32, 0, 0, 0, 0, 0])?;
-        for (e, value) in graph.start.iter().enumerate() {
+        let start = graph.map_or(&[][..], |graph| graph.start.as_slice());
+        for (e, value) in start.iter().enumerate() {
             let byte = *value as u8;
             let source = if state_bytes == 1 {
                 (&byte as *const u8).cast()

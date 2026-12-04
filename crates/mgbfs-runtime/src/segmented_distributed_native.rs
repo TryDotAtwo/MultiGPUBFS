@@ -15,7 +15,7 @@ use crate::{
         owner_decision, FrontierRange as Range, OwnerDecision, RawTileCursor, SegmentStrategy,
     },
 };
-use mgbfs_core::{graph_definition::GraphDefinitionV2, Result};
+use mgbfs_core::{csr::CsrShard, graph_definition::GraphDefinitionV2, Result};
 use mgbfs_cuda::{ffi::*, generic_graph::*};
 use std::{
     cell::Cell,
@@ -2070,7 +2070,54 @@ enum ArenaPurpose {
     Window,
 }
 
+enum ArenaInput<'a> {
+    Implicit(&'a GraphDefinitionV2),
+    Csr { shard: CsrShard, root: u64 },
+}
+
+pub fn explicit_csr_abi_ready() -> bool {
+    DenseFns::load().is_some()
+        && [
+            b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0".as_slice(),
+            b"mgbfs_bitmap_accept_weighted_packet_v1\0".as_slice(),
+        ]
+        .into_iter()
+        .all(|name| !unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }.is_null())
+}
+
 impl SegmentedDistributedBfs {
+    pub(crate) fn new_csr(
+        shard: CsrShard,
+        owner_ends: &[u64],
+        root: u64,
+        device: u32,
+        rank: u32,
+        plan: Plan,
+        id: &[u8; 128],
+        packet_job_token: PacketJobToken,
+        ready: &crate::segmented_host_ready::HostAgreement,
+    ) -> Result<Self> {
+        Self::new_arena_input(
+            ArenaInput::Csr { shard, root },
+            device,
+            rank,
+            plan,
+            id,
+            Some(packet_job_token),
+            0,
+            64,
+            None,
+            ready,
+            ArenaPurpose::Traversal,
+            false,
+            RootSpec::Single,
+            false,
+            None,
+            None,
+            Some(owner_ends),
+        )
+    }
+
     pub fn new(
         g: &GraphDefinitionV2,
         device: u32,
@@ -2227,12 +2274,66 @@ impl SegmentedDistributedBfs {
         owner_weights: Option<&[u64]>,
         weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
+        Self::new_arena_input(
+            ArenaInput::Implicit(g),
+            device,
+            rank,
+            p,
+            id,
+            packet_job_token,
+            seed,
+            bits,
+            cuts,
+            ready,
+            purpose,
+            save_all_states,
+            roots,
+            paired,
+            primary,
+            owner_weights,
+            weighted_dense_owner_ends,
+        )
+    }
+
+    fn new_arena_input(
+        input: ArenaInput<'_>,
+        device: u32,
+        rank: u32,
+        p: Plan,
+        id: &[u8; 128],
+        packet_job_token: Option<PacketJobToken>,
+        seed: u64,
+        bits: u32,
+        cuts: Option<&[u64]>,
+        ready: &crate::segmented_host_ready::HostAgreement,
+        purpose: ArenaPurpose,
+        save_all_states: bool,
+        roots: RootSpec<'_>,
+        paired: bool,
+        primary: Option<&Self>,
+        owner_weights: Option<&[u64]>,
+        weighted_dense_owner_ends: Option<&[u64]>,
+    ) -> Result<Self> {
+        let (g, csr_shard, csr_root) = match input {
+            ArenaInput::Implicit(graph) => (Some(graph), None, None),
+            ArenaInput::Csr { shard, root } => (None, Some(shard), Some(root)),
+        };
+        let csr = csr_shard.as_ref().map(CsrShard::spec);
+        let graph = || g.ok_or("SEGMENTED_IMPLICIT_ACTION_REQUIRED".to_owned());
+        let action_option = |name: &str| {
+            if csr.is_some() {
+                Err(std::env::VarError::NotPresent)
+            } else {
+                std::env::var(name)
+            }
+        };
         let path = purpose == ArenaPurpose::Nearest;
         let window = purpose == ArenaPurpose::Window;
         let route_provenance = purpose != ArenaPurpose::Traversal;
-        let terminal_samples = match purpose {
-            ArenaPurpose::Traversal => TerminalSamples::SignedVectors,
-            ArenaPurpose::Nearest | ArenaPurpose::Window => TerminalSamples::Omitted,
+        let terminal_samples = if route_provenance || csr.is_some() {
+            TerminalSamples::Omitted
+        } else {
+            TerminalSamples::SignedVectors
         };
         let target_roots = matches!(roots, RootSpec::Targets(_));
         let metadata_bytes = if path { PATH_PARENT_BYTES } else { 0 };
@@ -2243,20 +2344,37 @@ impl SegmentedDistributedBfs {
         };
         let pinned_owner_cuts = cuts.filter(|_| owner_weights.is_some());
         let config: Result<_> = (|| {
-            p.validate(g.generator_count() as u32)?;
-            g.validate()?;
+            p.validate(g.map_or(1, |graph| graph.generator_count() as u32))?;
+            if let Some(g) = g {
+                g.validate()?;
+            }
+            if csr.is_some()
+                && (p.world < 2
+                    || p.world > 128
+                    || p.shards != 1
+                    || p.elements != 1
+                    || p.state_bytes != 8
+                    || p.history_layers != 1
+                    || !p.compact_transport
+                    || p.dense_local_direct_rank)
+            {
+                return Err("SEGMENTED_CSR_ARENA_SHAPE".into());
+            }
+            if csr.is_some() && !explicit_csr_abi_ready() {
+                return Err("SEGMENTED_CSR_NATIVE_ABI_MISSING".into());
+            }
             if unsafe { mgbfs_segmented_abi_version() } != 3 {
                 return Err("SEGMENTED_ABI_MISMATCH: expected 3".into());
             }
             let mut p = p;
             // Invalid values still participate in rank agreement so that one invalid
             // rank cannot leave its peers waiting inside the first data exchange.
-            let strategy_code = match std::env::var("MGBFS_SEGMENT_STRATEGY") {
-                Ok(v) => SegmentStrategy::parse(Some(&v))
+            let strategy_code = match (csr.is_some(), std::env::var("MGBFS_SEGMENT_STRATEGY")) {
+                (false, Ok(v)) => SegmentStrategy::parse(Some(&v))
                     .map(|v| v.code())
                     .unwrap_or(3),
-                Err(std::env::VarError::NotPresent) => SegmentStrategy::Atomic.code(),
-                Err(std::env::VarError::NotUnicode(_)) => 3,
+                (false, Err(std::env::VarError::NotUnicode(_))) => 3,
+                _ => SegmentStrategy::Atomic.code(),
             };
             let recovery_code = match std::env::var("MGBFS_SEGMENT_BATCH_RECOVERY") {
                 Err(std::env::VarError::NotPresent) => u64::from(p.compact_transport),
@@ -2264,7 +2382,8 @@ impl SegmentedDistributedBfs {
                 Ok(v) if v == "1" => 1,
                 _ => 2,
             };
-            let bitmap_mode = std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1");
+            let bitmap_mode =
+                csr.is_some() || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1");
             if target_roots && !route_provenance {
                 return Err("SEGMENTED_PATH_ROOT_LAYOUT".into());
             }
@@ -2286,10 +2405,10 @@ impl SegmentedDistributedBfs {
             {
                 return Err("SEGMENTED_WINDOW_REQUIRES_RAW_CAROUSEL_AND_LINEAGE_ABI".into());
             }
-            let pack4_requested = match std::env::var("MGBFS_SEGMENT_PACK4") {
-                Err(std::env::VarError::NotPresent) => false,
-                Ok(v) if v == "0" => false,
-                Ok(v) if v == "1" => true,
+            let pack4_requested = match (csr.is_some(), std::env::var("MGBFS_SEGMENT_PACK4")) {
+                (true, _) | (false, Err(std::env::VarError::NotPresent)) => false,
+                (false, Ok(v)) if v == "0" => false,
+                (false, Ok(v)) if v == "1" => true,
                 _ => return Err("BITMAP_PACK4_INVALID".into()),
             };
             let pack4 = if pack4_requested {
@@ -2300,13 +2419,13 @@ impl SegmentedDistributedBfs {
                     return Err("BITMAP_PACK4_STRATEGY_UNSUPPORTED".into());
                 }
                 let dictionary =
-                    BitmapPack4Dictionary::from_root(&g.start).map_err(str::to_owned)?;
+                    BitmapPack4Dictionary::from_root(&graph()?.start).map_err(str::to_owned)?;
                 let fns = unsafe { Pack4Fns::load() }.ok_or("BITMAP_PACK4_NATIVE_ABI_MISSING")?;
                 Some(Pack4State { dictionary, fns })
             } else {
                 None
             };
-            let page_code = if !bitmap_mode {
+            let page_code = if !bitmap_mode || csr.is_some() {
                 0
             } else {
                 match std::env::var("MGBFS_SEGMENT_BITMAP_OWNER_PAGE") {
@@ -2341,9 +2460,14 @@ impl SegmentedDistributedBfs {
                 | (u64::from(immutable_routes.is_some()) << 21);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
-            let dense_fns = match std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("queue") => None,
-                Ok("dense") if bitmap_mode && strategy_code == SegmentStrategy::Atomic.code() => {
+            let dense_fns = match (
+                csr.is_some(),
+                std::env::var("MGBFS_BITMAP_FRONTIER").as_deref(),
+            ) {
+                (false, Err(std::env::VarError::NotPresent) | Ok("queue")) => None,
+                (true, _) | (false, Ok("dense"))
+                    if bitmap_mode && strategy_code == SegmentStrategy::Atomic.code() =>
+                {
                     if let Some(codec) = pack4 {
                         let symbols =
                             &codec.dictionary.symbols[..codec.dictionary.distinct as usize];
@@ -2353,7 +2477,7 @@ impl SegmentedDistributedBfs {
                     }
                     Some(DenseFns::load().ok_or("DENSE_BITMAP_NATIVE_ABI_MISSING")?)
                 }
-                Ok("dense") => return Err("DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP".into()),
+                (_, Ok("dense")) => return Err("DENSE_BITMAP_REQUIRES_ATOMIC_BITMAP".into()),
                 _ => return Err("BITMAP_FRONTIER_INVALID".into()),
             };
             let local_rank = p.dense_local_direct_rank;
@@ -2398,10 +2522,12 @@ impl SegmentedDistributedBfs {
             };
             let mut matrix_bitmap = None;
             if bitmap_mode {
-                if !matches!(
-                    &g.action,
-                    mgbfs_core::graph_definition::GraphAction::Permutation { .. }
-                ) {
+                if csr.is_none()
+                    && !matches!(
+                        &graph()?.action,
+                        mgbfs_core::graph_definition::GraphAction::Permutation { .. }
+                    )
+                {
                     if dense_fns.is_none()
                         || pack4.is_some()
                         || !bitmap_orbit_abi
@@ -2412,8 +2538,9 @@ impl SegmentedDistributedBfs {
                     {
                         return Err("BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI".into());
                     }
-                    matrix_bitmap =
-                        Some(BinaryMatrixRank::compile(g).ok_or("BITMAP_MATRIX_AFFINE_PROOF")?);
+                    matrix_bitmap = Some(
+                        BinaryMatrixRank::compile(graph()?).ok_or("BITMAP_MATRIX_AFFINE_PROOF")?,
+                    );
                 }
                 if cuts.is_some() {
                     return Err("BITMAP_CUSTOM_OWNER_CUTS_UNSUPPORTED".into());
@@ -2441,10 +2568,17 @@ impl SegmentedDistributedBfs {
             {
                 return Err("SEGMENTED_UNSUPPORTED_PROFILE".into());
             }
-            if rank >= p.world || bits > 64 || p.elements as usize != g.start.len() {
+            if rank >= p.world
+                || bits > 64
+                || g.is_some_and(|graph| p.elements as usize != graph.start.len())
+            {
                 return Err("SEGMENTED_PLAN_SHAPE".into());
             }
-            let cold = ColdHistorySpec::from_env(rank, p.world)?;
+            let cold = if csr.is_some() {
+                None
+            } else {
+                ColdHistorySpec::from_env(rank, p.world)?
+            };
             if let Some(spec) = &cold {
                 if route_provenance
                     || bitmap_mode
@@ -2460,7 +2594,11 @@ impl SegmentedDistributedBfs {
                 }
                 p.history_layers = 3;
             }
-            if cold.is_none() && !bitmap_mode && p.history_layers == 3 && !g.inverse_closed()? {
+            if cold.is_none()
+                && !bitmap_mode
+                && p.history_layers == 3
+                && !graph()?.inverse_closed()?
+            {
                 return Err("SEGMENTED_ROLLING_REQUIRES_INVERSE_CLOSED".into());
             }
             if let Some(c) = cuts {
@@ -2481,13 +2619,13 @@ impl SegmentedDistributedBfs {
                 && p.state_bytes == 1
                 && (25..=64).contains(&p.elements)
                 && matches!(
-                    &g.action,
+                    &graph()?.action,
                     mgbfs_core::graph_definition::GraphAction::Permutation { .. }
                 ) {
-                if g.start.iter().all(|&value| (0..=1).contains(&value)) {
+                let start = &graph()?.start;
+                if start.iter().all(|&value| (0..=1).contains(&value)) {
                     Some(1)
-                } else if p.elements <= 32 && g.start.iter().all(|&value| (0..=3).contains(&value))
-                {
+                } else if p.elements <= 32 && start.iter().all(|&value| (0..=3).contains(&value)) {
                     Some(2)
                 } else {
                     None
@@ -2500,11 +2638,12 @@ impl SegmentedDistributedBfs {
                 && !bitmap_mode
                 && p.state_bytes == 8
                 && matches!(
-                    &g.action,
+                    &graph()?.action,
                     mgbfs_core::graph_definition::GraphAction::Permutation { .. }
                 ) {
-                let low = *g.start.iter().min().ok_or("SEGMENTED_PLAN_SHAPE")?;
-                let high = *g.start.iter().max().ok_or("SEGMENTED_PLAN_SHAPE")?;
+                let start = &graph()?.start;
+                let low = *start.iter().min().ok_or("SEGMENTED_PLAN_SHAPE")?;
+                let high = *start.iter().max().ok_or("SEGMENTED_PLAN_SHAPE")?;
                 (high.abs_diff(low) <= u64::from(u16::MAX)).then_some(low)
             } else {
                 None
@@ -2512,7 +2651,10 @@ impl SegmentedDistributedBfs {
             let pack4_wire = pack4.is_some()
                 && p.elements <= 16
                 && p.packed_candidates()
-                && g.start.iter().all(|&value| (0..=15).contains(&value));
+                && graph()?
+                    .start
+                    .iter()
+                    .all(|&value| (0..=15).contains(&value));
             let byte_wire_requested = strategy_code <= SegmentStrategy::Warp.code()
                 && match std::env::var("MGBFS_SEGMENT_PACKET_BYTE_DIRECT").as_deref() {
                     Ok("1") => true,
@@ -2561,11 +2703,17 @@ impl SegmentedDistributedBfs {
             let mut loop_free = if loop_free_eligible && (exact_loop_free || compact_loop_free) {
                 match loop_free_mode.as_deref() {
                     Ok("0") => None,
-                    Ok("1") => {
-                        LoopFreeRouteSpec::for_repeated_permutation(g, true, compact_loop_free)?
-                    }
+                    Ok("1") => LoopFreeRouteSpec::for_repeated_permutation(
+                        graph()?,
+                        true,
+                        compact_loop_free,
+                    )?,
                     Ok("auto") | Err(std::env::VarError::NotPresent) => {
-                        LoopFreeRouteSpec::for_repeated_permutation(g, false, compact_loop_free)?
+                        LoopFreeRouteSpec::for_repeated_permutation(
+                            graph()?,
+                            false,
+                            compact_loop_free,
+                        )?
                     }
                     _ => return Err("SEGMENTED_LOOP_FREE_ROUTE_OPTION".into()),
                 }
@@ -2588,7 +2736,7 @@ impl SegmentedDistributedBfs {
             }
             let strategy_advertisement =
                 strategy_advertisement | (u64::from(p.queue_capacity) << 32);
-            let relative_order = match std::env::var("MGBFS_SEGMENT_BITMAP_OWNER_ORDER").as_deref()
+            let relative_order = match action_option("MGBFS_SEGMENT_BITMAP_OWNER_ORDER").as_deref()
             {
                 Err(std::env::VarError::NotPresent) | Ok("0") => false,
                 Ok("1") => {
@@ -2598,7 +2746,7 @@ impl SegmentedDistributedBfs {
                         || !p.compact_transport
                         || p.world != 2
                         || page_code != 0
-                        || !adjacent_transpositions(g)
+                        || !adjacent_transpositions(graph()?)
                     {
                         return Err("BITMAP_OWNER_ORDER_REQUIRES_TWO_RANK_COMPACT_PACK4_ADJACENT_TRANSPOSITIONS".into());
                     }
@@ -2606,7 +2754,7 @@ impl SegmentedDistributedBfs {
                 }
                 _ => return Err("BITMAP_OWNER_ORDER_INVALID".into()),
             };
-            let owner_suffix = match std::env::var("MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX") {
+            let owner_suffix = match action_option("MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX") {
                 Err(std::env::VarError::NotPresent) => None,
                 Ok(value) => {
                     let suffix = value
@@ -2631,7 +2779,7 @@ impl SegmentedDistributedBfs {
                     }
                     // Dense Pack4 above already requires at most sixteen
                     // positions and dictionary symbols equal to their ordinals.
-                    if !ordinal_permutation(g)
+                    if !ordinal_permutation(graph()?)
                         && !crate::segmented_strategy::bitmap_dense_multiset_rank_interval_abi_ready(
                         )
                     {
@@ -2641,7 +2789,7 @@ impl SegmentedDistributedBfs {
                 }
                 Err(_) => return Err("BITMAP_OWNER_SUFFIX_INVALID".into()),
             };
-            let mixed_rank_interval = match std::env::var("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
+            let mixed_rank_interval = match action_option("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
                 .as_deref()
             {
                 Err(std::env::VarError::NotPresent) | Ok("0") => false,
@@ -2684,18 +2832,18 @@ impl SegmentedDistributedBfs {
                 }
                 _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
             };
-            let rank_route_requested = match std::env::var("MGBFS_DENSE_ADJACENT_RANK").as_deref() {
+            let rank_route_requested = match action_option("MGBFS_DENSE_ADJACENT_RANK").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("auto") => None,
                 Ok("0") => Some(false),
                 Ok("1") => Some(true),
                 _ => return Err("BITMAP_ADJACENT_RANK_INVALID".into()),
             };
-            let weighted_requested =
-                crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
+            let weighted_requested = csr.is_none()
+                && crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?;
             let weighted_action = weighted_requested
                 .then(crate::segmented_strategy::bitmap_dense_weighted_action)
                 .transpose()?;
-            if weighted_requested != weighted_dense_owner_ends.is_some() {
+            if csr.is_none() && weighted_requested != weighted_dense_owner_ends.is_some() {
                 return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
             }
             if let Some(action) = weighted_action {
@@ -2759,7 +2907,25 @@ impl SegmentedDistributedBfs {
             let mut rank_packet = None;
             let mut weighted_owners = None;
             let mut rotation = None;
-            if let Some(
+            if let Some(spec) = csr {
+                let ends = weighted_dense_owner_ends
+                    .filter(|ends| ends.len() == p.world as usize)
+                    .ok_or("SEGMENTED_CSR_OWNER_ENDS")?;
+                let owners = BitmapOwnerIntervals::from_ends(spec.vertex_count, ends.to_vec())?;
+                if owners.range(rank)? != (spec.source_begin..spec.source_end)
+                    || csr_root.is_some_and(|root| root >= spec.vertex_count)
+                {
+                    return Err("SEGMENTED_CSR_OWNER_OR_ROOT".into());
+                }
+                rank_packet = Some(
+                    packet_config
+                        .and_then(|config| {
+                            config.enable_csr_ranks(spec.vertex_count, p.world, rank)
+                        })
+                        .ok_or("SEGMENTED_CSR_COMPACT_NATIVE_ABI_MISSING")?,
+                );
+                weighted_owners = Some(owners);
+            } else if let Some(
                 action @ (WeightedDenseAction::Adjacent
                 | WeightedDenseAction::Ordinal
                 | WeightedDenseAction::Rotation { .. }),
@@ -2770,7 +2936,7 @@ impl SegmentedDistributedBfs {
                     .ok_or("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED")?;
                 match action {
                     WeightedDenseAction::Rotation { multiset } => {
-                        let codec = RotationRank::compile_for_native(g, multiset)?;
+                        let codec = RotationRank::compile_for_native(graph()?, multiset)?;
                         weighted_owners = Some(BitmapOwnerIntervals::from_orbit_aligned_ends(
                             codec.rings(),
                             codec.phases(),
@@ -2790,13 +2956,14 @@ impl SegmentedDistributedBfs {
                         let mgbfs_core::graph_definition::GraphAction::Permutation {
                             generators,
                             ..
-                        } = &g.action
+                        } = &graph()?.action
                         else {
                             return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_PERMUTATIONS".into());
                         };
                         let domain =
                             crate::permutation_bitmap::PositionOrbitDomain::weighted_ordinal(
-                                &g.start, generators,
+                                &graph()?.start,
+                                generators,
                             )?;
                         weighted_owners =
                             Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
@@ -2805,7 +2972,7 @@ impl SegmentedDistributedBfs {
                         });
                     }
                     WeightedDenseAction::Adjacent => {
-                        let domain = weighted_adjacent_domain(g)
+                        let domain = weighted_adjacent_domain(graph()?)
                             .ok_or("BITMAP_WEIGHTED_INTERVAL_REQUIRES_ORDINAL_ADJACENT_SWAPS")?;
                         weighted_owners =
                             Some(BitmapOwnerIntervals::from_ends(domain, ends.to_vec())?);
@@ -2828,19 +2995,19 @@ impl SegmentedDistributedBfs {
                 && page_code == 0
                 && (!relative_order || rank_route_requested == Some(true))
                 && owner_suffix.map_or(true, |suffix| suffix == 0)
-                && adjacent_transpositions(g)
-                && g.generator_count() == (p.elements - 1) as usize
+                && adjacent_transpositions(graph()?)
+                && graph()?.generator_count() == (p.elements - 1) as usize
             {
                 let domain: u64 = (2..=p.elements).map(u64::from).product();
                 let world = p.world;
                 let root_id = interval_owner_id(
-                    &g.start,
+                    &graph()?.start,
                     0,
                     if owner_suffix.is_some() { world } else { 1 },
                     domain,
                 )?;
                 let root_id = if relative_order {
-                    relative_order_id(root_id, &g.start)?
+                    relative_order_id(root_id, &graph()?.start)?
                 } else {
                     root_id
                 };
@@ -2866,7 +3033,7 @@ impl SegmentedDistributedBfs {
                         .into(),
                 );
             }
-            let product_requested = match std::env::var("MGBFS_DENSE_PRODUCT_RANK").as_deref() {
+            let product_requested = match action_option("MGBFS_DENSE_PRODUCT_RANK").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("auto") => None,
                 Ok("0") => Some(false),
                 Ok("1") => Some(true),
@@ -2888,7 +3055,8 @@ impl SegmentedDistributedBfs {
                     )
                 }
                 .is_null();
-            if product_requested != Some(false)
+            if csr.is_none()
+                && product_requested != Some(false)
                 && (rank_packet.is_none() || product_requested == Some(true))
                 && bitmap_orbit_abi
                 && !route_provenance
@@ -2914,11 +3082,13 @@ impl SegmentedDistributedBfs {
                 } else if let mgbfs_core::graph_definition::GraphAction::Permutation {
                     generators,
                     ..
-                } = &g.action
+                } = &graph()?.action
                 {
-                    let domain =
-                        crate::permutation_bitmap::PositionOrbitDomain::new(&g.start, generators)?;
-                    let origin = domain.rank(&g.start)?;
+                    let domain = crate::permutation_bitmap::PositionOrbitDomain::new(
+                        &graph()?.start,
+                        generators,
+                    )?;
+                    let origin = domain.rank(&graph()?.start)?;
                     let mut span_layout = None;
                     let compiled = domain
                         .xor_generator_masks(generators)
@@ -3057,23 +3227,28 @@ impl SegmentedDistributedBfs {
                     "DENSE_LOCAL_DIRECT_RANK_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into(),
                 );
             }
-            let mut packet_config = PacketConfig::configure_rank_prefilter(
-                rank_packet.or(packet_config),
-                route_provenance,
-            )?;
-            let generation_transfer_rows = packet::generation_transfer_cap();
-            packet_config = PacketConfig::configure_wide_sender_filter(
-                packet_config,
-                !route_provenance
-                    && !bitmap_mode
-                    && p.world > 1
-                    && p.state_bytes == 8
-                    && generation_transfer_rows == 0
-                    && matches!(
-                        &g.action,
-                        mgbfs_core::graph_definition::GraphAction::Permutation { .. }
-                    ),
-            )?;
+            let generation_transfer_rows = if csr.is_some() {
+                0
+            } else {
+                packet::generation_transfer_cap()
+            };
+            let packet_config = rank_packet.or(packet_config);
+            let mut packet_config = if csr.is_some() {
+                packet_config
+            } else {
+                PacketConfig::configure_wide_sender_filter(
+                    PacketConfig::configure_rank_prefilter(packet_config, route_provenance)?,
+                    !route_provenance
+                        && !bitmap_mode
+                        && p.world > 1
+                        && p.state_bytes == 8
+                        && generation_transfer_rows == 0
+                        && matches!(
+                            &graph()?.action,
+                            mgbfs_core::graph_definition::GraphAction::Permutation { .. }
+                        ),
+                )?
+            };
             if compact_boundary_pair
                 && packet_config.is_some_and(PacketConfig::wide_sender_filter_enabled)
             {
@@ -3093,7 +3268,7 @@ impl SegmentedDistributedBfs {
                     "DENSE_LOCAL_DIRECT_PULL_REQUIRES_CERTIFIED_ACTION_AND_NATIVE_ABI".into(),
                 );
             }
-            let color_fns = match std::env::var("MGBFS_DENSE_COLOR_BITS").as_deref() {
+            let color_fns = match action_option("MGBFS_DENSE_COLOR_BITS").as_deref() {
                 Err(std::env::VarError::NotPresent) | Ok("3") => None,
                 Ok("2") => {
                     if mixed_rank_interval
@@ -3181,7 +3356,7 @@ impl SegmentedDistributedBfs {
                     }
                 });
             let generation_parent_overlap =
-                match std::env::var("MGBFS_SEGMENT_GENERATION_OVERLAP").as_deref() {
+                match action_option("MGBFS_SEGMENT_GENERATION_OVERLAP").as_deref() {
                     Err(std::env::VarError::NotPresent) | Ok("0") => false,
                     Ok("1") => true,
                     _ => return Err("SEGMENTED_GENERATION_OVERLAP_INVALID".into()),
@@ -3250,6 +3425,9 @@ impl SegmentedDistributedBfs {
             if let Some(codec) = &rotation {
                 descriptor["bitmap_rotation_rank"] = codec.describe();
             }
+            if let Some(root) = csr_root {
+                descriptor["explicit_csr_root"] = root.into();
+            }
             Ok((
                 p,
                 strategy_advertisement,
@@ -3317,7 +3495,10 @@ impl SegmentedDistributedBfs {
         ) = config?;
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
-            let base = GenericNativeBfs::new_unseeded(g, device, tiny, seed, bits)?;
+            let base = match g {
+                Some(graph) => GenericNativeBfs::new_unseeded(graph, device, tiny, seed, bits)?,
+                None => GenericNativeBfs::new_rank_buffer_base(device, tiny)?,
+            };
             let cold = cold
                 .as_ref()
                 .map(|spec| ColdHistory::new(spec, rank, p.elements, p.state_bytes))
@@ -3361,13 +3542,19 @@ impl SegmentedDistributedBfs {
         let using_packet = packet_config.is_some();
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("queue")?;
-            let packet = if primary.is_some() {
+            let mut packet = if primary.is_some() {
                 None
             } else {
                 packet_config
                     .map(|config| PacketRuntime::new(config, id, &p, d, base.generators))
                     .transpose()?
             };
+            if let Some(shard) = csr_shard {
+                packet
+                    .as_mut()
+                    .ok_or("SEGMENTED_CSR_COMPACT_TRANSPORT_REQUIRED")?
+                    .install_csr(shard, p.queue_capacity, d)?;
+            }
             let transport = packet
                 .as_ref()
                 .or_else(|| primary.and_then(|side| side.packet.as_ref()));
@@ -3460,7 +3647,8 @@ impl SegmentedDistributedBfs {
             crate::segmented_strategy::agree_owner_page_geometry(&strategy_codes)
                 .map_err(str::to_owned)?;
         let bitmap_plan: Result<_> = (|| {
-            let bitmap_domain = if bitmap_mode && matrix_bitmap.is_none() {
+            let bitmap_domain = if bitmap_mode && matrix_bitmap.is_none() && csr.is_none() {
+                let g = graph()?;
                 let generators = if let mgbfs_core::graph_definition::GraphAction::Permutation {
                     generators,
                     ..
@@ -3616,12 +3804,16 @@ impl SegmentedDistributedBfs {
             if bound >= 0x80000000usize {
                 return Err("SEGMENTED_SPILL_SIZE".into());
             }
-            let mut h = state_hash(&g.start, seed, bits);
+            let mut h = match csr_root {
+                Some(root) => root,
+                None => state_hash(&graph()?.start, seed, bits),
+            };
             if let Some(codec) = &rotation {
-                h = codec.encode(&g.start)?;
+                h = codec.encode(&graph()?.start)?;
             } else if matrix_bitmap.is_some() {
                 h = 0;
             } else if let Some(domain) = &bitmap_domain {
+                let g = graph()?;
                 h = if let Some(suffix) = owner_suffix {
                     interval_owner_id(&g.start, suffix, p.world, domain.size())?
                 } else {
@@ -3704,7 +3896,13 @@ impl SegmentedDistributedBfs {
             if explicit_rows.map_or(false, |x| x == 0 || x > configured_rows) {
                 return Err("SEGMENTED_ROWS".into());
             }
-            let orbit = crate::generic_memory::state_space_bound(g).unwrap_or(LOCAL_ROWS);
+            let orbit = csr.map_or_else(
+                || {
+                    g.and_then(crate::generic_memory::state_space_bound)
+                        .unwrap_or(LOCAL_ROWS)
+                },
+                |spec| spec.vertex_count,
+            );
             let divisor = u64::from(p.world) * u64::from(p.shards);
             let estimated = std::env::var("MGBFS_SEGMENT_EXPECTED_ROWS")
                 .ok()
@@ -3927,7 +4125,9 @@ impl SegmentedDistributedBfs {
                     bitmap_domain
                         .as_ref()
                         .map(|domain| (domain.size(), domain.device_layout()))
-                }) {
+                })
+                .or_else(|| csr.map(|spec| (spec.vertex_count, (Vec::new(), Vec::new(), 0))))
+            {
                 let logical = owner_map
                     .iter()
                     .position(|&physical| physical == rank)
@@ -4034,7 +4234,8 @@ impl SegmentedDistributedBfs {
                     })?;
                     storage
                 };
-                let xor = if !p.dense_local_direct_rank
+                let xor = if csr.is_none()
+                    && !p.dense_local_direct_rank
                     && xor_span_layout.is_none()
                     && packet_config.is_some()
                     && pack4.is_none()
@@ -4045,7 +4246,7 @@ impl SegmentedDistributedBfs {
                 {
                     let mgbfs_core::graph_definition::GraphAction::Permutation {
                         generators, ..
-                    } = &g.action
+                    } = &graph()?.action
                     else {
                         return Err("BITMAP_REQUIRES_PERMUTATION_ACTION".into());
                     };
@@ -4783,7 +4984,8 @@ impl SegmentedDistributedBfs {
             )
         });
         let nearest = nearest_fns.map(|fns| NearestState::new(fns, path_workspace));
-        let measure_dense_owner = dense::adaptive_owner_swap()
+        let measure_dense_owner = csr.is_none()
+            && dense::adaptive_owner_swap()
             && p.world > 1
             && p.shards == 1
             && ownership.is_none()
@@ -4996,10 +5198,12 @@ impl SegmentedDistributedBfs {
                         })
                         .ok_or("BITMAP_SEED_SIZE")?;
                     let input = Buffer::new(input_bytes, d)?;
-                    if p.state_bytes == 1 && pack4.is_none() {
-                        input.upload(&g.start.iter().map(|&v| v as u8).collect::<Vec<_>>())?;
-                    } else {
-                        input.upload(&g.start)?;
+                    if let Some(g) = g {
+                        if p.state_bytes == 1 && pack4.is_none() {
+                            input.upload(&g.start.iter().map(|&v| v as u8).collect::<Vec<_>>())?;
+                        } else {
+                            input.upload(&g.start)?;
+                        }
                     }
                     let hashes = Buffer::new(8, d)?;
                     hashes.upload(&[h])?;
