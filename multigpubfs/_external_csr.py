@@ -27,7 +27,7 @@ _CLI_STARTUP_PHASES = {"cli-main-enter", "cli-eager-reexec", "cli-policy-ready"}
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 
 
-def external_csr_command(dataset, root, max_seconds, world, executable):
+def external_csr_command(dataset, root, max_seconds, world, executable, *, archive_output=None):
     dataset._root_owner(root)
     if not 2 <= world == len(dataset.shards):
         raise ValueError(f"CSR_CLUSTER_SHARD_COUNT: expected one shard per rank, allocated {world}")
@@ -36,6 +36,7 @@ def external_csr_command(dataset, root, max_seconds, world, executable):
     return {
         "mode": "csr", "root": root, "max_seconds": max_seconds, "vertex_count": dataset.vertex_count,
         "dataset_identity": dataset.identity, "executable": None if executable is None else str(executable),
+        "archive_output": None if archive_output is None else str(archive_output),
         "shards": [
             {"path": str(shard.path), "source_begin": shard.source_begin, "source_end": shard.source_end,
              "edge_count": shard.edge_count, "sha256": shard.sha256}
@@ -44,8 +45,43 @@ def external_csr_command(dataset, root, max_seconds, world, executable):
     }
 
 
+def _check_archive_mount(store, prefix, output, world, deadline):
+    """Prove that every rank can write results visible on the caller's mount."""
+    rank = store.rank
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=False)
+        with tempfile.TemporaryDirectory(prefix=".csr-mount-", dir=output) as directory:
+            witness = Path(directory)
+            token = secrets.token_hex(16)
+            (witness / "rank-0").write_text(token, encoding="ascii")
+            store.put(prefix + "archive-witness", [witness.name, token], deadline=deadline)
+            for peer in range(1, world):
+                store.get(prefix + f"archive-ready/{peer}", deadline=deadline)
+                if not _archive_witness_matches(witness / f"rank-{peer}", token):
+                    raise RuntimeError(f"CSR_CLUSTER_ARCHIVE_NOT_SHARED rank={peer} output={output}")
+    else:
+        directory, token = store.get(prefix + "archive-witness", deadline=deadline)
+        witness = output / directory
+        if not _archive_witness_matches(witness / "rank-0", token):
+            raise RuntimeError(f"CSR_CLUSTER_ARCHIVE_NOT_SHARED rank={rank} output={output}")
+        try:
+            with (witness / f"rank-{rank}").open("x", encoding="ascii") as stream:
+                stream.write(token)
+        except OSError as error:
+            raise RuntimeError(f"CSR_CLUSTER_ARCHIVE_NOT_WRITABLE rank={rank} output={output}") from error
+        store.put(prefix + f"archive-ready/{rank}", True, deadline=deadline)
+
+
+def _archive_witness_matches(path, token):
+    try:
+        with path.open("r", encoding="ascii", errors="replace") as stream:
+            return stream.read(len(token) + 1) == token
+    except OSError:
+        return False
+
+
 def run_external_csr_job(cluster, job, output):
-    """Agree the launch, run the local shard and reduce counts on rank zero."""
+    """Agree the launch, run the local shard and collect the result on rank zero."""
     from .distributed_launch import _native_artifact_hashes
 
     rank, world = cluster.placement.rank, cluster.placement.world
@@ -61,6 +97,12 @@ def run_external_csr_job(cluster, job, output):
     shard._check_local_header(dataset.vertex_count)
 
     setup_deadline = time.perf_counter() + _CSR_SETUP_SECONDS
+    archive = job.get("archive_output")
+    if archive is not None:
+        output = Path(archive)
+        if not output.is_absolute():
+            raise ValueError("CSR_CLUSTER_ARCHIVE_REQUIRES_ABSOLUTE_OUTPUT")
+        _check_archive_mount(store, prefix, output, world, setup_deadline)
     cluster.close_path()
     cluster._release_traversal_memory()
     device = cluster._local_device()
@@ -97,9 +139,11 @@ def run_external_csr_job(cluster, job, output):
         inventories = [peer["inventory"] for peer in peers]
         manifest = dataset._native_manifest(
             root=job["root"], devices=[row["device"] for row in inventories], batch=_CSR_BATCH,
-            max_seconds=wire(job["max_seconds"]), packet_job_token=secrets.token_hex(16), archive_layers=False,
+            max_seconds=wire(job["max_seconds"]), packet_job_token=secrets.token_hex(16),
+            archive_layers=archive is not None,
         )
-        output.mkdir(parents=True, exist_ok=False)
+        if archive is None:
+            output.mkdir(parents=True, exist_ok=False)
         store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories}, deadline=setup_deadline)
     agreed = store.get(prefix + "agreed", deadline=setup_deadline)
     if agreed["inventory"][rank] != inventory:
@@ -107,7 +151,7 @@ def run_external_csr_job(cluster, job, output):
 
     # Each native process receives identical manifest data at a private local path.
     manifest = agreed["manifest"]
-    rank_output = output / "rank-0" if rank == 0 else output
+    rank_output = output / f"rank-{rank}" if rank == 0 or archive is not None else output
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="csr-launch-", dir=cluster.scratch) as directory:
         configuration = Path(directory) / "launch.json"
@@ -119,8 +163,8 @@ def run_external_csr_job(cluster, job, output):
 
     receipt_deadline = time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
     if rank:
-        receipt = read_json(report)
-        if not isinstance(receipt, dict):
+        receipt = True if archive is not None else read_json(report)
+        if archive is None and not isinstance(receipt, dict):
             raise RuntimeError(f"CSR_CLUSTER_RANK_REPORT_INVALID rank={rank}")
         store.put(prefix + f"receipt/{rank}", receipt, deadline=receipt_deadline)
         return None
@@ -128,10 +172,13 @@ def run_external_csr_job(cluster, job, output):
     for peer in range(1, world):
         receipt = store.get(prefix + f"receipt/{peer}", deadline=receipt_deadline)
         received = output / f"rank-{peer}" / "report.json"
-        received.parent.mkdir()
-        received.write_text(json.dumps(receipt), encoding="utf-8")
+        if archive is None:
+            received.parent.mkdir()
+            received.write_text(json.dumps(receipt), encoding="utf-8")
+        elif receipt is not True:
+            raise RuntimeError(f"CSR_CLUSTER_RANK_REPORT_INVALID rank={peer}")
         reports.append(received)
-    result = collect_csr_result(dataset, job["root"], output, reports, archive_layers=False,
+    result = collect_csr_result(dataset, job["root"], output, reports, archive_layers=archive is not None,
                                 devices=manifest["devices"])
     result.report.update(launch_wall_seconds=time.perf_counter() - started,
                          rank_inventory=agreed["inventory"], native_artifacts=artifacts)

@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 from threading import Event, Thread, current_thread
+from time import perf_counter
 
 import pytest
 
@@ -18,6 +19,38 @@ def _port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_csr_cluster_archive_proves_worker_writes_are_visible(tmp_path, shared):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from multigpubfs._external_csr import _check_archive_mount
+
+    port = _port()
+    coordinator, worker = [ControlStore("127.0.0.1", port, rank, "csr-archive-mount", 5)
+                           for rank in range(2)]
+    output = tmp_path / "archive"
+    worker_output = output if shared else tmp_path / "separate-filesystem" / "archive"
+    deadline = perf_counter() + 5
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        verification = executor.submit(_check_archive_mount, coordinator, "csr/", output, 2, deadline)
+        try:
+            if shared:
+                _check_archive_mount(worker, "csr/", worker_output, 2, deadline)
+                verification.result()
+            else:
+                with pytest.raises(RuntimeError, match="CSR_CLUSTER_ARCHIVE_NOT_SHARED rank=1"):
+                    _check_archive_mount(worker, "csr/", worker_output, 2, deadline)
+                assert not worker_output.exists()
+                # An ordinary acknowledgement cannot replace the file written by the worker.
+                worker.put("csr/archive-ready/1", True, deadline=deadline)
+                with pytest.raises(RuntimeError, match="CSR_CLUSTER_ARCHIVE_NOT_SHARED rank=1"):
+                    verification.result()
+            assert list(output.iterdir()) == []
+        finally:
+            worker.close()
+            coordinator.close()
 
 
 def test_torchrun_and_slurm_rank_mapping(monkeypatch):

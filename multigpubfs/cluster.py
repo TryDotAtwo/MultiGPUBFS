@@ -1408,10 +1408,12 @@ class Cluster:
         from ._external_csr import external_csr_command
 
         self._validate_session(session)
-        if save_all_states:
-            raise ValueError("CSR_CLUSTER_ARCHIVE_UNSUPPORTED: save_all_states requires a local session")
-        job = external_csr_command(dataset, root, max_seconds, self.placement.world, session._executable)
-        return self._dispatch(job, session._output(output))
+        if save_all_states and output is None:
+            raise ValueError("CSR_CLUSTER_ARCHIVE_REQUIRES_SHARED_OUTPUT: pass output on a shared mount")
+        destination = session._output(output)
+        job = external_csr_command(dataset, root, max_seconds, self.placement.world, session._executable,
+                                   archive_output=destination if save_all_states else None)
+        return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
                  orbit_request=None):
