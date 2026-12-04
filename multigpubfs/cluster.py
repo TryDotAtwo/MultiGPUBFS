@@ -304,6 +304,7 @@ class Cluster:
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
                                        BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
+                                       BITMAP_WEIGHTED_GENERATION_ABI,
                                        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MAX_DEGREE,
                                        BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
                                        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
@@ -317,7 +318,8 @@ class Cluster:
                                        WEIGHTED_ROTATION_MULTISET_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
-                                       resolve_traversal_memory, weighted_rotation_max_degree)
+                                       resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
+                                       weighted_rotation_max_degree)
         from .native_distribution import native_runtime
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -355,7 +357,8 @@ class Cluster:
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
         interval_generation_v2 = env.get(MIXED_INTERVAL_GENERATION_ENV) == "2"
-        if interval_generation_v2:
+        weighted_generation = weighted_generation_requested(env)
+        if interval_generation_v2 or weighted_generation:
             generation_keys = ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_GENERATION_LINK_NS",
                                "MGBFS_SEGMENT_GENERATION_OVERLAP")
             policy_env.update((key, env[key]) for key in generation_keys if key in env)
@@ -563,6 +566,11 @@ class Cluster:
         if not preflight["env_agrees"]:
             raise RuntimeError("CLUSTER_MEMORY_POLICY_ENV_MISMATCH")
         capabilities = dict.fromkeys(preflight["features"], True)
+        if weighted_generation:
+            if world != 2 or save_all_states or weighted_interval_action(env) != "mixed":
+                raise ValueError("BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH")
+            if capabilities.get(BITMAP_WEIGHTED_GENERATION_ABI) is not True:
+                raise RuntimeError("BITMAP_WEIGHTED_GENERATION_NATIVE_ABI_MISSING")
         if interval_generation_v2:
             if not 3 <= world <= 128:
                 raise ValueError("BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY")
@@ -608,7 +616,8 @@ class Cluster:
                     return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_CGROUP_NATIVE_UNAVAILABLE"}
                 env = dict(env)
                 env.setdefault(HISTORY_TMPFS_CGROUP_ENV, tmpfs_budget.tmpfs_cgroup_identity)
-        autotune = not interval_generation_v2 and (job["tune"] == "full" or (network and job["tune"] == "auto"))
+        autotune = (not interval_generation_v2 and not weighted_generation
+                    and (job["tune"] == "full" or (network and job["tune"] == "auto")))
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
         if preset == "maxmemory" and not network and explicit_orbit is None:

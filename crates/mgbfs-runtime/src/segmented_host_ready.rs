@@ -77,16 +77,20 @@ impl HostAgreement {
         local: &Result<T>,
         descriptor: Option<&Value>,
     ) -> Result<()> {
-        self.agree_with_device_check(phase, local, descriptor, false)
+        self.agree_with_device_check(phase, local, descriptor, None)
     }
 
-    pub(crate) fn agree_same_node_devices(&self, local: &Result<(String, String)>) -> Result<()> {
+    pub(crate) fn agree_same_node_devices(
+        &self,
+        local: &Result<(String, String)>,
+        geometry_error: &'static str,
+    ) -> Result<()> {
         let identity = local.as_ref().ok().map(|(boot, pci)| json!([boot, pci]));
         self.agree_with_device_check(
             "mixed-interval-generation-node",
             local,
             identity.as_ref(),
-            true,
+            Some(geometry_error),
         )
     }
 
@@ -95,10 +99,10 @@ impl HostAgreement {
         phase: &str,
         local: &Result<T>,
         descriptor: Option<&Value>,
-        check_devices: bool,
+        geometry_error: Option<&'static str>,
     ) -> Result<()> {
         let phase = format!("{}{phase}", self.prefix);
-        let result = self.agree_inner(&phase, local, descriptor, check_devices);
+        let result = self.agree_inner(&phase, local, descriptor, geometry_error);
         if let Err(error) = &result {
             crate::native_fault::fatal_host("host-agreement", error);
         }
@@ -109,7 +113,7 @@ impl HostAgreement {
         phase: &str,
         local: &Result<T>,
         descriptor: Option<&Value>,
-        check_devices: bool,
+        geometry_error: Option<&'static str>,
     ) -> Result<()> {
         if phase.is_empty()
             || !phase
@@ -171,7 +175,7 @@ impl HostAgreement {
                 ));
             }
         }
-        if check_devices {
+        if let Some(geometry_error) = geometry_error {
             let devices: Option<Vec<_>> = records
                 .iter()
                 .map(|record| {
@@ -183,9 +187,7 @@ impl HostAgreement {
                 })
                 .collect();
             if !devices.is_some_and(crate::segmented_strategy::same_node_distinct_devices) {
-                return Err(
-                    "BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS".into(),
-                );
+                return Err(geometry_error.into());
             }
             return Ok(());
         }

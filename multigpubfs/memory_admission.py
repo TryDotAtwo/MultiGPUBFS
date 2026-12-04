@@ -46,6 +46,7 @@ BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
+BITMAP_WEIGHTED_GENERATION_ABI = "bitmap_dense_weighted_generation_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
@@ -606,6 +607,21 @@ def weighted_interval_action(env):
     if env.get("MGBFS_DENSE_ADJACENT_RANK") == "1":
         return "adjacent"
     return "mixed"
+
+
+def weighted_generation_requested(env):
+    if env.get(WEIGHTED_INTERVAL_ENV) != "1":
+        return False
+    value = env.get("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "0")
+    if value == "auto":
+        return True
+    digits = value.removeprefix("+")
+    if not digits.isascii() or not digits.isdecimal():
+        raise ValueError("BITMAP_WEIGHTED_GENERATION_TRANSFER_ROWS")
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > 10 or int(digits) >= 1 << 32:
+        raise ValueError("BITMAP_WEIGHTED_GENERATION_TRANSFER_ROWS")
+    return digits != "0"
 
 
 def weighted_rotation_max_degree(capabilities, *, multiset=False):

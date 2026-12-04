@@ -6,6 +6,7 @@ use super::{
     Pack4PacketOwnerFn, Pack4RouteArgs, PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer,
     SegmentStrategy, SegmentedDistributedBfs, Stream,
 };
+use crate::permutation_bitmap::{BitmapOwnerIntervals, BitmapPartition};
 use crate::segmented_packet_transport::{
     decode_runs, encode_runs, packet_wire_kernel, Frame as PacketFrame, Packet, PacketBytes,
     PacketClient, PacketEndpoint, PacketJobToken, PacketWireFn, ShardRun, PACKET_CANCELLED,
@@ -135,13 +136,19 @@ fn borrowed_dense_rank_owner(
     world: u32,
     owner_map: &[u32],
     source: usize,
+    intervals: Option<&BitmapOwnerIntervals>,
 ) -> Result<(u32, u64)> {
     let logical = owner_map
         .iter()
         .position(|&physical| physical as usize == source)
         .ok_or("SEGMENT_PACKET_BORROWED_PARENT_OWNER")? as u32;
-    let partition = crate::permutation_bitmap::BitmapPartition::new(domain, world)?;
-    Ok((logical, partition.owner_len(logical)?))
+    let rows = if let Some(intervals) = intervals {
+        let range = intervals.range(logical)?;
+        range.end - range.start
+    } else {
+        BitmapPartition::new(domain, world)?.owner_len(logical)?
+    };
+    Ok((logical, rows))
 }
 
 #[derive(Default)]
@@ -603,20 +610,40 @@ fn generation_transfer_plan(
 fn borrowed_dense_rank_uses_the_donor_logical_owner_and_capacity() {
     let logical_to_physical = [1, 0];
     assert_eq!(
-        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 0).unwrap(),
+        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 0, None).unwrap(),
         (1, 4)
     );
     assert_eq!(
-        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 1).unwrap(),
+        borrowed_dense_rank_owner(9, 2, &logical_to_physical, 1, None).unwrap(),
         (0, 5)
     );
-    assert!(borrowed_dense_rank_owner(9, 2, &logical_to_physical, 2).is_err());
+    assert!(borrowed_dense_rank_owner(9, 2, &logical_to_physical, 2, None).is_err());
     let logical_to_physical = [2, 0, 3, 1];
     for (donor, expected) in [(1, 2), (3, 2), (0, 3), (2, 2)].into_iter().enumerate() {
         assert_eq!(
-            borrowed_dense_rank_owner(9, 4, &logical_to_physical, donor).unwrap(),
+            borrowed_dense_rank_owner(9, 4, &logical_to_physical, donor, None).unwrap(),
             expected
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_dense_rank_uses_pinned_weighted_donor_range() {
+    // Choose asymmetric ranges and cross the 32-bit local ID boundary.
+    let split = (1 << 32) + 19;
+    let domain = split + 5;
+    let intervals = BitmapOwnerIntervals::from_ends(domain, vec![split, domain]).unwrap();
+    for (source, rows) in [(0, split), (1, 5)] {
+        let (owner, owner_rows) =
+            borrowed_dense_rank_owner(domain, 2, &[0, 1], source, Some(&intervals)).unwrap();
+        assert_eq!(owner, source as u32);
+        assert_eq!(owner_rows, rows);
+        assert_eq!(
+            intervals.reconstruct(owner, owner_rows - 1).unwrap(),
+            intervals.ends()[source] - 1
+        );
+        assert!(intervals.reconstruct(owner, owner_rows).is_err());
     }
 }
 
@@ -3724,6 +3751,10 @@ impl SegmentedDistributedBfs {
                         self.plan.world,
                         &self.host_owner_map,
                         source,
+                        bitmap
+                            .weighted_owners
+                            .as_ref()
+                            .map(|owners| &owners.intervals),
                     )?)
                 } else {
                     None

@@ -2914,10 +2914,14 @@ impl SegmentedDistributedBfs {
             let weighted_action = weighted_requested
                 .then(crate::segmented_strategy::bitmap_dense_weighted_action)
                 .transpose()?;
+            let weighted_generation = weighted_requested && generation_transfer_rows != 0;
             if csr.is_none() && weighted_requested != weighted_dense_owner_ends.is_some() {
                 return Err("BITMAP_WEIGHTED_INTERVAL_OWNER_ENDS_REQUIRED".into());
             }
             if let Some(action) = weighted_action {
+                if weighted_generation && (p.world != 2 || action != WeightedDenseAction::Mixed) {
+                    return Err("BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH".into());
+                }
                 let abi_ready = match action {
                     WeightedDenseAction::Mixed => {
                         crate::segmented_strategy::bitmap_dense_weighted_interval_abi_ready()
@@ -2956,7 +2960,6 @@ impl SegmentedDistributedBfs {
                     || owner_weights.is_some()
                     || dense::adaptive_owner_swap()
                     || !dense::owner_swap_depths().is_empty()
-                    || packet::generation_transfer_cap() != 0
                     || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() != Ok("1")
                     || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
                     || !matches!(
@@ -3425,13 +3428,18 @@ impl SegmentedDistributedBfs {
                         None
                     }
                 });
-            if interval_generation_v2
+            if (interval_generation_v2 || weighted_generation)
                 && !matches!(
                     generation_parent_format,
                     Some(packet::GenerationParentFormat::DenseLocalRanks)
                 )
             {
-                return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_RANK_PACKETS".into());
+                return Err(if weighted_generation {
+                    "BITMAP_WEIGHTED_GENERATION_REQUIRES_RANK_PACKETS"
+                } else {
+                    "BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_RANK_PACKETS"
+                }
+                .into());
             }
             let generation_parent_overlap =
                 match action_option("MGBFS_SEGMENT_GENERATION_OVERLAP").as_deref() {
@@ -3576,8 +3584,15 @@ impl SegmentedDistributedBfs {
             matrix_bitmap,
             rotation,
         ) = config?;
-        if interval_generation_v2 {
-            ready.agree_same_node_devices(&generation_device_identity(device))?;
+        let generation_topology_error = if interval_generation_v2 {
+            Some("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS")
+        } else if weighted_owners.is_some() && generation_parent_format.is_some() {
+            Some("BITMAP_WEIGHTED_GENERATION_REQUIRES_ONE_NODE_DISTINCT_GPUS")
+        } else {
+            None
+        };
+        if let Some(geometry_error) = generation_topology_error {
+            ready.agree_same_node_devices(&generation_device_identity(device), geometry_error)?;
         }
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
@@ -5703,6 +5718,13 @@ impl SegmentedDistributedBfs {
         let mut out = serde_json::json!({"segment_strategy":self.strategy.name(),"resident_codec":if self.pack4.is_some(){"pack4-v1"}else{"unpacked-soa"},"rows_per_bank":self.layout.rows_per_bank,"segment_rows_per_bank_by_shard":segment_rows,"live_rows_by_bank":self.bank_totals,"peak_live_rows":self.peak_live_rows,"device_free_bytes":if valid{Some(free)}else{None},"device_total_bytes":if valid{Some(total)}else{None},"reserve_bytes":self.reserve_bytes,"resource_detail":self.last_resource,"configured_segment_rows":self.configured_rows,"banks":self.layout.banks,"compact_positions":self.compact_positions,"position_item_bytes_by_shard":self.segments.iter().map(|bucket|bucket.iter().map(|s|s.desc.position_item_bytes).collect::<Vec<_>>()).collect::<Vec<_>>(),"slots_per_segment":self.layout.slots,"bytes_per_segment":self.layout.device_bytes,"segment_count":self.segments.iter().map(Vec::len).sum::<usize>(),"storage_budget_bytes":self.storage_budget,"storage_allocated_bytes":self.storage_budget-self.remaining_bytes,"descriptor_cache_bytes":self.descriptor_cache.iter().filter_map(|c|c.as_ref()).map(|c|c.data.bytes as u64).sum::<u64>(), "capacity_limit_per_rank":self.capacity_limit,"capacity_limit_is_hard":true,"capacity_limit_scope":if self.layout.banks>1{"one next layer per rank"}else{"all visited states per rank"},"owner_lanes":self.lanes.len(), "batch_owner_tile":if self.strategy==SegmentStrategy::Batch{Some(self.batch_tile)}else{None},"batch_route_scratch_bytes":self.route_scratch.as_ref().map_or(0,|x|x.bytes),"batch_owner_scratch_bytes_by_lane":self.lanes.iter().map(|x|x.scratch.as_ref().map_or(0,|s|s.bytes)).collect::<Vec<_>>(),"owner_pinned_metadata":self.lanes.iter().filter(|v|v.host.is_some()).count(),"prefetched_chunks":self.prefetched_chunks,"queue_batch_ceiling":self.queue_batch_ceiling,"exact_exchange":self.exact_exchange,"transport_trace":self.transport_trace,"remote_records_sent":self.remote_records_sent,"remote_padded_records":self.remote_padded_records,"bitmap_bytes":self.bitmap.as_ref().map_or(0,|b|b.bits.bytes),"bitmap_domain":self.bitmap.as_ref().map(|b|b.domain.total),"bitmap_logical_owner":self.bitmap.as_ref().map(|b|b.owner),"bitmap_owner_rows":self.bitmap.as_ref().map(|b|b.owner_len),"bitmap_owner_page":self.bitmap.as_ref().map(|b|b.owner_page),"extra_send_bytes":(self.send[1].records.bytes+self.send[1].counts.bytes+self.send[1].states.bytes) as u64,"legacy_plan_capacity_is_not_the_segment_limit":true});
         if let Some(staging) = &self.generation_staging {
             staging.report(&self.plan, &mut out);
+            if self
+                .bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.weighted_owners.is_some())
+            {
+                out["bitmap_weighted_generation_version"] = 1.into();
+            }
         }
         if self.interval_generation_v2 {
             out["bitmap_mixed_interval_generation_version"] = 2.into();

@@ -9,6 +9,7 @@ from .memory_admission import (
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
+ BITMAP_WEIGHTED_GENERATION_ABI,
  BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI,
  COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
  DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
@@ -17,7 +18,7 @@ from .memory_admission import (
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
  bitmap_owner_interval_kind, bitmap_owner_interval_suffix, bitmap_pack4_bits, bounded_hash_available,
  mixed_interval_generation_version,
- require_bitmap_owner_interval_capability, weighted_interval_action, weighted_rotation_admitted,
+ require_bitmap_owner_interval_capability, weighted_generation_requested, weighted_interval_action, weighted_rotation_admitted,
  weighted_rotation_max_degree,
 )
 from .native_distribution import native_runtime
@@ -74,7 +75,8 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if save_all_states:config['save_all_states']=True
  return config
 
-def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action, admitted_rotation=None):
+def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action, admitted_rotation=None,
+                                         require_generation=False):
  from .execution_selection import _weighted_interval_geometry
  ranks=report.get('segment_memory_by_rank')
  domain=ranks[0].get('bitmap_domain') if isinstance(ranks,list) and ranks and isinstance(ranks[0],dict) else None
@@ -84,6 +86,12 @@ def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action, admit
      or admitted_ends is not None and geometry['ends']!=admitted_ends
      or admitted_rotation is not None and geometry.get('rotation')!=admitted_rotation):
   raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
+ if require_generation and (len(ranks)!=2 or any(
+     type(rank.get('bitmap_weighted_generation_version')) is not int
+     or rank['bitmap_weighted_generation_version']!=1
+     or rank.get('generation_parent_format')!='dense-local-rank-u64' for rank in ranks
+ )):
+  raise RuntimeError('BITMAP_WEIGHTED_GENERATION_RECEIPT_MISMATCH')
 
 def _with_packet_job_token(config,env):
  plan=config['plan']
@@ -630,6 +638,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  mixed_interval=native_env.get(MIXED_INTERVAL_ENV)=='1'
  weighted_interval=native_env.get(WEIGHTED_INTERVAL_ENV)=='1'
  weighted_action=weighted_interval_action(native_env) if weighted_interval else None
+ weighted_generation=weighted_generation_requested(native_env)
+ if weighted_generation:
+  if weighted_action!='mixed' or mixed_interval or memory_backend!='permutation_bitmap' or save_all_states or _path_targets is not None:
+   raise ValueError('BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH')
+  explicit_world=int(os.environ['WORLD_SIZE']) if external else len(devices) if devices is not None else None
+  if explicit_world is not None and explicit_world!=2:
+   raise ValueError('BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH')
+  autotune=False
  rotation_multiset_option=native_env.get(WEIGHTED_ROTATION_MULTISET_ENV,'0')
  if rotation_multiset_option not in ('0','1'):
   raise ValueError('BITMAP_WEIGHTED_ROTATION_MULTISET_OPTION_INVALID')
@@ -780,6 +796,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    }[weighted_action]
    if capabilities.get(weighted_abi) is not True:
     raise RuntimeError('BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING')
+   if weighted_generation and capabilities.get(BITMAP_WEIGHTED_GENERATION_ABI) is not True:
+    raise RuntimeError('BITMAP_WEIGHTED_GENERATION_NATIVE_ABI_MISSING')
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
@@ -841,6 +859,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  owner_world=int(os.environ['WORLD_SIZE']) if external else len(selected or devices or ())
  if interval_generation_v2 and not 3<=owner_world<=128:
   raise ValueError('BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY')
+ if weighted_generation and owner_world!=2:
+  raise ValueError('BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH')
  owner_auto=(owner_auto_requested and not interval_generation_v2 and output_contract.allows_layer_count_pilots
              and _profile_layers is None and _path_targets is None
              and _registry_recipe is None and _external_admission is None
@@ -945,7 +965,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                                  direct_adjacent=native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1')
   elif weighted_interval:
    _check_weighted_bitmap_owner_receipt(report,weighted_ends,action=weighted_action,
-                                       admitted_rotation=weighted_rotation)
+                                       admitted_rotation=weighted_rotation,require_generation=weighted_generation)
   elif mixed_interval:
    if not isinstance(ranks,list) or len(ranks)<2 or any(
     not isinstance(rank,dict) or rank.get('bitmap_owner_page')!=0

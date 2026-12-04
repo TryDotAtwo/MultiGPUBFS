@@ -47,6 +47,15 @@ def test_weighted_interval_requires_same_action_and_physical_ranges_on_each_rank
     assert _weighted_interval_geometry(report, ends[-1]) == observed
     _check_weighted_bitmap_owner_receipt(report, ends, action=action,
                                         admitted_rotation=descriptor if rotation else None)
+    if action == "mixed":
+        with pytest.raises(RuntimeError, match="BITMAP_WEIGHTED_GENERATION_RECEIPT_MISMATCH"):
+            _check_weighted_bitmap_owner_receipt(report, ends, action=action, require_generation=True)
+        for rank in ranks:
+            rank.update(bitmap_weighted_generation_version=1, generation_parent_format="dense-local-rank-u64")
+        _check_weighted_bitmap_owner_receipt(report, ends, action=action, require_generation=True)
+        ranks[1]["generation_parent_format"] = "state-soa"
+        with pytest.raises(RuntimeError, match="BITMAP_WEIGHTED_GENERATION_RECEIPT_MISMATCH"):
+            _check_weighted_bitmap_owner_receipt(report, ends, action=action, require_generation=True)
     other_action = "adjacent" if action == "ordinal" else "ordinal"
     with pytest.raises(RuntimeError, match="BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH"):
         _check_weighted_bitmap_owner_receipt(report, ends, action=other_action)
