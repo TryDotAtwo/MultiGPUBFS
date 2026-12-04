@@ -26,6 +26,7 @@ _RANK_REPORT = "report.json"
 _ARCHIVE_FILE = "frontiers.u64le"
 _ARCHIVE_FORMAT = "csr-frontier-u64le-v1"
 _CHUNK_BYTES = 1 << 20
+_CSR_BATCH = 4096
 
 
 def _uint(value, maximum=_U64_MAX):
@@ -261,6 +262,12 @@ class CsrDataset:
 
     def native_manifest(self, root, devices, batch, max_seconds, packet_job_token, archive_layers):
         """Prepare the common native manifest after a cheap local file check."""
+        manifest = self._native_manifest(root, devices, batch, max_seconds, packet_job_token, archive_layers)
+        for shard in self.shards:
+            shard._check_local_header(self.vertex_count)
+        return manifest
+
+    def _native_manifest(self, root, devices, batch, max_seconds, packet_job_token, archive_layers):
         self._root_owner(root)
         devices = tuple(devices)
         if (len(devices) != len(self.shards) or len(devices) < 2
@@ -277,8 +284,6 @@ class CsrDataset:
         if type(archive_layers) is not bool:
             raise ValueError("CSR_MANIFEST_ARCHIVE_LAYERS")
 
-        for shard in self.shards:
-            shard._check_local_header(self.vertex_count)
         return {
             "schema": 1,
             "vertex_count": self.vertex_count,
@@ -302,6 +307,11 @@ class CsrTraversalResult:
 
     output: Path
     report: dict
+
+    def _write_report(self):
+        temporary = self.output / ".report.json.tmp"
+        temporary.write_text(json.dumps(self.report, indent=2), encoding="utf-8")
+        temporary.replace(self.output / _RANK_REPORT)
 
     @property
     def status(self):

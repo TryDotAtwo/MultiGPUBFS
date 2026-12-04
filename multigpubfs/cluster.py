@@ -260,6 +260,10 @@ class Cluster:
         return f"{socket.gethostbyname(self.placement.host)}:{self.placement.packet_port}"
 
     def _run(self, job, output):
+        if job["mode"] == "csr":
+            from ._external_csr import run_external_csr_job
+
+            return run_external_csr_job(self, job, output)
         from .graph_definition import GraphDefinition
         graph = GraphDefinition.from_dict(job["graph"])
         if job["mode"] == "solve":
@@ -1400,6 +1404,15 @@ class Cluster:
         if session._gpus not in (None, self.placement.world):
             raise ValueError(f"CLUSTER_GPU_COUNT_MISMATCH: allocated {self.placement.world}")
 
+    def traverse_csr(self, session, dataset, root, output, max_seconds, save_all_states):
+        from ._external_csr import external_csr_command
+
+        self._validate_session(session)
+        if save_all_states:
+            raise ValueError("CSR_CLUSTER_ARCHIVE_UNSUPPORTED: save_all_states requires a local session")
+        job = external_csr_command(dataset, root, max_seconds, self.placement.world, session._executable)
+        return self._dispatch(job, session._output(output))
+
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
                  orbit_request=None):
         self._validate_session(session)
@@ -1590,7 +1603,7 @@ class Cluster:
 
                 self._acknowledge(key, deadline=perf_counter() + WINDOW_DRAIN_SECONDS)
             else:
-                self._acknowledge(key)
+                self._acknowledge(key, deadline=self._csr_retirement_deadline(job))
             return result
         except BaseException as error:
             self._fail(error)
@@ -1604,6 +1617,14 @@ class Cluster:
                 self.store.get(key + f"done/{rank}", **wait)
             self.store.release_prefix(key)
         self.sequence += 1
+
+    @staticmethod
+    def _csr_retirement_deadline(job):
+        if job["mode"] == "csr":
+            from ._external_csr import CSR_CONTROL_DRAIN_SECONDS
+
+            return time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
+        return None
 
     def serve(self):
         while True:
@@ -1624,7 +1645,7 @@ class Cluster:
             else:
                 with tempfile.TemporaryDirectory(prefix="job-", dir=self.scratch) as temporary:
                     self._run(job, Path(temporary) / "result")
-            self._acknowledge(key)
+            self._acknowledge(key, deadline=self._csr_retirement_deadline(job))
 
     def stop(self):
         self._check_generation()

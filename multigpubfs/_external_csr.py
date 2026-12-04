@@ -1,23 +1,145 @@
-"""Supervise one preflighted explicit CSR rank in a cluster job."""
+"""Dispatch explicit CSR against rank-local shards in an existing cluster."""
 
+import json
 from math import isfinite
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import tempfile
 import time
 
-from .launch import _job_phase, _rank_environment, _rank_stage_expired, _stop_rank_jobs
+from .csr import CsrDataset, CsrShard, _CSR_BATCH, _uint, collect_csr_result
+from .launch import (
+    _PACKET_ADDR, _PACKET_RING, _PACKET_RX, _job_phase, _native_key_info, _rank_environment,
+    _rank_stage_expired, _stop_rank_jobs,
+)
 from .metadata_io import read_json
+from .native_distribution import native_runtime
 from .segmented_network import AgreementRelay
-from .work_limits import normalize
+from .work_limits import normalize, wire
 
 
+CSR_CONTROL_DRAIN_SECONDS = 60
+_CSR_SETUP_SECONDS = 600
+_CSR_EXTERNAL_FEATURES = ("segmented_explicit_csr_v1", "segmented_network_agreement_v1")
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 
 
+def external_csr_command(dataset, root, max_seconds, world, executable):
+    dataset._root_owner(root)
+    if not 2 <= world == len(dataset.shards):
+        raise ValueError(f"CSR_CLUSTER_SHARD_COUNT: expected one shard per rank, allocated {world}")
+    if not _uint(wire(max_seconds)):
+        raise ValueError("INVALID_MAX_SECONDS")
+    return {
+        "mode": "csr", "root": root, "max_seconds": max_seconds, "vertex_count": dataset.vertex_count,
+        "dataset_identity": dataset.identity, "executable": None if executable is None else str(executable),
+        "shards": [
+            {"path": str(shard.path), "source_begin": shard.source_begin, "source_end": shard.source_end,
+             "edge_count": shard.edge_count, "sha256": shard.sha256}
+            for shard in dataset.shards
+        ],
+    }
+
+
+def run_external_csr_job(cluster, job, output):
+    """Agree the launch, run the local shard and reduce counts on rank zero."""
+    from .distributed_launch import _native_artifact_hashes
+
+    rank, world = cluster.placement.rank, cluster.placement.world
+    store, sequence = cluster.store, cluster.sequence
+    prefix = f"job/{sequence}/csr/"
+    descriptors = job["shards"]
+    if len(descriptors) != world or any(not Path(row["path"]).is_absolute() for row in descriptors):
+        raise ValueError("CSR_CLUSTER_REQUIRES_ABSOLUTE_SHARD_PATHS")
+    dataset = CsrDataset(job["vertex_count"], tuple(CsrShard(**row) for row in descriptors))
+    if dataset.identity != job["dataset_identity"]:
+        raise RuntimeError("CSR_CLUSTER_DATASET_IDENTITY_MISMATCH")
+    shard = dataset.shards[rank]
+    shard._check_local_header(dataset.vertex_count)
+
+    setup_deadline = time.perf_counter() + _CSR_SETUP_SECONDS
+    cluster.close_path()
+    cluster._release_traversal_memory()
+    device = cluster._local_device()
+    native, env = native_runtime(job["executable"], devices=(device,))
+    capabilities = _native_key_info(native, env)
+    missing = [key for key in _CSR_EXTERNAL_FEATURES if capabilities.get(key) is not True]
+    if missing:
+        raise RuntimeError(f"CSR_CLUSTER_NATIVE_ABI_UNAVAILABLE rank={rank} missing={','.join(missing)}")
+    artifacts = _native_artifact_hashes(native, env)
+    if not artifacts["native"] or not artifacts["cuda"]:
+        raise RuntimeError(f"CSR_CLUSTER_NATIVE_ARTIFACT_IDENTITY_UNAVAILABLE rank={rank}")
+    if _PACKET_ADDR not in env:
+        env[_PACKET_ADDR] = cluster._packet_address()
+    if not env[_PACKET_ADDR]:
+        raise ValueError(f"CSR_EXTERNAL_PACKET_CONTROL_ADDRESS rank={rank}")
+    env.setdefault(_PACKET_RING, "3")
+    env.setdefault(_PACKET_RX, "3")
+    remaining = setup_deadline - time.perf_counter()
+    if remaining <= 0:
+        raise TimeoutError(f"CSR_CLUSTER_PREFLIGHT_TIMEOUT rank={rank}")
+    inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
+    inventory = cluster.inventory(native, inventory_env, device, timeout=min(60, remaining))
+    free, total = inventory.get("physical_free_bytes"), inventory.get("total_bytes")
+    if inventory.get("device") != device or not _uint(free) or not _uint(total) or free > total or total == 0:
+        raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_INVALID rank={rank}")
+    local = {"inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR]}
+    store.put(prefix + f"preflight/{rank}", local, deadline=setup_deadline)
+    if rank == 0:
+        peers = [store.get(prefix + f"preflight/{peer}", deadline=setup_deadline) for peer in range(world)]
+        if any(peer["artifacts"] != artifacts for peer in peers):
+            raise RuntimeError("CSR_CLUSTER_NATIVE_ARTIFACT_MISMATCH")
+        if any(peer["packet_address"] != env[_PACKET_ADDR] for peer in peers):
+            raise RuntimeError("CSR_CLUSTER_PACKET_ADDRESS_MISMATCH")
+        inventories = [peer["inventory"] for peer in peers]
+        manifest = dataset._native_manifest(
+            root=job["root"], devices=[row["device"] for row in inventories], batch=_CSR_BATCH,
+            max_seconds=wire(job["max_seconds"]), packet_job_token=secrets.token_hex(16), archive_layers=False,
+        )
+        output.mkdir(parents=True, exist_ok=False)
+        store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories}, deadline=setup_deadline)
+    agreed = store.get(prefix + "agreed", deadline=setup_deadline)
+    if agreed["inventory"][rank] != inventory:
+        raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_MISMATCH rank={rank}")
+
+    # Each native process receives identical manifest data at a private local path.
+    manifest = agreed["manifest"]
+    rank_output = output / "rank-0" if rank == 0 else output
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="csr-launch-", dir=cluster.scratch) as directory:
+        configuration = Path(directory) / "launch.json"
+        configuration.write_text(json.dumps(manifest), encoding="utf-8")
+        report = launch_external_csr_rank(
+            store=store, sequence=sequence, device=device, executable=native, executable_env=env,
+            manifest=configuration, shard=shard.path, output=rank_output, scratch=directory,
+        )
+
+    receipt_deadline = time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
+    if rank:
+        receipt = read_json(report)
+        if not isinstance(receipt, dict):
+            raise RuntimeError(f"CSR_CLUSTER_RANK_REPORT_INVALID rank={rank}")
+        store.put(prefix + f"receipt/{rank}", receipt, deadline=receipt_deadline)
+        return None
+    reports = [report]
+    for peer in range(1, world):
+        receipt = store.get(prefix + f"receipt/{peer}", deadline=receipt_deadline)
+        received = output / f"rank-{peer}" / "report.json"
+        received.parent.mkdir()
+        received.write_text(json.dumps(receipt), encoding="utf-8")
+        reports.append(received)
+    result = collect_csr_result(dataset, job["root"], output, reports, archive_layers=False,
+                                devices=manifest["devices"])
+    result.report.update(launch_wall_seconds=time.perf_counter() - started,
+                         rank_inventory=agreed["inventory"], native_artifacts=artifacts)
+    result._write_report()
+    return result
+
+
 def launch_external_csr_rank(*, store, sequence, device, executable, executable_env, manifest,
-                             shard, output, scratch, deadline=None, setup_timeout=600):
+                             shard, output, scratch, deadline=None, setup_timeout=_CSR_SETUP_SECONDS):
     """Run one detached `csr-rank` and return its finalized local report path.
 
     Every rank must enter with the same control session, sequence and immutable
@@ -60,7 +182,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
     env = dict(executable_env, MGBFS_EXPERIMENTAL_SEGMENTED24="1",
                MGBFS_SEGMENT_EXTERNAL_LINK="1", MGBFS_SEGMENT_EXACT_EXCHANGE="1",
                MGBFS_DENSE_LOCAL_DIRECT_RANK="0", MGBFS_JOB_SEQUENCE=str(sequence))
-    if not env.get("MGBFS_SEGMENT_PACKET_CONTROL_ADDR"):
+    if not env.get(_PACKET_ADDR):
         raise ValueError("CSR_EXTERNAL_PACKET_CONTROL_ADDRESS")
 
     output = Path(output).absolute()
@@ -104,9 +226,9 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                     delivered = relay.bootstrap(bootstrap, active, delivered, deadline=control_deadline)
                     time.sleep(0.02 if not delivered or active.startswith("segmented-host-") else 0.05)
                 if job.returncode:
-                    raise RuntimeError(
-                        f"CSR_EXTERNAL_NATIVE_RANK_FAILED rank={rank} exit={job.returncode} log={log_path}"
-                    )
+                    from .distributed_launch import _native_rank_failure
+
+                    raise _native_rank_failure("CSR_EXTERNAL_NATIVE_RANK_FAILED", rank, job, log_path)
                 phase = _job_phase(job, output, rank, phase_path)
                 if (not delivered or bootstrap.stat().st_size != 128 or phase is None
                         or "retiring" not in phase["entered"]):
