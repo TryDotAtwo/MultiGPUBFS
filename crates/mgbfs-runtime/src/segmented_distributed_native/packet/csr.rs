@@ -1,13 +1,54 @@
 //! Adapter from a completed Dense frontier readback to compact ranked routing.
 
-use super::{DenseAdjacentRankArgs, DenseWeightedAdjacentRouteFn, RawBuffer};
+use super::{
+    check_packet_stop, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts, DenseAdjacentRankArgs,
+    DenseWeightedAdjacentRouteFn, PacketLayerStats, PacketResult, PacketRuntime,
+    PacketSourceScratch, PinnedStatus, Range, RawBuffer, SegmentedDistributedBfs,
+    PACKET_ROUTE_STATUS_BYTES, PACKET_ROUTE_STATUS_WORDS,
+};
 use crate::permutation_bitmap::BitmapOwnerIntervals;
 use crate::segmented_distributed_native::WEIGHTED_RANK_INTERVAL_LAYOUT;
 use mgbfs_core::{
     csr::{CsrEdge, CsrEdgeCursor, CsrShard, CsrShardSpec},
     Result,
 };
-use std::ffi::c_void;
+use std::{ffi::c_void, mem::size_of, ptr, slice};
+
+const TILE_ROWS: u32 = 4096;
+pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
+    b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
+
+pub(super) struct Producer {
+    shard: CsrShard,
+    parents: PinnedStatus,
+    destinations: PinnedStatus,
+    edges: Vec<CsrEdge>,
+    device_ids: RawBuffer,
+    tile_rows: u32,
+}
+
+impl Producer {
+    pub(super) fn new(
+        shard: CsrShard,
+        queue_capacity: u32,
+        producer_rows: u32,
+        device: i32,
+    ) -> Result<Self> {
+        let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
+        if tile_rows == 0 {
+            return Err("CSR_PACKET_TILE_CAPACITY".into());
+        }
+        let bytes = tile_rows as usize * size_of::<u64>();
+        Ok(Self {
+            shard,
+            parents: PinnedStatus::try_new(bytes)?.ok_or("CSR_PACKET_PINNED_PARENTS")?,
+            destinations: PinnedStatus::try_new(bytes)?.ok_or("CSR_PACKET_PINNED_DESTINATIONS")?,
+            edges: vec![CsrEdge::default(); tile_rows as usize],
+            device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
+            tile_rows,
+        })
+    }
+}
 
 /// Convert owner-local IDs in a completed host readback to exact global
 /// sources. The returned cursor borrows this slab until it is drained.
@@ -71,24 +112,13 @@ pub(super) fn read_destinations<'a, 'b>(
     Ok((&destinations[..count], next))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PreexpandedRankRoute(DenseWeightedAdjacentRouteFn);
 
 impl PreexpandedRankRoute {
-    pub(super) fn load() -> Result<Self> {
-        let symbol = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0"
-                    .as_ptr()
-                    .cast(),
-            )
-        };
-        if symbol.is_null() {
-            return Err("CSR_PACKET_PREEXPANDED_ROUTE_ABI_UNAVAILABLE".into());
-        }
-        Ok(Self(unsafe {
-            std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(symbol)
-        }))
+    /// The caller must resolve PREEXPANDED_ROUTE_SYMBOL and check it is non-null.
+    pub(super) unsafe fn from_symbol(symbol: *mut c_void) -> Self {
+        Self(unsafe { std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(symbol) })
     }
 
     /// Run one nonempty uploaded u64 destination slab through the ranked
@@ -132,6 +162,281 @@ impl PreexpandedRankRoute {
                 )
             }
         )
+    }
+}
+
+impl SegmentedDistributedBfs {
+    pub(super) fn advance_csr_packets(
+        &mut self,
+        transport: &mut PacketRuntime,
+        producer: &mut Producer,
+        work: &[Range],
+        future: u32,
+        stats_on: bool,
+        scratch: &mut PacketSourceScratch,
+        stop: &impl Fn() -> u32,
+    ) -> PacketResult<PacketLayerStats> {
+        let p = self.plan.clone();
+        let rank = self.rank;
+        if p.shards != 1 || p.world < 2 {
+            return Err("CSR_PACKET_PRODUCER_GEOMETRY".into());
+        }
+        let route = transport
+            .config
+            .csr_rank_route
+            .ok_or("CSR_PACKET_PREEXPANDED_ROUTE_ABI_UNAVAILABLE")?;
+        let PacketSourceScratch {
+            pageable_metadata,
+            spans,
+            local_owner,
+            runs,
+        } = scratch;
+        let queues = p.world as usize;
+        let metadata_words = queues + PACKET_ROUTE_STATUS_WORDS;
+        let metadata = if let Some(pinned) = &transport.route_metadata {
+            pinned.ptr
+        } else {
+            pageable_metadata.resize(metadata_words, 0);
+            pageable_metadata.as_mut_ptr()
+        };
+        let overlap_local_owner =
+            std::env::var("MGBFS_SEGMENT_PACKET_OVERLAP_LOCAL").as_deref() != Ok("0");
+        let mut stats = PacketLayerStats::default();
+        if stats_on {
+            stats.sent.resize(queues, 0);
+            stats.received.resize(queues, 0);
+        }
+        let mut sequence = 0;
+        let slot = 0;
+        let Producer {
+            shard,
+            parents,
+            destinations,
+            edges,
+            device_ids,
+            tile_rows: allocated_rows,
+        } = producer;
+        // The arena can negotiate smaller route scratch during GPU admission.
+        let tile_rows = (*allocated_rows).min(self.admitted_batch);
+        if tile_rows == 0 {
+            return Err("CSR_PACKET_TILE_CAPACITY".into());
+        }
+        let ids = device_ids.ptr.cast::<u64>();
+        let destinations = unsafe {
+            slice::from_raw_parts_mut(destinations.ptr.cast::<u64>(), tile_rows as usize)
+        };
+
+        for range in work {
+            let mut source = range.begin;
+            while source < range.end {
+                check_packet_stop(stop)?;
+                let parents_count = (range.end - source).min(u64::from(tile_rows)) as u32;
+                self.extract_csr_parents(slot, *range, source, parents_count, ids, parents)?;
+                self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
+                self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
+                let error = unsafe { *metadata.add(queues) };
+                if error != 0 {
+                    return Err(format!("CSR_PACKET_PARENT_SELECT_{error}").into());
+                }
+                let sources = unsafe {
+                    slice::from_raw_parts_mut(parents.ptr.cast::<u64>(), parents_count as usize)
+                };
+                let mut cursor = {
+                    let owners = self
+                        .bitmap
+                        .as_ref()
+                        .and_then(|bitmap| bitmap.weighted_owners.as_ref())
+                        .ok_or("CSR_PACKET_WEIGHTED_OWNERS")?;
+                    parent_cursor(shard, &owners.intervals, rank, sources)?
+                };
+                // Do not change the source slab or advance its frontier offset
+                // until every row, including a hub split over tiles, is drained.
+                while !cursor.is_finished() {
+                    check_packet_stop(stop)?;
+                    self.service_source_grant(transport, future, &mut stats, stop)?;
+                    let (rows, next) = read_destinations(
+                        shard,
+                        cursor,
+                        edges,
+                        destinations,
+                        p.queue_capacity,
+                        tile_rows,
+                    )?;
+                    if rows.is_empty() {
+                        // Empty rows still move the bounded file cursor.
+                        cursor = next;
+                        continue;
+                    }
+                    let edges_count = rows.len() as u32;
+                    self.start_csr_route(transport, route, slot, ids, rows, tile_rows)?;
+                    self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
+                    self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
+                    if let Some(diagnostics) = &self.packet_pipeline_timing {
+                        diagnostics.collect_route(slot);
+                    }
+                    let published = unsafe { slice::from_raw_parts(metadata, metadata_words) };
+                    let (counts, errors) = published.split_at(queues);
+                    if errors != [0, 0] {
+                        // Even maximal destination skew fits the bounded tile.
+                        // A bad status is a fault, and earlier offers are unreplayable.
+                        return Err(
+                            format!("CSR_PACKET_ROUTE_STATUS_{}_{}", errors[0], errors[1]).into(),
+                        );
+                    }
+                    spans.clear();
+                    let (produced, max_bucket) = read_route_counts(counts, edges_count, spans)?;
+                    if produced != edges_count {
+                        return Err("CSR_PACKET_PRODUCER_COUNT".into());
+                    }
+                    stats.max_bucket = stats.max_bucket.max(max_bucket);
+                    stats.candidates = stats
+                        .candidates
+                        .checked_add(u64::from(produced))
+                        .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                    stats.waves = stats
+                        .waves
+                        .checked_add(1)
+                        .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                    transport.rank_route_candidates = transport
+                        .rank_route_candidates
+                        .checked_add(u64::from(produced))
+                        .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                    if stats_on {
+                        for span in spans.iter() {
+                            stats.sent[span.queue as usize] += u64::from(span.rows);
+                        }
+                    }
+                    local_owner.clear();
+                    let local_start = spans.partition_point(|span| span.queue < rank);
+                    let local_end = spans.partition_point(|span| span.queue <= rank);
+                    self.deliver_packet_route(
+                        transport,
+                        &p,
+                        slot,
+                        local_start..local_end,
+                        spans,
+                        local_owner,
+                        runs,
+                        &mut sequence,
+                        future,
+                        overlap_local_owner,
+                        stats_on,
+                        &mut stats,
+                        stop,
+                    )?;
+                    cursor = next;
+                }
+                stats.parents = stats
+                    .parents
+                    .checked_add(u64::from(parents_count))
+                    .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                stats.peak_parents_per_wave = stats.peak_parents_per_wave.max(parents_count);
+                source += u64::from(parents_count);
+            }
+        }
+        check_packet_stop(stop)?;
+        self.finish_packet_layer(transport, future, stats, None, stop)
+    }
+
+    fn extract_csr_parents(
+        &self,
+        slot: usize,
+        range: Range,
+        begin: u64,
+        rows: u32,
+        ids: *mut u64,
+        host: &PinnedStatus,
+    ) -> Result<()> {
+        let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
+        let dense = bitmap.dense.as_ref().ok_or("CSR_PACKET_DENSE_REQUIRED")?;
+        let send = &self.send[slot];
+        let error = send
+            .counts
+            .at::<u32>(send.counts.bytes - PACKET_ROUTE_STATUS_BYTES);
+        let stream = self.route_stream.ptr;
+        crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+            cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
+        })?;
+        dense.select_locals_into(bitmap, range.bank, begin, rows, ids, error, stream)?;
+        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+            cudaMemcpyAsync(
+                host.ptr.cast(),
+                ids.cast(),
+                rows as usize * size_of::<u64>(),
+                2,
+                stream,
+            )
+        })
+    }
+
+    fn start_csr_route(
+        &self,
+        transport: &PacketRuntime,
+        route: PreexpandedRankRoute,
+        slot: usize,
+        ids: *mut u64,
+        destinations: &[u64],
+        tile_rows: u32,
+    ) -> Result<()> {
+        let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
+        let owners = bitmap
+            .weighted_owners
+            .as_ref()
+            .ok_or("CSR_PACKET_WEIGHTED_OWNERS")?;
+        let scratch = self
+            .route_scratch
+            .as_ref()
+            .ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
+        let stream = self.route_stream.ptr;
+        let output = &self.send[slot];
+        let error = output
+            .counts
+            .at::<u32>(output.counts.bytes - PACKET_ROUTE_STATUS_BYTES);
+        if let Some(ring) = &transport.carousel {
+            ring.source_read[slot].wait_on(&self.route_stream)?;
+        }
+        if let Some(diagnostics) = &self.packet_pipeline_timing {
+            diagnostics.begin_route(slot, stream);
+        }
+        crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+            cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
+        })?;
+        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+            cudaMemcpyAsync(
+                ids.cast(),
+                destinations.as_ptr().cast(),
+                std::mem::size_of_val(destinations),
+                1,
+                stream,
+            )
+        })?;
+        // The matching metadata wait protects the pinned upload and the
+        // device input through kernel completion.
+        let args = DenseAdjacentRankArgs {
+            parent_locals: ids.cast_const(),
+            owner_map: ptr::null(),
+            domain: bitmap.domain.total,
+            owner_rows: bitmap.owner_len,
+            parents: destinations.len() as u32,
+            degree: 0,
+            world: self.plan.world,
+            owner: bitmap.owner,
+            shards: self.plan.shards,
+            queue_capacity: self.plan.queue_capacity,
+            rank_layout: bitmap.owner_page,
+            counts: output.counts.ptr.cast(),
+            error,
+            output: output.records.ptr.cast(),
+        };
+        unsafe {
+            route.launch(
+                args,
+                owners.device_ends.ptr.cast(),
+                scratch,
+                tile_rows,
+                stream,
+            )
+        }
     }
 }
 
