@@ -37,6 +37,7 @@ def external_csr_command(dataset, root, max_seconds, world, executable, *, archi
         "mode": "csr", "root": root, "max_seconds": max_seconds, "vertex_count": dataset.vertex_count,
         "dataset_identity": dataset.identity, "executable": None if executable is None else str(executable),
         "archive_output": None if archive_output is None else str(archive_output),
+        "agreement_protocol": 2,
         "shards": [
             {"path": str(shard.path), "source_begin": shard.source_begin, "source_end": shard.source_end,
              "edge_count": shard.edge_count, "sha256": shard.sha256}
@@ -159,6 +160,7 @@ def run_external_csr_job(cluster, job, output):
         report = launch_external_csr_rank(
             store=store, sequence=sequence, device=device, executable=native, executable_env=env,
             manifest=configuration, shard=shard.path, output=rank_output, scratch=directory,
+            combined_agreement=job.get("agreement_protocol") == 2,
         )
 
     receipt_deadline = time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
@@ -198,7 +200,8 @@ def _check_phase_identity(phase, rank, device, sequence):
 
 
 def launch_external_csr_rank(*, store, sequence, device, executable, executable_env, manifest,
-                             shard, output, scratch, deadline=None, setup_timeout=_CSR_SETUP_SECONDS):
+                             shard, output, scratch, deadline=None, setup_timeout=_CSR_SETUP_SECONDS,
+                             combined_agreement=False):
     """Run one detached `csr-rank` and return its finalized local report path.
 
     Every rank must enter with the same control session, sequence and immutable
@@ -254,7 +257,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
     setup_deadline = min(hard_deadline, started + setup_timeout)
     with tempfile.TemporaryDirectory(prefix="csr-network-", dir=scratch) as directory:
         bootstrap = Path(directory) / "nccl-id"
-        relay = AgreementRelay(store, label, bootstrap, rank, len(devices), combined=True)
+        relay = AgreementRelay(store, label, bootstrap, rank, len(devices), combined=combined_agreement)
         command = [str(executable), "csr-rank", str(manifest), str(rank),
                    str(Path(shard).absolute()), str(bootstrap), str(output)]
         store.check_error(deadline=min(setup_deadline, time.perf_counter() + 10))
@@ -276,7 +279,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                     if "bfs" not in entered:
                         control_deadline = min(control_deadline, setup_deadline)
                     active = "" if phase is None else phase["phase"]
-                    exchanged = active.startswith("segmented-host-") and relay.step(
+                    exchanged = combined_agreement and active.startswith("segmented-host-") and relay.step(
                         active.removeprefix("segmented-host-"), deadline=control_deadline,
                     )
                     if exchanged:
@@ -284,7 +287,8 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                     elif now >= next_error_poll:
                         store.check_error(deadline=control_deadline)
                         next_error_poll = time.perf_counter() + 0.2
-                    delivered = relay.bootstrap(bootstrap, "", delivered, deadline=control_deadline)
+                    bootstrap_phase = "" if combined_agreement else active
+                    delivered = relay.bootstrap(bootstrap, bootstrap_phase, delivered, deadline=control_deadline)
                     time.sleep(0.02 if not delivered or active.startswith("segmented-host-") else 0.05)
                 if job.returncode:
                     from .distributed_launch import _native_rank_failure
