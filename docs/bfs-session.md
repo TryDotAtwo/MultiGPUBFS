@@ -41,12 +41,11 @@ python -m multigpubfs run graph.json results/paths --gpus 2 \
 Use `traverse_csr()` for a directed graph stored in outgoing CSR shards. The native CSR path takes one SHA-256-pinned MGCSR1 file per selected GPU. The contiguous shard intervals cover vertex IDs `0` through `vertex_count - 1` and determine GPU ownership. Each rank validates and streams its own shard.
 
 ```python
-from multigpubfs import CsrDataset, CsrShard, open_session
+from multigpubfs import CsrDataset, open_session
 
-dataset = CsrDataset(vertex_count=vertices, shards=[
-    CsrShard("rank-0.mgcsr", 0, boundary, edges0, sha256_rank0),
-    CsrShard("rank-1.mgcsr", boundary, vertices, edges1, sha256_rank1),
-])
+dataset = CsrDataset.from_csr(
+    adjacency.indptr, adjacency.indices, "csr-input", shards=2,
+)
 with open_session(gpus=2) as session:
     result = session.traverse_csr(dataset, root=0, save_all_states=True)
     print(result.layer_sizes)
@@ -57,7 +56,7 @@ with open_session(gpus=2) as session:
 
 `result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. This entry point uses the native weighted Dense Push path on one host with at least two GPUs. Each call starts a bounded group of native rank processes.
 
-Use `CsrDataset.from_files(["rank-0.mgcsr", "rank-1.mgcsr"])` to read and hash prepared local files. Supplying existing `CsrShard` descriptors avoids an extra read of the graph data in Python.
+`adjacency` can be a SciPy CSR matrix. The converter accepts indexable integer sequences, writes to a new directory and divides source rows evenly. Use `CsrDataset.from_files(["rank-0.mgcsr", "rank-1.mgcsr"])` to read and hash prepared local files. Supplying existing `CsrShard` descriptors avoids an extra read of the graph data in Python.
 
 MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is followed by the domain size, source start, exclusive source end, and edge count. Then come the source rows' `vertex_count_in_shard + 1` offsets and the destination IDs. The first offset is zero and the last is the edge count. Duplicate edges and self-loops are valid.
 
