@@ -42,6 +42,7 @@ from .memory_admission import (
     MAX_DENSE_PULL_WORKSPACE_BYTES,
     WIDE_SENDER_FILTER_CONTROLS,
     compact_carousel_control,
+    mixed_interval_generation_version,
 )
 from .preset_policy import maxmemory_slowdown_limit
 from .process_control import NativeGraphAdmissionError, PilotWallDeadline, ProfileBudgetExpired, profile_budget
@@ -1306,7 +1307,7 @@ def _mixed_interval_shape(report, domain, candidate):
     layout = "cyclic" if candidate == DENSE_MIXED_INTERVAL_CONTROL else "mixed-rank-interval"
     generation = candidate == DENSE_INTERVAL_GENERATION_ARM
     shape = _mixed_push_shape(report, domain, allow_mixed_interval=True, allow_generation=generation)
-    if not shape or (generation and len(shape) != 2):
+    if not shape or (generation and mixed_interval_generation_version(report["segment_memory_by_rank"]) is None):
         return None
     rows, extra = divmod(domain, len(shape))
     if any(rank["layout"] != layout or rank["rows"] != rows + (rank["owner"] < extra) for rank in shape):

@@ -1,5 +1,38 @@
 //! Strategy selection and wave-level retry decisions shared by CPU tests
 //! and the native segmented execution path.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn same_node_distinct_devices<'a>(
+    devices: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut devices = devices.into_iter();
+    let Some((boot, pci)) = devices.next() else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::from([pci]);
+    !boot.is_empty()
+        && !pci.is_empty()
+        && devices
+            .all(|(node, address)| node == boot && !address.is_empty() && seen.insert(address))
+}
+
+#[test]
+fn multi_rank_generation_requires_one_node_and_distinct_gpus() {
+    let devices = [
+        ("node-a", "1"),
+        ("node-a", "2"),
+        ("node-a", "3"),
+        ("node-a", "4"),
+    ];
+    assert!(same_node_distinct_devices(devices));
+    assert!(!same_node_distinct_devices([devices[0], ("node-b", "2")]));
+    assert!(!same_node_distinct_devices([
+        devices[0], devices[1], devices[0]
+    ]));
+    assert!(!same_node_distinct_devices([devices[0], ("node-a", "")]));
+    assert!(!same_node_distinct_devices([("", "1")]));
+    assert!(!same_node_distinct_devices([]));
+}
+
 /// Copy the same exact ranks in every bitmap plane. Offsets are in u64 words
 /// relative to each rank's plane, independent of its padding and GPU rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

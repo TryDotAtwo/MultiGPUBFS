@@ -298,6 +298,7 @@ class Cluster:
             _require_memory_backend, run_graph,
         )
         from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
+                                       BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
                                        BITMAP_OWNER_LAYOUT_ENV,
                                        BITMAP_WEIGHTED_ROTATION_ABI, BITMAP_WEIGHTED_ROTATION_MAX_DEGREE,
                                        BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE,
@@ -306,7 +307,8 @@ class Cluster:
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
                                        DENSE_WEIGHTED_ROTATION_ARM,
-                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalOutput,
+                                       LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
+                                       TraversalOutput,
                                        WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
                                        WEIGHTED_ROTATION_MULTISET_ENV,
                                        automatic_dense, cold_history_available, cold_history_coordinate_bytes,
@@ -338,6 +340,7 @@ class Cluster:
             "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV,
             "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL",
             "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+            MIXED_INTERVAL_GENERATION_ENV,
             "MGBFS_SEGMENT_EXACT_EXCHANGE", "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY",
             "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
             "MGBFS_SEGMENT_REDUCE_GENERATORS", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
@@ -347,6 +350,11 @@ class Cluster:
             *BITMAP_OWNER_LAYOUT_ENV,
         )
         policy_env = {key: env[key] for key in policy_keys if key in env}
+        interval_generation_v2 = env.get(MIXED_INTERVAL_GENERATION_ENV) == "2"
+        if interval_generation_v2:
+            generation_keys = ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_GENERATION_LINK_NS",
+                               "MGBFS_SEGMENT_GENERATION_OVERLAP")
+            policy_env.update((key, env[key]) for key in generation_keys if key in env)
         policy_env["exact_cold_history"] = _COLD_HISTORY_ENV[0] in env
         tmpfs_requested = HISTORY_TMPFS_ENV in env
         if tmpfs_requested:
@@ -400,7 +408,10 @@ class Cluster:
             and graph.state_elements <= 64 and graph.action["kind"] == "permutation"
             and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True
         )
-        if (explicit_orbit is not None or orbit is not None or rotations or two_way_interval_generation) and not save_all_states:
+        check_v2_topology = (interval_generation_v2 and 3 <= world <= 128
+                             and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is True)
+        if (explicit_orbit is not None or orbit is not None or rotations
+                or two_way_interval_generation or check_v2_topology) and not save_all_states:
             probe_deadline = time.monotonic() + 1.25
             if selection_deadline is not None:
                 probe_deadline = min(selection_deadline, probe_deadline)
@@ -493,11 +504,12 @@ class Cluster:
             if all(owner_nodes):
                 node_indexes = {node: index for index, node in enumerate(dict.fromkeys(owner_nodes))}
                 agreement["owner_rank_nodes"] = [node_indexes[node] for node in owner_nodes]
-            if two_way_interval_generation and BITMAP_MIXED_INTERVAL_GENERATION_ABI in features:
+            if ((two_way_interval_generation and BITMAP_MIXED_INTERVAL_GENERATION_ABI in features)
+                    or (check_v2_topology and BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI in features)):
                 identities = [peer["orbit_identity"] for peer in peers]
                 agreement["interval_generation_same_host"] = (
-                    all(identities) and identities[0]["boot"] == identities[1]["boot"]
-                    and identities[0]["pci"] != identities[1]["pci"]
+                    all(identities) and len({peer["boot"] for peer in identities}) == 1
+                    and len({peer["pci"] for peer in identities}) == world
                 )
             if host_memory is not None:
                 from .memory_admission import mapped_hash_index_budget
@@ -547,6 +559,15 @@ class Cluster:
         if not preflight["env_agrees"]:
             raise RuntimeError("CLUSTER_MEMORY_POLICY_ENV_MISMATCH")
         capabilities = dict.fromkeys(preflight["features"], True)
+        if interval_generation_v2:
+            if not 3 <= world <= 128:
+                raise ValueError("BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY")
+            if env.get(MIXED_INTERVAL_ENV) != "1" or save_all_states:
+                raise ValueError("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_MIXED_INTERVAL")
+            if capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is not True:
+                raise RuntimeError("BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING")
+            if not preflight.get("interval_generation_same_host"):
+                raise RuntimeError("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS")
         capabilities["segmented_strategies_v1"] = dict.fromkeys(preflight["strategies"], True)
         capabilities["dihedral_frontier_arena_modes"] = preflight.get("dihedral_modes", 0)
         if BITMAP_WEIGHTED_ROTATION_MAX_DEGREE in preflight:
@@ -583,7 +604,7 @@ class Cluster:
                     return {"tmpfs_refusal": "EXACT_HISTORY_TMPFS_CGROUP_NATIVE_UNAVAILABLE"}
                 env = dict(env)
                 env.setdefault(HISTORY_TMPFS_CGROUP_ENV, tmpfs_budget.tmpfs_cgroup_identity)
-        autotune = job["tune"] == "full" or (network and job["tune"] == "auto")
+        autotune = not interval_generation_v2 and (job["tune"] == "full" or (network and job["tune"] == "auto"))
         if transport is not None and not network:
             raise RuntimeError("CLUSTER_TRANSPORT_REQUIRES_SEGMENTED_NETWORK_RUNTIME")
         if preset == "maxmemory" and not network and explicit_orbit is None:

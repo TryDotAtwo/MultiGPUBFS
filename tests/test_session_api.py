@@ -856,6 +856,54 @@ def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch, archiv
                      queue_capacity=32768, owner_lanes=4, save_all_states=archive)
 
 
+@pytest.mark.parametrize("devices,support_v2,error", [
+    ((0, 1), True, "BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY"),
+    ((0, 1, 2, 3), False, "BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING"),
+    ((0, 1, 2, 3), True, None),
+])
+def test_explicit_multi_rank_mixed_interval_generation_requires_native_v2(monkeypatch, devices, support_v2, error):
+    from multigpubfs import launch
+    from multigpubfs.memory_admission import (
+        BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_GENERATION_ABI,
+        BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
+    )
+
+    graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)))
+    env = {
+        MIXED_INTERVAL_ENV: "1",
+        MIXED_INTERVAL_GENERATION_ENV: "2",
+        "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto",
+    }
+    capabilities = {
+        BITMAP_MIXED_INTERVAL_ABI: True,
+        BITMAP_MIXED_INTERVAL_GENERATION_ABI: True,
+        BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI: support_v2,
+        "bitmap_dense_frontier_v1": True,
+    }
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(launch, "native_runtime", lambda *_args, **_kwargs: ("native", env.copy()))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_args: capabilities)
+    options = dict(devices=devices, backend="generic", memory_backend="permutation_bitmap",
+                   bitmap_frontier="dense", autotune=False, _prepare_execution_env=True)
+    if error is None:
+        prepared = launch.run_graph(graph, None, **options)
+        assert all(prepared[key] == value for key, value in env.items())
+    else:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            launch.run_graph(graph, None, **options)
+
+
+def test_mixed_interval_generation_receipt_version_matches_world():
+    from multigpubfs.memory_admission import mixed_interval_generation_version
+
+    legacy = {"generation_parent_format": "dense-local-rank-u64"}
+    version_2 = dict(legacy, bitmap_mixed_interval_generation_version=2)
+    assert mixed_interval_generation_version([legacy] * 2) == 1
+    assert mixed_interval_generation_version([version_2] * 4) == 2
+    assert mixed_interval_generation_version([version_2] * 2) is None
+    assert mixed_interval_generation_version([version_2] * 3 + [legacy]) is None
+
+
 @pytest.mark.parametrize("pack4", [None, True, False])
 @pytest.mark.parametrize("preset,transport", [
     ("balanced", None), ("maxmemory", None), ("maxmemory", "exact"), ("maxmemory", "compact"),

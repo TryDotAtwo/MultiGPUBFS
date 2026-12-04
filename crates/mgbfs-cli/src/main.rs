@@ -395,6 +395,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_dense_weighted_rotation_composed_cycle_v1", Value::from(weighted_rotation_degree != 0 || weighted_rotation_multiset_degree != 0)),
         ("bitmap_dense_weighted_interval_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_weighted_interval_abi_ready())),
         ("bitmap_dense_mixed_interval_generation_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready())),
+        ("bitmap_dense_mixed_interval_generation_v2", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready())),
         ("bitmap_dense_mixed_interval_generation_overlap_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready())),
         ("bitmap_dense_mixed_interval_colors_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_interval_colors_abi_ready())),
         ("bitmap_dense_mixed_wide_states_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_rank_abi_ready())),

@@ -59,9 +59,11 @@ WEIGHTED_ROTATION_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION"
 WEIGHTED_ROTATION_MULTISET_ENV = "MGBFS_SEGMENT_DENSE_WEIGHTED_ROTATION_MULTISET"
 BITMAP_MIXED_INTERVAL_GENERATION_ABI = "bitmap_dense_mixed_interval_generation_v1"
 BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI = "bitmap_dense_mixed_interval_generation_overlap_v1"
+BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI = "bitmap_dense_mixed_interval_generation_v2"
 BITMAP_MIXED_INTERVAL_COLOR_ABI = "bitmap_dense_mixed_interval_colors_v1"
 BITMAP_MIXED_UNEVEN_PULL_ABI = "bitmap_dense_mixed_uneven_pull_v1"
 MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
+MIXED_INTERVAL_GENERATION_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL_GENERATION"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 BITMAP_BINARY_MATRIX_ABI = "bitmap_dense_binary_matrix_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
@@ -305,6 +307,20 @@ def explicit_frontier_environment(env):
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
                or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV)
                for key in env if key not in infrastructure)
+
+
+def mixed_interval_generation_version(ranks):
+    """Recognize a generation receipt for this world, including legacy V1."""
+    if not isinstance(ranks, list) or not 2 <= len(ranks) <= 128:
+        return None
+    expected = 1 if len(ranks) == 2 else 2
+    for rank in ranks:
+        if not isinstance(rank, dict) or rank.get("generation_parent_format") != "dense-local-rank-u64":
+            return None
+        version = rank.get("bitmap_mixed_interval_generation_version", 1)
+        if type(version) is not int or version != expected:
+            return None
+    return expected
 
 
 def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
