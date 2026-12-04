@@ -15,7 +15,7 @@ import time
 
 from . import generic_session
 from .artifact_paths import artifact_path
-from .csr import CsrDataset, CsrTraversalResult, collect_csr_result
+from .csr import CsrDataset, CsrTraversalResult, _CSR_BATCH, collect_csr_result
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
     _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
@@ -494,7 +494,7 @@ class BfsSession:
 
     def traverse_csr(self, dataset: CsrDataset, *, root: int, output=None, max_seconds=None,
                      save_all_states=False) -> CsrTraversalResult:
-        """Traverse a directed CSR dataset prepared with one shard per local GPU."""
+        """Traverse a directed CSR dataset prepared with one shard per GPU rank."""
         from .cluster import current_cluster
 
         if not isinstance(dataset, CsrDataset):
@@ -505,13 +505,14 @@ class BfsSession:
         with self._lock:
             if self._scope is None:
                 raise RuntimeError("BFS_SESSION_REQUIRES_CONTEXT")
-            if current_cluster() is not None:
-                raise ValueError("CSR_TRAVERSAL_REQUIRES_LOCAL_SESSION")
+            cluster = current_cluster()
+            if cluster is not None:
+                return cluster.traverse_csr(self, dataset, root, output, seconds, save_all_states)
 
             native, env = self._native_runtime()
             devices = self._native_devices(native, env)
             manifest = dataset.native_manifest(
-                root=root, devices=devices, batch=4096, max_seconds=wire_work_seconds(seconds),
+                root=root, devices=devices, batch=_CSR_BATCH, max_seconds=wire_work_seconds(seconds),
                 packet_job_token=secrets.token_hex(16), archive_layers=save_all_states,
             )
             if _native_key_info(native, env).get("segmented_explicit_csr_v1") is not True:
@@ -538,9 +539,7 @@ class BfsSession:
                 dataset, root, destination, rank_paths, archive_layers=save_all_states, devices=devices,
             )
             result.report.update(launch)
-            temporary = destination / ".report.json.tmp"
-            temporary.write_text(json.dumps(result.report, indent=2), encoding="utf-8")
-            temporary.replace(destination / "report.json")
+            result._write_report()
             return result
 
     def traverse(self, graph, *, start=None, preset="balanced", output=None, max_seconds=None,

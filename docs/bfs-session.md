@@ -54,9 +54,11 @@ with open_session(gpus=2) as session:
             print(vertex_id)
 ```
 
-`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. This entry point uses the native weighted Dense Push path on one host with at least two GPUs. Each call starts a bounded group of native rank processes.
+`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. This entry point uses the native weighted Dense Push path with at least two GPU ranks. Each call starts a bounded group of native rank processes.
 
 `adjacency` can be a SciPy CSR matrix. The converter accepts indexable integer sequences, writes to a new directory and divides source rows evenly. Use `CsrDataset.from_files(["rank-0.mgcsr", "rank-1.mgcsr"])` to read and hash prepared local files. Supplying existing `CsrShard` descriptors avoids an extra read of the graph data in Python.
+
+For a preallocated cluster, use the [cluster launcher](#existing-gpu-allocations) with one rank per GPU and one shard descriptor per global rank in rank order. Stage each immutable MGCSR1 file at its descriptor's absolute path on the owning rank's node. A shared mount can supply these paths, or each node can hold just its assigned files. Construct `CsrDataset(vertex_count, shards)` from the prepared `CsrShard(path, source_begin, source_end, edge_count, sha256)` descriptors when only the owners have those files. The launcher transfers metadata and counts. The owning rank checks its file against the pinned SHA-256. Cluster CSR requires a matching native bundle on every rank and a reachable packet control address. It returns layer counts. Use a local session to save and iterate all vertex IDs.
 
 MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is followed by the domain size, source start, exclusive source end, and edge count. Then come the source rows' `vertex_count_in_shard + 1` offsets and the destination IDs. The first offset is zero and the last is the edge count. Duplicate edges and self-loops are valid.
 
