@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod csr;
 mod owner_banks;
 mod raw;
 mod receive;
@@ -1143,6 +1144,7 @@ enum DenseRankAction {
     Ordinal = 4,
     Rotation = 5,
     RotationMultiset = 6,
+    Csr = 7,
 }
 
 #[repr(C)]
@@ -1264,6 +1266,7 @@ pub(super) struct PacketConfig {
     ordinal_rank_route: Option<DenseWeightedOrdinalRouteFn>,
     rotation_rank_route: Option<DenseRotationRoute>,
     product_rank_route: Option<DenseProductRoute>,
+    csr_rank_route: Option<csr::PreexpandedRankRoute>,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
@@ -1338,6 +1341,7 @@ impl PacketConfig {
             ordinal_rank_route: None,
             rotation_rank_route: None,
             product_rank_route: None,
+            csr_rank_route: None,
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
@@ -1359,6 +1363,7 @@ impl PacketConfig {
             DenseRankAction::Mixed => "mixed",
             DenseRankAction::Ordinal => "ordinal",
             DenseRankAction::Rotation | DenseRankAction::RotationMultiset => "rotation",
+            DenseRankAction::Csr => "csr",
         })
     }
 
@@ -1434,6 +1439,17 @@ impl PacketConfig {
         self.enable_weighted_rank_wire(domain, world, owner, action)
     }
 
+    pub(super) fn enable_csr_ranks(self, domain: u64, world: u32, owner: u32) -> Option<Self> {
+        if domain == 0
+            || !(2..=128).contains(&world)
+            || owner >= world
+            || self.rank_action.is_some()
+        {
+            return None;
+        }
+        self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Csr)
+    }
+
     fn enable_weighted_rank_wire(
         mut self,
         domain: u64,
@@ -1455,6 +1471,7 @@ impl PacketConfig {
             DenseRankAction::RotationMultiset => {
                 get(b"mgbfs_segmented_compact_rotation_multiset_rank_route_v1\0")
             }
+            DenseRankAction::Csr => get(csr::PREEXPANDED_ROUTE_SYMBOL),
             _ => return None,
         };
         let codec = get(b"mgbfs_segmented_dense_global_rank_packet_v1\0");
@@ -1487,6 +1504,10 @@ impl PacketConfig {
                 self.rotation_rank_route = Some(DenseRotationRoute::Multiset(unsafe {
                     std::mem::transmute::<*mut c_void, DenseWeightedRotationMultisetRouteFn>(route)
                 }));
+            }
+            DenseRankAction::Csr => {
+                self.csr_rank_route =
+                    Some(unsafe { csr::PreexpandedRankRoute::from_symbol(route) });
             }
             _ => return None,
         }
@@ -1523,7 +1544,8 @@ impl PacketConfig {
             }
             DenseRankAction::Ordinal
             | DenseRankAction::Rotation
-            | DenseRankAction::RotationMultiset => {
+            | DenseRankAction::RotationMultiset
+            | DenseRankAction::Csr => {
                 return None;
             }
         };
@@ -1595,7 +1617,10 @@ impl PacketConfig {
         let Some(mut config) = config else {
             return Ok(None);
         };
-        if let Some(action) = config.rank_action {
+        if let Some(action) = config
+            .rank_action
+            .filter(|action| !matches!(action, DenseRankAction::Csr))
+        {
             let scratch_name: &[u8] = if adaptive {
                 b"mgbfs_segmented_dense_prefilter_scratch_v2\0"
             } else {
@@ -1902,6 +1927,7 @@ impl PacketConfig {
             ordinal_rank_route: None,
             rotation_rank_route: None,
             product_rank_route: None,
+            csr_rank_route: None,
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
@@ -2458,6 +2484,7 @@ pub(super) struct PacketRuntime {
     auto_prefilter: Option<AutoSenderPrefilter>,
     wire_timing: Option<timing::WireTiming>,
     source_scratch: PacketSourceScratch,
+    csr: Option<csr::Producer>,
     route_metadata: Option<PinnedStatus>,
     route_prefetch: Option<RoutePrefetch>,
     route_receive_progress: bool,
@@ -2466,6 +2493,29 @@ pub(super) struct PacketRuntime {
 }
 
 impl PacketRuntime {
+    pub(super) fn install_csr(
+        &mut self,
+        shard: mgbfs_core::csr::CsrShard,
+        queue_capacity: u32,
+        device: i32,
+    ) -> Result<()> {
+        if self.csr.is_some()
+            || self.config.csr_rank_route.is_none()
+            || self.config.is_local_rank()
+            || self.config.wide_sender_filter_enabled()
+            || !matches!(self.config.codec, Some(PacketCodec::RankGlobal { domain, .. }) if domain == shard.spec().vertex_count)
+        {
+            return Err("CSR_PACKET_PRODUCER_CONFIG".into());
+        }
+        self.csr = Some(csr::Producer::new(
+            shard,
+            queue_capacity,
+            self.producer_rows,
+            device,
+        )?);
+        Ok(())
+    }
+
     pub(super) fn new(
         config: PacketConfig,
         id: &[u8; 128],
@@ -2659,6 +2709,7 @@ impl PacketRuntime {
             incoming_owner: Vec::with_capacity(descriptors as usize),
             wire_timing: None,
             source_scratch: Default::default(),
+            csr: None,
             sent_packets: 0,
             sent_rows: 0,
             received_packets: 0,
@@ -2988,6 +3039,9 @@ impl PacketRuntime {
         }
         if self.config.rotation_rank_route.is_some() {
             receipt.insert("rotation_rank_action".into(), true.into());
+        }
+        if self.config.csr_rank_route.is_some() {
+            receipt.insert("csr_rank_action".into(), true.into());
         }
         serde_json::Value::Object(receipt)
     }
@@ -4435,6 +4489,198 @@ impl SegmentedDistributedBfs {
         Ok(())
     }
 
+    fn deliver_packet_route(
+        &mut self,
+        transport: &mut PacketRuntime,
+        p: &Plan,
+        slot: usize,
+        local: std::ops::Range<usize>,
+        spans: &[RouteSpan],
+        local_owner: &mut Vec<PacketOwnerShard>,
+        runs: &mut Vec<ShardRun>,
+        sequence: &mut u64,
+        future: u32,
+        overlap_local_owner: bool,
+        stats_on: bool,
+        stats: &mut PacketLayerStats,
+        stop: &impl Fn() -> u32,
+    ) -> PacketResult<()> {
+        let local_end = local.end;
+        let local_start = local.start;
+        let rank = self.rank;
+        for span in &spans[local_start..local_end] {
+            let bucket = span.queue as usize;
+            if stats_on {
+                stats.received[bucket] += u64::from(span.rows);
+            }
+            stats.max_received_bucket = stats.max_received_bucket.max(span.rows);
+            let queue = self.send[slot].slice(bucket, span.tile_begin as usize, p);
+            local_owner.push(PacketOwnerShard {
+                shard: (span.queue % p.shards) as usize,
+                queue,
+                rows: span.rows,
+                byte_wire: false,
+            });
+        }
+        let mut packed_tile = false;
+        let mut peers = spans;
+        while let Some(first) = peers.first() {
+            let destination = first.queue / p.shards;
+            let end = peers.partition_point(|span| span.queue / p.shards == destination);
+            let (mut peer, remaining) = peers.split_at(end);
+            peers = remaining;
+            if destination == rank {
+                continue;
+            }
+            if transport.config.is_local_rank() {
+                return Err("DENSE_LOCAL_DIRECT_RANK_REMOTE_DESTINATION".into());
+            }
+            let last = peer.last().ok_or("SEGMENT_PACKET_EMPTY_PEER")?;
+            let destination_rows = last.tile_begin + last.rows - first.tile_begin;
+            if destination_rows > p.queue_capacity {
+                transport.split_destination_windows = transport
+                    .split_destination_windows
+                    .checked_add(1)
+                    .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+            }
+            // Each credit bounds one send window. Keep a successfully routed
+            // tile when a peer needs multiple windows; replay is only needed if
+            // an individual shard could not fit during routing.
+            while let Some(first) = peer.first() {
+                let tile_begin = first.tile_begin;
+                let (used, rows) = packet_window(peer, p.shards, p.queue_capacity, runs);
+                peer = &peer[used..];
+                let outgoing = Packet {
+                    depth: transport.epoch,
+                    sequence: *sequence,
+                    source: self.rank,
+                    destination,
+                    descriptors: runs.len() as u32,
+                    rows,
+                };
+                *sequence = sequence
+                    .checked_add(1)
+                    .ok_or("SEGMENT_PACKET_SEQUENCE_OVERFLOW")?;
+                let slots = transport.tx.len();
+                self.wait_for_transmit_room(transport, slots, future, stats, stop)?;
+                let transmit_slot = transport.carousel.as_ref().map_or(0, |ring| ring.next_slot);
+                self.stage_packet(
+                    transport,
+                    &self.send[slot],
+                    transmit_slot,
+                    destination,
+                    runs,
+                    rows,
+                    tile_begin as usize,
+                )?;
+                let staged = StagedSend {
+                    packet: outgoing,
+                    slot: transmit_slot,
+                };
+                if transport.carousel.is_some() {
+                    transport.enqueue_transmit(staged)?;
+                    packed_tile = true;
+                    self.service_source_grant(transport, future, stats, stop)?;
+                    continue;
+                }
+                if !overlap_local_owner && !local_owner.is_empty() {
+                    self.packet_owner(local_owner, future, transport.config)?;
+                    local_owner.clear();
+                }
+                transport.client()?.send(PacketFrame::Offer(outgoing))?;
+                let grant_deadline = Instant::now() + PACKET_TIMEOUT;
+                loop {
+                    check_packet_stop(stop)?;
+                    let remaining =
+                        grant_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err("SEGMENT_PACKET_WAIT_TIMEOUT".into());
+                    }
+                    let client = transport.client()?;
+                    let Some(frame) = self.observe_packet_wait(PipelineWait::TxCapacity, || {
+                        client.next(Some(remaining.min(std::time::Duration::from_millis(10))))
+                    }) else {
+                        continue;
+                    };
+                    match frame {
+                        PacketFrame::Grant(packet) => {
+                            self.transfer_packet(
+                                transport,
+                                packet,
+                                Some(staged),
+                                local_owner,
+                                future,
+                                stats,
+                                stop,
+                            )?;
+                            // Send completion is local. TCP orders its ACK before the next offer.
+                            if packet == outgoing {
+                                local_owner.clear();
+                                break;
+                            }
+                        }
+                        PacketFrame::Abort(code) => return Err(PacketError::Terminal(code)),
+                        _ => return Err("SEGMENT_PACKET_UNEXPECTED_PENDING_FRAME".into()),
+                    }
+                }
+            }
+        }
+        if packed_tile {
+            // Route reuse waits for all reads from this tile on the pack stream.
+            let (event, pack) = transport.source_read_event(slot)?;
+            event.record(pack)?;
+        }
+        if !local_owner.is_empty() {
+            if transport.receive.is_some() {
+                self.accept_local_leases(transport, slot, local_owner, future, stats, stop)?;
+            } else {
+                self.packet_owner(local_owner, future, transport.config)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_packet_layer(
+        &mut self,
+        transport: &mut PacketRuntime,
+        future: u32,
+        mut stats: PacketLayerStats,
+        donor_ready: Option<&PacketEvent>,
+        stop: &impl Fn() -> u32,
+    ) -> PacketResult<PacketLayerStats> {
+        if transport.config.is_local_rank() {
+            // The local owner waves have drained. A stop before commit leaves
+            // the next bank private and does not invalidate a communicator.
+            check_packet_stop(stop)?;
+            return Ok(stats);
+        }
+        self.wait_for_transmit_room(transport, 1, future, &mut stats, stop)?;
+        // Parent transfers do not hold a hub credit. Even a donor that sent
+        // no candidate packets must finish reading its staging arena before Seal.
+        if let Some(ready) = donor_ready {
+            wait_packet_completion(transport.client()?, stop, || ready.is_ready())?;
+        }
+        let epoch = transport.epoch;
+        transport.client()?.send(PacketFrame::Seal(epoch))?;
+        if transport.receive.is_some() {
+            return self.finish_receive_carousel(transport, future, stats, stop);
+        }
+        loop {
+            let client = transport.client()?;
+            match self.observe_packet_wait(PipelineWait::Sealed, || client.next_after_seal()) {
+                PacketFrame::Grant(packet) => {
+                    self.transfer_packet(transport, packet, None, &[], future, &mut stats, &|| 0)?
+                }
+                PacketFrame::Commit(depth) if depth == transport.epoch => {
+                    self.note_sync(|counts| counts.packet_hub_layer_commits += 1);
+                    return Ok(stats);
+                }
+                PacketFrame::Abort(code) => return Err(PacketError::Terminal(code)),
+                _ => return Err("SEGMENT_PACKET_UNEXPECTED_SEALED_FRAME".into()),
+            }
+        }
+    }
+
     fn advance_packets_inner(
         &mut self,
         transport: &mut PacketRuntime,
@@ -4832,183 +5078,31 @@ impl SegmentedDistributedBfs {
                         }
                     }
                 }
-                for span in &spans[local_start..local_end] {
-                    let bucket = span.queue as usize;
-                    if stats_on {
-                        stats.received[bucket] += u64::from(span.rows);
-                    }
-                    stats.max_received_bucket = stats.max_received_bucket.max(span.rows);
-                    let queue = self.send[slot].slice(bucket, span.tile_begin as usize, &p);
-                    local_owner.push(PacketOwnerShard {
-                        shard: (span.queue % p.shards) as usize,
-                        queue,
-                        rows: span.rows,
-                        byte_wire: false,
-                    });
-                }
-                let mut packed_tile = false;
-                let mut peers = spans.as_slice();
-                while let Some(first) = peers.first() {
-                    let destination = first.queue / p.shards;
-                    let end = peers.partition_point(|span| span.queue / p.shards == destination);
-                    let (mut peer, remaining) = peers.split_at(end);
-                    peers = remaining;
-                    if destination == rank {
-                        continue;
-                    }
-                    if transport.config.is_local_rank() {
-                        return Err("DENSE_LOCAL_DIRECT_RANK_REMOTE_DESTINATION".into());
-                    }
-                    let last = peer.last().ok_or("SEGMENT_PACKET_EMPTY_PEER")?;
-                    let destination_rows = last.tile_begin + last.rows - first.tile_begin;
-                    if destination_rows > p.queue_capacity {
-                        transport.split_destination_windows = transport
-                            .split_destination_windows
-                            .checked_add(1)
-                            .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
-                    }
-                    // Each credit bounds one send window. Keep a successfully routed
-                    // tile when a peer needs multiple windows; replay is only needed if
-                    // an individual shard could not fit during routing.
-                    while let Some(first) = peer.first() {
-                        let tile_begin = first.tile_begin;
-                        let (used, rows) = packet_window(peer, p.shards, p.queue_capacity, runs);
-                        peer = &peer[used..];
-                        let outgoing = Packet {
-                            depth: transport.epoch,
-                            sequence,
-                            source: self.rank,
-                            destination,
-                            descriptors: runs.len() as u32,
-                            rows,
-                        };
-                        sequence = sequence
-                            .checked_add(1)
-                            .ok_or("SEGMENT_PACKET_SEQUENCE_OVERFLOW")?;
-                        let slots = transport.tx.len();
-                        self.wait_for_transmit_room(transport, slots, future, &mut stats, stop)?;
-                        let transmit_slot =
-                            transport.carousel.as_ref().map_or(0, |ring| ring.next_slot);
-                        self.stage_packet(
-                            transport,
-                            &self.send[slot],
-                            transmit_slot,
-                            destination,
-                            runs,
-                            rows,
-                            tile_begin as usize,
-                        )?;
-                        let staged = StagedSend {
-                            packet: outgoing,
-                            slot: transmit_slot,
-                        };
-                        if transport.carousel.is_some() {
-                            transport.enqueue_transmit(staged)?;
-                            packed_tile = true;
-                            self.service_source_grant(transport, future, &mut stats, stop)?;
-                            continue;
-                        }
-                        if !overlap_local_owner && !local_owner.is_empty() {
-                            self.packet_owner(local_owner, future, transport.config)?;
-                            local_owner.clear();
-                        }
-                        transport.client()?.send(PacketFrame::Offer(outgoing))?;
-                        let grant_deadline = Instant::now() + PACKET_TIMEOUT;
-                        loop {
-                            check_packet_stop(stop)?;
-                            let remaining =
-                                grant_deadline.saturating_duration_since(std::time::Instant::now());
-                            if remaining.is_zero() {
-                                return Err("SEGMENT_PACKET_WAIT_TIMEOUT".into());
-                            }
-                            let client = transport.client()?;
-                            let Some(frame) =
-                                self.observe_packet_wait(PipelineWait::TxCapacity, || {
-                                    client.next(Some(
-                                        remaining.min(std::time::Duration::from_millis(10)),
-                                    ))
-                                })
-                            else {
-                                continue;
-                            };
-                            match frame {
-                                PacketFrame::Grant(packet) => {
-                                    self.transfer_packet(
-                                        transport,
-                                        packet,
-                                        Some(staged),
-                                        local_owner,
-                                        future,
-                                        &mut stats,
-                                        stop,
-                                    )?;
-                                    // Send completion is local. TCP orders its ACK before the next offer.
-                                    if packet == outgoing {
-                                        local_owner.clear();
-                                        break;
-                                    }
-                                }
-                                PacketFrame::Abort(code) => {
-                                    return Err(PacketError::Terminal(code))
-                                }
-                                _ => return Err("SEGMENT_PACKET_UNEXPECTED_PENDING_FRAME".into()),
-                            }
-                        }
-                    }
-                }
-                if packed_tile {
-                    // Route reuse waits for all reads from this tile on the pack stream.
-                    let (event, pack) = transport.source_read_event(slot)?;
-                    event.record(pack)?;
-                }
-                if !local_owner.is_empty() {
-                    if transport.receive.is_some() {
-                        self.accept_local_leases(
-                            transport,
-                            slot,
-                            local_owner,
-                            future,
-                            &mut stats,
-                            stop,
-                        )?;
-                    } else {
-                        self.packet_owner(local_owner, future, transport.config)?;
-                    }
-                }
+                self.deliver_packet_route(
+                    transport,
+                    &p,
+                    slot,
+                    local_start..local_end,
+                    spans,
+                    local_owner,
+                    runs,
+                    &mut sequence,
+                    future,
+                    overlap_local_owner,
+                    stats_on,
+                    &mut stats,
+                    stop,
+                )?;
                 cursor = next_cursor;
             }
         }
-        if transport.config.is_local_rank() {
-            // The local owner waves have drained. A stop before commit leaves
-            // the next bank private and does not invalidate a communicator.
-            check_packet_stop(stop)?;
-            return Ok(stats);
-        }
-        self.wait_for_transmit_room(transport, 1, future, &mut stats, stop)?;
-        // Parent transfers do not hold a hub credit. Even a donor that sent
-        // no candidate packets must finish reading its staging arena before Seal.
-        if let Some(ready) = parent_ready.filter(|_| incoming.is_none()) {
-            wait_packet_completion(transport.client()?, stop, || ready.is_ready())?;
-        }
-        let epoch = transport.epoch;
-        transport.client()?.send(PacketFrame::Seal(epoch))?;
-        if transport.receive.is_some() {
-            return self.finish_receive_carousel(transport, future, stats, stop);
-        }
-        loop {
-            let client = transport.client()?;
-            match self.observe_packet_wait(PipelineWait::Sealed, || client.next_after_seal()) {
-                PacketFrame::Grant(packet) => {
-                    self.transfer_packet(transport, packet, None, &[], future, &mut stats, &|| 0)?
-                }
-                PacketFrame::Commit(depth) if depth == transport.epoch => {
-                    self.note_sync(|counts| counts.packet_hub_layer_commits += 1);
-                    return Ok(stats);
-                }
-                PacketFrame::Abort(code) => return Err(PacketError::Terminal(code)),
-                _ => return Err("SEGMENT_PACKET_UNEXPECTED_SEALED_FRAME".into()),
-            }
-        }
+        self.finish_packet_layer(
+            transport,
+            future,
+            stats,
+            parent_ready.filter(|_| incoming.is_none()),
+            stop,
+        )
     }
 
     pub(super) fn advance_packets(
@@ -5029,29 +5123,52 @@ impl SegmentedDistributedBfs {
         });
         let mut staging = self.generation_staging.take();
         let mut link_timing = None;
-        let transfer = self.prepare_generation_transfer(work, staging.as_mut(), &mut link_timing);
+        // Explicit adjacency is held by the source owner. There is no
+        // implicit generator or parent work donation for this packet source.
+        let explicit_csr = self
+            .packet
+            .as_ref()
+            .is_some_and(|packet| packet.config.csr_rank_route.is_some());
+        let transfer = if explicit_csr {
+            Ok(None)
+        } else {
+            self.prepare_generation_transfer(work, staging.as_mut(), &mut link_timing)
+        };
         let Some(mut transport) = self.packet.take() else {
             self.generation_staging = staging;
             return Err("SEGMENT_PACKET_CONFIG_MISSING".into());
         };
         let mut scratch = std::mem::take(&mut transport.source_scratch);
+        let mut csr = transport.csr.take();
         let execution = transfer.map_err(PacketError::Failure).and_then(|transfer| {
             let (retained, incoming) = transfer
                 .as_ref()
                 .map_or((work, None), |(ranges, incoming)| {
                     (ranges.as_slice(), *incoming)
                 });
-            let mut layer = self.advance_packets_inner(
-                &mut transport,
-                retained,
-                future,
-                batch,
-                stats,
-                &mut scratch,
-                staging.as_ref(),
-                incoming,
-                stop,
-            )?;
+            let mut layer = if explicit_csr {
+                self.advance_csr_packets(
+                    &mut transport,
+                    csr.as_mut().ok_or("CSR_PACKET_PRODUCER_MISSING")?,
+                    retained,
+                    future,
+                    stats,
+                    &mut scratch,
+                    stop,
+                )?
+            } else {
+                self.advance_packets_inner(
+                    &mut transport,
+                    retained,
+                    future,
+                    batch,
+                    stats,
+                    &mut scratch,
+                    staging.as_ref(),
+                    incoming,
+                    stop,
+                )?
+            };
             if let (Some(diagnostics), Some(started)) =
                 (&self.packet_pipeline_timing, timing_started)
             {
@@ -5084,6 +5201,9 @@ impl SegmentedDistributedBfs {
             Ok(layer)
         });
         transport.source_scratch = scratch;
+        // Keep both pinned allocations and the reusable device tile alive
+        // while either route stream cleanup or cancellation can reference them.
+        transport.csr = csr;
         self.remote_records_sent = transport.sent_rows;
         if execution.is_ok() {
             transport.epoch += 1;

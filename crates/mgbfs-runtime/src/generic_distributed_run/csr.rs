@@ -1,0 +1,404 @@
+//! Native explicit-CSR worker. All ranks use the same exact dataset and own
+//! separate outgoing shards, visited intervals and count receipts.
+
+use super::{
+    agree_segmented_communicator, distributed_bootstrap_id, parse_job_token, DistributedAdvance,
+    PacketEndpoint, Plan, Signals, CANCELLED,
+};
+use crate::{
+    segmented_distributed_native::{explicit_csr_abi_ready, SegmentedDistributedBfs},
+    segmented_host_ready::HostAgreement,
+};
+use mgbfs_core::{
+    csr::{CsrDataset, CsrShardAsset, CsrShardSpec},
+    Result,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::BufWriter,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+mod archive;
+use archive::LayerArchive;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema: u32,
+    vertex_count: u64,
+    root: u64,
+    devices: Vec<u32>,
+    batch: u32,
+    max_seconds: u64,
+    packet_job_token: String,
+    assets: Vec<Asset>,
+    #[serde(default)]
+    archive_layers: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asset {
+    source_begin: u64,
+    source_end: u64,
+    edge_count: u64,
+    sha256: String,
+}
+
+impl Manifest {
+    fn dataset(&self) -> Result<CsrDataset> {
+        if self.schema != 1 || self.assets.len() != self.devices.len() {
+            return Err("CSR_MANIFEST_GEOMETRY".into());
+        }
+        let assets = self
+            .assets
+            .iter()
+            .map(|asset| {
+                let mut sha256 = [0; 32];
+                if asset.sha256.len() != 64
+                    || !asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err("CSR_MANIFEST_ASSET_SHA256".to_owned());
+                }
+                for (index, byte) in sha256.iter_mut().enumerate() {
+                    let start = index * 2;
+                    *byte = u8::from_str_radix(&asset.sha256[start..start + 2], 16)
+                        .map_err(|_| "CSR_MANIFEST_ASSET_SHA256")?;
+                }
+                Ok(CsrShardAsset {
+                    spec: CsrShardSpec {
+                        vertex_count: self.vertex_count,
+                        source_begin: asset.source_begin,
+                        source_end: asset.source_end,
+                        edge_count: asset.edge_count,
+                    },
+                    sha256,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        CsrDataset::new(self.vertex_count, assets)
+    }
+}
+
+pub fn run_rank(
+    manifest_path: &Path,
+    rank: u32,
+    asset: &Path,
+    bootstrap: &Path,
+    output: &Path,
+) -> Result<()> {
+    let setup = Instant::now();
+    let manifest: Manifest = serde_json::from_reader(
+        File::open(manifest_path).map_err(|error| format!("CSR_MANIFEST_OPEN {error}"))?,
+    )
+    .map_err(|error| format!("CSR_MANIFEST_PARSE {error}"))?;
+    let world = u32::try_from(manifest.devices.len()).map_err(|_| "CSR_MANIFEST_GEOMETRY")?;
+    let ready = HostAgreement::new(bootstrap, rank, world)?;
+    let device = manifest.devices[rank as usize];
+    crate::native_fault::reset(Some(rank), Some(device));
+    let _signals = Signals::new();
+    let final_path = output.join("report.json");
+    let prepared = (|| {
+        crate::cuda_loading::validate_requested()?;
+        if !explicit_csr_abi_ready() {
+            return Err("CSR_NATIVE_ABI_UNAVAILABLE".into());
+        }
+        if bootstrap.exists() {
+            return Err("GRAPH_BOOTSTRAP_ALREADY_EXISTS".into());
+        }
+        if final_path.exists() {
+            return Err("CSR_REPORT_ALREADY_EXISTS".into());
+        }
+        if std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some() {
+            return Err("CSR_WEIGHTED_RANK_CAPACITY_LIMIT_UNSUPPORTED".into());
+        }
+        fs::create_dir_all(output).map_err(|error| format!("CSR_REPORT_DIRECTORY {error}"))?;
+        let dataset = manifest.dataset()?;
+        let root_owner = dataset.owner_of(manifest.root).ok_or("CSR_ROOT_RANGE")?;
+        let token = parse_job_token(Some(&manifest.packet_job_token))?;
+        let plan =
+            Plan::with_storage_history(1, world, 1, manifest.batch, manifest.batch, 1, 0, 8, 1)?;
+        if !plan.compact_transport
+            || plan.dense_local_direct_rank
+            || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() != Ok("1")
+            || PacketEndpoint::from_env(world, rank, Some(token))?.is_none()
+        {
+            return Err("CSR_REQUIRES_COMPACT_EXACT_PACKET_TRANSPORT".into());
+        }
+        let shard = dataset.open_rank(rank as usize, asset)?;
+        let identity: String = dataset
+            .identity()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let owner_ends = dataset.owner_ends().collect::<Vec<_>>();
+        let descriptor = json!({
+            "schema": 1,
+            "kind": "explicit-outgoing-csr",
+            "csr_dataset_identity": identity,
+            "vertex_count": manifest.vertex_count,
+            "edge_count": dataset.edge_count(),
+            "owner_ends": owner_ends,
+            "root": manifest.root,
+            "root_owner": root_owner,
+            "devices": manifest.devices,
+            "plan": plan,
+            "max_seconds": manifest.max_seconds,
+            "packet_job_token": token,
+            "archive_layers": manifest.archive_layers,
+        });
+        let archive = manifest
+            .archive_layers
+            .then(|| LayerArchive::new(output, rank))
+            .transpose()?;
+        Ok((shard, owner_ends, plan, token, descriptor, archive))
+    })();
+    ready.agree(
+        "arguments",
+        &prepared,
+        prepared
+            .as_ref()
+            .ok()
+            .map(|(_, _, _, _, descriptor, _)| descriptor),
+    )?;
+    let (shard, owner_ends, plan, token, descriptor, mut archive) = prepared?;
+    agree_segmented_communicator(&ready, &manifest.devices, rank)?;
+    let id = distributed_bootstrap_id(bootstrap, rank)?;
+    let mut bfs = SegmentedDistributedBfs::new_csr(
+        shard,
+        &owner_ends,
+        manifest.root,
+        device,
+        rank,
+        plan,
+        &id,
+        token,
+        &ready,
+    )?;
+
+    let setup_seconds = setup.elapsed().as_secs_f64();
+    let gather = (|| {
+        crate::job_phase::set("bfs")?;
+        collect_layers(
+            &mut bfs,
+            manifest.vertex_count,
+            manifest.max_seconds,
+            archive.as_mut(),
+        )
+    })();
+    let evidence = match gather {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            bfs.signal_packet_failure();
+            return Err(error);
+        }
+    };
+    let archive_receipt = archive.as_ref().map(LayerArchive::receipt);
+    let result_identity = json!({
+        "csr_dataset_identity": descriptor["csr_dataset_identity"],
+        "root": manifest.root,
+        "status": evidence.status,
+        "reason": evidence.reason,
+        "layer_sizes": evidence.layer_sizes,
+        "archive_through_depth": archive_receipt.as_ref().map(|receipt| &receipt["completed_through_depth"]),
+    });
+    let mut report = json!({
+        "schema": 1,
+        "backend": "EXPERIMENTAL_EXPLICIT_CSR_RANK_PUSH",
+        "result_contract": if manifest.archive_layers { "layer_counts_and_rank_frontiers" } else { "layer_counts" },
+        "rank": rank,
+        "world": world,
+        "device": device,
+        "csr_dataset_identity": descriptor["csr_dataset_identity"],
+        "vertex_count": manifest.vertex_count,
+        "edge_count": descriptor["edge_count"],
+        "root": manifest.root,
+        "root_owner": descriptor["root_owner"],
+        "source_extent": [manifest.assets[rank as usize].source_begin, owner_ends[rank as usize]],
+        "status": evidence.status,
+        "reason": evidence.reason,
+        "layer_sizes": evidence.layer_sizes,
+        "visited_count": evidence.visited_count,
+        "completed_through_depth": evidence.layer_sizes.len() - 1,
+        "bfs_seconds": evidence.bfs_seconds,
+        "layer_committed_seconds": evidence.committed,
+        "setup_seconds": setup_seconds,
+        "segment_memory": bfs.memory_geometry(),
+        "plan": descriptor["plan"],
+    });
+    if let Some(receipt) = archive_receipt {
+        report["frontier_archive"] = receipt;
+    }
+    publish(
+        &bfs,
+        &ready,
+        &final_path,
+        &report,
+        &result_identity,
+        rank,
+        archive.as_mut(),
+    )?;
+    bfs.permit_quiesced_reuse();
+    Ok(())
+}
+
+struct Counts {
+    status: &'static str,
+    reason: String,
+    layer_sizes: Vec<u64>,
+    visited_count: u64,
+    committed: Vec<f64>,
+    bfs_seconds: f64,
+}
+
+fn collect_layers(
+    bfs: &mut SegmentedDistributedBfs,
+    domain: u64,
+    seconds: u64,
+    mut archive: Option<&mut LayerArchive>,
+) -> Result<Counts> {
+    let start = Instant::now();
+    let budget = Duration::from_secs(seconds);
+    let stop = || {
+        if CANCELLED.load(Ordering::Relaxed) || crate::job_phase::cancelled() {
+            1
+        } else if seconds > 0 && start.elapsed() >= budget {
+            2
+        } else {
+            0
+        }
+    };
+    let mut layer_sizes = vec![1];
+    let mut committed = vec![0.0];
+    let mut visited_count = 1u64;
+    let mut boundary_stop = bfs.collective_stop(stop())?;
+    let mut archive_ok = append_archive_layer(bfs, &mut archive)?;
+    let (status, reason) = loop {
+        let depth = layer_sizes.len() as u64 - 1;
+        crate::native_fault::layer(depth + 1, depth);
+        if !archive_ok {
+            break ("INCOMPLETE", "CSR_FRONTIER_ARCHIVE_WRITE".into());
+        }
+        if let Some(reason) = stop_reason(boundary_stop) {
+            break ("INCOMPLETE", reason);
+        }
+        match bfs.advance_with_stop(stop, &mut boundary_stop)? {
+            DistributedAdvance::Layer { global, .. } => {
+                visited_count = visited_count
+                    .checked_add(global)
+                    .filter(|&count| count <= domain)
+                    .ok_or("CSR_VISITED_COUNT_EXCEEDS_DOMAIN")?;
+                layer_sizes.push(global);
+                committed.push(start.elapsed().as_secs_f64());
+                crate::native_fault::completed(depth + 1);
+                archive_ok = append_archive_layer(bfs, &mut archive)?;
+            }
+            DistributedAdvance::Complete => break ("COMPLETE", "FRONTIER_EXHAUSTED".to_owned()),
+            DistributedAdvance::Resource { fatal } => {
+                let reason =
+                    stop_reason(boundary_stop).unwrap_or_else(|| format!("RESOURCE_{fatal}"));
+                break ("INCOMPLETE", reason);
+            }
+        }
+    };
+    Ok(Counts {
+        status,
+        reason,
+        layer_sizes,
+        visited_count,
+        committed,
+        bfs_seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
+fn append_archive_layer(
+    bfs: &mut SegmentedDistributedBfs,
+    archive: &mut Option<&mut LayerArchive>,
+) -> Result<bool> {
+    match archive.as_deref_mut() {
+        Some(archive) => archive.append_layer(bfs),
+        None => Ok(true),
+    }
+}
+
+fn stop_reason(code: u32) -> Option<String> {
+    match code {
+        0 => None,
+        1 => Some("CANCELLED".into()),
+        2 => Some("DEADLINE".into()),
+        _ => Some(format!("RESOURCE_{code}")),
+    }
+}
+
+fn publish(
+    bfs: &SegmentedDistributedBfs,
+    ready: &HostAgreement,
+    final_path: &Path,
+    report: &Value,
+    identity: &Value,
+    rank: u32,
+    mut archive: Option<&mut LayerArchive>,
+) -> Result<()> {
+    let temporary = final_path.with_file_name(format!(
+        ".csr-report-rank-{rank}-{}.tmp",
+        std::process::id()
+    ));
+    let mut owns_temporary = false;
+    let mut owns_final = false;
+    let prepared = (|| {
+        crate::job_phase::set("retiring")?;
+        crate::segmented_host_ready::injected("finish-prepare")?;
+        bfs.quiesce()?;
+        if let Some(archive) = archive.as_deref() {
+            archive.sync()?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| format!("CSR_REPORT_STAGE rank={rank} {error}"))?;
+        owns_temporary = true;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, report).map_err(|error| error.to_string())?;
+        writer
+            .into_inner()
+            .map_err(|error| error.to_string())?
+            .sync_all()
+            .map_err(|error| format!("CSR_REPORT_SYNC rank={rank} {error}"))
+    })();
+    let outcome = (|| {
+        ready.agree("finish-prepared", &prepared, Some(identity))?;
+        prepared?;
+        let published = (|| {
+            crate::segmented_host_ready::injected("finish-publish")?;
+            if let Some(archive) = archive.as_deref_mut() {
+                archive.link()?;
+            }
+            // Publish the complete file atomically; a wrong shared rank output
+            // directory must refuse without overwriting or removing a receipt.
+            fs::hard_link(&temporary, final_path)
+                .map_err(|error| format!("CSR_REPORT_PUBLISH rank={rank} {error}"))?;
+            owns_final = true;
+            Ok(())
+        })();
+        ready.agree("finish-published", &published, Some(identity))?;
+        published
+    })();
+    if owns_temporary {
+        let _ = fs::remove_file(temporary);
+    }
+    if outcome.is_err() && owns_final {
+        let _ = fs::remove_file(final_path);
+    }
+    if outcome.is_ok() {
+        if let Some(archive) = archive {
+            archive.keep();
+        }
+    }
+    outcome
+}

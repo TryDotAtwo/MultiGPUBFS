@@ -647,6 +647,29 @@ __global__ void scatter_dense_rank_records(
     }
 }
 
+__global__ void dense_prepare_preexpanded_ranks(
+    DenseAdjacentRankArgs args, const uint64_t* owner_ends, uint32_t* keys,
+    uint32_t* origins, uint64_t* identities) {
+    const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
+    const uint64_t end = owner_ends[args.owner];
+    const bool valid_owner = end > begin && end <= args.domain &&
+        end - begin == args.owner_rows && owner_ends[args.world - 1] == args.domain;
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < args.parents;
+         row += blockDim.x * gridDim.x) {
+        const uint64_t rank = args.parent_locals[row];
+        uint32_t owner = args.world;
+        if (valid_owner && rank < args.domain) {
+            owner = rank >= begin && rank < end ? args.owner
+                : mgbfs_weighted_bitmap_owner(rank, owner_ends, args.world);
+        }
+        const bool valid = owner < args.world;
+        if (!valid) atomicOr(args.error, 8u);
+        keys[row] = valid ? owner : 0;
+        origins[row] = row;
+        identities[row] = valid ? rank : UINT64_MAX;
+    }
+}
+
 template<uint32_t Degree, bool Relative, bool Weighted = false>
 void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
                              uint32_t* keys, uint32_t* origins, uint64_t* identities,
@@ -1174,6 +1197,22 @@ extern "C" int mgbfs_segmented_compact_mixed_weighted_rank_v1(
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
             dense_prepare_product_ranks<true, false, true><<<blocks, 256, 0, route_stream>>>(
                 *input, keys, origins, ids, owner_ends);
+        });
+}
+
+// For this entrypoint only, parent_locals holds pre-expanded global u64
+// destination ranks and parents is their row count. Degree is reserved as
+// zero. Owner geometry uses the agreed weighted intervals; outgoing rows
+// carry only destination ranks, with no source or generator identity.
+extern "C" int mgbfs_segmented_compact_preexpanded_weighted_rank_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, void* scratch,
+    size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends || input->degree) return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
+        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+                    uint32_t* origins, uint64_t* ids) {
+            dense_prepare_preexpanded_ranks<<<blocks, 256, 0, route_stream>>>(
+                *input, owner_ends, keys, origins, ids);
         });
 }
 

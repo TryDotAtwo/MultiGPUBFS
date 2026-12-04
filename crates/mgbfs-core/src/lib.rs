@@ -1,6 +1,7 @@
 //! Versioned CPU contracts. No CUDA dependency and no implicit GPU fallback.
 
 pub mod config;
+pub mod csr;
 pub mod hash;
 pub mod library_memory;
 pub mod lrx_multiset;
