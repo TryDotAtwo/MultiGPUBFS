@@ -23,6 +23,7 @@ from .work_limits import normalize, wire
 CSR_CONTROL_DRAIN_SECONDS = 60
 _CSR_SETUP_SECONDS = 600
 _CSR_EXTERNAL_FEATURES = ("segmented_explicit_csr_v1", "segmented_network_agreement_v1")
+_CLI_STARTUP_PHASES = {"cli-main-enter", "cli-eager-reexec", "cli-policy-ready"}
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 
 
@@ -138,6 +139,17 @@ def run_external_csr_job(cluster, job, output):
     return result
 
 
+def _check_phase_identity(phase, rank, device, sequence):
+    if phase is None:
+        return
+    placement = phase.get("rank"), phase.get("device")
+    # The CLI reports startup before the csr-rank command sets its native rank
+    # and device context. The process PID and job sequence are already present.
+    cli_startup = phase["phase"] in _CLI_STARTUP_PHASES and placement == (None, None)
+    if phase.get("sequence") != str(sequence) or (placement != (rank, device) and not cli_startup):
+        raise RuntimeError(f"CSR_EXTERNAL_PHASE_IDENTITY rank={rank} phase={phase['phase']} placement={placement}")
+
+
 def launch_external_csr_rank(*, store, sequence, device, executable, executable_env, manifest,
                              shard, output, scratch, deadline=None, setup_timeout=_CSR_SETUP_SECONDS):
     """Run one detached `csr-rank` and return its finalized local report path.
@@ -207,10 +219,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                 while job.poll() is None:
                     now = time.perf_counter()
                     phase = _job_phase(job, output, rank, phase_path)
-                    if phase is not None and (
-                        phase.get("rank"), phase.get("device"), phase.get("sequence")
-                    ) != (rank, device, str(sequence)):
-                        raise RuntimeError(f"CSR_EXTERNAL_PHASE_IDENTITY rank={rank}")
+                    _check_phase_identity(phase, rank, device, sequence)
                     if now >= hard_deadline or _rank_stage_expired(
                         phase, time.time(), seconds, now >= setup_deadline
                     ):
@@ -230,6 +239,7 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
 
                     raise _native_rank_failure("CSR_EXTERNAL_NATIVE_RANK_FAILED", rank, job, log_path)
                 phase = _job_phase(job, output, rank, phase_path)
+                _check_phase_identity(phase, rank, device, sequence)
                 if (not delivered or bootstrap.stat().st_size != 128 or phase is None
                         or "retiring" not in phase["entered"]):
                     raise RuntimeError(f"CSR_EXTERNAL_RANK_PHASE_INCOMPLETE rank={rank} log={log_path}")
