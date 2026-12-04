@@ -1,0 +1,436 @@
+"""Explicit outgoing CSR datasets and exact unsigned vertex IDs."""
+
+from dataclasses import dataclass, field
+from hashlib import sha256
+from itertools import accumulate
+import json
+from math import isfinite
+import os
+from pathlib import Path
+from stat import S_ISREG
+from struct import Struct
+from string import hexdigits
+from typing import Iterator
+
+
+_U32_MAX = (1 << 32) - 1
+_U64_MAX = (1 << 64) - 1
+_HEADER = Struct("<8sQQQQ")
+_WORD = Struct("<Q")
+_MAGIC = b"MGCSR1\0\0"
+_DATASET_DOMAIN = b"mgbfs-csr-dataset-v1\0"
+_BACKEND = "EXPERIMENTAL_EXPLICIT_CSR_RANK_PUSH"
+_RANK_REPORT = "report.json"
+_ARCHIVE_FILE = "frontiers.u64le"
+_ARCHIVE_FORMAT = "csr-frontier-u64le-v1"
+_CHUNK_BYTES = 1 << 20
+
+
+def _uint(value, maximum=_U64_MAX):
+    return type(value) is int and 0 <= value <= maximum
+
+
+def _hex(value, length):
+    return isinstance(value, str) and len(value) == length and all(c in hexdigits for c in value)
+
+
+@dataclass(frozen=True)
+class CsrShard:
+    """One immutable MGCSR1 file and the contiguous vertex interval it owns."""
+
+    path: Path
+    source_begin: int
+    source_end: int
+    edge_count: int
+    sha256: str
+
+    def __post_init__(self):
+        if (not _uint(self.source_begin) or not _uint(self.source_end)
+                or self.source_begin >= self.source_end or not _uint(self.edge_count)):
+            raise ValueError("CSR_SHARD_BOUNDS")
+        if self._byte_length > _U64_MAX:
+            raise ValueError("CSR_SHARD_LENGTH")
+        if not _hex(self.sha256, 64):
+            raise ValueError("CSR_SHARD_SHA256")
+        if self.path == "":
+            raise ValueError("CSR_SHARD_PATH")
+        object.__setattr__(self, "path", Path(self.path).resolve())
+        object.__setattr__(self, "sha256", self.sha256.lower())
+
+    @property
+    def _byte_length(self):
+        return _HEADER.size + _WORD.size * (self.source_end - self.source_begin + 1 + self.edge_count)
+
+    def _check_local_header(self, vertex_count):
+        # The native rank verifies the SHA-256, offsets and destinations in
+        # one streaming pass and retains that same opened input.
+        if not self.path.is_file():
+            raise ValueError(f"CSR_SHARD_FILE path={self.path}")
+        with self.path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not S_ISREG(info.st_mode) or info.st_size != self._byte_length:
+                raise ValueError(f"CSR_SHARD_LENGTH path={self.path}")
+            header = _HEADER.pack(
+                _MAGIC, vertex_count, self.source_begin, self.source_end, self.edge_count,
+            )
+            if stream.read(_HEADER.size) != header:
+                raise ValueError(f"CSR_SHARD_HEADER path={self.path}")
+
+
+@dataclass(frozen=True)
+class CsrDataset:
+    """A directed graph sharded by source ID, in physical rank order."""
+
+    vertex_count: int
+    shards: tuple[CsrShard, ...]
+    edge_count: int = field(init=False)
+    identity: str = field(init=False)
+
+    def __post_init__(self):
+        if not _uint(self.vertex_count) or self.vertex_count == 0:
+            raise ValueError("CSR_DATASET_BOUNDS")
+        shards = tuple(self.shards)
+        if not shards or len(shards) > 128 or any(not isinstance(shard, CsrShard) for shard in shards):
+            raise ValueError("CSR_DATASET_SHARDS")
+
+        digest = sha256(_DATASET_DOMAIN)
+        digest.update(_WORD.pack(self.vertex_count))
+        end = edge_count = 0
+        for shard in shards:
+            if shard.source_begin != end or shard.source_end > self.vertex_count:
+                raise ValueError("CSR_DATASET_OWNERS")
+            end = shard.source_end
+            edge_count += shard.edge_count
+            digest.update(_WORD.pack(end))
+            digest.update(_WORD.pack(shard.edge_count))
+            digest.update(bytes.fromhex(shard.sha256))
+        if end != self.vertex_count:
+            raise ValueError("CSR_DATASET_OWNERS")
+        if edge_count > _U64_MAX:
+            raise ValueError("CSR_DATASET_EDGE_COUNT")
+        object.__setattr__(self, "shards", shards)
+        object.__setattr__(self, "edge_count", edge_count)
+        object.__setattr__(self, "identity", digest.hexdigest())
+
+    @classmethod
+    def from_files(cls, paths):
+        """Describe existing MGCSR1 files in rank order by hashing them once."""
+        paths = tuple(Path(path).resolve() for path in paths)
+        if not 1 <= len(paths) <= 128:
+            raise ValueError("CSR_DATASET_SHARDS")
+        vertex_count = None
+        shards = []
+        for rank, path in enumerate(paths):
+            if not path.is_file():
+                raise ValueError(f"CSR_SHARD_FILE path={path}")
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                header = stream.read(_HEADER.size)
+                if not S_ISREG(info.st_mode) or len(header) != _HEADER.size:
+                    raise ValueError(f"CSR_SHARD_HEADER path={path}")
+                magic, domain, begin, end, edges = _HEADER.unpack(header)
+                if (magic != _MAGIC or not begin < end <= domain
+                        or (vertex_count is not None and domain != vertex_count)):
+                    raise ValueError(f"CSR_SHARD_HEADER path={path}")
+                if (begin != (shards[-1].source_end if shards else 0)
+                        or (rank == len(paths) - 1 and end != domain)):
+                    raise ValueError("CSR_DATASET_OWNERS")
+                length = _HEADER.size + _WORD.size * (end - begin + 1 + edges)
+                if length > _U64_MAX or info.st_size != length:
+                    raise ValueError(f"CSR_SHARD_LENGTH path={path}")
+                vertex_count = domain
+                digest = sha256(header)
+                total = len(header)
+                while block := stream.read(_CHUNK_BYTES):
+                    total += len(block)
+                    if total > length:
+                        raise ValueError(f"CSR_SHARD_LENGTH path={path}")
+                    digest.update(block)
+                if total != length:
+                    raise ValueError(f"CSR_SHARD_LENGTH path={path}")
+            shards.append(CsrShard(path, begin, end, edges, digest.hexdigest()))
+        return cls(vertex_count, tuple(shards))
+
+    def _root_owner(self, root):
+        if not _uint(root) or root >= self.vertex_count:
+            raise ValueError("CSR_ROOT_RANGE")
+        return next(rank for rank, shard in enumerate(self.shards) if root < shard.source_end)
+
+    def native_manifest(self, root, devices, batch, max_seconds, packet_job_token, archive_layers):
+        """Prepare the common native manifest after a cheap local file check."""
+        self._root_owner(root)
+        devices = tuple(devices)
+        if (len(devices) != len(self.shards) or len(devices) < 2
+                or any(not _uint(device, _U32_MAX) for device in devices)):
+            raise ValueError("CSR_MANIFEST_GEOMETRY")
+        if not _uint(batch, _U32_MAX) or batch == 0:
+            raise ValueError("CSR_MANIFEST_BATCH")
+        if max_seconds is None:
+            max_seconds = 0
+        if not _uint(max_seconds):
+            raise ValueError("INVALID_MAX_SECONDS")
+        if not _hex(packet_job_token, 32):
+            raise ValueError("SEGMENT_PACKET_JOB_TOKEN_INVALID")
+        if type(archive_layers) is not bool:
+            raise ValueError("CSR_MANIFEST_ARCHIVE_LAYERS")
+
+        for shard in self.shards:
+            shard._check_local_header(self.vertex_count)
+        return {
+            "schema": 1,
+            "vertex_count": self.vertex_count,
+            "root": root,
+            "devices": list(devices),
+            "batch": batch,
+            "max_seconds": max_seconds,
+            "packet_job_token": packet_job_token.lower(),
+            "assets": [
+                {"source_begin": shard.source_begin, "source_end": shard.source_end,
+                 "edge_count": shard.edge_count, "sha256": shard.sha256}
+                for shard in self.shards
+            ],
+            "archive_layers": archive_layers,
+        }
+
+
+@dataclass(frozen=True)
+class CsrTraversalResult:
+    """A committed BFS result with optional immutable rank-local frontier files."""
+
+    output: Path
+    report: dict
+
+    @property
+    def status(self):
+        return self.report["status"]
+
+    @property
+    def reason(self):
+        return self.report["reason"]
+
+    @property
+    def root(self):
+        return self.report["root"]
+
+    @property
+    def layer_sizes(self):
+        return tuple(self.report["layer_sizes"])
+
+    @property
+    def visited_count(self):
+        return self.report["visited_count"]
+
+    @property
+    def completed_through_depth(self):
+        return self.report["completed_through_depth"]
+
+    @property
+    def archive_through_depth(self):
+        return self.report["archive_through_depth"]
+
+    @property
+    def backend(self):
+        return self.report["backend"]
+
+    @property
+    def rank_reports(self):
+        return tuple(self.report["rank_reports"])
+
+    @property
+    def bfs_seconds(self):
+        return self.report["bfs_seconds"]
+
+    @property
+    def setup_seconds(self):
+        return self.report["setup_seconds"]
+
+    @property
+    def layer_committed_seconds(self):
+        return tuple(self.report["layer_committed_seconds"])
+
+    def iter_ids(self, depth: int) -> Iterator[int]:
+        """Yield exact IDs at depth from each rank in rank order.
+
+        Each immutable file's SHA-256 comes from the native writer. Iteration
+        checks the byte length and checks each decoded ID against its owner
+        interval. It reads only the requested layer.
+        """
+        if not _uint(depth):
+            raise ValueError("CSR_ARCHIVE_INVALID_DEPTH")
+        if self.report["result_contract"] != "layer_counts_and_rank_frontiers":
+            raise RuntimeError("CSR_ARCHIVE_NOT_SAVED")
+        last = self.archive_through_depth
+        if last is None or depth > last:
+            raise IndexError(f"CSR_ARCHIVE_DEPTH_UNAVAILABLE depth={depth} completed_through_depth={last}")
+        for receipt, rank in zip(self.report["rank_receipts"], self.rank_reports, strict=True):
+            metadata = rank["frontier_archive"]
+            offsets = receipt["frontier_byte_offsets"]
+            begin, end = rank["source_extent"]
+            directory = _under_output(self.output, self.output / Path(receipt["report"]).parent)
+            path = _rank_file(directory, _ARCHIVE_FILE)
+            with path.open("rb") as stream:
+                _check_archive_size(stream, metadata["byte_length"], rank["rank"])
+                stream.seek(offsets[depth])
+                remaining = offsets[depth + 1] - offsets[depth]
+                while remaining:
+                    size = min(remaining, _CHUNK_BYTES)
+                    block = stream.read(size)
+                    if len(block) != size:
+                        raise RuntimeError(f"CSR_ARCHIVE_SHORT_READ rank={rank['rank']} depth={depth}")
+                    for (vertex,) in _WORD.iter_unpack(block):
+                        if not begin <= vertex < end:
+                            raise RuntimeError(f"CSR_ARCHIVE_VERTEX_OWNER rank={rank['rank']} depth={depth}")
+                        yield vertex
+                    remaining -= size
+                _check_archive_size(stream, metadata["byte_length"], rank["rank"])
+
+
+def _under_output(output, path):
+    resolved = path.resolve()
+    if resolved == output or not resolved.is_relative_to(output):
+        raise RuntimeError("CSR_RANK_OUTPUT_LOCATION")
+    return resolved
+
+
+def _rank_file(directory, name):
+    path = directory / name
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"CSR_RANK_FILE path={path}")
+    return path
+
+
+def _seconds(value):
+    return type(value) in (int, float) and 0 <= value <= _U64_MAX and isfinite(value)
+
+
+def _check_archive_size(stream, expected, rank):
+    info = os.fstat(stream.fileno())
+    if not S_ISREG(info.st_mode) or info.st_size != expected:
+        raise RuntimeError(f"CSR_ARCHIVE_SIZE rank={rank} expected={expected} actual={info.st_size}")
+
+
+def _validate_archive(directory, report, layer_sizes, owner):
+    rank = report["rank"]
+    metadata = report.get("frontier_archive")
+    if (not isinstance(metadata, dict) or metadata.get("format") != _ARCHIVE_FORMAT
+            or metadata.get("file") != _ARCHIVE_FILE or not _hex(metadata.get("sha256"), 64)):
+        raise RuntimeError(f"CSR_ARCHIVE_METADATA rank={rank}")
+    rows = metadata.get("rows_by_depth")
+    byte_length = metadata.get("byte_length")
+    last = metadata.get("completed_through_depth")
+    expected_layers = len(layer_sizes) - (report["reason"] == "CSR_FRONTIER_ARCHIVE_WRITE")
+    if (not isinstance(rows, list) or len(rows) != expected_layers
+            or any(not _uint(n) or n > layer_sizes[depth] for depth, n in enumerate(rows))
+            or (rows and (not _uint(last) or last != len(rows) - 1 or rows[0] != int(rank == owner)))
+            or (not rows and last is not None)):
+        raise RuntimeError(f"CSR_ARCHIVE_LAYER_METADATA rank={rank}")
+    offsets = [count * _WORD.size for count in accumulate(rows, initial=0)]
+    begin, end = report["source_extent"]
+    if not _uint(byte_length) or byte_length != offsets[-1] or byte_length > (end - begin) * _WORD.size:
+        raise RuntimeError(f"CSR_ARCHIVE_LAYER_METADATA rank={rank}")
+    path = _rank_file(directory, _ARCHIVE_FILE)
+    with path.open("rb") as stream:
+        _check_archive_size(stream, byte_length, rank)
+    return rows, offsets
+
+
+def collect_csr_result(dataset, root, output, rank_paths, archive_layers, *, devices=None):
+    """Merge finalized rank receipts without transferring or rehashing payloads."""
+    owner = dataset._root_owner(root)
+    output = Path(output).resolve()
+    rank_paths = tuple(map(Path, rank_paths))
+    world = len(dataset.shards)
+    devices = None if devices is None else tuple(devices)
+    if (len(rank_paths) != world or type(archive_layers) is not bool
+            or (devices is not None and (len(devices) != world
+                                         or any(not _uint(device, _U32_MAX) for device in devices)))):
+        raise RuntimeError("CSR_RANK_GEOMETRY")
+    contract = "layer_counts_and_rank_frontiers" if archive_layers else "layer_counts"
+    reports, receipts, local_rows = [], [], []
+    used_directories = set()
+    expected = {
+        "schema": 1, "world": world, "vertex_count": dataset.vertex_count,
+        "edge_count": dataset.edge_count, "root": root, "root_owner": owner,
+    }
+    agreed = ("status", "reason", "layer_sizes", "visited_count", "completed_through_depth", "plan")
+    for rank, (path, shard) in enumerate(zip(rank_paths, dataset.shards)):
+        directory = _under_output(output, path.parent if path.name == _RANK_REPORT else path)
+        if directory in used_directories:
+            raise RuntimeError("CSR_RANK_OUTPUT_DUPLICATE")
+        used_directories.add(directory)
+        path = _rank_file(directory, _RANK_REPORT)
+        with path.open("rb") as stream:
+            report = json.load(stream)
+        extent = [shard.source_begin, shard.source_end]
+        if (not isinstance(report, dict)
+                or any(not _uint(report.get(key)) or report[key] != value for key, value in expected.items())
+                or not _uint(report.get("rank")) or report["rank"] != rank
+                or not _uint(report.get("device"), _U32_MAX)
+                or (devices is not None and report["device"] != devices[rank])
+                or not isinstance(report.get("source_extent"), list)
+                or any(not _uint(end) for end in report["source_extent"])
+                or report["source_extent"] != extent
+                or report.get("csr_dataset_identity") != dataset.identity
+                or report.get("backend") != _BACKEND
+                or report.get("result_contract") != contract):
+            raise RuntimeError(f"CSR_RANK_IDENTITY rank={rank}")
+
+        layers = report.get("layer_sizes")
+        visited = report.get("visited_count")
+        completed = report.get("completed_through_depth")
+        status = report.get("status")
+        reason = report.get("reason")
+        if (not isinstance(layers, list) or not layers or layers[0] != 1
+                or any(not _uint(size) or size == 0 for size in layers)
+                or not _uint(visited) or visited != sum(layers) or visited > dataset.vertex_count
+                or not _uint(completed) or completed != len(layers) - 1
+                or status not in ("COMPLETE", "INCOMPLETE")
+                or not isinstance(reason, str) or not reason
+                or (status == "COMPLETE") != (reason == "FRONTIER_EXHAUSTED")
+                or not isinstance(report.get("plan"), dict)
+                or (reports and any(report[key] != reports[0][key] for key in agreed))):
+            raise RuntimeError(f"CSR_RANK_LAYER_CONSENSUS rank={rank}")
+        times = report.get("layer_committed_seconds")
+        bfs_seconds = report.get("bfs_seconds")
+        if (not isinstance(times, list) or len(times) != len(layers)
+                or any(not _seconds(t) for t in times)
+                or any(t1 > t2 for t1, t2 in zip(times, times[1:]))
+                or not _seconds(bfs_seconds) or bfs_seconds < times[-1]
+                or not _seconds(report.get("setup_seconds"))):
+            raise RuntimeError(f"CSR_RANK_TIMINGS rank={rank}")
+
+        receipt = {"rank": rank, "report": path.relative_to(output).as_posix()}
+        if archive_layers:
+            rows, offsets = _validate_archive(directory, report, layers, owner)
+            local_rows.append(rows)
+            receipt["frontier_archive"] = (directory / _ARCHIVE_FILE).relative_to(output).as_posix()
+            receipt["frontier_byte_offsets"] = offsets
+        elif "frontier_archive" in report or reason == "CSR_FRONTIER_ARCHIVE_WRITE":
+            raise RuntimeError(f"CSR_ARCHIVE_UNEXPECTED rank={rank}")
+        reports.append(report)
+        receipts.append(receipt)
+
+    first = reports[0]
+    archive_through_depth = None
+    if archive_layers:
+        for depth, rows in enumerate(zip(*local_rows)):
+            if sum(rows) != first["layer_sizes"][depth]:
+                raise RuntimeError(f"CSR_ARCHIVE_GLOBAL_LAYER_ROWS depth={depth}")
+            archive_through_depth = depth
+    report = {
+        **expected,
+        **{key: first[key] for key in agreed},
+        "backend": _BACKEND,
+        "result_contract": contract,
+        "csr_dataset_identity": dataset.identity,
+        "archive_through_depth": archive_through_depth,
+        "devices": [rank["device"] for rank in reports],
+        "rank_reports": reports,
+        "rank_receipts": receipts,
+        "bfs_seconds": max(rank["bfs_seconds"] for rank in reports),
+        "setup_seconds": max(rank["setup_seconds"] for rank in reports),
+        "layer_committed_seconds": [
+            max(values) for values in zip(*(rank["layer_committed_seconds"] for rank in reports))
+        ],
+    }
+    return CsrTraversalResult(output, report)

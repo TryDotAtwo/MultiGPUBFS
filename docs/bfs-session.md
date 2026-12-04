@@ -36,6 +36,31 @@ python -m multigpubfs run graph.json results/paths --gpus 2 \
   --targets '[[1,0,2],[2,1,0]]' --direction bidirectional --goal-mode window --extra-steps 2
 ```
 
+## Explicit CSR graphs
+
+Use `traverse_csr()` for a directed graph stored in outgoing CSR shards. The native CSR path takes one SHA-256-pinned MGCSR1 file per selected GPU. The contiguous shard intervals cover vertex IDs `0` through `vertex_count - 1` and determine GPU ownership. Each rank validates and streams its own shard.
+
+```python
+from multigpubfs import CsrDataset, CsrShard, open_session
+
+dataset = CsrDataset(vertex_count=vertices, shards=[
+    CsrShard("rank-0.mgcsr", 0, boundary, edges0, sha256_rank0),
+    CsrShard("rank-1.mgcsr", boundary, vertices, edges1, sha256_rank1),
+])
+with open_session(gpus=2) as session:
+    result = session.traverse_csr(dataset, root=0, save_all_states=True)
+    print(result.layer_sizes)
+    if result.archive_through_depth is not None:
+        for vertex_id in result.iter_ids(result.archive_through_depth):
+            print(vertex_id)
+```
+
+`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. This entry point uses the native weighted Dense Push path on one host with at least two GPUs. Each call starts a bounded group of native rank processes.
+
+Use `CsrDataset.from_files(["rank-0.mgcsr", "rank-1.mgcsr"])` to read and hash prepared local files. Supplying existing `CsrShard` descriptors avoids an extra read of the graph data in Python.
+
+MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is followed by the domain size, source start, exclusive source end, and edge count. Then come the source rows' `vertex_count_in_shard + 1` offsets and the destination IDs. The first offset is zero and the last is the edge count. Duplicate edges and self-loops are valid.
+
 ## Memory, tuning and repeated work
 
 Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4Г— pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.

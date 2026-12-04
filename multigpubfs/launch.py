@@ -204,6 +204,12 @@ def _window_shards(env):
  return int(text)
 
 
+def _fresh_loopback_packet_address():
+ with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+  probe.bind(('127.0.0.1',0))
+  return f'127.0.0.1:{probe.getsockname()[1]}'
+
+
 def _compact_path_env(native,env,world,bidirectional,*,external):
  if world<2:raise ValueError('NATIVE_PATH_COMPACT_REQUIRES_MULTIPLE_GPUS')
  address=env.get(_PACKET_ADDR)
@@ -214,10 +220,7 @@ def _compact_path_env(native,env,world,bidirectional,*,external):
   _require_segmented_path_capabilities(info,bidirectional,window=env.get(_PATH_SEGMENTED_WINDOW)=='1')
  elif info.get(_compact_path_capability(bidirectional)) is not True:
   raise RuntimeError('NATIVE_PATH_COMPACT_UNAVAILABLE: rebuild the native executable and CUDA library')
- if address is None:
-  with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
-   probe.bind(('127.0.0.1',0))
-   address=f'127.0.0.1:{probe.getsockname()[1]}'
+ if address is None:address=_fresh_loopback_packet_address()
  return dict(env,**{_PACKET_ADDR:address,_PACKET_RING:'3',_PACKET_RX:'3'})
 
 def _check_memory_backend_receipt(report,backend):
@@ -232,9 +235,9 @@ def _receipt(output,digest):
  if hashlib.sha256((output/'states.json').read_bytes()).hexdigest()!=report['states_sha256']:raise RuntimeError('GRAPH_RECEIPT_CHECKSUM')
  return report
 
-def _job_phase(job,output,rank):
+def _job_phase(job,output,rank,phase_path=None):
  if hasattr(job,'phase'):return job.phase()
- path=Path(output)/('rank-'+str(rank)+'.phase.json')
+ path=Path(output)/f'rank-{rank}.phase.json' if phase_path is None else phase_path
  try:
   from .metadata_io import read_json
   value=read_json(path)
@@ -332,6 +335,126 @@ def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0):
  return [getattr(job,'pid',None) for job in jobs if job.poll() is None]
 
 from .work_limits import normalize, wire, remaining as remaining_work, phase_expired
+
+
+def _rank_environment(env,devices,rank,phase_path):
+ return dict(env,RANK=str(rank),WORLD_SIZE=str(len(devices)),LOCAL_RANK=str(devices[rank]),
+             MGBFS_JOB_PHASE_PATH=str(phase_path))
+
+
+def _rank_stage_expired(phase,wall_now,max_seconds,setup_expired):
+ # Detached CSR readiness votes change the current phase name. Its top-level
+ # milestones remain in entered even while a readiness vote is in progress.
+ entered={} if phase is None else phase['entered']
+ for stage in ('retiring','bfs'):
+  if stage in entered:
+   return phase_expired({'phase':stage,'entered':entered},wall_now,max_seconds)
+ return setup_expired
+
+
+def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadline_error=None,
+                         cancel_at=None,phase_files=None,setup_timeout=None):
+ """Wait for one local rank group, including resident jobs with a cancel signal."""
+ def read_phases():
+  return [_job_phase(job,output,rank,None if phase_files is None else phase_files[rank])
+          for rank,job in enumerate(jobs)]
+
+ next_phase_check=0.;log_cursors={};cancel_requested=False
+ while any(job.poll() is None for job in jobs):
+  failed=[(rank,job.returncode) for rank,job in enumerate(jobs) if job.poll() not in (None,0)]
+  if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
+  now=time.monotonic()
+  if deadline is not None and now>=deadline:raise deadline_error()
+  if cancel_at is not None and not cancel_requested and now>=cancel_at:
+   for job in jobs:
+    if job.poll() is None:job.request_cancel()
+   cancel_requested=True
+  if now>=next_phase_check:
+   log_faults=_native_log_faults(jobs,output,log_cursors)
+   if log_faults:_raise_native_rank_failure([(rank,1) for rank,_ in log_faults],log_faults)
+   phases=read_phases()
+   failed=_phase_failures(phases)
+   if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
+   if setup_timeout is None:
+    timed_out=any(phase_expired(phase,time.time(),max_seconds) for phase in phases if phase is not None)
+    timed_out=timed_out or (not all(phases) and now-started>(max_seconds or 0)+1200)
+   else:
+    wall_now=time.time()
+    timed_out=any(_rank_stage_expired(phase,wall_now,max_seconds,now-started>setup_timeout)
+                  for job,phase in zip(jobs,phases) if job.poll() is None)
+   if timed_out:raise RuntimeError('DISTRIBUTED_COMPLETION_TIMEOUT: worker state remains in rank logs; no restart')
+   next_phase_check=now+.05
+  time.sleep(.002)
+ failed=[(rank,job.returncode) for rank,job in enumerate(jobs) if job.returncode]
+ if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
+ phases=read_phases()
+ failed=_phase_failures(phases)
+ if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
+ if setup_timeout is not None:
+  failed=[(rank,1) for rank,phase in enumerate(phases) if phase is None or 'retiring' not in phase['entered']]
+  if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_PHASE_MISSING '+repr(failed))
+
+
+def _capture_rank_failure(jobs,output,error,*,when):
+ from .failure_evidence import preserve_native_failure
+ preserve_native_failure(jobs,output,error,when=when)
+ if (when=='before_cleanup' and isinstance(error,RuntimeError)
+     and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE'):
+  error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
+
+
+def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_seconds,
+                       packet_control_addr=None,phase_files=None):
+ """Launch detached local CSR ranks; callers validate rank reports separately.
+
+ Each command contains the native arguments starting with 'csr-rank', ordered
+ by rank. All ranks use the same manifest and a fresh attempt bootstrap path.
+ The manifest owns the BFS limit, which must agree with max_seconds here. The
+ launcher owns the local packet address and the bounded setup and teardown.
+ """
+ commands=tuple(tuple(map(str,command)) for command in commands)
+ devices=tuple(devices)
+ if not 2<=len(devices)<=128 or len(set(devices))!=len(devices) or len(commands)!=len(devices):
+  raise ValueError('CSR_LOCAL_RANK_GEOMETRY')
+ if any(len(command)!=6 or command[0]!='csr-rank' or command[2]!=str(rank)
+        or command[1]!=commands[0][1] or command[4]!=commands[0][4]
+        for rank,command in enumerate(commands)):
+  raise ValueError('CSR_LOCAL_RANK_COMMANDS')
+ output=Path(output)
+ phase_files=tuple(map(Path,phase_files)) if phase_files is not None else tuple(
+  output/f'rank-{rank}.phase.json' for rank in range(len(devices)))
+ if len(phase_files)!=len(devices) or len(set(phase_files))!=len(devices):
+  raise ValueError('CSR_LOCAL_RANK_PHASE_FILES')
+ for path in phase_files:
+  if path.exists():raise FileExistsError(path)
+ max_seconds=normalize(max_seconds)
+ address=_fresh_loopback_packet_address() if packet_control_addr is None else packet_control_addr
+ host,_,port=address.rpartition(':')
+ if host!='127.0.0.1' or not port.isascii() or not port.isdecimal() or not 0<int(port)<65536:
+  raise ValueError('CSR_LOCAL_PACKET_ADDRESS')
+ env=dict(executable_env,MGBFS_EXPERIMENTAL_SEGMENTED24='1',MGBFS_SEGMENT_EXACT_EXCHANGE='1',
+          MGBFS_SEGMENT_EXTERNAL_LINK='0',MGBFS_DENSE_LOCAL_DIRECT_RANK='0')
+ env.update({_PACKET_ADDR:address,_PACKET_BIND:address})
+ env.setdefault(_PACKET_RING,'3')
+ env.setdefault(_PACKET_RX,'3')
+ jobs=[];started=time.monotonic()
+ try:
+  for rank,command in enumerate(commands):
+   with (output/f'rank-{rank}.log').open('x') as log:
+    jobs.append(subprocess.Popen([str(executable),*command],
+                env=_rank_environment(env,devices,rank,phase_files[rank]),
+                stdout=log,stderr=subprocess.STDOUT))
+  _supervise_rank_jobs(jobs,output,started,max_seconds,phase_files=phase_files,setup_timeout=600)
+ except BaseException as error:
+  try:
+   _capture_rank_failure(jobs,output,error,when='before_cleanup')
+  finally:
+   survivors=_stop_rank_jobs(jobs)
+   if survivors:error.args=(str(error)+'; DISTRIBUTED_TEARDOWN_INCOMPLETE pids='+repr(survivors),)
+   _capture_rank_failure(jobs,output,error,when='after_cleanup')
+  raise
+ return {'launch_wall_seconds':time.monotonic()-started,'rank_worker_pids':[job.pid for job in jobs]}
+
 
 def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
  """Launch on all visible GPUs by default, or an explicit device/device list.
@@ -1018,7 +1141,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     history_root=tempfile.mkdtemp(prefix='mgbfs-history-',dir=native_env[_COLD_HISTORY_ENV[0]])
    for rank in range(len(devices)):
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
-    env=dict(native_env,RANK=str(rank),WORLD_SIZE=str(len(devices)),LOCAL_RANK=str(devices[rank]),MGBFS_JOB_PHASE_PATH=str(output/f'rank-{rank}.phase.json'))
+    env=_rank_environment(native_env,devices,rank,output/f'rank-{rank}.phase.json')
     if history_root is not None:env[_COLD_HISTORY_ENV[0]]=history_root
     from .generic_session import launch as launch_rank
     argv=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))]
@@ -1037,33 +1160,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      jobs.append(subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT))
     else:
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
-   next_phase_check=0.;log_cursors={};cancel_requested=False
-   while any(p.poll() is None for p in jobs):
-    failed=[(rank,p.returncode) for rank,p in enumerate(jobs) if p.poll() not in (None,0)]
-    if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
-    now=time.monotonic()
-    if _profile_deadline is not None and now>=_profile_deadline:raise pilot_timeout_error()
-    if (_resident_owner_pilot is not None and not cancel_requested
-        and now>=_resident_owner_pilot.cancel_at):
-     for job in jobs:
-      if job.poll() is None:job.request_cancel()
-     cancel_requested=True
-    if now>=next_phase_check:
-     log_faults=_native_log_faults(jobs,output,log_cursors)
-     if log_faults:_raise_native_rank_failure([(rank,1) for rank,_ in log_faults],log_faults)
-     phases=[_job_phase(p,output,rank) for rank,p in enumerate(jobs)]
-     failed=_phase_failures(phases)
-     if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
-     timed_out=any(
-      phase_expired(phase,time.time(),max_seconds)
-      for phase in phases if phase is not None)
-     if timed_out or (not all(phases) and now-started>(max_seconds or 0)+1200):raise RuntimeError('DISTRIBUTED_COMPLETION_TIMEOUT: worker state remains in rank logs; no restart')
-     next_phase_check=now+.05
-    time.sleep(.002)
-   failed=[(rank,p.returncode) for rank,p in enumerate(jobs) if p.returncode]
-   if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
-   failed=_phase_failures([_job_phase(p,output,rank) for rank,p in enumerate(jobs)])
-   if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
+   _supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
+                        deadline_error=pilot_timeout_error,
+                        cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at)
    if soft_profile and time.monotonic()>=_profile_deadline:raise PilotWallDeadline()
 
   except BaseException as error:
@@ -1072,9 +1171,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     error.diagnostics=dict(admission_wall_seconds=admission_seconds,launch_wall_seconds=time.monotonic()-started,
                            soft_deadline_ms_by_rank=soft_ms_by_rank,
                            rank_phases=_pilot_rank_phases(jobs,output,devices,spawned_unix))
-   from .failure_evidence import preserve_native_failure
-   preserve_native_failure(jobs,output,error,when='before_cleanup')
-   if isinstance(error,RuntimeError) and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE':error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
+   _capture_rank_failure(jobs,output,error,when='before_cleanup')
    raise
   finally:
    portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
@@ -1113,9 +1210,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if note is not None:
     if failure is not None:failure.args=(str(failure)+'; '+note,)
     else:cleanup_error=RuntimeError(note)
-   if failure is not None:
-    from .failure_evidence import preserve_native_failure
-    preserve_native_failure(jobs,output,failure,when='after_cleanup')
+   if failure is not None:_capture_rank_failure(jobs,output,failure,when='after_cleanup')
    for log in logs:log.close()
    if (preseed_refusal and jobs and note is None
        and (selection is None or

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -14,12 +15,13 @@ import time
 
 from . import generic_session
 from .artifact_paths import artifact_path
+from .csr import CsrDataset, CsrTraversalResult, collect_csr_result
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
     _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
     _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
-    _compact_path_capability, _require_memory_backend, _require_segmented_path_capabilities,
-    _supports_segmented_path, run_graph,
+    _compact_path_capability, _native_key_info, _require_memory_backend, _require_segmented_path_capabilities,
+    _supports_segmented_path, launch_csr_workers, run_graph,
 )
 from .memory_admission import (
     DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS, TraversalOutput, automatic_dense,
@@ -29,6 +31,7 @@ from .memory_admission import (
 from .native_distribution import native_runtime
 from .process_control import query as native_query
 from .process_control import startup_timeout, startup_timeout_error
+from .work_limits import normalize as normalize_work_seconds, wire as wire_work_seconds
 
 
 _session_lock = threading.RLock()
@@ -488,6 +491,57 @@ class BfsSession:
         if distributed_enabled and capabilities.get("graph_path_nearest_distributed_v1") is True:
             return native, env, tuple(devices), True
         return None
+
+    def traverse_csr(self, dataset: CsrDataset, *, root: int, output=None, max_seconds=None,
+                     save_all_states=False) -> CsrTraversalResult:
+        """Traverse a directed CSR dataset prepared with one shard per local GPU."""
+        from .cluster import current_cluster
+
+        if not isinstance(dataset, CsrDataset):
+            raise TypeError("dataset must be a CsrDataset")
+        if type(save_all_states) is not bool:
+            raise TypeError("save_all_states must be a bool")
+        seconds = normalize_work_seconds(max_seconds)
+        with self._lock:
+            if self._scope is None:
+                raise RuntimeError("BFS_SESSION_REQUIRES_CONTEXT")
+            if current_cluster() is not None:
+                raise ValueError("CSR_TRAVERSAL_REQUIRES_LOCAL_SESSION")
+
+            native, env = self._native_runtime()
+            devices = self._native_devices(native, env)
+            manifest = dataset.native_manifest(
+                root=root, devices=devices, batch=4096, max_seconds=wire_work_seconds(seconds),
+                packet_job_token=secrets.token_hex(16), archive_layers=save_all_states,
+            )
+            if _native_key_info(native, env).get("segmented_explicit_csr_v1") is not True:
+                raise RuntimeError("CSR_NATIVE_ABI_UNAVAILABLE: a matching Linux CUDA runtime is required")
+
+            destination = self._output(output)
+            self._release_path_memory()
+            self._pool.release_memory()
+            destination.mkdir(parents=True, exist_ok=False)
+            configuration = destination / "launch.json"
+            configuration.write_text(json.dumps(manifest), encoding="utf-8")
+            rank_paths = tuple(destination / f"rank-{rank}" for rank in range(len(devices)))
+            with tempfile.TemporaryDirectory(prefix=".csr-control-", dir=destination) as scratch:
+                bootstrap = Path(scratch) / "nccl-id"
+                commands = [
+                    ("csr-rank", configuration, rank, shard.path, bootstrap, rank_path)
+                    for rank, (shard, rank_path) in enumerate(zip(dataset.shards, rank_paths, strict=True))
+                ]
+                launch = launch_csr_workers(
+                    executable=native, executable_env=env, commands=commands, devices=devices,
+                    output=destination, max_seconds=seconds,
+                )
+            result = collect_csr_result(
+                dataset, root, destination, rank_paths, archive_layers=save_all_states, devices=devices,
+            )
+            result.report.update(launch)
+            temporary = destination / ".report.json.tmp"
+            temporary.write_text(json.dumps(result.report, indent=2), encoding="utf-8")
+            temporary.replace(destination / "report.json")
+            return result
 
     def traverse(self, graph, *, start=None, preset="balanced", output=None, max_seconds=None,
                  native_options=None, save_all_states=False, atlas_token=None, atlas_author=None):
