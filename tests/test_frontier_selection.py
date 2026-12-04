@@ -1937,6 +1937,28 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
         assert set(pull_arms({"MGBFS_DENSE_XOR_PULL": "0"})) == {key}
         assert set(pull_arms(archive=True)) == {key}
 
+        def prefilter_arms(env=None, *, archive=False, compact=world > 1):
+            return ranked_dense_arms(
+                graph, candidate, 4, {**caps, "bitmap_dense_rank_prefilter_auto_v1": True},
+                env or {}, world=world, compact_allowed=compact, save_all_states=archive,
+            )
+
+        prefilter = prefilter_arms()
+        if world > 1:
+            arm = prefilter["ranked_dense_product_prefilter"]
+            assert set(prefilter) == {key, "ranked_dense_product_prefilter"}
+            assert arm.domain == arms[key].domain
+            control_args, control_env = arms[key].memory.compile_launch({})
+            assert arm.memory.compile_launch({}) == (
+                control_args, {**control_env, "MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "auto"},
+            )
+        else:
+            assert set(prefilter) == {key}
+        assert set(prefilter_arms({"MGBFS_SEGMENT_DENSE_RANK_PREFILTER": "0"})) == {key}
+        assert set(prefilter_arms({"MGBFS_DENSE_XOR_PULL": "auto"})) == {key}
+        assert set(prefilter_arms(archive=True)) == {key}
+        assert set(prefilter_arms(compact=False)) == {key}
+
         def generation_arms(env=None, *, archive=False):
             return ranked_dense_arms(
                 graph, candidate, 4, {**caps, "bitmap_dense_generation_transfer_v1": True},

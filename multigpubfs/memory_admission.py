@@ -1096,6 +1096,24 @@ def _dense_direct_owner_arms(product, capabilities, env, world):
     }
 
 
+def _dense_rank_prefilter_arms(graph, product, capabilities, env, world, *, materialized=None):
+    if (world <= 1 or capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is not True
+            or "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" in env
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return {}
+    arms = {}
+    if product is not None:
+        workers = replace(product.memory.workers, rank_prefilter="auto")
+        arms["ranked_dense_product_prefilter"] = replace(
+            product, memory=replace(product.memory, workers=workers),
+        )
+    if materialized is not None:
+        adjacent = _cyclic_adjacent_prefilter(graph, materialized.memory, capabilities, env, world)
+        if adjacent is not None:
+            arms[CYCLIC_ADJACENT_PREFILTER_ARM] = replace(materialized, memory=adjacent)
+    return arms
+
+
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
                       world=1, same_host=False, rank_nodes=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
@@ -1119,6 +1137,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
                 arms.update(_dense_generation_arms(graph, candidate, domain, product, capabilities, env, world))
                 arms.update(_dense_direct_owner_arms(product, capabilities, env, world))
                 arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
+                arms.update(_dense_rank_prefilter_arms(graph, product, capabilities, env, world))
         return arms
     if candidate.workers.dense_weighted_interval == "1":
         if compact_allowed and not save_all_states:
@@ -1163,18 +1182,10 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_direct_owner_arms(product, capabilities, env, world))
-    if (compact_allowed and world > 1
-            and capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is True
-            and "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" not in env
-            and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
-        if product is not None:
-            workers = replace(product.memory.workers, rank_prefilter="auto")
-            arms["ranked_dense_product_prefilter"] = RankedDenseArm(
-                replace(product.memory, workers=workers), product.domain,
-            )
-        adjacent = _cyclic_adjacent_prefilter(graph, materialized, capabilities, env, world)
-        if adjacent is not None:
-            arms[CYCLIC_ADJACENT_PREFILTER_ARM] = RankedDenseArm(adjacent, domain)
+    if compact_allowed:
+        arms.update(_dense_rank_prefilter_arms(
+            graph, product, capabilities, env, world, materialized=RankedDenseArm(materialized, domain),
+        ))
     if compact_allowed and not save_all_states:
         arms.update(_distributed_dense_xor_pull_arms(graph, product, world, capabilities, env))
     if (product is not None and compact_allowed and 1 < world <= 128
