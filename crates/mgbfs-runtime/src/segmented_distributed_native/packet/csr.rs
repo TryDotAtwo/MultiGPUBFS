@@ -17,6 +17,8 @@ use std::{ffi::c_void, mem::size_of, ptr, slice};
 const TILE_ROWS: u32 = 4096;
 pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
+pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
+    b"mgbfs_segmented_compact_preexpanded_local_rank_v1\0";
 
 pub(super) struct Producer {
     shard: CsrShard,
@@ -165,7 +167,7 @@ fn filter_remote_destinations(rows: &mut [u64], local_begin: u64, local_end: u64
 pub(super) struct PreexpandedRankRoute(DenseWeightedAdjacentRouteFn);
 
 impl PreexpandedRankRoute {
-    /// The caller must resolve PREEXPANDED_ROUTE_SYMBOL and check it is non-null.
+    /// The caller must resolve a matching preexpanded route ABI and check it is non-null.
     pub(super) unsafe fn from_symbol(symbol: *mut c_void) -> Self {
         Self(unsafe { std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(symbol) })
     }
@@ -183,7 +185,7 @@ impl PreexpandedRankRoute {
         &self,
         mut args: DenseAdjacentRankArgs,
         owner_ends: *const u64,
-        scratch: &RawBuffer,
+        scratch: Option<&RawBuffer>,
         producer_rows: u32,
         stream: *mut c_void,
     ) -> Result<()> {
@@ -198,19 +200,19 @@ impl PreexpandedRankRoute {
             return Err("CSR_PACKET_PREEXPANDED_ROUTE_GEOMETRY".into());
         }
         args.degree = 0;
-        crate::generic_native::checked!(
-            mgbfs_segmented_compact_preexpanded_weighted_rank_v1,
-            unsafe {
-                (self.0)(
-                    &args,
-                    owner_ends,
-                    scratch.ptr,
-                    scratch.bytes,
-                    max_rows,
-                    stream,
-                )
-            }
-        )
+        let (scratch, scratch_bytes) = match scratch {
+            Some(buffer) => (buffer.ptr, buffer.bytes),
+            None if args.world == 1 => (ptr::null_mut(), 0),
+            None => return Err("SEGMENT_PACKET_ROUTE_SCRATCH".into()),
+        };
+        let symbol = if args.world == 1 {
+            "mgbfs_segmented_compact_preexpanded_local_rank_v1"
+        } else {
+            "mgbfs_segmented_compact_preexpanded_weighted_rank_v1"
+        };
+        crate::native_fault::begin(symbol, file!(), line!());
+        let status = unsafe { (self.0)(&args, owner_ends, scratch, scratch_bytes, max_rows, stream) };
+        crate::native_fault::finish(status)
     }
 }
 
@@ -227,7 +229,7 @@ impl SegmentedDistributedBfs {
     ) -> PacketResult<PacketLayerStats> {
         let p = self.plan.clone();
         let rank = self.rank;
-        if p.shards != 1 || p.world < 2 {
+        if p.shards != 1 {
             return Err("CSR_PACKET_PRODUCER_GEOMETRY".into());
         }
         let route = transport
@@ -444,10 +446,10 @@ impl SegmentedDistributedBfs {
             .weighted_owners
             .as_ref()
             .ok_or("CSR_PACKET_WEIGHTED_OWNERS")?;
-        let scratch = self
-            .route_scratch
-            .as_ref()
-            .ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
+        let scratch = self.route_scratch.as_ref();
+        if scratch.is_none() && !transport.config.is_local_rank() {
+            return Err("SEGMENT_PACKET_ROUTE_SCRATCH".into());
+        }
         let stream = self.route_stream.ptr;
         let output = &self.send[slot];
         let error = output

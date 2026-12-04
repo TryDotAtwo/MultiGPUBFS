@@ -54,7 +54,32 @@ with open_session(gpus=2) as session:
             print(vertex_id)
 ```
 
-`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. This entry point uses the native weighted Dense Push path with at least two GPU ranks. Each call starts a bounded group of native rank processes.
+`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. Each call starts a bounded group of native rank processes. A single GPU takes one shard spanning the whole domain and delivers vertex IDs directly to its local bitmap. Multiple local GPUs use the native weighted Dense Push path and compact peer packets.
+
+To smoke-test the single-GPU path, run this with one visible CUDA device and a matching installed native bundle. The nonzero root has a row that spans several CSR tiles. The graph also includes duplicate edges, self-loops, a sink and an unreachable vertex.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from multigpubfs import CsrDataset, open_session
+
+with TemporaryDirectory() as directory:
+    base = Path(directory)
+    ids = [1, 0] + [4, 0] * 2500 + [2, 1, 4]
+    dataset = CsrDataset.from_csr([0, 2, 2, 5003, 5003, 5005], ids, base / "csr", shards=1)
+    with open_session(gpus=1) as session:
+        result = session.traverse_csr(dataset, root=2, output=base / "result", save_all_states=True)
+    assert result.status == "COMPLETE"
+    assert result.layer_sizes == (1, 2, 1)
+    assert result.archive_through_depth == 2
+    assert [set(result.iter_ids(depth)) for depth in range(3)] == [{2}, {0, 4}, {1}]
+    assert len(result.rank_reports) == result.rank_reports[0]["world"] == 1
+    memory = result.rank_reports[0]["segment_memory"]
+    assert memory["dense_local_direct_action"] == "csr"
+    assert memory["remote_nccl_send_calls"] == 0
+    assert memory["batch_route_scratch_bytes"] == 0
+```
 
 `adjacency` can be a SciPy CSR matrix. The converter accepts indexable integer sequences, writes to a new directory and divides source rows evenly. Use `CsrDataset.from_files(["rank-0.mgcsr", "rank-1.mgcsr"])` to read and hash prepared local files. Supplying existing `CsrShard` descriptors avoids an extra read of the graph data in Python.
 

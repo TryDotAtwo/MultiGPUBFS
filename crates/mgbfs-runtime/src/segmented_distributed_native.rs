@@ -2112,6 +2112,18 @@ pub fn explicit_csr_abi_ready() -> bool {
         .all(|name| !unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }.is_null())
 }
 
+pub fn explicit_csr_local_abi_ready() -> bool {
+    DenseFns::load().is_some()
+        && !unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_dense_bitmap_select_local_v1\0".as_ptr().cast(),
+            )
+        }
+        .is_null()
+        && PacketConfig::local_rank().enable_local_csr_ranks().is_some()
+}
+
 impl SegmentedDistributedBfs {
     pub(crate) fn new_csr(
         shard: CsrShard,
@@ -2355,6 +2367,7 @@ impl SegmentedDistributedBfs {
             } => (None, Some(shard), Some(root), sender_filter),
         };
         let csr = csr_shard.as_ref().map(CsrShard::spec);
+        let local_csr = csr.is_some() && p.world == 1;
         let graph = || g.ok_or("SEGMENTED_IMPLICIT_ACTION_REQUIRED".to_owned());
         let action_option = |name: &str| {
             if csr.is_some() {
@@ -2385,18 +2398,20 @@ impl SegmentedDistributedBfs {
                 g.validate()?;
             }
             if csr.is_some()
-                && (p.world < 2
-                    || p.world > 128
+                && (p.world > 128
                     || p.shards != 1
                     || p.elements != 1
                     || p.state_bytes != 8
                     || p.history_layers != 1
-                    || !p.compact_transport
-                    || p.dense_local_direct_rank)
+                    || p.compact_transport != (p.world > 1)
+                    || p.dense_local_direct_rank != local_csr)
             {
                 return Err("SEGMENTED_CSR_ARENA_SHAPE".into());
             }
-            if csr.is_some() && !explicit_csr_abi_ready() {
+            if local_csr && !explicit_csr_local_abi_ready() {
+                return Err("SEGMENTED_CSR_LOCAL_NATIVE_ABI_MISSING".into());
+            }
+            if csr.is_some() && !local_csr && !explicit_csr_abi_ready() {
                 return Err("SEGMENTED_CSR_NATIVE_ABI_MISSING".into());
             }
             if unsafe { mgbfs_segmented_abi_version() } != 3 {
@@ -2522,14 +2537,14 @@ impl SegmentedDistributedBfs {
                     || route_provenance
                     || dense_fns.is_none()
                     || matches!(
-                        std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
+                        action_option("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
                         Ok("1" | "auto")
                     ))
             {
                 return Err("DENSE_LOCAL_DIRECT_RANK_REQUIRES_SINGLE_RANK_DENSE".into());
             }
             let local_pull_mode = if local_rank {
-                std::env::var("MGBFS_DENSE_XOR_PULL").ok()
+                action_option("MGBFS_DENSE_XOR_PULL").ok()
             } else {
                 None
             };
@@ -2974,7 +2989,11 @@ impl SegmentedDistributedBfs {
                 rank_packet = Some(
                     packet_config
                         .and_then(|config| {
-                            config.enable_csr_ranks(spec.vertex_count, p.world, rank)
+                            if local_csr {
+                                config.enable_local_csr_ranks()
+                            } else {
+                                config.enable_csr_ranks(spec.vertex_count, p.world, rank)
+                            }
                         })
                         .ok_or("SEGMENTED_CSR_COMPACT_NATIVE_ABI_MISSING")?,
                 );
@@ -4452,7 +4471,7 @@ impl SegmentedDistributedBfs {
             // producer. The certified bound shrinks only its route workspace.
             let mut admitted_batch = producer_rows.map_or(p.batch, |rows| rows / base.generators);
             let mut route_scratch = None;
-            if strategy == SegmentStrategy::Batch || using_packet {
+            if !local_csr && (strategy == SegmentStrategy::Batch || using_packet) {
                 admitted_batch = admitted_batch
                     .min((0x7fff_fffeu32) / route_moves)
                     .min(u32::MAX / base.generators)

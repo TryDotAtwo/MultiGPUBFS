@@ -515,8 +515,11 @@ class BfsSession:
                 root=root, devices=devices, batch=_CSR_BATCH, max_seconds=wire_work_seconds(seconds),
                 packet_job_token=secrets.token_hex(16), archive_layers=save_all_states,
             )
-            if _native_key_info(native, env).get("segmented_explicit_csr_v1") is not True:
-                raise RuntimeError("CSR_NATIVE_ABI_UNAVAILABLE: a matching Linux CUDA runtime is required")
+            single_gpu = len(devices) == 1
+            capability = "segmented_explicit_csr_local_v1" if single_gpu else "segmented_explicit_csr_v1"
+            if _native_key_info(native, env).get(capability) is not True:
+                code = "CSR_LOCAL_NATIVE_ABI_UNAVAILABLE" if single_gpu else "CSR_NATIVE_ABI_UNAVAILABLE"
+                raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
 
             destination = self._output(output)
             self._release_path_memory()

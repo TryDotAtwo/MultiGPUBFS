@@ -412,11 +412,12 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
  Each command contains the native arguments starting with 'csr-rank', ordered
  by rank. All ranks use the same manifest and a fresh attempt bootstrap path.
  The manifest owns the BFS limit, which must agree with max_seconds here. The
- launcher owns the local packet address and the bounded setup and teardown.
+ launcher owns bounded setup and teardown, and creates a loopback packet
+ endpoint for multi-rank jobs.
  """
  commands=tuple(tuple(map(str,command)) for command in commands)
  devices=tuple(devices)
- if not 2<=len(devices)<=128 or len(set(devices))!=len(devices) or len(commands)!=len(devices):
+ if not 1<=len(devices)<=128 or len(set(devices))!=len(devices) or len(commands)!=len(devices):
   raise ValueError('CSR_LOCAL_RANK_GEOMETRY')
  if any(len(command)!=6 or command[0]!='csr-rank' or command[2]!=str(rank)
         or command[1]!=commands[0][1] or command[4]!=commands[0][4]
@@ -430,15 +431,20 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
  for path in phase_files:
   if path.exists():raise FileExistsError(path)
  max_seconds=normalize(max_seconds)
- address=_fresh_loopback_packet_address() if packet_control_addr is None else packet_control_addr
- host,_,port=address.rpartition(':')
- if host!='127.0.0.1' or not port.isascii() or not port.isdecimal() or not 0<int(port)<65536:
-  raise ValueError('CSR_LOCAL_PACKET_ADDRESS')
  env=dict(executable_env,MGBFS_EXPERIMENTAL_SEGMENTED24='1',MGBFS_SEGMENT_EXACT_EXCHANGE='1',
           MGBFS_SEGMENT_EXTERNAL_LINK='0',MGBFS_DENSE_LOCAL_DIRECT_RANK='0')
- env.update({_PACKET_ADDR:address,_PACKET_BIND:address})
- env.setdefault(_PACKET_RING,'3')
- env.setdefault(_PACKET_RX,'3')
+ if len(devices)==1:
+  if packet_control_addr is not None:raise ValueError('CSR_SINGLE_GPU_PACKET_ADDRESS')
+  for key in _PACKET_ENV:
+   env.pop(key,None)
+ else:
+  address=_fresh_loopback_packet_address() if packet_control_addr is None else packet_control_addr
+  host,_,port=address.rpartition(':')
+  if host!='127.0.0.1' or not port.isascii() or not port.isdecimal() or not 0<int(port)<65536:
+   raise ValueError('CSR_LOCAL_PACKET_ADDRESS')
+  env.update({_PACKET_ADDR:address,_PACKET_BIND:address})
+  env.setdefault(_PACKET_RING,'3')
+  env.setdefault(_PACKET_RX,'3')
  jobs=[];started=time.monotonic()
  try:
   for rank,command in enumerate(commands):

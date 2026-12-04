@@ -1474,6 +1474,24 @@ impl PacketConfig {
         self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Csr)
     }
 
+    pub(super) fn enable_local_csr_ranks(mut self) -> Option<Self> {
+        if !self.is_local_rank() || self.rank_action.is_some() {
+            return None;
+        }
+        let get =
+            |name: &'static [u8]| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
+        let route = get(csr::LOCAL_PREEXPANDED_ROUTE_SYMBOL);
+        let bitmap_owner = get(b"mgbfs_bitmap_accept_packet_v1\0");
+        if route.is_null() || bitmap_owner.is_null() {
+            return None;
+        }
+        self.csr_rank_route = Some(unsafe { csr::PreexpandedRankRoute::from_symbol(route) });
+        self.bitmap_owner =
+            Some(unsafe { std::mem::transmute::<*mut c_void, BitmapPacketOwnerFn>(bitmap_owner) });
+        self.rank_action = Some(DenseRankAction::Csr);
+        Some(self)
+    }
+
     fn enable_weighted_rank_wire(
         mut self,
         domain: u64,
@@ -2524,11 +2542,16 @@ impl PacketRuntime {
         device: i32,
         sender_filter: bool,
     ) -> Result<()> {
+        let spec = shard.spec();
+        let valid_owner = if self.config.is_local_rank() {
+            spec.source_begin == 0 && spec.source_end == spec.vertex_count
+        } else {
+            matches!(self.config.codec, Some(PacketCodec::RankGlobal { domain, .. }) if domain == spec.vertex_count)
+        };
         if self.csr.is_some()
             || self.config.csr_rank_route.is_none()
-            || self.config.is_local_rank()
             || self.config.wide_sender_filter_enabled()
-            || !matches!(self.config.codec, Some(PacketCodec::RankGlobal { domain, .. }) if domain == shard.spec().vertex_count)
+            || !valid_owner
         {
             return Err("CSR_PACKET_PRODUCER_CONFIG".into());
         }
@@ -4397,6 +4420,9 @@ impl SegmentedDistributedBfs {
         stats: &mut PacketLayerStats,
         stop: &impl Fn() -> u32,
     ) -> PacketResult<bool> {
+        if transport.config.is_local_rank() {
+            return Ok(false);
+        }
         if transport.receive.is_some() {
             return self.service_receive_carousel(transport, future, stats, stop, false);
         }

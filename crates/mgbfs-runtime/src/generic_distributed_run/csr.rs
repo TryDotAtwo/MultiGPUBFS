@@ -6,7 +6,9 @@ use super::{
     PacketEndpoint, Plan, Signals, CANCELLED,
 };
 use crate::{
-    segmented_distributed_native::{explicit_csr_abi_ready, SegmentedDistributedBfs},
+    segmented_distributed_native::{
+        explicit_csr_abi_ready, explicit_csr_local_abi_ready, SegmentedDistributedBfs,
+    },
     segmented_host_ready::HostAgreement,
 };
 use mgbfs_core::{
@@ -105,7 +107,10 @@ pub fn run_rank(
     let final_path = output.join("report.json");
     let prepared = (|| {
         crate::cuda_loading::validate_requested()?;
-        if !explicit_csr_abi_ready() {
+        if world == 1 && !explicit_csr_local_abi_ready() {
+            return Err("CSR_LOCAL_NATIVE_ABI_UNAVAILABLE".into());
+        }
+        if world > 1 && !explicit_csr_abi_ready() {
             return Err("CSR_NATIVE_ABI_UNAVAILABLE".into());
         }
         if bootstrap.exists() {
@@ -126,12 +131,12 @@ pub fn run_rank(
         let dataset = manifest.dataset()?;
         let root_owner = dataset.owner_of(manifest.root).ok_or("CSR_ROOT_RANGE")?;
         let token = parse_job_token(Some(&manifest.packet_job_token))?;
-        let plan =
-            Plan::with_storage_history(1, world, 1, manifest.batch, manifest.batch, 1, 0, 8, 1)?;
-        if !plan.compact_transport
-            || plan.dense_local_direct_rank
-            || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() != Ok("1")
-            || PacketEndpoint::from_env(world, rank, Some(token))?.is_none()
+        let plan = Plan::explicit_csr(world, manifest.batch)?;
+        if world > 1
+            && (!plan.compact_transport
+                || plan.dense_local_direct_rank
+                || std::env::var("MGBFS_SEGMENT_EXACT_EXCHANGE").as_deref() != Ok("1")
+                || PacketEndpoint::from_env(world, rank, Some(token))?.is_none())
         {
             return Err("CSR_REQUIRES_COMPACT_EXACT_PACKET_TRANSPORT".into());
         }

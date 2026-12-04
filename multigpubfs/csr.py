@@ -270,7 +270,7 @@ class CsrDataset:
     def _native_manifest(self, root, devices, batch, max_seconds, packet_job_token, archive_layers):
         self._root_owner(root)
         devices = tuple(devices)
-        if (len(devices) != len(self.shards) or len(devices) < 2
+        if (len(devices) != len(self.shards) or not 1 <= len(devices) <= 128
                 or any(not _uint(device, _U32_MAX) for device in devices)):
             raise ValueError("CSR_MANIFEST_GEOMETRY")
         if not _uint(batch, _U32_MAX) or batch == 0:

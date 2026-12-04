@@ -80,10 +80,14 @@ fn native_window_bidirectional_ready() -> bool {
     }
 }
 
-fn explicit_csr_ready() -> bool {
+fn explicit_csr_ready(_local: bool) -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        mgbfs_runtime::generic_distributed_run::explicit_csr_abi_ready()
+        if _local {
+            mgbfs_runtime::generic_distributed_run::explicit_csr_local_abi_ready()
+        } else {
+            mgbfs_runtime::generic_distributed_run::explicit_csr_abi_ready()
+        }
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     {
@@ -361,7 +365,8 @@ fn key_info() -> serde_json::Value {
         ("segmented_generation_transfer_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_hash_generation_receipt_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_packet_transport_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
-        ("segmented_explicit_csr_v1", Value::from(explicit_csr_ready())),
+        ("segmented_explicit_csr_v1", Value::from(explicit_csr_ready(false))),
+        ("segmented_explicit_csr_local_v1", Value::from(explicit_csr_ready(true))),
         ("graph_segmented_owner_pin_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_wide_sender_filter_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),
         ("segmented_wide_sender_filter_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),

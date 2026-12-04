@@ -670,6 +670,24 @@ __global__ void dense_prepare_preexpanded_ranks(
     }
 }
 
+__global__ void dense_stage_local_preexpanded_ranks(
+    DenseAdjacentRankArgs args, const uint64_t* owner_ends) {
+    if (*owner_ends != args.domain) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(args.error, 8u);
+        return;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) args.counts[0] = args.parents;
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < args.parents;
+         row += blockDim.x * gridDim.x) {
+        const uint64_t id = args.parent_locals[row];
+        if (id >= args.domain) {
+            atomicOr(args.error, 8u);
+            continue;
+        }
+        args.output[row] = GenericRouteRecord{id, 0, 0, 0, 0, 0};
+    }
+}
+
 template<uint32_t Degree, bool Relative, bool Weighted = false>
 void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
                              uint32_t* keys, uint32_t* origins, uint64_t* identities,
@@ -1214,6 +1232,24 @@ extern "C" int mgbfs_segmented_compact_preexpanded_weighted_rank_v1(
             dense_prepare_preexpanded_ranks<<<blocks, 256, 0, route_stream>>>(
                 *input, owner_ends, keys, origins, ids);
         });
+}
+
+extern "C" int mgbfs_segmented_compact_preexpanded_local_rank_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, void*, size_t,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends) return int(cudaErrorInvalidValue);
+    const auto& args = *input;
+    if (args.world != 1 || args.owner != 0 || args.shards != 1 || args.degree ||
+        args.rank_layout != mgbfs_bitmap_weighted_rank_interval || !args.domain ||
+        args.domain != args.owner_rows || args.owner_map || !args.parents ||
+        args.parents > args.queue_capacity || args.parents > max_output_rows ||
+        args.parents >= 0x80000000u || !args.parent_locals || !args.counts || !args.error ||
+        !args.output)
+        return int(cudaErrorInvalidValue);
+    const uint32_t blocks = std::min((args.parents + 255u) / 256u, 65535u);
+    dense_stage_local_preexpanded_ranks<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        args, owner_ends);
+    return int(cudaGetLastError());
 }
 
 extern "C" int mgbfs_segmented_compact_adjacent_weighted_rank_v1(

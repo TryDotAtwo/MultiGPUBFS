@@ -824,6 +824,14 @@ impl GenericDistributedMemoryPlan {
         Ok(self)
     }
 
+    pub(crate) fn explicit_csr(world: u32, batch: u32) -> Result<Self> {
+        if world == 1 {
+            Self::with_storage_history_layout(1, 1, 1, batch, batch, 1, 0, 8, 1, false, true)
+        } else {
+            Self::with_storage_history(1, world, 1, batch, batch, 1, 0, 8, 1)
+        }
+    }
+
     pub fn with_storage_history(
         elements: u32,
         world: u32,
