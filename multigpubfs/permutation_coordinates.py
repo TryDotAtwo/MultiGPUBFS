@@ -500,6 +500,76 @@ def _xor_layer_masks(depth, diameters, local_masks):
 
 
 @dataclass(frozen=True)
+class _XorHammingLayers:
+    width: int
+    distances: tuple[int, ...]
+    parents: tuple[tuple[int, int] | None, ...]
+    weights: tuple[tuple[int, ...], ...]
+    sizes: tuple[int, ...]
+
+    @classmethod
+    def compile(cls, width, masks, domain, check):
+        if not 1 <= width <= 256:
+            return None
+        counts = Counter(mask.bit_count() for mask in set(masks) if mask)
+        if not counts or any(count != comb(width, weight) for weight, count in counts.items()):
+            return None
+
+        move_weights = sorted(counts)
+        distances = [0] + [-1] * width
+        parents = [None] * (width + 1)
+        layers = [[0]]
+        # A complete weight class is invariant under every permutation of the
+        # active bits. Every legal overlap is possible from every mask of the
+        # source weight, so shortest distances in this quotient lift exactly.
+        while True:
+            if check is not None:
+                check()
+            following = []
+            for weight in layers[-1]:
+                for step in move_weights:
+                    lower = max(0, weight + step - width)
+                    upper = min(weight, step)
+                    for overlap in range(lower, upper + 1):
+                        child = weight + step - 2 * overlap
+                        if distances[child] < 0:
+                            distances[child] = len(layers)
+                            parents[child] = weight, step
+                            following.append(child)
+            if not following:
+                break
+            layers.append(following)
+        sizes = tuple(sum(comb(width, weight) for weight in layer) for layer in layers)
+        if sum(sizes) != domain:
+            return None
+        return cls(width, tuple(distances), tuple(parents), tuple(map(tuple, layers)), sizes)
+
+    def iter_masks(self, depth):
+        if 0 <= depth < len(self.weights):
+            bits = tuple(1 << bit for bit in range(self.width))
+            for weight in self.weights[depth]:
+                for subset in combinations(bits, weight):
+                    yield sum(subset)
+
+    def word_masks(self, ambient):
+        full = (1 << self.width) - 1
+        while ambient:
+            weight = ambient.bit_count()
+            parent, step = self.parents[weight]
+            overlap = (weight + step - parent) // 2
+            mask = 0
+            for pool, take in ((ambient, overlap), (full ^ ambient, step - overlap)):
+                for _ in range(take):
+                    low = pool & -pool
+                    mask |= low
+                    pool ^= low
+            # XOR moves commute. The masks on the walk back to zero also
+            # reach the original target when applied from zero in this order.
+            ambient ^= mask
+            yield mask
+
+
+@dataclass(frozen=True)
 class _BinaryMatrixCoordinates:
     start: tuple[int, ...]
     positions: tuple[int, ...]
@@ -623,6 +693,7 @@ class XorOrbit:
     elimination: tuple
     distance_blocks: tuple = ()
     pair_blocks: tuple[_XorPairBlock, ...] = ()
+    hamming_layers: _XorHammingLayers | None = None
 
     @classmethod
     def compile(cls, graph):
@@ -704,8 +775,11 @@ class XorOrbit:
                 return cls(coordinates, origin, candidate_basis, candidate_masks,
                            complete_weights(candidate_masks), candidate_elimination, blocks)
         pair_blocks = _multipartite_pair_blocks(original_masks, masks, dimensions)
+        hamming_layers = None if pair_blocks else _XorHammingLayers.compile(
+            coordinates.domain.bit_length() - 1, original_masks, 1 << dimensions, check,
+        )
         return cls(coordinates, origin, tuple(basis), masks, None, elimination,
-                   pair_blocks=pair_blocks)
+                   pair_blocks=pair_blocks, hamming_layers=hamming_layers)
 
     @staticmethod
     def _distance_blocks(dimensions, masks):
@@ -724,7 +798,8 @@ class XorOrbit:
 
     @property
     def has_analytic_distance(self):
-        return self.maximum_weight is not None or bool(self.distance_blocks or self.pair_blocks)
+        return (self.maximum_weight is not None
+                or bool(self.distance_blocks or self.pair_blocks or self.hamming_layers))
 
     def _blocks(self):
         if not self.has_analytic_distance:
@@ -782,6 +857,8 @@ class XorOrbit:
             raise ValueError("RANK_OUTSIDE_XOR_ORBIT")
         if self.pair_blocks:
             return sum(block.distance(self._ambient_mask(rank & block.rank_axes)) for block in self.pair_blocks)
+        if self.hamming_layers is not None:
+            return self.hamming_layers.distances[self._ambient_mask(rank).bit_count()]
         return sum(((rank & group).bit_count() + k - 1) // k for group, k in self._blocks())
 
     def shortest_word(self, rank):
@@ -794,6 +871,9 @@ class XorOrbit:
             return tuple(generator_by_mask[self._reduce(mask, self.elimination)]
                          for block in self.pair_blocks
                          for mask in block.word_masks(self._ambient_mask(rank & block.rank_axes)))
+        if self.hamming_layers is not None:
+            return tuple(generator_by_mask[self._reduce(mask, self.elimination)]
+                         for mask in self.hamming_layers.word_masks(self._ambient_mask(rank)))
         word = []
         for group, k in self._blocks():
             remaining = rank & group
@@ -809,6 +889,8 @@ class XorOrbit:
         return tuple(word)
 
     def layer_sizes(self):
+        if self.hamming_layers is not None:
+            return self.hamming_layers.sizes
         counts = [1]
         if self.pair_blocks:
             for block in self.pair_blocks:
@@ -857,6 +939,10 @@ class XorOrbit:
 
     def iter_layer_states(self, depth):
         """Enumerate only the requested distance layer in certified coordinates."""
+        if self.hamming_layers is not None:
+            for mask in self.hamming_layers.iter_masks(depth):
+                yield self.coordinates.decode(self.origin ^ mask)
+            return
         if self.pair_blocks:
             diameters = [len(block.sizes) - 1 for block in self.pair_blocks]
 
