@@ -66,6 +66,7 @@ MIXED_INTERVAL_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL"
 MIXED_INTERVAL_GENERATION_ENV = "MGBFS_SEGMENT_DENSE_MIXED_INTERVAL_GENERATION"
 BITMAP_XOR_I64_ABI = "bitmap_dense_xor_i64_states_v1"
 BITMAP_BINARY_MATRIX_ABI = "bitmap_dense_binary_matrix_v1"
+BITMAP_BINARY_MATRIX_WIDE_ABI = "bitmap_dense_binary_matrix_wide_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
 DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
 DENSE_LOCAL_COLOR_ABI = "bitmap_dense_local_ranked_colors_v1"
@@ -379,6 +380,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
                 or env.get("MGBFS_DENSE_XOR_SPAN") == "0"
                 or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
             return reject("BINARY_MATRIX_RANK_UNAVAILABLE")
+        if graph.state_elements > 64 and capabilities.get(BITMAP_BINARY_MATRIX_WIDE_ABI) is not True:
+            return reject("BINARY_MATRIX_WIDE_RANK_UNAVAILABLE")
         domain = binary_matrix_rank_domain(graph)
         if domain is None:
             return reject("NO_BINARY_MATRIX_AFFINE_CERTIFICATE")
@@ -1457,7 +1460,8 @@ def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states
                 or n * n * len(generators) > 262_144):
             return None
         shifts = None
-        if capabilities.get("segmented_binary_orbit_generator_reduction_v1") is True:
+        if (capabilities.get("segmented_binary_orbit_generator_reduction_v1") is True
+                and (graph.state_elements <= 64 or capabilities.get(BITMAP_BINARY_MATRIX_WIDE_ABI) is True)):
             from .permutation_coordinates import binary_matrix_traversal_shifts
 
             shifts = binary_matrix_traversal_shifts(graph)

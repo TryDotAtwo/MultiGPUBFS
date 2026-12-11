@@ -1769,7 +1769,7 @@ def test_session_certifies_coupled_binary_matrix_layers_and_words(tmp_path, monk
                   for label, mask in enumerate((0, 9, 10, 12, 15, 9))]
     graph = GraphDefinition.matrix(5, columns, generators, start)
     assert XorOrbit.compile_binary_matrix(graph).domain == 8
-    assert binary_matrix_rank_domain(graph) == (8 if columns == 1 else None)
+    assert binary_matrix_rank_domain(graph) == 8
 
     # Seed deltas alone cannot certify the proof. Reading only row 1 adds
     # zero at the seed and changes an already reachable direction.
