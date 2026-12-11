@@ -283,6 +283,65 @@ def test_session_analytic_xor_multipartite_pairs_archive_and_labelled_paths(tmp_
     assert _records(window) == expected_window
 
 
+def test_session_analytic_xor_complete_observed_weights(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+    width = 9
+    start = [1, -3] + [-3, 1] * (width - 1)
+
+    def masks_of_weight(*weights):
+        return [sum(1 << bit for bit in indices)
+                for weight in weights for indices in combinations(range(width), weight)]
+
+    def graph_with_masks(masks):
+        return GraphDefinition.permutation(
+            [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks], start,
+        )
+
+    masks = masks_of_weight(4, 8)
+    graph = graph_with_masks([*masks, masks[0], 0])
+    orbit = graph.xor_orbit()
+    assert orbit.hamming_layers is not None and orbit.domain == 256
+    assert orbit.maximum_weight is None
+    assert not graph_with_masks(masks[:1] + masks[2:]).xor_orbit().has_analytic_distance
+    fast = graph_with_masks(masks_of_weight(1, 2)).xor_orbit()
+    assert fast.maximum_weight == 2 and fast.hamming_layers is None
+
+    exact = graph.exact_layers(256)
+    assert graph.exact_layer_sizes(1) == tuple(map(len, exact)) == (1, 135, 120)
+    targets = [[start[1], start[0], *start[2:]], graph.successor(start, 0)]
+    expected = _oracle(graph, targets, 2)
+
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, direction="bidirectional", goal_mode="window",
+                               extra_steps=1, max_lineage_bytes=0)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor"
+    assert traversal.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        archived = list(traversal.iter_states(depth))
+        assert len(archived) == len(layer) and set(archived) == set(map(tuple, layer))
+        for state in layer:
+            rank = orbit.encode(state)
+            word = orbit.shortest_word(rank)
+            actual = start
+            for label in word:
+                actual = graph.successor(actual, label)
+            assert orbit.distance(rank) == len(word) == depth and actual == state
+    assert nearest.report["d_min"] == window.report["d_min"] == 1
+    assert _records(nearest) == {(1, (0,)): 1}
+    assert window.report["completed_through_length"] == 2
+    assert _records(window) == expected
+    assert (1, (len(masks),)) in expected and (1, (0, len(masks) + 1)) in expected
+
+
 def test_session_analytic_xor_relations_count_distinct_deltas(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
