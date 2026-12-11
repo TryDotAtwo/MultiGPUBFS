@@ -606,6 +606,7 @@ constexpr uint32_t kDensePrefilterSlots = 1u << 16;
 struct DenseRoutePrefilter {
     uint32_t source = 0;
     uint32_t* removed = nullptr;
+    bool premarked = false;
 };
 
 __global__ void prefilter_dense_remote_ranks(
@@ -647,9 +648,25 @@ __global__ void scatter_dense_rank_records(
     }
 }
 
+// The producer clears this table once per layer. Empty slots are claimed
+// atomically, and keys already in the table are never replaced. Running out
+// of probes emits the candidate for the authoritative owner check.
+__device__ bool csr_remote_seen(unsigned long long* cache, uint32_t mask, uint64_t rank) {
+    constexpr uint32_t probes = 4;
+    const uint32_t slot = uint32_t(mix64(rank));
+    for (uint32_t probe = 0; probe < probes; ++probe) {
+        const auto previous = atomicCAS(cache + ((slot + probe) & mask), ~0ull,
+                                        static_cast<unsigned long long>(rank));
+        if (previous == rank) return true;
+        if (previous == ~0ull) return false;
+    }
+    return false;
+}
+
+template<bool Filtered = false>
 __global__ void dense_prepare_preexpanded_ranks(
     DenseAdjacentRankArgs args, const uint64_t* owner_ends, uint32_t* keys,
-    uint32_t* origins, uint64_t* identities) {
+    uint32_t* origins, uint64_t* identities, unsigned long long* cache, uint32_t cache_mask) {
     const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
     const uint64_t end = owner_ends[args.owner];
     const bool valid_owner = end > begin && end <= args.domain &&
@@ -664,6 +681,10 @@ __global__ void dense_prepare_preexpanded_ranks(
         }
         const bool valid = owner < args.world;
         if (!valid) atomicOr(args.error, 8u);
+        if constexpr (Filtered) {
+            if (valid && owner != args.owner && csr_remote_seen(cache, cache_mask, rank))
+                owner = args.world;  // Removed destinations sort last.
+        }
         keys[row] = valid ? owner : 0;
         origins[row] = row;
         identities[row] = valid ? rank : UINT64_MAX;
@@ -1084,7 +1105,7 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
         return int(cudaErrorInvalidValue);
     const uint32_t buckets = args.world * args.shards;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
-    const bool filtered = prefilter.removed != nullptr;
+    const bool filtered = prefilter.removed != nullptr || prefilter.premarked;
     BatchWorkspace workspace{};
     auto status = layout(uint32_t(children), buckets, &workspace, false, filtered);
     if (status != cudaSuccess) return int(status);
@@ -1105,7 +1126,7 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
     prepare(std::min((args.parents + 255) / 256, 65535u), stream, keys, origins, identities);
     if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
     const uint32_t blocks = std::min((uint32_t(children) + 255) / 256, 65535u);
-    if (filtered && children >= 2) {
+    if (prefilter.removed && children >= 2) {
         const uint32_t usable = std::min(uint32_t(children) / 2, kDensePrefilterSlots);
         const uint32_t slots = 1u << (bits_needed(usable + 1) - 1);
         auto* cache = reinterpret_cast<unsigned long long*>(sorted_keys);
@@ -1229,9 +1250,24 @@ extern "C" int mgbfs_segmented_compact_preexpanded_weighted_rank_v1(
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
         stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            dense_prepare_preexpanded_ranks<<<blocks, 256, 0, route_stream>>>(
-                *input, owner_ends, keys, origins, ids);
+            dense_prepare_preexpanded_ranks<false><<<blocks, 256, 0, route_stream>>>(
+                *input, owner_ends, keys, origins, ids, nullptr, 0);
         });
+}
+
+extern "C" int mgbfs_segmented_compact_csr_layer_prefilter_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends,
+    unsigned long long* cache, uint32_t cache_slots, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends || input->degree || !cache || uintptr_t(cache) % alignof(uint64_t) ||
+        cache_slots < 4 || (cache_slots & (cache_slots - 1)))
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
+        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+                    uint32_t* origins, uint64_t* ids) {
+            dense_prepare_preexpanded_ranks<true><<<blocks, 256, 0, route_stream>>>(
+                *input, owner_ends, keys, origins, ids, cache, cache_slots - 1);
+        }, {0, nullptr, true});
 }
 
 extern "C" int mgbfs_segmented_compact_preexpanded_local_rank_v1(
