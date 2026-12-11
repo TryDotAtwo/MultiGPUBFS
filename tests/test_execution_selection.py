@@ -3221,6 +3221,7 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
 @pytest.mark.parametrize(("issue", "interval"), [
     (None, False), ("same-physical-peak", False), ("different-geometry", False), ("wrong-storage", False),
     (None, True), ("wrong-decoder-owner", True), ("no-matching-control", True),
+    ("control-capacity-refused", False), ("control-unverified", False),
 ])
 def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, interval):
     compact = "ranked_dense_product_interval_colors" if interval else "ranked_dense_colors"
@@ -3228,7 +3229,23 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
     domain = (1 << 16) + int(interval)
     owners = (1, 0) if interval else (0, 1)
     missing_control = issue == "no-matching-control"
-    plans = ("base", compact, "other") if missing_control else ("base", control, compact)
+    refused_control = issue == "control-capacity-refused"
+    unverified_control = issue == "control-unverified"
+    plans = (("base", compact, "other") if missing_control or refused_control or unverified_control
+             else ("base", control, compact))
+    excluded = None
+    if refused_control or unverified_control:
+        from multigpubfs.execution_selection import _screening_cohort
+
+    if refused_control:
+        excluded = {control: {
+            "status": "CAPACITY_SCREEN_REFUSED", "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
+        }}
+        assert _screening_cohort(plans, 2, "maxmemory", excluded=excluded) == ("base", compact)
+        assert _screening_cohort(("base", compact, control), 2, "maxmemory") == ("base", control)
+    elif unverified_control:
+        excluded = {control: {"status": "ADMISSION_UNVERIFIED", "reason": "pilot deadline"}}
+        assert _screening_cohort(plans, 2, "maxmemory", excluded=excluded) == ("base", "other")
 
     def rows(owner):
         return domain // 2 + int(owner < domain % 2)
@@ -3279,12 +3296,28 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
 
     selected, evidence = choose_execution(
         _binary_graph(), plans, "maxmemory", monotonic() + 3, launch, pilot_depth=14,
-        dense_domains={compact: domain, control: domain},
+        dense_domains={compact: domain, control: domain}, excluded=excluded,
     )
     if missing_control:
         assert selected == compact and evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
         assert evidence["speed_status"] == "UNVERIFIED"
         assert evidence["dense_mixed_interval_color_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
+        return
+    if refused_control:
+        assert selected == compact and evidence["status"] == "MEASURED"
+        assert evidence["balanced_reference"] == "base"
+        assert evidence["compared_seconds"] == {"base": 1.0, compact: 1.5, "other": 1.0}
+        assert evidence["dense_color_comparison"] == {
+            "status": "CONTROL_CAPACITY_REFUSED",
+            "control": control,
+            "candidate_bytes_by_rank": [bytes_by_owner(owner, 2) for owner in owners],
+        }
+        assert confirms_execution(evidence, launch(compact, None, evidence["matched_depth"], None))
+        return
+    if unverified_control:
+        assert selected == "base"
+        assert evidence["dense_color_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
+        assert compact not in evidence["compared_candidates"]
         return
     if issue is not None:
         assert selected != compact

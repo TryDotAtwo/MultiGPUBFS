@@ -150,6 +150,11 @@ def _dense_color_comparison_key(candidate):
             else "dense_color_comparison")
 
 
+def _dense_color_control_capacity_refused(control, excluded):
+    absence = (excluded or {}).get(control, {})
+    return absence.get("status") in {"CAPACITY_SCREEN_REFUSED", "NATIVE_ADMISSION_REFUSED"}
+
+
 def _matched_controls(candidates):
     generation = tuple((arm, _dense_generation_control(arm, candidates)) for arm in candidates
                        if arm in DENSE_GENERATION_ARMS)
@@ -334,6 +339,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             "status": "INCONCLUSIVE",
             "candidates": evidence["candidates"],
             "product_rank_domains": evidence.get("product_rank_domains", {}),
+            "excluded": evidence.get("excluded", {}),
         }
         reference, decision = _choose_measured("balanced", [dict(row) for row in reports], reference_evidence, stamps)
         if decision.get("timing_basis") == "heavy_commit_seconds":
@@ -361,6 +367,16 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         control = next((row for row in comparable if row["candidate"] == control_arm), None)
         candidate = color["dense_color_layout"]
         comparison_key = _dense_color_comparison_key(arm)
+        if (control is None and _dense_color_control_capacity_refused(control_arm, evidence.get("excluded"))
+                and all(row["candidate"] != control_arm for row in reports)):
+            # Keep the capacity-only recipe in the same-work preset race.
+            # Its receipt cannot establish a two- versus three-bit speedup.
+            evidence[comparison_key] = {
+                "status": "CONTROL_CAPACITY_REFUSED",
+                "control": control_arm,
+                "candidate_bytes_by_rank": candidate["storage_bytes_by_rank"],
+            }
+            continue
         if (not _matched_rank_geometry(color, control)
                 or color.get("admitted_batches") is None
                 or color["admitted_batches"] != control.get("admitted_batches")
@@ -3056,10 +3072,13 @@ def _cold_pilot_slots(seconds):
     return slots - int(slots >= 5)
 
 
-def _comparison_controls(candidates):
+def _comparison_controls(candidates, *, excluded=None):
     controls = dict(_matched_controls(candidates))
     controls.update((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS
                     if arm in candidates)
+    for arm, control in DENSE_COLOR_CONTROLS.items():
+        if control not in candidates and _dense_color_control_capacity_refused(control, excluded):
+            controls.pop(arm, None)
     return controls
 
 
@@ -3070,8 +3089,8 @@ def _comparison_group(arm, controls):
     return tuple(reversed(group))
 
 
-def _screening_cohort(candidates, slots, preset, *, placement=None):
-    controls = _comparison_controls(candidates)
+def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None):
+    controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
     if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
         # This arm only exists when the compiler's structural owner forecast
@@ -3088,13 +3107,13 @@ def _screening_cohort(candidates, slots, preset, *, placement=None):
     return (*chosen, *reserved)
 
 
-def _deferred_final_probe(final_order, finalists, deferred, winner, candidates):
+def _deferred_final_probe(final_order, finalists, deferred, winner, candidates, *, excluded=None):
     """Fit one new plan and its controls in the existing finalist slots."""
     available = set(final_order)
     base = final_order[0]
     if winner not in finalists:
         return finalists, None
-    controls = _comparison_controls(candidates)
+    controls = _comparison_controls(candidates, excluded=excluded)
     required = {base, *_comparison_group(winner, controls)}
     for challenger in deferred:
         if challenger in finalists:
@@ -3205,7 +3224,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             eligible = _prioritize_cold_placement(candidates, candidates[:1], (), (), ())
             if eligible:
                 placement = eligible[0]
-        cohort = _screening_cohort(candidates, slots, preset, placement=placement)
+        cohort = _screening_cohort(candidates, slots, preset, placement=placement, excluded=excluded)
         selected, evidence = _compare_execution(graph, cohort, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         evidence.update(candidates=list(candidates), screening_deferred_candidates=[
@@ -3218,7 +3237,9 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
-    screen_candidates = _screening_cohort(candidates, screen_slots, preset) if bounded_screen else candidates
+    screen_candidates = (
+        _screening_cohort(candidates, screen_slots, preset, excluded=excluded) if bounded_screen else candidates
+    )
     if bounded_screen:
         options["completed_pilots"] = {}
     winner, screening = _compare_execution(
@@ -3339,7 +3360,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             final_order, anchors, screening["attempts"], screening["screening_deferred_candidates"], reusable,
         )
         finalists, challengers = _maxmemory_final_cohort(
-            final_order, anchors, challengers, _comparison_controls(candidates),
+            final_order, anchors, challengers, _comparison_controls(candidates, excluded=excluded),
             reusable, _cold_pilot_slots(deadline - monotonic()), set(screening["screening_deferred_candidates"]),
         )
         if challengers:
@@ -3369,7 +3390,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
           and late_probe is None and len(finalists) == _FINAL_PILOT_COUNT
           and _cold_pilot_slots(deadline - monotonic()) >= len(finalists)):
         finalists, challenger = _deferred_final_probe(
-            final_order, finalists, screening["screening_deferred_candidates"], winner, candidates,
+            final_order, finalists, screening["screening_deferred_candidates"], winner, candidates, excluded=excluded,
         )
         if challenger is not None:
             screening["deferred_final_probe"] = challenger
