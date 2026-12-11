@@ -191,7 +191,7 @@ impl DeviceAdjacency {
             .checked_mul(size_of::<u64>())
             .ok_or("CSR_DEVICE_ADJACENCY_OFFSET")?;
         let mut staging = vec![0; UPLOAD_BYTES.min(payload_bytes)];
-        shard.stream_payload(&mut staging, |at, bytes| {
+        let upload = shard.stream_payload(&mut staging, |at, bytes| {
             crate::generic_native::checked!(cudaMemcpy, unsafe {
                 super::cudaMemcpy(
                     payload.at::<c_void>(at),
@@ -200,7 +200,14 @@ impl DeviceAdjacency {
                     1,
                 )
             })
-        })?;
+        });
+        // Pageable host-to-device copies can return after staging, before DMA
+        // completes. Drain the default stream before the nonblocking route
+        // stream can use the payload, including when a partial upload failed.
+        let drained = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+            super::cudaStreamSynchronize(ptr::null_mut())
+        });
+        upload.and(drained)?;
         Ok(Ok(Self {
             payload,
             parents,
