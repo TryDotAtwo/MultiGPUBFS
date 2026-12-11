@@ -132,6 +132,7 @@ pub struct CsrShard {
     spec: CsrShardSpec,
     digest: [u8; 32],
     edges_at: u64,
+    payload_bytes: u64,
 }
 
 /// A position in an immutable source list. Keep the old value until the
@@ -212,11 +213,43 @@ impl CsrShard {
             spec,
             digest,
             edges_at,
+            payload_bytes: file_bytes - HEADER_BYTES,
         })
     }
 
     pub fn spec(&self) -> CsrShardSpec {
         self.spec
+    }
+
+    /// Byte size of the offsets followed by the destinations.
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// Stream the verified payload as little-endian bytes from the same
+    /// immutable handle. Each chunk starts at a byte offset within the payload.
+    /// A callback error stops the stream. A new call starts from offset zero.
+    pub fn stream_payload(
+        &mut self,
+        scratch: &mut [u8],
+        mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if scratch.is_empty() || scratch.len() % WORD_BYTES as usize != 0 {
+            return Err("CSR_SHARD_PAYLOAD_SCRATCH".into());
+        }
+        let payload = usize::try_from(self.payload_bytes).map_err(|_| "CSR_SHARD_LENGTH")?;
+        self.reader
+            .seek(SeekFrom::Start(HEADER_BYTES))
+            .map_err(io_error)?;
+        let mut offset = 0;
+        while offset < payload {
+            let count = scratch.len().min(payload - offset);
+            let chunk = &mut scratch[..count];
+            self.reader.read_exact(chunk).map_err(io_error)?;
+            write(offset, chunk)?;
+            offset += count;
+        }
+        Ok(())
     }
 
     /// Visit the supplied sources in order, checking ownership as each row is
@@ -477,6 +510,55 @@ mod tests {
             CsrShard::open(&file.0, spec, digest).err().unwrap(),
             "CSR_SHARD_DIGEST"
         );
+    }
+
+    #[test]
+    fn streams_only_payload_with_bounded_scratch_and_restarts_after_error() {
+        let dests = [11, 3, 0, 0, 8, 5];
+        for (offsets, destinations) in [([0, 0, 6], &dests[..]), ([0, 0, 0], &dests[..0])] {
+            let spec = CsrShardSpec {
+                vertex_count: 12,
+                source_begin: 2,
+                source_end: 4,
+                edge_count: destinations.len() as u64,
+            };
+            let (file, digest) = shard_file(spec, &offsets, destinations);
+            let mut shard = CsrShard::open(&file.0, spec, digest).unwrap();
+            let expected: Vec<u8> = offsets
+                .into_iter()
+                .chain(destinations.iter().copied())
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            assert_eq!(shard.payload_bytes(), expected.len() as u64);
+            for scratch in [&mut [0u8; 0][..], &mut [0u8; 9][..]] {
+                assert_eq!(
+                    shard
+                        .stream_payload(scratch, |_, _| unreachable!())
+                        .unwrap_err(),
+                    "CSR_SHARD_PAYLOAD_SCRATCH"
+                );
+            }
+            let mut scratch = [0u8; 16];
+            assert_eq!(
+                shard
+                    .stream_payload(&mut scratch, |offset, _| {
+                        assert_eq!(offset, 0);
+                        Err("STOP".into())
+                    })
+                    .unwrap_err(),
+                "STOP"
+            );
+            let mut read = Vec::new();
+            shard
+                .stream_payload(&mut scratch, |offset, chunk| {
+                    assert_eq!(offset, read.len());
+                    assert_eq!(chunk.len(), 16.min(expected.len() - offset));
+                    read.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(read, expected);
+        }
     }
 
     #[test]

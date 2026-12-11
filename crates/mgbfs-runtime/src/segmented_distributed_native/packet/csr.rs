@@ -1,4 +1,4 @@
-//! Adapter from a completed Dense frontier readback to compact ranked routing.
+//! Sources for compact ranked routing from rank-local explicit adjacency.
 
 use super::{
     check_packet_stop, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts, DenseAdjacentRankArgs,
@@ -15,10 +15,43 @@ use mgbfs_core::{
 use std::{ffi::c_void, mem::size_of, ptr, slice};
 
 const TILE_ROWS: u32 = 4096;
+const UPLOAD_BYTES: usize = 1 << 20;
 pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_local_rank_v1\0";
+
+type PrefixFn = unsafe extern "C" fn(
+    *const u64,
+    u32,
+    *const u64,
+    u64,
+    u64,
+    *mut u64,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type GatherFn = unsafe extern "C" fn(
+    *const u64,
+    u32,
+    *const u64,
+    *const u64,
+    *const u64,
+    u64,
+    u32,
+    *mut u64,
+    *mut c_void,
+) -> i32;
+
+struct DeviceAdjacency {
+    payload: RawBuffer,
+    parents: RawBuffer,
+    prefix: RawBuffer,
+    edge_total: PinnedStatus,
+    destinations_at: usize,
+    prefix_fn: PrefixFn,
+    gather_fn: GatherFn,
+}
 
 pub(super) struct Producer {
     shard: CsrShard,
@@ -28,6 +61,8 @@ pub(super) struct Producer {
     device_ids: RawBuffer,
     tile_rows: u32,
     sender_filter: bool,
+    adjacency: Option<DeviceAdjacency>,
+    adjacency_reason: &'static str,
     committed_removed_remote_rows: u64,
     first_committed_removal_depth: Option<u64>,
 }
@@ -53,8 +88,42 @@ impl Producer {
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
             sender_filter,
+            adjacency: None,
+            adjacency_reason: "host_requested",
             committed_removed_remote_rows: 0,
             first_committed_removal_depth: None,
+        })
+    }
+
+    pub(super) fn configure_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+        let strict = match std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("auto") => false,
+            Ok("host") => return Ok(()),
+            Ok("device") => true,
+            _ => return Err("CSR_ADJACENCY_OPTION".into()),
+        };
+        let selected = if self.sender_filter {
+            Err("host_sender_filter")
+        } else {
+            DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve)?
+        };
+        match selected {
+            Ok(adjacency) => {
+                self.adjacency = Some(adjacency);
+                self.adjacency_reason = "device_admitted";
+            }
+            Err(reason) if strict => return Err(format!("CSR_DEVICE_ADJACENCY_{reason}")),
+            Err(reason) => self.adjacency_reason = reason,
+        }
+        Ok(())
+    }
+
+    pub(super) fn adjacency_receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
+            "reason": self.adjacency_reason,
+            "device_payload_bytes": self.adjacency.as_ref().map_or(0, |v| v.payload.bytes),
+            "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
         })
     }
 
@@ -72,6 +141,133 @@ impl Producer {
             "committed_removed_remote_rows": self.committed_removed_remote_rows,
             "first_committed_removal_depth": self.first_committed_removal_depth,
         })
+    }
+}
+
+impl DeviceAdjacency {
+    fn try_upload(
+        shard: &mut CsrShard,
+        tile_rows: u32,
+        device: i32,
+        reserve: u64,
+    ) -> Result<std::result::Result<Self, &'static str>> {
+        let load =
+            |name: &'static [u8]| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
+        let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
+        let gather_fn = load(b"mgbfs_csr_gather_v1\0");
+        if prefix_fn.is_null() || gather_fn.is_null() {
+            return Ok(Err("native_abi"));
+        }
+        let Ok(payload_bytes) = usize::try_from(shard.payload_bytes()) else {
+            return Ok(Err("address_space"));
+        };
+        let parent_bytes = tile_rows as usize * size_of::<u64>();
+        let prefix_bytes = parent_bytes + size_of::<u64>();
+        let Some(required) = payload_bytes.checked_add(parent_bytes + prefix_bytes) else {
+            return Ok(Err("address_space"));
+        };
+        let (mut free, mut total) = (0usize, 0usize);
+        crate::generic_native::checked!(cudaMemGetInfo, unsafe {
+            mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
+        })?;
+        if required as u64 > (free as u64).saturating_sub(reserve) {
+            return Ok(Err("vram_budget"));
+        }
+        let Some(payload) = RawBuffer::try_new(payload_bytes, device)? else {
+            return Ok(Err("vram_allocation"));
+        };
+        let Some(parents) = RawBuffer::try_new(parent_bytes, device)? else {
+            return Ok(Err("vram_allocation"));
+        };
+        let Some(prefix) = RawBuffer::try_new(prefix_bytes, device)? else {
+            return Ok(Err("vram_allocation"));
+        };
+        let Some(edge_total) = PinnedStatus::try_new(size_of::<u64>())? else {
+            return Ok(Err("pinned_metadata"));
+        };
+        let spec = shard.spec();
+        let destinations_at = usize::try_from(spec.source_end - spec.source_begin + 1)
+            .map_err(|_| "CSR_DEVICE_ADJACENCY_OFFSET")?
+            .checked_mul(size_of::<u64>())
+            .ok_or("CSR_DEVICE_ADJACENCY_OFFSET")?;
+        let mut staging = vec![0; UPLOAD_BYTES.min(payload_bytes)];
+        shard.stream_payload(&mut staging, |at, bytes| {
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                super::cudaMemcpy(
+                    payload.at::<c_void>(at),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    1,
+                )
+            })
+        })?;
+        Ok(Ok(Self {
+            payload,
+            parents,
+            prefix,
+            edge_total,
+            destinations_at,
+            // Both names are versioned, and their ABI agrees with the CUDA exports.
+            prefix_fn: unsafe { std::mem::transmute::<*mut c_void, PrefixFn>(prefix_fn) },
+            gather_fn: unsafe { std::mem::transmute::<*mut c_void, GatherFn>(gather_fn) },
+        }))
+    }
+
+    fn prepare(
+        &self,
+        spec: CsrShardSpec,
+        rows: u32,
+        error: *mut u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        crate::native_fault::begin("mgbfs_csr_frontier_prefix_v1", file!(), line!());
+        let status = unsafe {
+            (self.prefix_fn)(
+                self.parents.ptr.cast(),
+                rows,
+                self.payload.ptr.cast(),
+                spec.source_end - spec.source_begin,
+                spec.edge_count,
+                self.prefix.ptr.cast(),
+                error,
+                stream,
+            )
+        };
+        crate::native_fault::finish(status)?;
+        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+            cudaMemcpyAsync(
+                self.edge_total.ptr.cast(),
+                self.prefix.at::<c_void>(rows as usize * size_of::<u64>()),
+                size_of::<u64>(),
+                2,
+                stream,
+            )
+        })
+    }
+
+    fn gather(
+        &self,
+        parents: u32,
+        begin: u64,
+        rows: u32,
+        output: *mut u64,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        crate::native_fault::begin("mgbfs_csr_gather_v1", file!(), line!());
+        let status = unsafe {
+            (self.gather_fn)(
+                self.parents.ptr.cast(),
+                parents,
+                self.payload.ptr.cast(),
+                self.payload.at(self.destinations_at),
+                self.prefix.ptr.cast(),
+                begin,
+                rows,
+                output,
+                stream,
+            )
+        };
+        crate::native_fault::finish(status)
     }
 }
 
@@ -268,6 +464,7 @@ impl SegmentedDistributedBfs {
             device_ids,
             tile_rows: allocated_rows,
             sender_filter,
+            adjacency,
             ..
         } = producer;
         // The arena can negotiate smaller route scratch during GPU admission.
@@ -286,62 +483,120 @@ impl SegmentedDistributedBfs {
             while source < range.end {
                 check_packet_stop(stop)?;
                 let parents_count = (range.end - source).min(u64::from(tile_rows)) as u32;
-                self.extract_csr_parents(slot, *range, source, parents_count, ids, parents)?;
+                let selected_ids = adjacency
+                    .as_ref()
+                    .map_or(ids, |device| device.parents.ptr.cast());
+                let error =
+                    self.select_csr_parents(slot, *range, source, parents_count, selected_ids)?;
+                let stream = self.route_stream.ptr;
+                if let Some(device) = adjacency.as_ref() {
+                    device.prepare(extent, parents_count, error, stream)?;
+                } else {
+                    crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                        cudaMemcpyAsync(
+                            parents.ptr.cast(),
+                            selected_ids.cast(),
+                            parents_count as usize * size_of::<u64>(),
+                            2,
+                            stream,
+                        )
+                    })?;
+                }
                 self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
                 self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
                 let error = unsafe { *metadata.add(queues) };
                 if error != 0 {
                     return Err(format!("CSR_PACKET_PARENT_SELECT_{error}").into());
                 }
-                let sources = unsafe {
-                    slice::from_raw_parts_mut(parents.ptr.cast::<u64>(), parents_count as usize)
-                };
-                let mut cursor = {
+                let (mut cursor, device_edges) = if let Some(device) = adjacency.as_ref() {
+                    // The preceding route event covers the pinned scalar as well as status.
+                    let total = unsafe { *device.edge_total.ptr.cast::<u64>() };
+                    if total > extent.edge_count {
+                        return Err("CSR_PACKET_DEVICE_EDGE_COUNT".into());
+                    }
+                    (None, total)
+                } else {
+                    let sources = unsafe {
+                        slice::from_raw_parts_mut(parents.ptr.cast::<u64>(), parents_count as usize)
+                    };
                     let owners = self
                         .bitmap
                         .as_ref()
                         .and_then(|bitmap| bitmap.weighted_owners.as_ref())
                         .ok_or("CSR_PACKET_WEIGHTED_OWNERS")?;
-                    parent_cursor(shard, &owners.intervals, rank, sources)?
+                    (
+                        Some(parent_cursor(shard, &owners.intervals, rank, sources)?),
+                        0,
+                    )
                 };
                 // Do not change the source slab or advance its frontier offset
                 // until every row, including a hub split over tiles, is drained.
-                while !cursor.is_finished() {
+                let mut edge_begin = 0u64;
+                while cursor.as_ref().is_some_and(|cursor| !cursor.is_finished())
+                    || edge_begin < device_edges
+                {
                     check_packet_stop(stop)?;
                     self.service_source_grant(transport, future, &mut stats, stop)?;
-                    let (rows, next) = read_destinations(
-                        shard,
-                        cursor,
-                        edges,
-                        destinations,
-                        p.queue_capacity,
-                        tile_rows,
-                    )?;
-                    if rows.is_empty() {
-                        // Empty rows still move the bounded file cursor.
-                        cursor = next;
-                        continue;
-                    }
-                    let edges_count = rows.len();
-                    let retained = if *sender_filter {
-                        let kept = filter_remote_destinations(
+                    let (edges_count, routed_rows) = if let Some(device) = adjacency.as_ref() {
+                        let rows = (device_edges - edge_begin).min(u64::from(tile_rows)) as u32;
+                        self.start_csr_route(
+                            transport,
+                            route,
+                            slot,
+                            ids,
                             rows,
-                            extent.source_begin,
-                            extent.source_end,
-                        );
-                        stats.rank_prefilter.csr_removed_remote_rows += (edges_count - kept) as u64;
-                        kept
+                            tile_rows,
+                            |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
+                        )?;
+                        edge_begin += u64::from(rows);
+                        (rows as usize, rows)
                     } else {
-                        edges_count
+                        let (rows, next) = read_destinations(
+                            shard,
+                            cursor.ok_or("CSR_PACKET_CURSOR")?,
+                            edges,
+                            destinations,
+                            p.queue_capacity,
+                            tile_rows,
+                        )?;
+                        cursor = Some(next);
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let scanned = rows.len();
+                        let retained = if *sender_filter {
+                            let kept = filter_remote_destinations(
+                                rows,
+                                extent.source_begin,
+                                extent.source_end,
+                            );
+                            stats.rank_prefilter.csr_removed_remote_rows += (scanned - kept) as u64;
+                            kept
+                        } else {
+                            scanned
+                        };
+                        let upload = &rows[..retained];
+                        self.start_csr_route(
+                            transport,
+                            route,
+                            slot,
+                            ids,
+                            retained as u32,
+                            tile_rows,
+                            |stream| {
+                                crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                                    cudaMemcpyAsync(
+                                        ids.cast(),
+                                        upload.as_ptr().cast(),
+                                        std::mem::size_of_val(upload),
+                                        1,
+                                        stream,
+                                    )
+                                })
+                            },
+                        )?;
+                        (scanned, retained as u32)
                     };
-                    self.start_csr_route(
-                        transport,
-                        route,
-                        slot,
-                        ids,
-                        &rows[..retained],
-                        tile_rows,
-                    )?;
                     self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
                     self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
                     if let Some(diagnostics) = &self.packet_pipeline_timing {
@@ -357,7 +612,6 @@ impl SegmentedDistributedBfs {
                         );
                     }
                     spans.clear();
-                    let routed_rows = retained as u32;
                     let (produced, max_bucket) = read_route_counts(counts, routed_rows, spans)?;
                     if produced != routed_rows {
                         return Err("CSR_PACKET_PRODUCER_COUNT".into());
@@ -398,7 +652,6 @@ impl SegmentedDistributedBfs {
                         &mut stats,
                         stop,
                     )?;
-                    cursor = next;
                 }
                 stats.parents = stats
                     .parents
@@ -412,15 +665,14 @@ impl SegmentedDistributedBfs {
         self.finish_packet_layer(transport, future, stats, None, stop)
     }
 
-    fn extract_csr_parents(
+    fn select_csr_parents(
         &self,
         slot: usize,
         range: Range,
         begin: u64,
         rows: u32,
         ids: *mut u64,
-        host: &PinnedStatus,
-    ) -> Result<()> {
+    ) -> Result<*mut u32> {
         let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
         let dense = bitmap.dense.as_ref().ok_or("CSR_PACKET_DENSE_REQUIRED")?;
         let send = &self.send[slot];
@@ -432,15 +684,7 @@ impl SegmentedDistributedBfs {
             cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
         })?;
         dense.select_locals_into(bitmap, range.bank, begin, rows, ids, error, stream)?;
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                host.ptr.cast(),
-                ids.cast(),
-                rows as usize * size_of::<u64>(),
-                2,
-                stream,
-            )
-        })
+        Ok(error)
     }
 
     fn start_csr_route(
@@ -449,8 +693,9 @@ impl SegmentedDistributedBfs {
         route: PreexpandedRankRoute,
         slot: usize,
         ids: *mut u64,
-        destinations: &[u64],
+        rows: u32,
         tile_rows: u32,
+        prepare: impl FnOnce(*mut c_void) -> Result<()>,
     ) -> Result<()> {
         let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
         let owners = bitmap
@@ -475,23 +720,15 @@ impl SegmentedDistributedBfs {
         crate::generic_native::checked!(cudaMemsetAsync, unsafe {
             cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
         })?;
-        crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                ids.cast(),
-                destinations.as_ptr().cast(),
-                std::mem::size_of_val(destinations),
-                1,
-                stream,
-            )
-        })?;
-        // The matching metadata wait protects the pinned upload and the
-        // device input through kernel completion.
+        prepare(stream)?;
+        // The matching metadata wait protects the producer's input through
+        // route completion.
         let args = DenseAdjacentRankArgs {
             parent_locals: ids.cast_const(),
             owner_map: ptr::null(),
             domain: bitmap.domain.total,
             owner_rows: bitmap.owner_len,
-            parents: destinations.len() as u32,
+            parents: rows,
             degree: 0,
             world: self.plan.world,
             owner: bitmap.owner,

@@ -2565,6 +2565,13 @@ impl PacketRuntime {
         Ok(())
     }
 
+    pub(super) fn configure_csr_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+        self.csr
+            .as_mut()
+            .ok_or("CSR_PACKET_PRODUCER_MISSING")?
+            .configure_adjacency(device, reserve)
+    }
+
     pub(super) fn new(
         config: PacketConfig,
         id: &[u8; 128],
@@ -3090,6 +3097,7 @@ impl PacketRuntime {
             receipt.insert("rotation_rank_action".into(), true.into());
         }
         if let Some(csr) = &self.csr {
+            receipt.insert("csr_adjacency".into(), csr.adjacency_receipt());
             receipt.insert("csr_rank_action".into(), true.into());
             receipt.insert("csr_sender_filter".into(), csr.sender_filter_receipt());
         }

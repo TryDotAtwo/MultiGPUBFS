@@ -2139,7 +2139,7 @@ impl SegmentedDistributedBfs {
         sender_filter: bool,
         ready: &crate::segmented_host_ready::HostAgreement,
     ) -> Result<Self> {
-        Self::new_arena_input(
+        let mut bfs = Self::new_arena_input(
             ArenaInput::Csr {
                 shard,
                 root,
@@ -2161,7 +2161,17 @@ impl SegmentedDistributedBfs {
             None,
             None,
             Some(owner_ends),
-        )
+        )?;
+        // All mandatory graph, frontier and transport allocations are live.
+        // Each rank may keep a different CSR tier without changing the owner map.
+        let configured = bfs
+            .packet
+            .as_mut()
+            .ok_or_else(|| "CSR_PACKET_PRODUCER_MISSING".to_owned())
+            .and_then(|packet| packet.configure_csr_adjacency(device as i32, bfs.reserve_bytes));
+        ready.agree("csr-adjacency", &configured, None)?;
+        configured?;
+        Ok(bfs)
     }
 
     pub fn new(
