@@ -20,6 +20,8 @@ constexpr uint32_t small_active_tiles = 128;
 constexpr uint32_t wide_scan_chunk = 1u << 20;
 constexpr uint32_t states_per_color_word = 32;
 constexpr uint64_t color_low_bits = 0x5555555555555555ull;
+constexpr uint32_t bitmap_binary_matrix_wide_flag = 0x10000000u;
+constexpr uint32_t bitmap_binary_matrix_max_width = 256;
 static_assert(block_size % words_per_tile == 0);
 static_assert((wide_group_tiles - 1) * bits_per_tile <= UINT16_MAX);
 static_assert(bits_per_tile == words_per_tile * 64);
@@ -436,6 +438,27 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
 template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
+    if (domain.distinct == bitmap_binary_matrix_wide_flag) {
+        if (!domain.counts || domain.elements <= 64 || domain.elements > bitmap_binary_matrix_max_width)
+            return false;
+        const uint32_t dimensions = domain.counts[0];
+        if (dimensions >= 64 || domain.total != (1ull << dimensions)) return false;
+        // After the rank dimension, each ambient row has ceil(width/64)
+        // words stored as low/high u32 halves. The first row is the origin.
+        const uint32_t words = (domain.elements + 63) / 64;
+        const uint32_t* origin = domain.counts + 1;
+        for (uint32_t word = 0; word < words; ++word) {
+            uint64_t state = bitmap_span_word(origin + word * 2);
+            for (uint64_t active = rank; active; active &= active - 1) {
+                const uint32_t i = uint32_t(__ffsll(active) - 1);
+                state ^= bitmap_span_word(origin + 2 * ((i + 1) * words + word));
+            }
+            const uint32_t start = word * 64;
+            for (uint32_t i = 0; i < 64 && start + i < domain.elements; ++i)
+                output.write(start + i, (state >> i) & 1);
+        }
+        return true;
+    }
     if (domain.distinct == bitmap_binary_matrix_flag) {
         if (!domain.counts || !domain.elements || domain.elements > 64 || domain.counts[2] >= 64)
             return false;
@@ -649,8 +672,12 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     if (Colored && (bank > 1 || grouped || active_tiles || uses_wide_prefix(tiles)))
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
+    const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag
+        ? bitmap_binary_matrix_max_width : 64;
+    if (domain.distinct == bitmap_binary_matrix_wide_flag && (state_bytes != 8 || page))
+        return int(cudaErrorInvalidValue);
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
-        || !domain.symbols || !domain.counts || !domain.elements || domain.elements > 64
+        || !domain.symbols || !domain.counts || !domain.elements || domain.elements > width_limit
         || start > UINT64_MAX - (rows - 1)
         || !tiles || tiles > tiles_for(owner_len)
         ) return int(cudaErrorInvalidValue);
@@ -893,6 +920,7 @@ extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
 
 extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 
 namespace {
 

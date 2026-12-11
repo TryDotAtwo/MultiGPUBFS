@@ -2618,6 +2618,11 @@ impl SegmentedDistributedBfs {
                     {
                         return Err("BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI".into());
                     }
+                    if p.elements > 64
+                        && !crate::segmented_strategy::bitmap_dense_binary_matrix_wide_abi_ready()
+                    {
+                        return Err("BITMAP_MATRIX_REQUIRES_WIDE_BINARY_DENSE_RANK_ABI".into());
+                    }
                     matrix_bitmap = Some(
                         BinaryMatrixRank::compile(graph()?).ok_or("BITMAP_MATRIX_AFFINE_PROOF")?,
                     );
@@ -3508,8 +3513,11 @@ impl SegmentedDistributedBfs {
             descriptor["xor_span_storage_domain"] =
                 serde_json::json!(xor_span_layout.as_ref().map(|(size, _)| size));
             descriptor["certified_xor_domain"] = serde_json::json!(certified_xor_domain);
-            if matrix_bitmap.is_some() {
-                descriptor["bitmap_coordinate_codec"] = "binary-matrix-affine-v1".into();
+            if let Some(codec) = matrix_bitmap
+                .as_ref()
+                .and_then(|matrix| BinaryMatrixRank::device_codec_name(matrix.device_codec()))
+            {
+                descriptor["bitmap_coordinate_codec"] = codec.into();
             }
             // Cold history changes the next-bank retirement contract. Its
             // quota and lookup tile affect only the owner after exact exchange.
@@ -4227,11 +4235,7 @@ impl SegmentedDistributedBfs {
                 .map(|matrix| {
                     (
                         matrix.size(),
-                        (
-                            vec![0],
-                            matrix.device_counts(),
-                            BinaryMatrixRank::DEVICE_CODEC,
-                        ),
+                        (vec![0], matrix.device_counts(), matrix.device_codec()),
                     )
                 })
                 .or_else(|| {
@@ -5736,12 +5740,12 @@ impl SegmentedDistributedBfs {
         if self.interval_generation_v2 {
             out["bitmap_mixed_interval_generation_version"] = 2.into();
         }
-        if self
+        if let Some(codec) = self
             .bitmap
             .as_ref()
-            .is_some_and(|bitmap| bitmap.domain.distinct == BinaryMatrixRank::DEVICE_CODEC)
+            .and_then(|bitmap| BinaryMatrixRank::device_codec_name(bitmap.domain.distinct))
         {
-            out["bitmap_coordinate_codec"] = "binary-matrix-affine-v1".into();
+            out["bitmap_coordinate_codec"] = codec.into();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self

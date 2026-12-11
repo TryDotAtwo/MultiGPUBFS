@@ -593,6 +593,7 @@ class _BinaryMatrixCoordinates:
 
 
 _BINARY_MATRIX_NATIVE_SCAN_WORK = 1 << 18
+BINARY_MATRIX_RANK_MAX_WIDTH = 256
 
 
 def _binary_matrix_affine_shifts(action, start, scan_work, check=None):
@@ -646,7 +647,7 @@ def _binary_matrix_affine_shifts(action, start, scan_work, check=None):
 
 def _binary_matrix_native_certificate(graph):
     action = graph.action
-    if action["kind"] != "matrix" or not 1 <= graph.state_elements <= 64:
+    if action["kind"] != "matrix" or not 1 <= graph.state_elements <= BINARY_MATRIX_RANK_MAX_WIDTH:
         return None
     certificate = _binary_matrix_affine_shifts(action, graph.start, _BINARY_MATRIX_NATIVE_SCAN_WORK)
     if certificate is None or len(certificate[1]) >= 64:

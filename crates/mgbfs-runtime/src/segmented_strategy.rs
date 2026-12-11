@@ -1381,6 +1381,22 @@ pub fn bitmap_dense_binary_matrix_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_binary_matrix_wide_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_binary_matrix_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_binary_matrix_wide_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn segmented_wide_sender_filter_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

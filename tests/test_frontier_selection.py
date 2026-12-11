@@ -1879,6 +1879,43 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
     parents = {rank for rank, _ in calls}
     assert len(parents) >= 32
     assert len(calls) == len(parents) * graph.generator_count <= 4096
+def test_wide_binary_matrix_dense_requires_its_live_abi():
+    from multigpubfs.memory_admission import BITMAP_BINARY_MATRIX_WIDE_ABI, LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense
+    from multigpubfs.permutation_coordinates import XorOrbit, binary_matrix_rank_domain, binary_matrix_rank_moves
+
+    width, anchor = 65, 32
+    start = [int(i in (anchor, 64)) for i in range(width)]
+
+    def translation(positions):
+        matrix = [int(row == col) for row in range(width) for col in range(width)]
+        for i in positions:
+            matrix[i * width + anchor] = -1
+        return matrix, 2
+
+    generators = [translation(positions) for positions in ((0, 64), (63, 64), (0, 63), (0, 64), ())]
+    graph = GraphDefinition.matrix(width, 1, generators, start)
+    assert binary_matrix_rank_domain(graph) == 4
+    assert binary_matrix_rank_moves(graph, 4) == (1, 3, 2, 1, 0)
+    orbit = XorOrbit.compile_binary_matrix(graph)
+    assert [set(orbit.iter_layer_states(depth)) for depth in range(2)] == [
+        set(map(tuple, layer)) for layer in graph.exact_layers(4)
+    ]
+
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_binary_matrix_v1", "bitmap_dense_local_direct_rank_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1", LOCAL_DIRECT_ARCHIVE_ABI,
+    ), True)
+    for world in (1, 2):
+        def candidate(features):
+            return automatic_dense(graph, features, {}, {}, lambda: [{"free_bytes": 24}] * world,
+                                   compact_allowed=world > 1, save_all_states=True)
+
+        assert candidate(caps) == (None, None)
+        memory, geometry = candidate({**caps, BITMAP_BINARY_MATRIX_WIDE_ABI: True})
+        assert geometry == (4, False) and memory.workers.direct_rank == "1"
+
+
 def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     from multigpubfs.memory_admission import (
         DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_GENERATION_ARM,
