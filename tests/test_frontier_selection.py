@@ -1373,7 +1373,7 @@ def test_ranked_dense_colors_only_uses_physical_owner_storage_floor():
 def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, tmp_path):
     from multigpubfs import distributed_launch
     from multigpubfs.memory_admission import (
-        BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV,
+        BITMAP_WEIGHTED_INTERVAL_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL,
         DENSE_WEIGHTED_INTERVAL_ARM, WEIGHTED_INTERVAL_ENV, choose_traversal_fallback,
     )
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -1416,12 +1416,17 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     assert memory.workers.dense_color_bits == "2"
     baseline = TraversalMemory("segmented24", "atomic", "DEFAULT", {})
     rows = inventory(900, 2700)
+    compile_exclusions = {}
     configurations = compile_traversal_arms(
         graph, "balanced", baseline, lambda _: baseline, capabilities, {}, balanced_key="current",
         automatic=True, compact_allowed=True, save_all_states=False, world=2,
-        dense=memory, dense_geometry=geometry, dense_inventory=rows,
+        dense=memory, dense_geometry=geometry, dense_inventory=rows, excluded=compile_exclusions,
     )
     assert DENSE_COLOR_ARM in configurations and "ranked_dense" not in configurations
+    assert DENSE_COLOR_CONTROL not in configurations
+    assert compile_exclusions[DENSE_COLOR_CONTROL] == {
+        "status": "CAPACITY_SCREEN_REFUSED", "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
+    }
 
     def graph_plan(_native, env, _definition, _directory, rank_inventory, shards, *, raise_refusal):
         assert rank_inventory == rows and shards == 1 and raise_refusal

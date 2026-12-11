@@ -1682,7 +1682,7 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
-                           tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None):
+                           tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None, excluded=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -1812,6 +1812,12 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
+        if (excluded is not None and dense.reason == "DENSE_COLOR_ONLY_CAPACITY"
+                and DENSE_COLOR_ARM in arms and DENSE_COLOR_CONTROL not in arms):
+            excluded[DENSE_COLOR_CONTROL] = {
+                "status": "CAPACITY_SCREEN_REFUSED",
+                "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
+            }
         if (automatic and compact_allowed and not save_all_states
                 and ("ranked_dense" in arms or dense.workers.dense_color_bits == "2")
                 and dense_inventory and len(dense_inventory) == world

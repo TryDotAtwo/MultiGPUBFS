@@ -805,6 +805,7 @@ class Cluster:
                         same_host=preflight.get("interval_generation_same_host", False),
                         rank_nodes=rank_nodes,
                         rotation_arm=distributed_rotation,
+                        excluded=excluded,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     if DENSE_WEIGHTED_ROTATION_ARM in configs:
