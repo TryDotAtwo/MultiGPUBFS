@@ -2096,8 +2096,25 @@ enum ArenaInput<'a> {
     Csr {
         shard: CsrShard,
         root: u64,
-        sender_filter: bool,
+        sender_filter: CsrSenderFilter,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CsrSenderFilter {
+    Off,
+    HostTile,
+    DeviceLayer,
+}
+
+impl CsrSenderFilter {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::HostTile => "host_tile",
+            Self::DeviceLayer => "device_layer",
+        }
+    }
 }
 
 pub fn explicit_csr_abi_ready() -> bool {
@@ -2136,7 +2153,7 @@ impl SegmentedDistributedBfs {
         plan: Plan,
         id: &[u8; 128],
         packet_job_token: PacketJobToken,
-        sender_filter: bool,
+        sender_filter: CsrSenderFilter,
         ready: &crate::segmented_host_ready::HostAgreement,
     ) -> Result<Self> {
         let mut bfs = Self::new_arena_input(
@@ -2371,7 +2388,7 @@ impl SegmentedDistributedBfs {
         weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
         let (g, csr_shard, csr_root, csr_sender_filter) = match input {
-            ArenaInput::Implicit(graph) => (Some(graph), None, None, false),
+            ArenaInput::Implicit(graph) => (Some(graph), None, None, CsrSenderFilter::Off),
             ArenaInput::Csr {
                 shard,
                 root,
@@ -4498,6 +4515,8 @@ impl SegmentedDistributedBfs {
                         .ok_or("SEGMENTED_QUEUE_EXTENT")?;
                     let bytes = if let Some(spec) = &loop_free {
                         spec.scratch_bytes(children, buckets)?
+                    } else if csr_sender_filter == CsrSenderFilter::DeviceLayer {
+                        packet::csr_layer_prefilter_scratch_bytes(children, buckets)?
                     } else if let Some(bytes) = packet_config
                         .map(|config| config.prefilter_scratch_bytes(children, buckets))
                         .transpose()?

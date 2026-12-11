@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{
     segmented_distributed_native::{
-        explicit_csr_abi_ready, explicit_csr_local_abi_ready, SegmentedDistributedBfs,
+        explicit_csr_abi_ready, explicit_csr_local_abi_ready, CsrSenderFilter,
+        SegmentedDistributedBfs,
     },
     segmented_host_ready::HostAgreement,
 };
@@ -123,8 +124,10 @@ pub fn run_rank(
             return Err("CSR_WEIGHTED_RANK_CAPACITY_LIMIT_UNSUPPORTED".into());
         }
         let sender_filter = match std::env::var("MGBFS_SEGMENT_CSR_SENDER_FILTER").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") => true,
+            Err(std::env::VarError::NotPresent) | Ok("0") => CsrSenderFilter::Off,
+            Ok("1") => CsrSenderFilter::HostTile,
+            Ok("device") if world > 1 => CsrSenderFilter::DeviceLayer,
+            Ok("device") => CsrSenderFilter::Off,
             _ => return Err("CSR_SENDER_FILTER_OPTION".into()),
         };
         fs::create_dir_all(output).map_err(|error| format!("CSR_REPORT_DIRECTORY {error}"))?;
@@ -161,7 +164,8 @@ pub fn run_rank(
             "max_seconds": manifest.max_seconds,
             "packet_job_token": token,
             "archive_layers": manifest.archive_layers,
-            "csr_sender_filter": sender_filter,
+            "csr_sender_filter": sender_filter != CsrSenderFilter::Off,
+            "csr_sender_filter_strategy": sender_filter.name(),
         });
         let archive = manifest
             .archive_layers

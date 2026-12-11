@@ -7,7 +7,7 @@ use super::{
     PACKET_ROUTE_STATUS_BYTES, PACKET_ROUTE_STATUS_WORDS,
 };
 use crate::permutation_bitmap::BitmapOwnerIntervals;
-use crate::segmented_distributed_native::WEIGHTED_RANK_INTERVAL_LAYOUT;
+use crate::segmented_distributed_native::{CsrSenderFilter, WEIGHTED_RANK_INTERVAL_LAYOUT};
 use mgbfs_core::{
     csr::{CsrEdge, CsrEdgeCursor, CsrShard, CsrShardSpec},
     Result,
@@ -16,6 +16,7 @@ use std::{ffi::c_void, mem::size_of, ptr, slice};
 
 const TILE_ROWS: u32 = 4096;
 const UPLOAD_BYTES: usize = 1 << 20;
+const SENDER_CACHE_SLOTS: u32 = 1 << 16;
 pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
@@ -42,6 +43,91 @@ type GatherFn = unsafe extern "C" fn(
     *mut u64,
     *mut c_void,
 ) -> i32;
+type LayerPrefilterFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u64,
+    *mut u64,
+    u32,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+
+pub(super) fn layer_prefilter_scratch_bytes(children: u32, buckets: u32) -> Result<usize> {
+    let symbol = load(b"mgbfs_segmented_dense_prefilter_scratch_v2\0");
+    if symbol.is_null() {
+        return Err("CSR_DEVICE_SENDER_FILTER_SCRATCH_ABI".into());
+    }
+    let scratch = unsafe { std::mem::transmute::<*mut c_void, super::PrefilterScratchFn>(symbol) };
+    let mut bytes = 0;
+    crate::generic_native::checked!(csr_layer_prefilter_scratch_bytes, unsafe {
+        scratch(children, buckets, &mut bytes)
+    })?;
+    Ok(bytes)
+}
+
+fn load(name: &'static [u8]) -> *mut c_void {
+    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }
+}
+
+struct DeviceSenderFilter {
+    cache: RawBuffer,
+    route: LayerPrefilterFn,
+}
+
+impl DeviceSenderFilter {
+    fn new(device: i32, reserve: u64) -> Result<Self> {
+        let route = load(b"mgbfs_segmented_compact_csr_layer_prefilter_v1\0");
+        if route.is_null() {
+            return Err("CSR_DEVICE_SENDER_FILTER_ROUTE_ABI".into());
+        }
+        let bytes = SENDER_CACHE_SLOTS as usize * size_of::<u64>();
+        let (free, _) = crate::segmented_distributed_native::segment_sizing_memory_info()?;
+        if bytes as u64 > (free as u64).saturating_sub(reserve) {
+            return Err("CSR_DEVICE_SENDER_FILTER_BUDGET".into());
+        }
+        Ok(Self {
+            cache: RawBuffer::try_new(bytes, device)?
+                .ok_or("CSR_DEVICE_SENDER_FILTER_ALLOCATION")?,
+            route: unsafe { std::mem::transmute::<*mut c_void, LayerPrefilterFn>(route) },
+        })
+    }
+
+    fn clear(&self, stream: *mut c_void) -> Result<()> {
+        crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+            cudaMemsetAsync(self.cache.ptr.cast(), 0xff, self.cache.bytes, stream)
+        })
+    }
+
+    fn launch(
+        &self,
+        args: DenseAdjacentRankArgs,
+        owner_ends: *const u64,
+        scratch: &RawBuffer,
+        max_rows: u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        crate::native_fault::begin(
+            "mgbfs_segmented_compact_csr_layer_prefilter_v1",
+            file!(),
+            line!(),
+        );
+        let status = unsafe {
+            (self.route)(
+                &args,
+                owner_ends,
+                self.cache.ptr.cast(),
+                SENDER_CACHE_SLOTS,
+                scratch.ptr.cast(),
+                scratch.bytes,
+                max_rows,
+                stream,
+            )
+        };
+        crate::native_fault::finish(status)
+    }
+}
 
 struct DeviceAdjacency {
     payload: RawBuffer,
@@ -60,7 +146,8 @@ pub(super) struct Producer {
     edges: Vec<CsrEdge>,
     device_ids: RawBuffer,
     tile_rows: u32,
-    sender_filter: bool,
+    sender_filter: CsrSenderFilter,
+    device_filter: Option<DeviceSenderFilter>,
     adjacency: Option<DeviceAdjacency>,
     adjacency_reason: &'static str,
     committed_removed_remote_rows: u64,
@@ -73,7 +160,7 @@ impl Producer {
         queue_capacity: u32,
         producer_rows: u32,
         device: i32,
-        sender_filter: bool,
+        sender_filter: CsrSenderFilter,
     ) -> Result<Self> {
         let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
         if tile_rows == 0 {
@@ -88,6 +175,7 @@ impl Producer {
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
             sender_filter,
+            device_filter: None,
             adjacency: None,
             adjacency_reason: "host_requested",
             committed_removed_remote_rows: 0,
@@ -96,13 +184,16 @@ impl Producer {
     }
 
     pub(super) fn configure_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+        if self.sender_filter == CsrSenderFilter::DeviceLayer {
+            self.device_filter = Some(DeviceSenderFilter::new(device, reserve)?);
+        }
         let strict = match std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("auto") => false,
             Ok("host") => return Ok(()),
             Ok("device") => true,
             _ => return Err("CSR_ADJACENCY_OPTION".into()),
         };
-        let selected = if self.sender_filter {
+        let selected = if self.sender_filter == CsrSenderFilter::HostTile {
             Err("host_sender_filter")
         } else {
             DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve)?
@@ -137,7 +228,9 @@ impl Producer {
 
     pub(super) fn sender_filter_receipt(&self) -> serde_json::Value {
         serde_json::json!({
-            "enabled": self.sender_filter,
+            "enabled": self.sender_filter != CsrSenderFilter::Off,
+            "strategy": self.sender_filter.name(),
+            "device_cache_bytes": self.device_filter.as_ref().map_or(0, |filter| filter.cache.bytes),
             "committed_removed_remote_rows": self.committed_removed_remote_rows,
             "first_committed_removal_depth": self.first_committed_removal_depth,
         })
@@ -151,8 +244,6 @@ impl DeviceAdjacency {
         device: i32,
         reserve: u64,
     ) -> Result<std::result::Result<Self, &'static str>> {
-        let load =
-            |name: &'static [u8]| unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) };
         let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
         let gather_fn = load(b"mgbfs_csr_gather_v1\0");
         if prefix_fn.is_null() || gather_fn.is_null() {
@@ -471,6 +562,7 @@ impl SegmentedDistributedBfs {
             device_ids,
             tile_rows: allocated_rows,
             sender_filter,
+            device_filter,
             adjacency,
             ..
         } = producer;
@@ -484,6 +576,10 @@ impl SegmentedDistributedBfs {
             slice::from_raw_parts_mut(destinations.ptr.cast::<u64>(), tile_rows as usize)
         };
         let extent = shard.spec();
+        // A new call produces a fresh layer. The same stream orders the reset
+        // after any previous work and before the first candidate is marked.
+        let filter = device_filter.as_ref();
+        let mut reset_filter = filter;
 
         for range in work {
             let mut source = range.begin;
@@ -544,6 +640,9 @@ impl SegmentedDistributedBfs {
                 {
                     check_packet_stop(stop)?;
                     self.service_source_grant(transport, future, &mut stats, stop)?;
+                    if let Some(filter) = reset_filter.take() {
+                        filter.clear(self.route_stream.ptr)?;
+                    }
                     let (edges_count, routed_rows) = if let Some(device) = adjacency.as_ref() {
                         let rows = (device_edges - edge_begin).min(u64::from(tile_rows)) as u32;
                         self.start_csr_route(
@@ -553,6 +652,7 @@ impl SegmentedDistributedBfs {
                             ids,
                             rows,
                             tile_rows,
+                            filter,
                             |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
                         )?;
                         edge_begin += u64::from(rows);
@@ -571,7 +671,7 @@ impl SegmentedDistributedBfs {
                             continue;
                         }
                         let scanned = rows.len();
-                        let retained = if *sender_filter {
+                        let retained = if *sender_filter == CsrSenderFilter::HostTile {
                             let kept = filter_remote_destinations(
                                 rows,
                                 extent.source_begin,
@@ -590,6 +690,7 @@ impl SegmentedDistributedBfs {
                             ids,
                             retained as u32,
                             tile_rows,
+                            filter,
                             |stream| {
                                 crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
                                     cudaMemcpyAsync(
@@ -620,7 +721,12 @@ impl SegmentedDistributedBfs {
                     }
                     spans.clear();
                     let (produced, max_bucket) = read_route_counts(counts, routed_rows, spans)?;
-                    if produced != routed_rows {
+                    let removed = routed_rows
+                        .checked_sub(produced)
+                        .ok_or("CSR_PACKET_PRODUCER_COUNT")?;
+                    if filter.is_some() {
+                        stats.rank_prefilter.csr_removed_remote_rows += u64::from(removed);
+                    } else if removed != 0 {
                         return Err("CSR_PACKET_PRODUCER_COUNT".into());
                     }
                     stats.max_bucket = stats.max_bucket.max(max_bucket);
@@ -702,6 +808,7 @@ impl SegmentedDistributedBfs {
         ids: *mut u64,
         rows: u32,
         tile_rows: u32,
+        filter: Option<&DeviceSenderFilter>,
         prepare: impl FnOnce(*mut c_void) -> Result<()>,
     ) -> Result<()> {
         let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
@@ -746,15 +853,25 @@ impl SegmentedDistributedBfs {
             error,
             output: output.records.ptr.cast(),
         };
-        unsafe {
-            route.launch(
+        if let Some(filter) = filter {
+            filter.launch(
                 args,
                 owners.device_ends.ptr.cast(),
-                scratch,
+                scratch.ok_or("CSR_DEVICE_SENDER_FILTER_SCRATCH")?,
                 tile_rows,
                 stream,
-            )
-        }?;
+            )?;
+        } else {
+            unsafe {
+                route.launch(
+                    args,
+                    owners.device_ends.ptr.cast(),
+                    scratch,
+                    tile_rows,
+                    stream,
+                )
+            }?;
+        }
         if let Some(diagnostics) = &self.packet_pipeline_timing {
             diagnostics.end_route(slot, stream);
         }

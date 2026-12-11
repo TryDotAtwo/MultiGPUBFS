@@ -2,7 +2,7 @@
 use super::{
     cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamQuery, cudaStreamSynchronize,
     mgbfs_nccl_bind_cancel, BitmapDeviceDomain, BitmapPacketBatchFn, BitmapPacketOwnerArgs,
-    BitmapPacketOwnerFn, Buffer, ByteWireOwnerFn, GenericRouteRecord, OwnerInputs,
+    BitmapPacketOwnerFn, Buffer, ByteWireOwnerFn, CsrSenderFilter, GenericRouteRecord, OwnerInputs,
     Pack4PacketOwnerFn, Pack4RouteArgs, PinnedStatus, Plan, Queue, QueueSide, Range, RawBuffer,
     SegmentStrategy, SegmentedDistributedBfs, Stream,
 };
@@ -2540,7 +2540,7 @@ impl PacketRuntime {
         shard: mgbfs_core::csr::CsrShard,
         queue_capacity: u32,
         device: i32,
-        sender_filter: bool,
+        sender_filter: CsrSenderFilter,
     ) -> Result<()> {
         let spec = shard.spec();
         let valid_owner = if self.config.is_local_rank() {
@@ -3299,6 +3299,10 @@ impl PacketRuntime {
             }
         }
     }
+}
+
+pub(super) fn csr_layer_prefilter_scratch_bytes(children: u32, buckets: u32) -> Result<usize> {
+    csr::layer_prefilter_scratch_bytes(children, buckets)
 }
 
 #[derive(Default)]
