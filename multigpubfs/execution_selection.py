@@ -281,7 +281,10 @@ def _observed_memory(report):
     ):
         return {}
     work = report.get("physical_work_identity")
+    # A time/resource stop can include an unfinished layer in the whole-run peak.
     if (not isinstance(work, dict) or work.get("result_contract") not in ("LAYER_COUNTS", "STATE_ARCHIVE")
+            or not (report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
+                    or report.get("status") == "INCOMPLETE" and report.get("reason") == "PROFILE_LAYER_LIMIT")
             or work != physical_work_identity(work.get("graph_digest"), report,
                                               save_all_states=work.get("result_contract") == "STATE_ARCHIVE")):
         work = None

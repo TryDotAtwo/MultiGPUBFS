@@ -384,7 +384,7 @@ def test_budgeted_geometry_can_select_a_fourth_supported_candidate(tmp_path):
 
 
 def _physical_capacity_pilots():
-    common = dict(status='COMPLETE', reason='EXHAUSTED', layer_sizes=[1, 20000, 20000, 20000, 20000, 1],
+    common = dict(status='COMPLETE', reason='FRONTIER_EXHAUSTED', layer_sizes=[1, 20000, 20000, 20000, 20000, 1],
                   layer_seconds=[1.0] * 5, physical_peak_scope='device-wide NVML used bytes',
                   physical_devices_by_rank=['GPU-a', 'GPU-b'], physical_baseline_bytes_by_rank=[100 << 20] * 2)
     work = {key: common[key] for key in ('status', 'reason', 'layer_sizes')}
