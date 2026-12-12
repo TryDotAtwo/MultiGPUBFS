@@ -4,6 +4,7 @@ pub use crate::segmented_distributed_native::{
     explicit_csr_abi_ready, explicit_csr_local_abi_ready,
 };
 pub use csr::run_rank as run_csr_rank;
+pub(crate) use csr::run_rank_resident as run_csr_rank_resident;
 
 use crate::segmented_packet_transport::{parse_job_token, PacketEndpoint, PacketJobToken};
 use crate::terminal_evidence::{self, TerminalEvidence};

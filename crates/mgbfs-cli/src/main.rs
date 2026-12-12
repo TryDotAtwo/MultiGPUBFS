@@ -368,6 +368,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_packet_transport_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_explicit_csr_v1", Value::from(explicit_csr_ready(false))),
         ("segmented_explicit_csr_local_v1", Value::from(explicit_csr_ready(true))),
+        ("segmented_explicit_csr_resident_v1", Value::from(explicit_csr_ready(false) || explicit_csr_ready(true))),
         ("graph_segmented_owner_pin_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_wide_sender_filter_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),
         ("segmented_wide_sender_filter_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_wide_sender_filter_abi_ready())),

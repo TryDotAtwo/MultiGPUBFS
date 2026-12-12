@@ -442,7 +442,7 @@ impl SegmentedDistributedBfs {
         let work = std::mem::take(&mut self.current);
         let result = (|| {
             let mut batch = self.active_batch.max(1).min(self.queue_batch_ceiling);
-            if let Err(code) = self.advance_packets(&work, 0, &mut batch, false, stop)? {
+            if let Err(code) = self.advance_packets(&work, 0, &mut batch, false, stop, None)? {
                 *boundary = match code {
                     PACKET_CANCELLED => 1,
                     PACKET_DEADLINE => 2,
@@ -450,7 +450,7 @@ impl SegmentedDistributedBfs {
                 };
                 return Ok(DistributedAdvance::Resource { fatal: code });
             }
-            let layer = self.prepare_layer_commit(0, &[], stop, boundary, 0, 0)?;
+            let layer = self.prepare_layer_commit(0, &[], stop, boundary, 0, 0, [0; 2])?;
             if layer.global == 0 {
                 return Ok(DistributedAdvance::Complete);
             }

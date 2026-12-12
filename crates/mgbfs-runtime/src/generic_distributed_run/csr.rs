@@ -95,6 +95,28 @@ pub fn run_rank(
     bootstrap: &Path,
     output: &Path,
 ) -> Result<()> {
+    run_rank_impl(manifest_path, rank, asset, bootstrap, output, None)
+}
+
+pub(crate) fn run_rank_resident(
+    manifest_path: &Path,
+    rank: u32,
+    asset: &Path,
+    bootstrap: &Path,
+    output: &Path,
+    device: u32,
+) -> Result<()> {
+    run_rank_impl(manifest_path, rank, asset, bootstrap, output, Some(device))
+}
+
+fn run_rank_impl(
+    manifest_path: &Path,
+    rank: u32,
+    asset: &Path,
+    bootstrap: &Path,
+    output: &Path,
+    resident_device: Option<u32>,
+) -> Result<()> {
     let setup = Instant::now();
     let manifest: Manifest = serde_json::from_reader(
         File::open(manifest_path).map_err(|error| format!("CSR_MANIFEST_OPEN {error}"))?,
@@ -108,6 +130,9 @@ pub fn run_rank(
     let final_path = output.join("report.json");
     let prepared = (|| {
         crate::cuda_loading::validate_requested()?;
+        if resident_device.is_some_and(|expected| expected != device) {
+            return Err("GENERIC_SESSION_CSR_DEVICE".into());
+        }
         if world == 1 && !explicit_csr_local_abi_ready() {
             return Err("CSR_LOCAL_NATIVE_ABI_UNAVAILABLE".into());
         }
@@ -153,6 +178,7 @@ pub fn run_rank(
         let descriptor = json!({
             "schema": 1,
             "kind": "explicit-outgoing-csr",
+            "runtime": crate::segmented_host_ready::runtime_identity()?,
             "csr_dataset_identity": identity,
             "vertex_count": manifest.vertex_count,
             "edge_count": dataset.edge_count(),
@@ -190,8 +216,34 @@ pub fn run_rank(
             .map(|(_, _, _, _, descriptor, _, _)| descriptor),
     )?;
     let (shard, owner_ends, plan, token, descriptor, mut archive, sender_filter) = prepared?;
+    let resident = resident_device.is_some()
+        && std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() != Ok("host")
+        && sender_filter != CsrSenderFilter::HostTile;
+    if resident {
+        // The freshly opened shard has passed full-byte validation above.
+        // Dataset identity includes every SHA, extent and ordered owner end.
+        let key = json!({
+            "schema": 1,
+            "dataset": descriptor["csr_dataset_identity"],
+            "runtime": descriptor["runtime"],
+            "plan": descriptor["plan"],
+            "local_claim": std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").ok(),
+            "rank": rank,
+            "device": device,
+            "devices": manifest.devices,
+        });
+        crate::segmented_distributed_native::prepare_csr_resident(key.to_string());
+    } else {
+        crate::segmented_distributed_native::clear_csr_resident();
+    }
     agree_segmented_communicator(&ready, &manifest.devices, rank)?;
     let id = distributed_bootstrap_id(bootstrap, rank)?;
+    // Validate the parked generation before begin resets its per-job permit.
+    crate::session_cache::begin(format!("explicit-csr:{device}:{rank}:{plan:?}"));
+    crate::generic_native::checked!(cudaSetDevice, unsafe {
+        mgbfs_cuda::native_owner::cudaSetDevice(device as i32)
+    })?;
+    crate::generic_pool::trim_idle()?;
     let mut bfs = SegmentedDistributedBfs::new_csr(
         shard,
         &owner_ends,
@@ -258,6 +310,9 @@ pub fn run_rank(
     if let Some(receipt) = archive_receipt {
         report["frontier_archive"] = receipt;
     }
+    if resident_device.is_some() {
+        report["csr_resident"] = bfs.csr_resident_receipt().ok_or("CSR_RESIDENT_PRODUCER")?;
+    }
     publish(
         &bfs,
         &ready,
@@ -267,6 +322,9 @@ pub fn run_rank(
         rank,
         archive.as_mut(),
     )?;
+    if resident {
+        bfs.retain_csr_resident();
+    }
     bfs.permit_quiesced_reuse();
     Ok(())
 }

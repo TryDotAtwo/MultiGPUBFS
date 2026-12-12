@@ -51,6 +51,11 @@ pub fn run(root: &Path, rank: u32, device: u32) -> Result<()> {
             let _job_control = crate::job_phase::Control::start();
             crate::job_phase::set("control-thread-ready")?;
             command = v["command"].as_str().map(str::to_owned);
+            if command.as_deref() != Some("csr-rank") {
+                // A different operation may perform live admission or need the
+                // memory occupied by this immutable graph. Retire before it.
+                crate::segmented_distributed_native::clear_csr_resident();
+            }
             match command.as_deref() {
                 Some("release-memory") => {
                     crate::generic_native::checked!(cudaSetDevice, unsafe {
@@ -70,6 +75,22 @@ pub fn run(root: &Path, rank: u32, device: u32) -> Result<()> {
                     crate::generic_path_native::run_resident(&args, device, &mut nearest)
                 }
                 _ if path_worker => Err("GENERIC_SESSION_PATH_COMMAND".into()),
+                Some("csr-rank") => {
+                    let args: Vec<String> =
+                        serde_json::from_value(v["args"].clone()).map_err(|e| e.to_string())?;
+                    if args.len() != 5 || args[1] != rank.to_string() {
+                        return Err("GENERIC_SESSION_CSR_RANK".into());
+                    }
+                    crate::generic_distributed_run::run_csr_rank_resident(
+                        Path::new(&args[0]),
+                        rank,
+                        Path::new(&args[2]),
+                        Path::new(&args[3]),
+                        Path::new(&args[4]),
+                        device,
+                    )?;
+                    Ok(serde_json::json!({"pid":std::process::id()}))
+                }
                 Some("bench") => {
                     // Generic and host-NCCL reference jobs share the same healthy rank.
                     std::env::set_var(

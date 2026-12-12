@@ -11,6 +11,7 @@ pub(super) struct CompletedLayer {
     current: Vec<Range>,
     counts: Vec<u64>,
     owner_generation_rates: Option<Vec<u32>>,
+    owner_pipeline_times: Option<Vec<[u64; 2]>>,
     pub(super) local: u64,
     pub(super) global: u64,
 }
@@ -31,6 +32,7 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
         generation_rate: u32,
         generation_transfer_ns: u64,
+        owner_pipeline_times: [u64; 2],
     ) -> Result<CompletedLayer> {
         let mut current = Vec::new();
         let mut local = 0u64;
@@ -80,8 +82,8 @@ impl SegmentedDistributedBfs {
             nearest.check_layer_size(local)?;
         }
 
-        let (counts, owner_generation_rates) = if self.plan.world == 1 {
-            (vec![local], None)
+        let (counts, owner_generation_rates, owner_pipeline_times) = if self.plan.world == 1 {
+            (vec![local], None, None)
         } else {
             self.gather_layer_boundary(
                 local,
@@ -89,6 +91,7 @@ impl SegmentedDistributedBfs {
                 next_stop,
                 generation_rate,
                 generation_transfer_ns,
+                owner_pipeline_times,
             )?
         };
         let global = total(&counts)?;
@@ -96,6 +99,7 @@ impl SegmentedDistributedBfs {
             current,
             counts,
             owner_generation_rates,
+            owner_pipeline_times,
             local,
             global,
         })
@@ -108,11 +112,18 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
         generation_rate: u32,
         generation_transfer_ns: u64,
-    ) -> Result<(Vec<u64>, Option<Vec<u32>>)> {
+        owner_pipeline_times: [u64; 2],
+    ) -> Result<(Vec<u64>, Option<Vec<u32>>, Option<Vec<[u64; 2]>>)> {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
         let staged = self.generation_staging.is_some();
+        let pipeline_gather = (packet
+            && !staged
+            && self.dense_owner_adaptation_enabled
+            && super::dense::owner_pipeline_policy())
+        .then(super::dense::owner_boundary_gather)
+        .flatten();
         let boundary = [
             local,
             if packet {
@@ -127,8 +138,16 @@ impl SegmentedDistributedBfs {
             } else {
                 0
             },
+            owner_pipeline_times[0],
+            owner_pipeline_times[1],
         ];
-        let words = if packet { 2 } else { 1 };
+        let words = if pipeline_gather.is_some() {
+            4
+        } else if packet {
+            2
+        } else {
+            1
+        };
         let mut counts = vec![0u64; world * words];
         let submitted = (|| -> Result<()> {
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
@@ -141,7 +160,17 @@ impl SegmentedDistributedBfs {
                 )
             })?;
             self.note_sync(|counts| counts.nccl_layer_count_gathers += 1);
-            if packet {
+            if let Some(gather) = pipeline_gather {
+                crate::generic_native::checked!(mgbfs_nccl_all_gather_words_v1, unsafe {
+                    gather(
+                        self.comm.ptr,
+                        self.control.at(32),
+                        self.control.at(64),
+                        words,
+                        stream,
+                    )
+                })?;
+            } else if packet {
                 crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
                     mgbfs_nccl_all_gather_pair_u64(
                         self.comm.ptr,
@@ -180,12 +209,17 @@ impl SegmentedDistributedBfs {
             return Err(error);
         }
         let mut owner_rates = self.dense_owner_adaptation_enabled.then(|| vec![0; world]);
+        let owner_pipeline_times = pipeline_gather.map(|_| {
+            (0..world)
+                .map(|rank| [counts[words * rank + 2], counts[words * rank + 3]])
+                .collect()
+        });
         if packet {
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts);
             }
             for rank in 0..world {
-                let status_and_rate = counts[2 * rank + 1];
+                let status_and_rate = counts[words * rank + 1];
                 let stop = if staged {
                     GenerationStaging::boundary_stop(status_and_rate)?
                 } else {
@@ -199,11 +233,11 @@ impl SegmentedDistributedBfs {
                 if rate != 0 && !self.generation_rates.is_empty() {
                     self.generation_rates[rank] = rate;
                 }
-                counts[rank] = counts[2 * rank];
+                counts[rank] = counts[words * rank];
             }
             counts.truncate(world);
         }
-        Ok((counts, owner_rates))
+        Ok((counts, owner_rates, owner_pipeline_times))
     }
 
     pub(super) fn publish_layer(
@@ -229,6 +263,9 @@ impl SegmentedDistributedBfs {
         self.dense_previous_snapshot = None;
         if let Some(rates) = layer.owner_generation_rates {
             self.dense_owner_migrations.generation_rates.record(rates);
+        }
+        if let Some(times) = layer.owner_pipeline_times {
+            self.dense_owner_migrations.pipeline_times.record(times);
         }
         if self.dense_owner_adaptation_enabled {
             self.dense_owner_previous_counts = std::mem::replace(&mut self.counts, layer.counts);
