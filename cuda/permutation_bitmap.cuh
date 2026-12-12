@@ -186,19 +186,24 @@ constexpr uint32_t bitmap_xor_span_flag = 0x40000000u;
 constexpr uint32_t bitmap_binary_matrix_flag = 0x20000000u;
 constexpr uint32_t bitmap_prime_phase_span_flag = 0x08000000u;
 constexpr uint32_t bitmap_affine_coordinates_flag = 0x04000000u;
+constexpr uint32_t bitmap_affine_layout_flag = 0x02000000u;
+__device__ inline bool bitmap_affine_domain(const BitmapDeviceDomain& domain) {
+ return domain.distinct==bitmap_affine_coordinates_flag||domain.distinct==bitmap_affine_layout_flag;
+}
 
 __device__ inline uint64_t bitmap_span_word(const uint32_t* words) {
  return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
 }
 
-// [p,m,r,adapter,k,aux_offset], origin[m], pivots[r], basis[r*m].
+// [p,m,r,adapter,k,aux_offset], origin[m], canonical pivots[r], basis[r*m].
+// Layout ABI adds Q[r*r] before aux; basis is B'=B*Qinv and rank digits u=Qz.
 // Adapter0: canonical physical residues. Adapter1: injective signed alphabet.
 // Adapter2: m cyclic descriptors [length,positions_offset,seed_offset]; the
 // first k signed symbols are the fixed physical seed. No quotient vertices.
 __device__ inline bool bitmap_affine_shape(const BitmapDeviceDomain& domain) {
  if(!domain.counts||!domain.symbols||!domain.elements||domain.elements>256||!domain.total)return false;
  const uint32_t p=domain.counts[0],m=domain.counts[1],r=domain.counts[2],kind=domain.counts[3];
- if(p<2||p>=(1u<<31)||!m||m>256||r>=64||r>m||kind>2||domain.counts[5]!=6+m+r+r*m)return false;
+ if(p<2||p>=(1u<<31)||!m||m>256||r>=64||r>m||kind>2||domain.counts[5]!=6+m+r+r*m+(domain.distinct==bitmap_affine_layout_flag?r*r:0))return false;
  if((kind<2&&m!=domain.elements)||(kind==1&&(!domain.counts[4]||domain.counts[4]>p))||(kind==2&&domain.counts[4]!=domain.elements))return false;
  uint64_t size=1;for(uint32_t i=0;i<r;++i){if(size>UINT64_MAX/p)return false;size*=p;}
  return size==domain.total;
@@ -239,8 +244,13 @@ __device__ __noinline__ bool bitmap_rank_affine(const BitmapDeviceDomain& domain
   }
   for(uint32_t j=0;j<domain.elements;++j)if(!(covered[j/64]&(uint64_t{1}<<(j%64)))&&a.value(row,j)!=domain.symbols[j])return false;
  }
+ for(uint32_t i=0;i<r;++i){if(pivots[i]>=m||(i&&pivots[i]<=pivots[i-1])||origin[pivots[i]]>=p)return false;uint32_t ambient=0;if(!bitmap_affine_physical_coordinate(domain,a,row,pivots[i],&ambient))return false;digits[i]=uint32_t((uint64_t(ambient)+p-origin[pivots[i]])%p);}
  uint64_t rank=0,stride=1;
- for(uint32_t i=0;i<r;++i){if(pivots[i]>=m||(i&&pivots[i]<=pivots[i-1])||origin[pivots[i]]>=p)return false;uint32_t ambient=0;if(!bitmap_affine_physical_coordinate(domain,a,row,pivots[i],&ambient))return false;digits[i]=uint32_t((uint64_t(ambient)+p-origin[pivots[i]])%p);rank+=uint64_t(digits[i])*stride;stride*=p;}
+ const bool layout=domain.distinct==bitmap_affine_layout_flag;
+ const uint32_t* transform=origin+m+r+r*m;
+ for(uint32_t i=0;i<r;++i){uint32_t value=digits[i];if(layout){value=0;for(uint32_t j=0;j<r;++j){const uint32_t q=transform[i*r+j];if(q>=p)return false;value=bitmap_affine_addmul(value,q,digits[j],p);}}rank+=uint64_t(value)*stride;stride*=p;}
+ // Reuse the same bounded digit scratch for u; no second ambient/digit array.
+ if(layout&&!bitmap_affine_digits(domain,rank,digits))return false;
  for(uint32_t j=0;j<m;++j){uint32_t expected=0,actual=0;if(!bitmap_affine_coordinate(domain,digits,j,&expected)||!bitmap_affine_physical_coordinate(domain,a,row,j,&actual)||expected!=actual)return false;}
  if(rank>=domain.total)return false;
  *out=rank;return true;
@@ -350,7 +360,7 @@ __device__ bool bitmap_rank_prime_phase(const BitmapDeviceDomain& domain,const A
 
 template<class A>
 __device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out) {
- if(domain.distinct==bitmap_affine_coordinates_flag)return bitmap_rank_affine(domain,a,row,out);
+ if(bitmap_affine_domain(domain))return bitmap_rank_affine(domain,a,row,out);
  if(domain.distinct==bitmap_prime_phase_span_flag)return bitmap_rank_prime_phase(domain,a,row,out);
  const bool matrix = domain.distinct == bitmap_binary_matrix_flag;
  if (!matrix && !(domain.distinct & bitmap_xor_span_flag))

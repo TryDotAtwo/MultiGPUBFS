@@ -4,7 +4,10 @@ use mgbfs_core::graph_definition::{GraphAction, GraphDefinitionV2};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) const DEVICE_CODEC: u32 = 0x0400_0000;
+pub(crate) const LAYOUT_DEVICE_CODEC: u32 = 0x0200_0000;
 pub(crate) const PROGRAM_TAG: u64 = u64::MAX;
+#[path = "affine_layout.rs"]
+mod layout;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
 const MAX_WORK: usize = 2_000_000;
@@ -30,6 +33,7 @@ pub(crate) struct AffineRank {
     pub(crate) move_deltas: Vec<Vec<u32>>,
     physical: Physical,
     size: u64,
+    layout: Option<layout::Layout>,
 }
 
 struct Budget(usize);
@@ -411,6 +415,7 @@ impl AffineRank {
             move_deltas,
             physical,
             size,
+            layout: None,
         })
     }
     pub(crate) fn size(&self) -> u64 {
@@ -513,10 +518,24 @@ impl AffineRank {
         if x.len() != self.origin.len() {
             return Err("BITMAP_STATE_LENGTH");
         }
+        let digits: Vec<_> = self
+            .pivot_columns
+            .iter()
+            .map(|&pivot| (x[pivot] + self.prime - self.origin[pivot]) % self.prime)
+            .collect();
+        let digits = if let Some(layout) = &self.layout {
+            matvec(
+                &layout.transform,
+                &digits,
+                self.prime,
+                &mut Budget(MAX_WORK),
+            )?
+        } else {
+            digits
+        };
         let mut code = 0;
         let mut stride = 1u64;
-        for &pivot in &self.pivot_columns {
-            let digit = (x[pivot] + self.prime - self.origin[pivot]) % self.prime;
+        for digit in digits {
             code += u64::from(digit) * stride;
             stride = stride
                 .checked_mul(u64::from(self.prime))
@@ -558,6 +577,9 @@ impl AffineRank {
         metadata.extend(&self.origin);
         metadata.extend(self.pivot_columns.iter().map(|&v| v as u32));
         metadata.extend(self.basis.iter().flatten());
+        if let Some(layout) = &self.layout {
+            metadata.extend(layout.transform.iter().flatten());
+        }
         metadata[5] = metadata.len() as u32;
         let mut symbols = symbols;
         if let Physical::Phases { components, .. } = &self.physical {
@@ -571,10 +593,29 @@ impl AffineRank {
                 symbols.extend(phase.seed());
             }
         }
-        (symbols, metadata, DEVICE_CODEC)
+        (
+            symbols,
+            metadata,
+            if self.layout.is_some() {
+                LAYOUT_DEVICE_CODEC
+            } else {
+                DEVICE_CODEC
+            },
+        )
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
-        serde_json::json!({"prime":self.prime,"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"domain_kind":"invariant-affine-hull","full_reachable_orbit_certified":self.full_orbit()})
+        let mut value = serde_json::json!({"prime":self.prime,"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"domain_kind":"invariant-affine-hull","full_reachable_orbit_certified":self.full_orbit()});
+        if let Some(layout) = &self.layout {
+            value["layout"] = layout.describe(&self.pivot_columns, self.origin.len());
+        }
+        value
+    }
+    pub(crate) fn codec_name(&self) -> &'static str {
+        if self.layout.is_some() {
+            "affine-layout-v1"
+        } else {
+            "affine-coordinates-v1"
+        }
     }
 }
 
@@ -627,7 +668,7 @@ mod tests {
     // Independent reader of the physical ABI, distinct from host unrank.
     fn decode_flat(plan: &AffineRank, mut rank: u64) -> Result<Vec<i64>, &'static str> {
         let (symbols, metadata, kind) = plan.device_layout();
-        assert_eq!(kind, DEVICE_CODEC);
+        assert!(kind == DEVICE_CODEC || kind == LAYOUT_DEVICE_CODEC);
         let (p, m, r, adapter, k, aux) = (
             metadata[0],
             metadata[1] as usize,
@@ -636,7 +677,17 @@ mod tests {
             metadata[4] as usize,
             metadata[5] as usize,
         );
-        assert_eq!(aux, 6 + m + r + r * m);
+        assert_eq!(
+            aux,
+            6 + m
+                + r
+                + r * m
+                + if kind == LAYOUT_DEVICE_CODEC {
+                    r * r
+                } else {
+                    0
+                }
+        );
         let mut x = metadata[6..6 + m].to_vec();
         for i in 0..r {
             let digit = (rank % u64::from(p)) as u32;
@@ -672,9 +723,64 @@ mod tests {
             _ => panic!("invalid codec"),
         }
     }
+    // Independent reader of the materialized receiver's pivot+Q projection.
+    fn rank_flat(plan: &AffineRank, state: &[i64]) -> Result<u64, &'static str> {
+        let (symbols, metadata, kind) = plan.device_layout();
+        let (p, m, r) = (metadata[0], metadata[1] as usize, metadata[2] as usize);
+        let mut x = Vec::new();
+        for column in 0..m {
+            let value = match metadata[3] {
+                0 => u32::try_from(state[column]).ok().filter(|&v| v < p),
+                1 => symbols
+                    .iter()
+                    .position(|&v| v == state[column])
+                    .map(|v| v as u32),
+                2 => {
+                    let at = metadata[5] as usize + 3 * column;
+                    let n = metadata[at] as usize;
+                    (0..p).find(|&phase| {
+                        (0..n).all(|i| {
+                            state[metadata[metadata[at + 1] as usize + i] as usize]
+                                == symbols[metadata[at + 2] as usize + (i + phase as usize) % n]
+                        })
+                    })
+                }
+                _ => None,
+            }
+            .ok_or("invalid physical coordinate")?;
+            x.push(value);
+        }
+        let digits: Vec<_> = (0..r)
+            .map(|i| {
+                let pivot = metadata[6 + m + i] as usize;
+                (x[pivot] + p - metadata[6 + pivot]) % p
+            })
+            .collect();
+        let q = &metadata[6 + m + r + r * m..];
+        let mut rank = 0;
+        let mut stride = 1;
+        for i in 0..r {
+            let digit = if kind == LAYOUT_DEVICE_CODEC {
+                (0..r).fold(0u64, |sum, j| {
+                    (sum + u64::from(q[i * r + j]) * u64::from(digits[j])) % u64::from(p)
+                })
+            } else {
+                u64::from(digits[i])
+            };
+            rank += digit * stride;
+            stride *= u64::from(p);
+        }
+        if decode_flat(plan, rank)? != state {
+            return Err("state outside exact physical hull");
+        }
+        Ok(rank)
+    }
     fn compare_original(graph: &GraphDefinitionV2, adapter: &str, count: usize) -> AffineRank {
         graph.validate().unwrap();
         let plan = AffineRank::compile(graph, adapter).unwrap();
+        compare_plan(graph, plan, count)
+    }
+    fn compare_plan(graph: &GraphDefinitionV2, plan: AffineRank, count: usize) -> AffineRank {
         let program = plan.transition_program().unwrap();
         let mut queue = VecDeque::from([graph.start.clone()]);
         let mut distances = BTreeMap::from([(graph.start.clone(), 0)]);
@@ -709,6 +815,7 @@ mod tests {
             for &code in &frontier {
                 let state = plan.unrank(code).unwrap();
                 assert_eq!(decode_flat(&plan, code).unwrap(), state);
+                assert_eq!(rank_flat(&plan, &state).unwrap(), code);
                 assert_eq!(plan.rank(&state).unwrap(), code);
                 for label in 0..graph.generator_names.len() {
                     let target = step(&program, label, code);
@@ -758,6 +865,17 @@ mod tests {
             },
         )
     }
+    fn layout_request(
+        plan: &AffineRank,
+        q: &[Vec<u32>],
+        inverse: &[Vec<u32>],
+        owners: &[usize],
+    ) -> String {
+        serde_json::json!({"schema":1,"prime":plan.prime,"r":plan.basis.len(),
+            "transform":q,"inverse_transform":inverse,"owner_axes":owners,
+            "canonical_digest":layout::canonical_digest(&plan.describe())})
+        .to_string()
+    }
     #[test]
     fn complete_phase_tables_retain_seed_fixing_reflections_and_original_labels() {
         for (p, periodic) in [(2, false), (3, false), (3, true), (5, true), (7, false)] {
@@ -774,6 +892,22 @@ mod tests {
                 assert_ne!(plan.move_linear[0], plan.move_linear[1]);
             }
             assert_eq!(plan.move_linear.len(), 4);
+            if p > 2 {
+                // Q mixes two field digits: integer carry/add is incorrect.
+                let q = vec![vec![1, 1], vec![0, 1]];
+                let inverse = vec![vec![1, p as u32 - 1], vec![0, 1]];
+                let request = layout_request(&plan, &q, &inverse, &[]);
+                let changed = plan.clone().with_layout(&request, 1).unwrap();
+                assert_eq!(changed.codec_name(), "affine-layout-v1");
+                assert_eq!(changed.size(), plan.size());
+                assert_eq!(changed.move_deltas[1], [0, 0]);
+                assert_ne!(changed.move_linear[1], plan.move_linear[1]);
+                let mut outside = graph.start.clone();
+                *outside.last_mut().unwrap() = -998;
+                assert!(changed.rank(&outside).is_err());
+                assert!(rank_flat(&changed, &outside).is_err());
+                compare_plan(&graph, changed, count);
+            }
             let mut outside = graph.start.clone();
             outside[0] = -123456;
             assert!(plan.rank(&outside).is_err());
@@ -811,6 +945,22 @@ mod tests {
         let mut outside = graph.start.clone();
         outside[0] = 0;
         assert!(plan.rank(&outside).is_err());
+        let q = vec![vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]];
+        let request = layout_request(&plan, &q, &q, &[0]);
+        let changed = plan.clone().with_layout(&request, 2).unwrap();
+        assert_eq!(
+            changed.device_layout().1.len(),
+            plan.device_layout().1.len() + 9
+        );
+        for code in 0..plan.size() {
+            let state = plan.unrank(code).unwrap();
+            assert_eq!(changed.rank(&state).unwrap() % 2, code % 2);
+            assert_eq!(
+                rank_flat(&changed, &state).unwrap(),
+                changed.rank(&state).unwrap()
+            );
+        }
+        compare_plan(&graph, changed, 8);
         // Ambient m=81 must not inherit the compressed scalar rank limit.
         let mut identity = vec![0; 81];
         let mut shear = identity.clone();
@@ -833,6 +983,72 @@ mod tests {
         let wide_plan = compare_original(&wide, "matrix", 2);
         assert_eq!(wide_plan.origin.len(), 81);
         assert_eq!(wide_plan.basis.len(), 1);
+    }
+    #[test]
+    fn explicit_layout_rejects_bad_binding_projection_owners_and_transport() {
+        let graph = phase_fixture(5, true);
+        let plan = AffineRank::compile(&graph, "cyclic").unwrap();
+        let q = vec![vec![1, 0], vec![0, 2]];
+        let inverse = vec![vec![1, 0], vec![0, 3]];
+        let request = layout_request(&plan, &q, &inverse, &[0]);
+        let changed = plan.clone().with_layout(&request, 5).unwrap();
+        for code in 0..plan.size() {
+            assert_eq!(
+                changed.rank(&plan.unrank(code).unwrap()).unwrap() % 5,
+                code % 5
+            );
+        }
+        assert!(plan
+            .clone()
+            .with_layout(&request, 2)
+            .unwrap_err()
+            .contains("OWNER_GEOMETRY"));
+        let mut bad: serde_json::Value = serde_json::from_str(&request).unwrap();
+        for field in ["schema", "prime", "r"] {
+            let mut item = bad.clone();
+            item[field] = 0.into();
+            assert!(plan.clone().with_layout(&item.to_string(), 5).is_err());
+        }
+        bad["canonical_digest"] = "00".repeat(32).into();
+        assert!(plan
+            .clone()
+            .with_layout(&bad.to_string(), 5)
+            .unwrap_err()
+            .contains("CANONICAL_MISMATCH"));
+        let singular = vec![vec![1, 0], vec![0, 0]];
+        assert!(plan
+            .clone()
+            .with_layout(&layout_request(&plan, &singular, &inverse, &[]), 1)
+            .unwrap_err()
+            .contains("INVERSE_PROOF"));
+        let mixed = vec![vec![1, 0], vec![1, 1]];
+        let inv = vec![vec![1, 0], vec![4, 1]];
+        assert!(plan
+            .clone()
+            .with_layout(&layout_request(&plan, &mixed, &inv, &[0]), 5)
+            .unwrap_err()
+            .contains("OWNER_PROOF"));
+        assert!(plan
+            .clone()
+            .with_layout(&layout_request(&plan, &q, &inverse, &[1]), 5)
+            .unwrap_err()
+            .contains("OWNER_AXES"));
+        let noncanonical = vec![vec![5, 0], vec![0, 1]];
+        assert!(plan
+            .clone()
+            .with_layout(&layout_request(&plan, &noncanonical, &inverse, &[]), 1)
+            .unwrap_err()
+            .contains("MATRIX_SHAPE"));
+        assert!(plan
+            .with_layout(&" ".repeat(24 * 1024 + 1), 1)
+            .unwrap_err()
+            .contains("REQUEST_LIMIT"));
+        // Normative cross-language sorted compact JSON binding, no floats.
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            layout::canonical_digest(&serde_json::json!({"z":[0,1,true],"a":"ascii"})),
+            format!("{:x}", Sha256::digest(br#"{"a":"ascii","z":[0,1,true]}"#))
+        );
     }
     #[test]
     fn hull_can_strictly_exceed_orbit_and_keeps_signed_alphabet() {
