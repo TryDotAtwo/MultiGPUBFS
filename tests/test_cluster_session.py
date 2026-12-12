@@ -920,6 +920,8 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     inventory = [dict(device=rank, free_bytes=1024, physical_free_bytes=1024, cold_additional_reserve_bytes=0)
                  for rank in range(2)]
     requests = []
+    recipe = {"coordinate_codec": "cyclic-phase-product-v1", "generation": "materialized", "frontier_bits": 3}
+    expected_recipes = {"pinned": recipe}
     peer_batch = 64
 
     def plan(_native, env, _definition, _directory, _inventory, shards, batch=None, **_options):
@@ -963,6 +965,7 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
         return choose(perf_counter() + 5, probe)
 
     def select(_graph, _candidates, _preset, deadline, collect, **_options):
+        assert _options["dense_recipes"] == expected_recipes
         report = collect("pinned", None, 1, deadline)
         evidence = {"status": "MEASURED"}
         execution_selection._bind_selected_pilot(evidence, report)
@@ -982,7 +985,7 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     assert excluded["mismatch"]["reason"] == "REQUESTED_GEOMETRY_MISMATCH"
     profile = distributed_launch.profile_external_execution(
         graph, "mgbfs", environments, "balanced", "auto", inventory, cluster, monotonic() + 10,
-        dense_domains={}, geometry_by_arm=geometry,
+        dense_domains={}, dense_recipes=expected_recipes, geometry_by_arm=geometry,
     )
     preflight = [("auto", 1, None), ("pinned", 1, None), ("explicit", 4, 16), ("mismatch", 1, None)]
     assert requests == preflight + [preflight[0], ("auto", 8, None), *preflight[1:], preflight[1]]

@@ -1873,3 +1873,70 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
     assert partial.state_archive["completed_through_depth"] == 1
     assert (partial.output / "states-all" / "states.bin").stat().st_size == sum(sizes[:2]) * len(start) * 8
     assert set(partial.iter_states(1)) == set(map(tuple, exact[1]))
+
+
+
+def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, memory_admission
+    from multigpubfs import profile_selection
+
+    graph = GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4)))
+    layers = graph.exact_layers(8)
+    generic = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        memory_admission.BITMAP_CYCLIC_PHASE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory_admission.DENSE_COLOR_ABI,
+    ), True)
+    selected = f"{memory_admission.DENSE_CYCLIC_PHASE_ARM}_materialized"
+    inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
+    executed = []
+
+    def launch(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        executed.append(_native_env)
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        ranks = [dict(bitmap_domain=4, bitmap_coordinate_codec="cyclic-phase-product-v1",
+                      bitmap_logical_owner=rank, bitmap_owner_rows=2, bitmap_storage_bits_per_state=3,
+                      bitmap_storage_bytes=24) for rank in range(2)]
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
+                    graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
+
+    def choose(_graph, candidates, _preset, _end, _probe, **options):
+        recipes = options["dense_recipes"]
+        assert set(recipes) == set(memory_admission.DENSE_COORDINATE_RECIPES)
+        assert recipes[selected]["generation"] == "materialized"
+        assert recipes[memory_admission.DENSE_CYCLIC_PHASE_ARM]["generation"] == "direct"
+        assert selected in candidates
+        return selected, dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+
+    # Disable the separate analytic answer path, so this observes the actual
+    # public recipe -> preflight -> selector -> launch boundary.
+    monkeypatch.setenv("MGBFS_DENSE_CYCLIC_PHASE", "auto")
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", launch)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, features))
+    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda _g, _n, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    with open_session(devices=(0, 1), output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert len(executed) == 1
+    assert executed[0]["MGBFS_DENSE_CYCLIC_PHASE"] == "1"
+    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+    evidence = result.report["execution_selection"]
+    assert evidence["dense_plan_recipes"][selected]["generation"] == "materialized"
+    assert evidence["production_cyclic_phase_rank_confirmed"] is True
+    assert evidence.get("production_direct_rank_confirmed") is None
+    assert evidence["speed_status"] == "UNVERIFIED"

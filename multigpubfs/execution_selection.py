@@ -16,6 +16,7 @@ from .memory_admission import (
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
     DENSE_COLOR_CONTROLS,
+    DENSE_COORDINATE_RECIPES,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
@@ -178,6 +179,9 @@ def _dense_generation_comparison_key(candidate):
 
 
 def _dense_color_comparison_key(candidate):
+    recipe = DENSE_COORDINATE_RECIPES.get(candidate)
+    if recipe is not None:
+        return f"{recipe.coordinates.candidate}_color_comparison"
     return ("dense_mixed_interval_color_comparison" if candidate == DENSE_INTERVAL_COLOR_ARM
             else "dense_color_comparison")
 
@@ -1716,14 +1720,14 @@ def _local_direct_rank_evidence(report, domain):
     return route
 
 
-def _cyclic_phase_rank_evidence(report, domain):
+def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phase-product-v1"):
     """Bind the exact coordinate codec independently of its generation path."""
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
     if (type(domain) is not int or domain < 1 or type(world) is not int or world < 1
             or not isinstance(ranks, list) or len(ranks) != world
             or any(not isinstance(rank, dict) or rank.get("bitmap_domain") != domain
-                   or rank.get("bitmap_coordinate_codec") != "cyclic-phase-product-v1" for rank in ranks)):
+                   or rank.get("bitmap_coordinate_codec") != coordinate_codec for rank in ranks)):
         return None
     direct = any(rank.get("product_route_generators") is not None
                  or rank.get("dense_local_direct_rank") is True for rank in ranks)
@@ -1738,6 +1742,35 @@ def _cyclic_phase_rank_evidence(report, domain):
         return {"domain": domain, "generation": "local-mixed", "generators": generators[0]}
     shape = _mixed_push_shape(report, domain)
     return None if shape is None else {"domain": domain, "generation": "compact-mixed", "shape": shape}
+
+
+
+def _coordinate_recipe_evidence(report, domain, recipe):
+    """Verify the requested coordinates, generation and physical frontier independently."""
+    phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=recipe["coordinate_codec"])
+    if phase is None:
+        return None
+    direct = phase["generation"] != "materialized"
+    generation = recipe.get("generation")
+    if generation is not None and direct != (generation == "direct"):
+        return None
+    # Old cache/caller descriptors did not bind physical shape. Newly compiled
+    # recipes must agree with the exact start-owner permutation and rounded arena.
+    owners = recipe.get("logical_owners", [])
+    ranks = report["segment_memory_by_rank"]
+    if owners:
+        if (len(owners) != len(ranks) or sorted(owners) != list(range(len(ranks)))
+                or [rank.get("bitmap_logical_owner") for rank in ranks] != owners):
+            return None
+        whole, extra = divmod(domain, len(ranks))
+        bits = recipe["frontier_bits"]
+        for rank, owner in zip(ranks, owners):
+            rows = whole + (owner < extra)
+            storage = 8 * (max(1, (rows + 31) // 32) if bits == 2 else 3 * max(1, (rows + 63) // 64))
+            if (rank.get("bitmap_owner_rows") != rows or rank.get("bitmap_storage_bits_per_state") != bits
+                    or rank.get("bitmap_storage_bytes") != storage):
+                return None
+    return phase
 
 
 def _hash_full_history_executed(report):
@@ -2040,7 +2073,7 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
-    if selected == DENSE_CYCLIC_PHASE_ARM:
+    if selected in DENSE_COORDINATE_RECIPES:
         # Coordinate decoding can be materialized; it is not proof of rank->rank.
         selection.pop("production_direct_rank_confirmed", None)
         selection["production_cyclic_phase_rank_confirmed"] = False
@@ -2192,18 +2225,28 @@ def confirms_execution(selection, report):
         installations, peaks = mapped if mapped is not None else (None, None)
         selection["production_mapped_hash_index_installations_by_rank"] = installations
         selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
+    coordinate_phase = None
+    if selected in DENSE_COORDINATE_RECIPES:
+        recipe = selection.get("dense_plan_recipes", {}).get(selected)
+        if recipe is None:
+            recipe = DENSE_COORDINATE_RECIPES[selected].evidence()
+        coordinate_domain = selection.get("coordinate_rank_domains", {}).get(
+            selected, selection.get("product_rank_domains", {}).get(selected))
+        coordinate_phase = _coordinate_recipe_evidence(report, coordinate_domain, recipe)
+        selected_phase = selection.get("selected_cyclic_phase_rank")
+        confirmed = coordinate_phase is not None and (selected_phase is None or coordinate_phase == selected_phase)
+        selection["production_cyclic_phase_rank_confirmed"] = confirmed
+        if coordinate_phase is not None and coordinate_phase["generation"] != "materialized":
+            selection["production_direct_rank_confirmed"] = confirmed
+        if not confirmed:
+            return False
     expected = tuple(selection.get("matched_layer_sizes", ()))
     dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
     if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
-    if selected == DENSE_CYCLIC_PHASE_ARM:
-        phase = _cyclic_phase_rank_evidence(report, domain)
-        confirmed = phase is not None and phase == selection.get("selected_cyclic_phase_rank")
-        selection["production_cyclic_phase_rank_confirmed"] = confirmed
-        if phase is not None and phase["generation"] != "materialized":
-            selection["production_direct_rank_confirmed"] = confirmed
-        if not confirmed:
+    if selected in DENSE_COORDINATE_RECIPES:
+        if coordinate_phase != selection.get("selected_cyclic_phase_rank"):
             return False
     elif domain is not None:
         selected = selection["selected"]
@@ -2400,7 +2443,7 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     completed_pilots=None, save_all_states=False):
+                     completed_pilots=None, save_all_states=False, dense_recipes=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2425,6 +2468,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
+    recipes = {
+        key: ((dense_recipes or {}).get(key) or template.evidence())
+        for key, template in DENSE_COORDINATE_RECIPES.items() if key in candidates
+    }
+    if recipes:
+        evidence["dense_plan_recipes"] = recipes
+        evidence["coordinate_rank_domains"] = {
+            key: dense_domains[key] for key in recipes if key in (dense_domains or {})
+        }
     if preset == "maxmemory":
         evidence["public_balanced_slowdown_status"] = "UNVERIFIED"
     local_domain = (dense_domains or {}).get(LOCAL_DIRECT_RANK_ARM)
@@ -2505,7 +2557,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                           "ranked_dense_xor_push", _XOR_PULL_ARM,
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                           DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
-                          DENSE_WEIGHTED_ROTATION_ARM, DENSE_CYCLIC_PHASE_ARM,
+                          DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
@@ -2698,8 +2750,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["dense_color_layout"] = layout
             weighted_arm = candidate in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM)
-            if candidate == DENSE_CYCLIC_PHASE_ARM:
-                phase = _cyclic_phase_rank_evidence(report, product_domain)
+            if candidate in recipes:
+                phase = _coordinate_recipe_evidence(report, product_domain, recipes[candidate])
                 if phase is None:
                     attempt["comparison_excluded"] = "CYCLIC_PHASE_RANK_PLAN_NOT_VERIFIED"
                     continue
@@ -3057,7 +3109,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, DENSE_CYCLIC_PHASE_ARM, "ranked_dense",
+    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES, "ranked_dense",
                   DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
                   DENSE_GENERATION_ARM, "ranked_dense_grouped",
@@ -3374,10 +3426,10 @@ def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_s
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     pilot_layer_sizes=None, save_all_states=False):
+                     pilot_layer_sizes=None, save_all_states=False, dense_recipes=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
-    options = dict(first_probe=first_probe, dense_domains=dense_domains,
+    options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
                    pilot_directory=pilot_directory, save_all_states=save_all_states)
     started = monotonic()

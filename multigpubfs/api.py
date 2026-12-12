@@ -933,7 +933,7 @@ class BfsSession:
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
                                                    DENSE_CYCLIC_PHASE_ARM, automatic_cyclic_phase,
                                                    DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
-                                                   MIXED_INTERVAL_ENV, TraversalArm, choose_traversal_fallback,
+                                                   MIXED_INTERVAL_ENV, TraversalArm, bind_traversal_recipe, choose_traversal_fallback,
                                                    compact_hash_pilot_group,
                                                    cold_history_available, cold_history_coordinate_bytes,
                                                    compile_traversal_arms, mapped_hash_index_budget,
@@ -964,6 +964,7 @@ class BfsSession:
                         compact_allowed=len(devices) > 1, save_all_states=save_all_states,
                         diagnostics=phase_status,
                     ) if automatic else None)
+                    excluded.update(phase_status.get("plans_excluded", {}))
                     if phase_arm is None and phase_status:
                         excluded[DENSE_CYCLIC_PHASE_ARM] = phase_status
 
@@ -1054,6 +1055,8 @@ class BfsSession:
                         }
                         dense_domains = {key: arm.rank_domain for key, arm in configurations.items()
                                          if arm.rank_domain is not None}
+                        dense_recipes = {key: arm.recipe.evidence() for key, arm in configurations.items()
+                                         if arm.recipe is not None}
 
                         prepare = {}
                         dense_first = ("ranked_dense", "ranked_dense_product")
@@ -1265,7 +1268,8 @@ class BfsSession:
                             )
                             recipes = tuple(
                                 (key, arm.memory.backend, arm.memory.strategy, arm.memory.workers, arm.preset,
-                                 arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True))
+                                 arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True),
+                                 json.dumps(arm.recipe.evidence(), sort_keys=True) if arm.recipe else None)
                                 for key, arm in configurations.items() if key in candidates
                             )
                             # The deadline controls how many arms and layers a pilot can cover.
@@ -1295,7 +1299,7 @@ class BfsSession:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
                                     first_probe="dihedral_dense" if preset == "balanced" else None,
-                                    dense_domains=dense_domains,
+                                    dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     save_all_states=save_all_states,
@@ -1328,6 +1332,7 @@ class BfsSession:
                                 record_execution(report)
                                 return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
+                        bind_traversal_recipe(execution_selection, selected, arm)
                         if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                             execution_selection["local_direct_rank_domain"] = arm.rank_domain
                         if selected in DENSE_COLOR_ARMS:
@@ -1397,6 +1402,7 @@ class BfsSession:
                                                native_admission_code=error.native_code, speed_status="UNVERIFIED",
                                                launch_memory_preset=retry_arm.preset, launch_memory_backend=memory.backend,
                                                launch_segment_strategy=memory.strategy)
+                    bind_traversal_recipe(execution_selection, retry_key, retry_arm)
                     if retry_key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                         execution_selection["local_direct_rank_domain"] = retry_arm.rank_domain
                     if retry_key in DENSE_COLOR_ARMS:

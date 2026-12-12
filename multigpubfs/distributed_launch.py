@@ -361,7 +361,7 @@ def _execution_pilot_bound(graph):
 
 
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
-                               *, dense_domains, candidates=None, excluded=None,
+                               *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False):
     """Select one real external-rank launch recipe on an exact matched prefix."""
@@ -528,7 +528,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             selected, evidence = choose_execution(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
-                dense_domains=dense_domains, fallback=fallback, pilot_depth=depth, excluded=excluded,
+                dense_domains=dense_domains, dense_recipes=dense_recipes, fallback=fallback,
+                pilot_depth=depth, excluded=excluded,
                 admitted_fallback=admitted_fallback, pilot_layer_sizes=certified_layers if depth is not None else None,
                 save_all_states=save_all_states,
             )
