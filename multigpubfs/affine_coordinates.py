@@ -85,6 +85,7 @@ class AffineCoordinates:
     adapter_kind: str
     local_phase_tables: tuple = ()
     local_verification: str | None = None
+    matrix_structure: object | None = None
     _encode_state: Callable = field(default=tuple, repr=False, compare=False)
     _decode_state: Callable = field(default=tuple, repr=False, compare=False)
 
@@ -92,7 +93,7 @@ class AffineCoordinates:
     def compile(cls, prime, linear_maps, translations, origin, *, labels=None,
                 encode=tuple, decode=tuple, maximum_dimension=256, maximum_work=2_000_000,
                 deadline=None, check=None, _budget=None, adapter_kind="certified-affine",
-                local_phase_tables=(), local_verification=None):
+                local_phase_tables=(), local_verification=None, matrix_structure=None):
         """Compile a supplied certified model or raise without returning a span.
 
         ``encode``/``decode`` must certify an injective physical representation
@@ -103,7 +104,7 @@ class AffineCoordinates:
         budget = _budget or _Budget(maximum_work, deadline, check)
         prime = _prime(prime, budget)
         if (type(maximum_dimension) is not int or maximum_dimension < 1
-                or not isinstance(origin, (tuple, list)) or not 1 <= len(origin) <= maximum_dimension):
+                or not isinstance(origin, (tuple, list)) or not 0 <= len(origin) <= maximum_dimension):
             raise ValueError("AFFINE_DIMENSION_LIMIT")
         width = len(origin)
         origin = _vector(origin, width, prime)
@@ -190,7 +191,8 @@ class AffineCoordinates:
         full_orbit = all(matrix == identity for matrix in reduced_maps)
         return cls(prime, origin, labels, matrices, translations, pivots, basis,
                    tuple(reduced_maps), tuple(reduced_deltas), prime ** len(basis), full_orbit,
-                   adapter_kind, tuple(local_phase_tables), local_verification, encode, decode)
+                   adapter_kind, local_phase_tables=tuple(local_phase_tables), local_verification=local_verification,
+                   matrix_structure=matrix_structure, _encode_state=encode, _decode_state=decode)
 
     @property
     def B(self):
@@ -266,19 +268,14 @@ class AffineCoordinates:
         return self.rank(self.step_digits(self.digits(rank), generator))
 
 
-def compile_matrix_coordinates(graph, **limits):
-    """Certify actual flattened left G*X with wrap_i64 followed by modulo.
-
-    Unsupported arithmetic returns None. A budget failure raises, never emits
-    a partial plan. No column factorization or triangular reduction is implied.
-    """
+def _matrix_field(graph, budget, maximum_dimension):
+    """Validate the actual action arithmetic before any matrix representation."""
     from .graph_definition import I64_MAX
 
     action, start = graph.action, tuple(graph.start)
     if action["kind"] != "matrix":
         return None
     prime = action["generators"][0]["modulo"]
-    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
     try:
         _prime(prime, budget)
     except ValueError as error:
@@ -288,18 +285,41 @@ def compile_matrix_coordinates(graph, **limits):
     if (any(move["modulo"] != prime for move in action["generators"])
             or any(not 0 <= value < prime for value in start)):
         return None
-    rows, columns = action["rows"], action["cols"]
-    if len(start) > limits.get("maximum_dimension", 256):
+    if type(maximum_dimension) is not int or maximum_dimension < 1 or len(start) > maximum_dimension:
         raise ValueError("AFFINE_DIMENSION_LIMIT")
+    rows = action["rows"]
+    budget.charge(rows * rows * len(action["generators"]))
+    # Wrapping modulo 2**64 preserves parity. For odd p this absolute bound
+    # must exclude overflow for every canonical state, before changing basis.
+    if prime != 2 and any(
+        sum(abs(value) for value in move["matrix"][i * rows:(i + 1) * rows]) * (prime - 1) > I64_MAX
+        for move in action["generators"] for i in range(rows)
+    ):
+        return None
+    return prime, action, start
+
+
+def compile_matrix_coordinates(graph, *, precompress=True, **limits):
+    """Certify actual flattened left G*X with wrap_i64 followed by modulo.
+
+    Unsupported arithmetic returns None. A budget failure raises, never emits
+    a partial plan. ``precompress=False`` retains the plain ambient certificate
+    as a control; the default factors columns and certifies constant entries.
+    """
+    if precompress:
+        from .matrix_coordinates import compile_structural_matrix_coordinates
+
+        return compile_structural_matrix_coordinates(graph, **limits)
+    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    validated = _matrix_field(graph, budget, limits.get("maximum_dimension", 256))
+    if validated is None:
+        return None
+    prime, action, start = validated
+    rows, columns = action["rows"], action["cols"]
     budget.charge(len(start) ** 2 * len(action["generators"]))
     matrices = []
     for move in action["generators"]:
         coefficients = move["matrix"]
-        # For odd p, wrap modulo 2**64 is not reduction modulo p. This
-        # absolute bound covers every canonical input, not only pilot states.
-        if prime != 2 and any(sum(abs(value) for value in coefficients[i * rows:(i + 1) * rows])
-                              * (prime - 1) > I64_MAX for i in range(rows)):
-            return None
         matrices.append(tuple(tuple(coefficients[(target // columns) * rows + source // columns] % prime
                                     if target % columns == source % columns else 0
                                     for source in range(len(start))) for target in range(len(start))))
