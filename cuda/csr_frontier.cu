@@ -7,10 +7,13 @@ namespace {
 
 constexpr uint32_t block_size = 256;
 constexpr uint32_t warp_size = 32;
+constexpr uint32_t degree_block_size = 128;
+constexpr uint32_t degree_warps = degree_block_size / warp_size;
 constexpr uint32_t max_parent_rows = 4096;
 constexpr uint32_t max_grid_blocks = 65535;
 constexpr uint32_t invalid_frontier = 1u;
 static_assert(block_size % warp_size == 0);
+static_assert(degree_block_size % warp_size == 0);
 
 struct SaturatingAdd {
     __device__ uint64_t operator()(uint64_t left, uint64_t right) const {
@@ -132,7 +135,61 @@ __global__ void csr_gather_warp(const uint64_t* parents, uint32_t parent_rows,
     }
 }
 
-template <bool Warp>
+__global__ void csr_gather_degree(const uint64_t* parents, uint32_t parent_rows,
+                                  const uint64_t* offsets, const uint64_t* destinations,
+                                  const uint64_t* prefix, uint64_t edge_begin, uint32_t edge_rows,
+                                  uint64_t* output) {
+    __shared__ uint32_t bounds[2];
+    const uint32_t thread = threadIdx.x;
+    const uint64_t total = prefix[parent_rows];
+    const uint64_t stride = uint64_t(gridDim.x) * degree_block_size;
+    for (uint64_t index = uint64_t(blockIdx.x) * degree_block_size;
+         index < edge_rows; index += stride) {
+        const uint64_t begin = edge_begin + index;
+        if (begin >= total) break;
+        const uint32_t rows = min(uint64_t(degree_block_size), min(uint64_t(edge_rows) - index, total - begin));
+        const uint64_t end = begin + rows;
+        if (thread < 2) {
+            bounds[thread] = edge_owner(prefix, thread == 0 ? begin : end - 1, 0, parent_rows);
+        }
+        __syncthreads();
+        const uint32_t first = bounds[0];
+        const uint32_t last = bounds[1];
+        if (first == last) {
+            // A whole CTA copies a segment of one long CSR row.
+            if (thread < rows) {
+                const uint64_t csr_begin = offsets[parents[first]] + (begin - prefix[first]);
+                output[index + thread] = destinations[csr_begin + thread];
+            }
+        } else if (last - first < degree_warps) {
+            // Each intersecting row owns a warp. A continuation may clip
+            // either end of the row, and interior empty rows write nothing.
+            const uint32_t row = first + thread / warp_size;
+            if (row <= last) {
+                const uint64_t row_begin = prefix[row];
+                const uint64_t from = max(begin, row_begin);
+                const uint64_t through = min(end, prefix[row + 1]);
+                if (from < through) {
+                    const uint64_t csr_begin = offsets[parents[row]] + (from - row_begin);
+                    for (uint64_t lane = thread % warp_size; lane < through - from; lane += warp_size) {
+                        output[index + (from - begin) + lane] = destinations[csr_begin + lane];
+                    }
+                }
+            }
+        } else if (thread < rows) {
+            // Dense short rows keep the scalar mapping, with the CTA's
+            // bounds shrinking the per-edge search.
+            const uint64_t edge = begin + thread;
+            const uint32_t owner = edge_owner(prefix, edge, first, last + 1);
+            output[index + thread] = destinations[offsets[parents[owner]] + (edge - prefix[owner])];
+        }
+        if (index + stride < edge_rows) __syncthreads();
+    }
+}
+
+enum class GatherStrategy { Scalar, Warp, Degree };
+
+template <GatherStrategy strategy>
 int launch_gather(const uint64_t* parents, uint32_t parent_rows, const uint64_t* offsets,
                   const uint64_t* destinations, const uint64_t* prefix, uint64_t edge_begin,
                   uint32_t edge_rows, uint64_t* output, void* stream) {
@@ -141,14 +198,19 @@ int launch_gather(const uint64_t* parents, uint32_t parent_rows, const uint64_t*
         parent_rows > max_parent_rows || edge_begin > UINT64_MAX - edge_rows) {
         return int(cudaErrorInvalidValue);
     }
-    const uint32_t blocks = (edge_rows - 1) / block_size + 1;
+    const bool use_degree = strategy == GatherStrategy::Degree && edge_rows > warp_size;
+    const uint32_t threads = use_degree ? degree_block_size : block_size;
+    const uint32_t blocks = (edge_rows - 1) / threads + 1;
     const uint32_t grid = blocks < max_grid_blocks ? blocks : max_grid_blocks;
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
-    if constexpr (Warp) {
-        csr_gather_warp<<<grid, block_size, 0, cuda_stream>>>(
+    if constexpr (strategy == GatherStrategy::Warp) {
+        csr_gather_warp<<<grid, threads, 0, cuda_stream>>>(
+            parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output);
+    } else if (use_degree) {
+        csr_gather_degree<<<grid, threads, 0, cuda_stream>>>(
             parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output);
     } else {
-        csr_gather<<<grid, block_size, 0, cuda_stream>>>(
+        csr_gather<<<grid, threads, 0, cuda_stream>>>(
             parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output);
     }
     return int(cudaGetLastError());
@@ -174,7 +236,7 @@ extern "C" int mgbfs_csr_gather_v1(
     const uint64_t* parents, uint32_t parent_rows, const uint64_t* offsets,
     const uint64_t* destinations, const uint64_t* prefix, uint64_t edge_begin,
     uint32_t edge_rows, uint64_t* output, void* stream) {
-    return launch_gather<false>(
+    return launch_gather<GatherStrategy::Scalar>(
         parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output, stream);
 }
 
@@ -182,6 +244,14 @@ extern "C" int mgbfs_csr_gather_v2(
     const uint64_t* parents, uint32_t parent_rows, const uint64_t* offsets,
     const uint64_t* destinations, const uint64_t* prefix, uint64_t edge_begin,
     uint32_t edge_rows, uint64_t* output, void* stream) {
-    return launch_gather<true>(
+    return launch_gather<GatherStrategy::Warp>(
+        parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output, stream);
+}
+
+extern "C" int mgbfs_csr_gather_v3(
+    const uint64_t* parents, uint32_t parent_rows, const uint64_t* offsets,
+    const uint64_t* destinations, const uint64_t* prefix, uint64_t edge_begin,
+    uint32_t edge_rows, uint64_t* output, void* stream) {
+    return launch_gather<GatherStrategy::Degree>(
         parents, parent_rows, offsets, destinations, prefix, edge_begin, edge_rows, output, stream);
 }
