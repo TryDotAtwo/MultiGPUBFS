@@ -11,6 +11,7 @@
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
+#include "csr_frontier_access.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -664,9 +665,31 @@ __device__ bool csr_remote_seen(unsigned long long* cache, uint32_t mask, uint64
     return false;
 }
 
-template<bool Filtered = false>
-__global__ void dense_prepare_preexpanded_ranks(
-    DenseAdjacentRankArgs args, const uint64_t* owner_ends, uint32_t* keys,
+struct CsrGatherView {
+    const uint64_t* parents;
+    const uint64_t* offsets;
+    const uint64_t* destinations;
+    const uint64_t* prefix;
+    uint64_t edge_begin;
+    uint32_t parent_rows;
+    uint32_t reserved;
+};
+static_assert(sizeof(CsrGatherView) == 48);
+
+__device__ __forceinline__ uint64_t route_destination(const uint64_t* ids, uint32_t row) {
+    return ids[row];
+}
+
+__device__ __forceinline__ uint64_t route_destination(CsrGatherView view, uint32_t row) {
+    const uint64_t edge = view.edge_begin + row;
+    if (edge >= view.prefix[view.parent_rows]) return UINT64_MAX;
+    return mgbfs_csr::scalar_destination(view.parents, view.parent_rows, view.offsets,
+                                        view.destinations, view.prefix, edge);
+}
+
+template<bool Filtered, class Input>
+__device__ __forceinline__ void dense_prepare_rank_routes(
+    DenseAdjacentRankArgs args, Input input, const uint64_t* owner_ends, uint32_t* keys,
     uint32_t* origins, uint64_t* identities, unsigned long long* cache, uint32_t cache_mask) {
     const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
     const uint64_t end = owner_ends[args.owner];
@@ -674,7 +697,7 @@ __global__ void dense_prepare_preexpanded_ranks(
         end - begin == args.owner_rows && owner_ends[args.world - 1] == args.domain;
     for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < args.parents;
          row += blockDim.x * gridDim.x) {
-        const uint64_t rank = args.parent_locals[row];
+        const uint64_t rank = route_destination(input, row);
         uint32_t owner = args.world;
         if (valid_owner && rank < args.domain) {
             owner = rank >= begin && rank < end ? args.owner
@@ -690,6 +713,20 @@ __global__ void dense_prepare_preexpanded_ranks(
         origins[row] = row;
         identities[row] = valid ? rank : UINT64_MAX;
     }
+}
+
+template<bool Filtered>
+__global__ void dense_prepare_preexpanded_ranks(
+    DenseAdjacentRankArgs args, const uint64_t* owner_ends, uint32_t* keys,
+    uint32_t* origins, uint64_t* identities, unsigned long long* cache, uint32_t cache_mask) {
+    dense_prepare_rank_routes<Filtered>(
+        args, args.parent_locals, owner_ends, keys, origins, identities, cache, cache_mask);
+}
+
+__global__ void csr_prepare_rank_routes(
+    DenseAdjacentRankArgs args, CsrGatherView view, const uint64_t* owner_ends,
+    uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    dense_prepare_rank_routes<false>(args, view, owner_ends, keys, origins, identities, nullptr, 0);
 }
 
 __global__ void dense_stage_local_preexpanded_ranks(
@@ -1385,6 +1422,24 @@ extern "C" int mgbfs_segmented_compact_preexpanded_weighted_rank_v1(
                     uint32_t* origins, uint64_t* ids) {
             dense_prepare_preexpanded_ranks<false><<<blocks, 256, 0, route_stream>>>(
                 *input, owner_ends, keys, origins, ids, nullptr, 0);
+        });
+}
+
+extern "C" int mgbfs_segmented_compact_csr_fused_fill_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, const CsrGatherView* view,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    // Rust bounds the exact window against a checked slab prefix. Both route
+    // producers publish the same fully checked owner runs and record layout.
+    if (!input || !owner_ends || !view || input->degree || view->reserved ||
+        !view->parents || !view->offsets || !view->destinations || !view->prefix ||
+        !view->parent_rows || view->parent_rows > mgbfs_csr::max_parent_rows ||
+        input->parent_locals != view->parents || view->edge_begin > UINT64_MAX - input->parents)
+        return int(cudaErrorInvalidValue);
+    return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
+        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+                    uint32_t* origins, uint64_t* ids) {
+            csr_prepare_rank_routes<<<blocks, 256, 0, route_stream>>>(
+                *input, *view, owner_ends, keys, origins, ids);
         });
 }
 
