@@ -3,6 +3,99 @@
 use crate::generic_memory::MAX_ARENA_CAPACITY;
 use mgbfs_core::Result;
 const MAX_ROLLING_CAPACITY: u32 = (u32::MAX - 3) / 3;
+
+/// Same-plan CSR construction evidence. Logical owner extents and observed
+/// physical consumption are separate because CUDA pools can round reserves.
+/// A lost or ambiguous ownership observation invalidates reuse admission.
+#[derive(Default)]
+pub(crate) struct CsrConstructionMemory {
+    live: std::collections::BTreeMap<usize, u64>,
+    live_bytes: u64,
+    logical_peak: u64,
+    physical_peak: u64,
+    initial_free: u64,
+    invalid: bool,
+}
+
+impl CsrConstructionMemory {
+    pub(crate) fn new(initial_free: u64) -> Self {
+        Self {
+            initial_free,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn allocated(&mut self, pointer: usize, bytes: usize, free: u64) {
+        // This is a bounded diagnostic, never a new allocation limit. If a
+        // constructor grows beyond it, the next request drops the snapshot.
+        if self.invalid {
+            return;
+        }
+        if pointer == 0 || self.live.len() >= 4096 || self.live.contains_key(&pointer) {
+            self.invalid = true;
+            self.live.clear();
+            return;
+        }
+        let Some(live) = self.live_bytes.checked_add(bytes.max(1) as u64) else {
+            self.invalid = true;
+            self.live.clear();
+            return;
+        };
+        self.live.insert(pointer, bytes.max(1) as u64);
+        self.live_bytes = live;
+        self.logical_peak = self.logical_peak.max(live);
+        self.observe_free(free);
+    }
+
+    pub(crate) fn observe_free(&mut self, free: u64) {
+        self.physical_peak = self
+            .physical_peak
+            .max(self.initial_free.saturating_sub(free));
+    }
+
+    pub(crate) fn released(&mut self, pointer: usize) {
+        if let Some(bytes) = self.live.remove(&pointer) {
+            self.live_bytes -= bytes;
+        }
+    }
+
+    pub(crate) fn peak(&self) -> Option<u64> {
+        (!self.invalid).then_some(self.logical_peak.max(self.physical_peak))
+    }
+}
+
+pub(crate) fn csr_snapshot_fits(free: u64, construction: Option<u64>, reserve: u64) -> bool {
+    construction
+        .and_then(|bytes| bytes.checked_add(reserve))
+        .is_some_and(|required| free >= required)
+}
+
+#[cfg(test)]
+mod csr_resident_admission_tests {
+    #[test]
+    fn ownership_peak_and_physical_rounding_guard_reuse_before_allocation() {
+        use super::{csr_snapshot_fits, CsrConstructionMemory};
+        let mut memory = CsrConstructionMemory::new(1000);
+        memory.allocated(1, 64, 936);
+        memory.allocated(2, 32, 880);
+        memory.released(1);
+        memory.allocated(1, 8, 920);
+        assert_eq!(memory.peak(), Some(120));
+        memory.observe_free(872);
+        assert_eq!(memory.peak(), Some(128));
+        assert!(csr_snapshot_fits(148, memory.peak(), 20));
+        assert!(!csr_snapshot_fits(147, memory.peak(), 20));
+        assert!(csr_snapshot_fits(147 + 64, memory.peak(), 20));
+        assert!(!csr_snapshot_fits(140, None, 20));
+        assert!(!csr_snapshot_fits(u64::MAX, Some(u64::MAX), 1));
+        memory.allocated(2, 32, 900);
+        assert_eq!(memory.peak(), None);
+        let mut overflow = CsrConstructionMemory::new(0);
+        overflow.allocated(1, usize::MAX, 0);
+        overflow.allocated(2, 1, 0);
+        assert_eq!(overflow.peak(), None);
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericDistributedMemoryPlan {
     #[serde(default = "cuda_generator")]

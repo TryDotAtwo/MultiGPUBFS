@@ -1,6 +1,74 @@
 //! Only resident-session jobs use this rank-local, shape-bounded cache.
 use mgbfs_cuda::ffi::*;
 use std::{cell::RefCell, ffi::c_void};
+
+thread_local! {
+    static CSR_CONSTRUCTION: RefCell<Option<crate::generic_distributed_memory::CsrConstructionMemory>> = const { RefCell::new(None) };
+}
+
+/// Allocation observation is active only during CSR mutable construction.
+pub(crate) struct CsrConstructionCapture;
+
+impl CsrConstructionCapture {
+    pub(crate) fn start() -> mgbfs_core::Result<Self> {
+        let free = csr_physical_free()?;
+        CSR_CONSTRUCTION.with(|capture| {
+            let mut capture = capture.borrow_mut();
+            if capture.is_some() {
+                return Err("CSR_CONSTRUCTION_CAPTURE_NESTED".into());
+            }
+            *capture = Some(crate::generic_distributed_memory::CsrConstructionMemory::new(free));
+            Ok(Self)
+        })
+    }
+
+    pub(crate) fn finish(self) -> mgbfs_core::Result<Option<u64>> {
+        // Include surviving NCCL/driver/native allocations after the final
+        // hooked application buffer. A failed sample must reject admission.
+        let free = csr_physical_free()?;
+        Ok(CSR_CONSTRUCTION.with(|capture| {
+            capture.borrow_mut().take().and_then(|mut capture| {
+                capture.observe_free(free);
+                capture.peak()
+            })
+        }))
+    }
+}
+
+impl Drop for CsrConstructionCapture {
+    fn drop(&mut self) {
+        CSR_CONSTRUCTION.with(|capture| *capture.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn csr_physical_free() -> mgbfs_core::Result<u64> {
+    let (mut free, mut total) = (0usize, 0usize);
+    crate::generic_native::checked!(cudaMemGetInfo, unsafe {
+        mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
+    })?;
+    Ok(free as u64)
+}
+
+pub(crate) fn csr_allocation(pointer: *mut c_void, bytes: usize) -> mgbfs_core::Result<()> {
+    if !CSR_CONSTRUCTION.with(|capture| capture.borrow().is_some()) {
+        return Ok(());
+    }
+    let free = csr_physical_free()?;
+    CSR_CONSTRUCTION.with(|capture| {
+        if let Some(capture) = capture.borrow_mut().as_mut() {
+            capture.allocated(pointer as usize, bytes, free);
+        }
+    });
+    Ok(())
+}
+
+pub(crate) fn csr_allocation_released(pointer: *mut c_void) {
+    CSR_CONSTRUCTION.with(|capture| {
+        if let Some(capture) = capture.borrow_mut().as_mut() {
+            capture.released(pointer as usize);
+        }
+    });
+}
 struct Cache {
     enabled: bool,
     shape: String,

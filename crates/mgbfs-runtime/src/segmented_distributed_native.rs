@@ -792,12 +792,14 @@ impl RawBuffer {
             return Ok(None);
         }
         crate::generic_native::checked!(cudaMalloc, code)?;
-        Ok(Some(Self {
+        let allocation = Self {
             ptr: p,
             bytes,
             device,
             host: ptr::null_mut(),
-        }))
+        };
+        crate::session_cache::csr_allocation(p, bytes)?;
+        Ok(Some(allocation))
     }
     fn try_mapped(bytes: usize, device: i32) -> Result<Option<Self>> {
         use mgbfs_cuda::native_owner::{cudaFreeHost, cudaHostAlloc, cudaHostGetDevicePointer};
@@ -846,6 +848,9 @@ impl Drop for RawBuffer {
     fn drop(&mut self) {
         if self.ptr.is_null() {
             return;
+        }
+        if self.host.is_null() {
+            crate::session_cache::csr_allocation_released(self.ptr);
         }
         unsafe {
             mgbfs_cuda::native_owner::cudaSetDevice(self.device);
@@ -2142,6 +2147,10 @@ pub(crate) fn prepare_csr_resident(key: String) {
     packet::prepare_csr_resident(key);
 }
 
+pub(crate) fn admit_csr_resident(free: u64, reserve: u64) -> Result<()> {
+    packet::admit_csr_resident(free, reserve)
+}
+
 pub fn explicit_csr_local_abi_ready() -> bool {
     DenseFns::load().is_some()
         && !unsafe {
@@ -2181,6 +2190,9 @@ impl SegmentedDistributedBfs {
         sender_filter: CsrSenderFilter,
         ready: &crate::segmented_host_ready::HostAgreement,
     ) -> Result<Self> {
+        let capture = crate::session_cache::enabled()
+            .then(crate::session_cache::CsrConstructionCapture::start)
+            .transpose()?;
         let mut bfs = Self::new_arena_input(
             ArenaInput::Csr {
                 shard,
@@ -2204,6 +2216,10 @@ impl SegmentedDistributedBfs {
             None,
             Some(owner_ends),
         )?;
+        let construction_peak = capture
+            .map(crate::session_cache::CsrConstructionCapture::finish)
+            .transpose()
+            .map(Option::flatten);
         // All mandatory graph, frontier and transport allocations are live.
         // Each rank may keep a different CSR tier without changing the owner map.
         let local_claim_supported = bfs.capacity_limit.is_none()
@@ -2217,6 +2233,7 @@ impl SegmentedDistributedBfs {
             .as_mut()
             .ok_or_else(|| "CSR_PACKET_PRODUCER_MISSING".to_owned())
             .and_then(|packet| {
+                packet.record_csr_construction(construction_peak?);
                 packet.configure_csr_adjacency(
                     device as i32,
                     bfs.reserve_bytes,

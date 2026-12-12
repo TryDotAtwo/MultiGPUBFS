@@ -41,6 +41,10 @@ pub(super) fn clear_csr_resident() {
 pub(super) fn prepare_csr_resident(key: String) {
     csr::prepare_resident(key);
 }
+
+pub(super) fn admit_csr_resident(free: u64, reserve: u64) -> Result<()> {
+    csr::admit_resident(free, reserve)
+}
 pub(crate) use raw::{RawPacketTransport, RawShardRun};
 use receive::{ReceiveCarousel, ReceiveSlot};
 use timing::FullTileRouteSamples;
@@ -2673,6 +2677,12 @@ impl PacketRuntime {
 
     pub(super) fn csr_resident_receipt(&self) -> Option<serde_json::Value> {
         self.csr.as_ref().map(csr::Producer::resident_receipt)
+    }
+
+    pub(super) fn record_csr_construction(&self, bytes: Option<u64>) {
+        if self.csr.is_some() {
+            csr::record_resident_construction(bytes);
+        }
     }
 
     pub(super) fn retain_csr_resident(&self) {

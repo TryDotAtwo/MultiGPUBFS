@@ -307,7 +307,15 @@ struct CsrLocality {
 #[derive(Default)]
 struct ResidentAdjacency {
     key: Option<String>,
-    snapshot: Option<(Rc<RawBuffer>, Option<Rc<CsrLocality>>)>,
+    snapshot: Option<CachedAdjacency>,
+    construction_bytes: Option<u64>,
+    admission: serde_json::Value,
+}
+
+struct CachedAdjacency {
+    payload: Rc<RawBuffer>,
+    locality: Option<Rc<CsrLocality>>,
+    construction_bytes: Option<u64>,
 }
 
 thread_local! {
@@ -324,8 +332,75 @@ pub(super) fn prepare_resident(key: String) {
         if cache.key.as_ref() != Some(&key) {
             cache.snapshot = None;
             cache.key = Some(key);
+            cache.construction_bytes = None;
         }
     });
+}
+
+pub(super) fn admit_resident(free: u64, reserve: u64) -> Result<()> {
+    let evicted = RESIDENT_ADJACENCY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let bound = cache
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.construction_bytes);
+        let unique = cache.snapshot.as_ref().is_some_and(|snapshot| {
+            Rc::strong_count(&snapshot.payload) == 1
+                && snapshot
+                    .locality
+                    .as_ref()
+                    .map_or(true, |locality| Rc::strong_count(locality) == 1)
+        });
+        let fits =
+            unique && crate::generic_distributed_memory::csr_snapshot_fits(free, bound, reserve);
+        let bytes = cache.snapshot.as_ref().map_or(0, |snapshot| {
+            snapshot.payload.bytes as u64
+                + snapshot
+                    .locality
+                    .as_ref()
+                    .map_or(0, |locality| locality.remote_rows.bytes as u64)
+        });
+        let reason = if cache.snapshot.is_none() {
+            "cache_miss"
+        } else if !unique {
+            "evicted_snapshot_alias"
+        } else if bound.is_none() {
+            "evicted_unknown_construction_bound"
+        } else if fits {
+            "retained_same_plan_headroom"
+        } else {
+            "evicted_live_headroom"
+        };
+        if !fits {
+            cache.snapshot = None;
+        }
+        cache.admission = serde_json::json!({
+            "reason": reason,
+            "physical_free_bytes": free,
+            "snapshot_bytes": bytes,
+            "reclaimable_snapshot_bytes": if unique { bytes } else { 0 },
+            "reclaimed_snapshot_bytes": if fits || !unique { 0 } else { bytes },
+            "unique_snapshot_ownership": unique,
+            "mandatory_construction_bound_bytes": bound,
+            "reserve_bytes": reserve,
+            "scope": "same-plan application extent peak and observed constructor physical peak; current reserve retained; future allocations use live admission",
+        });
+        !fits && bytes != 0
+    });
+    let after = if evicted {
+        crate::generic_pool::trim_idle()?;
+        crate::session_cache::csr_physical_free()?
+    } else {
+        free
+    };
+    RESIDENT_ADJACENCY.with(|cache| {
+        cache.borrow_mut().admission["physical_free_after_eviction_bytes"] = after.into()
+    });
+    Ok(())
+}
+
+pub(super) fn record_resident_construction(bytes: Option<u64>) {
+    RESIDENT_ADJACENCY.with(|cache| cache.borrow_mut().construction_bytes = bytes);
 }
 
 fn take_resident(
@@ -333,9 +408,14 @@ fn take_resident(
     device: i32,
 ) -> Option<(Rc<RawBuffer>, Option<Rc<CsrLocality>>)> {
     RESIDENT_ADJACENCY.with(|cache| {
-        cache.borrow_mut().snapshot.take().filter(|(payload, _)| {
-            payload.bytes == payload_bytes.max(1) && payload.device == device
-        })
+        cache
+            .borrow_mut()
+            .snapshot
+            .take()
+            .filter(|snapshot| {
+                snapshot.payload.bytes == payload_bytes.max(1) && snapshot.payload.device == device
+            })
+            .map(|snapshot| (snapshot.payload, snapshot.locality))
     })
 }
 
@@ -548,6 +628,8 @@ impl Producer {
             "locality_reused": locality_reused,
             "locality_upload_bytes": 0,
             "locality_build_bytes": if locality_reused { 0 } else { locality.map_or(0, |locality| locality.remote_rows.bytes) },
+            "admission": RESIDENT_ADJACENCY.with(|cache| cache.borrow().admission.clone()),
+            "mandatory_construction_peak_bytes": RESIDENT_ADJACENCY.with(|cache| cache.borrow().construction_bytes),
         })
     }
 
@@ -556,10 +638,11 @@ impl Producer {
         RESIDENT_ADJACENCY.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.key.is_some() {
-                cache.snapshot = self
-                    .adjacency
-                    .as_ref()
-                    .map(|adjacency| (Rc::clone(&adjacency.payload), adjacency.locality.clone()));
+                cache.snapshot = self.adjacency.as_ref().map(|adjacency| CachedAdjacency {
+                    payload: Rc::clone(&adjacency.payload),
+                    locality: adjacency.locality.clone(),
+                    construction_bytes: cache.construction_bytes,
+                });
             }
         });
     }
