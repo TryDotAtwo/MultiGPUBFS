@@ -861,6 +861,22 @@ def _admitted_batches(report):
     return [rank["admitted_batch"] for rank in ranks]
 
 
+def _admitted_hash_owner_cuts(report):
+    """Validate the realized map independently of the prelaunch geometry."""
+    cuts = report.get("owner_cuts")
+    world = report.get("world")
+    ranks = report.get("segment_memory_by_rank")
+    if (type(world) is not int or not 1 <= world <= 128 or not isinstance(cuts, list) or len(cuts) != world + 1
+            or any(type(cut) is not int for cut in cuts) or cuts[0] != 0 or cuts[-1] != 1 << 32
+            or any(left >= right for left, right in zip(cuts, cuts[1:]))
+            or not isinstance(ranks, (list, tuple)) or len(ranks) != world):
+        return None
+    rank_cuts = [rank.get("admitted_owner_cuts") if isinstance(rank, dict) else None for rank in ranks]
+    if any(observed != cuts or any(type(cut) is not int for cut in observed) for observed in rank_cuts):
+        return None
+    return list(cuts)
+
+
 def _dense_owner_migration_depths(ranks, last_depth):
     """Read a consistent committed migration sequence, including older receipts."""
     agreed = None
@@ -904,7 +920,8 @@ def _dense_owner_swap_pairs(ranks, depths):
 
 
 def _bind_selected_pilot(evidence, attempt):
-    for field in ("rank_geometry", "admitted_batches", "external_trial", "dense_prefix_index_by_rank",
+    for field in ("rank_geometry", "admitted_batches", "admitted_hash_owner_cuts",
+                  "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "dense_owner_migration_pairs", "cold_history_by_rank",
                   "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
@@ -2101,6 +2118,14 @@ def confirms_execution(selection, report):
         selection["production_archive_prefix_confirmed"] = covers_pilot
         if not covers_pilot:
             return False
+    owner_cuts = selection.get("selected_admitted_hash_owner_cuts")
+    if owner_cuts is not None:
+        actual_cuts = _admitted_hash_owner_cuts(report)
+        selection["production_admitted_hash_owner_cuts"] = actual_cuts
+        selection["production_hash_owner_cuts_confirmed"] = actual_cuts == owner_cuts
+        if actual_cuts != owner_cuts:
+            selection["production_performance_status"] = "UNVERIFIED_OWNER_CUTS"
+            return False
     geometry = selection.get("selected_rank_geometry")
     if geometry is not None:
         batches = selection.get("selected_admitted_batches")
@@ -2489,6 +2514,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["transport"] = realized
             ranks = report.get("segment_memory_by_rank") or ()
+            reports_owner_cuts = (
+                ("external_trial" in report and report.get("owner_cuts") is not None)
+                or any(isinstance(rank, dict) and "admitted_owner_cuts" in rank for rank in ranks)
+            )
+            if reports_owner_cuts:
+                cuts = _admitted_hash_owner_cuts(report)
+                if cuts is None:
+                    attempt["comparison_excluded"] = "HASH_OWNER_CUTS_NOT_VERIFIED"
+                    continue
+                attempt["admitted_hash_owner_cuts"] = cuts
             reports_pin = any(isinstance(rank, dict) and "owner_weights_pinned" in rank for rank in ranks)
             if reports_pin or candidate in (COMPACT_CAROUSEL_ARM, carousel_control):
                 challenger = candidate == COMPACT_CAROUSEL_ARM

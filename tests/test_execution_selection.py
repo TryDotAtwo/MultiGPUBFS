@@ -1041,6 +1041,7 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 compact_batch_routed_candidates=24_000 - packet["wide_sender_filter_removed_remote_rows"]
                 + int(adaptive and case == "boundary-different-generated"),
                 actual_queue_capacity=16_384, owner_lanes=2, banks=3, admitted_owner_cuts=[0, 1 << 31, 1 << 32])
+            report["owner_cuts"] = rank["admitted_owner_cuts"]
             if case == "boundary-saturated":
                 rank["compact_batch_routed_candidates"] = (1 << 64) - 1 - packet["wide_sender_filter_removed_remote_rows"]
             if boundary_timed:
@@ -1715,6 +1716,47 @@ def test_sparse_prefix_does_not_discard_measured_dense_winner():
     assert not confirms_execution(evidence, production)
     assert evidence["production_geometry_confirmed"] is False
     assert evidence["production_performance_status"] == "UNVERIFIED_GEOMETRY"
+
+
+@pytest.mark.parametrize("bad_pilot", [False, True])
+def test_hash_owner_cuts_scope_binds_actual_winner_map(bad_pilot):
+    geometry = dict(world=2, shards=4, batch=128, queue_capacity=256, capacity=4096, state_bytes=8)
+    control_cuts = [0, 1 << 31, 1 << 32]
+    packed_cuts = [0, 1 << 30, 1 << 32]
+
+    def report_for(depth, seconds, cuts, *, peer_cuts=None):
+        return dict(
+            _prefix_report(depth, seconds), world=2, owner_cuts=list(cuts),
+            rank_plans=[geometry.copy() for _ in range(2)],
+            segment_memory_by_rank=[
+                dict(admitted_batch=128, admitted_owner_cuts=list(cuts)),
+                dict(admitted_batch=128, admitted_owner_cuts=list(cuts if peer_cuts is None else peer_cuts)),
+            ],
+        )
+
+    def launch(candidate, _target, depth, _deadline):
+        if candidate == "current":
+            return dict(report_for(depth, 2.0, control_cuts), external_trial=0)
+        return dict(report_for(depth, 1.0, packed_cuts, peer_cuts=control_cuts if bad_pilot else None),
+                    external_trial=1)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", "packed"), "balanced", monotonic() + 3, launch, pilot_depth=16,
+    )
+    if bad_pilot:
+        assert selected == "current"
+        assert evidence["attempts"][1]["comparison_excluded"] == "HASH_OWNER_CUTS_NOT_VERIFIED"
+        return
+
+    assert selected == "packed"
+    assert evidence["status"] == "MEASURED"
+    assert evidence["selected_admitted_hash_owner_cuts"] == packed_cuts
+    assert confirms_execution(evidence, report_for(16, 1.0, packed_cuts))
+    assert evidence["production_hash_owner_cuts_confirmed"] is True
+    assert not confirms_execution(evidence, report_for(16, 1.0, control_cuts))
+    assert evidence["production_hash_owner_cuts_confirmed"] is False
+    assert evidence["production_admitted_hash_owner_cuts"] == control_cuts
+    assert evidence["production_performance_status"] == "UNVERIFIED_OWNER_CUTS"
 
 
 @pytest.mark.parametrize("refused", [False, True])
