@@ -806,6 +806,7 @@ class BfsSession:
                       or execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
                       or execution_selection.get("production_archive_prefix_confirmed") is False
                       or execution_selection.get("production_geometry_confirmed") is False
+                      or execution_selection.get("production_hash_owner_cuts_confirmed") is False
                       or execution_selection.get("production_adaptation_confirmed") is False
                       or execution_selection.get("production_direct_rank_confirmed") is False
                       or execution_selection.get("production_dense_color_confirmed") is False
