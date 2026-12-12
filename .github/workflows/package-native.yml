@@ -64,20 +64,27 @@ jobs:
             python3 -m pip install wheel
           fi
       - name: Check private runtime contracts
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m unittest discover -s tests -p test_private_runtime_distribution.py
       - name: Check certified workload bounds
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m unittest discover -s tests -p test_workload_geometry.py
       - name: Check diagnostic failure and timeout contracts
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m unittest discover -s tests -p test_diagnostics.py
       - name: Check driver evidence classification
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m unittest discover -s tests -p test_driver_diagnostics.py
       - name: Check extended diagnostic evidence contracts
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m unittest discover -s tests -p test_extended_diagnostics.py
       - name: Check committed pilot work and exact plan selection
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: |
           python3 -m pip install pytest
           python3 -m pytest -q tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py -k "loop_filter or dense_pull or hash_hybrid or reused_for_the_same_definition or direct_owner_adaptation or two_bit_storage"
       - name: Check paired benchmark and Registry export contracts
+        if: inputs.reuse_package_run == '' || inputs.rebuild_cli
         run: python3 -m pytest -q tests/test_segmented_preset_acceptance.py
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
