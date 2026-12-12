@@ -2,6 +2,9 @@
 //! This is a host-side contract and oracle. It is not a GPU BFS backend.
 use std::collections::BTreeMap;
 
+mod cyclic;
+use cyclic::CyclicPhase;
+
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod binary_matrix;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -267,13 +270,46 @@ pub(crate) fn mixed_predecessor_peers(
     Some((remote_moves, deltas))
 }
 
-/// Exact closed product of multiset domains on position components. The
-/// generator action may couple components; this is a closed superdomain, not
-/// a claim that every combination is reachable from the starting state.
+#[derive(Clone, Debug)]
+enum ComponentDomain {
+    Multiset(MultisetDomain),
+    Cyclic(CyclicPhase),
+}
+impl ComponentDomain {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Multiset(domain) => domain.size(),
+            Self::Cyclic(domain) => domain.size(),
+        }
+    }
+    fn rank(&self, values: &[i64]) -> Result<u64, &'static str> {
+        match self {
+            Self::Multiset(domain) => domain.rank(values),
+            Self::Cyclic(domain) => domain.rank(values),
+        }
+    }
+    fn unrank(&self, rank: u64) -> Result<Vec<i64>, &'static str> {
+        match self {
+            Self::Multiset(domain) => domain.unrank(rank),
+            Self::Cyclic(domain) => domain.unrank(rank),
+        }
+    }
+    fn table_key(&self) -> Vec<u32> {
+        match self {
+            Self::Multiset(domain) => domain.counts().to_vec(),
+            // Ordered multiplicities are at most 64; this marker cannot alias
+            // a multiset key. Phase action depends on period and sources only.
+            Self::Cyclic(domain) => vec![0x8000_0000, domain.size() as u32],
+        }
+    }
+}
+
+/// Exact closed product of component domains. Actions may couple components;
+/// this is a closed superdomain, not proof that all combinations are reachable.
 #[derive(Clone, Debug)]
 pub struct PositionOrbitDomain {
     elements: usize,
-    components: Vec<(Vec<u32>, MultisetDomain)>,
+    components: Vec<(Vec<u32>, ComponentDomain)>,
     size: u64,
 }
 impl PositionOrbitDomain {
@@ -299,6 +335,27 @@ impl PositionOrbitDomain {
     }
 
     pub fn new(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
+        Self::compile(start, generators, false)
+    }
+    /// Exact closed product of certified phase and multiset components. An
+    /// unproved component retains the full multiset codec independently.
+    pub fn new_with_cyclic_phases(
+        start: &[i64],
+        generators: &[Vec<u32>],
+    ) -> Result<Self, &'static str> {
+        Self::compile(start, generators, true)
+    }
+    pub(crate) fn for_native(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
+        if std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
+            if !crate::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready() {
+                return Err("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING");
+            }
+            Self::new_with_cyclic_phases(start, generators)
+        } else {
+            Self::new(start, generators)
+        }
+    }
+    fn compile(start: &[i64], generators: &[Vec<u32>], cyclic: bool) -> Result<Self, &'static str> {
         let n = start.len();
         if n == 0 || n > 64 || generators.is_empty() {
             return Err("BITMAP_ORBIT_SHAPE");
@@ -314,9 +371,22 @@ impl PositionOrbitDomain {
         positions.sort_by_key(|p| p[0]);
         let mut components = Vec::with_capacity(positions.len());
         let mut size = 1u64;
-        for pos in positions {
+        for mut pos in positions {
             let values: Vec<_> = pos.iter().map(|&i| start[i as usize]).collect();
-            let domain = MultisetDomain::new(&values)?;
+            let multiset = MultisetDomain::new(&values);
+            let phase = cyclic
+                .then(|| CyclicPhase::compile(&pos, start, generators))
+                .flatten();
+            let domain = if let Some((order, phase)) = phase.filter(|(_, phase)| {
+                multiset
+                    .as_ref()
+                    .map_or(true, |domain| phase.size() < domain.size())
+            }) {
+                pos = order;
+                ComponentDomain::Cyclic(phase)
+            } else {
+                ComponentDomain::Multiset(multiset?)
+            };
             size = size
                 .checked_mul(domain.size())
                 .ok_or("BITMAP_DOMAIN_OVERFLOW")?;
@@ -332,12 +402,20 @@ impl PositionOrbitDomain {
         let domain = MultisetDomain::new(start)?;
         Ok(Self {
             elements: start.len(),
-            components: vec![((0..start.len() as u32).collect(), domain.clone())],
+            components: vec![(
+                (0..start.len() as u32).collect(),
+                ComponentDomain::Multiset(domain.clone()),
+            )],
             size: domain.size(),
         })
     }
     pub fn size(&self) -> u64 {
         self.size
+    }
+    pub(crate) fn has_cyclic_phases(&self) -> bool {
+        self.components
+            .iter()
+            .any(|(_, domain)| matches!(domain, ComponentDomain::Cyclic(_)))
     }
     pub fn rank(&self, state: &[i64]) -> Result<u64, &'static str> {
         if state.len() != self.elements {
@@ -446,11 +524,15 @@ impl PositionOrbitDomain {
                     }
                     let permutation: Option<Vec<_>> = positions
                         .iter()
-                        .map(|&p| positions.binary_search(&generator[p as usize]).ok())
+                        .map(|&p| {
+                            positions
+                                .iter()
+                                .position(|&position| position == generator[p as usize])
+                        })
                         .collect();
                     // Sorted symbol labels are immaterial to a digit permutation
                     // when the ordered multiplicities also match.
-                    let key = (component.counts(), permutation?);
+                    let key = (component.table_key(), permutation?);
                     let table_offset = if let Some(&offset) = compiled.get(&key) {
                         offset
                     } else {
@@ -516,23 +598,34 @@ impl PositionOrbitDomain {
     /// radix low, radix high. Offsets address flat, immutable per-job buffers.
     pub fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
         if self.components.len() == 1 {
-            let domain = &self.components[0].1;
-            return (
-                domain.symbols().to_vec(),
-                domain.counts().to_vec(),
-                domain.symbols().len() as u32,
-            );
+            if let ComponentDomain::Multiset(domain) = &self.components[0].1 {
+                return (
+                    domain.symbols().to_vec(),
+                    domain.counts().to_vec(),
+                    domain.symbols().len() as u32,
+                );
+            }
         }
         let mut symbols = Vec::new();
         let mut metadata = vec![0u32; self.components.len() * 7];
         for (i, (positions, domain)) in self.components.iter().enumerate() {
             let base = i * 7;
             metadata[base] = positions.len() as u32;
-            metadata[base + 1] = domain.symbols().len() as u32;
             metadata[base + 3] = symbols.len() as u32;
-            symbols.extend_from_slice(domain.symbols());
-            metadata[base + 4] = metadata.len() as u32;
-            metadata.extend_from_slice(domain.counts());
+            match domain {
+                ComponentDomain::Multiset(domain) => {
+                    metadata[base + 1] = domain.symbols().len() as u32;
+                    symbols.extend_from_slice(domain.symbols());
+                    metadata[base + 4] = metadata.len() as u32;
+                    metadata.extend_from_slice(domain.counts());
+                }
+                ComponentDomain::Cyclic(domain) => {
+                    metadata[base + 1] = 0x8000_0000 | domain.size() as u32;
+                    symbols.extend_from_slice(domain.seed());
+                    // Counts offset is unused for a cyclic seed.
+                    metadata[base + 4] = 0;
+                }
+            }
             metadata[base + 2] = metadata.len() as u32;
             metadata.extend_from_slice(positions);
             metadata[base + 5] = domain.size() as u32;
@@ -1157,6 +1250,23 @@ mod position_orbit_tests {
             let n = m[0] as usize;
             let count = m[1] as usize;
             let positions = &meta[m[2] as usize..m[2] as usize + n];
+            if m[1] & 0x8000_0000 != 0 {
+                let period = (m[1] & 0x7fff_ffff) as usize;
+                assert!(period > 0 && period <= n && n % period == 0);
+                assert_eq!(m[4], 0);
+                assert_eq!(u64::from(m[5]) | (u64::from(m[6]) << 32), period as u64);
+                let seed = &symbols[m[3] as usize..m[3] as usize + n];
+                let phase = (0..period)
+                    .find(|&phase| {
+                        positions
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &p)| state[p as usize] == seed[(i + phase) % n])
+                    })
+                    .unwrap();
+                value = value * period as u128 + phase as u128;
+                continue;
+            }
             let alphabet = &symbols[m[3] as usize..m[3] as usize + count];
             let mut counts = meta[m[4] as usize..m[4] as usize + count].to_vec();
             let radix = u128::from(m[5]) | (u128::from(m[6]) << 32);
@@ -1173,6 +1283,79 @@ mod position_orbit_tests {
             value = value * radix + digit;
         }
         value as u64
+    }
+
+    #[test]
+    fn cyclic_phase_codec_keeps_exact_period_metadata_and_original_labeled_steps() {
+        // A periodic signed component, an unproved S3 component, a binary
+        // component and a fixed coordinate coexist in the same exact product.
+        let mixed_start = vec![-5, 7, 9, -5, 7, 9, 11, 22, 33, 10, 20, 100];
+        let mixed_moves = vec![
+            vec![1, 2, 3, 4, 5, 0, 7, 8, 6, 9, 10, 11],
+            vec![0, 1, 2, 3, 4, 5, 7, 6, 8, 10, 9, 11],
+            (0..12).collect(),
+            vec![1, 2, 3, 4, 5, 0, 7, 8, 6, 9, 10, 11],
+        ];
+        // Neither original action is a full 12-cycle. The coprime powers
+        // recover a valid cyclic order, independently checked for both moves.
+        let composite_start = (0..12).map(i64::from).collect::<Vec<_>>();
+        let composite_moves: Vec<Vec<u32>> = [4, 3]
+            .into_iter()
+            .map(|shift| (0..12).map(|p| (p + shift) % 12).collect())
+            .collect();
+        // The ambient 64! multiset rank overflows; a closed phase rank still
+        // fits. A singleton cyclic component must use the product descriptor.
+        let wide_start = (0..64).map(i64::from).collect::<Vec<_>>();
+        let wide_moves: Vec<Vec<u32>> = [1, 17, 0]
+            .into_iter()
+            .map(|shift| (0..64).map(|p| (p + shift) % 64).collect())
+            .collect();
+        assert!(PositionOrbitDomain::new(&wide_start, &wide_moves).is_err());
+        for (start, generators, expected) in [
+            (mixed_start, mixed_moves, 36),
+            (composite_start, composite_moves, 12),
+            (wide_start, wide_moves, 64),
+        ] {
+            let domain = PositionOrbitDomain::new_with_cyclic_phases(&start, &generators).unwrap();
+            assert!(domain.has_cyclic_phases());
+            assert_eq!(domain.size(), expected);
+            assert!(domain.device_layout().2 & 0x8000_0000 != 0);
+            let program = domain.rank_transition_program(&generators).unwrap();
+            let predecessors = domain.predecessor_transition_program(&generators).unwrap();
+            let mut unique = std::collections::BTreeSet::new();
+            for rank in 0..domain.size() {
+                let state = domain.unrank(rank).unwrap();
+                assert!(unique.insert(state.clone()));
+                assert_eq!(domain.rank(&state).unwrap(), rank);
+                assert_eq!(metadata_rank(&domain, &state), rank);
+                for (label, generator) in generators.iter().enumerate() {
+                    let reference: Vec<_> = generator.iter().map(|&p| state[p as usize]).collect();
+                    let mut target = rank;
+                    for op in program[program[label] as usize..program[label + 1] as usize]
+                        .chunks_exact(3)
+                    {
+                        let digit = rank / op[0] % op[1];
+                        target = target - digit * op[0] + program[(op[2] + digit) as usize] * op[0];
+                    }
+                    assert_eq!(domain.unrank(target).unwrap(), reference);
+                    let mut restored = target;
+                    for op in predecessors
+                        [predecessors[label] as usize..predecessors[label + 1] as usize]
+                        .chunks_exact(3)
+                    {
+                        let digit = target / op[0] % op[1];
+                        restored = restored - digit * op[0]
+                            + predecessors[(op[2] + digit) as usize] * op[0];
+                    }
+                    assert_eq!(restored, rank);
+                }
+            }
+            assert_eq!(unique.len() as u64, expected);
+            assert!(domain.unrank(expected).is_err());
+            let mut invalid = start.clone();
+            invalid[0] = i64::MIN;
+            assert!(domain.rank(&invalid).is_err());
+        }
     }
     #[test]
     fn metadata_matches_exact_host_rank_and_closed_children() {

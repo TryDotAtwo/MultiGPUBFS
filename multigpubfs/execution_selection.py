@@ -16,6 +16,7 @@ from .memory_admission import (
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
     DENSE_COLOR_CONTROLS,
+    DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_GENERATION_ARM,
@@ -33,8 +34,10 @@ from .memory_admission import (
     BOUNDARY_WIDE_FILTER_CONTROL,
     HASH_DEDUP_ALTERNATE,
     HASH_DEDUP_ARMS,
-    HASH_DEDUP_EXCHANGES,
     HASH_DEDUP_REDUCED,
+    HASH_RECIPE_EXCHANGES,
+    HASH_REDUCED_GENERATOR_ARMS,
+    HASH_TRAVERSAL_RECIPES,
     LOCAL_DIRECT_RANK_ARM,
     LOCAL_MIXED_PULL_ARM,
     LOCAL_PULL_ARMS,
@@ -91,20 +94,15 @@ _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS)
     DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
-    **HASH_DEDUP_EXCHANGES,
+    **HASH_RECIPE_EXCHANGES,
     BALANCED_COMPACT_CONTROL_ARM: "compact",
-    "segmented_exchange_compact": "compact",
-    "segmented_exchange_exact": "exact",
     COMPACT_CAROUSEL_ARM: "compact",
     **dict.fromkeys((*WIDE_SENDER_FILTER_CONTROLS, *WIDE_SENDER_FILTER_CONTROLS.values()), "compact"),
-    "hash_generator_reduced_compact": "compact",
-    "hash_generator_reduced_exact": "exact",
     DENSE_DIRECT_OWNER_ARM: "compact",
     DENSE_DIRECT_OWNER_CONTROL: "compact",
 }
 _REDUCED_GENERATOR_ARMS = frozenset({
-    "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
-    HASH_DEDUP_REDUCED,
+    *HASH_REDUCED_GENERATOR_ARMS,
     REDUCED_WIDE_FILTER_ARM, REDUCED_WIDE_FILTER_CONTROL,
     *COLD_HISTORY_REDUCED_ARMS.values(),
 })
@@ -960,7 +958,7 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
-                  "boundary_filter_shape", "generator_counts"):
+                  "boundary_filter_shape", "generator_counts", "cyclic_phase_rank"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -1670,6 +1668,30 @@ def _local_direct_rank_evidence(report, domain):
     return route
 
 
+def _cyclic_phase_rank_evidence(report, domain):
+    """Bind the exact coordinate codec independently of its generation path."""
+    world = report.get("world")
+    ranks = report.get("segment_memory_by_rank")
+    if (type(domain) is not int or domain < 1 or type(world) is not int or world < 1
+            or not isinstance(ranks, list) or len(ranks) != world
+            or any(not isinstance(rank, dict) or rank.get("bitmap_domain") != domain
+                   or rank.get("bitmap_coordinate_codec") != "cyclic-phase-product-v1" for rank in ranks)):
+        return None
+    direct = any(rank.get("product_route_generators") is not None
+                 or rank.get("dense_local_direct_rank") is True for rank in ranks)
+    if not direct:
+        return {"domain": domain, "generation": "materialized"}
+    generators = _product_rank_evidence(report, domain)
+    if generators is None:
+        return None
+    if world == 1:
+        if _local_direct_rank_evidence(report, domain) != "mixed":
+            return None
+        return {"domain": domain, "generation": "local-mixed", "generators": generators[0]}
+    shape = _mixed_push_shape(report, domain)
+    return None if shape is None else {"domain": domain, "generation": "compact-mixed", "shape": shape}
+
+
 def _hash_full_history_executed(report):
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
@@ -2123,9 +2145,18 @@ def confirms_execution(selection, report):
     if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
+    if selected == DENSE_CYCLIC_PHASE_ARM:
+        phase = _cyclic_phase_rank_evidence(report, domain)
+        confirmed = phase is not None and phase == selection.get("selected_cyclic_phase_rank")
+        selection["production_direct_rank_confirmed"] = confirmed
+        selection["production_cyclic_phase_rank_confirmed"] = confirmed
+        if not confirmed:
+            return False
     if domain is not None:
         selected = selection["selected"]
-        if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+        if selected == DENSE_CYCLIC_PHASE_ARM:
+            confirmed = True
+        elif selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
             signature = _dense_direct_owner_codec(report, domain, active=selected == DENSE_DIRECT_OWNER_ARM)
             confirmed = signature is not None and signature == selection.get("selected_dense_direct_owner_codec")
         elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
@@ -2423,7 +2454,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                           "ranked_dense_xor_push", _XOR_PULL_ARM,
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                           DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
-                          DENSE_WEIGHTED_ROTATION_ARM,
+                          DENSE_WEIGHTED_ROTATION_ARM, DENSE_CYCLIC_PHASE_ARM,
                           DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
@@ -2616,7 +2647,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["dense_color_layout"] = layout
             weighted_arm = candidate in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM)
-            if product_domain is not None and not weighted_arm:
+            if candidate == DENSE_CYCLIC_PHASE_ARM:
+                phase = _cyclic_phase_rank_evidence(report, product_domain)
+                if phase is None:
+                    attempt["comparison_excluded"] = "CYCLIC_PHASE_RANK_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["cyclic_phase_rank"] = phase
+            elif product_domain is not None and not weighted_arm:
                 generators = _product_rank_evidence(report, product_domain)
                 if generators is None:
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
@@ -2969,7 +3006,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, "ranked_dense",
+    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, DENSE_CYCLIC_PHASE_ARM, "ranked_dense",
                   DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
                   DENSE_GENERATION_ARM, "ranked_dense_grouped",
@@ -2981,7 +3018,11 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
-                  HASH_DEDUP_REDUCED, "hash_generator_reduced_compact", "hash_generator_reduced_exact",
+                  HASH_DEDUP_REDUCED,
+                  *(name for name, recipe in HASH_TRAVERSAL_RECIPES.items()
+                    if recipe.dedup == "alternate" and recipe.generators == "reduced"
+                    and recipe.transport is not None),
+                  "hash_generator_reduced_compact", "hash_generator_reduced_exact",
                   *WIDE_SENDER_FILTER_CONTROLS.values(),
                   *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
@@ -3616,7 +3657,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             # when both runs cover the same graph with identical rank plans.
             fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
                       "rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
-                      "dense_weighted_interval_geometry", "dense_weighted_interval_workspace",
+                      "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
                       "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
                       "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy",
                       "xor_push_shape", "xor_pull_exchange", "dense_first_pull_depth", "dense_pull_layers_by_rank")

@@ -171,3 +171,43 @@ def test_rank_pull_reconstructs_directed_layers_and_preserves_labels():
                         and any(coordinates.predecessor(rank, label) in frontier for label in generators)}
             visited.update(frontier)
         assert layers == [sorted(map(tuple, layer)) for layer in graph.exact_layers(coordinates.domain)]
+
+
+def test_cyclic_phase_product_preserves_signed_periodic_steps_and_exact_layers():
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    rotation = [1, 2, 3, 4, 5, 0, 7, 8, 6]
+    graph = GraphDefinition.permutation(
+        [rotation, [0, 1, 2, 3, 4, 5, 7, 6, 8], rotation],
+        [-7, 256, 11, -7, 256, 11, -9, 0, 9],
+    )
+    coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True)
+    assert coordinates.has_cyclic_phases and coordinates.domain == 18
+    assert PermutationCoordinates.compile(graph).domain == 540
+    assert coordinates.rank_transition_words() is not None
+    labels = range(graph.generator_count)
+    for rank in range(coordinates.domain):
+        state = coordinates.decode(rank)
+        assert coordinates.encode(state) == rank
+        for label in labels:
+            child = coordinates.step(rank, label)
+            assert coordinates.decode(child) == tuple(graph.successor(list(state), label))
+            assert coordinates.predecessor(child, label) == rank
+        assert coordinates.step(rank, 0) == coordinates.step(rank, 2)
+    outside = list(graph.start)
+    outside[0], outside[1] = outside[1], outside[0]
+    with pytest.raises(ValueError, match="STATE_OUTSIDE_COORDINATE_DOMAIN"):
+        coordinates.encode(outside)
+    frontier = {coordinates.encode(graph.start)}
+    visited = set(frontier)
+    layers = []
+    while frontier:
+        layers.append({coordinates.decode(rank) for rank in frontier})
+        frontier = {coordinates.step(rank, label) for rank in frontier for label in labels} - visited
+        visited.update(frontier)
+    assert layers == [set(map(tuple, layer)) for layer in graph.exact_layers(18)]
+
+    coupled = GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], [-7, 256, 11, -9, 0, 9])
+    closed = PermutationCoordinates.compile(coupled, cyclic_phases=True)
+    assert closed.domain == 9
+    assert sum(map(len, coupled.exact_layers(9))) == 3

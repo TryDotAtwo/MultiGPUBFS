@@ -695,34 +695,51 @@ def test_reduced_generator_arm_requires_measured_win_and_runtime_receipt(seconds
         assert evidence["attempts"][-1]["comparison_excluded"] == "SEGMENTED_EXCHANGE_NOT_VERIFIED"
 
 
-def test_folded_alternate_hash_requires_both_production_receipts():
-    from multigpubfs.memory_admission import HASH_DEDUP_REDUCED
+@pytest.mark.parametrize("transport", [None, "compact", "exact"])
+def test_folded_alternate_hash_requires_both_production_receipts(transport):
+    from multigpubfs.memory_admission import HashTraversalRecipe
+
+    recipe = HashTraversalRecipe(dedup="alternate", generators="reduced", transport=transport)
+    candidate_name = recipe.candidate
+    packet = {"protocol": "nccl_compact_credit_v2"} if transport == "compact" else None
 
     def launch(candidate, _target, depth, _deadline):
-        alternate = candidate == HASH_DEDUP_REDUCED
+        alternate = candidate == candidate_name
         report = _prefix_report(depth, 1.0 if alternate else 2.0)
         if alternate:
             report.update(world=2, segment_memory_by_rank=[
-                dict(segment_strategy="warp", traversal_input_generators=20, traversal_active_generators=9)
+                dict(segment_strategy="warp", traversal_input_generators=20, traversal_active_generators=9,
+                     exact_exchange=transport is not None, packet_transport=packet)
                 for _ in range(2)
             ])
         return report
 
     selected, evidence = choose_execution(
-        _binary_graph(), ("current", HASH_DEDUP_REDUCED), "balanced", monotonic() + 3, launch,
+        _binary_graph(), ("current", candidate_name), "balanced", monotonic() + 3, launch,
     )
-    assert selected == HASH_DEDUP_REDUCED
+    assert selected == candidate_name
     assert evidence["selected_generator_counts"] == [20, 9]
     evidence["launch_segment_strategy"] = "warp"
     production = launch(selected, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
+    if transport is not None:
+        assert evidence["attempts"][-1]["transport"] == transport
+        assert evidence["production_transport_confirmed"]
 
     for rank in production["segment_memory_by_rank"]:
         rank["traversal_active_generators"] = 10
     assert not confirms_execution(evidence, production)
+    production = launch(selected, None, evidence["matched_depth"], None)
     production["segment_memory_by_rank"][-1]["segment_strategy"] = "batch"
     with pytest.raises(RuntimeError, match="EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH"):
         confirms_execution(evidence, production)
+    if transport is not None:
+        production = launch(selected, None, evidence["matched_depth"], None)
+        production["segment_memory_by_rank"][-1]["packet_transport"] = (
+            None if transport == "compact" else {"protocol": "nccl_compact_credit_v2"}
+        )
+        assert not confirms_execution(evidence, production)
+        assert evidence["production_transport_confirmed"] is False
 
 
 @pytest.mark.parametrize("missing_archive", [None, "current", "hash_generator_reduced"])
@@ -3693,6 +3710,54 @@ def test_singleton_direct_rank_measurement_requires_local_owner_and_no_peer_exch
     production["segment_memory_by_rank"][0]["packet_transport"] = {"protocol": "hubs"}
     assert not confirms_execution(evidence, production)
     assert evidence["production_direct_rank_confirmed"] is False
+
+
+@pytest.mark.parametrize("world,direct", [(1, False), (1, True), (2, False), (2, True)])
+def test_cyclic_phase_measurement_binds_codec_and_available_generation(world, direct):
+    from multigpubfs.memory_admission import DENSE_CYCLIC_PHASE_ARM
+
+    domain = 1 << 24
+
+    def launch(candidate, _target, depth, _deadline):
+        phase = candidate == DENSE_CYCLIC_PHASE_ARM
+        ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec="cyclic-phase-product-v1")
+                 for _ in range(world)]
+        if direct and world == 1:
+            ranks[0].update(
+                product_route_generators=2, dense_local_direct_rank=True, dense_local_direct_action="mixed",
+                bitmap_frontier="dense", resident_codec="dense-ranked-v1", bitmap_logical_owner=0,
+                bitmap_owner_page=0, bitmap_owner_rows=domain, remote_records_sent=0,
+            )
+        elif direct:
+            ranks = [dict(rank, bitmap_coordinate_codec="cyclic-phase-product-v1")
+                     for rank in _mixed_pull_ranks(domain)]
+        return dict(_prefix_report(depth, 1.0 if phase else 2.0), world=world,
+                    segment_memory_by_rank=ranks if phase else [{} for _ in range(world)])
+
+    winner, evidence = choose_execution(
+        _binary_graph(), ("ranked_dense", DENSE_CYCLIC_PHASE_ARM), "balanced", monotonic() + 3, launch,
+        dense_domains={DENSE_CYCLIC_PHASE_ARM: domain},
+    )
+    assert winner == DENSE_CYCLIC_PHASE_ARM
+    expected_generation = "local-mixed" if world == 1 else "compact-mixed"
+    assert evidence["selected_cyclic_phase_rank"]["generation"] == (
+        expected_generation if direct else "materialized"
+    )
+    production = launch(winner, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][-1].pop("bitmap_coordinate_codec")
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_cyclic_phase_rank_confirmed"] is False
+    production = launch(winner, None, evidence["matched_depth"], None)
+    production["segment_memory_by_rank"][-1]["bitmap_domain"] += 1
+    assert not confirms_execution(evidence, production)
+    if direct:
+        production = launch(winner, None, evidence["matched_depth"], None)
+        if world == 1:
+            production["segment_memory_by_rank"][0]["packet_transport"] = {"protocol": "unexpected-peer"}
+        else:
+            production["segment_memory_by_rank"][-1]["packet_transport"]["mixed_rank_action"] = False
+        assert not confirms_execution(evidence, production)
 
 
 @pytest.mark.parametrize("action", ("xor", "mixed-radix"))

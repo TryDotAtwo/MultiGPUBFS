@@ -1670,6 +1670,7 @@ impl BitmapRouteFns {
 struct BitmapState {
     dense: Option<DenseBitmap>,
     domain: BitmapDeviceDomain,
+    cyclic_phases: bool,
     _symbols: Buffer,
     _counts: Buffer,
     bits: RawBuffer,
@@ -2592,7 +2593,9 @@ impl SegmentedDistributedBfs {
                 | (u64::from(bitmap_mode) << 18)
                 | (u64::from(bitmap_orbit_abi) << 19)
                 | (u64::from(crate::segmented_strategy::warp_safe_abi_ready()) << 20)
-                | (u64::from(immutable_routes.is_some()) << 21);
+                | (u64::from(immutable_routes.is_some()) << 21)
+                | (u64::from(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"))
+                    << 22);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -3208,6 +3211,32 @@ impl SegmentedDistributedBfs {
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
             }
+            if std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
+                if !crate::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready() {
+                    return Err("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING".into());
+                }
+                // Component phase IDs are valid both for compiled digit
+                // programs and materialized candidates ranked by bitmap_rank.
+                // Ordinal/suffix/relative/page layouts use a different ID
+                // interpretation and must not silently share this metadata.
+                if !bitmap_mode
+                    || dense_fns.is_none()
+                    || !bitmap_orbit_abi
+                    || csr.is_some()
+                    || matrix_bitmap.is_some()
+                    || route_provenance
+                    || relative_order
+                    || owner_suffix.is_some()
+                    || page_code != 0
+                    || rank_packet.is_some()
+                    || !matches!(
+                        &graph()?.action,
+                        mgbfs_core::graph_definition::GraphAction::Permutation { .. }
+                    )
+                {
+                    return Err("BITMAP_CYCLIC_PHASE_REQUIRES_DENSE_COMPONENT_LAYOUT".into());
+                }
+            }
             let mut product_program = None;
             let mut dense_pull = None;
             let mut mixed_rank_action = false;
@@ -3250,7 +3279,7 @@ impl SegmentedDistributedBfs {
                     ..
                 } = &graph()?.action
                 {
-                    let domain = crate::permutation_bitmap::PositionOrbitDomain::new(
+                    let domain = crate::permutation_bitmap::PositionOrbitDomain::for_native(
                         &graph()?.start,
                         generators,
                     )?;
@@ -3577,6 +3606,8 @@ impl SegmentedDistributedBfs {
             descriptor["packet_rank_prefilter_policy"] =
                 serde_json::json!(packet_config.map(PacketConfig::rank_prefilter_policy));
             descriptor["packet_product_rank_action"] = serde_json::json!(product_program.is_some());
+            descriptor["bitmap_cyclic_phase_requested"] =
+                serde_json::json!(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"));
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
@@ -3871,7 +3902,9 @@ impl SegmentedDistributedBfs {
                 };
                 Some(
                     if bitmap_orbit_abi && owner_suffix.is_none() {
-                        crate::permutation_bitmap::PositionOrbitDomain::new(&g.start, generators)
+                        crate::permutation_bitmap::PositionOrbitDomain::for_native(
+                            &g.start, generators,
+                        )
                     } else {
                         crate::permutation_bitmap::PositionOrbitDomain::full(&g.start)
                     }
@@ -4528,6 +4561,9 @@ impl SegmentedDistributedBfs {
                     .transpose()?;
                 Some(BitmapState {
                     dense,
+                    cyclic_phases: bitmap_domain
+                        .as_ref()
+                        .is_some_and(|domain| domain.has_cyclic_phases()),
                     domain: BitmapDeviceDomain {
                         symbols: symbols.ptr.cast(),
                         counts: counts.ptr.cast(),
@@ -5845,6 +5881,13 @@ impl SegmentedDistributedBfs {
             .and_then(|bitmap| BinaryMatrixRank::device_codec_name(bitmap.domain.distinct))
         {
             out["bitmap_coordinate_codec"] = codec.into();
+        }
+        if self
+            .bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.cyclic_phases)
+        {
+            out["bitmap_coordinate_codec"] = "cyclic-phase-product-v1".into();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self

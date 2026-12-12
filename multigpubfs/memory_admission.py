@@ -44,6 +44,9 @@ BITMAP_OWNER_LAYOUT_ENV = (
 BITMAP_MULTISET_INTERVAL_ABI = "bitmap_dense_multiset_rank_interval_v1"
 BITMAP_RELATIVE_ADJACENT_ABI = "bitmap_dense_relative_adjacent_rank_v1"
 BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
+BITMAP_CYCLIC_PHASE_ABI = "bitmap_dense_cyclic_phase_v1"
+DENSE_CYCLIC_PHASE_ENV = "MGBFS_DENSE_CYCLIC_PHASE"
+DENSE_CYCLIC_PHASE_ARM = "ranked_dense_cyclic_phase"
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_GENERATION_ABI = "bitmap_dense_weighted_generation_v1"
@@ -92,10 +95,6 @@ COLD_HISTORY_TMPFS_CGROUP_ABI = "segmented_exact_cold_history_tmpfs_cgroup_v1"
 COLD_HISTORY_TMPFS_GROUPS_ABI = "segmented_exact_cold_history_tmpfs_groups_v1"
 COLD_HISTORY_TMPFS_ARCHIVE_ABI = "segmented_exact_cold_history_tmpfs_archive_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
-HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
-HASH_DEDUP_REDUCED = "hash_dedup_alternate_reduced"
-HASH_DEDUP_EXCHANGES = {f"{HASH_DEDUP_ALTERNATE}_{exchange}": exchange for exchange in ("compact", "exact")}
-HASH_DEDUP_ARMS = frozenset((HASH_DEDUP_ALTERNATE, HASH_DEDUP_REDUCED, *HASH_DEDUP_EXCHANGES))
 WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
 WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
 REDUCED_WIDE_FILTER_ARM = "hash_reduced_wide_sender_filter"
@@ -380,6 +379,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             diagnostics.update(status="EXCLUDED", reason=reason, **details)
         return None, None
 
+    if env.get(DENSE_CYCLIC_PHASE_ENV) == "1":
+        return reject("EXPLICIT_CYCLIC_PHASE_COORDINATES")
     if options or explicit_frontier_environment(env):
         return reject("EXPLICIT_CONFIGURATION")
     if (capabilities.get("permutation_bitmap_v1") is not True
@@ -541,6 +542,82 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
         ) else None,
     )
     return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options, workers), (domain, certified)
+
+
+def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inventory, *,
+                           compact_allowed=False, save_all_states=False, diagnostics=None):
+    """Compile a closed phase/multiset product independently of ambient Dense.
+
+    The certificate preserves each component under every original action. It
+    does not assert that coupled generators reach the entire product. Native
+    admission still accounts for transport, scratch and the actual row codec.
+    """
+    def reject(reason, **details):
+        if diagnostics is not None:
+            diagnostics.update(status="EXCLUDED", reason=reason, **details)
+        return None
+
+    if (options or explicit_frontier_environment(env)
+            or env.get(DENSE_CYCLIC_PHASE_ENV) not in (None, "auto", "1")
+            or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return reject("EXPLICIT_CONFIGURATION")
+    if (graph.action["kind"] != "permutation" or not 2 <= graph.state_elements <= 64
+            or graph.state_elements * graph.generator_count > 262_144):
+        return reject("CYCLIC_PHASE_ACTION_UNSUPPORTED")
+    if not all(capabilities.get(feature) is True for feature in (
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", BITMAP_CYCLIC_PHASE_ABI,
+    )):
+        return reject("CYCLIC_PHASE_NATIVE_ABI_UNAVAILABLE")
+
+    from .permutation_coordinates import PermutationCoordinates
+
+    coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True)
+    if not coordinates.has_cyclic_phases or not 1 < coordinates.domain < 1 << 64:
+        return reject("NO_SMALLER_CYCLIC_PHASE_DOMAIN")
+    ranks = load_inventory()
+    world = len(ranks)
+    if not 1 <= world <= min(128, coordinates.domain):
+        return reject("CYCLIC_PHASE_RANK_COUNT_UNSUPPORTED")
+    local = world == 1
+    if not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True):
+        return reject("CYCLIC_PHASE_COMPACT_TRANSPORT_UNAVAILABLE")
+    archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
+    if save_all_states and capabilities.get(archive_abi) is not True:
+        return reject("CYCLIC_PHASE_STATE_ARCHIVE_UNAVAILABLE")
+    direct = (
+        capabilities.get("bitmap_dense_product_rank_v1") is True
+        and capabilities.get("bitmap_dense_mixed_rank_v1") is True
+        and (not mixed_rank_requires_wide_abi(graph) or capabilities.get(BITMAP_MIXED_WIDE_ABI) is True)
+        and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+        and coordinates.rank_transition_words() is not None
+    )
+    if local and (not direct or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+        return reject("CYCLIC_PHASE_LOCAL_DIRECT_UNAVAILABLE")
+    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not direct:
+        return reject("EXPLICIT_CYCLIC_PHASE_DIRECT_UNAVAILABLE")
+    budgets = _dense_rank_budgets(ranks)
+    planes = [3 * size for size in bitmap_bytes_by_rank(coordinates.domain, world)]
+    if max(planes) > min(budgets):
+        return reject("CYCLIC_PHASE_PLANES_EXCEED_RANK_VRAM", rank_domain=coordinates.domain,
+                      plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
+    options = {
+        "bitmap_frontier": "dense", "bitmap_pack4": False,
+        "bitmap_owner_layout": "cyclic", "bitmap_owner_page": 0, "shards": 1,
+    }
+    if not local:
+        options["transport"] = "compact"
+    workers = WorkerPlan(
+        cyclic_phase="1", direct_rank="1" if direct else "0", adjacent_rank="0", xor_pull="0",
+        local_direct_rank="1" if local else None,
+    )
+    memory = TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_CYCLIC_PHASE_PRODUCT", options, workers)
+    if diagnostics is not None:
+        diagnostics.update(status="CANDIDATE", reason=memory.reason, rank_domain=coordinates.domain,
+                           plane_bytes_by_rank=planes, direct_rank=direct, native_admission_required=True,
+                           reachability="CLOSED_PRODUCT_NOT_FULL_ORBIT_CERTIFICATE")
+    return TraversalArm(memory, preset, coordinates.domain)
 
 
 def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
@@ -1377,6 +1454,7 @@ class WorkerPlan:
     dense_weighted_rotation: Literal["1"] | None = None
     dense_weighted_rotation_multiset: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
+    cyclic_phase: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1406,6 +1484,7 @@ class WorkerPlan:
             (WEIGHTED_ROTATION_ENV, self.dense_weighted_rotation),
             (WEIGHTED_ROTATION_MULTISET_ENV, self.dense_weighted_rotation_multiset),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
+            ("MGBFS_DENSE_CYCLIC_PHASE", self.cyclic_phase),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -1643,6 +1722,118 @@ class TraversalArm:
     rank_domain: int | None = None
 
 
+@dataclass(frozen=True)
+class HashTraversalRecipe:
+    """Compatible exact HASH operators, shared by lowering and receipt checks.
+
+    Each operand supplied to ``lower`` has already passed its native capability,
+    explicit-setting and output-contract guard. Composition changes neither the
+    graph equality contract nor the original generator IDs in the request.
+    """
+
+    dedup: Literal["reference", "alternate"] = "reference"
+    generators: Literal["original", "reduced"] = "original"
+    transport: Literal["compact", "exact"] | None = None
+
+    def __post_init__(self):
+        if (self.dedup not in ("reference", "alternate")
+                or self.generators not in ("original", "reduced")
+                or self.transport not in (None, "compact", "exact")):
+            raise ValueError("INVALID_HASH_TRAVERSAL_RECIPE")
+
+    @property
+    def baseline(self):
+        return self.dedup == "reference" and self.generators == "original" and self.transport is None
+
+    @property
+    def candidate(self):
+        if self.baseline:
+            raise ValueError("HASH_REFERENCE_CANDIDATE_ID_REQUIRED")
+        if self.dedup == "alternate":
+            name = "hash_dedup_alternate"
+            if self.generators == "reduced":
+                name += "_reduced"
+        else:
+            name = "hash_generator_reduced" if self.generators == "reduced" else "segmented_exchange"
+        return name if self.transport is None else f"{name}_{self.transport}"
+
+    def lower(self, reference, *, alternate=None, reduced=None, exchange=None):
+        memory = alternate if self.dedup == "alternate" else reference
+        if memory is None or memory.backend != "segmented24":
+            return None
+        if self.generators == "reduced":
+            if (reduced is None or reduced.backend != memory.backend
+                    or reduced.workers.reduce_generators != "1"):
+                return None
+            memory = replace(memory, workers=replace(memory.workers, reduce_generators="1"))
+        if self.transport is not None:
+            if (exchange is None or exchange.backend != memory.backend or exchange.strategy != memory.strategy
+                    or exchange.workers != memory.workers
+                    or exchange.launch_options != dict(memory.launch_options, transport=self.transport)):
+                return None
+            memory = exchange
+        return memory
+
+
+# The grammar is finite, not an unrestricted cross-product of worker switches.
+# A concrete request admits at most two owner choices, two generator choices and
+# its default plus one eligible alternate transport. Legacy identities remain
+# stable; the only new combinations are reduced + alternate owner + exchange.
+HASH_TRAVERSAL_RECIPES = {
+    recipe.candidate: recipe
+    for dedup in ("reference", "alternate")
+    for generators in ("original", "reduced")
+    for transport in (None, "compact", "exact")
+    for recipe in (HashTraversalRecipe(dedup, generators, transport),)
+    if not recipe.baseline
+}
+HASH_DEDUP_ALTERNATE = HashTraversalRecipe(dedup="alternate").candidate
+HASH_DEDUP_REDUCED = HashTraversalRecipe(dedup="alternate", generators="reduced").candidate
+HASH_DEDUP_EXCHANGES = {
+    name: recipe.transport for name, recipe in HASH_TRAVERSAL_RECIPES.items()
+    if recipe.dedup == "alternate" and recipe.generators == "original" and recipe.transport is not None
+}
+HASH_DEDUP_ARMS = frozenset(
+    name for name, recipe in HASH_TRAVERSAL_RECIPES.items() if recipe.dedup == "alternate"
+)
+HASH_REDUCED_GENERATOR_ARMS = frozenset(
+    name for name, recipe in HASH_TRAVERSAL_RECIPES.items() if recipe.generators == "reduced"
+)
+HASH_RECIPE_EXCHANGES = {
+    name: recipe.transport for name, recipe in HASH_TRAVERSAL_RECIPES.items() if recipe.transport is not None
+}
+
+
+def _compose_hash_recipes(reference, alternate, reduced, preset, capabilities, env, *,
+                          reduced_preset, world, compact_allowed):
+    """Close the admitted HASH operands under exact three-axis composition."""
+    arms = {}
+    for dedup in ("reference", "alternate"):
+        for generators in ("original", "reduced"):
+            recipe = HashTraversalRecipe(dedup, generators)
+            if recipe.baseline:
+                # The ordinary exchange may be replaced by an identical
+                # generation control elsewhere in the portfolio.
+                continue
+            if dedup == "alternate" and generators == "reduced" and explicit_frontier_environment(env):
+                continue
+            memory = recipe.lower(reference, alternate=alternate, reduced=reduced)
+            if memory is None:
+                continue
+            launch_preset = reduced_preset if dedup == "reference" else preset
+            arms[recipe.candidate] = TraversalArm(memory, launch_preset)
+            exchange = _alternate_segmented_exchange(
+                memory, launch_preset, capabilities, env, world=world, compact_allowed=compact_allowed,
+            )
+            if exchange is not None:
+                exchanged = exchange[1].memory
+                joint = replace(recipe, transport=exchanged.launch_options["transport"])
+                lowered = joint.lower(reference, alternate=alternate, reduced=reduced, exchange=exchanged)
+                if lowered is not None:
+                    arms[joint.candidate] = TraversalArm(lowered, launch_preset)
+    return arms
+
+
 def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact_allowed, save_all_states):
     """Compile certified full-cycle coordinates into a native whole-orbit plan."""
     degree = graph.state_elements
@@ -1802,7 +1993,8 @@ def _cold_history_arm(graph, preset, budget, capabilities):
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
-                           tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None, excluded=None):
+                           tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None,
+                           cyclic_phase_arm=None, excluded=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -1819,6 +2011,8 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             )
         if rotation_arm is not None:
             arms[DENSE_WEIGHTED_ROTATION_ARM] = rotation_arm
+        if cyclic_phase_arm is not None:
+            arms[DENSE_CYCLIC_PHASE_ARM] = cyclic_phase_arm
         loop_free = _loop_free_hash_arm(
             graph, balanced, capabilities, env, world=world, save_all_states=save_all_states,
         )
@@ -1845,30 +2039,10 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             key, arm = exchange
             arms[key] = arm
         alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
-        if alternate is not None:
-            arms[HASH_DEDUP_ALTERNATE] = TraversalArm(alternate, preset)
-            alternate_exchange = _alternate_segmented_exchange(
-                alternate, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
-            )
-            if alternate_exchange is not None:
-                _, arm = alternate_exchange
-                transport = arm.memory.launch_options["transport"]
-                arms[f"{HASH_DEDUP_ALTERNATE}_{transport}"] = arm
-        if reduced is not None:
-            arms["hash_generator_reduced"] = TraversalArm(reduced, hash_preset)
-            if alternate is not None and not explicit_frontier_environment(env):
-                # The effective actions are compiled before native routing
-                # and owner deduplication. Their multiplicity can change
-                # which exact owner is faster at the same exchange setting.
-                workers = replace(alternate.workers, reduce_generators=reduced.workers.reduce_generators)
-                arms[HASH_DEDUP_REDUCED] = TraversalArm(replace(alternate, workers=workers), preset)
-            reduced_exchange = _alternate_segmented_exchange(
-                reduced, hash_preset, capabilities, env, world=world, compact_allowed=compact_allowed,
-            )
-            if reduced_exchange is not None:
-                _, arm = reduced_exchange
-                transport = arm.memory.launch_options["transport"]
-                arms[f"hash_generator_reduced_{transport}"] = arm
+        arms.update(_compose_hash_recipes(
+            hash_reference, alternate, reduced, preset, capabilities, env,
+            reduced_preset=hash_preset, world=world, compact_allowed=compact_allowed,
+        ))
         for key, memory in generation.items():
             arms[key] = TraversalArm(memory, preset)
 
