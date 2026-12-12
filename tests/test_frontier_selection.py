@@ -1750,6 +1750,11 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
         lowered = launch.run_graph(graph, None, **settings)
         assert lowered[MIXED_INTERVAL_ENV] == "1"
         assert lowered["MGBFS_SEGMENT_BITMAP_OWNER_PAGE"] == "0"
+        grouped = dict(settings, _native_env={**settings["_native_env"], "MGBFS_BITMAP_DENSE_PREFIX": "grouped"})
+        with pytest.raises(RuntimeError, match="DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING"):
+            launch.run_graph(graph, None, **grouped)
+        capabilities["bitmap_dense_grouped_colors_v1"] = True
+        assert launch.run_graph(graph, None, **grouped)["MGBFS_BITMAP_DENSE_PREFIX"] == "grouped"
         with pytest.raises(ValueError, match="BITMAP_MIXED_INTERVAL_LAYOUT_CONFLICT"):
             launch.run_graph(graph, None, **dict(settings, bitmap_owner_layout="cyclic"))
         capabilities[BITMAP_MIXED_INTERVAL_ABI] = False
@@ -1764,18 +1769,22 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
     assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
 
 
-@pytest.mark.parametrize(("free", "interval_abi", "archive", "expected_layouts"), [
-    ((400,) * 5, True, False, ("cyclic", "interval")),
-    ((360, 400, 400, 400, 400), True, False, ("interval",)),
-    ((400, 400, 400, 400, 360), True, False, ("cyclic",)),
-    ((360, 400, 400, 400, 400), False, False, ()),
-    ((400,) * 5, True, True, ()),
+@pytest.mark.parametrize(("free", "interval_abi", "grouped_abi", "archive", "expected_layouts"), [
+    ((400,) * 5, True, True, False, ("cyclic", "interval")),
+    ((360, 400, 400, 400, 400), True, False, False, ("interval",)),
+    ((400, 400, 400, 400, 360), True, False, False, ("cyclic",)),
+    ((360, 400, 400, 400, 400), False, False, False, ()),
+    ((400,) * 5, True, True, True, ()),
+    ((358,) * 5, True, True, False, ("cyclic", "interval")),
+    ((355, 358, 358, 358, 358), True, True, False, ("interval",)),
+    ((358,) * 5, True, False, False, ()),
 ])
-def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(free, interval_abi, archive,
+def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(free, interval_abi, grouped_abi, archive,
                                                                             expected_layouts):
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, DENSE_COLOR_ABI,
         DENSE_COLOR_ARM, DENSE_COLOR_CONTROLS, DENSE_INTERVAL_COLOR_ARM, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+        DENSE_GROUPED_COLOR_ABI,
     )
 
     identity = list(range(24))
@@ -1792,6 +1801,7 @@ def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(fre
         BITMAP_MIXED_INTERVAL_ABI, DENSE_COLOR_ABI,
     ), True)
     capabilities[BITMAP_MIXED_INTERVAL_COLOR_ABI] = interval_abi
+    capabilities[DENSE_GROUPED_COLOR_ABI] = grouped_abi
     inventory = [{"free_bytes": budget} for budget in free]
     diagnostics = {}
     candidate, geometry = automatic_dense(
@@ -1806,8 +1816,9 @@ def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(fre
     # Rank 6560 maps to cyclic owner 0 or interval owner 4. Native swaps the
     # root's owner with physical rank 0. The extra row then costs 8 bytes on
     # physical rank 0 (cyclic) or rank 4 (interval).
-    expected_floor = [360] * 5
-    expected_floor[0 if "cyclic" in expected_layouts else 4] = 368
+    grouped = max(free) == 358
+    expected_floor = [350 if grouped else 360] * 5
+    expected_floor[0 if "cyclic" in expected_layouts else 4] += 8
     assert diagnostics["minimum_storage_bytes_by_rank"] == expected_floor
     assert diagnostics["native_admission_required"] is True
     baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {})
@@ -1827,6 +1838,7 @@ def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(fre
         options, env = configs[key].memory.compile_launch({})
         assert options["shards"] == 1 and options["transport"] == "compact"
         assert env[DENSE_COLOR_BITS_ENV] == "2"
+        assert env["MGBFS_BITMAP_DENSE_PREFIX"] == ("grouped" if grouped else "flat")
         assert (env.get(MIXED_INTERVAL_ENV) == "1") == (key == DENSE_INTERVAL_COLOR_ARM)
         assert (options.get("bitmap_owner_layout") == "cyclic") == (key == DENSE_COLOR_ARM)
 

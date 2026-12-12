@@ -12,7 +12,7 @@ from .memory_admission import (
  BITMAP_WEIGHTED_GENERATION_ABI,
  BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI,
  COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
- DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
+ DENSE_COLOR_BITS_ENV, DENSE_GROUPED_COLOR_ABI, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
  WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
  BitmapOwnerLayout, TraversalOutput,
  WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_ENV,
@@ -807,6 +807,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if (mixed_interval and native_env.get(DENSE_COLOR_BITS_ENV)=='2'
       and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is not True):
    raise RuntimeError('BITMAP_MIXED_INTERVAL_COLOR_NATIVE_ABI_MISSING')
+  if (native_env.get(DENSE_COLOR_BITS_ENV)=='2' and native_env.get('MGBFS_BITMAP_DENSE_PREFIX')=='grouped'
+      and capabilities.get(DENSE_GROUPED_COLOR_ABI) is not True):
+   raise RuntimeError('DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING')
   if _owner_layout_plan is not None and capabilities.get('bitmap_dense_rank_interval_v1') is not True:
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ORDER_NATIVE_ABI_MISSING')
   if (_owner_layout_plan is not None and native_env.get('MGBFS_DENSE_ADJACENT_RANK')=='1'

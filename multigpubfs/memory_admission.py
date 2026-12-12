@@ -70,6 +70,7 @@ BITMAP_BINARY_MATRIX_ABI = "bitmap_dense_binary_matrix_v1"
 BITMAP_BINARY_MATRIX_WIDE_ABI = "bitmap_dense_binary_matrix_wide_v1"
 DENSE_COLOR_BITS_ENV = "MGBFS_DENSE_COLOR_BITS"
 DENSE_COLOR_ABI = "bitmap_dense_ranked_colors_v1"
+DENSE_GROUPED_COLOR_ABI = "bitmap_dense_grouped_colors_v1"
 DENSE_LOCAL_COLOR_ABI = "bitmap_dense_local_ranked_colors_v1"
 LOCAL_DIRECT_RANK_ABI = "bitmap_dense_local_direct_rank_v1"
 LOCAL_DIRECT_ARCHIVE_ABI = "bitmap_dense_local_direct_archive_v1"
@@ -325,6 +326,11 @@ def mixed_interval_generation_version(ranks):
     return expected
 
 
+def dense_grouped_prefix_bytes(tile_count):
+    # A u16 offset per tile and a u64 prefix per group of 128 tiles.
+    return 2 * tile_count + 8 * ((tile_count + 127) // 128 + 1)
+
+
 def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
     if capabilities.get("bitmap_dense_grouped_prefix_v1") is not True:
         return False
@@ -337,7 +343,7 @@ def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
         return False  # Native auto already requires grouping above this bound.
     planes = 3 * 8 * max(1, (largest + 63) // 64)
     flat = 8 * (tiles + 1)
-    grouped = 2 * tiles + 8 * ((tiles + 127) // 128 + 1)
+    grouped = dense_grouped_prefix_bytes(tiles)
     budget = min(budgets)
     # Native auto already tries grouped when flat cannot fit. Reserve a
     # separate pilot for a plausible flat control and a meaningful difference.
@@ -416,14 +422,15 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
                 if color is not None:
                     whole, extra = divmod(domain, world)
                     owner_rows = [whole + (rank < extra) for rank in range(world)]
-                    storage = _dense_color_storage_floor(owner_rows, budgets)
+                    storage = _dense_color_storage_floor(owner_rows, budgets, capabilities)
                     if storage is not None:
-                        arena, floor = storage
+                        arena, floor, prefix = storage
                         if diagnostics is not None:
                             diagnostics.update(status="CANDIDATE", reason="DENSE_COLOR_ONLY_CAPACITY", rank_domain=domain,
                                                color_arena_bytes_by_rank=arena, minimum_storage_bytes_by_rank=floor,
-                                               native_admission_required=True)
-                        return replace(color.memory, reason="DENSE_COLOR_ONLY_CAPACITY"), (domain, False)
+                                               color_prefix=prefix, native_admission_required=True)
+                        workers = replace(color.memory.workers, dense_prefix=prefix)
+                        return replace(color.memory, workers=workers, reason="DENSE_COLOR_ONLY_CAPACITY"), (domain, False)
             return reject("DENSE_PLANES_EXCEED_RANK_VRAM", rank_domain=domain,
                           plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
         if diagnostics is not None:
@@ -490,7 +497,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
                 if diagnostics is not None:
                     diagnostics.update(status="CANDIDATE", reason=base.reason, rank_domain=arm.domain,
                                        ambient_domain=ambient_domain, color_arena_bytes_by_rank=arena_bytes,
-                                       minimum_storage_bytes_by_rank=storage_floor, native_admission_required=True)
+                                       minimum_storage_bytes_by_rank=storage_floor,
+                                       color_prefix=arm.memory.workers.dense_prefix, native_admission_required=True)
                 return arm.memory, (arm.domain, False)
         if not certified_only and not save_all_states and remote_direct:
             weighted = _weighted_dense_candidate(graph, domain, budgets, capabilities, env)
@@ -1024,14 +1032,21 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
     }
 
 
-def _dense_color_storage_floor(owner_rows, budgets):
-    """Include the rounded two-bit arena and mandatory flat prefix on each owner."""
+def _dense_color_storage_floor(owner_rows, budgets, capabilities):
+    """Pin a supported prefix by the compulsory arena and index bytes per owner."""
     arena = [8 * max(1, (rows + 31) // 32) for rows in owner_rows]
-    floor = [size + 8 * ((rows + 511) // 512 + 1) for size, rows in zip(arena, owner_rows)]
-    return (arena, floor) if all(budget >= size for budget, size in zip(budgets, floor)) else None
+    tiles = [(rows + 511) // 512 for rows in owner_rows]
+    flat = [size + 8 * (count + 1) for size, count in zip(arena, tiles)]
+    if all(budget >= size for budget, size in zip(budgets, flat)):
+        return arena, flat, "flat"
+    if capabilities.get(DENSE_GROUPED_COLOR_ABI) is True:
+        grouped = [size + dense_grouped_prefix_bytes(count) for size, count in zip(arena, tiles)]
+        if all(budget >= size for budget, size in zip(budgets, grouped)):
+            return arena, grouped, "grouped"
+    return None
 
 
-def _dense_color_capacity_floor(graph, colors, domain, budgets):
+def _dense_color_capacity_floor(graph, colors, domain, budgets, capabilities):
     """Require a physical-owner fit and certify that the three-plane control cannot fit."""
     from .owner_layout_evidence import _balanced_interval_owner
     from .permutation_coordinates import PermutationCoordinates
@@ -1049,8 +1064,12 @@ def _dense_color_capacity_floor(graph, colors, domain, budgets):
     ordinary = [24 * max(1, (rows + 63) // 64) for rows in owner_rows]
     if all(budget >= size for budget, size in zip(budgets, ordinary)):
         return None
-    storage = _dense_color_storage_floor(owner_rows, budgets)
-    return (colors, *storage) if storage is not None else None
+    storage = _dense_color_storage_floor(owner_rows, budgets, capabilities)
+    if storage is None:
+        return None
+    arena, floor, prefix = storage
+    workers = replace(colors.memory.workers, dense_prefix=prefix)
+    return replace(colors, memory=replace(colors.memory, workers=workers)), arena, floor
 
 
 def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets, *, rank_nodes):
@@ -1065,14 +1084,14 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets, 
     product = RankedDenseArm(*direct) if direct is not None else None
     cyclic = _dense_color_arms(graph, candidate, domain, product, capabilities, env, world).get(DENSE_COLOR_ARM)
     if cyclic is not None:
-        capacity = _dense_color_capacity_floor(graph, cyclic, domain, budgets)
+        capacity = _dense_color_capacity_floor(graph, cyclic, domain, budgets, capabilities)
         if capacity is not None:
             return capacity
     interval = _dense_mixed_interval_arms(
         graph, product, capabilities, env, world, False, rank_nodes,
     ).get(DENSE_INTERVAL_COLOR_ARM)
     if interval is not None:
-        return _dense_color_capacity_floor(graph, interval, domain, budgets)
+        return _dense_color_capacity_floor(graph, interval, domain, budgets, capabilities)
     return None
 
 
@@ -1205,8 +1224,10 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             interval = _dense_mixed_interval_arms(
                 graph, arm, capabilities, env, world, False, rank_nodes,
             ).get(DENSE_INTERVAL_COLOR_ARM)
-            if interval is not None and _dense_color_capacity_floor(graph, interval, domain, dense_budgets):
-                arms[DENSE_INTERVAL_COLOR_ARM] = interval
+            if interval is not None:
+                capacity = _dense_color_capacity_floor(graph, interval, domain, dense_budgets, capabilities)
+                if capacity is not None:
+                    arms[DENSE_INTERVAL_COLOR_ARM] = capacity[0]
         return arms
     if candidate.workers.local_direct_rank == "1":
         local = RankedDenseArm(candidate, domain)

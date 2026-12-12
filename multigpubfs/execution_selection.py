@@ -42,6 +42,7 @@ from .memory_admission import (
     MAX_DENSE_PULL_WORKSPACE_BYTES,
     WIDE_SENDER_FILTER_CONTROLS,
     compact_carousel_control,
+    dense_grouped_prefix_bytes,
     mixed_interval_generation_version,
 )
 from .preset_policy import maxmemory_slowdown_limit
@@ -1424,9 +1425,13 @@ def _dense_color_layout(report, domain, candidate):
     for rank, layout in zip(report["segment_memory_by_rank"], shape):
         rows = layout["rows"]
         expected = 8 * (max(1, (rows + 31) // 32) if bits == 2 else 3 * max(1, (rows + 63) // 64))
+        index = rank["frontier_tile_index"]
+        prefix = layout["prefix_layout"]
+        tiles = (rows + 511) // 512
         scratch = rank.get("frontier_workspace_bytes")
-        if (layout["layout"] != expected_layout or layout["prefix_layout"] != "flat"
-                or rank["frontier_tile_index"].get("capacity_tiles") != 0
+        if (layout["layout"] != expected_layout or prefix not in ("flat", "grouped")
+                or prefix == "grouped" and (bits != 2 or index.get("prefix_bytes") != dense_grouped_prefix_bytes(tiles))
+                or index.get("capacity_tiles") != 0
                 or "generation_parent_format" in rank
                 or not local and rank["packet_transport"].get("destination_rank_logical_owner") != layout["owner"]
                 or rank.get("bitmap_storage_bits_per_state") != bits

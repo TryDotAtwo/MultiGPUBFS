@@ -3233,6 +3233,7 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     ("control-capacity-refused", False), ("control-unverified", False),
     ("control-capacity-refused", True), ("control-capacity-refused-slow", True),
     ("control-capacity-refused-half", True), ("control-capacity-refused-half-slow", True),
+    ("control-capacity-refused-grouped", True), ("wrong-grouped-prefix", True),
 ])
 def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, interval):
     compact = "ranked_dense_product_interval_colors" if interval else "ranked_dense_colors"
@@ -3243,6 +3244,7 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
     refused_control = issue in (
         "control-capacity-refused", "control-capacity-refused-slow",
         "control-capacity-refused-half", "control-capacity-refused-half-slow",
+        "control-capacity-refused-grouped",
     )
     compact_seconds, compact_peak, slowdown_limit = {
         "control-capacity-refused-slow": (4.1, 768, 4),
@@ -3303,12 +3305,19 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
                 storage += 8
             if compact_arm and issue == "wrong-decoder-owner":
                 packet["destination_rank_logical_owner"] ^= 1
+            index = {"prefix_layout": "flat", "capacity_tiles": 0}
+            if compact_arm and issue in ("control-capacity-refused-grouped", "wrong-grouped-prefix"):
+                tiles = (rows(owner) + 511) // 512
+                index = {"prefix_layout": "grouped", "capacity_tiles": 0,
+                         "prefix_bytes": 2 * tiles + 8 * ((tiles + 127) // 128 + 1)}
+                if issue == "wrong-grouped-prefix":
+                    index["prefix_bytes"] += 8
             ranks.append(dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                               bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=owner,
                               bitmap_owner_layout="mixed-rank-interval" if interval else "cyclic",
                               bitmap_owner_rows=rows(owner), admitted_batch=batch,
                               product_route_generators=2 if interval else None,
-                              frontier_tile_index={"prefix_layout": "flat", "capacity_tiles": 0},
+                              frontier_tile_index=index,
                               frontier_workspace_bytes=4096, bitmap_storage_bits_per_state=color_bits,
                               bitmap_storage_bytes=storage, packet_transport=packet))
         return dict(report, world=2, rank_plans=[layout] * 2, segment_memory_by_rank=ranks)
