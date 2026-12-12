@@ -243,6 +243,12 @@ def test_prime_phase_span_preserves_all_original_labeled_edges_and_exact_layers(
     assert span.domain == prime ** 2 and span.pivot_columns == (0, 1)
     assert span.basis == ((1, 0, prime - 1), (0, 1, 1))
     assert span.move_deltas == ((1, 1), (0, 1), (1, 1), (0, 0))
+    from multigpubfs.affine_coordinates import compile_cyclic_phase_coordinates
+
+    common = compile_cyclic_phase_coordinates(graph)
+    assert common.full_orbit and common.domain == span.domain
+    assert common.pivot_columns == span.pivot_columns and common.basis == span.basis
+    assert common.move_deltas == span.move_deltas
     assert span.encode(graph.start) == 0
     for rank in range(span.domain):
         state = span.decode(rank)

@@ -1,0 +1,453 @@
+"""Exact bounded affine-coordinate certificates; no runtime/selector lowering.
+
+The common compiler consumes a *certified* representation T_g(x)=L_g*x+t_g.
+Its domain p**r is the invariant affine hull, not generally the reachable orbit.
+The adapters below certify their representation against the original action.
+"""
+
+from collections import deque
+from dataclasses import dataclass, field
+from math import isqrt
+from time import monotonic
+from typing import Callable
+
+
+class AffineBudgetExceeded(ValueError):
+    """Compilation stopped without publishing an incomplete coordinate span."""
+
+
+class _Budget:
+    def __init__(self, maximum_work, deadline, check):
+        if type(maximum_work) is not int or maximum_work < 1:
+            raise ValueError("AFFINE_COMPILE_BUDGET")
+        self.remaining, self.deadline, self.check = maximum_work, deadline, check
+
+    def charge(self, work=1):
+        if self.check is not None:
+            self.check()
+        if self.deadline is not None and monotonic() >= self.deadline:
+            raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+        if work > self.remaining:
+            raise AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")
+        self.remaining -= work
+
+
+def _prime(prime, budget):
+    if type(prime) is not int or not 2 <= prime < 1 << 31:
+        raise ValueError("AFFINE_PRIME_REQUIRED")
+    for divisor in range(2, isqrt(prime) + 1):
+        budget.charge()
+        if prime % divisor == 0:
+            raise ValueError("AFFINE_PRIME_REQUIRED")
+    return prime
+
+
+def _vector(values, width, prime):
+    if (not isinstance(values, (tuple, list)) or len(values) != width
+            or any(type(value) is not int or not 0 <= value < prime for value in values)):
+        raise ValueError("AFFINE_CANONICAL_VECTOR")
+    return tuple(values)
+
+
+def _matvec(matrix, vector, prime, budget):
+    result = []
+    for row in matrix:
+        budget.charge(len(vector))
+        result.append(sum(a * b for a, b in zip(row, vector)) % prime)
+    return tuple(result)
+
+
+def _identity(width):
+    return tuple(tuple(int(row == column) for column in range(width)) for row in range(width))
+
+
+@dataclass(frozen=True)
+class AffineCoordinates:
+    """Injective reachable-state coordinates inside an exact invariant hull.
+
+    ``basis`` contains ascending-pivot RREF vectors (columns of B, transposed),
+    matching the existing prime-phase ABI. P extracts their pivot coordinates.
+    Coefficient tuples remain exact when the hull exceeds a scalar u64 rank.
+    A physical adapter may leave unused hull slots with no physical decoding.
+    """
+
+    prime: int
+    origin: tuple
+    labels: tuple
+    linear_maps: tuple
+    translations: tuple
+    pivot_columns: tuple
+    basis: tuple
+    move_linear: tuple
+    move_deltas: tuple
+    domain: int
+    full_orbit: bool
+    adapter_kind: str
+    local_phase_tables: tuple = ()
+    local_verification: str | None = None
+    _encode_state: Callable = field(default=tuple, repr=False, compare=False)
+    _decode_state: Callable = field(default=tuple, repr=False, compare=False)
+
+    @classmethod
+    def compile(cls, prime, linear_maps, translations, origin, *, labels=None,
+                encode=tuple, decode=tuple, maximum_dimension=256, maximum_work=2_000_000,
+                deadline=None, check=None, _budget=None, adapter_kind="certified-affine",
+                local_phase_tables=(), local_verification=None):
+        """Compile a supplied certified model or raise without returning a span.
+
+        ``encode``/``decode`` must certify an injective physical representation
+        on reachable states. This entry point checks algebra, not that premise;
+        graph adapters establish it. All original labels and zero-delta moves
+        are retained. The work bound counts scalar algebra/validation work.
+        """
+        budget = _budget or _Budget(maximum_work, deadline, check)
+        prime = _prime(prime, budget)
+        if (type(maximum_dimension) is not int or maximum_dimension < 1
+                or not isinstance(origin, (tuple, list)) or not 1 <= len(origin) <= maximum_dimension):
+            raise ValueError("AFFINE_DIMENSION_LIMIT")
+        width = len(origin)
+        origin = _vector(origin, width, prime)
+        if (not isinstance(linear_maps, (tuple, list)) or not linear_maps
+                or not isinstance(translations, (tuple, list)) or len(translations) != len(linear_maps)):
+            raise ValueError("AFFINE_GENERATOR_SHAPE")
+        budget.charge(len(linear_maps) * width * width)
+        matrices = []
+        for matrix in linear_maps:
+            if (not isinstance(matrix, (tuple, list)) or len(matrix) != width
+                    or any(not isinstance(row, (tuple, list)) or len(row) != width
+                           or any(type(value) is not int for value in row) for row in matrix)):
+                raise ValueError("AFFINE_GENERATOR_SHAPE")
+            matrices.append(tuple(tuple(value % prime for value in row) for row in matrix))
+        matrices = tuple(matrices)
+        translations = tuple(_vector(vector, width, prime) for vector in translations)
+        labels = tuple(range(len(matrices))) if labels is None else tuple(labels)
+        if len(labels) != len(matrices) or not callable(encode) or not callable(decode):
+            raise ValueError("AFFINE_GENERATOR_LABELS_OR_CODEC")
+        budget.charge(width)
+        if tuple(encode(decode(origin))) != origin:
+            raise ValueError("AFFINE_CODEC_ORIGIN_MISMATCH")
+
+        rows, pending = {}, deque()
+
+        def insert(vector):
+            residual = list(vector)
+            for pivot in sorted(rows):
+                coefficient = residual[pivot]
+                if coefficient:
+                    budget.charge(width)
+                    residual = [(a - coefficient * b) % prime for a, b in zip(residual, rows[pivot])]
+            pivot = next((i for i, value in enumerate(residual) if value), None)
+            if pivot is None:
+                return
+            budget.charge(width)
+            inverse = pow(residual[pivot], -1, prime)
+            snapshot = tuple(value * inverse % prime for value in residual)
+            for old_pivot, row in tuple(rows.items()):
+                coefficient = row[pivot]
+                if coefficient:
+                    budget.charge(width)
+                    rows[old_pivot] = tuple((a - coefficient * b) % prime for a, b in zip(row, snapshot))
+            rows[pivot] = snapshot
+            # Later RREF updates replace rows. They must never mutate queued v.
+            pending.append(snapshot)
+
+        displacements = []
+        for matrix, translation in zip(matrices, translations):
+            image = _matvec(matrix, origin, prime, budget)
+            displacement = tuple((a + b - o) % prime for a, b, o in zip(image, translation, origin))
+            displacements.append(displacement)
+            insert(displacement)
+        while pending:
+            vector = pending.popleft()
+            # A generator fixing origin can still enlarge the invariant span.
+            for matrix in matrices:
+                insert(_matvec(matrix, vector, prime, budget))
+
+        pivots = tuple(sorted(rows))
+        basis = tuple(rows[pivot] for pivot in pivots)
+        budget.charge(len(basis) ** 2)
+        identity = _identity(len(basis))
+        for column, pivot in enumerate(pivots):
+            if tuple(vector[pivot] for vector in basis) != identity[column]:
+                raise ValueError("AFFINE_LEFT_INVERSE_PROOF")
+        reduced_maps, reduced_deltas = [], []
+        for matrix, displacement in zip(matrices, displacements):
+            images = tuple(_matvec(matrix, vector, prime, budget) for vector in basis)
+            reduced = tuple(tuple(image[pivot] for image in images) for pivot in pivots)
+            delta = tuple(displacement[pivot] for pivot in pivots)
+            for target, coefficients in ((displacement, delta), *zip(images, zip(*reduced))):
+                budget.charge(width * len(basis))
+                recovered = tuple(sum(value * vector[column] for value, vector in zip(coefficients, basis)) % prime
+                                  for column in range(width))
+                if recovered != target:
+                    raise ValueError("AFFINE_INVARIANCE_PROOF")
+            reduced_maps.append(reduced)
+            reduced_deltas.append(delta)
+        budget.charge()
+        # Closure starts with all displacements. If every restricted linear
+        # map is identity, their translations span W and positive powers give
+        # every field coefficient. General affine hulls receive no orbit claim.
+        full_orbit = all(matrix == identity for matrix in reduced_maps)
+        return cls(prime, origin, labels, matrices, translations, pivots, basis,
+                   tuple(reduced_maps), tuple(reduced_deltas), prime ** len(basis), full_orbit,
+                   adapter_kind, tuple(local_phase_tables), local_verification, encode, decode)
+
+    @property
+    def B(self):
+        return tuple(tuple(vector[row] for vector in self.basis) for row in range(len(self.origin)))
+
+    @property
+    def P(self):
+        return tuple(tuple(int(column == pivot) for column in range(len(self.origin)))
+                     for pivot in self.pivot_columns)
+
+    @property
+    def M(self):
+        return self.move_linear
+
+    @property
+    def c(self):
+        return self.move_deltas
+
+    @property
+    def rank_bits(self):
+        return (self.domain - 1).bit_length()
+
+    def _ambient(self, digits):
+        digits = _vector(digits, len(self.basis), self.prime)
+        return tuple((origin + sum(value * vector[column] for value, vector in zip(digits, self.basis))) % self.prime
+                     for column, origin in enumerate(self.origin))
+
+    def encode_digits(self, state):
+        ambient = _vector(self._encode_state(state), len(self.origin), self.prime)
+        digits = tuple((ambient[pivot] - self.origin[pivot]) % self.prime for pivot in self.pivot_columns)
+        if self._ambient(digits) != ambient or tuple(self._decode_state(ambient)) != tuple(state):
+            raise ValueError("STATE_OUTSIDE_AFFINE_HULL")
+        return digits
+
+    def decode_digits(self, digits):
+        ambient = self._ambient(digits)
+        state = tuple(self._decode_state(ambient))
+        if tuple(self._encode_state(state)) != ambient:
+            raise ValueError("AFFINE_CODEC_ROUNDTRIP_MISMATCH")
+        return state
+
+    def rank(self, digits):
+        if self.rank_bits > 64:
+            raise ValueError("AFFINE_SCALAR_RANK_OVERFLOW")
+        digits = _vector(digits, len(self.basis), self.prime)
+        return sum(digit * self.prime ** i for i, digit in enumerate(digits))
+
+    def digits(self, rank):
+        if self.rank_bits > 64:
+            raise ValueError("AFFINE_SCALAR_RANK_OVERFLOW")
+        if type(rank) is not int or not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_AFFINE_HULL")
+        values = []
+        for _ in self.basis:
+            rank, digit = divmod(rank, self.prime)
+            values.append(digit)
+        return tuple(values)
+
+    def encode(self, state):
+        return self.rank(self.encode_digits(state))
+
+    def decode(self, rank):
+        return self.decode_digits(self.digits(rank))
+
+    def step_digits(self, digits, generator):
+        digits = _vector(digits, len(self.basis), self.prime)
+        if type(generator) is not int or not 0 <= generator < len(self.labels):
+            raise ValueError("UNKNOWN_GENERATOR")
+        return tuple((sum(a * b for a, b in zip(row, digits)) + delta) % self.prime
+                     for row, delta in zip(self.move_linear[generator], self.move_deltas[generator]))
+
+    def step(self, rank, generator):
+        return self.rank(self.step_digits(self.digits(rank), generator))
+
+
+def compile_matrix_coordinates(graph, **limits):
+    """Certify actual flattened left G*X with wrap_i64 followed by modulo.
+
+    Unsupported arithmetic returns None. A budget failure raises, never emits
+    a partial plan. No column factorization or triangular reduction is implied.
+    """
+    from .graph_definition import I64_MAX
+
+    action, start = graph.action, tuple(graph.start)
+    if action["kind"] != "matrix":
+        return None
+    prime = action["generators"][0]["modulo"]
+    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    try:
+        _prime(prime, budget)
+    except ValueError as error:
+        if isinstance(error, AffineBudgetExceeded):
+            raise
+        return None
+    if (any(move["modulo"] != prime for move in action["generators"])
+            or any(not 0 <= value < prime for value in start)):
+        return None
+    rows, columns = action["rows"], action["cols"]
+    if len(start) > limits.get("maximum_dimension", 256):
+        raise ValueError("AFFINE_DIMENSION_LIMIT")
+    budget.charge(len(start) ** 2 * len(action["generators"]))
+    matrices = []
+    for move in action["generators"]:
+        coefficients = move["matrix"]
+        # For odd p, wrap modulo 2**64 is not reduction modulo p. This
+        # absolute bound covers every canonical input, not only pilot states.
+        if prime != 2 and any(sum(abs(value) for value in coefficients[i * rows:(i + 1) * rows])
+                              * (prime - 1) > I64_MAX for i in range(rows)):
+            return None
+        matrices.append(tuple(tuple(coefficients[(target // columns) * rows + source // columns] % prime
+                                    if target % columns == source % columns else 0
+                                    for source in range(len(start))) for target in range(len(start))))
+    return AffineCoordinates.compile(prime, matrices, [(0,) * len(start)] * len(matrices), start,
+                                     labels=graph.generator_names, _budget=budget,
+                                     adapter_kind="matrix-left-gx", **limits)
+
+
+def compile_permutation_coordinates(graph, *, prime=None, **limits):
+    """Injectively encode symbols, then certify coordinate permutations.
+
+    The affine hull may contain unused codes outside the physical alphabet.
+    Those are not reachable states and decoding such a slot is rejected.
+    """
+    action, start = graph.action, tuple(graph.start)
+    if action["kind"] != "permutation":
+        return None
+    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    alphabet = tuple(sorted(set(start)))
+    if prime is None:
+        prime = max(2, len(alphabet))
+        while True:
+            try:
+                _prime(prime, budget)
+                break
+            except ValueError as error:
+                if isinstance(error, AffineBudgetExceeded):
+                    raise
+                prime += 1
+    else:
+        _prime(prime, budget)
+    if len(alphabet) > prime:
+        return None
+    width = len(start)
+    if width > limits.get("maximum_dimension", 256):
+        raise ValueError("AFFINE_DIMENSION_LIMIT")
+    budget.charge(width * width * len(action["generators"]))
+    codes = {symbol: index for index, symbol in enumerate(alphabet)}
+
+    def encode(state):
+        if len(state) != width or any(type(value) is not int or value not in codes for value in state):
+            raise ValueError("STATE_OUTSIDE_AFFINE_ALPHABET")
+        return tuple(codes[value] for value in state)
+
+    def decode(values):
+        if any(value >= len(alphabet) for value in values):
+            raise ValueError("UNUSED_AFFINE_HULL_SLOT")
+        return tuple(alphabet[value] for value in values)
+
+    matrices = [tuple(tuple(int(move[target] == source) for source in range(width))
+                      for target in range(width)) for move in action["generators"]]
+    return AffineCoordinates.compile(prime, matrices, [(0,) * width] * len(matrices), encode(start),
+                                     labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
+                                     adapter_kind="permutation-symbols", **limits)
+
+
+def compile_cyclic_phase_coordinates(graph, **limits):
+    """Certify all local rotations and every original action on every phase.
+
+    Includes affine reflections fixing the seed. Detection requires a recovered
+    cyclic order and a common prime least seed period. No sampled table is used.
+    """
+    from .permutation_coordinates import position_components
+    from .workload_geometry import _recover_cyclic_order
+
+    action, start = graph.action, tuple(graph.start)
+    if action["kind"] != "permutation":
+        return None
+    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    if len(start) > limits.get("maximum_dimension", 256):
+        raise ValueError("AFFINE_DIMENSION_LIMIT")
+    moves = action["generators"]
+    budget.charge(len(start) * len(moves))
+    components, tables, prime = [], [[] for _ in moves], None
+    for block in position_components(len(start), moves):
+        if all(start[position] == start[block[0]] for position in block):
+            continue  # Constant physical coordinates are restored by decode.
+        order = _recover_cyclic_order(block, moves, budget.charge)
+        if order is None:
+            return None
+        seed = tuple(start[position] for position in order)
+        rotations = []
+        for phase in range(len(seed)):
+            budget.charge(len(seed))
+            values = seed[phase:] + seed[:phase]
+            if values == seed and phase:
+                break
+            rotations.append(values)
+        period = len(rotations)
+        try:
+            _prime(period, budget)
+        except ValueError as error:
+            if isinstance(error, AffineBudgetExceeded):
+                raise
+            return None
+        if prime is not None and prime != period:
+            return None
+        prime = period
+        rotation_ids = {values: phase for phase, values in enumerate(rotations)}
+        if len(rotation_ids) != period:
+            return None
+        indices = {position: digit for digit, position in enumerate(order)}
+        for generator, move in enumerate(moves):
+            table = []
+            for values in rotations:
+                budget.charge(len(order))
+                child = tuple(values[indices[move[position]]] for position in order)
+                phase = rotation_ids.get(child)
+                if phase is None:
+                    return None
+                table.append(phase)
+            offset, scale = table[0], (table[1] - table[0]) % prime
+            if any(value != (scale * phase + offset) % prime for phase, value in enumerate(table)):
+                return None
+            tables[generator].append(tuple(table))
+        components.append((tuple(order), tuple(rotations)))
+    if not components:
+        return None
+    width = len(components)
+
+    def encode(state):
+        if len(state) != len(start) or any(type(value) is not int for value in state):
+            raise ValueError("STATE_OUTSIDE_AFFINE_PHASES")
+        phases, restored = [], list(start)
+        for order, rotations in components:
+            values = tuple(state[position] for position in order)
+            try:
+                phases.append(rotations.index(values))
+            except ValueError:
+                raise ValueError("STATE_OUTSIDE_AFFINE_PHASES") from None
+            for position, value in zip(order, values):
+                restored[position] = value
+        if tuple(restored) != tuple(state):
+            raise ValueError("STATE_OUTSIDE_AFFINE_PHASES")
+        return tuple(phases)
+
+    def decode(phases):
+        state = list(start)
+        for (order, rotations), phase in zip(components, phases):
+            for position, value in zip(order, rotations[phase]):
+                state[position] = value
+        return tuple(state)
+
+    matrices = [tuple(tuple((table[1] - table[0]) % prime if row == column else 0
+                            for column in range(width)) for row, table in enumerate(generator_tables))
+                for generator_tables in tables]
+    translations = [tuple(table[0] for table in generator_tables) for generator_tables in tables]
+    return AffineCoordinates.compile(prime, matrices, translations, (0,) * width,
+                                     labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
+                                     adapter_kind="cyclic-complete-local-tables", local_phase_tables=tuple(map(tuple, tables)),
+                                     local_verification="COMPLETE", **limits)
