@@ -321,7 +321,7 @@ impl Producer {
         Ok(())
     }
 
-    pub(super) fn adjacency_receipt(&self) -> serde_json::Value {
+    pub(super) fn adjacency_receipt(&self, route_prefetch: bool) -> serde_json::Value {
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -329,6 +329,7 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
+            "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "partition_strategy": if matches!(self.partition, CsrPartition::Binary(_)) { "binary" } else { "stock" },
             "partition_fallback": match self.partition { CsrPartition::Fallback(reason) => Some(reason), _ => None },
         })
@@ -876,12 +877,20 @@ impl SegmentedDistributedBfs {
         } = scratch;
         let queues = p.world as usize;
         let metadata_words = queues + PACKET_ROUTE_STATUS_WORDS;
-        let metadata = if let Some(pinned) = &transport.route_metadata {
+        let primary_metadata = if let Some(pinned) = &transport.route_metadata {
             pinned.ptr
         } else {
             pageable_metadata.resize(metadata_words, 0);
             pageable_metadata.as_mut_ptr()
         };
+        let alternate_metadata = transport
+            .route_prefetch
+            .as_ref()
+            .map(|prefetch| prefetch.alternate_metadata.ptr);
+        let metadata = [
+            primary_metadata,
+            alternate_metadata.unwrap_or(primary_metadata),
+        ];
         let overlap_local_owner =
             std::env::var("MGBFS_SEGMENT_PACKET_OVERLAP_LOCAL").as_deref() != Ok("0");
         let mut stats = PacketLayerStats::default();
@@ -890,7 +899,6 @@ impl SegmentedDistributedBfs {
             stats.received.resize(queues, 0);
         }
         let mut sequence = 0;
-        let slot = 0;
         let packets_before = transport.sent_packets;
         let auto = producer
             .packet_batch
@@ -936,7 +944,7 @@ impl SegmentedDistributedBfs {
                     .as_ref()
                     .map_or(ids, |device| device.parents.ptr.cast());
                 let error =
-                    self.select_csr_parents(slot, *range, source, parents_count, selected_ids)?;
+                    self.select_csr_parents(0, *range, source, parents_count, selected_ids)?;
                 let stream = self.route_stream.ptr;
                 if let Some(device) = adjacency.as_ref() {
                     device.prepare(extent, parents_count, error, stream)?;
@@ -951,9 +959,9 @@ impl SegmentedDistributedBfs {
                         )
                     })?;
                 }
-                self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
-                self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
-                let error = unsafe { *metadata.add(queues) };
+                self.copy_route_metadata(transport, 0, metadata[0], metadata_words)?;
+                self.wait_for_source_route(transport, 0, future, &mut stats, stop, true)?;
+                let error = unsafe { *metadata[0].add(queues) };
                 if error != 0 {
                     return Err(format!("CSR_PACKET_PARENT_SELECT_{error}").into());
                 }
@@ -981,6 +989,7 @@ impl SegmentedDistributedBfs {
                 // Do not change the source slab or advance its frontier offset
                 // until every row, including a hub split over tiles, is drained.
                 let mut edge_begin = 0u64;
+                let mut prefetched_slot = None;
                 while cursor.as_ref().is_some_and(|cursor| !cursor.is_finished())
                     || edge_begin < device_edges
                 {
@@ -989,18 +998,24 @@ impl SegmentedDistributedBfs {
                     if let Some(filter) = reset_filter.take() {
                         filter.clear(self.route_stream.ptr)?;
                     }
+                    let prefetched = prefetched_slot.take();
+                    let slot = prefetched.unwrap_or(0);
                     let (edges_count, routed_rows) = if let Some(device) = adjacency.as_ref() {
                         let rows = (device_edges - edge_begin).min(u64::from(tile_rows)) as u32;
-                        self.start_csr_route(
-                            transport,
-                            route,
-                            slot,
-                            ids,
-                            rows,
-                            tile_rows,
-                            filter,
-                            |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
-                        )?;
+                        if prefetched.is_none() {
+                            self.start_csr_route(
+                                transport,
+                                route,
+                                slot,
+                                ids,
+                                rows,
+                                tile_rows,
+                                filter,
+                                |stream| {
+                                    device.gather(parents_count, edge_begin, rows, ids, stream)
+                                },
+                            )?;
+                        }
                         edge_begin += u64::from(rows);
                         (rows as usize, rows)
                     } else {
@@ -1056,12 +1071,43 @@ impl SegmentedDistributedBfs {
                         )?;
                         (scanned, retained as u32)
                     };
-                    self.copy_route_metadata(transport, slot, metadata, metadata_words)?;
+                    if prefetched.is_none() {
+                        self.copy_route_metadata(transport, slot, metadata[slot], metadata_words)?;
+                    }
+                    if let Some(device) = adjacency
+                        .as_ref()
+                        .filter(|_| alternate_metadata.is_some() && edge_begin < device_edges)
+                    {
+                        // The fixed slab prefix already bounds the next window. Gather and
+                        // route share scratch in stream order. Only output and D2H metadata
+                        // use the alternate slot while the current output is delivered.
+                        let next_slot = 1 - slot;
+                        let rows = (device_edges - edge_begin).min(u64::from(tile_rows)) as u32;
+                        self.start_csr_route(
+                            transport,
+                            route,
+                            next_slot,
+                            ids,
+                            rows,
+                            tile_rows,
+                            filter,
+                            |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
+                        )?;
+                        self.copy_route_metadata(
+                            transport,
+                            next_slot,
+                            metadata[next_slot],
+                            metadata_words,
+                        )?;
+                        prefetched_slot = Some(next_slot);
+                        self.prefetched_chunks += 1;
+                    }
                     self.wait_for_source_route(transport, slot, future, &mut stats, stop, true)?;
                     if let Some(diagnostics) = &self.packet_pipeline_timing {
                         diagnostics.collect_route(slot);
                     }
-                    let published = unsafe { slice::from_raw_parts(metadata, metadata_words) };
+                    let published =
+                        unsafe { slice::from_raw_parts(metadata[slot], metadata_words) };
                     let (counts, errors) = published.split_at(queues);
                     if errors != [0, 0] {
                         // Even maximal destination skew fits the bounded tile.
