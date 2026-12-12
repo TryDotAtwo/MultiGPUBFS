@@ -359,7 +359,7 @@ def _native_xor_state_supported(graph, capabilities):
 
 
 def automatic_dense(graph, capabilities, env, options, load_inventory, *, compact_allowed=False,
-                    certified_only=False, save_all_states=False, diagnostics=None):
+                    certified_only=False, save_all_states=False, diagnostics=None, rank_nodes=None):
     """Screen mandatory storage for ranked Dense before native admission."""
     def reject(reason, **details):
         if diagnostics is not None:
@@ -484,7 +484,7 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     if min(budgets) < 3 * min(bitmap):
         if not certified_only and not save_all_states and (remote_direct or local_direct):
             base = TraversalMemory("permutation_bitmap", "atomic", "DENSE_COLOR_ONLY_CAPACITY", launch_options)
-            colors = _dense_color_capacity(graph, base, domain, capabilities, env, budgets)
+            colors = _dense_color_capacity(graph, base, domain, capabilities, env, budgets, rank_nodes=rank_nodes)
             if colors is not None:
                 arm, arena_bytes, storage_floor = colors
                 if diagnostics is not None:
@@ -1031,25 +1031,17 @@ def _dense_color_storage_floor(owner_rows, budgets):
     return (arena, floor) if all(budget >= size for budget, size in zip(budgets, floor)) else None
 
 
-def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
-    """Screen compulsory storage on the pinned physical owners, without CUB scratch."""
+def _dense_color_capacity_floor(graph, colors, domain, budgets):
+    """Require a physical-owner fit and certify that the three-plane control cannot fit."""
+    from .owner_layout_evidence import _balanced_interval_owner
     from .permutation_coordinates import PermutationCoordinates
 
     world = len(budgets)
-    if world == 1:
-        product = _local_rank_candidate(graph, candidate, domain, capabilities, env, save_all_states=False)
+    seed = 0 if colors.domain != domain else PermutationCoordinates.compile(graph).encode(graph.start)
+    if colors.memory.workers.dense_mixed_interval == "1":
+        root = _balanced_interval_owner(seed, colors.domain, world)
     else:
-        product = dense_product_candidate(
-            graph, candidate, domain, capabilities, env, compact_allowed=True, save_all_states=False,
-        )
-    colors = _dense_color_arms(
-        graph, candidate, domain, RankedDenseArm(*product) if product is not None else None, capabilities, env, world,
-    ).get(DENSE_COLOR_ARM)
-    if colors is None:
-        return None
-    # Compressed XOR starts at zero. The other cyclic codecs use the exact
-    # ordinal of the declared start and swap its logical owner to rank zero.
-    root = 0 if colors.domain != domain else PermutationCoordinates.compile(graph).encode(graph.start) % world
+        root = seed % world
     owners = list(range(world))
     owners[0], owners[root] = owners[root], owners[0]
     whole, extra = divmod(colors.domain, world)
@@ -1059,6 +1051,29 @@ def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets):
         return None
     storage = _dense_color_storage_floor(owner_rows, budgets)
     return (colors, *storage) if storage is not None else None
+
+
+def _dense_color_capacity(graph, candidate, domain, capabilities, env, budgets, *, rank_nodes):
+    """Screen the cyclic plan and preserve a viable low-cut interval if cyclic fails."""
+    world = len(budgets)
+    if world == 1:
+        direct = _local_rank_candidate(graph, candidate, domain, capabilities, env, save_all_states=False)
+    else:
+        direct = dense_product_candidate(
+            graph, candidate, domain, capabilities, env, compact_allowed=True, save_all_states=False,
+        )
+    product = RankedDenseArm(*direct) if direct is not None else None
+    cyclic = _dense_color_arms(graph, candidate, domain, product, capabilities, env, world).get(DENSE_COLOR_ARM)
+    if cyclic is not None:
+        capacity = _dense_color_capacity_floor(graph, cyclic, domain, budgets)
+        if capacity is not None:
+            return capacity
+    interval = _dense_mixed_interval_arms(
+        graph, product, capabilities, env, world, False, rank_nodes,
+    ).get(DENSE_INTERVAL_COLOR_ARM)
+    if interval is not None:
+        return _dense_color_capacity_floor(graph, interval, domain, budgets)
+    return None
 
 
 def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_host, rank_nodes):
@@ -1150,7 +1165,7 @@ def _dense_rank_prefilter_arms(graph, product, capabilities, env, world, *, mate
 
 
 def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
-                      world=1, same_host=False, rank_nodes=None):
+                      world=1, same_host=False, rank_nodes=None, dense_budgets=None):
     """Compile the paired materialized and direct execution arms for either launcher."""
     if candidate.reason == "CERTIFIED_BINARY_MATRIX_RANK":
         key = LOCAL_DIRECT_RANK_ARM if candidate.workers.local_direct_rank == "1" else "ranked_dense_product"
@@ -1179,9 +1194,20 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
             return {DENSE_WEIGHTED_INTERVAL_ARM: RankedDenseArm(candidate, domain)}
         return {}
     if candidate.workers.dense_color_bits == "2":
-        if not save_all_states and (compact_allowed or world == 1 and capabilities.get(DENSE_LOCAL_COLOR_ABI) is True):
-            return {DENSE_COLOR_ARM: RankedDenseArm(candidate, domain)}
-        return {}
+        if save_all_states or not (compact_allowed or world == 1 and capabilities.get(DENSE_LOCAL_COLOR_ABI) is True):
+            return {}
+        arm = RankedDenseArm(candidate, domain)
+        if candidate.workers.dense_mixed_interval == "1":
+            return {DENSE_INTERVAL_COLOR_ARM: arm}
+        arms = {DENSE_COLOR_ARM: arm}
+        if (world > 1 and dense_budgets and candidate.reason == "DENSE_COLOR_ONLY_CAPACITY"
+                and candidate.workers.direct_rank == "1"):
+            interval = _dense_mixed_interval_arms(
+                graph, arm, capabilities, env, world, False, rank_nodes,
+            ).get(DENSE_INTERVAL_COLOR_ARM)
+            if interval is not None and _dense_color_capacity_floor(graph, interval, domain, dense_budgets):
+                arms[DENSE_INTERVAL_COLOR_ARM] = interval
+        return arms
     if candidate.workers.local_direct_rank == "1":
         local = RankedDenseArm(candidate, domain)
         arms = {LOCAL_DIRECT_RANK_ARM: local}
@@ -1827,22 +1853,23 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
 
     if dense is not None:
         domain, certified = dense_geometry
+        budgets = _dense_rank_budgets(dense_inventory) if dense_inventory and len(dense_inventory) == world else None
         for key, candidate in ranked_dense_arms(
             graph, dense, domain, capabilities, env, compact_allowed=compact_allowed,
-            save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes,
+            save_all_states=save_all_states, world=world, same_host=same_host, rank_nodes=rank_nodes, dense_budgets=budgets,
         ).items():
             arms[key] = TraversalArm(candidate.memory, preset if certified else "balanced", candidate.domain)
-        if (excluded is not None and dense.reason == "DENSE_COLOR_ONLY_CAPACITY"
-                and DENSE_COLOR_ARM in arms and DENSE_COLOR_CONTROL not in arms):
-            excluded[DENSE_COLOR_CONTROL] = {
-                "status": "CAPACITY_SCREEN_REFUSED",
-                "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
-            }
+        if excluded is not None and dense.reason == "DENSE_COLOR_ONLY_CAPACITY":
+            for arm, control in DENSE_COLOR_CONTROLS.items():
+                if arm in arms and control not in arms:
+                    excluded[control] = {
+                        "status": "CAPACITY_SCREEN_REFUSED",
+                        "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
+                    }
         if (automatic and compact_allowed and not save_all_states
                 and ("ranked_dense" in arms or dense.workers.dense_color_bits == "2")
-                and dense_inventory and len(dense_inventory) == world
+                and budgets
                 and not explicit_frontier_environment(env)):
-            budgets = _dense_rank_budgets(dense_inventory)
             if min(budgets) < max(budgets):
                 # The even Dense screen accounts only for compulsory storage.
                 # Weighted cuts and two-bit storage can pass different native

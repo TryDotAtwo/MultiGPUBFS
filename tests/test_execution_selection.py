@@ -3231,6 +3231,8 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     (None, False), ("same-physical-peak", False), ("different-geometry", False), ("wrong-storage", False),
     (None, True), ("wrong-decoder-owner", True), ("no-matching-control", True),
     ("control-capacity-refused", False), ("control-unverified", False),
+    ("control-capacity-refused", True), ("control-capacity-refused-slow", True),
+    ("control-capacity-refused-half", True), ("control-capacity-refused-half-slow", True),
 ])
 def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, interval):
     compact = "ranked_dense_product_interval_colors" if interval else "ranked_dense_colors"
@@ -3238,7 +3240,15 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
     domain = (1 << 16) + int(interval)
     owners = (1, 0) if interval else (0, 1)
     missing_control = issue == "no-matching-control"
-    refused_control = issue == "control-capacity-refused"
+    refused_control = issue in (
+        "control-capacity-refused", "control-capacity-refused-slow",
+        "control-capacity-refused-half", "control-capacity-refused-half-slow",
+    )
+    compact_seconds, compact_peak, slowdown_limit = {
+        "control-capacity-refused-slow": (4.1, 768, 4),
+        "control-capacity-refused-half": (9.5, 512, 10),
+        "control-capacity-refused-half-slow": (10.1, 512, 10),
+    }.get(issue, (1.5, 768, 4))
     unverified_control = issue == "control-unverified"
     plans = (("base", compact, "other") if missing_control or refused_control or unverified_control
              else ("base", control, compact))
@@ -3265,10 +3275,10 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
 
     def launch(key, _target, depth, _deadline):
         compact_arm = key == compact
-        peak = 768 if compact_arm and issue != "same-physical-peak" else 1024
+        peak = compact_peak if compact_arm and issue != "same-physical-peak" else 1024
         if key == "base" and missing_control:
             raise ProfileBudgetExpired("pilot deadline")
-        seconds = 1.5 if compact_arm else 1.0
+        seconds = compact_seconds if compact_arm else 1.0
         if missing_control:
             seconds = 1.0 if compact_arm else 2.0
         report = _prefix_report(depth, seconds, [peak << 20] * 2)
@@ -3313,15 +3323,18 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
         assert evidence["dense_mixed_interval_color_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
         return
     if refused_control:
-        assert selected == compact and evidence["status"] == "MEASURED"
+        accepted = compact_seconds <= slowdown_limit
+        assert selected == (compact if accepted else "base")
+        assert evidence["status"] == ("MEASURED" if accepted else "NO_ADMISSIBLE_MEMORY_GAIN")
         assert evidence["balanced_reference"] == "base"
-        assert evidence["compared_seconds"] == {"base": 1.0, compact: 1.5, "other": 1.0}
-        assert evidence["dense_color_comparison"] == {
+        assert evidence["compared_seconds"] == {"base": 1.0, compact: compact_seconds, "other": 1.0}
+        key = "dense_mixed_interval_color_comparison" if interval else "dense_color_comparison"
+        assert evidence[key] == {
             "status": "CONTROL_CAPACITY_REFUSED",
             "control": control,
             "candidate_bytes_by_rank": [bytes_by_owner(owner, 2) for owner in owners],
         }
-        assert confirms_execution(evidence, launch(compact, None, evidence["matched_depth"], None))
+        assert confirms_execution(evidence, launch(selected, None, evidence["matched_depth"], None))
         return
     if unverified_control:
         assert selected == "base"

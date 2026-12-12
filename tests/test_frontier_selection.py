@@ -1764,6 +1764,73 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
     assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
 
 
+@pytest.mark.parametrize(("free", "interval_abi", "archive", "expected_layouts"), [
+    ((400,) * 5, True, False, ("cyclic", "interval")),
+    ((360, 400, 400, 400, 400), True, False, ("interval",)),
+    ((400, 400, 400, 400, 360), True, False, ("cyclic",)),
+    ((360, 400, 400, 400, 400), False, False, ()),
+    ((400,) * 5, True, True, ()),
+])
+def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(free, interval_abi, archive,
+                                                                            expected_layouts):
+    from multigpubfs.memory_admission import (
+        BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, DENSE_COLOR_ABI,
+        DENSE_COLOR_ARM, DENSE_COLOR_CONTROLS, DENSE_INTERVAL_COLOR_ARM, DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
+    )
+
+    identity = list(range(24))
+    actions = []
+    for base in range(0, len(identity), 3):
+        for shift in (1, 2):
+            move = identity.copy()
+            move[base:base + 3] = [base + (i + shift) % 3 for i in range(3)]
+            actions.append(move)
+    graph = GraphDefinition.permutation(actions, [1, 0, 0] * 8)
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
+        BITMAP_MIXED_INTERVAL_ABI, DENSE_COLOR_ABI,
+    ), True)
+    capabilities[BITMAP_MIXED_INTERVAL_COLOR_ABI] = interval_abi
+    inventory = [{"free_bytes": budget} for budget in free]
+    diagnostics = {}
+    candidate, geometry = automatic_dense(
+        graph, capabilities, {}, {}, lambda: inventory, compact_allowed=True,
+        save_all_states=archive, diagnostics=diagnostics,
+    )
+    if not expected_layouts:
+        assert candidate is None and geometry is None
+        assert diagnostics["reason"] == "DENSE_PLANES_EXCEED_RANK_VRAM"
+        return
+    assert geometry == (6561, False)
+    # Rank 6560 maps to cyclic owner 0 or interval owner 4. Native swaps the
+    # root's owner with physical rank 0. The extra row then costs 8 bytes on
+    # physical rank 0 (cyclic) or rank 4 (interval).
+    expected_floor = [360] * 5
+    expected_floor[0 if "cyclic" in expected_layouts else 4] = 368
+    assert diagnostics["minimum_storage_bytes_by_rank"] == expected_floor
+    assert diagnostics["native_admission_required"] is True
+    baseline = TraversalMemory("segmented24", "batch", "DEFAULT", {})
+    excluded = {}
+    configs = compile_traversal_arms(
+        graph, "maxmemory", baseline, lambda _: baseline, capabilities, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=5,
+        dense=candidate, dense_geometry=geometry, dense_inventory=inventory, excluded=excluded,
+    )
+    color_keys = {"cyclic": DENSE_COLOR_ARM, "interval": DENSE_INTERVAL_COLOR_ARM}
+    expected = [color_keys[layout] for layout in expected_layouts]
+    assert [key for key in configs if key in color_keys.values()] == expected
+    assert excluded == {DENSE_COLOR_CONTROLS[key]: {
+        "status": "CAPACITY_SCREEN_REFUSED", "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM",
+    } for key in expected}
+    for key in expected:
+        options, env = configs[key].memory.compile_launch({})
+        assert options["shards"] == 1 and options["transport"] == "compact"
+        assert env[DENSE_COLOR_BITS_ENV] == "2"
+        assert (env.get(MIXED_INTERVAL_ENV) == "1") == (key == DENSE_INTERVAL_COLOR_ARM)
+        assert (options.get("bitmap_owner_layout") == "cyclic") == (key == DENSE_COLOR_ARM)
+
+
 def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic():
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,

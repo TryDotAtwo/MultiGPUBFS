@@ -773,7 +773,7 @@ class Cluster:
                     graph, capabilities, policy_env, manual, load_inventory,
                     compact_allowed=compact_allowed, certified_only=job["tune"] != "auto",
                     save_all_states=save_all_states,
-                    diagnostics=dense_status,
+                    diagnostics=dense_status, rank_nodes=rank_nodes,
                 )
                 if candidate is None and dense_status:
                     excluded["ranked_dense"] = dense_status
