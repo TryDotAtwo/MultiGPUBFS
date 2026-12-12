@@ -375,6 +375,46 @@ def test_session_analytic_xor_relations_count_distinct_deltas(tmp_path, monkeypa
     assert _records(window) == expected and (0, (16, 11, 15)) in expected
 
 
+def test_session_analytic_xor_relations_budget_is_per_coupled_block(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+
+    def graph_for_masks(width, masks):
+        start = [0, 1] * width
+        moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))] for mask in masks]
+        return GraphDefinition.permutation(moves, start)
+
+    blocks = 70
+    width = 3 * blocks
+    masks = [*(1 << bit for bit in range(width)), *(7 << bit for bit in range(0, width, 3)), 7]
+    graph = graph_for_masks(width, masks)
+    assert not graph.xor_orbit().has_analytic_distance
+    factor = graph_for_masks(3, (1, 2, 4, 7)).exact_layer_sizes(8)
+    histogram = [1]
+    for _ in range(blocks):
+        previous, histogram = histogram, [0] * (len(histogram) + len(factor) - 1)
+        for i, count in enumerate(previous):
+            for j, coefficient in enumerate(factor):
+                histogram[i + j] += count * coefficient
+
+    far = list(graph.start)
+    for bit in range(0, width, 3):
+        far = graph.successor(graph.successor(far, bit), bit + 1)
+    close = graph.successor(graph.start, width)
+    with open_session(gpus=2, output_root=tmp_path, tune="auto") as session:
+        traversal = session.traverse(graph)
+        nearest = session.solve(graph, targets=[far])
+        window = session.solve(graph, targets=[close], goal_mode="window", extra_steps=0)
+
+    assert traversal.bfs_completed and traversal.layer_sizes == histogram
+    assert sum(histogram) == 1 << width
+    assert nearest.report["d_min"] == 2 * blocks and nearest.report["path_count"] == 1
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor_relations"
+    assert window.report["completed_through_length"] == 1
+    assert _records(window) == {(0, (width,)): 1, (0, (len(masks) - 1,)): 1}
+
+
 def test_session_analytic_product_archives_xor_graph_without_bounded_xor_distances(tmp_path, monkeypatch):
     from multigpubfs.api import BfsSession
     from multigpubfs.workload_geometry import XorRelationLayers
