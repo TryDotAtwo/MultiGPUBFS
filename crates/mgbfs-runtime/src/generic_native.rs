@@ -44,11 +44,13 @@ impl Buffer {
             })?;
             fresh
         };
-        Ok(Self {
+        let allocation = Self {
             ptr: p,
             bytes,
             device,
-        })
+        };
+        crate::session_cache::csr_allocation(p, bytes.max(1))?;
+        Ok(allocation)
     }
     pub(crate) fn upload<T>(&self, data: &[T]) -> Result<()> {
         let bytes = std::mem::size_of_val(data);
@@ -65,6 +67,7 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
+        crate::session_cache::csr_allocation_released(self.ptr);
         unsafe {
             cudaSetDevice(self.device);
             if !crate::session_cache::generic_buffer_put(self.ptr, self.bytes.max(1)) {

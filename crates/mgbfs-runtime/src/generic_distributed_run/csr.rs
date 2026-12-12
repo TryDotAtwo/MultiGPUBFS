@@ -227,6 +227,12 @@ fn run_rank_impl(
             "dataset": descriptor["csr_dataset_identity"],
             "runtime": descriptor["runtime"],
             "plan": descriptor["plan"],
+            "archive_layers": manifest.archive_layers,
+            "environment": std::env::vars().filter(|(key, _)| {
+                (key.starts_with("MGBFS_") || key.starts_with("NCCL_"))
+                    && !key.starts_with("MGBFS_JOB_")
+                    && !matches!(key.as_str(), "MGBFS_SEGMENT_PACKET_CONTROL_ADDR" | "MGBFS_SEGMENT_PACKET_BIND_ADDR")
+            }).collect::<std::collections::BTreeMap<_,_>>(),
             "local_claim": std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").ok(),
             "rank": rank,
             "device": device,
@@ -238,12 +244,25 @@ fn run_rank_impl(
     }
     agree_segmented_communicator(&ready, &manifest.devices, rank)?;
     let id = distributed_bootstrap_id(bootstrap, rank)?;
+    let reused_communicator = crate::session_cache::warmed_communicator();
     // Validate the parked generation before begin resets its per-job permit.
     crate::session_cache::begin(format!("explicit-csr:{device}:{rank}:{plan:?}"));
     crate::generic_native::checked!(cudaSetDevice, unsafe {
         mgbfs_cuda::native_owner::cudaSetDevice(device as i32)
     })?;
+    if resident {
+        crate::generic_native::checked!(cudaDeviceSynchronize, unsafe {
+            mgbfs_cuda::ffi::cudaDeviceSynchronize()
+        })?;
+        crate::session_cache::release_unused_buffers();
+    }
     crate::generic_pool::trim_idle()?;
+    if resident {
+        let free = crate::session_cache::csr_physical_free()?;
+        let reserve =
+            crate::generic_memory::admission_reserve_for_communicator(reused_communicator)?;
+        crate::segmented_distributed_native::admit_csr_resident(free, reserve)?;
+    }
     let mut bfs = SegmentedDistributedBfs::new_csr(
         shard,
         &owner_ends,
