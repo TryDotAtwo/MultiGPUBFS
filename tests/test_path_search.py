@@ -356,9 +356,9 @@ def test_session_analytic_xor_weight_product(tmp_path, monkeypatch):
                  for parity, weight in ((0, 4), (1, 3))
                  for subset in combinations(range(parity, 2 * width, 2), weight)]
         start = [1, -3] + [-3, 1] * (2 * width - 1)
-        moves = [tuple(i ^ ((mask >> (i // 2)) & 1) for i in range(len(start)))
+        moves = [[i ^ ((mask >> (i // 2)) & 1) for i in range(len(start))]
                  for mask in masks]
-        return start, moves, GraphDefinition.permutation([*moves, moves[0], tuple(range(len(start)))], start)
+        return start, moves, GraphDefinition.permutation([*moves, moves[0], list(range(len(start)))], start)
 
     start, moves, graph = graph_with_factors(5)
     orbit = graph.xor_orbit()
