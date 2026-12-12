@@ -138,9 +138,10 @@ __global__ void prefix_small_active_tiles(const uint64_t* bits, uint64_t owner_l
     }
 }
 
-template<bool ActivePages>
+template<bool ActivePages, bool Colored>
 __global__ void count_wide_groups(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
-                                  uint64_t groups, uint64_t* prefix) {
+                                  uint64_t groups, uint64_t* prefix, uint32_t bank) {
+    static_assert(!ActivePages || !Colored);
     using Scan = cub::BlockScan<uint32_t, wide_group_tiles>;
     __shared__ Scan::TempStorage temporary;
     // Store exact global group sums followed by a u16 exclusive offset for each tile.
@@ -162,7 +163,7 @@ __global__ void count_wide_groups(const uint64_t* bits, uint64_t owner_len, uint
             }
         }
         const uint64_t tile = group * wide_group_tiles + threadIdx.x;
-        const uint32_t count = tile < tiles ? tile_population(bits, tile, owner_len) : 0u;
+        const uint32_t count = tile < tiles ? tile_population<Colored>(bits, tile, owner_len, bank) : 0u;
         uint32_t offset, total;
         Scan(temporary).ExclusiveSum(count, offset, total);
         if (tile < tiles) offsets[tile] = static_cast<uint16_t>(offset);
@@ -179,14 +180,15 @@ __global__ void offset_wide_group_prefix(uint64_t* previous, uint32_t count) {
     }
 }
 
-template<bool ActivePages = false>
+template<bool ActivePages = false, bool Colored = false>
 cudaError_t build_wide_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t tiles,
                               uint64_t* prefix, void* scratch, size_t scratch_bytes,
-                              cudaStream_t stream, uint32_t chunk_size = wide_scan_chunk) {
+                              cudaStream_t stream, uint32_t chunk_size = wide_scan_chunk,
+                              uint32_t bank = 0) {
     const uint64_t groups = groups_for(tiles);
     const uint32_t blocks = static_cast<uint32_t>(groups < 65535 ? groups : 65535);
-    count_wide_groups<ActivePages><<<blocks, wide_group_tiles, 0, stream>>>(
-        bits, owner_len, tiles, groups, prefix);
+    count_wide_groups<ActivePages, Colored><<<blocks, wide_group_tiles, 0, stream>>>(
+        bits, owner_len, tiles, groups, prefix, bank);
     auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
 
@@ -303,7 +305,7 @@ __device__ uint64_t select_local(const uint64_t* bits, uint64_t owner_len,
                                  const uint64_t* prefix, const uint32_t* active_tiles,
                                  uint64_t tiles, uint64_t ordinal, bool wide, uint32_t bank) {
     uint64_t tile;
-    if (!Colored && wide) {
+    if (wide) {
         const uint64_t groups = groups_for(tiles);
         if (ordinal >= prefix[groups]) return owner_len;
         const uint64_t group = find_prefix(prefix, groups, ordinal);
@@ -613,13 +615,14 @@ static int build_prefix(const uint64_t* bits, uint64_t owner_len, uint64_t* pref
                         void* scratch, size_t scratch_bytes, void* stream, bool grouped,
                         uint32_t bank = 0) {
     const uint64_t tiles = tiles_for(owner_len);
-    if (Colored && (bank > 1 || grouped || uses_wide_prefix(tiles))) return int(cudaErrorInvalidValue);
+    if (Colored && (bank > 1 || (!grouped && uses_wide_prefix(tiles)))) return int(cudaErrorInvalidValue);
     if (!prefix || (tiles && (!bits || !scratch))) return int(cudaErrorInvalidValue);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const cudaError_t initialized = cudaMemsetAsync(prefix, 0, sizeof(*prefix), cuda_stream);
     if (initialized != cudaSuccess || !tiles) return int(initialized);
-    if (!Colored && (grouped || uses_wide_prefix(tiles)))
-        return int(build_wide_prefix(bits, owner_len, tiles, prefix, scratch, scratch_bytes, cuda_stream));
+    if (grouped || uses_wide_prefix(tiles))
+        return int(build_wide_prefix<false, Colored>(bits, owner_len, tiles, prefix, scratch,
+                                                   scratch_bytes, cuda_stream, wide_scan_chunk, bank));
     count_tiles<Colored><<<blocks_for(tiles), block_size, 0, cuda_stream>>>(
         bits, owner_len, nullptr, tiles, prefix, bank);
     const cudaError_t counted = cudaGetLastError();
@@ -644,9 +647,15 @@ extern "C" int mgbfs_dense_color_prefix_v1(const uint64_t* state, uint64_t owner
     return build_prefix<true>(state, owner_len, prefix, scratch, scratch_bytes, stream, false, bank);
 }
 
+extern "C" int mgbfs_dense_color_grouped_prefix_v1(const uint64_t* state, uint64_t owner_len, uint32_t bank,
+                                                   uint64_t* prefix, void* scratch, size_t scratch_bytes,
+                                                   void* stream) {
+    return build_prefix<true>(state, owner_len, prefix, scratch, scratch_bytes, stream, true, bank);
+}
+
 extern "C" int mgbfs_dense_color_retire_v1(uint64_t* state, uint64_t owner_len, uint32_t bank,
                                            void* stream) {
-    if (bank > 1 || uses_wide_prefix(tiles_for(owner_len)) || (owner_len && !state))
+    if (bank > 1 || (owner_len && !state))
         return int(cudaErrorInvalidValue);
     if (!owner_len) return 0;
     const uint64_t words = owner_len / states_per_color_word + (owner_len % states_per_color_word != 0);
@@ -669,7 +678,7 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
                               uint32_t page, uint64_t boundary, uint32_t state_bytes,
                               void* soa, uint32_t* error, void* stream, bool grouped = false,
                               uint32_t bank = 0) {
-    if (Colored && (bank > 1 || grouped || active_tiles || uses_wide_prefix(tiles)))
+    if (Colored && (bank > 1 || active_tiles || (!grouped && uses_wide_prefix(tiles))))
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag
@@ -710,7 +719,7 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     }
     const uint32_t blocks = blocks_for(rows);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-    const bool wide = !Colored && !active_tiles && (grouped || uses_wide_prefix(tiles));
+    const bool wide = !active_tiles && (grouped || uses_wide_prefix(tiles));
     if (state_bytes == 0 && domain.elements <= 16) {
         materialize<0, Colored><<<blocks, block_size, 0, cuda_stream>>>(
             bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error, bank);
@@ -750,6 +759,14 @@ extern "C" int mgbfs_dense_color_materialize_v1(
     void* stream) {
     return launch_materialize<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
                                      domain, world, owner, page, boundary, state_bytes, soa, error, stream, false, bank);
+}
+
+extern "C" int mgbfs_dense_color_grouped_materialize_v1(
+    const uint64_t* state, uint64_t owner_len, uint32_t bank, const uint64_t* prefix,
+    uint64_t start, uint32_t rows, BitmapDeviceDomain domain, uint32_t world, uint32_t owner,
+    uint32_t page, uint64_t boundary, uint32_t state_bytes, void* soa, uint32_t* error, void* stream) {
+    return launch_materialize<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                                    domain, world, owner, page, boundary, state_bytes, soa, error, stream, true, bank);
 }
 
 extern "C" int mgbfs_dense_bitmap_active_scratch_v2(uint32_t capacity, size_t* header, size_t* scratch) {
@@ -878,12 +895,12 @@ static int launch_locals(const uint64_t* bits, uint64_t owner_len, const uint64_
                          const uint32_t* active_tiles, uint64_t count, uint64_t start, uint32_t rows,
                          uint64_t* locals, uint32_t* error, void* stream, bool grouped = false,
                          uint32_t bank = 0) {
-    if (Colored && (bank > 1 || grouped || active_tiles || uses_wide_prefix(count)))
+    if (Colored && (bank > 1 || active_tiles || (!grouped && uses_wide_prefix(count))))
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     if (!bits || !prefix || !locals || !error || !count || count > tiles_for(owner_len) ||
         start > UINT64_MAX - (rows - 1)) return int(cudaErrorInvalidValue);
-    const bool wide = !Colored && !active_tiles && (grouped || uses_wide_prefix(count));
+    const bool wide = !active_tiles && (grouped || uses_wide_prefix(count));
     materialize_locals<Colored><<<blocks_for(rows), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
         bits, owner_len, prefix, active_tiles, count, start, rows, wide, locals, error, bank);
     return int(cudaGetLastError());
@@ -908,6 +925,13 @@ extern "C" int mgbfs_dense_color_select_local_v1(
     uint64_t start, uint32_t rows, uint64_t* locals, uint32_t* error, void* stream) {
     return launch_locals<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
                                locals, error, stream, false, bank);
+}
+
+extern "C" int mgbfs_dense_color_grouped_select_local_v1(
+    const uint64_t* state, uint64_t owner_len, uint32_t bank, const uint64_t* prefix,
+    uint64_t start, uint32_t rows, uint64_t* locals, uint32_t* error, void* stream) {
+    return launch_locals<true>(state, owner_len, prefix, nullptr, tiles_for(owner_len), start, rows,
+                              locals, error, stream, true, bank);
 }
 
 extern "C" int mgbfs_dense_bitmap_active_select_local_v2(

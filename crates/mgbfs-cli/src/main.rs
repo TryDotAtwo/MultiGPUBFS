@@ -377,6 +377,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_owner_immutable_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_immutable_abi_ready())),
         ("bitmap_dense_frontier_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_frontier_abi_ready())),
         ("bitmap_dense_ranked_colors_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_ranked_colors_abi_ready())),
+        ("bitmap_dense_grouped_colors_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_grouped_colors_abi_ready())),
         ("bitmap_dense_local_ranked_colors_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_ranked_colors_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_local_direct_rank_abi_ready())),
         ("bitmap_dense_local_direct_rank_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_local_direct_rank_abi_ready())),
         ("bitmap_dense_local_direct_archive_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_local_direct_rank_abi_ready())),
