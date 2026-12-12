@@ -784,6 +784,7 @@ class Cluster:
                     compact_allowed=compact_allowed, save_all_states=save_all_states,
                     diagnostics=phase_status,
                 ) if job["tune"] == "auto" else None)
+                excluded.update(phase_status.get("plans_excluded", {}))
                 if phase_arm is None and phase_status:
                     excluded[DENSE_CYCLIC_PHASE_ARM] = phase_status
                 if geometry is not None and geometry[1]:
@@ -809,7 +810,7 @@ class Cluster:
                                  or distributed_rotation is not None or bool(orbit_devices) or host_history)
                 if portfolio:
                     from .memory_admission import (
-                        TraversalArm, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
+                        TraversalArm, bind_traversal_recipe, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
                     )
 
                     # The preset arms use the same graph, ranks and full assignment.
@@ -903,6 +904,8 @@ class Cluster:
                     }
                     geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
                     dense_domains = {key: arm.rank_domain for key, arm in configs.items() if arm.rank_domain is not None}
+                    dense_recipes = {key: arm.recipe.evidence() for key, arm in configs.items()
+                                     if arm.recipe is not None}
                     arm_envs = {
                         key: prepared_baseline if key == default and prepared_baseline is not None else prepare_arm(arm)
                         for key, arm in configs.items()
@@ -972,6 +975,7 @@ class Cluster:
                                 recipes.append((
                                     key, arm.memory.backend, arm.memory.strategy, arm.preset, arm.rank_domain,
                                     arm.memory.launch_options, _configuration_digest(arm_envs[key]),
+                                    arm.recipe.evidence() if arm.recipe else None,
                                 ))
                             hardware = _execution_hardware_key(inventory)
                             execution_cache_key = json.dumps([
@@ -1018,7 +1022,7 @@ class Cluster:
                     elif can_profile:
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
-                            dense_domains=dense_domains, candidates=candidates, excluded=excluded,
+                            dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
                             archive_directory=output.parent if save_all_states else None,
                             soft_deadline_capable=capabilities.get("graph_profile_soft_deadline_v1") is True,
@@ -1088,6 +1092,7 @@ class Cluster:
                     if geometry is not None and execution_admission is not None:
                         record_external_readmission(execution, geometry, execution_admission)
                     arm = configs[selected]
+                    bind_traversal_recipe(execution, selected, arm)
                     if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                         execution["local_direct_rank_domain"] = arm.rank_domain
                     if selected in DENSE_COLOR_ARMS:
@@ -1180,6 +1185,7 @@ class Cluster:
                              admission=str(error), native_admission_code=error.native_code, speed_status="UNVERIFIED",
                              launch_memory_preset=launch_preset, launch_memory_backend=memory.backend,
                              launch_segment_strategy=memory.strategy)
+            bind_traversal_recipe(execution, key, retry)
             if key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                 execution["local_direct_rank_domain"] = retry.rank_domain
             if key in DENSE_COLOR_ARMS:

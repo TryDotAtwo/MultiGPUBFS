@@ -3775,6 +3775,10 @@ def test_cyclic_phase_measurement_binds_codec_and_available_generation(world, di
     winner, evidence = choose_execution(
         _binary_graph(), ("ranked_dense", DENSE_CYCLIC_PHASE_ARM), "balanced", monotonic() + 3, launch,
         dense_domains={DENSE_CYCLIC_PHASE_ARM: domain},
+        dense_recipes={DENSE_CYCLIC_PHASE_ARM: {
+            "coordinate_codec": "cyclic-phase-product-v1",
+            "generation": "direct" if direct else "materialized", "frontier_bits": 3,
+        }},
     )
     assert winner == DENSE_CYCLIC_PHASE_ARM
     expected_generation = "local-mixed" if world == 1 else "compact-mixed"
@@ -3786,6 +3790,11 @@ def test_cyclic_phase_measurement_binds_codec_and_available_generation(world, di
     assert confirms_execution(evidence, production)
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
     assert evidence.get("production_direct_rank_confirmed") is (True if direct else None)
+    requested = evidence["dense_plan_recipes"][winner]
+    requested["generation"] = "materialized" if direct else "direct"
+    assert not confirms_execution(evidence, production)
+    requested["generation"] = "direct" if direct else "materialized"
+    assert confirms_execution(evidence, production)
     evidence["pilot_result_contract"] = "STATE_ARCHIVE"
     production["state_archive"] = {"layer_sizes": production["layer_sizes"]}
     assert confirms_execution(evidence, production)
@@ -3961,3 +3970,48 @@ def test_grouped_dense_prefix_requires_distinct_realized_layout_and_scan(control
         production["segment_memory_by_rank"][0]["frontier_tile_index"] = index("flat")
         assert not confirms_execution(evidence, production)
         assert evidence["production_dense_prefix_confirmed"] is False
+
+
+
+def test_cyclic_phase_two_bit_capacity_recipe_binds_all_axes_and_preserves_unverified_speed():
+    from multigpubfs.memory_admission import DENSE_COORDINATE_RECIPES, DENSE_CYCLIC_PHASE_ARM
+
+    color = f"{DENSE_CYCLIC_PHASE_ARM}_colors"
+    control = DENSE_COORDINATE_RECIPES[color].control
+    domain = 1 << 24
+    recipe = dict(DENSE_COORDINATE_RECIPES[color].evidence(), logical_owners=[0, 1])
+    excluded = {control: {"status": "CAPACITY_SCREEN_REFUSED",
+                          "reason": "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM"}}
+
+    def launch(key, _target, depth, _deadline):
+        report = _prefix_report(depth, 1.0 if key == color else 2.0)
+        if key != color:
+            return report
+        ranks = _mixed_pull_ranks(domain)
+        for rank in ranks:
+            rows = rank["bitmap_owner_rows"]
+            rank.update(bitmap_coordinate_codec=recipe["coordinate_codec"], bitmap_storage_bits_per_state=2,
+                        bitmap_storage_bytes=8 * ((rows + 31) // 32), frontier_workspace_bytes=4096,
+                        remote_payload_transfers=0)
+            rank["frontier_tile_index"]["capacity_tiles"] = 0
+        report["segment_memory_by_rank"] = ranks
+        return report
+
+    winner, evidence = choose_execution(
+        _binary_graph(), ("base", color), "balanced", monotonic() + 3, launch,
+        dense_domains={color: domain}, dense_recipes={color: recipe}, excluded=excluded,
+    )
+    assert winner == color and evidence["status"] == "MEASURED"
+    comparison = f"{DENSE_CYCLIC_PHASE_ARM}_color_comparison"
+    assert evidence[comparison]["status"] == "CONTROL_CAPACITY_REFUSED"
+    production = launch(color, None, evidence["matched_depth"], None)
+    assert confirms_execution(evidence, production)
+    assert evidence["production_dense_color_confirmed"] is True
+    production["segment_memory_by_rank"][1]["bitmap_storage_bits_per_state"] = 3
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_cyclic_phase_rank_confirmed"] is False
+    production = launch(color, None, evidence["matched_depth"], None)
+    evidence.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
+    assert not confirms_execution(evidence, production)  # No timing certificate from admission.
+    assert evidence["production_cyclic_phase_rank_confirmed"] is True
+    assert evidence["speed_status"] == "UNVERIFIED"

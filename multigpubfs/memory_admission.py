@@ -47,6 +47,72 @@ BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_CYCLIC_PHASE_ABI = "bitmap_dense_cyclic_phase_v1"
 DENSE_CYCLIC_PHASE_ENV = "MGBFS_DENSE_CYCLIC_PHASE"
 DENSE_CYCLIC_PHASE_ARM = "ranked_dense_cyclic_phase"
+
+
+@dataclass(frozen=True)
+class DenseCoordinateCodec:
+    """One negotiated exact coordinate ABI, independent of generation/storage."""
+
+    candidate: str
+    capability: str
+    environment: str
+    worker_field: str
+    receipt_codec: str
+    selection_reason: str
+
+
+@dataclass(frozen=True)
+class DenseTraversalRecipe:
+    """An executable coordinate x generation x frontier plan and its receipt contract."""
+
+    candidate: str
+    coordinates: DenseCoordinateCodec
+    generation: Literal["direct", "materialized"] | None
+    frontier_bits: Literal[2, 3] = 3
+    control: str | None = None
+    color_control: bool = False
+    logical_owners: tuple[int, ...] = ()
+
+    def evidence(self):
+        return {
+            "coordinate_codec": self.coordinates.receipt_codec,
+            "generation": self.generation, "frontier_bits": self.frontier_bits,
+            "logical_owners": list(self.logical_owners),
+        }
+
+    def lower(self, memory):
+        workers = replace(memory.workers, **{self.coordinates.worker_field: "1"},
+                          direct_rank="1" if self.generation == "direct" else "0")
+        if self.frontier_bits == 2 or self.color_control:
+            workers = replace(workers, dense_color_bits=str(self.frontier_bits), xor_pull="0",
+                              dense_prefix="flat", dense_active_index="0")
+        return replace(memory, workers=workers)
+
+
+CYCLIC_PHASE_COORDINATES = DenseCoordinateCodec(
+    DENSE_CYCLIC_PHASE_ARM, BITMAP_CYCLIC_PHASE_ABI, DENSE_CYCLIC_PHASE_ENV, "cyclic_phase",
+    "cyclic-phase-product-v1", "CERTIFIED_CYCLIC_PHASE_PRODUCT",
+)
+# The legacy identity allows either generation only for old callers/receipts.
+# Newly compiled plans always bind one concrete generation before any pilot.
+
+
+def coordinate_dense_recipes(codec):
+    """Finite executable generation/frontier products for a negotiated exact codec."""
+    return {
+        recipe.candidate: recipe for recipe in (
+            DenseTraversalRecipe(codec.candidate, codec, None),
+            DenseTraversalRecipe(f"{codec.candidate}_materialized", codec, "materialized"),
+            DenseTraversalRecipe(f"{codec.candidate}_colors_control", codec, "direct",
+                                 color_control=True),
+            DenseTraversalRecipe(f"{codec.candidate}_colors", codec, "direct", 2,
+                                 f"{codec.candidate}_colors_control"),
+        )
+    }
+
+
+DENSE_COORDINATE_RECIPES = coordinate_dense_recipes(CYCLIC_PHASE_COORDINATES)
+
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_GENERATION_ABI = "bitmap_dense_weighted_generation_v1"
@@ -597,11 +663,37 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
         return reject("CYCLIC_PHASE_LOCAL_DIRECT_UNAVAILABLE")
     if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not direct:
         return reject("EXPLICIT_CYCLIC_PHASE_DIRECT_UNAVAILABLE")
+    if diagnostics is not None:
+        diagnostics["reachability"] = "CLOSED_PRODUCT_NOT_FULL_ORBIT_CERTIFICATE"
+    return _coordinate_dense_catalog(
+        graph, preset, CYCLIC_PHASE_COORDINATES, coordinates, capabilities, env, ranks,
+        direct=direct, save_all_states=save_all_states, diagnostics=diagnostics,
+        storage_refusal="CYCLIC_PHASE_PLANES_EXCEED_RANK_VRAM",
+    )
+
+
+def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,
+                              direct, save_all_states, diagnostics=None,
+                              storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM"):
+    """Compose already certified/negotiated coordinates with executable native operators.
+
+    This is not a recognizer: its caller must establish the exact coordinate
+    domain and the negotiated ABI before offering any recipe to this catalog.
+    Compulsory storage is a lower-bound screen; native admission remains final.
+    """
+    if capabilities.get(codec.capability) is not True:
+        if diagnostics is not None:
+            diagnostics.update(status="EXCLUDED", reason="COORDINATE_NATIVE_ABI_UNAVAILABLE")
+        return None
+    world = len(ranks)
+    local = world == 1
     budgets = _dense_rank_budgets(ranks)
-    planes = [3 * size for size in bitmap_bytes_by_rank(coordinates.domain, world)]
-    if max(planes) > min(budgets):
-        return reject("CYCLIC_PHASE_PLANES_EXCEED_RANK_VRAM", rank_domain=coordinates.domain,
-                      plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
+    root_owner = coordinates.encode(graph.start) % world
+    owners = list(range(world))
+    owners[0], owners[root_owner] = owners[root_owner], owners[0]
+    whole, extra = divmod(coordinates.domain, world)
+    owner_rows = [whole + (owner < extra) for owner in owners]
+    planes = [24 * max(1, (rows + 63) // 64) for rows in owner_rows]
     options = {
         "bitmap_frontier": "dense", "bitmap_pack4": False,
         "bitmap_owner_layout": "cyclic", "bitmap_owner_page": 0, "shards": 1,
@@ -609,15 +701,73 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
     if not local:
         options["transport"] = "compact"
     workers = WorkerPlan(
-        cyclic_phase="1", direct_rank="1" if direct else "0", adjacent_rank="0", xor_pull="0",
+        **{codec.worker_field: "1"},
+        direct_rank="1" if direct else "0", adjacent_rank="0", xor_pull="0",
         local_direct_rank="1" if local else None,
     )
-    memory = TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_CYCLIC_PHASE_PRODUCT", options, workers)
+    memory = TraversalMemory("permutation_bitmap", "atomic", codec.selection_reason, options, workers)
+    templates = coordinate_dense_recipes(codec)
+    recipe = replace(templates[codec.candidate],
+                     generation="direct" if direct else "materialized", logical_owners=tuple(owners))
+    raw = [(recipe, recipe.lower(memory))]
+    unavailable = {}
+    if direct and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1":
+        materialized = templates[f"{codec.candidate}_materialized"]
+        raw.append((replace(materialized, logical_owners=tuple(owners)), materialized.lower(memory)))
+    colors = (_dense_color_arms(graph, memory, coordinates.domain, RankedDenseArm(memory, coordinates.domain),
+                                capabilities, env, world) if direct and not save_all_states else {})
+    if colors:
+        for template in templates.values():
+            if template.color_control or template.frontier_bits == 2:
+                colored = template.lower(colors[DENSE_COLOR_CONTROL].memory)
+                raw.append((replace(template, logical_owners=tuple(owners)), colored))
+    else:
+        reason = ("COLOR_STATE_ARCHIVE_UNAVAILABLE" if save_all_states else
+                  "COLOR_DIRECT_RANK_UNAVAILABLE" if not direct else "COLOR_PUSH_NATIVE_PLAN_UNAVAILABLE")
+        unavailable.update((plan.candidate, {"status": "EXCLUDED", "reason": reason})
+                           for plan in templates.values()
+                           if plan.color_control or plan.frontier_bits == 2)
+    materialized_key = f"{codec.candidate}_materialized"
+    if not any(plan.candidate == materialized_key for plan, _ in raw):
+        unavailable[materialized_key] = {
+            "status": "EXCLUDED", "reason": ("LOCAL_MATERIALIZED_COORDINATES_UNSUPPORTED" if local else
+                                                "EXPLICIT_DIRECT_RANK" if direct else "DUPLICATE_PRIMARY_RECIPE"),
+        }
+    plans, refused = [], unavailable
+    for plan, candidate in raw:
+        if plan.frontier_bits == 2:
+            floor = _dense_color_storage_floor(owner_rows, budgets, capabilities)
+            if floor is not None:
+                _, minimum, prefix = floor
+                candidate = replace(candidate, workers=replace(candidate.workers, dense_prefix=prefix))
+            else:
+                minimum = [8 * max(1, (rows + 31) // 32) + 8 * ((rows + 511) // 512 + 1)
+                           for rows in owner_rows]
+        else:
+            minimum = planes
+        if any(size > budget for size, budget in zip(minimum, budgets)) or plan.frontier_bits == 2 and floor is None:
+            refused[plan.candidate] = {
+                "status": "CAPACITY_SCREEN_REFUSED",
+                "reason": ("THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM" if plan.frontier_bits == 3
+                           else "TWO_BIT_STORAGE_AND_INDEX_EXCEED_RANK_VRAM"),
+                "minimum_storage_bytes_by_rank": minimum, "available_bytes_by_rank": budgets,
+                "logical_owners": owners,
+            }
+        else:
+            plans.append(TraversalArm(candidate, preset, coordinates.domain, recipe=plan))
+    if diagnostics is not None:
+        diagnostics.update(plans_excluded=refused)
+    if not plans:
+        if diagnostics is not None:
+            diagnostics.update(status="EXCLUDED", reason=storage_refusal, rank_domain=coordinates.domain,
+                               plane_bytes_by_rank=planes, available_bytes_by_rank=budgets)
+        return None
+    preferred = replace(plans[0], alternatives=tuple(plans[1:]))
     if diagnostics is not None:
         diagnostics.update(status="CANDIDATE", reason=memory.reason, rank_domain=coordinates.domain,
                            plane_bytes_by_rank=planes, direct_rank=direct, native_admission_required=True,
-                           reachability="CLOSED_PRODUCT_NOT_FULL_ORBIT_CERTIFICATE")
-    return TraversalArm(memory, preset, coordinates.domain)
+                           candidate_recipes={plan.recipe.candidate: plan.recipe.evidence() for plan in plans})
+    return preferred
 
 
 def dense_product_candidate(graph, candidate, domain, capabilities, env, *, compact_allowed, save_all_states,
@@ -794,6 +944,7 @@ DENSE_INTERVAL_COLOR_CONTROL = "ranked_dense_product_interval_colors_control"
 DENSE_COLOR_CONTROLS = {
     DENSE_COLOR_ARM: DENSE_COLOR_CONTROL,
     DENSE_INTERVAL_COLOR_ARM: DENSE_INTERVAL_COLOR_CONTROL,
+    **{name: recipe.control for name, recipe in DENSE_COORDINATE_RECIPES.items() if recipe.control is not None},
 }
 DENSE_COLOR_ARMS = frozenset((*DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.values()))
 DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
@@ -1720,6 +1871,15 @@ class TraversalArm:
     memory: TraversalMemory
     preset: Literal["balanced", "maxmemory"]
     rank_domain: int | None = None
+    recipe: DenseTraversalRecipe | None = None
+    alternatives: tuple["TraversalArm", ...] = ()
+
+
+def bind_traversal_recipe(evidence, candidate, arm):
+    """Keep the chosen executable contract even when timing was inconclusive."""
+    if arm.recipe is not None:
+        evidence.setdefault("dense_plan_recipes", {})[candidate] = arm.recipe.evidence()
+        evidence.setdefault("coordinate_rank_domains", {})[candidate] = arm.rank_domain
 
 
 @dataclass(frozen=True)
@@ -2012,7 +2172,9 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         if rotation_arm is not None:
             arms[DENSE_WEIGHTED_ROTATION_ARM] = rotation_arm
         if cyclic_phase_arm is not None:
-            arms[DENSE_CYCLIC_PHASE_ARM] = cyclic_phase_arm
+            for phase in (cyclic_phase_arm, *cyclic_phase_arm.alternatives):
+                key = phase.recipe.candidate if phase.recipe is not None else DENSE_CYCLIC_PHASE_ARM
+                arms[key] = phase
         loop_free = _loop_free_hash_arm(
             graph, balanced, capabilities, env, world=world, save_all_states=save_all_states,
         )

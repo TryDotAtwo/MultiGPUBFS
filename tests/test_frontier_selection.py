@@ -598,6 +598,10 @@ def test_cyclic_phase_signed_periodic_product_retains_materialized_fallback(monk
     assert direct.rank_domain == 18 and direct.preset == "maxmemory"
     assert direct.memory.workers.direct_rank == "1"
     assert candidate(world=1).memory.workers.local_direct_rank == "1"
+    local_colors = candidate(world=1, features=dict(capabilities, bitmap_dense_ranked_colors_v1=True,
+                                                    bitmap_dense_local_ranked_colors_v1=True))
+    assert any(arm.recipe.frontier_bits == 2 and arm.memory.workers.local_direct_rank == "1"
+               for arm in local_colors.alternatives)
     for features, env in ((dict(capabilities, bitmap_dense_mixed_rank_v1=False), {}),
                           (capabilities, {"MGBFS_DENSE_PRODUCT_RANK": "0"})):
         materialized = candidate(features=features, env=env)
@@ -612,6 +616,124 @@ def test_cyclic_phase_signed_periodic_product_retains_materialized_fallback(monk
     assert candidate(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
     assert diagnostics["reason"] == "EXPLICIT_CYCLIC_PHASE_DIRECT_UNAVAILABLE"
 
+
+
+def test_cyclic_phase_composes_generation_and_frontier_without_ambient_dense():
+    from multigpubfs.memory_admission import (
+        BITMAP_CYCLIC_PHASE_ABI, DENSE_COLOR_ABI, DENSE_COLOR_CONTROLS, DENSE_COORDINATE_RECIPES,
+        DENSE_CYCLIC_PHASE_ARM, automatic_cyclic_phase,
+    )
+
+    graph = GraphDefinition.permutation([[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], list(range(6)))
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        BITMAP_CYCLIC_PHASE_ABI, "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", DENSE_COLOR_ABI,
+    ), True)
+    baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
+
+    def catalog(*, env=None, archive=False, features=features):
+        env = env or {}
+        diagnostics = {}
+        phase = automatic_cyclic_phase(
+            graph, "balanced", features, env, {}, lambda: [dict(free_bytes=1 << 20)] * 2,
+            compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
+        )
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, features, env, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=archive, world=2,
+            cyclic_phase_arm=phase,
+        )
+
+    plans = catalog()
+    phase_plans = {key: arm for key, arm in plans.items() if arm.recipe is not None}
+    assert set(phase_plans) == set(DENSE_COORDINATE_RECIPES)
+    assert len(phase_plans) == 4
+    assert phase_plans[DENSE_CYCLIC_PHASE_ARM].recipe.generation == "direct"
+    materialized = f"{DENSE_CYCLIC_PHASE_ARM}_materialized"
+    assert phase_plans[materialized].memory.workers.direct_rank == "0"
+    assert phase_plans[materialized].recipe.generation == "materialized"
+    color = f"{DENSE_CYCLIC_PHASE_ARM}_colors"
+    control = DENSE_COLOR_CONTROLS[color]
+    plain_options, plain_env = phase_plans[control].memory.compile_launch({})
+    color_options, color_env = phase_plans[color].memory.compile_launch({})
+    assert plain_options == color_options
+    assert color_env == dict(plain_env, MGBFS_DENSE_COLOR_BITS="2")
+    assert plain_env["MGBFS_DENSE_COLOR_BITS"] == "3"
+    assert materialized not in catalog(env={"MGBFS_DENSE_PRODUCT_RANK": "1"})
+    no_direct = catalog(features=dict(features, bitmap_dense_mixed_rank_v1=False))
+    assert no_direct[DENSE_CYCLIC_PHASE_ARM].recipe.generation == "materialized"
+    assert color not in no_direct and control not in no_direct
+    archived = catalog(archive=True, features=dict(features, bitmap_dense_product_archive_v1=True))
+    assert color not in archived and control not in archived
+    assert materialized in archived
+
+
+def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit():
+    from multigpubfs.memory_admission import (
+        BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_ABI, DENSE_CYCLIC_PHASE_ARM,
+        automatic_cyclic_phase,
+    )
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    # Eight noncyclic binary S3 components and one cyclic component. The
+    # lexicographic multiset rank of the start is 33; the phase digit is 0.
+    # Global seed 99 belongs to the first short owner at world=102.
+    identity = list(range(27))
+    digits = [0, 0, 0, 0, 1, 0, 2, 0]
+    states = ((0, 0, 1), (0, 1, 0), (1, 0, 0))
+    start = [v for digit in digits for v in states[digit]] + [2, 3, 4]
+    moves = []
+    for i in range(0, 24, 3):
+        swap, rotate = identity.copy(), identity.copy()
+        swap[i:i + 2] = [i + 1, i]
+        rotate[i:i + 3] = [i + 1, i + 2, i]
+        moves.extend((swap, rotate))
+    rotate = identity.copy()
+    rotate[24:] = [25, 26, 24]
+    moves.append(rotate)
+    graph = GraphDefinition.permutation(moves, start)
+    coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True)
+    assert (coordinates.domain, coordinates.encode(start)) == (19683, 99)
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", DENSE_COLOR_ABI,
+    ), True)
+    owners = list(range(102))
+    owners[0], owners[99] = owners[99], owners[0]
+    planes = [24 * ((192 + (owner < 99) + 63) // 64) for owner in owners]
+
+    def catalog(budgets):
+        diagnostics = {}
+        phase = automatic_cyclic_phase(
+            graph, "maxmemory", features, {}, {},
+            lambda: [dict(free_bytes=size + 7, additional_reserve_bytes=7) for size in budgets],
+            compact_allowed=True, diagnostics=diagnostics,
+        )
+        baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
+        excluded = dict(diagnostics.get("plans_excluded", {}))
+        plans = compile_traversal_arms(
+            graph, "maxmemory", baseline, lambda _: baseline, features, {}, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=False, world=102,
+            cyclic_phase_arm=phase, excluded=excluded,
+        )
+        return plans, diagnostics, excluded
+
+    plans, diagnostics, _ = catalog(planes)
+    assert diagnostics["plane_bytes_by_rank"] == planes
+    assert planes[0] == 72 and planes[1] == 96
+    assert plans[DENSE_CYCLIC_PHASE_ARM].recipe.logical_owners == tuple(owners)
+    assert diagnostics["native_admission_required"] is True
+    tight = [72] * 102  # Three planes fail on 99 physical owners; colors + flat index need only 72 B.
+    plans, diagnostics, excluded = catalog(tight)
+    color = f"{DENSE_CYCLIC_PHASE_ARM}_colors"
+    control = f"{color}_control"
+    assert color in plans and control not in plans and DENSE_CYCLIC_PHASE_ARM not in plans
+    assert excluded[control]["status"] == "CAPACITY_SCREEN_REFUSED"
+    assert excluded[control]["reason"] == "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM"
+    assert plans[color].recipe.frontier_bits == 2
+    assert plans[color].memory.workers.direct_rank == "1"
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
     path = (4, 8, 2, 1, 7, 3, 5, 0, 6)
