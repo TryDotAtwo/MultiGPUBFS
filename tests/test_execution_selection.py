@@ -3744,7 +3744,17 @@ def test_cyclic_phase_measurement_binds_codec_and_available_generation(world, di
         expected_generation if direct else "materialized"
     )
     production = launch(winner, None, evidence["matched_depth"], None)
+    evidence["production_direct_rank_confirmed"] = True  # stale cached evidence must be replaced
     assert confirms_execution(evidence, production)
+    assert evidence["production_cyclic_phase_rank_confirmed"] is True
+    assert evidence.get("production_direct_rank_confirmed") is (True if direct else None)
+    evidence["pilot_result_contract"] = "STATE_ARCHIVE"
+    production["state_archive"] = {"layer_sizes": production["layer_sizes"]}
+    assert confirms_execution(evidence, production)
+    production["state_archive"]["layer_sizes"] = production["layer_sizes"][:-1]
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_archive_prefix_confirmed"] is False
+    evidence.pop("pilot_result_contract")
     production["segment_memory_by_rank"][-1].pop("bitmap_coordinate_codec")
     assert not confirms_execution(evidence, production)
     assert evidence["production_cyclic_phase_rank_confirmed"] is False

@@ -2021,6 +2021,10 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
+    if selected == DENSE_CYCLIC_PHASE_ARM:
+        # Coordinate decoding can be materialized; it is not proof of rank->rank.
+        selection.pop("production_direct_rank_confirmed", None)
+        selection["production_cyclic_phase_rank_confirmed"] = False
     if selected in _RANK_PREFILTER_CONTROLS:
         selection["production_adaptation_confirmed"] = False
     if selected in DENSE_GENERATION_ARMS or selected == _HASH_GENERATION_ARM:
@@ -2177,15 +2181,14 @@ def confirms_execution(selection, report):
     if selected == DENSE_CYCLIC_PHASE_ARM:
         phase = _cyclic_phase_rank_evidence(report, domain)
         confirmed = phase is not None and phase == selection.get("selected_cyclic_phase_rank")
-        selection["production_direct_rank_confirmed"] = confirmed
         selection["production_cyclic_phase_rank_confirmed"] = confirmed
+        if phase is not None and phase["generation"] != "materialized":
+            selection["production_direct_rank_confirmed"] = confirmed
         if not confirmed:
             return False
-    if domain is not None:
+    elif domain is not None:
         selected = selection["selected"]
-        if selected == DENSE_CYCLIC_PHASE_ARM:
-            confirmed = True
-        elif selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+        if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
             signature = _dense_direct_owner_codec(report, domain, active=selected == DENSE_DIRECT_OWNER_ARM)
             confirmed = signature is not None and signature == selection.get("selected_dense_direct_owner_codec")
         elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
