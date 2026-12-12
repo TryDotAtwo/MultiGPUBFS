@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Instant;
 
 pub(super) const MIXED_RANK_INTERVAL_LAYOUT: u32 = 1 << 29;
 pub(super) const WEIGHTED_RANK_INTERVAL_LAYOUT: u32 = 1 << 28;
@@ -70,6 +71,26 @@ pub(super) struct OwnerMigrations {
     seconds: f64,
     critical_ns: u64,
     first_estimate: Option<(u64, u64)>,
+    first_cutover_timing: Option<OwnerCutoverTiming>,
+}
+
+#[derive(serde::Serialize)]
+struct OwnerCutoverTiming {
+    reused_committed_bank_counts: bool,
+    entry_vote_ns: u64,
+    prepare_ns: u64,
+    prepare_vote_ns: u64,
+    bank_sync_ns: u64,
+    plane_exchange_rebuild_ns: u64,
+    publish_ns: u64,
+    install_retire_ns: u64,
+    local_total_ns: u64,
+}
+
+fn elapsed_ns(start: Instant, end: Instant) -> u64 {
+    end.duration_since(start)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 #[derive(serde::Serialize)]
@@ -111,12 +132,29 @@ impl OwnerMigrations {
             report["dense_owner_migration_staged_allocation_bytes"] = self.peak_staged_bytes.into();
             report["dense_owner_migration_seconds"] = self.seconds.into();
             report["dense_owner_migration_observed_critical_ns"] = self.critical_ns.into();
+            report["dense_owner_migration_first_cutover_local"] =
+                serde_json::json!(self.first_cutover_timing);
             if let Some((saving, cost)) = self.first_estimate {
                 report["dense_owner_migration_estimated_saving_ns_per_layer"] = saving.into();
                 report["dense_owner_migration_estimated_transfer_ns"] = cost.into();
             }
         }
     }
+}
+
+fn owner_swap_banks(current_bank: usize, current: u64, previous: u64) -> [u64; 3] {
+    let mut banks = [0; 3];
+    banks[current_bank] = current;
+    banks[1 - current_bank] = previous;
+    banks
+}
+
+#[cfg(test)]
+#[test]
+fn owner_swap_banks_preserve_depth_parity_and_empty_frontiers() {
+    assert_eq!(owner_swap_banks(0, 29, 13), [29, 13, 0]);
+    assert_eq!(owner_swap_banks(1, 29, 13), [13, 29, 0]);
+    assert_eq!(owner_swap_banks(1, 0, 13), [13, 0, 0]);
 }
 
 fn next_owner_decision(depth: u64, cost: u128, saving_per_layer: u128) -> u64 {
@@ -2382,8 +2420,6 @@ impl SegmentedDistributedBfs {
         profile_max_layers: Option<u32>,
         boundary_stop: impl Fn() -> u32,
     ) -> Result<u32> {
-        use mgbfs_cuda::ffi::mgbfs_nccl_all_gather_pair_u64;
-
         let migrations = &self.dense_owner_migrations;
         let forced = migrations.forced_depths.binary_search(&self.depth).is_ok();
         if (!forced
@@ -2510,6 +2546,7 @@ impl SegmentedDistributedBfs {
         let pair = (left.min(right), left.max(right));
         // The last layer vote can predate a cancellation or deadline.
         // Only the ranks about to migrate need an additional boundary vote.
+        let boundary_started = Instant::now();
         let stop = self.collective_stop(boundary_stop())?;
         if stop != 0 {
             return Ok(stop);
@@ -2525,7 +2562,7 @@ impl SegmentedDistributedBfs {
             rank
         };
         let moving = donor != rank;
-        let migration_started = std::time::Instant::now();
+        let migration_started = Instant::now();
         let mut after = before.clone();
         for owner in &mut after {
             if *owner == left {
@@ -2559,10 +2596,31 @@ impl SegmentedDistributedBfs {
         )?;
         copies.retain(|copy| copy.source != copy.destination);
         let stream = self.base.stream.ptr;
+        let current_bank = (self.depth % 2) as usize;
+        let committed_banks = (self.dense_owner_previous_counts.len() == world).then(|| {
+            let banks_at = |peer: usize| {
+                owner_swap_banks(
+                    current_bank,
+                    self.counts[peer],
+                    self.dense_owner_previous_counts[peer],
+                )
+            };
+            (banks_at(rank), banks_at(donor))
+        });
         let mut forced_budget = None;
         let allocation = (|| -> Result<_> {
             if before.get(bitmap.owner as usize) != Some(&rank) {
                 return Err("BITMAP_MIGRATION_OWNER_MAP".into());
+            }
+            // Both bank counts were already exchanged when their respective
+            // layers committed. Each rank checks its own physical banks before
+            // any rank can use the cached counts to move them.
+            if let Some((local, _)) = committed_banks {
+                if local != self.bank_totals
+                    || local[0].saturating_add(local[1]) > source_rows[rank]
+                {
+                    return Err("BITMAP_MIGRATION_FRONTIER_COUNT".into());
+                }
             }
             let packet = self
                 .packet
@@ -2630,7 +2688,9 @@ impl SegmentedDistributedBfs {
             }
             Err(_) => 2,
         };
+        let prepare_finished = Instant::now();
         let decision = self.vote(local_status)?;
+        let prepare_voted = Instant::now();
         if forced {
             self.dense_owner_migrations
                 .forced_preparations
@@ -2669,64 +2729,12 @@ impl SegmentedDistributedBfs {
             }
         }
         let (planes, staged_bytes, packet) = allocation?;
-
-        // The preparation vote drains this stream before the gather. A
-        // pageable copy on the default stream would not order either operation.
-        let counters_staged = crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-            cudaMemcpyAsync(
-                self.control.at(32),
-                self.bank_totals.as_ptr().cast(),
-                2 * size_of::<u64>(),
-                1,
-                stream,
-            )
-        });
-        if self.vote(u32::from(counters_staged.is_err()))? != 0 {
-            counters_staged?;
-            return Err("BITMAP_MIGRATION_COUNTER_STAGE".into());
-        }
-        counters_staged?;
-        let mut bank_counts = vec![0u64; 2 * world];
-        let submitted = (|| -> Result<()> {
-            crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
-                mgbfs_nccl_all_gather_pair_u64(
-                    self.comm.ptr,
-                    self.control.at(32),
-                    self.control.at(64),
-                    stream,
-                )
-            })?;
-            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                cudaMemcpyAsync(
-                    bank_counts.as_mut_ptr().cast(),
-                    self.control.at(64),
-                    bank_counts.len() * size_of::<u64>(),
-                    2,
-                    stream,
-                )
-            })
-        })();
-        if let Err(error) = submitted.and_then(|()| self.wait_boundary_stream()) {
-            if !self.comm.aborted.get() {
-                self.signal_packet_failure();
-            }
-            // Keep the readback buffer live even if submission fails before
-            // the boundary wait can take responsibility for draining it.
-            self.comm.abort_and_drain(stream);
-            return Err(error);
-        }
-        let banks = [bank_counts[donor * 2], bank_counts[donor * 2 + 1], 0];
-        let current_bank = (self.depth % 2) as usize;
-        if bank_counts
-            .chunks_exact(2)
-            .enumerate()
-            .any(|(rank, counts)| {
-                counts[current_bank] != self.counts[rank]
-                    || counts[0].saturating_add(counts[1]) > source_rows[rank]
-            })
-        {
-            return Err("BITMAP_MIGRATION_FRONTIER_COUNT".into());
-        }
+        let banks = if let Some((_, incoming)) = committed_banks {
+            incoming
+        } else {
+            self.gather_dense_owner_banks(donor, current_bank, &source_rows)?
+        };
+        let bank_sync_finished = Instant::now();
         let stop = self.copy_dense_owner_planes(
             planes.as_ref(),
             &copies,
@@ -2737,6 +2745,7 @@ impl SegmentedDistributedBfs {
         if stop != 0 {
             return Ok(stop);
         }
+        let exchange_finished = Instant::now();
         let updated_map: Vec<_> = after.into_iter().map(|rank| rank as u32).collect();
         let uploaded = (|| -> Result<()> {
             let map_bytes = std::mem::size_of_val(updated_map.as_slice());
@@ -2795,6 +2804,7 @@ impl SegmentedDistributedBfs {
             return Err("BITMAP_MIGRATION_PUBLICATION".into());
         }
         uploaded?;
+        let publish_finished = Instant::now();
 
         let range = |bank: usize| {
             (banks[bank] != 0)
@@ -2861,7 +2871,21 @@ impl SegmentedDistributedBfs {
             0
         };
         let observed_ns = u64::from(observed_micros) * 1_000;
+        let installed = Instant::now();
         let migrations = &mut self.dense_owner_migrations;
+        if migrations.first_cutover_timing.is_none() {
+            migrations.first_cutover_timing = Some(OwnerCutoverTiming {
+                reused_committed_bank_counts: committed_banks.is_some(),
+                entry_vote_ns: elapsed_ns(boundary_started, migration_started),
+                prepare_ns: elapsed_ns(migration_started, prepare_finished),
+                prepare_vote_ns: elapsed_ns(prepare_finished, prepare_voted),
+                bank_sync_ns: elapsed_ns(prepare_voted, bank_sync_finished),
+                plane_exchange_rebuild_ns: elapsed_ns(bank_sync_finished, exchange_finished),
+                publish_ns: elapsed_ns(exchange_finished, publish_finished),
+                install_retire_ns: elapsed_ns(publish_finished, installed),
+                local_total_ns: elapsed_ns(boundary_started, installed),
+            });
+        }
         migrations
             .generation_rates
             .invalidate_moved_ranks(left, right);
@@ -2889,6 +2913,75 @@ impl SegmentedDistributedBfs {
             self.rank, self.depth, bitmap.owner
         );
         Ok(0)
+    }
+
+    /// A forced swap can run with adaptation disabled and no retained count
+    /// history. Read both banks from each rank in that case.
+    fn gather_dense_owner_banks(
+        &mut self,
+        donor: usize,
+        current_bank: usize,
+        source_rows: &[u64],
+    ) -> Result<[u64; 3]> {
+        use mgbfs_cuda::ffi::mgbfs_nccl_all_gather_pair_u64;
+
+        let stream = self.base.stream.ptr;
+        let counters_staged = crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+            cudaMemcpyAsync(
+                self.control.at(32),
+                self.bank_totals.as_ptr().cast(),
+                2 * size_of::<u64>(),
+                1,
+                stream,
+            )
+        });
+        // The vote drains the same stream before any rank issues the gather.
+        if self.vote(u32::from(counters_staged.is_err()))? != 0 {
+            counters_staged?;
+            return Err("BITMAP_MIGRATION_COUNTER_STAGE".into());
+        }
+        counters_staged?;
+
+        let mut bank_counts = vec![0u64; 2 * source_rows.len()];
+        let submitted = (|| -> Result<()> {
+            crate::generic_native::checked!(mgbfs_nccl_all_gather_pair_u64, unsafe {
+                mgbfs_nccl_all_gather_pair_u64(
+                    self.comm.ptr,
+                    self.control.at(32),
+                    self.control.at(64),
+                    stream,
+                )
+            })?;
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    bank_counts.as_mut_ptr().cast(),
+                    self.control.at(64),
+                    bank_counts.len() * size_of::<u64>(),
+                    2,
+                    stream,
+                )
+            })
+        })();
+        if let Err(error) = submitted.and_then(|()| self.wait_boundary_stream()) {
+            if !self.comm.aborted.get() {
+                self.signal_packet_failure();
+            }
+            // Keep the readback buffer live even if submission fails before
+            // the boundary wait can take responsibility for draining it.
+            self.comm.abort_and_drain(stream);
+            return Err(error);
+        }
+        if bank_counts
+            .chunks_exact(2)
+            .enumerate()
+            .any(|(rank, counts)| {
+                counts[current_bank] != self.counts[rank]
+                    || counts[0].saturating_add(counts[1]) > source_rows[rank]
+            })
+        {
+            return Err("BITMAP_MIGRATION_FRONTIER_COUNT".into());
+        }
+        Ok([bank_counts[donor * 2], bank_counts[donor * 2 + 1], 0])
     }
 
     /// Populate independently allocated bitmap planes at a drained layer boundary.
