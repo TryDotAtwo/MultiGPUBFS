@@ -520,26 +520,24 @@ class _XorHammingLayers:
         weights = {group: Counter() for group in groups if dimensions[group]}
         for mask in nonzero:
             weights[owner[mask & -mask]][mask.bit_count()] += 1
+        # Preserve the existing single-relation plan when it covers every
+        # block. These factors can still participate in a mixed product.
+        if all(set(counts) == {1, group.bit_count()} for group, counts in weights.items()):
+            return ()
 
         blocks = []
         for group, counts in weights.items():
-            block = cls.compile(group, counts, 1 << dimensions[group], len(weights) == 1, check)
+            block = cls.compile(group, counts, 1 << dimensions[group], check)
             if block is None:
                 return ()
             blocks.append(block)
         return tuple(blocks)
 
     @classmethod
-    def compile(cls, axes, counts, domain, standalone, check):
+    def compile(cls, axes, counts, domain, check):
         width = axes.bit_count()
         if not counts or any(count != comb(width, weight) for weight, count in counts.items()):
             return None
-        if standalone and set(counts) == {1, width}:
-            # The unit moves and their sum have exactly one generator
-            # relation. Keep the existing single-relation traversal and
-            # shortest-word certificates for this case.
-            return None
-
         move_weights = sorted(counts)
         distances = [0] + [-1] * width
         parents = [None] * (width + 1)
