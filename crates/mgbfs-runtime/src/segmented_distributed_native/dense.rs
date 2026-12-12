@@ -70,6 +70,10 @@ pub(super) fn owner_swap_link_cost() -> (u64, u64) {
 pub(super) struct OwnerMigrations {
     pub(super) generation_rates: DenseOwnerGenerationRates,
     pub(super) pipeline_times: DenseOwnerPipelineTimes,
+    joint_rates: [Vec<u32>; 2],
+    joint_status: Option<&'static str>,
+    joint_delegation_saving_ns: Option<u64>,
+    joint_decision_depth: Option<u64>,
     forced_depths: Vec<u64>,
     forced_preparations: Vec<ForcedOwnerPreparation>,
     next_decision_depth: u64,
@@ -122,7 +126,21 @@ impl OwnerMigrations {
         }
     }
 
+    pub(super) fn record_generation_rates(&mut self, rates: Vec<u32>, joint: bool) {
+        if joint {
+            self.joint_rates[0] = std::mem::replace(&mut self.joint_rates[1], rates.clone());
+        }
+        self.generation_rates.record(rates);
+    }
+
     pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
+        if let Some(status) = self.joint_status {
+            report["dense_joint_adaptation_status"] = status.into();
+            report["dense_joint_adaptation_model"] = "one-layer-whole-owner-heuristic-v1".into();
+            report["dense_joint_adaptation_depth"] = serde_json::json!(self.joint_decision_depth);
+            report["dense_joint_delegation_max_model_saving_ns"] =
+                serde_json::json!(self.joint_delegation_saving_ns);
+        }
         if enabled {
             report["dense_owner_adaptation_enabled"] = true.into();
             report["dense_owner_adaptation_cost_model"] = if owner_pipeline_policy() {
@@ -2452,7 +2470,6 @@ impl SegmentedDistributedBfs {
             || self.ownership.is_some()
             || self.capacity_limit.is_some()
             || self.pack4.is_some()
-            || self.generation_staging.is_some()
             || !self.packet_supports_dense_owner_swap()
         {
             return Ok(0);
@@ -2461,7 +2478,7 @@ impl SegmentedDistributedBfs {
             return Ok(0);
         };
         let world = self.plan.world as usize;
-        let Some(dense) = &bitmap.dense else {
+        let Some(_) = &bitmap.dense else {
             return Ok(0);
         };
         if bitmap.domain.total < world as u64
@@ -2471,6 +2488,44 @@ impl SegmentedDistributedBfs {
         {
             return Ok(0);
         }
+        let joint = self.generation_staging.is_some();
+        if joint && !forced && (!owner_pipeline_policy() || owner_boundary_gather().is_none()) {
+            self.dense_owner_migrations.joint_status = Some("INCOMPLETE_PIPELINE_OBSERVATIONS");
+            self.dense_owner_migrations.joint_decision_depth = Some(self.depth);
+            return Ok(0);
+        }
+        let delegation_saving = if joint {
+            let ready = self
+                .generation_staging
+                .as_ref()
+                .is_some_and(|staging| staging.owner_cutover_ready());
+            let saving = ready
+                .then(|| {
+                    self.fixed_visited_delegation_saving(
+                        &self.dense_owner_previous_counts,
+                        &self.dense_owner_migrations.joint_rates,
+                    )
+                })
+                .flatten();
+            let migrations = &mut self.dense_owner_migrations;
+            migrations.joint_decision_depth = Some(self.depth);
+            migrations.joint_delegation_saving_ns =
+                saving.map(|ns| ns.min(u128::from(u64::MAX)) as u64);
+            migrations.joint_status = Some(if forced {
+                "FORCED_OWNER_MIGRATION"
+            } else {
+                "INCOMPLETE_OBSERVATIONS"
+            });
+            if !ready || !forced && saving.is_none() {
+                return Ok(0);
+            }
+            saving.unwrap_or(0)
+        } else {
+            0
+        };
+        let bitmap = self.bitmap.as_ref().ok_or("BITMAP_MIGRATION_LAYOUT")?;
+        let dense = bitmap.dense.as_ref().ok_or("BITMAP_MIGRATION_LAYOUT")?;
+        let migrations = &self.dense_owner_migrations;
         let partition =
             crate::permutation_bitmap::BitmapPartition::new(bitmap.domain.total, self.plan.world)?;
         let before: Vec<_> = self
@@ -2534,11 +2589,12 @@ impl SegmentedDistributedBfs {
                         &self.dense_owner_previous_counts,
                         (critical, rank),
                     );
-                    let saving = if owner_pipeline_policy() {
+                    let saving = if owner_pipeline_policy() || joint {
                         producer_saving.min(migrations.pipeline_times.saving_cap((critical, rank)))
                     } else {
                         producer_saving
-                    };
+                    }
+                    .saturating_sub(delegation_saving);
                     // Each direction copies visited and both frontier banks. Use
                     // serialized cost as a conservative estimate even when links overlap.
                     let words =
@@ -2557,7 +2613,7 @@ impl SegmentedDistributedBfs {
                     let cost = model_cost.max(u128::from(observed_cost));
                     let forecast = owner_swap_generation_forecast(
                         saving,
-                        if owner_pipeline_policy() {
+                        if owner_pipeline_policy() || joint {
                             horizon.min(1)
                         } else {
                             horizon
@@ -2570,6 +2626,9 @@ impl SegmentedDistributedBfs {
                 })
                 .max_by_key(|&(gain, rank, _, _)| (gain, rank));
             let Some((_, candidate, saving, cost)) = best else {
+                if joint {
+                    self.dense_owner_migrations.joint_status = Some("FIXED_VISITED_RETAINED");
+                }
                 return Ok(0);
             };
             (critical, candidate, Some((saving, cost)))
@@ -2663,6 +2722,7 @@ impl SegmentedDistributedBfs {
                     self.plan.world,
                     bitmap.owner,
                     new_owner,
+                    joint,
                 )?;
             let device = bitmap.bits.device;
             if moving && self.segments[0].len() != 1 {
@@ -2752,6 +2812,10 @@ impl SegmentedDistributedBfs {
                     .dense_owner_migrations
                     .memory_rejections
                     .saturating_add(1);
+                if joint {
+                    self.dense_owner_migrations.joint_status =
+                        Some("OWNER_MIGRATION_MEMORY_REFUSED");
+                }
                 return Ok(0);
             }
             _ => {
@@ -2858,6 +2922,10 @@ impl SegmentedDistributedBfs {
             .expect("packet runtime prepared before owner publication")
             .publish_dense_owner_swap(packet);
         self.host_owner_map = updated_map;
+        if let Some(staging) = &mut self.generation_staging {
+            staging.owner_map_changed(self.depth);
+            self.generation_rates.fill(0);
+        }
         self.counts.swap(left, right);
         if self.dense_owner_previous_counts.len() == world {
             self.dense_owner_previous_counts.swap(left, right);
@@ -2921,6 +2989,14 @@ impl SegmentedDistributedBfs {
             .generation_rates
             .invalidate_moved_ranks(left, right);
         migrations.pipeline_times.invalidate();
+        migrations.joint_rates = Default::default();
+        if joint {
+            migrations.joint_status = Some(if forced {
+                "FORCED_OWNER_MIGRATION"
+            } else {
+                "OWNER_MIGRATION_SELECTED"
+            });
+        }
         migrations.depths.push(self.depth);
         migrations.swap_pairs.push(pair);
         migrations.sent_bytes = migrations.sent_bytes.saturating_add(sent_bytes);
