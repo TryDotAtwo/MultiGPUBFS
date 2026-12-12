@@ -467,11 +467,11 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     assert selection["speed_status"] == "UNVERIFIED"
 
 
-@pytest.mark.parametrize("basis_times_out, archive_without_pilots", [
-    (False, False), (True, False), (False, True),
+@pytest.mark.parametrize("basis_times_out, archive_without_pilots, owner_cuts_drift", [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
 ])
 def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
-    tmp_path, monkeypatch, basis_times_out, archive_without_pilots,
+    tmp_path, monkeypatch, basis_times_out, archive_without_pilots, owner_cuts_drift,
 ):
     from contextlib import nullcontext
     from subprocess import CompletedProcess
@@ -517,6 +517,14 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
         report = {"status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": sizes,
                   "bfs_seconds": 0.1 if geometry == winner else 1.0,
                   "rank_plans": [plan, plan], "graph_digest": actual.digest()}
+        if owner_cuts_drift:
+            cuts = [0, (1 << 31) if len(launched) <= 1 else (1 << 30), 1 << 32]
+            report.update(
+                world=2, owner_cuts=cuts,
+                segment_memory_by_rank=[
+                    dict(admitted_batch=geometry[1], admitted_owner_cuts=cuts.copy()) for _ in range(2)
+                ],
+            )
         if archive_without_pilots:
             report["state_archive"] = {"layer_sizes": sizes}
         return report
@@ -535,6 +543,18 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
         result = session.bfs(graph, save_all_states=archive_without_pilots)
+        if owner_cuts_drift:
+            pilot_count = len(pilots)
+            assert pilot_count > 0
+            assert result.report["execution_selection"]["production_hash_owner_cuts_confirmed"]
+            drift = session.bfs(graph).report["execution_selection"]
+            assert drift["reused"] and len(pilots) == pilot_count
+            assert drift["production_performance_status"] == "UNVERIFIED_OWNER_CUTS"
+            renewed = session.bfs(graph).report["execution_selection"]
+            assert not renewed.get("reused") and len(pilots) > pilot_count
+            assert renewed["production_prefix_confirmed"] and renewed["production_hash_owner_cuts_confirmed"]
+            assert renewed["selected"] == "hash_geometry_2_256"
+            return
     selection = result.report["execution_selection"]
     if archive_without_pilots:
         assert planned and not pilots and launched == [(1, 1024)]
