@@ -647,7 +647,8 @@ def test_cyclic_phase_composes_generation_and_frontier_without_ambient_dense():
 
     plans = catalog()
     phase_plans = {key: arm for key, arm in plans.items() if arm.recipe is not None}
-    assert set(phase_plans) == set(DENSE_COORDINATE_RECIPES)
+    assert set(phase_plans) == {key for key, recipe in DENSE_COORDINATE_RECIPES.items()
+                                if recipe.coordinates.candidate == DENSE_CYCLIC_PHASE_ARM}
     assert len(phase_plans) == 4
     assert phase_plans[DENSE_CYCLIC_PHASE_ARM].recipe.generation == "direct"
     materialized = f"{DENSE_CYCLIC_PHASE_ARM}_materialized"
@@ -734,6 +735,90 @@ def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit():
     assert excluded[control]["reason"] == "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM"
     assert plans[color].recipe.frontier_bits == 2
     assert plans[color].memory.workers.direct_rank == "1"
+
+def test_prime_phase_catalog_composes_reachable_coordinates_and_independent_generation(monkeypatch):
+    from multigpubfs import memory_admission as policy
+
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 4, 5, 3, 6, 7, 8], [0, 1, 2, 4, 5, 3, 7, 8, 6],
+         [1, 2, 0, 4, 5, 3, 6, 7, 8], list(range(9))], list(range(9)),
+    )
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_CYCLIC_PHASE_ABI, policy.BITMAP_PRIME_PHASE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", policy.DENSE_COLOR_ABI,
+        policy.LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    diagnostics = {}
+
+    def compile(*, env=None, features=features, world=2, options=None, archive=False):
+        diagnostics.clear()
+        return policy.automatic_prime_phase(
+            graph, "maxmemory", features, env or {}, options or {},
+            lambda: [dict(free_bytes=1 << 20)] * world, compact_allowed=True,
+            save_all_states=archive, diagnostics=diagnostics,
+        )
+
+    arm = compile()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    assert len(plans) == 4 and arm.rank_domain == 9
+    assert diagnostics["ambient_phase_domain"] == 27
+    assert diagnostics["reachability"] == "FULL_PRIME_TRANSLATION_ORBIT_CERTIFICATE"
+    expected = dict(prime=3, rank=2, component_indices=[0, 1, 2], pivot_columns=[0, 1],
+                    basis=[[1, 0, 2], [0, 1, 1]], move_deltas=[[1, 1], [0, 1], [1, 1], [0, 0]],
+                    domain=9, full_reachable_orbit_certified=True)
+    for plan in plans.values():
+        assert plan.recipe.evidence()["coordinate_certificate"] == expected
+        _, env = plan.memory.compile_launch({})
+        assert env[policy.DENSE_PRIME_PHASE_ENV] == "1"
+        assert policy.DENSE_CYCLIC_PHASE_ENV not in env
+    materialized = plans[f"{policy.DENSE_PRIME_PHASE_ARM}_materialized"]
+    assert materialized.recipe.generation == "materialized"
+    assert materialized.memory.workers.direct_rank == "0"
+    assert any(plan.recipe.frontier_bits == 2 for plan in plans.values())
+    assert compile(world=1).memory.workers.local_direct_rank == "1"
+    baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
+    all_arms = policy.automatic_coordinate_arms(
+        graph, "balanced", features, {}, {}, lambda: [dict(free_bytes=1 << 20)] * 2,
+        compact_allowed=True,
+    )
+    compiled = compile_traversal_arms(
+        graph, "balanced", baseline, lambda _: baseline, features, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        coordinate_arms=all_arms,
+    )
+    assert set(plans) <= set(compiled) and policy.DENSE_CYCLIC_PHASE_ARM in compiled
+    assert compile(features=dict(features, **{policy.BITMAP_PRIME_PHASE_ABI: False})) is None
+    assert diagnostics["reason"] == "PRIME_PHASE_NATIVE_ABI_UNAVAILABLE"
+    for env in ({policy.DENSE_PRIME_PHASE_ENV: "0"}, {policy.DENSE_CYCLIC_PHASE_ENV: "1"}):
+        assert compile(env=env) is None
+    assert compile(options={"shards": 1}) is None
+    assert compile(archive=True) is None
+    monkeypatch.setattr(policy, "_prime_phase_transition_words", lambda *_: None)
+    assert compile().memory.workers.direct_rank == "0"
+    assert compile(world=1) is None
+    assert diagnostics["reason"] == "PRIME_PHASE_LOCAL_DIRECT_UNAVAILABLE"
+    assert compile(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
+    assert diagnostics["reason"] == "EXPLICIT_PRIME_PHASE_DIRECT_UNAVAILABLE"
+
+
+def test_prime_phase_word_bound_retains_labels_and_equal_multiset_phase_certificate():
+    from multigpubfs.memory_admission import _prime_phase_transition_words
+    from multigpubfs.permutation_coordinates import PrimePhaseCoordinates
+
+    # Equal-size multiset/phase components are admitted by the new span ABI,
+    # even when the ordinary cyclic-product recognizer keeps its old codec.
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 4, 5, 3], [0, 1, 2, 4, 5, 3], [1, 2, 0, 4, 5, 3], list(range(6))],
+        [0, 0, 1, 0, 0, 1],
+    )
+    coordinates = PrimePhaseCoordinates.compile(graph)
+    # Five label headers + five nonzero pivot deltas*3 + one shared period3 table.
+    words = 5 + 5 * 3 + 3
+    assert _prime_phase_transition_words(coordinates) == words
+    assert _prime_phase_transition_words(coordinates, limit=words) == words
+    assert _prime_phase_transition_words(coordinates, limit=words - 1) is None
+
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
     path = (4, 8, 2, 1, 7, 3, 5, 0, 6)
@@ -1790,6 +1875,7 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
 @pytest.mark.parametrize("code,batch,expected,status", [
     ("SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("GENERIC_DISTRIBUTED_NO_CAPACITY", None, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", 8, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", None, None, "ADMISSION_UNVERIFIED"),

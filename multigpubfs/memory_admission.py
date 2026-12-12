@@ -47,6 +47,9 @@ BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_CYCLIC_PHASE_ABI = "bitmap_dense_cyclic_phase_v1"
 DENSE_CYCLIC_PHASE_ENV = "MGBFS_DENSE_CYCLIC_PHASE"
 DENSE_CYCLIC_PHASE_ARM = "ranked_dense_cyclic_phase"
+BITMAP_PRIME_PHASE_ABI = "bitmap_dense_prime_phase_span_v1"
+DENSE_PRIME_PHASE_ENV = "MGBFS_DENSE_PRIME_PHASE_SPAN"
+DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class DenseCoordinateCodec:
     worker_field: str
     receipt_codec: str
     selection_reason: str
+    certificate_field: str | None = None
 
 
 @dataclass(frozen=True)
@@ -72,13 +76,18 @@ class DenseTraversalRecipe:
     control: str | None = None
     color_control: bool = False
     logical_owners: tuple[int, ...] = ()
+    certificate: dict | None = None
 
     def evidence(self):
-        return {
+        evidence = {
             "coordinate_codec": self.coordinates.receipt_codec,
             "generation": self.generation, "frontier_bits": self.frontier_bits,
             "logical_owners": list(self.logical_owners),
         }
+        if self.coordinates.certificate_field is not None:
+            evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
+                            coordinate_certificate=self.certificate)
+        return evidence
 
     def lower(self, memory):
         workers = replace(memory.workers, **{self.coordinates.worker_field: "1"},
@@ -92,6 +101,10 @@ class DenseTraversalRecipe:
 CYCLIC_PHASE_COORDINATES = DenseCoordinateCodec(
     DENSE_CYCLIC_PHASE_ARM, BITMAP_CYCLIC_PHASE_ABI, DENSE_CYCLIC_PHASE_ENV, "cyclic_phase",
     "cyclic-phase-product-v1", "CERTIFIED_CYCLIC_PHASE_PRODUCT",
+)
+PRIME_PHASE_COORDINATES = DenseCoordinateCodec(
+    DENSE_PRIME_PHASE_ARM, BITMAP_PRIME_PHASE_ABI, DENSE_PRIME_PHASE_ENV, "prime_phase_span",
+    "prime-phase-span-v1", "CERTIFIED_PRIME_PHASE_SPAN", "bitmap_prime_phase_span",
 )
 # The legacy identity allows either generation only for old callers/receipts.
 # Newly compiled plans always bind one concrete generation before any pilot.
@@ -111,7 +124,10 @@ def coordinate_dense_recipes(codec):
     }
 
 
-DENSE_COORDINATE_RECIPES = coordinate_dense_recipes(CYCLIC_PHASE_COORDINATES)
+DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES)
+DENSE_COORDINATE_RECIPES = {
+    key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
+}
 
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
@@ -381,7 +397,8 @@ def explicit_frontier_environment(env):
         "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
     }
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
-               or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV)
+               or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV,
+                          "MGBFS_DENSE_XOR_PULL_GROUPED")
                for key in env if key not in infrastructure)
 
 
@@ -445,6 +462,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             diagnostics.update(status="EXCLUDED", reason=reason, **details)
         return None, None
 
+    if env.get(DENSE_PRIME_PHASE_ENV) == "1":
+        return reject("EXPLICIT_PRIME_PHASE_COORDINATES")
     if env.get(DENSE_CYCLIC_PHASE_ENV) == "1":
         return reject("EXPLICIT_CYCLIC_PHASE_COORDINATES")
     if options or explicit_frontier_environment(env):
@@ -625,6 +644,7 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
 
     if (options or explicit_frontier_environment(env)
             or env.get(DENSE_CYCLIC_PHASE_ENV) not in (None, "auto", "1")
+            or env.get(DENSE_PRIME_PHASE_ENV) == "1"
             or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
             or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
         return reject("EXPLICIT_CONFIGURATION")
@@ -672,9 +692,108 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
     )
 
 
+def _prime_phase_transition_words(coordinates, limit=8192):
+    """The exact bound of native PrimePhaseSpan::transition_program, including original labels."""
+    words = len(coordinates.move_deltas) + 1
+    tables = set()
+    for vector in coordinates.move_deltas:
+        for delta in vector:
+            if delta:
+                words += 3
+                if delta not in tables:
+                    tables.add(delta)
+                    words += coordinates.prime
+        if words > limit:
+            return None
+    return words if words <= limit else None
+
+
+def automatic_prime_phase(graph, preset, capabilities, env, options, load_inventory, *,
+                          compact_allowed=False, save_all_states=False, diagnostics=None):
+    """Offer the certified reachable prime-field translation span through the common catalog."""
+    def reject(reason, **details):
+        if diagnostics is not None:
+            diagnostics.update(status="EXCLUDED", reason=reason, **details)
+        return None
+
+    if (options or explicit_frontier_environment(env)
+            or env.get(DENSE_PRIME_PHASE_ENV) not in (None, "auto", "1")
+            or env.get(DENSE_CYCLIC_PHASE_ENV) == "1"
+            or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return reject("EXPLICIT_CONFIGURATION")
+    if not all(capabilities.get(feature) is True for feature in (
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI,
+    )):
+        return reject("PRIME_PHASE_NATIVE_ABI_UNAVAILABLE")
+    from .permutation_coordinates import PrimePhaseCoordinates
+
+    coordinates = PrimePhaseCoordinates.compile(graph)
+    if coordinates is None or not 1 < coordinates.domain < 1 << 64:
+        return reject("NO_PRIME_PHASE_TRANSLATION_CERTIFICATE")
+    ranks = load_inventory()
+    world = len(ranks)
+    if not 1 <= world <= min(128, coordinates.domain):
+        return reject("PRIME_PHASE_RANK_COUNT_UNSUPPORTED")
+    local = world == 1
+    if not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True):
+        return reject("PRIME_PHASE_COMPACT_TRANSPORT_UNAVAILABLE")
+    archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
+    if save_all_states and capabilities.get(archive_abi) is not True:
+        return reject("PRIME_PHASE_STATE_ARCHIVE_UNAVAILABLE")
+    direct = (
+        capabilities.get("bitmap_dense_product_rank_v1") is True
+        and capabilities.get("bitmap_dense_mixed_rank_v1") is True
+        and (not mixed_rank_requires_wide_abi(graph) or capabilities.get(BITMAP_MIXED_WIDE_ABI) is True)
+        and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+        and _prime_phase_transition_words(coordinates) is not None
+    )
+    if local and (not direct or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+        return reject("PRIME_PHASE_LOCAL_DIRECT_UNAVAILABLE")
+    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not direct:
+        return reject("EXPLICIT_PRIME_PHASE_DIRECT_UNAVAILABLE")
+    certificate = {
+        "prime": coordinates.prime, "rank": len(coordinates.basis),
+        "component_indices": list(coordinates.component_indices),
+        "pivot_columns": list(coordinates.pivot_columns),
+        "basis": [list(row) for row in coordinates.basis],
+        "move_deltas": [list(row) for row in coordinates.move_deltas],
+        "domain": coordinates.domain, "full_reachable_orbit_certified": True,
+    }
+    if diagnostics is not None:
+        diagnostics.update(reachability="FULL_PRIME_TRANSLATION_ORBIT_CERTIFICATE",
+                           ambient_phase_domain=coordinates.coordinates.domain)
+    return _coordinate_dense_catalog(
+        graph, preset, PRIME_PHASE_COORDINATES, coordinates, capabilities, env, ranks,
+        direct=direct, save_all_states=save_all_states, diagnostics=diagnostics,
+        storage_refusal="PRIME_PHASE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
+    )
+
+
+def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,
+                              compact_allowed=False, save_all_states=False, diagnostics=None):
+    """Use the same bounded exact-coordinate catalog in local and external sessions."""
+    arms = []
+    for codec, compile_coordinates in (
+        (CYCLIC_PHASE_COORDINATES, automatic_cyclic_phase),
+        (PRIME_PHASE_COORDINATES, automatic_prime_phase),
+    ):
+        status = {}
+        arm = compile_coordinates(
+            graph, preset, capabilities, env, options, load_inventory,
+            compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
+        )
+        if diagnostics is not None:
+            diagnostics[codec.candidate] = status
+        if arm is not None:
+            arms.append(arm)
+    return tuple(arms)
+
+
 def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,
                               direct, save_all_states, diagnostics=None,
-                              storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM"):
+                              storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM", certificate=None):
     """Compose already certified/negotiated coordinates with executable native operators.
 
     This is not a recognizer: its caller must establish the exact coordinate
@@ -706,7 +825,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         local_direct_rank="1" if local else None,
     )
     memory = TraversalMemory("permutation_bitmap", "atomic", codec.selection_reason, options, workers)
-    templates = coordinate_dense_recipes(codec)
+    templates = {key: replace(template, certificate=certificate)
+                 for key, template in coordinate_dense_recipes(codec).items()}
     recipe = replace(templates[codec.candidate],
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
     raw = [(recipe, recipe.lower(memory))]
@@ -1606,6 +1726,7 @@ class WorkerPlan:
     dense_weighted_rotation_multiset: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     cyclic_phase: Literal["0", "1"] | None = None
+    prime_phase_span: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1635,7 +1756,8 @@ class WorkerPlan:
             (WEIGHTED_ROTATION_ENV, self.dense_weighted_rotation),
             (WEIGHTED_ROTATION_MULTISET_ENV, self.dense_weighted_rotation_multiset),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
-            ("MGBFS_DENSE_CYCLIC_PHASE", self.cyclic_phase),
+            (DENSE_CYCLIC_PHASE_ENV, self.cyclic_phase),
+            (DENSE_PRIME_PHASE_ENV, self.prime_phase_span),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -2154,7 +2276,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
                            tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None,
-                           cyclic_phase_arm=None, excluded=None):
+                           cyclic_phase_arm=None, coordinate_arms=(), excluded=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
@@ -2171,10 +2293,11 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             )
         if rotation_arm is not None:
             arms[DENSE_WEIGHTED_ROTATION_ARM] = rotation_arm
-        if cyclic_phase_arm is not None:
-            for phase in (cyclic_phase_arm, *cyclic_phase_arm.alternatives):
-                key = phase.recipe.candidate if phase.recipe is not None else DENSE_CYCLIC_PHASE_ARM
-                arms[key] = phase
+        for coordinate_arm in (cyclic_phase_arm, *coordinate_arms):
+            if coordinate_arm is not None:
+                for phase in (coordinate_arm, *coordinate_arm.alternatives):
+                    key = phase.recipe.candidate if phase.recipe is not None else DENSE_CYCLIC_PHASE_ARM
+                    arms[key] = phase
         loop_free = _loop_free_hash_arm(
             graph, balanced, capabilities, env, world=world, save_all_states=save_all_states,
         )
