@@ -21,6 +21,7 @@ use std::{
     cell::Cell,
     ffi::c_void,
     mem::{size_of, size_of_val},
+    path::Path,
     ptr,
     rc::Rc,
 };
@@ -2176,7 +2177,7 @@ impl SegmentedDistributedBfs {
             None,
             ready,
             ArenaPurpose::Traversal,
-            false,
+            None,
             RootSpec::Single,
             false,
             None,
@@ -2207,7 +2208,7 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         path: bool,
-        save_all_states: bool,
+        archive_output: Option<&Path>,
         owner_weights: Option<&[u64]>,
         weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
@@ -2228,7 +2229,7 @@ impl SegmentedDistributedBfs {
             cuts,
             ready,
             purpose,
-            save_all_states,
+            archive_output,
             RootSpec::Single,
             false,
             None,
@@ -2303,7 +2304,7 @@ impl SegmentedDistributedBfs {
             Some(cuts),
             ready,
             purpose,
-            false,
+            None,
             RootSpec::Single,
             true,
             None,
@@ -2323,7 +2324,7 @@ impl SegmentedDistributedBfs {
             Some(cuts),
             &ready.reverse(),
             purpose,
-            false,
+            None,
             RootSpec::Targets(targets),
             true,
             Some(&forward),
@@ -2344,7 +2345,7 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         purpose: ArenaPurpose,
-        save_all_states: bool,
+        archive_output: Option<&Path>,
         roots: RootSpec<'_>,
         paired: bool,
         primary: Option<&Self>,
@@ -2363,7 +2364,7 @@ impl SegmentedDistributedBfs {
             cuts,
             ready,
             purpose,
-            save_all_states,
+            archive_output,
             roots,
             paired,
             primary,
@@ -2384,13 +2385,14 @@ impl SegmentedDistributedBfs {
         cuts: Option<&[u64]>,
         ready: &crate::segmented_host_ready::HostAgreement,
         purpose: ArenaPurpose,
-        save_all_states: bool,
+        archive_output: Option<&Path>,
         roots: RootSpec<'_>,
         paired: bool,
         primary: Option<&Self>,
         owner_weights: Option<&[u64]>,
         weighted_dense_owner_ends: Option<&[u64]>,
     ) -> Result<Self> {
+        let save_all_states = archive_output.is_some();
         let (g, csr_shard, csr_root, csr_sender_filter) = match input {
             ArenaInput::Implicit(graph) => (Some(graph), None, None, CsrSenderFilter::Off),
             ArenaInput::Csr {
@@ -2663,12 +2665,12 @@ impl SegmentedDistributedBfs {
             {
                 return Err("SEGMENTED_PLAN_SHAPE".into());
             }
-            let cold = if csr.is_some() {
+            let mut cold = if csr.is_some() {
                 None
             } else {
                 ColdHistorySpec::from_env(rank, p.world)?
             };
-            if let Some(spec) = &cold {
+            if let Some(spec) = &mut cold {
                 if route_provenance
                     || bitmap_mode
                     || p.compact_transport
@@ -2678,8 +2680,8 @@ impl SegmentedDistributedBfs {
                 {
                     return Err("EXACT_HISTORY_REQUIRES_BATCH_EXACT_TRAVERSAL".into());
                 }
-                if save_all_states && spec.is_tmpfs() {
-                    return Err("EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS".into());
+                if let Some(output) = archive_output.filter(|_| spec.is_tmpfs()) {
+                    spec.admit_split_archive(output, p.world)?;
                 }
                 p.history_layers = 3;
             }

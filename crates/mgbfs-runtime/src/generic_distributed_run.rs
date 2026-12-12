@@ -2220,7 +2220,7 @@ fn run_segmented(
             launch.owner_cuts.as_deref(),
             ready,
             nearest,
-            launch.save_all_states,
+            launch.save_all_states.then_some(output),
             launch.segmented_owner_weights.as_deref(),
             launch.weighted_dense_owner_ends.as_deref(),
         )?;

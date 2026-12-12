@@ -3,7 +3,9 @@ import hashlib,json,os,secrets,shutil,socket,subprocess,tempfile,time,signal
 from pathlib import Path
 from .process_control import PilotWallDeadline, check_graph_admission, query as native_query, run as native_run
 from .graph_definition import _normalize_graph
-from .host_memory import HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV, STATE_ARCHIVE_DISK_ENV
+from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV,
+                          STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
+                          parse_archive_disk_budget)
 from .memory_admission import (
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
@@ -11,7 +13,7 @@ from .memory_admission import (
  BITMAP_RELATIVE_ADJACENT_ABI, BITMAP_WEIGHTED_ADJACENT_ABI, BITMAP_WEIGHTED_INTERVAL_ABI, BITMAP_WEIGHTED_ORDINAL_ABI,
  BITMAP_WEIGHTED_GENERATION_ABI,
  BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI,
- COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
+ COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_ARCHIVE_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, COLD_HISTORY_TMPFS_GROUPS_ABI,
  DENSE_COLOR_BITS_ENV, DENSE_GROUPED_COLOR_ABI, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
  WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
  BitmapOwnerLayout, TraversalOutput,
@@ -517,12 +519,19 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  tmpfs_history=HISTORY_TMPFS_ENV in strategy_source
  tmpfs_cgroup=HISTORY_TMPFS_CGROUP_ENV in strategy_source
  tmpfs_groups=HISTORY_TMPFS_GROUPS_ENV in strategy_source
+ split_archive=tmpfs_history and save_all_states
  if tmpfs_cgroup and not tmpfs_history:
   raise ValueError('EXACT_HISTORY_TMPFS_CGROUP_REQUIRES_TMPFS')
  if tmpfs_groups and (not cold_history or not tmpfs_history or not tmpfs_cgroup):
   raise ValueError('EXACT_HISTORY_TMPFS_GROUPS_INVALID')
- if tmpfs_history and (not cold_history or save_all_states):
+ if tmpfs_history and (not cold_history or split_archive and (external or tmpfs_groups or not tmpfs_cgroup)):
   raise ValueError('EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS')
+ if split_archive:
+  archive_cap=parse_archive_disk_budget(strategy_source.get(STATE_ARCHIVE_DISK_ENV))
+  if archive_cap is None:
+   raise ValueError('EXACT_HISTORY_TMPFS_ARCHIVE_REQUIRES_DISK_BUDGET')
+  if archive_cap<archive_finalization_reserve(graph.state_elements):
+   raise ValueError('STATE_ARCHIVE_DISK_BUDGET: limit is below the finalization reserve')
  if cold_history:
   if (_path_targets is not None or backend not in ('auto','generic')
       or memory_backend is not None and _normalize_memory_backend(memory_backend)!='segmented24'
@@ -763,6 +772,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if tmpfs_groups and (not external or capabilities.get(COLD_HISTORY_TMPFS_GROUPS_ABI) is not True
                       or capabilities.get('segmented_exact_cold_history_rank_budget_v1') is not True):
    raise RuntimeError('EXACT_HISTORY_TMPFS_GROUPS_NATIVE_UNAVAILABLE')
+  if split_archive and capabilities.get(COLD_HISTORY_TMPFS_ARCHIVE_ABI) is not True:
+   raise RuntimeError('EXACT_HISTORY_TMPFS_ARCHIVE_NATIVE_UNAVAILABLE: update the native runtime')
   native_env.pop(_COLD_HISTORY_RANK_BUDGET,None)
   if external and cold_history and capabilities.get('segmented_exact_cold_history_rank_budget_v1') is True:
    native_env[_COLD_HISTORY_RANK_BUDGET]='1'
@@ -868,6 +879,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      bitmap_owner_layout is None and autotune and frontier_format=='dense' and _registry_recipe is None)
  owner_kind=bitmap_owner_interval_kind(graph) if owner_auto_requested or owner_suffix is not None else None
  owner_world=int(os.environ['WORLD_SIZE']) if external else len(selected or devices or ())
+ if split_archive:
+  archive_space=cold_history_inventory(Path(output).absolute().parent)
+  if archive_space is None:
+   raise ValueError('EXACT_HISTORY_TMPFS_ARCHIVE_REQUIRES_LOCAL_DISK')
+  archive_cap=parse_archive_disk_budget(native_env.get(STATE_ARCHIVE_DISK_ENV))
+  if archive_cap is None or owner_world<1 or archive_cap*owner_world>archive_space['disk_bytes']:
+   raise ValueError('EXACT_HISTORY_TMPFS_ARCHIVE_DISK_CAPACITY')
  if interval_generation_v2 and not 3<=owner_world<=128:
   raise ValueError('BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY')
  if weighted_generation and owner_world!=2:
