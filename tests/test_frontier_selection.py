@@ -1163,6 +1163,80 @@ def test_binary_matrix_sparse_pull_uses_native_pivot_peers_for_workspace():
     )
 
 
+def test_mixed_pull_pins_sparse_exchange_when_only_peer_workspace_fits():
+    from itertools import zip_longest
+
+    from multigpubfs.memory_admission import (
+        DENSE_PULL_SPARSE_ENV, MAX_DENSE_PULL_WORKSPACE_BYTES, TraversalMemory, compile_traversal_arms,
+    )
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    world, factors = 16, 18
+    identity = list(range(3 * factors))
+    start = [0, 0, 1] * factors
+
+    def swap(*left):
+        move = identity.copy()
+        for index in left:
+            move[index], move[index + 1] = move[index + 1], move[index]
+        return move
+
+    # Local adjacent swaps have delta +/-1 in each ternary factor. Couple
+    # the nine factors with weights +/-3 and +/-5 mod 16. Their joint moves
+    # add precisely the peer offsets +/-2 and 8 to the eight odd offsets.
+    moves = [swap(index) for index in identity if index % 3 != 2]
+    weights = [pow(3, factors - index - 1, world) for index in range(factors)]
+    thirds = [3 * index for index, value in enumerate(weights) if value in (3, 13)]
+    fifths = [3 * index for index, value in enumerate(weights) if value in (5, 11)]
+    connected = [index for pair in zip_longest(thirds, fifths) for index in pair if index is not None]
+    moves.extend(swap(left, right) for left, right in zip(connected, connected[1:]))
+    graph = GraphDefinition.permutation(moves, start)
+    wide = GraphDefinition.permutation(moves + [swap(*thirds[:2])], start)
+    coordinates = PermutationCoordinates.compile(graph)
+    domain = coordinates.domain
+    slice_bytes = 8 * ((domain // world + 63) // 64)
+    peers = coordinates.predecessor_owner_peers(world)
+    assert domain == 3 ** factors and len(peers) == 11
+    assert slice_bytes * len(peers) <= MAX_DENSE_PULL_WORKSPACE_BYTES < slice_bytes * world
+    assert len(PermutationCoordinates.compile(wide).predecessor_owner_peers(world)) == 13
+
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "bitmap_dense_mixed_wide_states_v1",
+        "bitmap_dense_mixed_pull_v1", "bitmap_dense_mixed_uneven_pull_v1", "bitmap_dense_mixed_sparse_pull_v1",
+        "segmented_packet_transport_v1",
+    ), True)
+    inventory = [{"free_bytes": 1 << 30}] * world
+    baseline = TraversalMemory("segmented24", "atomic", "DEFAULT", {})
+
+    def portfolio(definition, features, env, *, archive=False):
+        dense, geometry = automatic_dense(definition, features, env, {}, lambda: inventory, compact_allowed=True)
+        assert geometry == (domain, False)
+        return compile_traversal_arms(
+            definition, "balanced", baseline, lambda _: baseline, features, env, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=archive, world=world,
+            dense=dense, dense_geometry=geometry, dense_inventory=inventory,
+        )
+
+    arms = portfolio(graph, capabilities, {})
+    push = arms["ranked_dense_mixed_push"].memory.compile_launch({})
+    assert push[0]["shards"] == 1
+    assert arms["ranked_dense_mixed_pull"].memory.compile_launch({}) == (
+        push[0], {**push[1], "MGBFS_DENSE_XOR_PULL": "mixed-auto", DENSE_PULL_SPARSE_ENV: "1"},
+    )
+    explicit = {DENSE_PULL_SPARSE_ENV: "1"}
+    pinned = portfolio(graph, capabilities, explicit)["ranked_dense_mixed_pull"]
+    assert pinned.memory.workers.xor_pull_sparse_exchange is None
+    assert pinned.memory.compile_launch(explicit)[1][DENSE_PULL_SPARSE_ENV] == "1"
+    for policy in ("0", "auto"):
+        assert "ranked_dense_mixed_pull" not in portfolio(graph, capabilities, {DENSE_PULL_SPARSE_ENV: policy})
+    assert "ranked_dense_mixed_pull" not in portfolio(wide, capabilities, {})
+    assert "ranked_dense_mixed_pull" not in portfolio(
+        graph, dict(capabilities, bitmap_dense_mixed_sparse_pull_v1=False), {},
+    )
+    assert "ranked_dense_mixed_pull" not in portfolio(graph, capabilities, {}, archive=True)
+
+
 def test_wide_mixed_rank_offers_live_candidates_only_with_matching_abi():
     cycles = 15
     start = [1, 0, 0] * cycles + [0, 1]
