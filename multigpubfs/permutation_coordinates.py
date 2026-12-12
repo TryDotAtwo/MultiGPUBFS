@@ -514,6 +514,11 @@ class _XorHammingLayers:
         counts = Counter(mask.bit_count() for mask in set(masks) if mask)
         if not counts or any(count != comb(width, weight) for weight, count in counts.items()):
             return None
+        if set(counts) == {1, width}:
+            # The unit moves and their sum have exactly one generator
+            # relation. Keep the existing single-relation traversal and
+            # shortest-word certificates for this case.
+            return None
 
         move_weights = sorted(counts)
         distances = [0] + [-1] * width
