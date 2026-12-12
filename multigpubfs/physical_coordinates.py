@@ -1,13 +1,16 @@
 """Bounded exact coordinate transforms and explicitly modeled physical layouts.
 
 This module has an actual host consumer, AffineCoordinates.compile_layout().
-It emits no native capability, runtime launch recipe or automatic candidate.
+It emits no native capability or automatic candidate. Explicit native requests
+remain certificates until a compatible runtime independently admits them.
 """
 
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from math import isfinite
 
-from .affine_coordinates import AffineBudgetExceeded, _Budget, _identity, _vector
+from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _vector
 from .matrix_coordinates import _inverse, _product
 
 
@@ -283,6 +286,65 @@ class AffineLayoutPlan:
     execution_status: str = "HOST_CERTIFICATE_ONLY"
     native_lowering: str = "PENDING_EXPLICIT_LAYOUT_ABI"
     measured_speed_status: str = "UNVERIFIED"
+
+    def native_request(self, canonical_certificate):
+        """Bind an explicit layout to the current native canonical hull ABI.
+
+        Native must independently recompute this digest and prove Q/ownership.
+        Producing a request changes neither execution nor speed status. The
+        factored matrix host codec has no matching physical native ABI yet.
+        """
+        changed = self.coordinates
+        source = changed.source if isinstance(changed, AffineBasisCoordinates) else changed
+        if (not isinstance(source, AffineCoordinates)
+                or source.adapter_kind not in ("matrix-left-gx", "cyclic-complete-local-tables", "permutation-symbols")
+                or source.matrix_structure is not None):
+            raise ValueError("AFFINE_LAYOUT_NATIVE_SOURCE_UNAVAILABLE")
+        width = len(source.basis)
+        if not 1 <= width <= 63 or not 1 < source.domain < 1 << 64:
+            raise ValueError("AFFINE_LAYOUT_NATIVE_DOMAIN")
+        expected = dict(
+            prime=source.prime, origin=list(source.origin), pivot_columns=list(source.pivot_columns),
+            basis=[list(row) for row in source.basis],
+            move_linear=[[list(row) for row in matrix] for matrix in source.move_linear],
+            move_deltas=[list(row) for row in source.move_deltas], domain=source.domain,
+            adapter=source.adapter_kind, domain_kind="invariant-affine-hull",
+            full_reachable_orbit_certified=source.full_orbit,
+        )
+
+        def encode(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+        try:
+            certificate = encode(canonical_certificate)
+        except (TypeError, ValueError) as error:
+            raise ValueError("AFFINE_LAYOUT_CANONICAL_BINDING") from error
+        # Comparing serialized types also rejects True in place of integer1.
+        if type(canonical_certificate) is not dict or certificate != encode(expected):
+            raise ValueError("AFFINE_LAYOUT_CANONICAL_BINDING")
+        proved = certify_affine_basis(source, self.transform, maximum_work=8_000_000)
+        inverse = tuple(_vector(row, width, source.prime) for row in self.inverse_transform)
+        if inverse != proved.inverse_transform:
+            raise ValueError("AFFINE_LAYOUT_INVERSE_PROOF")
+        if (changed.B, changed.P, changed.M, changed.c) != (proved.B, proved.P, proved.M, proved.c):
+            raise ValueError("AFFINE_LAYOUT_SELECTED_COORDINATES_PROOF")
+        owners = self.owner_axes
+        if (not isinstance(owners, tuple) or len(set(owners)) != len(owners)
+                or any(type(axis) is not int or not 0 <= axis < width for axis in owners)):
+            raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        identity = _identity(width)
+        for axis, row in enumerate(proved.transform):
+            if ((axis in owners and row != identity[axis])
+                    or axis not in owners and any(row[owner] for owner in owners)):
+                raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        request = encode(dict(
+            schema=1, prime=source.prime, r=width, transform=proved.transform,
+            inverse_transform=proved.inverse_transform, owner_axes=owners,
+            canonical_digest=sha256(certificate.encode("ascii")).hexdigest(),
+        ))
+        if len(request.encode("ascii")) > 24 << 10:
+            raise ValueError("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
+        return request
 
 
 def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_candidates=128,
