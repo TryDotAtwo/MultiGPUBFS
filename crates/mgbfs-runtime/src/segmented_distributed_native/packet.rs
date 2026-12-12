@@ -2577,6 +2577,7 @@ pub(super) struct PacketRuntime {
     wire_timing: Option<timing::WireTiming>,
     source_scratch: PacketSourceScratch,
     csr: Option<csr::Producer>,
+    csr_batch: Option<csr::CsrPacketBatch>,
     route_metadata: Option<PinnedStatus>,
     route_prefetch: Option<RoutePrefetch>,
     route_receive_progress: bool,
@@ -2605,15 +2606,13 @@ impl PacketRuntime {
         {
             return Err("CSR_PACKET_PRODUCER_CONFIG".into());
         }
-        let batch_packets = self.carousel.is_some()
-            && std::env::var("MGBFS_SEGMENT_CSR_PACKET_BATCH").as_deref() == Ok("1");
         self.csr = Some(csr::Producer::new(
             shard,
             queue_capacity,
             self.producer_rows,
             device,
             sender_filter,
-            batch_packets,
+            [self.carousel.is_some(), self.receive.is_some()],
         )?);
         Ok(())
     }
@@ -2819,6 +2818,7 @@ impl PacketRuntime {
             wire_timing: None,
             source_scratch: Default::default(),
             csr: None,
+            csr_batch: None,
             sent_packets: 0,
             sent_rows: 0,
             received_packets: 0,
@@ -3313,6 +3313,7 @@ impl PacketRuntime {
     ) {
         if let Some(csr) = &mut self.csr {
             csr.commit_sender_filter(source_depth, layer.csr_removed_remote_rows);
+            csr.commit_packet_batch(source_depth, layer.csr_packet);
         }
         if let Some(auto) = &mut self.auto_prefilter {
             let wide = self.config.wide_sender_filter_enabled();
@@ -3367,6 +3368,7 @@ pub(super) struct PacketLayerStats {
 #[derive(Clone, Copy, Default)]
 pub(super) struct RankPrefilterLayerStats {
     csr_removed_remote_rows: u64,
+    csr_packet: csr::PacketBatchLayer,
     raw_remote_rows: u64,
     filtered_waves: u64,
     filtered_remote_rows: u64,
@@ -4487,6 +4489,7 @@ impl SegmentedDistributedBfs {
         if terminal != 0 {
             return Err(PacketError::Terminal(terminal));
         }
+        transport.flush_expired_csr_packet(self.rank, stats)?;
         let offered = match transport.poll_transmit()? {
             TransmitPoll::Progressed => return Ok(true),
             TransmitPoll::Waiting => return Ok(false),
@@ -5318,6 +5321,10 @@ impl SegmentedDistributedBfs {
         // Keep both pinned allocations and the reusable device tile alive
         // while either route stream cleanup or cancellation can reference them.
         transport.csr = csr;
+        if execution.is_err() {
+            // The draft has no offer. Abort/drain protects its device storage.
+            transport.csr_batch = None;
+        }
         self.remote_records_sent = transport.sent_rows;
         if execution.is_ok() {
             transport.epoch += 1;
