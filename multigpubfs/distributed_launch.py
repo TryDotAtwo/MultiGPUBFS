@@ -913,7 +913,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                       _compact_path_env,_rank_launch_config,
                       _receipt,_with_packet_job_token)
  from .memory_admission import (
-  WEIGHTED_INTERVAL_ENV, WEIGHTED_ROTATION_MULTISET_ENV, weighted_interval_action, weighted_rotation_admitted,
+  WEIGHTED_INTERVAL_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
+  weighted_generation_requested, weighted_interval_action, weighted_rotation_admitted,
  )
  from .cluster import current_cluster
  cluster=current_cluster()
@@ -1202,7 +1203,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       if weighted_ends is None:
        raise RuntimeError('BITMAP_OWNER_WEIGHTED_INTERVAL_RECEIPT_MISMATCH')
       _check_weighted_bitmap_owner_receipt(result,weighted_ends,action=weighted_interval_action(phase_env),
-                                           admitted_rotation=config.get('bitmap_rotation_rank'))
+                                           admitted_rotation=config.get('bitmap_rotation_rank'),
+                                           require_generation=weighted_generation_requested(phase_env))
      if owner_selection is not None and owner_selection['status'] in (
              'OWNER_LAYOUT_MEASURED_PREFIX_WINNER','OWNER_LAYOUT_BASELINE_FASTER','OWNER_LAYOUT_REUSED_MEASURED_PREFIX'):
       batches=[row.get('admitted_batch') for row in result['segment_memory_by_rank']]
