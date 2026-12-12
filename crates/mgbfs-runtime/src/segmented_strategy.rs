@@ -853,6 +853,16 @@ pub fn bitmap_dense_ranked_colors_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_grouped_colors_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        crate::segmented_distributed_native::dense_grouped_colors_capability()
+            && bitmap_dense_grouped_prefix_abi_ready()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_local_direct_rank_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

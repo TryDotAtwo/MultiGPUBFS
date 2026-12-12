@@ -58,7 +58,11 @@ pub(crate) fn dense_bitmap_capability() -> bool {
 }
 
 pub(crate) fn dense_colors_capability() -> bool {
-    dense_bitmap_capability() && dense::DenseColorFns::load().is_some()
+    dense_bitmap_capability() && dense::DenseColorFns::load(false).is_some()
+}
+
+pub(crate) fn dense_grouped_colors_capability() -> bool {
+    dense_colors_capability() && dense::DenseColorFns::load(true).is_some()
 }
 
 fn generation_device_identity(device: u32) -> Result<(String, String)> {
@@ -3382,8 +3386,6 @@ impl SegmentedDistributedBfs {
                     {
                         return Err("DENSE_COLOR_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
                     }
-                    let fns =
-                        dense::DenseColorFns::load().ok_or("DENSE_COLOR_NATIVE_ABI_MISSING")?;
                     if dense_fns.is_none()
                         || route_provenance
                         || save_all_states
@@ -3398,10 +3400,18 @@ impl SegmentedDistributedBfs {
                         || !dense::owner_swap_depths().is_empty()
                         || packet::generation_transfer_cap() != 0
                         || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
-                        || std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() == Ok("grouped")
                     {
                         return Err("DENSE_COLOR_REQUIRES_DIRECT_RANK_PUSH".into());
                     }
+                    let fns = match std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() {
+                        Ok("grouped") => dense::DenseColorFns::load(true)
+                            .ok_or("DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING")?,
+                        Ok("flat" | "auto") | Err(std::env::VarError::NotPresent) => {
+                            dense::DenseColorFns::load(false)
+                                .ok_or("DENSE_COLOR_NATIVE_ABI_MISSING")?
+                        }
+                        _ => return Err("DENSE_BITMAP_PREFIX_OPTION".into()),
+                    };
                     let config = packet_config
                         .as_mut()
                         .filter(|config| {
@@ -4316,8 +4326,8 @@ impl SegmentedDistributedBfs {
                 let active_index = dense::active_index_requested();
                 let dense_workspace = dense_fns
                     .map(|fns| {
-                        if color_fns.is_some() {
-                            fns.color_workspace(owner_len)
+                        if let Some(colors) = color_fns {
+                            fns.color_workspace(owner_len, colors)
                         } else {
                             fns.admitted_workspace(owner_len, active_index, bytes, available)
                         }

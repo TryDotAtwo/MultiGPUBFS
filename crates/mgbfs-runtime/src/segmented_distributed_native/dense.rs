@@ -368,10 +368,11 @@ pub(super) struct DenseColorFns {
     materialize: ColorMaterialize,
     retire: ColorRetire,
     pub(super) owner: BitmapPacketOwnerFn,
+    grouped: bool,
 }
 
 impl DenseColorFns {
-    pub(super) fn load() -> Option<Self> {
+    pub(super) fn load(grouped: bool) -> Option<Self> {
         macro_rules! load {
             ($name:literal, $ty:ty) => {{
                 let address = symbol(concat!($name, "\0").as_bytes());
@@ -382,11 +383,24 @@ impl DenseColorFns {
             }};
         }
         Some(Self {
-            prefix: load!("mgbfs_dense_color_prefix_v1", ColorPrefix),
-            select: load!("mgbfs_dense_color_select_local_v1", ColorSelect),
-            materialize: load!("mgbfs_dense_color_materialize_v1", ColorMaterialize),
+            prefix: if grouped {
+                load!("mgbfs_dense_color_grouped_prefix_v1", ColorPrefix)
+            } else {
+                load!("mgbfs_dense_color_prefix_v1", ColorPrefix)
+            },
+            select: if grouped {
+                load!("mgbfs_dense_color_grouped_select_local_v1", ColorSelect)
+            } else {
+                load!("mgbfs_dense_color_select_local_v1", ColorSelect)
+            },
+            materialize: if grouped {
+                load!("mgbfs_dense_color_grouped_materialize_v1", ColorMaterialize)
+            } else {
+                load!("mgbfs_dense_color_materialize_v1", ColorMaterialize)
+            },
             retire: load!("mgbfs_dense_color_retire_v1", ColorRetire),
             owner: load!("mgbfs_bitmap_accept_color_packet_v1", BitmapPacketOwnerFn),
+            grouped,
         })
     }
 }
@@ -620,7 +634,17 @@ impl DenseFns {
         })
     }
 
-    pub(super) fn color_workspace(self, owner_len: u64) -> Result<DenseWorkspace> {
+    pub(super) fn color_workspace(
+        self,
+        owner_len: u64,
+        colors: DenseColorFns,
+    ) -> Result<DenseWorkspace> {
+        if colors.grouped {
+            let prefix_fns = self
+                .grouped
+                .ok_or("DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING")?;
+            return self.workspace(owner_len, false, prefix_fns);
+        }
         if owner_len.div_ceil(512) > i32::MAX as u64 {
             return Err("DENSE_COLOR_INDEX_RANGE".into());
         }
@@ -963,8 +987,8 @@ impl DenseBitmap {
         let stride = bank_bytes
             .checked_add(workspace.active.map_or(0, |layout| layout.header))
             .ok_or("DENSE_BITMAP_SIZE_OVERFLOW")?;
-        let buffers = if colors.is_some() {
-            debug_assert!(workspace.active.is_none() && !workspace.grouped);
+        let buffers = if let Some(colors) = colors {
+            debug_assert!(workspace.active.is_none() && workspace.grouped == colors.grouped);
             bank_bytes
         } else {
             stride.checked_mul(2).ok_or("DENSE_BITMAP_SIZE_OVERFLOW")?
@@ -1437,7 +1461,7 @@ impl DenseBitmap {
     ) -> Result<()> {
         if let Some(colors) = self.colors {
             self.index_reader(bank)?;
-            return crate::generic_native::checked!(mgbfs_dense_color_materialize_v1, unsafe {
+            return crate::generic_native::checked!(dense_color_materialize, unsafe {
                 (colors.materialize)(
                     self.bank(bank),
                     bitmap.owner_len,
@@ -1540,7 +1564,7 @@ impl DenseBitmap {
     ) -> Result<()> {
         if let Some(colors) = self.colors {
             self.index_reader(bank)?;
-            return crate::generic_native::checked!(mgbfs_dense_color_select_local_v1, unsafe {
+            return crate::generic_native::checked!(dense_color_select_local, unsafe {
                 (colors.select)(
                     self.bank(bank),
                     bitmap.owner_len,
