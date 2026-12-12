@@ -1,15 +1,18 @@
 #include <cuda_runtime.h>
+#include "csr_frontier_access.cuh"
 #include <cub/block/block_scan.cuh>
 #include <cstddef>
 #include <cstdint>
 
 namespace {
 
+using mgbfs_csr::edge_owner;
+using mgbfs_csr::max_parent_rows;
+
 constexpr uint32_t block_size = 256;
 constexpr uint32_t warp_size = 32;
 constexpr uint32_t degree_block_size = 128;
 constexpr uint32_t degree_warps = degree_block_size / warp_size;
-constexpr uint32_t max_parent_rows = 4096;
 constexpr uint32_t max_grid_blocks = 65535;
 constexpr uint32_t invalid_frontier = 1u;
 static_assert(block_size % warp_size == 0);
@@ -59,20 +62,6 @@ __global__ void csr_frontier_prefix(const uint64_t* parents, uint32_t rows,
     if (lane == 0 && carry > edge_count) atomicOr(error, invalid_frontier);
 }
 
-__device__ uint32_t edge_owner(const uint64_t* prefix, uint64_t edge, uint32_t low,
-                               uint32_t high) {
-    // Upper-bound search skips zero-degree parents even across repeated offsets.
-    while (low < high) {
-        const uint32_t mid = low + (high - low) / 2;
-        if (prefix[mid + 1] <= edge) {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    return low;
-}
-
 __global__ void csr_gather(const uint64_t* parents, uint32_t parent_rows,
                            const uint64_t* offsets, const uint64_t* destinations,
                            const uint64_t* prefix, uint64_t edge_begin, uint32_t edge_rows,
@@ -83,9 +72,8 @@ __global__ void csr_gather(const uint64_t* parents, uint32_t parent_rows,
         const uint64_t edge = edge_begin + index;
         if (edge >= total) break;
 
-        const uint32_t owner = edge_owner(prefix, edge, 0, parent_rows);
-        const uint64_t first = offsets[parents[owner]];
-        output[index] = destinations[first + (edge - prefix[owner])];
+        output[index] = mgbfs_csr::scalar_destination(
+            parents, parent_rows, offsets, destinations, prefix, edge);
     }
 }
 

@@ -118,6 +118,7 @@ pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_local_rank_v1\0";
 const BINARY_PARTITION_SYMBOL: &[u8] = b"mgbfs_segmented_compact_csr_binary_partition_v1\0";
 const FILTERED_PARTITION_SYMBOL: &str = "mgbfs_segmented_compact_csr_filtered_partition_v1";
+const FUSED_FILL_SYMBOL: &str = "mgbfs_segmented_compact_csr_fused_fill_v1";
 
 type PrefixFn = unsafe extern "C" fn(
     *const u64,
@@ -140,6 +141,28 @@ type GatherFn = unsafe extern "C" fn(
     *mut u64,
     *mut c_void,
 ) -> i32;
+type FusedFillFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u64,
+    *const CsrGatherView,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+
+#[repr(C)]
+struct CsrGatherView {
+    parents: *const u64,
+    offsets: *const u64,
+    destinations: *const u64,
+    prefix: *const u64,
+    edge_begin: u64,
+    parent_rows: u32,
+    reserved: u32,
+}
+const _: [(); 48] = [(); size_of::<CsrGatherView>()];
+
 type LayerPrefilterFn = unsafe extern "C" fn(
     *const DenseAdjacentRankArgs,
     *const u64,
@@ -237,6 +260,16 @@ struct DeviceAdjacency {
     gather_fn: GatherFn,
     gather_symbol: &'static str,
     gather_fallback: Option<&'static str>,
+    fused_fill: Option<FusedFillFn>,
+}
+
+enum CsrTileInput<'a> {
+    Resident {
+        device: &'a DeviceAdjacency,
+        parent_rows: u32,
+        edge_begin: u64,
+    },
+    Host(&'a [u64]),
 }
 
 pub(super) struct Producer {
@@ -244,7 +277,7 @@ pub(super) struct Producer {
     parents: PinnedStatus,
     destinations: PinnedStatus,
     edges: Vec<CsrEdge>,
-    device_ids: RawBuffer,
+    device_ids: Option<RawBuffer>,
     tile_rows: u32,
     packet_batch: PacketBatchPolicy,
     partition: CsrPartition,
@@ -252,6 +285,8 @@ pub(super) struct Producer {
     device_filter: Option<DeviceSenderFilter>,
     adjacency: Option<DeviceAdjacency>,
     adjacency_reason: &'static str,
+    fused_fill_requested: bool,
+    fused_fill_fallback: Option<&'static str>,
     committed_removed_remote_rows: u64,
     first_committed_removal_depth: Option<u64>,
 }
@@ -270,13 +305,18 @@ impl Producer {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
         }
         let partition = CsrPartition::from_environment(sender_filter)?;
+        let fused_fill_requested = match std::env::var("MGBFS_SEGMENT_CSR_FILL").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("staged") => false,
+            Ok("fused") => true,
+            _ => return Err("CSR_PACKET_FILL_OPTION".into()),
+        };
         let bytes = tile_rows as usize * size_of::<u64>();
         Ok(Self {
             shard,
             parents: PinnedStatus::try_new(bytes)?.ok_or("CSR_PACKET_PINNED_PARENTS")?,
             destinations: PinnedStatus::try_new(bytes)?.ok_or("CSR_PACKET_PINNED_DESTINATIONS")?,
             edges: vec![CsrEdge::default(); tile_rows as usize],
-            device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
+            device_ids: Some(RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?),
             tile_rows,
             packet_batch: PacketBatchPolicy {
                 mode: PacketBatchMode::from_environment(),
@@ -292,12 +332,19 @@ impl Producer {
             device_filter: None,
             adjacency: None,
             adjacency_reason: "host_requested",
+            fused_fill_requested,
+            fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
             committed_removed_remote_rows: 0,
             first_committed_removal_depth: None,
         })
     }
 
-    pub(super) fn configure_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+    pub(super) fn configure_adjacency(
+        &mut self,
+        device: i32,
+        reserve: u64,
+        peer_route: bool,
+    ) -> Result<()> {
         if self.sender_filter == CsrSenderFilter::DeviceLayer {
             self.device_filter = Some(DeviceSenderFilter::new(device, reserve)?);
         }
@@ -313,7 +360,31 @@ impl Producer {
             DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve)?
         };
         match selected {
-            Ok(adjacency) => {
+            Ok(mut adjacency) => {
+                if self.fused_fill_requested {
+                    if !peer_route {
+                        self.fused_fill_fallback = Some("world_size");
+                    } else if self.sender_filter != CsrSenderFilter::Off
+                        || !matches!(self.partition, CsrPartition::Stock)
+                    {
+                        self.fused_fill_fallback = Some("route_configuration");
+                    } else if adjacency.gather_symbol != "mgbfs_csr_gather_v1"
+                        || adjacency.gather_fallback.is_some()
+                    {
+                        self.fused_fill_fallback = Some("gather_configuration");
+                    } else {
+                        let fused_fill = load(b"mgbfs_segmented_compact_csr_fused_fill_v1\0");
+                        if fused_fill.is_null() {
+                            self.fused_fill_fallback = Some("native_abi");
+                        } else {
+                            adjacency.fused_fill = Some(unsafe {
+                                std::mem::transmute::<*mut c_void, FusedFillFn>(fused_fill)
+                            });
+                            self.device_ids = None;
+                            self.fused_fill_fallback = None;
+                        }
+                    }
+                }
                 self.adjacency = Some(adjacency);
                 self.adjacency_reason = "device_admitted";
             }
@@ -324,6 +395,10 @@ impl Producer {
     }
 
     pub(super) fn adjacency_receipt(&self, route_prefetch: bool) -> serde_json::Value {
+        let fused = self
+            .adjacency
+            .as_ref()
+            .is_some_and(|v| v.fused_fill.is_some());
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -331,6 +406,10 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
+            "device_fill": if fused { "fused" } else { "staged" },
+            "device_fill_symbol": fused.then_some(FUSED_FILL_SYMBOL),
+            "device_fill_fallback": self.fused_fill_fallback,
+            "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "partition_strategy": match self.partition {
                 CsrPartition::Binary(_) => "binary",
@@ -485,6 +564,7 @@ impl DeviceAdjacency {
             gather_fn: unsafe { std::mem::transmute::<*mut c_void, GatherFn>(gather_fn) },
             gather_symbol,
             gather_fallback,
+            fused_fill: None,
         }))
     }
 
@@ -543,6 +623,18 @@ impl DeviceAdjacency {
             )
         };
         crate::native_fault::finish(status)
+    }
+
+    fn gather_view(&self, parent_rows: u32, edge_begin: u64) -> CsrGatherView {
+        CsrGatherView {
+            parents: self.parents.ptr.cast(),
+            offsets: self.payload.ptr.cast(),
+            destinations: self.payload.at(self.destinations_at),
+            prefix: self.prefix.ptr.cast(),
+            edge_begin,
+            parent_rows,
+            reserved: 0,
+        }
     }
 }
 
@@ -950,7 +1042,7 @@ impl SegmentedDistributedBfs {
         if tile_rows == 0 {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
         }
-        let ids = device_ids.ptr.cast::<u64>();
+        let ids = device_ids.as_ref().map(|buffer| buffer.ptr.cast::<u64>());
         let destinations = unsafe {
             slice::from_raw_parts_mut(destinations.ptr.cast::<u64>(), tile_rows as usize)
         };
@@ -968,7 +1060,9 @@ impl SegmentedDistributedBfs {
                 let parents_count = (range.end - source).min(u64::from(tile_rows)) as u32;
                 let selected_ids = adjacency
                     .as_ref()
-                    .map_or(ids, |device| device.parents.ptr.cast());
+                    .map(|device| device.parents.ptr.cast())
+                    .or(ids)
+                    .ok_or("CSR_PACKET_DEVICE_IDS")?;
                 let error =
                     self.select_csr_parents(0, *range, source, parents_count, selected_ids)?;
                 let stream = self.route_stream.ptr;
@@ -1037,8 +1131,10 @@ impl SegmentedDistributedBfs {
                                 rows,
                                 tile_rows,
                                 filter_route,
-                                |stream| {
-                                    device.gather(parents_count, edge_begin, rows, ids, stream)
+                                CsrTileInput::Resident {
+                                    device,
+                                    parent_rows: parents_count,
+                                    edge_begin,
                                 },
                             )?;
                         }
@@ -1083,17 +1179,7 @@ impl SegmentedDistributedBfs {
                             retained as u32,
                             tile_rows,
                             filter_route,
-                            |stream| {
-                                crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                                    cudaMemcpyAsync(
-                                        ids.cast(),
-                                        upload.as_ptr().cast(),
-                                        std::mem::size_of_val(upload),
-                                        1,
-                                        stream,
-                                    )
-                                })
-                            },
+                            CsrTileInput::Host(upload),
                         )?;
                         (scanned, retained as u32)
                     };
@@ -1117,7 +1203,11 @@ impl SegmentedDistributedBfs {
                             rows,
                             tile_rows,
                             filter_route,
-                            |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
+                            CsrTileInput::Resident {
+                                device,
+                                parent_rows: parents_count,
+                                edge_begin,
+                            },
                         )?;
                         self.copy_route_metadata(
                             transport,
@@ -1347,11 +1437,11 @@ impl SegmentedDistributedBfs {
         transport: &PacketRuntime,
         route: PreexpandedRankRoute,
         slot: usize,
-        ids: *mut u64,
+        ids: Option<*mut u64>,
         rows: u32,
         tile_rows: u32,
         filter: Option<(&DeviceSenderFilter, Option<LayerPrefilterFn>)>,
-        prepare: impl FnOnce(*mut c_void) -> Result<()>,
+        input: CsrTileInput<'_>,
     ) -> Result<()> {
         let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
         let owners = bitmap
@@ -1376,11 +1466,46 @@ impl SegmentedDistributedBfs {
         crate::generic_native::checked!(cudaMemsetAsync, unsafe {
             cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
         })?;
-        prepare(stream)?;
-        // The matching metadata wait protects the producer's input through
-        // route completion.
+        // The matching metadata wait protects staged input or the shared
+        // resident parent slab. Output slot ownership is identical in both paths.
+        let fused = match &input {
+            CsrTileInput::Resident {
+                device,
+                parent_rows,
+                edge_begin,
+            } => device
+                .fused_fill
+                .map(|fill| (fill, device.gather_view(*parent_rows, *edge_begin))),
+            CsrTileInput::Host(_) => None,
+        };
+        let parent_locals = if let Some((_, view)) = &fused {
+            view.parents
+        } else {
+            let ids = ids.ok_or("CSR_PACKET_DEVICE_IDS")?;
+            match input {
+                CsrTileInput::Resident {
+                    device,
+                    parent_rows,
+                    edge_begin,
+                } => {
+                    device.gather(parent_rows, edge_begin, rows, ids, stream)?;
+                }
+                CsrTileInput::Host(upload) => {
+                    crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                        cudaMemcpyAsync(
+                            ids.cast(),
+                            upload.as_ptr().cast(),
+                            std::mem::size_of_val(upload),
+                            1,
+                            stream,
+                        )
+                    })?;
+                }
+            }
+            ids.cast_const()
+        };
         let args = DenseAdjacentRankArgs {
-            parent_locals: ids.cast_const(),
+            parent_locals,
             owner_map: ptr::null(),
             domain: bitmap.domain.total,
             owner_rows: bitmap.owner_len,
@@ -1395,7 +1520,22 @@ impl SegmentedDistributedBfs {
             error,
             output: output.records.ptr.cast(),
         };
-        if let Some((filter, partition)) = filter {
+        if let Some((fill, view)) = fused {
+            let scratch = scratch.ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
+            crate::native_fault::begin(FUSED_FILL_SYMBOL, file!(), line!());
+            let status = unsafe {
+                fill(
+                    &args,
+                    owners.device_ends.ptr.cast(),
+                    &view,
+                    scratch.ptr.cast(),
+                    scratch.bytes,
+                    tile_rows,
+                    stream,
+                )
+            };
+            crate::native_fault::finish(status)?;
+        } else if let Some((filter, partition)) = filter {
             filter.launch(
                 args,
                 owners.device_ends.ptr.cast(),

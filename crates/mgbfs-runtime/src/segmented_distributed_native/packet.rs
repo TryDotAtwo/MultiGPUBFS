@@ -2650,10 +2650,11 @@ impl PacketRuntime {
     }
 
     pub(super) fn configure_csr_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+        let peer_route = !self.config.is_local_rank();
         self.csr
             .as_mut()
             .ok_or("CSR_PACKET_PRODUCER_MISSING")?
-            .configure_adjacency(device, reserve)
+            .configure_adjacency(device, reserve, peer_route)
     }
 
     pub(super) fn new(
