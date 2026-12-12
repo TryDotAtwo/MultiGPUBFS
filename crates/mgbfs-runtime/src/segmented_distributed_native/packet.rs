@@ -35,6 +35,7 @@ mod receive;
 mod timing;
 pub(crate) use raw::{RawPacketTransport, RawShardRun};
 use receive::{ReceiveCarousel, ReceiveSlot};
+use timing::FullTileRouteSamples;
 pub(super) use timing::{PipelineTiming, PipelineWait};
 
 const PACKET_ROUTE_STATUS_WORDS: usize = 2;
@@ -4937,11 +4938,6 @@ impl SegmentedDistributedBfs {
                 .or_else(|| incoming.map(|incoming| incoming.range.end - incoming.range.begin))
                 .unwrap_or(0)
         };
-        let timing = if longest_range.min(u64::from(*batch)) >= MIN_GENERATION_TIMED_PARENTS {
-            Some(RouteTiming::new(self.send[0].states.device)?)
-        } else {
-            None
-        };
         local_owner.clear();
         let mut stats = PacketLayerStats::default();
         if stats_on {
@@ -4976,6 +4972,30 @@ impl SegmentedDistributedBfs {
             .as_ref()
             .filter(|_| incoming.is_none())
             .and_then(|auto| auto.trial(self.depth, work, *batch, route_bound));
+        let dense_owner_sampling =
+            self.dense_owner_adaptation_enabled && generation.is_none() && incoming.is_none();
+        // Trial legs use different route algorithms. They are unsuitable for
+        // estimating a single underlying Dense generation rate.
+        let mut rate_sample_valid = !dense_owner_sampling || trial.is_none();
+        let mut full_samples = match work {
+            [range] if dense_owner_sampling && rate_sample_valid => {
+                FullTileRouteSamples::new(range.begin, range.end, *batch)
+            }
+            _ => None,
+        };
+        let sample_diagnostics = full_samples.is_some()
+            && self
+                .packet_pipeline_timing
+                .as_ref()
+                .is_some_and(PipelineTiming::can_sample_routes);
+        let timing = if rate_sample_valid
+            && !sample_diagnostics
+            && longest_range.min(u64::from(*batch)) >= MIN_GENERATION_TIMED_PARENTS
+        {
+            Some(RouteTiming::new(self.send[0].states.device)?)
+        } else {
+            None
+        };
         stats.rank_prefilter.trial_batch = trial.map(|trial| trial.batch);
         let choose_prefilter = |range_index, cursor, batch, parents: u64| {
             if !auto {
@@ -5036,7 +5056,9 @@ impl SegmentedDistributedBfs {
                 // A borrowed hash row has the same route cost. A borrowed
                 // Dense ID omits selection and cannot calibrate resident work.
                 let expected_sample = longest_range.min(u64::from(*batch));
-                let timer = if stats.route_sample_parents == 0
+                let timer = if rate_sample_valid
+                    && full_samples.is_none()
+                    && stats.route_sample_parents == 0
                     && (received.is_none()
                         || (!has_local_work
                             && received.is_some_and(|parents| parents.rank_owner.is_none())))
@@ -5051,13 +5073,23 @@ impl SegmentedDistributedBfs {
                 let parents = (range.end - cursor).min(u64::from(*batch));
                 let next_cursor = cursor + parents;
                 let next_parents = (range.end - next_cursor).min(u64::from(*batch));
+                let sample = full_samples
+                    .as_ref()
+                    .and_then(|samples| samples.index(cursor));
+                let next_sample_timing = full_samples
+                    .as_ref()
+                    .and_then(|samples| samples.index(next_cursor))
+                    .and(timing.as_ref());
                 let (filtered, probe_leg) = choose_prefilter(range_index, cursor, *batch, parents);
                 let (next_filtered, next_probe_leg) =
                     choose_prefilter(range_index, next_cursor, *batch, next_parents);
                 let slot = match previous_prefetch {
                     Some(slot) => slot,
                     None => {
-                        let route_timing = transport.rank_prefilter_timing(probe_leg).or(timer);
+                        let route_timing = transport
+                            .rank_prefilter_timing(probe_leg)
+                            .or(timer)
+                            .or(sample.and(timing.as_ref()));
                         self.start_packet_route_from(
                             transport,
                             0,
@@ -5079,7 +5111,9 @@ impl SegmentedDistributedBfs {
                     // Both tiles read the immutable current frontier. Queue the alternate
                     // copy before the host consumes this tile. Its event covers only
                     // this tile's metadata.
-                    let next_timing = transport.rank_prefilter_timing(next_probe_leg);
+                    let next_timing = transport
+                        .rank_prefilter_timing(next_probe_leg)
+                        .or(next_sample_timing);
                     self.start_packet_route_from(
                         transport,
                         next_slot,
@@ -5106,9 +5140,10 @@ impl SegmentedDistributedBfs {
                     progress_during_route,
                 )?;
                 // Metadata readiness follows the timed route on this same slot.
-                if let Some(diagnostics) = &self.packet_pipeline_timing {
-                    diagnostics.collect_route(slot);
-                }
+                let diagnostic_route_ns = self
+                    .packet_pipeline_timing
+                    .as_ref()
+                    .and_then(|diagnostics| diagnostics.collect_route(slot));
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
@@ -5126,6 +5161,14 @@ impl SegmentedDistributedBfs {
                         *batch = (*batch / 2).max(1);
                         self.queue_batch_ceiling = self.queue_batch_ceiling.min(*batch);
                         self.source_retries += 1;
+                        if dense_owner_sampling {
+                            // Earlier timings and the speculative alternate
+                            // no longer represent this layer's tile geometry.
+                            rate_sample_valid = false;
+                            full_samples = None;
+                            stats.generation_rate = 0;
+                            stats.route_sample_parents = 0;
+                        }
                         // Drop the speculative alternate tile. Re-routing is ordered
                         // behind both copies on the same stream and nothing was offered.
                         continue;
@@ -5139,6 +5182,14 @@ impl SegmentedDistributedBfs {
                         .elapsed_ns()?;
                     stats.generation_rate = generation_rate_sample(elapsed, parents);
                     stats.route_sample_parents = parents;
+                }
+                if let Some((index, samples)) = sample.zip(full_samples.as_mut()) {
+                    let elapsed = if sample_diagnostics {
+                        diagnostic_route_ns
+                    } else {
+                        timing.as_ref().and_then(|timing| timing.elapsed_ns().ok())
+                    };
+                    samples.record(index, elapsed);
                 }
                 let bounded_rows = parents * u64::from(route_bound);
                 let upper = bounded_rows.min(u64::from(p.queue_capacity)) as u32;
@@ -5173,7 +5224,9 @@ impl SegmentedDistributedBfs {
                 }
                 if transport.route_lookahead && next_cursor < range.end {
                     if !eager_route {
-                        let next_timing = transport.rank_prefilter_timing(next_probe_leg);
+                        let next_timing = transport
+                            .rank_prefilter_timing(next_probe_leg)
+                            .or(next_sample_timing);
                         self.start_packet_route_from(
                             transport,
                             next_slot,
@@ -5288,6 +5341,10 @@ impl SegmentedDistributedBfs {
                 )?;
                 cursor = next_cursor;
             }
+        }
+        if let Some((rate, parents)) = full_samples.and_then(FullTileRouteSamples::rate) {
+            stats.generation_rate = rate;
+            stats.route_sample_parents = parents;
         }
         self.finish_packet_layer(
             transport,
