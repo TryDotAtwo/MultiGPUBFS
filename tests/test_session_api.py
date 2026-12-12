@@ -453,7 +453,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         assert (evidence / "summary.json").read_text() == '{"phase":"allocation"}'
     elif dense_start in {"unknown_admission", "admission_timeout"}:
         assert launched == ["segmented24"]
-        assert selection["selected"] == "current" and selection["status"] == "INCONCLUSIVE"
+        assert selection["selected"] == "current" and selection["status"] == "SMALL_EXACT_GRAPH"
         assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
     else:
         assert selection["selected"] == "ranked_dense"

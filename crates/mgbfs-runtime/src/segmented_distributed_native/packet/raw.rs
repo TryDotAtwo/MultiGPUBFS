@@ -346,7 +346,7 @@ impl RawPacketTransport {
     /// Called after the owning runtime aborts the failed communicator.
     pub(crate) fn drain_after_abort(&mut self) -> Result<()> {
         self.ctx.comm = ptr::null_mut();
-        self.exchange.drain_after_abort()
+        self.exchange.drain_device_consumers()
     }
 
     fn check_layer(&self, depth: u64) -> Result<()> {
