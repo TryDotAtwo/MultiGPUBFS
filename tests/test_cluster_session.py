@@ -291,16 +291,21 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
     ("distinct-baselines", "balanced"), ("dense-refused", "maxmemory"),
+    ("default-incompatible", "balanced"), ("default-unknown", "maxmemory"),
+    ("default-timeout", "maxmemory"),
 ])
 def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(tmp_path, monkeypatch,
                                                                             mode, expected_preset):
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution, shard_policy
+    from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
     options = {"bitmap_frontier": "dense", "bitmap_pack4": True}
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_DENSE_LAYER", options)
     hash_memory = memory_admission.TraversalMemory("segmented24", "batch", "BOUNDED_HASH", {})
     ordinary_balanced = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
-    distinct_baselines = mode in {"distinct-baselines", "dense-refused"}
+    classification_case = mode.startswith("default-")
+    distinct_baselines = mode in {"distinct-baselines", "dense-refused"} or classification_case
+    preflight_candidates = distributed_launch.preflight_execution_candidates
 
     def resolve(_graph, preset, *_args, **_kwargs):
         if distinct_baselines:
@@ -308,6 +313,8 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
         return hash_memory if mode == "different-codec" and preset == "maxmemory" else dense
 
     def preflight(_graph, _native, candidates, *_args, **_kwargs):
+        if classification_case:
+            return preflight_candidates(_graph, _native, candidates, *_args, **_kwargs)
         admitted = dict.fromkeys(candidates, True)
         if mode == "dense-refused":
             admitted["ranked_dense"] = False
@@ -331,7 +338,7 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", resolve)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k:
-                        (None, None) if mode == "different-codec" else (dense, (1000, True)))
+                        (None, None) if mode == "different-codec" else (dense, (1000, not classification_case)))
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_a, **_k: {"target_shards": 2})
@@ -345,7 +352,16 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
         return {"device": rank, "free_bytes": live_free if inventory_calls[rank] > 1 else 10 << 30,
                 "physical_free_bytes": 9 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
-    def plan(_native, env, _definition, _folder, rows, shards):
+    def plan(_native, env, _definition, _folder, rows, shards, **_kwargs):
+        if classification_case:
+            if env["MGBFS_SEGMENT_STRATEGY"] != "atomic":
+                if mode == "default-timeout":
+                    raise ProfileBudgetExpired("native plan deadline")
+                code = ({"batch": "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING",
+                         "warp": "SEGMENT_WARP_SAFE_NATIVE_ABI_MISSING"}[env["MGBFS_SEGMENT_STRATEGY"]]
+                        if mode == "default-incompatible" else None)
+                raise NativeGraphAdmissionError("native plan refused", code)
+            return {"plan": {"shards": shards, "batch": 64}}
         assert env["MGBFS_MEMORY_PRESET"] == "balanced"
         assert [row["free_bytes"] for row in rows] == [8 << 30, (4 if mode == "weak-rank" else 8) << 30]
         admitted.append(shards)
@@ -391,6 +407,16 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             if mode == "dense-refused":
                 assert report["execution_selection"]["selected"] == "capacity_default"
                 assert report["cluster_memory_backend"] == "segmented24"
+            if classification_case:
+                selection = report["execution_selection"]
+                compatible = mode == "default-incompatible"
+                assert selection["selected"] == ("ranked_dense" if compatible else "capacity_default")
+                assert selection["status"] == ("ADMISSION_ONLY_UNVERIFIED" if compatible else "INCONCLUSIVE")
+                exclusion = selection["excluded"]["capacity_default"]
+                assert exclusion["status"] == ("NATIVE_PLAN_INCOMPATIBLE" if compatible else "ADMISSION_UNVERIFIED")
+                if compatible:
+                    assert selection["speed_status"] == "UNVERIFIED"
+                    assert exclusion["native_code"] == "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING"
     finally:
         for store in stores:
             store.close()

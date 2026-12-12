@@ -929,10 +929,14 @@ class Cluster:
                                     capabilities["dihedral_frontier_arena_modes"], deadline):
                                 orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
                     candidates.extend(orbit_requests)
+                    # Dihedral frontiers passed their own live ABI/memory admission;
+                    # rotation descriptors still require execution comparison.
+                    admitted.update({key: True for key in orbit_requests if key not in rotations})
                     dense_default = "ranked_dense_product" if (certified is not None
                                                                and certified.workers.direct_rank == "1") else "ranked_dense"
                     fallback, safe_fallback = choose_traversal_fallback(
                         configs, admitted, candidates, rotations, default=default, certified_dense=certified is not None,
+                        excluded=excluded,
                     )
                     candidates = order_execution_candidates(candidates, rotations, preset=preset)
                     if orbit_requests:
