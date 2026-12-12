@@ -5088,15 +5088,17 @@ impl SegmentedDistributedBfs {
             }
             staging.set_peers(advertisements);
         }
-        // For wide rows, the admitted maximum can be a GiB-sized extent even
-        // when only a few rows reach a shard. Grow from a small allocation.
+        // The admitted maximum can be a GiB-sized extent even when only a few
+        // rows reach a shard. Batch uses exact variable-capacity descriptors and
+        // its run index bounds lookup independently of physical extents; grow
+        // it, and the wide unsorted paths, from a small allocation. Explicit
+        // segment-row overrides retain their requested allocation quantum.
         let wide_hash_rows = p.state_bytes == 8
             || p.queue_payload_bytes() > 64
             || (p.elements > 24
                 && std::env::var("MGBFS_SEGMENT_RESIDENT_ALPHABET8").as_deref() == Ok("1"));
         let initial_hash_extent_rows = if !bitmap_mode
-            && !sorted_hash
-            && wide_hash_rows
+            && (sorted_hash || wide_hash_rows)
             && explicit_rows.is_none()
             && layout.device_bytes > 64 << 20
         {
