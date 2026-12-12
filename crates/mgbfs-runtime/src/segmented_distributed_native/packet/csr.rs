@@ -2,7 +2,7 @@
 
 use super::{
     check_packet_stop, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts, DenseAdjacentRankArgs,
-    DenseWeightedAdjacentRouteFn, Packet, PacketBytes, PacketCodec, PacketLayerStats, PacketResult,
+    DenseWeightedAdjacentRouteFn, Packet, PacketCodec, PacketLayerStats, PacketResult,
     PacketRuntime, PacketSourceScratch, PinnedStatus, Range, RawBuffer, RouteSpan,
     SegmentedDistributedBfs, ShardRun, StagedSend, PACKET_ROUTE_STATUS_BYTES,
     PACKET_ROUTE_STATUS_WORDS,
@@ -824,14 +824,16 @@ impl PacketRuntime {
         let ring = self.carousel.as_ref().ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
         let slot = ring.next_slot;
         let tx = &self.tx[slot];
-        tx.stage_header(
-            &[ShardRun {
-                shard: 0,
-                rows: batch.window.rows,
-            }],
-            &mut self.header,
-            &ring.pack,
-        )?;
+        if !self.config.csr_headerless {
+            tx.stage_header(
+                &[ShardRun {
+                    shard: 0,
+                    rows: batch.window.rows,
+                }],
+                &mut self.header,
+                &ring.pack,
+            )?;
+        }
         tx.packed
             .as_ref()
             .ok_or("CSR_PACKET_BATCH_EVENT")?
@@ -1222,6 +1224,7 @@ impl SegmentedDistributedBfs {
         let Some(codec @ PacketCodec::RankGlobal { .. }) = transport.config.codec else {
             return Err("CSR_PACKET_BATCH_CODEC".into());
         };
+        let header = transport.wire_layout(1, 0)?.header;
         for span in spans.iter().filter(|span| span.queue != rank) {
             if span.rows > max_rows || max_rows > self.plan.queue_capacity {
                 return Err("CSR_PACKET_BATCH_ROWS".into());
@@ -1256,9 +1259,9 @@ impl SegmentedDistributedBfs {
                 .ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
             let tx = &transport.tx[ring.next_slot];
             let record_bytes = size_of::<u64>();
-            let begin = PacketBytes::new(1, pending.rows, record_bytes, 0)?.total;
+            let begin = header + pending.rows as usize * record_bytes;
             let end_rows = pending.rows + span.rows;
-            let end = PacketBytes::new(1, end_rows, record_bytes, 0)?.total;
+            let end = header + end_rows as usize * record_bytes;
             if end > tx.payload.bytes {
                 return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
             }
@@ -1267,8 +1270,8 @@ impl SegmentedDistributedBfs {
                 span.tile_begin as usize,
                 &self.plan,
             );
-            // RankGlobal encodes only the exact IDs. The descriptor is written
-            // once on flush and the wire cannot see this slot until then.
+            // RankGlobal encodes exact IDs from a single destination. Publish
+            // the slot with the final row count only after its last append.
             crate::generic_native::checked!(segmented_packet_encode, unsafe {
                 codec.transform(
                     tx.payload.ptr,

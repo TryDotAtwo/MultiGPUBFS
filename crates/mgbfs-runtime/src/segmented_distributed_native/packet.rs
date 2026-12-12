@@ -1318,6 +1318,7 @@ pub(super) struct PacketConfig {
     rotation_rank_route: Option<DenseRotationRoute>,
     product_rank_route: Option<DenseProductRoute>,
     csr_rank_route: Option<csr::PreexpandedRankRoute>,
+    csr_headerless: bool,
     mixed_rank_action: bool,
     rank_action: Option<DenseRankAction>,
     rank_prefilter: Option<DenseRankPrefilter>,
@@ -1393,6 +1394,7 @@ impl PacketConfig {
             rotation_rank_route: None,
             product_rank_route: None,
             csr_rank_route: None,
+            csr_headerless: false,
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
@@ -1499,6 +1501,35 @@ impl PacketConfig {
             return None;
         }
         self.enable_weighted_rank_wire(domain, world, owner, DenseRankAction::Csr)
+    }
+
+    pub(super) fn configure_csr_rank_wire(mut self, plan: &Plan) -> Result<Self> {
+        match std::env::var("MGBFS_SEGMENT_CSR_HEADERLESS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(self),
+            Ok("1") => (),
+            _ => return Err("CSR_HEADERLESS_OPTION".into()),
+        }
+        if self.is_local_rank()
+            || self.csr_rank_route.is_none()
+            || self.weighted_bitmap_owner.is_none()
+            || self.pack4_wire_owner.is_some()
+            || self.byte_wire_owner.is_some()
+            || !matches!(self.codec, Some(PacketCodec::RankGlobal { world, .. }) if world == plan.world)
+            || plan.shards != 1
+            || plan.elements != 1
+            || plan.state_bytes != 8
+            || plan.parent_transport
+            || plan.compact_packet_slots != 3
+            || plan.compact_receive_slots != 3
+        {
+            return Err("CSR_HEADERLESS_REQUIRES_RANKED_TX3_RX3".into());
+        }
+        self.csr_headerless = true;
+        Ok(self)
+    }
+
+    pub(super) fn csr_rank_wire(self) -> Option<&'static str> {
+        self.csr_headerless.then_some("global-u64-control-v1")
     }
 
     pub(super) fn enable_local_csr_ranks(mut self) -> Option<Self> {
@@ -1997,6 +2028,7 @@ impl PacketConfig {
             rotation_rank_route: None,
             product_rank_route: None,
             csr_rank_route: None,
+            csr_headerless: false,
             mixed_rank_action: false,
             rank_action: None,
             rank_prefilter: None,
@@ -2752,7 +2784,11 @@ impl PacketRuntime {
             0
         };
         let packet = PacketBytes::new(
-            descriptors,
+            if config.csr_headerless {
+                0
+            } else {
+                descriptors
+            },
             queue_capacity,
             wire_record_bytes,
             wire_payload_bytes,
@@ -2776,7 +2812,11 @@ impl PacketRuntime {
         for _ in 0..tx_slots {
             tx.push(TransmitSlot {
                 payload: Buffer::new(packet.total, device)?,
-                header: PinnedStatus::try_new(packet.header)?,
+                header: if config.csr_headerless {
+                    None
+                } else {
+                    PinnedStatus::try_new(packet.header)?
+                },
                 packed: if pipelined {
                     Some(PacketEvent::new(device)?)
                 } else {
@@ -2800,6 +2840,11 @@ impl PacketRuntime {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        if config.csr_headerless {
+            rx.first()
+                .ok_or("CSR_HEADERLESS_RX_MISSING")?
+                .init_csr_row_counts(queue_capacity)?;
+        }
         Ok(Self {
             config,
             identity: *id,
@@ -2848,6 +2893,23 @@ impl PacketRuntime {
             route_lookahead: false,
         })
     }
+    fn wire_layout(&self, descriptors: u32, rows: u32) -> Result<PacketBytes> {
+        let wire_descriptors = if self.config.csr_headerless {
+            if descriptors != 1 {
+                return Err("CSR_HEADERLESS_DESCRIPTOR_COUNT".into());
+            }
+            0
+        } else {
+            descriptors
+        };
+        PacketBytes::new(
+            wire_descriptors,
+            rows,
+            self.wire_record_bytes,
+            self.wire_payload_bytes,
+        )
+    }
+
     fn stage_payload(
         &mut self,
         slot: usize,
@@ -2866,17 +2928,24 @@ impl PacketRuntime {
         };
         let st = pack_stream.ptr;
         let transmit = &self.tx[slot];
-        let layout = PacketBytes::new(
-            runs.len() as u32,
-            total_rows,
-            self.wire_record_bytes,
-            self.wire_payload_bytes,
-        )?;
+        let layout = self.wire_layout(runs.len() as u32, total_rows)?;
         if layout.total > transmit.payload.bytes {
             return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
         }
         let header = layout.header;
-        transmit.stage_header(runs, &mut self.header, pack_stream)?;
+        if self.config.csr_headerless {
+            if runs
+                != [ShardRun {
+                    shard: 0,
+                    rows: total_rows,
+                }]
+                || total_rows == 0
+            {
+                return Err("CSR_HEADERLESS_SHARD_RUN".into());
+            }
+        } else {
+            transmit.stage_header(runs, &mut self.header, pack_stream)?;
+        }
         let rows = total_rows as usize;
         if let Some(codec) = self.config.codec {
             crate::generic_native::checked!(segmented_packet_encode, unsafe {
@@ -3144,6 +3213,9 @@ impl PacketRuntime {
             receipt.insert("csr_packet_batch".into(), csr.packet_batch_receipt());
             receipt.insert("csr_rank_action".into(), true.into());
             receipt.insert("csr_sender_filter".into(), csr.sender_filter_receipt());
+            if let Some(wire) = self.config.csr_rank_wire() {
+                receipt.insert("csr_rank_wire".into(), wire.into());
+            }
         }
         serde_json::Value::Object(receipt)
     }
