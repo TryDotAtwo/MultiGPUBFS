@@ -596,6 +596,55 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
     return plan
 
 
+def cache_external_execution_geometry(geometry, plan, report, evidence, env, *, owner_pin_capable):
+    """Keep the original plan for unpinned runs and replay proved live cuts on cache hits."""
+    from .execution_selection import _admitted_hash_owner_cuts
+    from .launch import _PACKET_ADDR, _pin_segmented_owner_weights
+    from .segmented_profile import batch_profile_geometry
+
+    cuts = evidence.get("selected_admitted_hash_owner_cuts")
+    world = report.get("world")
+    if (not owner_pin_capable or cuts is None or evidence.get("production_hash_owner_cuts_confirmed") is not True
+            or geometry.get("owner_weights") is not None or evidence.get("selected_compact_carousel_shape") is not None
+            or env.get("MGBFS_SEGMENT_EXTERNAL_LINK") != "1" or not env.get(_PACKET_ADDR)
+            or report.get("status") != "COMPLETE" or report.get("backend") != "EXPERIMENTAL_SEGMENTED24"
+            or report.get("state_archive") is not None
+            or type(world) is not int or not 2 <= world <= 128 or plan is None
+            or _admitted_hash_owner_cuts(report) != cuts):
+        return geometry
+    plans = plan.get("rank_plans", ())
+    if (plan.get("save_all_states") or plan.get("path_bidirectional")
+            or plan.get("path_targets") is not None or plan.get("path_window") is not None
+            or not _execution_geometry_matches(plan, (geometry["shards"], geometry["batch"]), world)
+            or plan.get("plan") not in plans or plans != report.get("rank_plans")
+            or any(rank.get("world") != world or rank.get("history_algorithm") != "HASH"
+                   or rank.get("compact_transport") is not True
+                   for rank in plans)
+            or batch_profile_geometry(plan) != geometry["admission"]):
+        return geometry
+    weights = [rank.get("admitted_owner_weight_rows") for rank in report["segment_memory_by_rank"]]
+    if any(type(weight) is not int or not 0 < weight < 1 << 64 for weight in weights):
+        return geometry
+    pinned = _pin_segmented_owner_weights(plan, weights)
+    if pinned["owner_cuts"] != cuts:
+        return geometry
+    return dict(geometry, admission=batch_profile_geometry(pinned), owner_weights=weights, cache_owner_pin=True)
+
+
+def execution_cache_owner_pin_status(report, evidence):
+    """Distinguish a live pin from the exact repartitioning fallback."""
+    actual = evidence.get("production_admitted_hash_owner_cuts")
+    ranks = report.get("segment_memory_by_rank") or ()
+    pins = [rank.get("owner_weights_pinned") for rank in ranks if isinstance(rank, dict)]
+    if (actual is None or not pins or len(pins) != len(ranks)
+            or any(type(pin) is not bool or pin is not pins[0] for pin in pins)):
+        return "UNVERIFIED_NATIVE_PIN_RECEIPT"
+    matched = actual == evidence["selected_admitted_hash_owner_cuts"]
+    if pins[0]:
+        return "PIN_ACCEPTED" if matched else "UNVERIFIED_NATIVE_PIN_RECEIPT"
+    return "LIVE_FALLBACK_MATCHED_CUTS" if matched else "LIVE_FALLBACK_CHANGED_CUTS"
+
+
 def _checked_owner_environment(graph, env, receipt, world):
     from .owner_layout import (RELATIVE_ORDER, certified_relative_owner_plan, finalize_owner_layout,
                                owner_layout_env, relative_owner_rank_routes_compatible)

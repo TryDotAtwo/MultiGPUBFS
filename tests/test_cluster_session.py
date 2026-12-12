@@ -688,6 +688,74 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
             store.close()
 
 
+def test_external_execution_cache_pins_consensus_live_hash_owner_weights(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from multigpubfs import distributed_launch
+    from multigpubfs.execution_selection import confirms_execution
+    from multigpubfs.launch import _PACKET_ADDR
+    from multigpubfs.segmented_profile import batch_profile_geometry
+
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 127), ([2, 1, 0, 1], 127)], [0, 1])
+    cluster = SimpleNamespace(scratch=tmp_path)
+    shape = dict(world=2, shards=8, batch=128, queue_capacity=512, capacity=4096, state_bytes=16)
+    shapes = [shape, dict(shape, capacity=2048)]
+    rank_plans = [dict(item, history_algorithm="HASH", compact_transport=True) for item in shapes]
+    planned, realized = [0, 1 << 31, 1 << 32], [0, 3 << 30, 1 << 32]
+    plan = dict(plan=rank_plans[1], rank_plans=rank_plans, owner_cuts=planned)
+    geometry = dict(shards=8, batch=128, admission=batch_profile_geometry(plan))
+    env = {"MGBFS_SEGMENT_EXTERNAL_LINK": "1", _PACKET_ADDR: "127.0.0.1:1234"}
+    evidence = dict(status="MEASURED", scope="FULL_BFS", selected="balanced_default",
+                    matched_layer_sizes=[1, 2, 3], selected_rank_geometry=shapes,
+                    selected_admitted_hash_owner_cuts=realized)
+
+    def production(cuts, **extra):
+        return dict(status="COMPLETE", backend="EXPERIMENTAL_SEGMENTED24", world=2,
+                    layer_sizes=[1, 2, 3], owner_cuts=cuts, rank_plans=plan["rank_plans"],
+                    segment_memory_by_rank=[
+                        dict(admitted_owner_cuts=cuts, admitted_owner_weight_rows=weight, **extra)
+                        for weight in (300, 100)
+                    ])
+
+    def cache(report, *, candidate_env=env, capable=True, measured=evidence):
+        return distributed_launch.cache_external_execution_geometry(
+            geometry, plan, report, measured, candidate_env, owner_pin_capable=capable,
+        )
+
+    report = production(realized)
+    assert confirms_execution(evidence, report)
+    cached = cache(report)
+    assert cached["owner_weights"] == [300, 100] and cached["cache_owner_pin"]
+    assert cached["admission"][0] == realized
+    assert "owner_weights" not in geometry and plan["owner_cuts"] == planned
+    assert cache(report, capable=False) is geometry
+    assert cache(report, candidate_env={}) is geometry
+    assert cache(dict(report, state_archive={})) is geometry
+    assert cache(dict(report, rank_plans=rank_plans[::-1])) is geometry
+    assert cache(report, measured=dict(evidence, selected_compact_carousel_shape={})) is geometry
+    mismatched = deepcopy(report)
+    mismatched["segment_memory_by_rank"][1]["admitted_owner_weight_rows"] = 101
+    assert cache(mismatched) is geometry
+    mismatched["segment_memory_by_rank"][1]["admitted_owner_weight_rows"] = 1 << 64
+    assert cache(mismatched) is geometry
+
+    changed_plan = dict(plan, owner_cuts=[0, 1 << 30, 1 << 32])
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_args: changed_plan)
+    assert distributed_launch.readmit_external_execution(graph, "mgbfs", env, [{}] * 2, cluster, geometry) is None
+    admitted = distributed_launch.readmit_external_execution(graph, "mgbfs", env, [{}] * 2, cluster, cached)
+    assert admitted["segmented_owner_weights"] == [300, 100] and admitted["owner_cuts"] == realized
+
+    for cuts, accepted, status in (
+        (realized, True, "PIN_ACCEPTED"),
+        (realized, False, "LIVE_FALLBACK_MATCHED_CUTS"),
+        (planned, False, "LIVE_FALLBACK_CHANGED_CUTS"),
+    ):
+        output = production(cuts, owner_weights_pinned=accepted)
+        assert confirms_execution(evidence, output) is (cuts == realized)
+        assert distributed_launch.execution_cache_owner_pin_status(output, evidence) == status
+
+
 @pytest.mark.parametrize("pin_verified", [True, False])
 def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypatch, pin_verified):
     from contextlib import nullcontext

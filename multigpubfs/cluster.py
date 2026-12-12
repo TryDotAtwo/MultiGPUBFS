@@ -788,7 +788,10 @@ class Cluster:
                     or bool(orbit_devices) or host_history
                 )
                 if portfolio:
-                    from .distributed_launch import _cold_profile_inventory, profile_external_execution, readmit_external_execution
+                    from .distributed_launch import (
+                        _cold_profile_inventory, cache_external_execution_geometry, execution_cache_owner_pin_status,
+                        profile_external_execution, readmit_external_execution,
+                    )
                     from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
                                                       prefer_admitted_orbit)
 
@@ -1180,18 +1183,26 @@ class Cluster:
                 else:
                     execution["archive_performance_status"] = "UNVERIFIED"
             execution["production_prefix_confirmed"] = confirms_execution(execution, report)
+            if (execution.get("reused") is True and geometry is not None and geometry.get("cache_owner_pin")
+                    and choice["selected"] == execution["selected"]):
+                execution["production_cache_owner_pin_status"] = execution_cache_owner_pin_status(report, execution)
             report["execution_selection"] = execution
             if execution_cache_key is not None:
                 self._execution_profiles.pop(execution_cache_key, None)
                 if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and execution.get("production_geometry_confirmed") is True
+                        and execution.get("production_cache_owner_pin_status") != "UNVERIFIED_NATIVE_PIN_RECEIPT"
                         and choice["selected"] == execution["selected"] and geometry is not None
                         and geometry.get("admission") is not None):
                     evidence = {key: value for key, value in execution.items()
                                 if not key.startswith("production_") and key != "reused"}
+                    cached_geometry = cache_external_execution_geometry(
+                        geometry, execution_admission, report, execution, arm_envs[execution["selected"]],
+                        owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
+                    )
                     self._execution_profiles[execution_cache_key] = deepcopy({
-                        "selected": execution["selected"], "geometry": geometry, "evidence": evidence,
+                        "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]
