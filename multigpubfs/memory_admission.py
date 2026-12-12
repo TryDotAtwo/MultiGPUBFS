@@ -107,6 +107,7 @@ WIDE_SENDER_FILTER_CONTROLS = {
     BOUNDARY_WIDE_FILTER_ARM: BOUNDARY_WIDE_FILTER_CONTROL,
 }
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
+DENSE_PULL_SPARSE_ENV = "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE"
 COMPACT_CAROUSEL_ARM = "segmented_exchange_compact_carousel"
 
 
@@ -816,7 +817,7 @@ def ranked_dense_owner_arms(graph, candidate, domain, capabilities, inventory, n
 
 
 def _xor_pull_workspace_fits(graph, domain, world, capabilities, env):
-    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
+    exchange = env.get(DENSE_PULL_SPARSE_ENV, "auto")
     if exchange not in ("0", "1", "auto"):
         return False
     slice_bytes = ((domain // world + 63) // 64) * 8
@@ -876,31 +877,36 @@ def _distributed_dense_xor_pull_arms(graph, product, world, capabilities, env):
     return arms
 
 
-def _mixed_pull_workspace_fits(graph, domain, world, capabilities, env):
-    exchange = env.get("MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", "auto")
+def _mixed_pull_exchange_policy(graph, domain, world, capabilities, env) -> Literal["native", "sparse"] | None:
+    """Return a viable exchange policy for the native mixed-rank Pull arm."""
+    exchange = env.get(DENSE_PULL_SPARSE_ENV, "auto")
     if exchange not in ("0", "1", "auto"):
-        return False
+        return None
     shortest, remainder = divmod(domain, world)
     longest = shortest + bool(remainder)
     words = (shortest + 63) // 64
     if not shortest or longest * world >= 1 << 64 or words != (longest + 63) // 64:
-        return False
+        return None
     if remainder and capabilities.get(BITMAP_MIXED_UNEVEN_PULL_ABI) is not True:
-        return False
+        return None
     slice_bytes = words * 8
     if slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES:
-        return True
+        return "native"
     if exchange == "0" or capabilities.get("bitmap_dense_mixed_sparse_pull_v1") is not True:
-        return False
+        return None
     from .permutation_coordinates import PermutationCoordinates
 
     coordinates = PermutationCoordinates.compile(graph)
     if coordinates.domain != domain:
-        return False
+        return None
     peers = coordinates.predecessor_owner_peers(world)
-    return (peers is not None
-            and (exchange == "1" or len(peers) <= world // 2)
-            and slice_bytes * len(peers) <= MAX_DENSE_PULL_WORKSPACE_BYTES)
+    if peers is None or slice_bytes * len(peers) > MAX_DENSE_PULL_WORKSPACE_BYTES:
+        return None
+    if exchange == "1" or len(peers) <= world // 2:
+        return "native"
+    # Native auto would choose the oversized all-gather for this many peers.
+    # Pin sparse exchange only for a certified fit and an unpinned policy.
+    return "sparse" if DENSE_PULL_SPARSE_ENV not in env else None
 
 
 def _cyclic_adjacent_prefilter(graph, memory, capabilities, env, world):
@@ -1273,13 +1279,15 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
     if (product is not None and compact_allowed and 1 < world <= 128
             and capabilities.get("bitmap_dense_mixed_pull_v1") is True
             and env.get("MGBFS_DENSE_XOR_PULL") is None and not save_all_states
-            and _native_xor_orbit(graph, capabilities) is None
-            and _mixed_pull_workspace_fits(graph, product.domain, world, capabilities, env)):
-        push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
-        hybrid = replace(push, workers=replace(push.workers, xor_pull="mixed-auto"))
-        if push != product.memory:
-            arms["ranked_dense_mixed_push"] = RankedDenseArm(push, product.domain)
-        arms["ranked_dense_mixed_pull"] = RankedDenseArm(hybrid, product.domain)
+            and _native_xor_orbit(graph, capabilities) is None):
+        exchange = _mixed_pull_exchange_policy(graph, product.domain, world, capabilities, env)
+        if exchange is not None:
+            push = replace(product.memory, launch_options=dict(product.memory.launch_options, shards=1))
+            workers = replace(push.workers, xor_pull="mixed-auto",
+                              xor_pull_sparse_exchange="1" if exchange == "sparse" else None)
+            if push != product.memory:
+                arms["ranked_dense_mixed_push"] = RankedDenseArm(push, product.domain)
+            arms["ranked_dense_mixed_pull"] = RankedDenseArm(replace(push, workers=workers), product.domain)
     if pinned:
         return arms
     if materialized.workers.dense_prefix == "auto" and "MGBFS_BITMAP_DENSE_PREFIX" not in env:
@@ -1363,6 +1371,7 @@ class WorkerPlan:
     dense_weighted_rotation_multiset: Literal["1"] | None = None
     adjacent_rank: Literal["0", "1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
+    xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
     generation_overlap: Literal["1"] | None = None
@@ -1391,6 +1400,7 @@ class WorkerPlan:
             (WEIGHTED_ROTATION_MULTISET_ENV, self.dense_weighted_rotation_multiset),
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
+            (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
             ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),
             ("MGBFS_SEGMENT_GENERATION_OVERLAP", self.generation_overlap),
