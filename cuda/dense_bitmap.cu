@@ -1059,6 +1059,66 @@ __global__ void xor_pull_words(const uint64_t* const* current, uint64_t* visited
     if (threadIdx.x == 0 && total) atomicAdd(accepted, total);
 }
 
+// One full warp owns 32 complete output words. Grouping is by source
+// (logical peer, 2048-bit tile), not by destination lane. Even a saturated
+// destination must keep supplying its source word to the other lanes.
+__global__ void xor_grouped_pull_words(
+    const uint64_t* const* current, uint64_t* visited, uint64_t* next,
+    const uint64_t* program, uint32_t moves, uint64_t local_rows,
+    uint32_t owner, uint32_t next_banks, unsigned long long* accepted) {
+    static_assert(block_size % 32 == 0 && words_per_tile == 8);
+    using Count = cub::BlockReduce<unsigned long long, block_size>;
+    __shared__ Count::TempStorage scratch;
+    constexpr unsigned full = 0xffffffffu;
+    const unsigned lane = threadIdx.x & 31u;
+    const uint64_t group_count = program[moves];
+    const uint64_t* groups = program + moves + 1;
+    const uint64_t* offsets = groups + 4 * group_count;
+    const uint64_t tile_count = local_rows >> 11;
+    const uint64_t warp = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const uint64_t warps = (uint64_t(gridDim.x) * blockDim.x) >> 5;
+    unsigned long long count = 0;
+    for (uint64_t tile = warp; tile < tile_count; tile += warps) {
+        const uint64_t word = (tile << 5) + lane;
+        const uint64_t old = visited[word];
+        const uint64_t unseen = ~old;
+        uint64_t found = 0;
+        for (uint64_t group = 0; group < group_count; ++group) {
+            if (__all_sync(full, (found & unseen) == unseen)) break;
+            const uint64_t* descriptor = groups + 4 * group;
+            const uint32_t peer = owner ^ uint32_t(descriptor[0]);
+            const uint64_t base = (tile ^ descriptor[1]) << 5;
+            const uint64_t begin = descriptor[2], end = descriptor[3];
+            if (end == begin + 1) {
+                const uint32_t delta = uint32_t(offsets[begin]);
+                found |= xor_word_permute(current[peer][base + (lane ^ (delta >> 6))],
+                                           delta & 63u);
+            } else {
+                const unsigned long long source = current[peer][base + lane];
+                for (uint64_t move = begin; move < end; ++move) {
+                    const uint32_t delta = uint32_t(offsets[move]);
+                    const uint32_t lane_xor = delta >> 6;
+                    const auto value = lane_xor
+                        ? __shfl_xor_sync(full, source, int(lane_xor)) : source;
+                    found |= xor_word_permute(value, delta & 63u);
+                }
+            }
+        }
+        const uint64_t fresh = found & unseen;
+        next[word] = fresh; // Full overwrite includes zero words in a reused bank.
+        visited[word] = old | fresh;
+        if (next_banks == mgbfs_dense_active_banks) {
+            const unsigned nonempty = __ballot_sync(full, fresh != 0);
+            if (!(lane & 7u) && ((nonempty >> lane) & 255u)) {
+                mgbfs_dense_register_tile(mgbfs_dense_active(next), word / words_per_tile);
+            }
+        }
+        count += __popcll(fresh);
+    }
+    const auto total = Count(scratch).Sum(count);
+    if (threadIdx.x == 0 && total) atomicAdd(accepted, total);
+}
+
 __global__ void mixed_pull_words(const uint64_t* const* current, uint64_t* visited, uint64_t* next,
                                  const uint64_t* inverse_program, uint32_t moves, uint64_t local_rows,
                                  uint32_t partitions, uint32_t owner, uint32_t next_banks,
@@ -1118,6 +1178,30 @@ extern "C" int mgbfs_dense_bitmap_xor_pull_v1(
     const uint64_t words = local_rows / 64 + (local_rows < 64);
     xor_pull_words<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
         current, visited, next, masks, moves, local_rows, partitions, owner, next_banks, accepted);
+    return int(cudaGetLastError());
+}
+
+// Serialized groups are compiled and bounded once by DensePullPlan. Original
+// masks prefix the program so domains smaller than a full warp tile retain the
+// scalar path. The current planes and logical-owner table have the same layer
+// readiness/immutability contract as xor_pull_v1; this does not change exchange.
+extern "C" int mgbfs_dense_bitmap_xor_grouped_pull_v1(
+    const uint64_t* const* current, uint64_t* visited, uint64_t* next, const uint64_t* program,
+    uint32_t moves, uint64_t local_rows, uint32_t partitions, uint32_t owner,
+    uint32_t next_banks, unsigned long long* accepted, void* stream) {
+    if (!current || !visited || !next || !program || !accepted || !moves
+        || !local_rows || (local_rows & (local_rows - 1))
+        || !partitions || (partitions & (partitions - 1)) || owner >= partitions
+        || local_rows > UINT64_MAX / partitions || !mgbfs_dense_banks(next_banks)) {
+        return int(cudaErrorInvalidValue);
+    }
+    if (local_rows < 2048) {
+        return mgbfs_dense_bitmap_xor_pull_v1(current, visited, next, program, moves,
+            local_rows, partitions, owner, next_banks, accepted, stream);
+    }
+    const uint64_t words = local_rows / 64;
+    xor_grouped_pull_words<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        current, visited, next, program, moves, local_rows, owner, next_banks, accepted);
     return int(cudaGetLastError());
 }
 
