@@ -23,6 +23,7 @@ pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_local_rank_v1\0";
+const BINARY_PARTITION_SYMBOL: &[u8] = b"mgbfs_segmented_compact_csr_binary_partition_v1\0";
 
 type PrefixFn = unsafe extern "C" fn(
     *const u64,
@@ -151,6 +152,7 @@ pub(super) struct Producer {
     device_ids: RawBuffer,
     tile_rows: u32,
     batch_packets: bool,
+    partition: CsrPartition,
     sender_filter: CsrSenderFilter,
     device_filter: Option<DeviceSenderFilter>,
     adjacency: Option<DeviceAdjacency>,
@@ -172,6 +174,7 @@ impl Producer {
         if tile_rows == 0 {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
         }
+        let partition = CsrPartition::from_environment(sender_filter)?;
         let bytes = tile_rows as usize * size_of::<u64>();
         Ok(Self {
             shard,
@@ -181,6 +184,7 @@ impl Producer {
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
             batch_packets,
+            partition,
             sender_filter,
             device_filter: None,
             adjacency: None,
@@ -224,6 +228,8 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
+            "partition_strategy": if matches!(self.partition, CsrPartition::Binary(_)) { "binary" } else { "stock" },
+            "partition_fallback": match self.partition { CsrPartition::Fallback(reason) => Some(reason), _ => None },
         })
     }
 
@@ -495,12 +501,58 @@ fn filter_remote_destinations(rows: &mut [u64], local_begin: u64, local_end: u64
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PreexpandedRankRoute(DenseWeightedAdjacentRouteFn);
+enum CsrPartition {
+    Stock,
+    Binary(PreexpandedRankRoute),
+    Fallback(&'static str),
+}
+
+impl CsrPartition {
+    fn from_environment(sender_filter: CsrSenderFilter) -> Result<Self> {
+        match std::env::var("MGBFS_SEGMENT_CSR_PARTITION").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("stock") => return Ok(Self::Stock),
+            Ok("binary") => (),
+            _ => return Err("CSR_PACKET_PARTITION_OPTION".into()),
+        }
+        if sender_filter != CsrSenderFilter::Off {
+            return Ok(Self::Fallback("sender_filter"));
+        }
+        let symbol = load(BINARY_PARTITION_SYMBOL);
+        if symbol.is_null() {
+            return Ok(Self::Fallback("binary_abi_unavailable"));
+        }
+        let mut route = unsafe { PreexpandedRankRoute::from_symbol(symbol) };
+        route.binary_partition = true;
+        Ok(Self::Binary(route))
+    }
+
+    fn select(&mut self, world: u32, stock: PreexpandedRankRoute) -> PreexpandedRankRoute {
+        match *self {
+            Self::Binary(route) if world == 2 => route,
+            Self::Binary(_) => {
+                *self = Self::Fallback("world_size");
+                stock
+            }
+            _ => stock,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PreexpandedRankRoute {
+    function: DenseWeightedAdjacentRouteFn,
+    binary_partition: bool,
+}
 
 impl PreexpandedRankRoute {
     /// The caller must resolve a matching preexpanded route ABI and check it is non-null.
     pub(super) unsafe fn from_symbol(symbol: *mut c_void) -> Self {
-        Self(unsafe { std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(symbol) })
+        Self {
+            function: unsafe {
+                std::mem::transmute::<*mut c_void, DenseWeightedAdjacentRouteFn>(symbol)
+            },
+            binary_partition: false,
+        }
     }
 
     /// Run one nonempty uploaded u64 destination slab through the ranked
@@ -536,14 +588,16 @@ impl PreexpandedRankRoute {
             None if args.world == 1 => (ptr::null_mut(), 0),
             None => return Err("SEGMENT_PACKET_ROUTE_SCRATCH".into()),
         };
-        let symbol = if args.world == 1 {
+        let symbol = if self.binary_partition {
+            "mgbfs_segmented_compact_csr_binary_partition_v1"
+        } else if args.world == 1 {
             "mgbfs_segmented_compact_preexpanded_local_rank_v1"
         } else {
             "mgbfs_segmented_compact_preexpanded_weighted_rank_v1"
         };
         crate::native_fault::begin(symbol, file!(), line!());
         let status =
-            unsafe { (self.0)(&args, owner_ends, scratch, scratch_bytes, max_rows, stream) };
+            unsafe { (self.function)(&args, owner_ends, scratch, scratch_bytes, max_rows, stream) };
         crate::native_fault::finish(status)
     }
 }
@@ -611,10 +665,11 @@ impl SegmentedDistributedBfs {
         if p.shards != 1 {
             return Err("CSR_PACKET_PRODUCER_GEOMETRY".into());
         }
-        let route = transport
+        let stock = transport
             .config
             .csr_rank_route
             .ok_or("CSR_PACKET_PREEXPANDED_ROUTE_ABI_UNAVAILABLE")?;
+        let route = producer.partition.select(p.world, stock);
         let PacketSourceScratch {
             pageable_metadata,
             spans,
