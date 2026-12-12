@@ -391,6 +391,14 @@ pub(super) struct ColdHistorySpec {
     ram_bytes: usize,
     file_bytes: u64,
     tmpfs: Option<TmpfsHistory>,
+    split_archive: Option<SplitArchive>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct SplitArchive {
+    device: u64,
+    filesystem: String,
+    rank_budget_bytes: u64,
 }
 
 impl ColdHistorySpec {
@@ -441,6 +449,7 @@ impl ColdHistorySpec {
             ram_bytes,
             file_bytes,
             tmpfs,
+            split_archive: None,
         }))
     }
 
@@ -448,7 +457,68 @@ impl ColdHistorySpec {
         self.tmpfs.is_some()
     }
 
+    pub(super) fn admit_split_archive(&mut self, output: &Path, ranks: u32) -> Result<()> {
+        const MOUNT: &str = "EXACT_HISTORY_TMPFS_ARCHIVE_REQUIRES_LOCAL_DISK";
+        let Some(TmpfsHistory {
+            placement: TmpfsPlacement::Legacy(_),
+            cgroup: Some(_),
+            ..
+        }) = &self.tmpfs
+        else {
+            return Err("EXACT_HISTORY_TMPFS_REQUIRES_LAYER_COUNTS".into());
+        };
+        let cap = crate::state_archive::configured_disk_budget()?
+            .ok_or("EXACT_HISTORY_TMPFS_ARCHIVE_REQUIRES_DISK_BUDGET")?;
+        let archive = File::open(output).map_err(|_| MOUNT)?;
+        let metadata = archive.metadata().map_err(|_| MOUNT)?;
+        let fd = archive.as_raw_fd();
+        let mut volume = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if !metadata.is_dir()
+            || unsafe {
+                libc::faccessat(
+                    fd,
+                    b".\0".as_ptr().cast(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
+            } != 0
+            || unsafe { libc::fstatvfs(fd, volume.as_mut_ptr()) } != 0
+        {
+            return Err(MOUNT.into());
+        }
+        let volume = unsafe { volume.assume_init() };
+        let (mount, superblock) = mount_entry(&archive, MOUNT)?;
+        let writable = mount
+            .split_whitespace()
+            .nth(5)
+            .is_some_and(|options| options.split(',').any(|option| option == "rw"));
+        let kind = superblock.split_whitespace().next().ok_or(MOUNT)?;
+        // An overlay identifies its top mount, not the backing medium of its upper layer.
+        if !writable
+            || volume.f_flag & libc::ST_RDONLY != 0
+            || !matches!(
+                kind,
+                "bcachefs" | "btrfs" | "ext2" | "ext3" | "ext4" | "f2fs" | "jfs" | "xfs" | "zfs"
+            )
+        {
+            return Err(MOUNT.into());
+        }
+        let available = (volume.f_bavail as u128) * (volume.f_frsize as u128);
+        if u128::from(cap) * u128::from(ranks) > available {
+            return Err("EXACT_HISTORY_TMPFS_ARCHIVE_DISK_CAPACITY".into());
+        }
+        self.split_archive = Some(SplitArchive {
+            device: metadata.dev(),
+            filesystem: kind.to_owned(),
+            rank_budget_bytes: cap,
+        });
+        Ok(())
+    }
+
     pub(super) fn describe_tmpfs(&self, descriptor: &mut serde_json::Value) {
+        if let Some(archive) = &self.split_archive {
+            descriptor["exact_cold_history_split_archive"] = serde_json::json!(archive);
+        }
         let Some(tmpfs) = &self.tmpfs else {
             return;
         };
@@ -488,6 +558,7 @@ pub(super) struct ColdHistory {
     chunk_rows: usize,
     limits: (usize, u64),
     tmpfs: Option<TmpfsHistory>,
+    split_archive: Option<SplitArchive>,
     tmpfs_guard_failed: bool,
     scratch_file_peak: u64,
     last_io_seconds: f64,
@@ -894,6 +965,7 @@ impl ColdHistory {
             chunk_rows,
             limits: (spec.ram_bytes, spec.file_bytes),
             tmpfs: spec.tmpfs.clone(),
+            split_archive: spec.split_archive.clone(),
             tmpfs_guard_failed: false,
             scratch_file_peak: 0,
             last_io_seconds: 0.0,
@@ -997,6 +1069,9 @@ impl ColdHistory {
             stats["disk_bytes"] = self.history.bytes().into();
             stats["peak_disk_bytes_upper_bound"] = self.scratch_file_peak.into();
             stats["disk_budget_bytes"] = self.limits.1.into();
+        }
+        if let Some(archive) = &self.split_archive {
+            stats["split_archive"] = serde_json::json!(archive);
         }
         stats
     }
@@ -1314,6 +1389,7 @@ mod tests {
             ram_bytes: 1 << 20,
             file_bytes: 1 << 20,
             tmpfs: None,
+            split_archive: None,
         };
         let mut cold = ColdHistory::new(&spec, 0, 1, 1).unwrap();
         cold.chunk_rows = 2;

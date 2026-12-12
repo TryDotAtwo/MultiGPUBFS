@@ -90,6 +90,7 @@ COLD_HISTORY_MEDIA = {
 COLD_HISTORY_TMPFS_ABI = "segmented_exact_cold_history_tmpfs_v1"
 COLD_HISTORY_TMPFS_CGROUP_ABI = "segmented_exact_cold_history_tmpfs_cgroup_v1"
 COLD_HISTORY_TMPFS_GROUPS_ABI = "segmented_exact_cold_history_tmpfs_groups_v1"
+COLD_HISTORY_TMPFS_ARCHIVE_ABI = "segmented_exact_cold_history_tmpfs_archive_v1"
 LOOP_FREE_HASH_ARM = "hash_loop_free"
 HASH_DEDUP_ALTERNATE = "hash_dedup_alternate"
 HASH_DEDUP_REDUCED = "hash_dedup_alternate_reduced"

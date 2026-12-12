@@ -149,7 +149,7 @@ impl SegmentedDistributedBfs {
                 cuts,
                 ready,
                 ArenaPurpose::Window,
-                false,
+                None,
                 RootSpec::Single,
                 false,
                 None,
