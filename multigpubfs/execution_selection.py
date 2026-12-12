@@ -265,6 +265,8 @@ def _check_prefix(sizes, complete, known, known_complete):
 
 
 def _observed_memory(report):
+    from .gpu_memory import physical_work_identity
+
     peaks = report.get("physical_peak_bytes_by_rank")
     devices = report.get("physical_devices_by_rank")
     baseline = report.get("physical_baseline_bytes_by_rank")
@@ -278,11 +280,17 @@ def _observed_memory(report):
         any(type(value) is not int or not 0 <= value < peak for value, peak in zip(baseline, peaks))
     ):
         return {}
+    work = report.get("physical_work_identity")
+    if (not isinstance(work, dict) or work.get("result_contract") not in ("LAYER_COUNTS", "STATE_ARCHIVE")
+            or work != physical_work_identity(work.get("graph_digest"), report,
+                                              save_all_states=work.get("result_contract") == "STATE_ARCHIVE")):
+        work = None
     return {
         "physical_peak_bytes_by_rank": list(peaks),
         "physical_peak_scope": report.get("physical_peak_scope"),
         "physical_devices_by_rank": None if devices is None else list(devices),
         "physical_baseline_bytes_by_rank": None if baseline is None else list(baseline),
+        "physical_work_identity": work,
     }
 
 
@@ -290,13 +298,21 @@ def _compatible_memory(row, reference):
     peaks = row.get("physical_peak_bytes_by_rank")
     if not peaks or len(peaks) != len(reference["physical_peak_bytes_by_rank"]):
         return False
-    if (row["physical_peak_scope"] != reference["physical_peak_scope"] or
-            row["physical_devices_by_rank"] != reference["physical_devices_by_rank"]):
+    devices = row.get("physical_devices_by_rank")
+    scope = row.get("physical_peak_scope")
+    work = row.get("physical_work_identity")
+    if (not isinstance(scope, str) or not scope
+            or not isinstance(devices, (list, tuple)) or len(devices) != len(peaks)
+            or any(not isinstance(device, str) or not device for device in devices)
+            or len(set(devices)) != len(devices) or not isinstance(work, dict) or not work
+            or scope != reference.get("physical_peak_scope")
+            or devices != reference.get("physical_devices_by_rank")
+            or work != reference.get("physical_work_identity")):
         return False
-    baseline = row["physical_baseline_bytes_by_rank"]
-    reference_baseline = reference["physical_baseline_bytes_by_rank"]
+    baseline = row.get("physical_baseline_bytes_by_rank")
+    reference_baseline = reference.get("physical_baseline_bytes_by_rank")
     if baseline is None or reference_baseline is None:
-        return baseline is reference_baseline
+        return False
     return all(abs(current - previous) <= _PHYSICAL_BASELINE_TOLERANCE
                for current, previous in zip(baseline, reference_baseline))
 

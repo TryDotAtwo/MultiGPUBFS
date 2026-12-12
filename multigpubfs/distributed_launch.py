@@ -496,6 +496,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     result['layer_committed_seconds'] = archive_commit_timestamps(
                         reports, len(result['layer_sizes']),
                     )
+                if result.get('physical_peak_bytes_by_rank'):
+                    from .gpu_memory import physical_work_identity
+
+                    result['physical_work_identity'] = physical_work_identity(
+                        digest, result, save_all_states=save_all_states,
+                    )
                 if key in HASH_DEDUP_ARMS:
                     check_hash_dedup_receipt(result, environments[key]['MGBFS_SEGMENT_STRATEGY'])
                 if key in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM):

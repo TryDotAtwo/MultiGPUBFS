@@ -389,6 +389,7 @@ def _physical_capacity_pilots():
                   physical_devices_by_rank=['GPU-a', 'GPU-b'], physical_baseline_bytes_by_rank=[100 << 20] * 2)
     work = {key: common[key] for key in ('status', 'reason', 'layer_sizes')}
     work['graph_digest'] = 'same-graph'
+    work['result_contract'] = 'LAYER_COUNTS'
     anchor = dict(common, candidate='baseline', segment_runtime_preset='balanced',
                   capacity_score_rows=1000, bfs_seconds=10.0, physical_peak_bytes_by_rank=[8 << 30] * 2,
                   physical_work_identity=dict(work))

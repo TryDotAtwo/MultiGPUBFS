@@ -286,14 +286,26 @@ def _layers(depth):
     return [1, *(1 << index for index in range(depth))]
 
 
+def _physical_fields(report, peaks, graph_digest="same-fixture-graph"):
+    from multigpubfs.gpu_memory import physical_work_identity
+
+    return dict(physical_peak_bytes_by_rank=peaks,
+                physical_peak_scope="device_wide", physical_devices_by_rank=[f"GPU-{rank}" for rank in range(len(peaks))],
+                physical_baseline_bytes_by_rank=[0] * len(peaks),
+                physical_work_identity=physical_work_identity(graph_digest, report))
+
+
 def _prefix_report(depth, seconds, peak=None):
-    return {
+    report = {
         "status": "INCOMPLETE",
         "reason": "PROFILE_LAYER_LIMIT",
         "layer_sizes": _layers(depth),
         "bfs_seconds": seconds,
         "physical_peak_bytes_by_rank": peak,
     }
+    if peak:
+        report.update(_physical_fields(report, peak))
+    return report
 
 
 @pytest.mark.parametrize("seconds", [8, 110])
@@ -818,7 +830,7 @@ def test_hash_full_history_needs_exhaustion_and_the_actual_one_bank_layout(prese
     def launch(candidate, _output, depth, _deadline):
         is_alternate = candidate == alternate
         peak = (1 if is_alternate else 3) << 30
-        return {
+        report = {
             "world": 2,
             "status": "COMPLETE" if complete else "INCOMPLETE",
             "reason": "FRONTIER_EXHAUSTED" if complete else "PROFILE_LAYER_LIMIT",
@@ -830,6 +842,8 @@ def test_hash_full_history_needs_exhaustion_and_the_actual_one_bank_layout(prese
                 for _ in range(2)
             ],
         }
+        report.update(_physical_fields(report, [peak, peak], graph.digest()))
+        return report
 
     depth = len(sizes) if complete else 10
     selected, evidence = choose_execution(
@@ -1896,8 +1910,10 @@ def test_execution_selection_rejects_wrong_layers_beyond_cpu_prefix():
         choose_execution(_binary_graph(), ("generic", "bad"), "balanced", monotonic() + 2, launch)
 
 
-@pytest.mark.parametrize("observed", [False, True])
-def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halved(observed):
+@pytest.mark.parametrize("missing", [None, "physical_peak_bytes_by_rank", "physical_peak_scope",
+                                    "physical_devices_by_rank", "physical_baseline_bytes_by_rank",
+                                    "physical_work_identity", "work-contract", "work-boundary"])
+def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halved(missing):
     settings = {
         "generic": (1.0, [1200, 1100]),
         "partial_saving": (5.0, [700, 650]),
@@ -1906,18 +1922,25 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
 
     def launch(candidate, target, depth, phase_end):
         seconds, peaks = settings[candidate]
-        return _prefix_report(depth, seconds, peaks if observed else None)
+        report = _prefix_report(depth, seconds, peaks)
+        if missing == "work-contract":
+            report["physical_work_identity"]["result_contract"] = "STATE_ARCHIVE" if candidate == "half_peak" else "LAYER_COUNTS"
+        elif missing == "work-boundary":
+            report["physical_work_identity"]["layer_sizes"] = report["layer_sizes"][:-1]
+        elif missing is not None:
+            report.pop(missing)
+        return report
 
     selected, evidence = choose_execution(
         _binary_graph(), settings, "maxmemory", monotonic() + 2, launch
     )
-    if observed:
+    if missing is None:
         assert selected == "half_peak"
         assert evidence["status"] == "MEASURED"
         assert [row["slowdown_limit"] for row in evidence["attempts"]] == [4, 4, 10]
     else:
-        assert selected == "generic"
-        assert evidence["status"] == "PHYSICAL_PEAK_UNAVAILABLE"
+        assert selected == "generic" and evidence["status"] in ("PHYSICAL_PEAK_UNAVAILABLE", "NO_ADMISSIBLE_MEMORY_GAIN")
+        assert not any(row.get("slowdown_limit") == 10 for row in evidence["attempts"])
 
 
 def test_small_complete_graph_uses_baseline_without_gpu_pilots():

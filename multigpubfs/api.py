@@ -1236,10 +1236,15 @@ class BfsSession:
                                                 "archive_layer_committed_seconds",
                                             )
                                 if measured.get("samples", 0) >= 3 and not measured.get("error"):
+                                    from .gpu_memory import physical_work_identity
+
                                     actual["physical_peak_bytes_by_rank"] = measured["peak_bytes_by_rank"]
                                     actual["physical_baseline_bytes_by_rank"] = measured["baseline_bytes_by_rank"]
                                     actual["physical_peak_scope"] = measured["scope"]
                                     actual["physical_devices_by_rank"] = measured["pci_bus_ids_by_rank"]
+                                    actual["physical_work_identity"] = physical_work_identity(
+                                        graph.digest(), actual, save_all_states=save_all_states,
+                                    )
                                 return actual
 
                             pilot_directory = None

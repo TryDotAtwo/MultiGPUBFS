@@ -835,7 +835,8 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
     pinned_plan = _pin_segmented_owner_weights(admission, weights)
     control = "hash_generation_control"
     depth_sizes = [1, 2, 4, 8]
-    receipt = {"layer_sizes": depth_sizes, "compact_hash_pin_shape": (
+    receipt = {"status": "INCOMPLETE", "reason": "PROFILE_LAYER_LIMIT", "layer_sizes": depth_sizes,
+               "physical_peak_bytes_by_rank": [512, 512], "compact_hash_pin_shape": (
         {"owner_weights_pinned": True, "owner_cuts": pinned_plan["owner_cuts"]} if pin_verified else None
     )}
     inventory = [{"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}] * 2
@@ -850,6 +851,10 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
 
     def select(_graph, _candidates, _preset, deadline, launch, **_):
         report = launch(control, None, 4, deadline)
+        assert report["physical_work_identity"] == {
+            "graph_digest": graph.digest(), "status": "INCOMPLETE", "reason": "PROFILE_LAYER_LIMIT",
+            "layer_sizes": depth_sizes, "result_contract": "LAYER_COUNTS",
+        }
         evidence = dict(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED", selected=control,
                         capacity_recovery={"candidate": control, "layer_sizes": depth_sizes, "complete": False})
         execution_selection._bind_selected_pilot(evidence, report)
