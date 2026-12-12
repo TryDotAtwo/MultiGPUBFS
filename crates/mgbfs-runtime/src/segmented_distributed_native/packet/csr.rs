@@ -2,9 +2,10 @@
 
 use super::{
     check_packet_stop, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts, DenseAdjacentRankArgs,
-    DenseWeightedAdjacentRouteFn, PacketLayerStats, PacketResult, PacketRuntime,
-    PacketSourceScratch, PinnedStatus, Range, RawBuffer, SegmentedDistributedBfs,
-    PACKET_ROUTE_STATUS_BYTES, PACKET_ROUTE_STATUS_WORDS,
+    DenseWeightedAdjacentRouteFn, Packet, PacketBytes, PacketCodec, PacketLayerStats, PacketResult,
+    PacketRuntime, PacketSourceScratch, PinnedStatus, Range, RawBuffer, RouteSpan,
+    SegmentedDistributedBfs, ShardRun, StagedSend, PACKET_ROUTE_STATUS_BYTES,
+    PACKET_ROUTE_STATUS_WORDS,
 };
 use crate::permutation_bitmap::BitmapOwnerIntervals;
 use crate::segmented_distributed_native::{CsrSenderFilter, WEIGHTED_RANK_INTERVAL_LAYOUT};
@@ -17,6 +18,7 @@ use std::{ffi::c_void, mem::size_of, ptr, slice};
 const TILE_ROWS: u32 = 4096;
 const UPLOAD_BYTES: usize = 1 << 20;
 const SENDER_CACHE_SLOTS: u32 = 1 << 16;
+const MAX_PACKET_BATCH_WAVES: u64 = 8;
 pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
@@ -137,6 +139,8 @@ struct DeviceAdjacency {
     destinations_at: usize,
     prefix_fn: PrefixFn,
     gather_fn: GatherFn,
+    gather_symbol: &'static str,
+    gather_fallback: Option<&'static str>,
 }
 
 pub(super) struct Producer {
@@ -146,6 +150,7 @@ pub(super) struct Producer {
     edges: Vec<CsrEdge>,
     device_ids: RawBuffer,
     tile_rows: u32,
+    batch_packets: bool,
     sender_filter: CsrSenderFilter,
     device_filter: Option<DeviceSenderFilter>,
     adjacency: Option<DeviceAdjacency>,
@@ -161,6 +166,7 @@ impl Producer {
         producer_rows: u32,
         device: i32,
         sender_filter: CsrSenderFilter,
+        batch_packets: bool,
     ) -> Result<Self> {
         let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
         if tile_rows == 0 {
@@ -174,6 +180,7 @@ impl Producer {
             edges: vec![CsrEdge::default(); tile_rows as usize],
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
+            batch_packets,
             sender_filter,
             device_filter: None,
             adjacency: None,
@@ -215,6 +222,8 @@ impl Producer {
             "reason": self.adjacency_reason,
             "device_payload_bytes": self.adjacency.as_ref().map_or(0, |v| v.payload.bytes),
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
+            "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
+            "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
         })
     }
 
@@ -224,6 +233,14 @@ impl Producer {
             self.first_committed_removal_depth
                 .get_or_insert(source_depth);
         }
+    }
+
+    pub(super) fn packet_batch_receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.batch_packets,
+            "max_pending_waves": self.batch_packets.then_some(MAX_PACKET_BATCH_WAVES),
+            "additional_device_bytes": 0,
+        })
     }
 
     pub(super) fn sender_filter_receipt(&self) -> serde_json::Value {
@@ -245,7 +262,25 @@ impl DeviceAdjacency {
         reserve: u64,
     ) -> Result<std::result::Result<Self, &'static str>> {
         let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
-        let gather_fn = load(b"mgbfs_csr_gather_v1\0");
+        let warp = match std::env::var("MGBFS_SEGMENT_CSR_GATHER").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("scalar") => false,
+            Ok("warp") => true,
+            _ => return Err("CSR_DEVICE_GATHER_OPTION".into()),
+        };
+        let warp_fn = if warp {
+            load(b"mgbfs_csr_gather_v2\0")
+        } else {
+            ptr::null_mut()
+        };
+        let (gather_fn, gather_symbol, gather_fallback) = if warp_fn.is_null() {
+            (
+                load(b"mgbfs_csr_gather_v1\0"),
+                "mgbfs_csr_gather_v1",
+                warp.then_some("warp_abi_unavailable"),
+            )
+        } else {
+            (warp_fn, "mgbfs_csr_gather_v2", None)
+        };
         if prefix_fn.is_null() || gather_fn.is_null() {
             return Ok(Err("native_abi"));
         }
@@ -308,6 +343,8 @@ impl DeviceAdjacency {
             // Both names are versioned, and their ABI agrees with the CUDA exports.
             prefix_fn: unsafe { std::mem::transmute::<*mut c_void, PrefixFn>(prefix_fn) },
             gather_fn: unsafe { std::mem::transmute::<*mut c_void, GatherFn>(gather_fn) },
+            gather_symbol,
+            gather_fallback,
         }))
     }
 
@@ -351,7 +388,7 @@ impl DeviceAdjacency {
         output: *mut u64,
         stream: *mut c_void,
     ) -> Result<()> {
-        crate::native_fault::begin("mgbfs_csr_gather_v1", file!(), line!());
+        crate::native_fault::begin(self.gather_symbol, file!(), line!());
         let status = unsafe {
             (self.gather_fn)(
                 self.parents.ptr.cast(),
@@ -511,6 +548,53 @@ impl PreexpandedRankRoute {
     }
 }
 
+struct CsrPacketBatch {
+    destination: u32,
+    rows: u32,
+    first_wave: u64,
+}
+
+fn flush_csr_packet(
+    batch: &mut Option<CsrPacketBatch>,
+    transport: &mut PacketRuntime,
+    rank: u32,
+    sequence: &mut u64,
+) -> Result<()> {
+    let Some(batch) = batch.take() else {
+        return Ok(());
+    };
+    let ring = transport
+        .carousel
+        .as_ref()
+        .ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
+    let slot = ring.next_slot;
+    let tx = &transport.tx[slot];
+    tx.stage_header(
+        &[ShardRun {
+            shard: 0,
+            rows: batch.rows,
+        }],
+        &mut transport.header,
+        &ring.pack,
+    )?;
+    tx.packed
+        .as_ref()
+        .ok_or("CSR_PACKET_BATCH_EVENT")?
+        .record(&ring.pack)?;
+    let packet = Packet {
+        depth: transport.epoch,
+        sequence: *sequence,
+        source: rank,
+        destination: batch.destination,
+        descriptors: 1,
+        rows: batch.rows,
+    };
+    *sequence = sequence
+        .checked_add(1)
+        .ok_or("SEGMENT_PACKET_SEQUENCE_OVERFLOW")?;
+    transport.enqueue_transmit(StagedSend { packet, slot })
+}
+
 impl SegmentedDistributedBfs {
     pub(super) fn advance_csr_packets(
         &mut self,
@@ -554,6 +638,7 @@ impl SegmentedDistributedBfs {
         }
         let mut sequence = 0;
         let slot = 0;
+        let mut batch = None;
         let Producer {
             shard,
             parents,
@@ -561,6 +646,7 @@ impl SegmentedDistributedBfs {
             edges,
             device_ids,
             tile_rows: allocated_rows,
+            batch_packets,
             sender_filter,
             device_filter,
             adjacency,
@@ -750,12 +836,28 @@ impl SegmentedDistributedBfs {
                     local_owner.clear();
                     let local_start = spans.partition_point(|span| span.queue < rank);
                     let local_end = spans.partition_point(|span| span.queue <= rank);
+                    let (local, delivery_spans) = if *batch_packets {
+                        self.stage_csr_packet_spans(
+                            transport,
+                            slot,
+                            tile_rows,
+                            spans,
+                            &mut batch,
+                            &mut sequence,
+                            future,
+                            &mut stats,
+                            stop,
+                        )?;
+                        (0..local_end - local_start, &spans[local_start..local_end])
+                    } else {
+                        (local_start..local_end, spans.as_slice())
+                    };
                     self.deliver_packet_route(
                         transport,
                         &p,
                         slot,
-                        local_start..local_end,
-                        spans,
+                        local,
+                        delivery_spans,
                         local_owner,
                         runs,
                         &mut sequence,
@@ -775,7 +877,93 @@ impl SegmentedDistributedBfs {
             }
         }
         check_packet_stop(stop)?;
+        flush_csr_packet(&mut batch, transport, rank, &mut sequence)?;
         self.finish_packet_layer(transport, future, stats, None, stop)
+    }
+
+    fn stage_csr_packet_spans(
+        &mut self,
+        transport: &mut PacketRuntime,
+        route_slot: usize,
+        max_rows: u32,
+        spans: &[RouteSpan],
+        batch: &mut Option<CsrPacketBatch>,
+        sequence: &mut u64,
+        future: u32,
+        stats: &mut PacketLayerStats,
+        stop: &impl Fn() -> u32,
+    ) -> PacketResult<()> {
+        let rank = self.rank;
+        if batch
+            .as_ref()
+            .is_some_and(|pending| stats.waves - pending.first_wave >= MAX_PACKET_BATCH_WAVES)
+        {
+            flush_csr_packet(batch, transport, rank, sequence)?;
+        }
+        let Some(codec @ PacketCodec::RankGlobal { .. }) = transport.config.codec else {
+            return Err("CSR_PACKET_BATCH_CODEC".into());
+        };
+        for span in spans.iter().filter(|span| span.queue != rank) {
+            if span.rows > max_rows || max_rows > self.plan.queue_capacity {
+                return Err("CSR_PACKET_BATCH_ROWS".into());
+            }
+            if batch.as_ref().is_some_and(|pending| {
+                pending.destination != span.queue || span.rows > max_rows - pending.rows
+            }) {
+                flush_csr_packet(batch, transport, rank, sequence)?;
+            }
+            if batch.is_none() {
+                // While unpublished this slot is only used by this producer.
+                // Polling the carousel can release older slots, never advance next_slot.
+                let slots = transport.tx.len();
+                self.wait_for_transmit_room(transport, slots, future, stats, stop)?;
+            }
+            let pending = batch.get_or_insert(CsrPacketBatch {
+                destination: span.queue,
+                rows: 0,
+                first_wave: stats.waves,
+            });
+            let ring = transport
+                .carousel
+                .as_ref()
+                .ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
+            let tx = &transport.tx[ring.next_slot];
+            let record_bytes = size_of::<u64>();
+            let begin = PacketBytes::new(1, pending.rows, record_bytes, 0)?.total;
+            let end_rows = pending.rows + span.rows;
+            let end = PacketBytes::new(1, end_rows, record_bytes, 0)?.total;
+            if end > tx.payload.bytes {
+                return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
+            }
+            let input = self.send[route_slot].slice(
+                span.queue as usize,
+                span.tile_begin as usize,
+                &self.plan,
+            );
+            // RankGlobal encodes only the exact IDs. The descriptor is written
+            // once on flush and the wire cannot see this slot until then.
+            crate::generic_native::checked!(segmented_packet_encode, unsafe {
+                codec.transform(
+                    tx.payload.ptr,
+                    1,
+                    span.rows,
+                    self.plan.elements,
+                    input.states,
+                    input.records,
+                    tx.payload.at(begin),
+                    0,
+                    ring.pack.ptr,
+                )
+            })?;
+            let (last_read, pack) = transport.source_read_event(route_slot)?;
+            last_read.record(pack)?;
+            pending.rows = end_rows;
+            if end_rows == max_rows {
+                flush_csr_packet(batch, transport, rank, sequence)?;
+            }
+        }
+        self.service_source_grant(transport, future, stats, stop)?;
+        Ok(())
     }
 
     fn select_csr_parents(
