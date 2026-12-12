@@ -638,7 +638,7 @@ class BfsSession:
                     and not any(key in os.environ for key in (
                         "MGBFS_DENSE_PRODUCT_RANK", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN",
                         "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED", "MGBFS_DENSE_CYCLIC_PHASE",
-                        "MGBFS_DENSE_PRIME_PHASE_SPAN",
+                        "MGBFS_DENSE_PRIME_PHASE_SPAN", "MGBFS_DENSE_AFFINE_COORDINATES",
                     ))
                     and (cluster is not None or os.environ.get("WORLD_SIZE", "1") == "1")):
                 from .path_search import _deadline
@@ -963,11 +963,11 @@ class BfsSession:
                     coordinate_arms = (automatic_coordinate_arms(
                         graph, preset, capabilities, env, manual, load_inventory,
                         compact_allowed=len(devices) > 1, save_all_states=save_all_states,
-                        diagnostics=coordinate_status,
+                        diagnostics=coordinate_status, deadline=deadline,
                     ) if automatic else ())
                     for key, status in coordinate_status.items():
                         excluded.update(status.get("plans_excluded", {}))
-                        if status.get("status") == "EXCLUDED":
+                        if status and status.get("status") != "CANDIDATE":
                             excluded[key] = status
 
                     def host_budget():

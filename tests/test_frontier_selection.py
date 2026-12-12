@@ -820,6 +820,100 @@ def test_prime_phase_word_bound_retains_labels_and_equal_multiset_phase_certific
     assert _prime_phase_transition_words(coordinates, limit=words - 1) is None
 
 
+def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(monkeypatch):
+    from multigpubfs import affine_coordinates, memory_admission as policy
+
+    graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", policy.DENSE_COLOR_ABI,
+        policy.LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    diagnostics = {}
+    original = affine_coordinates.compile_matrix_coordinates
+    compiler_options = []
+
+    def compile_matrix(actual, **options):
+        compiler_options.append(options)
+        return original(actual, **options)
+
+    monkeypatch.setattr(affine_coordinates, "compile_matrix_coordinates", compile_matrix)
+
+    def catalog(*, env=None, features=features, world=2, archive=False):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", features, env or {}, {}, lambda: [dict(free_bytes=1 << 20)] * world,
+            adapter="matrix", compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
+            deadline=12345.0,
+        )
+
+    # Supply a future monotonic deadline without running any separate pilot.
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 100.0)
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    assert len(plans) == 4 and arm.rank_domain == 3
+    certificate = arm.recipe.evidence()["coordinate_certificate"]
+    assert certificate == dict(prime=3, origin=[1], pivot_columns=[0], basis=[[1]], move_linear=[[[2]]],
+                               move_deltas=[[1]], domain=3, adapter="matrix-left-gx",
+                               domain_kind="invariant-affine-hull", full_reachable_orbit_certified=False)
+    assert sum(map(len, graph.exact_layers(3))) == 2  # Hull3 does not certify three reachable vertices.
+    assert diagnostics["reachability"] == "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"
+    assert compiler_options[-1]["precompress"] is False and compiler_options[-1]["deadline"] == 12345.0
+    for plan in plans.values():
+        _, env = plan.memory.compile_launch({})
+        assert env[policy.DENSE_AFFINE_ENV] == "matrix"
+        assert plan.recipe.certificate == certificate
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    assert catalog(world=1).memory.workers.local_direct_rank == "1"
+    assert catalog(features=dict(features, **{policy.BITMAP_AFFINE_ABI: False})) is None
+    assert diagnostics["reason"] == "AFFINE_NATIVE_ABI_UNAVAILABLE"
+    for env in ({policy.DENSE_AFFINE_ENV: "0"}, {policy.DENSE_AFFINE_ENV: "cyclic"},
+                {policy.DENSE_CYCLIC_PHASE_ENV: "1"}):
+        assert catalog(env=env) is None
+    assert catalog(env={policy.DENSE_AFFINE_ENV: "matrix"}) is not None
+    assert catalog(archive=True) is None
+    archived = catalog(archive=True, features=dict(features, bitmap_dense_product_archive_v1=True))
+    assert {plan.recipe.frontier_bits for plan in (archived, *archived.alternatives)} == {3}
+    assert any(plan.recipe.generation == "materialized" for plan in archived.alternatives)
+    monkeypatch.setattr(policy, "_affine_transition_words", lambda *_: None)
+    assert catalog().memory.workers.direct_rank == "0"
+    assert catalog(world=1) is None
+    assert catalog(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 20000.0)
+    assert catalog() is None
+    assert diagnostics["status"] == "ANALYSIS_UNVERIFIED"
+    assert diagnostics["reason"] == "AFFINE_COMPILE_DEADLINE"
+
+
+def test_affine_catalog_discovers_cyclic_and_symbol_adapters_without_graph_names():
+    from multigpubfs import memory_admission as policy
+    from multigpubfs.affine_coordinates import compile_permutation_coordinates
+
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+    ), True)
+    # Reflection fixes the start but acts nontrivially after the rotation.
+    graph = GraphDefinition.permutation([[1, 2, 0], [0, 2, 1]], [0, 1, 1], name="unlisted-fixture")
+    diagnostics = {}
+    arms = policy.automatic_coordinate_arms(
+        graph, "maxmemory", features, {}, {}, lambda: [dict(free_bytes=1 << 20)] * 2,
+        compact_allowed=True, diagnostics=diagnostics,
+    )
+    assert {arm.recipe.coordinates.worker_value for arm in arms} == {"cyclic", "permutation"}
+    for arm in arms:
+        assert arm.recipe.certificate["domain_kind"] == "invariant-affine-hull"
+        assert arm.recipe.certificate["full_reachable_orbit_certified"] is False
+        assert diagnostics[arm.recipe.candidate]["native_admission_required"] is True
+    coordinate = compile_permutation_coordinates(graph)
+    words = 4 + graph.generator_count * (len(coordinate.basis) + len(coordinate.basis) ** 2)
+    assert policy._affine_transition_words(coordinate, limit=words) == words
+    assert policy._affine_transition_words(coordinate, limit=words - 1) is None
+
+
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
     path = (4, 8, 2, 1, 7, 3, 5, 0, 6)
     start = list(range(len(path)))
@@ -1876,6 +1970,7 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     ("SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("GENERIC_DISTRIBUTED_NO_CAPACITY", None, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", 8, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", None, None, "ADMISSION_UNVERIFIED"),

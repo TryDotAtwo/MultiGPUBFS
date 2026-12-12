@@ -50,6 +50,8 @@ DENSE_CYCLIC_PHASE_ARM = "ranked_dense_cyclic_phase"
 BITMAP_PRIME_PHASE_ABI = "bitmap_dense_prime_phase_span_v1"
 DENSE_PRIME_PHASE_ENV = "MGBFS_DENSE_PRIME_PHASE_SPAN"
 DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
+BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
+DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,7 @@ class DenseCoordinateCodec:
     receipt_codec: str
     selection_reason: str
     certificate_field: str | None = None
+    worker_value: str = "1"
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,7 @@ class DenseTraversalRecipe:
         return evidence
 
     def lower(self, memory):
-        workers = replace(memory.workers, **{self.coordinates.worker_field: "1"},
+        workers = replace(memory.workers, **{self.coordinates.worker_field: self.coordinates.worker_value},
                           direct_rank="1" if self.generation == "direct" else "0")
         if self.frontier_bits == 2 or self.color_control:
             workers = replace(workers, dense_color_bits=str(self.frontier_bits), xor_pull="0",
@@ -105,6 +108,12 @@ CYCLIC_PHASE_COORDINATES = DenseCoordinateCodec(
 PRIME_PHASE_COORDINATES = DenseCoordinateCodec(
     DENSE_PRIME_PHASE_ARM, BITMAP_PRIME_PHASE_ABI, DENSE_PRIME_PHASE_ENV, "prime_phase_span",
     "prime-phase-span-v1", "CERTIFIED_PRIME_PHASE_SPAN", "bitmap_prime_phase_span",
+)
+AFFINE_COORDINATES = tuple(
+    DenseCoordinateCodec(
+        f"ranked_dense_affine_{adapter}", BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV, "affine_coordinates",
+        "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
+    ) for adapter in ("matrix", "cyclic", "permutation")
 )
 # The legacy identity allows either generation only for old callers/receipts.
 # Newly compiled plans always bind one concrete generation before any pilot.
@@ -124,7 +133,7 @@ def coordinate_dense_recipes(codec):
     }
 
 
-DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES)
+DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES, *AFFINE_COORDINATES)
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
 }
@@ -462,6 +471,8 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
             diagnostics.update(status="EXCLUDED", reason=reason, **details)
         return None, None
 
+    if env.get(DENSE_AFFINE_ENV) not in (None, "0"):
+        return reject("EXPLICIT_AFFINE_COORDINATES")
     if env.get(DENSE_PRIME_PHASE_ENV) == "1":
         return reject("EXPLICIT_PRIME_PHASE_COORDINATES")
     if env.get(DENSE_CYCLIC_PHASE_ENV) == "1":
@@ -645,6 +656,7 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
     if (options or explicit_frontier_environment(env)
             or env.get(DENSE_CYCLIC_PHASE_ENV) not in (None, "auto", "1")
             or env.get(DENSE_PRIME_PHASE_ENV) == "1"
+            or env.get(DENSE_AFFINE_ENV) not in (None, "0")
             or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
             or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
         return reject("EXPLICIT_CONFIGURATION")
@@ -719,6 +731,7 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
     if (options or explicit_frontier_environment(env)
             or env.get(DENSE_PRIME_PHASE_ENV) not in (None, "auto", "1")
             or env.get(DENSE_CYCLIC_PHASE_ENV) == "1"
+            or env.get(DENSE_AFFINE_ENV) not in (None, "0")
             or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
             or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
         return reject("EXPLICIT_CONFIGURATION")
@@ -771,8 +784,103 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
     )
 
 
+def _affine_transition_words(coordinates, limit=8192):
+    """The native tagged Mz+c program retains every original label without lookup tables."""
+    rank = len(coordinates.basis)
+    words = 4 + len(coordinates.move_linear) * (rank + rank * rank)
+    return words if words <= limit else None
+
+
+def automatic_affine_coordinates(graph, preset, capabilities, env, options, load_inventory, *,
+                                 adapter, compact_allowed=False, save_all_states=False,
+                                 diagnostics=None, deadline=None):
+    """Offer only the actual native physical affine adapter, preserving its hull semantics."""
+    def reject(reason, *, status="EXCLUDED", **details):
+        if diagnostics is not None:
+            diagnostics.update(status=status, reason=reason, **details)
+        return None
+
+    codec = next((codec for codec in AFFINE_COORDINATES if codec.worker_value == adapter), None)
+    if codec is None:
+        return reject("AFFINE_ADAPTER_UNSUPPORTED")
+    if (options or explicit_frontier_environment(env)
+            or env.get(DENSE_AFFINE_ENV) not in (None, adapter)
+            or env.get(DENSE_CYCLIC_PHASE_ENV) == "1" or env.get(DENSE_PRIME_PHASE_ENV) == "1"
+            or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
+            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+        return reject("EXPLICIT_CONFIGURATION")
+    expected_kind = "matrix" if adapter == "matrix" else "permutation"
+    if graph.action["kind"] != expected_kind or not 1 <= graph.state_elements <= 256:
+        return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
+    if not all(capabilities.get(feature) is True for feature in (
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", BITMAP_AFFINE_ABI,
+    )):
+        return reject("AFFINE_NATIVE_ABI_UNAVAILABLE")
+    from .affine_coordinates import (
+        AffineBudgetExceeded, compile_cyclic_phase_coordinates, compile_matrix_coordinates,
+        compile_permutation_coordinates,
+    )
+
+    try:
+        limits = dict(maximum_dimension=256, maximum_work=2_000_000, deadline=deadline)
+        if adapter == "matrix":
+            # Native currently lowers the full physical RREF. Host-only SCC /
+            # dependent-column compression can choose a different basis at equal
+            # domain size and must not be silently substituted for this ABI.
+            coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
+        elif adapter == "cyclic":
+            coordinates = compile_cyclic_phase_coordinates(graph, **limits)
+        else:
+            coordinates = compile_permutation_coordinates(graph, **limits)
+    except AffineBudgetExceeded as error:
+        return reject(str(error), status="ANALYSIS_UNVERIFIED")
+    if (coordinates is None or not 1 < coordinates.domain < 1 << 64
+            or not 1 <= len(coordinates.basis) <= 63):
+        return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
+    ranks = load_inventory()
+    world = len(ranks)
+    if not 1 <= world <= min(128, coordinates.domain):
+        return reject("AFFINE_RANK_COUNT_UNSUPPORTED")
+    local = world == 1
+    if not local and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True):
+        return reject("AFFINE_COMPACT_TRANSPORT_UNAVAILABLE")
+    archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
+    if save_all_states and capabilities.get(archive_abi) is not True:
+        return reject("AFFINE_STATE_ARCHIVE_UNAVAILABLE")
+    # The affine native physical codec is i64 even for small nonnegative input.
+    direct = (
+        capabilities.get("bitmap_dense_product_rank_v1") is True
+        and capabilities.get("bitmap_dense_mixed_rank_v1") is True
+        and capabilities.get(BITMAP_MIXED_WIDE_ABI) is True
+        and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+        and _affine_transition_words(coordinates) is not None
+    )
+    if local and (not direct or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+        return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
+    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not direct:
+        return reject("EXPLICIT_AFFINE_DIRECT_UNAVAILABLE")
+    certificate = {
+        "prime": coordinates.prime, "origin": list(coordinates.origin),
+        "pivot_columns": list(coordinates.pivot_columns), "basis": [list(row) for row in coordinates.basis],
+        "move_linear": [[list(row) for row in matrix] for matrix in coordinates.move_linear],
+        "move_deltas": [list(row) for row in coordinates.move_deltas],
+        "domain": coordinates.domain, "adapter": coordinates.adapter_kind,
+        "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
+    }
+    if diagnostics is not None:
+        diagnostics.update(reachability=("FULL_TRANSLATION_ORBIT_CERTIFICATE" if coordinates.full_orbit else
+                                        "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"),
+                           native_coordinate_certificate=certificate)
+    return _coordinate_dense_catalog(
+        graph, preset, codec, coordinates, capabilities, env, ranks, direct=direct,
+        save_all_states=save_all_states, diagnostics=diagnostics,
+        storage_refusal="AFFINE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
+    )
+
+
 def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,
-                              compact_allowed=False, save_all_states=False, diagnostics=None):
+                              compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None):
     """Use the same bounded exact-coordinate catalog in local and external sessions."""
     arms = []
     for codec, compile_coordinates in (
@@ -783,6 +891,17 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         arm = compile_coordinates(
             graph, preset, capabilities, env, options, load_inventory,
             compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
+        )
+        if diagnostics is not None:
+            diagnostics[codec.candidate] = status
+        if arm is not None:
+            arms.append(arm)
+    for codec in AFFINE_COORDINATES:
+        status = {}
+        arm = automatic_affine_coordinates(
+            graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
+            compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
+            deadline=deadline,
         )
         if diagnostics is not None:
             diagnostics[codec.candidate] = status
@@ -820,7 +939,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     if not local:
         options["transport"] = "compact"
     workers = WorkerPlan(
-        **{codec.worker_field: "1"},
+        **{codec.worker_field: codec.worker_value},
         direct_rank="1" if direct else "0", adjacent_rank="0", xor_pull="0",
         local_direct_rank="1" if local else None,
     )
@@ -1727,6 +1846,7 @@ class WorkerPlan:
     adjacent_rank: Literal["0", "1"] | None = None
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
+    affine_coordinates: Literal["matrix", "cyclic", "permutation"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -1758,6 +1878,7 @@ class WorkerPlan:
             ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
             (DENSE_CYCLIC_PHASE_ENV, self.cyclic_phase),
             (DENSE_PRIME_PHASE_ENV, self.prime_phase_span),
+            (DENSE_AFFINE_ENV, self.affine_coordinates),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),

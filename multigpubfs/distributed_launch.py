@@ -47,7 +47,7 @@ def _cold_profile_inventory(inventory):
 def _segmented_environment_identity(env, *, save_all_states=False):
     from .host_memory import HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV, STATE_ARCHIVE_DISK_ENV
     from .launch import _COLD_HISTORY_ENV, _COLD_HISTORY_RANK_BUDGET
-    from .memory_admission import DENSE_COLOR_BITS_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, LOCAL_DIRECT_RANK_ENV
+    from .memory_admission import DENSE_AFFINE_ENV, DENSE_COLOR_BITS_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, LOCAL_DIRECT_RANK_ENV
 
     identity = {key: value for key, value in env.items()
                 if (key.startswith(('MGBFS_SEGMENT_', 'MGBFS_BITMAP_', '_MGBFS_PRESET_'))
@@ -55,7 +55,7 @@ def _segmented_environment_identity(env, *, save_all_states=False):
                                'MGBFS_GENERIC_VRAM_RESERVE_BYTES', 'MGBFS_DENSE_ADJACENT_RANK',
                                'MGBFS_DENSE_PRODUCT_RANK', 'MGBFS_DENSE_XOR_SPAN', 'MGBFS_DENSE_XOR_PULL',
                                'MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE', 'MGBFS_DENSE_XOR_PULL_GROUPED', DENSE_CYCLIC_PHASE_ENV,
-                               DENSE_PRIME_PHASE_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV))
+                               DENSE_PRIME_PHASE_ENV, DENSE_AFFINE_ENV, DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ENV))
                 and key != 'MGBFS_SEGMENT_PACKET_BIND_ADDR'}
     directory, ram, disk = _COLD_HISTORY_ENV
     if directory in identity and env.get(_COLD_HISTORY_RANK_BUDGET) == '1':

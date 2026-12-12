@@ -1876,17 +1876,28 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("prime_span", [False, True])
-def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, prime_span):
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine"])
+def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
     from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, memory_admission
     from multigpubfs import profile_selection
 
-    graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
-             GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
+    prime_span = coordinate_kind == "prime"
+    if coordinate_kind == "affine":
+        graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    else:
+        graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
+                 GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
     layers = graph.exact_layers(9)
-    if prime_span:
+    if coordinate_kind == "affine":
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
+        domain = 3
+        certificate = dict(prime=3, origin=[1], pivot_columns=[0], basis=[[1]], move_linear=[[[2]]],
+                           move_deltas=[[1]], domain=3, adapter="matrix-left-gx",
+                           domain_kind="invariant-affine-hull", full_reachable_orbit_certified=False)
+    elif prime_span:
         features_prime = (memory_admission.BITMAP_PRIME_PHASE_ABI,)
         codec = memory_admission.PRIME_PHASE_COORDINATES
         domain = 3
@@ -1923,14 +1934,14 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
 
     def choose(_graph, candidates, _preset, _end, _probe, **options):
         recipes = options["dense_recipes"]
-        expected = set(memory_admission.DENSE_COORDINATE_RECIPES) if prime_span else {
-            key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
-            if recipe.coordinates.candidate == memory_admission.DENSE_CYCLIC_PHASE_ARM
-        }
+        expected_codecs = ((memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
+                           if prime_span else (codec,))
+        expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
+                    if recipe.coordinates in expected_codecs}
         assert set(recipes) == expected
         assert recipes[selected]["generation"] == "materialized"
         assert recipes[codec.candidate]["generation"] == "direct"
-        if prime_span:
+        if certificate is not None:
             assert recipes[selected]["coordinate_certificate"] == certificate
         assert selected in candidates
         return selected, dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
@@ -1953,14 +1964,14 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     with open_session(devices=(0, 1), output_root=tmp_path) as session:
         result = session.bfs(graph)
     assert len(executed) == 1
-    assert executed[0][codec.environment] == "1"
+    assert executed[0][codec.environment] == codec.worker_value
     assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == "0"
     evidence = result.report["execution_selection"]
     assert evidence["dense_plan_recipes"][selected]["generation"] == "materialized"
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
     assert evidence.get("production_direct_rank_confirmed") is None
     assert evidence["speed_status"] == "UNVERIFIED"
-    if prime_span:
+    if certificate is not None:
         from copy import deepcopy
 
         # Every certificate item is consumed at the production boundary, rather
@@ -1973,5 +1984,5 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
             assert not execution_selection.confirms_execution(selection, changed), field
             assert selection["production_cyclic_phase_rank_confirmed"] is False
         changed = deepcopy(result.report)
-        changed["segment_memory_by_rank"][-1][codec.certificate_field]["rank"] = True
+        changed["segment_memory_by_rank"][-1][codec.certificate_field]["prime"] = True
         assert not execution_selection.confirms_execution(deepcopy(evidence), changed)
