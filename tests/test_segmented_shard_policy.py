@@ -1,4 +1,5 @@
 """Capacity-aware shard sizing stays independent of 24-bit segment overflow."""
+import pytest
 from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.shard_policy import choose_segmented_shards
 
@@ -52,7 +53,10 @@ def test_small_graph_remains_one_shard():
     p=choose_segmented_shards(coxeter(4),admission(n=4,world=2))
     assert p['target_shards']==1,p
 
-def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch):
+@pytest.mark.parametrize('profile_options', [
+    {'pilot_limit': 3}, {'startup_deadline': 1000000000.0, 'pilot_wall_seconds': 110},
+])
+def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch, profile_options):
     import subprocess
     import pytest
     from multigpubfs import autotune, host_memory, launch, nccl_preflight
@@ -86,7 +90,7 @@ def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch):
     monkeypatch.setattr(autotune, '_admit', admit_shards)
     with pytest.raises(RuntimeError, match='CPU_FIXTURE_PRODUCTION_REACHED'):
         launch.run_graph(graph, tmp_path / 'out', devices=[0, 1], memory_backend='permutation_bitmap',
-                         bitmap_pack4=True, _profile_options={'pilot_limit': 3})
+                         bitmap_pack4=True, _profile_options=profile_options)
     assert probed == [1, 8]
 
 

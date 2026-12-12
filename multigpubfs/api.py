@@ -786,10 +786,10 @@ class BfsSession:
 
             from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
 
-            tuning = {"capacity_slowdown_limit": 4.0}
+            tuning = {"capacity_slowdown_limit": "auto"}
             startup_budget = automatic_selection_seconds(max_seconds) if self._tune == "auto" else None
             if startup_budget is not None:
-                tuning.update(pilot_limit=3, pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
+                tuning.update(pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
                 deadline = time.monotonic() + startup_budget
                 tuning["startup_deadline"] = deadline
 

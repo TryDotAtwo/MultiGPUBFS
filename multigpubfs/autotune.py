@@ -1,10 +1,15 @@
 """Bounded same-graph GPU prefix tuning; no CPU successor or dedup in production."""
 import hashlib,json,math,os,subprocess,tempfile,time
+from contextlib import nullcontext
 from pathlib import Path
 from .artifact_paths import artifact_path
 from .launch import _PACKET_ENV
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query as native_query
 from .profile_cache import read_mapping as _read_profile_cache, write_mapping as _write_profile_cache
+
+_CAPACITY_POLICY = 'physical-half-peak-v1'
+_PHYSICAL_FIELDS = ('physical_peak_bytes_by_rank','physical_baseline_bytes_by_rank',
+ 'physical_peak_scope','physical_devices_by_rank','physical_work_identity')
 
 def _admit(graph,devices,capacity,shards,native,env,directory,*,batch=None):
  path=Path(directory)/'definition.json';path.write_text(graph.to_json())
@@ -214,6 +219,22 @@ def _balanced_segment_environment(env):
    for field in fields:balanced.pop(field,None)
  return balanced
 
+def _capacity_peak_comparison(candidate,baseline):
+ # A whole-pilot peak cannot prove the memory cost of a shorter common prefix.
+ # Keep work identity, physical devices and idle pressure attached to the sample.
+ work=candidate.get('physical_work_identity')
+ if (not isinstance(work,dict) or not work.get('graph_digest')
+     or work!=baseline.get('physical_work_identity')
+     or any(work.get(key)!=candidate.get(key) or work.get(key)!=baseline.get(key)
+            for key in ('status','reason','layer_sizes'))):return None
+ from .execution_selection import _capacity_comparison, _observed_memory
+ row,reference=_observed_memory(candidate),_observed_memory(baseline)
+ if (not row or not reference or not row['physical_devices_by_rank']
+     or row['physical_baseline_bytes_by_rank'] is None
+     or reference['physical_baseline_bytes_by_rank'] is None or not row['physical_peak_scope']):return None
+ row['comparison_seconds']=reference['comparison_seconds']=1.
+ return _capacity_comparison(row,reference,'comparison_seconds')
+
 def _bounded_segmented_profile(pilots,limit):
  """Compare each capacity candidate with actual balanced runs on one fixed work window."""
  baseline=[i for i,p in enumerate(pilots) if p['segment_runtime_preset']=='balanced']
@@ -245,17 +266,24 @@ def _bounded_segmented_profile(pilots,limit):
    timings.append((full_times[full_base],t,True,full_base))
   else:
    timings.append((scores[prefix_base],score,False,prefix_base))
- eligible=[i for i,(b,t,_,_) in enumerate(timings) if t<=limit*b]
+ automatic=limit=='auto'
+ physical=[_capacity_peak_comparison(p,pilots[timing[3]])
+           if automatic and (timing[2] or len(p['layer_seconds'])==depth) else None
+           for p,timing in zip(pilots,timings)]
+ limits=[comparison[2] if comparison is not None else 4.0 for comparison in physical] if automatic else [limit]*len(pilots)
+ eligible=[i for i,(b,t,_,_) in enumerate(timings) if t<=limits[i]*b]
  priorities=_segmented_capacity_priorities(pilots)
  winner=min(eligible,key=lambda i:(-priorities[i][0],-priorities[i][1],timings[i][1]/timings[i][0]))
  baseline_time,selected_time,full,base=timings[winner]
  base_depth=len(pilots[base]['layer_seconds'])
+ timing_status='MEASURED_FULL_BFS_BOUND' if full else 'MEASURED_MATCHED_PREFIX_BOUND'
  evidence={
-  'status':'MEASURED_FULL_BFS_BOUND' if full else 'MEASURED_MATCHED_PREFIX_BOUND',
+  'status':timing_status if not automatic or physical[winner] is not None else 'UNVERIFIED',
+  'timing_status':timing_status,
   'scope':('measured balanced anchor on the same backend, devices and entire completed BFS'
            if full else 'measured balanced anchor on the same backend, devices and completed graph layers; first layer excluded'),
   'timing_scope':'FULL_BFS' if full else 'COMPLETED_LAYER_PREFIX',
-  'limit':limit,'depth_start':1 if full else 2,'depth_end':base_depth if full else depth,
+  'limit':limits[winner],'depth_start':1 if full else 2,'depth_end':base_depth if full else depth,
   'baseline_candidate':pilots[base]['candidate'],
   'selected_candidate':pilots[winner]['candidate'],
   'baseline_geometry':{key:pilots[base].get(key) for key in (
@@ -264,6 +292,16 @@ def _bounded_segmented_profile(pilots,limit):
   'observed_ratio':selected_time/baseline_time,
   'rejected_over_limit':[p['candidate'] for i,p in enumerate(pilots) if i not in eligible],
  }
+ if automatic:
+  evidence.update(policy=_CAPACITY_POLICY,requested_limit='auto',
+   physical_peak_status='MEASURED_COMPATIBLE' if physical[winner] is not None else 'UNVERIFIED',
+   candidate_limits={p['candidate']:limits[i] for i,p in enumerate(pilots)},
+   candidate_physical_peak_status={p['candidate']:'MEASURED_COMPATIBLE' if physical[i] is not None else 'UNVERIFIED'
+                                   for i,p in enumerate(pilots)})
+  if physical[winner] is not None:
+   evidence.update(baseline_physical_peak_bytes=max(pilots[base]['physical_peak_bytes_by_rank']),
+    selected_adjusted_physical_peak_bytes=physical[winner][0],
+    physical_work_identity=pilots[winner]['physical_work_identity'])
  return pilots,scores,winner,depth,evidence
 
 def _validate_segmented_resource_report(report,output,digest,devices,env,state_elements):
@@ -366,14 +404,14 @@ def choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_special
     'measured':False,'seconds':time.monotonic()-started}
    if skip_balanced_anchor:
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
-     'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':capacity_slowdown_limit})
+     'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':4.0 if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
    return result
 
 
 def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specialized,fixed_shards,capacity_slowdown_limit,pilot_limit,pilot_wall_seconds,budget_deadline,started,skip_balanced_anchor):
  # Omitted peer policy and public default auto are the same configuration.
  env=dict(env);env.setdefault('MGBFS_PEER_TRANSPORT','auto')
- if capacity_slowdown_limit is not None and (type(capacity_slowdown_limit) not in (int,float) or not 1<=capacity_slowdown_limit<float('inf')):raise ValueError('INVALID_CAPACITY_SLOWDOWN_LIMIT')
+ if capacity_slowdown_limit not in (None,'auto') and (type(capacity_slowdown_limit) not in (int,float) or not 1<=capacity_slowdown_limit<float('inf')):raise ValueError('INVALID_CAPACITY_SLOWDOWN_LIMIT')
  if pilot_limit is not None and (type(pilot_limit) is not int or pilot_limit<1):raise ValueError('INVALID_PROFILE_PILOT_LIMIT')
  from .specialized import exact_specialized_supported
  allow_specialized=allow_specialized and exact_specialized_supported(graph)
@@ -401,7 +439,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    if bounded_capacity:
     alternatives=[p for p in result.get('pilots',[]) if p['segment_runtime_preset']=='max_capacity']
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
-     'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':capacity_slowdown_limit})
+      'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':4.0 if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
     if alternatives:
      priorities=_segmented_capacity_priorities(alternatives)
      candidate=alternatives[max(range(len(alternatives)),key=priorities.__getitem__)]
@@ -483,7 +521,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     memory_fields=('device','free_bytes','total_bytes','additional_reserve_bytes')
     capacity_inventory=[{k:by_device[d].get(k) for k in memory_fields} for d in selected]
   capacity_cache_safe=not capacity_preset or capacity_inventory is not None
-  identity={'schema':20,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(__file__,Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'),Path(__file__).with_name('shard_policy.py'),Path(__file__).with_name('workload_geometry.py')),'configuration_digest':_configuration_digest(env),'baseline_geometry':{'plan':{k:plan.get(k) for k in ('capacity','batch','queue_capacity','state_bytes','history_layers','history_algorithm','owner_lanes','sorted_owner_bytes')},'rank_capacities':[p['capacity'] for p in baseline.get('rank_plans',[])]},'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE','NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
+  identity={'schema':21,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(__file__,Path(__file__).with_name('preset_policy.py'),Path(__file__).with_name('execution_selection.py'),Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'),Path(__file__).with_name('shard_policy.py'),Path(__file__).with_name('workload_geometry.py')),'configuration_digest':_configuration_digest(env),'baseline_geometry':{'plan':{k:plan.get(k) for k in ('capacity','batch','queue_capacity','state_bytes','history_layers','history_algorithm','owner_lanes','sorted_owner_bytes')},'rank_capacities':[p['capacity'] for p in baseline.get('rank_plans',[])]},'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE','NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
   if any(x is not None for x in (capacity_slowdown_limit,pilot_limit,pilot_wall_seconds)):
    identity['selector_policy']={'capacity_slowdown_limit':capacity_slowdown_limit,'pilot_limit':pilot_limit,'pilot_wall_seconds':pilot_wall_seconds}
   key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
@@ -495,9 +533,14 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    if bounded_capacity:
     stored=saved.get('capacity_slowdown')
     if (not isinstance(stored,dict) or stored.get('status') not in ('MEASURED_MATCHED_PREFIX_BOUND','MEASURED_FULL_BFS_BOUND')
-        or stored.get('limit')!=capacity_slowdown_limit
+        or (capacity_slowdown_limit=='auto' and (
+            stored.get('policy')!=_CAPACITY_POLICY or stored.get('requested_limit')!='auto'
+            or stored.get('physical_peak_status')!='MEASURED_COMPATIBLE'
+            or stored.get('limit') not in (4.0,10.0)))
+        or (capacity_slowdown_limit!='auto' and stored.get('limit')!=capacity_slowdown_limit)
         or type(stored.get('observed_ratio')) not in (int,float)
-        or not 0<stored['observed_ratio']<=capacity_slowdown_limit
+        or type(stored.get('limit')) not in (int,float)
+        or not 0<stored['observed_ratio']<=stored['limit']
         or saved.get('segment_runtime_preset') not in ('balanced','max_capacity')):
      saved={}
    from .specialized import match_lrx
@@ -558,7 +601,16 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    try:
     with _evidence_directory(candidate_env,'mgbfs-candidate-'+label+'-') as trial:
      target=Path(trial)/label
-     report=run(target)
+     from .gpu_memory import sample_local_peak
+     sampler=sample_local_peak(selected,candidate_env) if bounded_capacity else nullcontext({})
+     with sampler as physical:
+      report=run(target)
+     if physical.get('samples',0)>=3 and not physical.get('error'):
+      report=dict(report,physical_peak_bytes_by_rank=physical['peak_bytes_by_rank'],
+       physical_baseline_bytes_by_rank=physical['baseline_bytes_by_rank'],
+       physical_peak_scope=physical['scope'],physical_devices_by_rank=physical['pci_bus_ids_by_rank'],
+       physical_work_identity={'graph_digest':graph.digest(),'status':report.get('status'),
+        'reason':report.get('reason'),'layer_sizes':report.get('layer_sizes')})
      if segmented and str(report.get('reason','')).startswith('RESOURCE_'):
       report=dict(report,_validated_resource_receipt=_validate_segmented_resource_report(report,target,graph.digest(),selected,candidate_env,graph.state_elements))
      return report
@@ -682,7 +734,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
      completed_layers=len(report['layer_sizes']),layer_sizes=report['layer_sizes'],layer_seconds=report['layer_seconds']))
     continue
    pilot={'candidate':label,'executed_backend':report.get('backend'),'rank_worker_pids':report.get('rank_worker_pids',[]),'backend':'generic','history_algorithm':admission['plan'].get('history_algorithm','HASH'),'owner_lanes':admission['plan'].get('owner_lanes',0),'candidate_order':order,'transport':transport,'shards':shards,'batch_fraction':fraction,'batch':batch,'state_bytes':report.get('state_bytes',report.get('plan',{}).get('state_bytes')),'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason']}
-   if bounded_capacity:pilot['bfs_seconds']=report.get('bfs_seconds')
+   if bounded_capacity:
+    pilot['bfs_seconds']=report.get('bfs_seconds')
+    pilot.update({key:report[key] for key in _PHYSICAL_FIELDS if key in report})
    if segmented:
     receipts=report.get('segment_memory_by_rank',[])
     actual=[x.get('owner_lanes') for x in receipts]

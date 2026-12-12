@@ -329,7 +329,10 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
         assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
     assert default["autotune"] and default["segment_strategy"] == "batch"
     assert "shards" not in default and "_batch" not in default
-    assert default["_profile_options"]["pilot_limit"] == 3 and "startup_deadline" in default["_profile_options"]
+    assert "pilot_limit" not in default["_profile_options"]
+    assert default["_profile_options"]["capacity_slowdown_limit"] == "auto"
+    assert default["_profile_options"]["pilot_wall_seconds"] == 110
+    assert "startup_deadline" in default["_profile_options"]
     assert "profile_registry" not in invalid_cache.report["session_policy"]
     assert invalid["autotune"] and invalid["_profile_options"]["startup_deadline"] is not None
     assert activation.read_bytes() == activation_bytes

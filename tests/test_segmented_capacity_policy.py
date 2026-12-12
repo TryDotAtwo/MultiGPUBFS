@@ -1,6 +1,7 @@
 """Capacity-first autotuning must distinguish preset defaults from user limits."""
 import os
 from pathlib import Path
+from contextlib import contextmanager
 import subprocess
 from threading import Event, current_thread
 import time
@@ -28,7 +29,8 @@ def test_expired_startup_budget_does_not_start_optional_admission(monkeypatch):
 
 def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             capacity_loss=False, bitmap=False, slow_baseline=False, use_cache=False, free_bytes=100000, very_short=False, include_inventory=True, invalid_queue_receipt=False, cached_bytes=0, pool_bytes=0, total_bytes=200000, reserve_bytes=1000,
-            bounded=False, budget_seconds=None, preserve_implicit_bitmap_banks=False, timeout_first=False, trace=None):
+            bounded=False, budget_seconds=None, preserve_implicit_bitmap_banks=False, timeout_first=False, trace=None,
+            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None):
     native = tmp_path / 'native'
     native.write_bytes(b'native test executable')
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
@@ -65,6 +67,8 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             raise RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE; evidence=test')
         budget = (10500 if queue == 2048 else 10000) if capacity_loss == 'partial' else (9000 if capacity_loss and queue > 2048 else 10000)
         speed = 0.1 if (lane, queue) == (4, 16384) else 1.0
+        if speed_by_call is not None:
+            speed = speed_by_call(len(calls))
         receipts = [{'owner_lanes': lane, 'exact_exchange': False,
                      'actual_queue_capacity': queue, 'storage_budget_bytes': budget,
                      'bytes_per_segment': 1000, 'rows_per_bank': 100,
@@ -83,6 +87,15 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
     missing = subprocess.CompletedProcess([], 0 if use_cache else 1, 'mock', '')
     dependency = {'cuda_library_sha256': 'dummy', 'resolved_dependencies': []} if use_cache else None
     policy = {'shards': [1, 4, 8], 'probe_capacity_per_rank': 50000}
+    @contextmanager
+    def sample(devices, candidate_env):
+        peaks = physical_memory(candidate_env) if physical_memory is not None else None
+        yield {} if peaks is None else {
+            'samples': 3, 'peak_bytes_by_rank': peaks,
+            'baseline_bytes_by_rank': [100 << 20] * len(devices),
+            'pci_bus_ids_by_rank': ['GPU-a', 'GPU-b'],
+            'scope': 'device-wide NVML used bytes, including the pressure holder and CUDA contexts',
+        }
     with (
         patch.dict(os.environ, {'MGBFS_PROFILE_CACHE': str(tmp_path / 'profiles')}),
         patch.object(autotune, '_admit', side_effect=admit),
@@ -91,8 +104,11 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
         patch('multigpubfs.hardware_profiles.startup_policy', return_value=policy),
         patch('multigpubfs.hardware_profiles.small_permutation_workload', return_value=False),
         patch('multigpubfs.launch.run_graph', side_effect=pilot),
+        patch('multigpubfs.gpu_memory.sample_local_peak', side_effect=sample),
     ):
-        bounded_options = {'capacity_slowdown_limit': 4.0, 'pilot_limit': 3, 'pilot_wall_seconds': 5} if bounded else {}
+        bounded_options = {'capacity_slowdown_limit': slowdown_limit, 'pilot_wall_seconds': 5} if bounded else {}
+        if bounded and pilot_limit is not None:
+            bounded_options['pilot_limit'] = pilot_limit
         if budget_seconds is not None:
             bounded_options['startup_deadline'] = time.monotonic() + budget_seconds
         result = autotune.choose_profile(
@@ -355,6 +371,87 @@ def test_partial_pilot_does_not_replace_faster_full_balanced_anchor():
                     capacity_score_rows=2000, bfs_seconds=41.0)
     _, _, _, _, evidence = autotune._bounded_segmented_profile([full_anchor, partial_anchor, capacity], 4.0)
     assert evidence['rejected_over_limit'] == ['capacity']
+
+
+def test_budgeted_geometry_can_select_a_fourth_supported_candidate(tmp_path):
+    result, calls, _ = measure(
+        tmp_path, bounded=True, pilot_limit=None,
+        speed_by_call=lambda count: 0.001 if count == 4 else 1.0,
+    )
+    assert len(calls) > 3
+    assert result['capacity_slowdown']['selected_candidate'] == 'pilot-3'
+    assert result['pilots'][result['winner_index']]['candidate'] == 'pilot-3'
+
+
+def _physical_capacity_pilots():
+    common = dict(status='COMPLETE', reason='EXHAUSTED', layer_sizes=[1, 20000, 20000, 20000, 20000, 1],
+                  layer_seconds=[1.0] * 5, physical_peak_scope='device-wide NVML used bytes',
+                  physical_devices_by_rank=['GPU-a', 'GPU-b'], physical_baseline_bytes_by_rank=[100 << 20] * 2)
+    work = {key: common[key] for key in ('status', 'reason', 'layer_sizes')}
+    work['graph_digest'] = 'same-graph'
+    anchor = dict(common, candidate='baseline', segment_runtime_preset='balanced',
+                  capacity_score_rows=1000, bfs_seconds=10.0, physical_peak_bytes_by_rank=[8 << 30] * 2,
+                  physical_work_identity=dict(work))
+    candidate = dict(common, candidate='capacity', segment_runtime_preset='max_capacity',
+                     capacity_score_rows=2000, bfs_seconds=41.0, physical_peak_bytes_by_rank=[4 << 30] * 2,
+                     physical_work_identity=dict(work))
+    return anchor, candidate
+
+
+@pytest.mark.parametrize('issue', [None, 'missing', 'hardware', 'pressure', 'work', 'scope'])
+def test_auto_capacity_tier_requires_compatible_observed_peak(issue):
+    anchor, candidate = _physical_capacity_pilots()
+    if issue == 'missing':
+        for key in autotune._PHYSICAL_FIELDS:
+            candidate.pop(key, None)
+    elif issue == 'hardware':
+        candidate['physical_devices_by_rank'] = ['GPU-c', 'GPU-d']
+    elif issue == 'pressure':
+        candidate['physical_baseline_bytes_by_rank'] = [200 << 20] * 2
+    elif issue == 'work':
+        candidate['physical_work_identity']['graph_digest'] = 'different-graph'
+    elif issue == 'scope':
+        candidate['physical_peak_scope'] = 'allocator bytes'
+    _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
+    assert winner == (0 if issue else 1)
+    assert evidence['candidate_limits']['capacity'] == (4 if issue else 10)
+    assert evidence['candidate_physical_peak_status']['capacity'] == ('UNVERIFIED' if issue else 'MEASURED_COMPATIBLE')
+    if issue is None:
+        assert evidence['observed_ratio'] == 4.1
+        assert evidence['limit'] == 10 and evidence['status'] == 'MEASURED_FULL_BFS_BOUND'
+        # A caller's explicit numeric policy is not widened by observed savings.
+        assert autotune._bounded_segmented_profile([anchor, candidate], 4.0)[2] == 0
+
+
+def test_auto_capacity_without_physical_peak_keeps_four_times_unverified():
+    anchor, candidate = _physical_capacity_pilots()
+    candidate['bfs_seconds'] = 39.0
+    for row in (anchor, candidate):
+        for key in autotune._PHYSICAL_FIELDS:
+            row.pop(key, None)
+    _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
+    assert winner == 1 and evidence['limit'] == 4
+    assert evidence['status'] == evidence['physical_peak_status'] == 'UNVERIFIED'
+    assert evidence['timing_status'] == 'MEASURED_FULL_BFS_BOUND'
+
+
+def test_capacity_consumer_carries_nvml_evidence_and_policy_cache_identity(tmp_path):
+    def physical(env):
+        compact = env['MGBFS_MEMORY_PRESET'] == 'max_capacity' and env['MGBFS_SEGMENT_QUEUE_CAP'] == '2048'
+        return [512 << 20 if compact else 1024 << 20] * 2
+
+    options = dict(bounded=True, use_cache=True, capacity_loss=True, slowdown_limit='auto', physical_memory=physical)
+    first, calls, _ = measure(tmp_path, **options)
+    assert calls and first['capacity_slowdown']['limit'] == 10
+    assert first['capacity_slowdown']['physical_peak_status'] == 'MEASURED_COMPATIBLE'
+    assert first['segment_runtime_preset'] == 'max_capacity'
+    assert first['identity']['schema'] == 21
+    assert all(row.get('physical_work_identity') for row in first['pilots'])
+    second, replay_calls, _ = measure(tmp_path, **options)
+    assert not replay_calls and second['cache_hit']
+    explicit, explicit_calls, _ = measure(tmp_path, **dict(options, slowdown_limit=4.0))
+    assert explicit_calls and not explicit['cache_hit']
+    assert explicit['segment_runtime_preset'] == 'balanced'
 
 
 def test_balanced_anchor_and_fallback_drop_only_implicit_packet_transport():
