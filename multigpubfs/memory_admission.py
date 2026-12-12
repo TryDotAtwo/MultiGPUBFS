@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
+import json
 from math import factorial, prod
 from typing import Literal, TypeAlias, TypedDict
 
@@ -29,6 +30,155 @@ class TraversalOutput(Enum):
         )):
             return None
         return "STATE_ARCHIVE_PILOT_UNAVAILABLE"
+
+
+@dataclass(frozen=True)
+class TraversalRequest:
+    """Immutable semantic input to the local/external traversal catalog.
+
+    JSON snapshots preserve the lossless graph/start and nested policy values
+    without retaining mutable dictionaries owned by either launcher. Inventory
+    is ordered by physical rank; acquisition and any later live re-admission
+    remain launcher responsibilities. A missing snapshot is acquired lazily
+    only if a supported coordinate catalog needs it.
+    """
+
+    graph_json: str
+    capabilities_json: str
+    environment_json: str
+    options_json: str
+    preset: Literal["balanced", "maxmemory"]
+    tune: Literal["auto", "full", "off"]
+    output: TraversalOutput
+    world: int
+    compact_allowed: bool
+    same_host: bool
+    rank_nodes: tuple | None
+    max_seconds: float | None
+    deadline: float | None
+    inventory_json: str | None = None
+
+    @classmethod
+    def build(cls, graph, preset, tune, output, capabilities, env, options, *, world,
+              compact_allowed, same_host=False, rank_nodes=None, max_seconds=None,
+              deadline=None, inventory=None):
+        if (preset not in ("balanced", "maxmemory") or tune not in ("auto", "full", "off")
+                or not isinstance(output, TraversalOutput) or type(world) is not int or world < 1
+                or rank_nodes is not None and len(rank_nodes) != world):
+            raise ValueError("TRAVERSAL_REQUEST_SHAPE")
+        if inventory is not None and len(inventory) != world:
+            raise ValueError("TRAVERSAL_RANK_INVENTORY_SHAPE")
+        snapshot = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"))
+        return cls(graph.to_json(), snapshot(capabilities), snapshot(env), snapshot(options),
+                   preset, tune, output, world, compact_allowed, same_host,
+                   None if rank_nodes is None else tuple(rank_nodes), max_seconds, deadline,
+                   None if inventory is None else snapshot(inventory))
+
+    @property
+    def graph(self):
+        from .graph_definition import GraphDefinition
+
+        return GraphDefinition.from_dict(json.loads(self.graph_json))
+
+    @property
+    def capabilities(self):
+        return json.loads(self.capabilities_json)
+
+    @property
+    def environment(self):
+        return json.loads(self.environment_json)
+
+    @property
+    def options(self):
+        return json.loads(self.options_json)
+
+    @property
+    def inventory(self):
+        return None if self.inventory_json is None else json.loads(self.inventory_json)
+
+    @property
+    def automatic(self):
+        return self.tune == "auto" and not self.options
+
+
+@dataclass(frozen=True)
+class PreliminaryTraversal:
+    """Shared compatibility/domain screen; native workspace admission is final."""
+
+    request: TraversalRequest
+    dense: "TraversalMemory | None"
+    dense_geometry: tuple | None
+    coordinate_arms: tuple
+    rotation_arm: "TraversalArm | None"
+    excluded_json: str
+
+    @property
+    def excluded(self):
+        return json.loads(self.excluded_json)
+
+    def compile(self, baseline, resolve, *, balanced_key, host_budget=None, cold_budget=None,
+                tmpfs_budget=None, excluded=None):
+        request = self.request
+        if excluded is not None:
+            excluded.update(self.excluded)
+        return compile_traversal_arms(
+            request.graph, request.preset, baseline, resolve, request.capabilities, request.environment,
+            balanced_key=balanced_key, automatic=request.automatic,
+            compact_allowed=request.automatic and request.compact_allowed,
+            save_all_states=request.output is TraversalOutput.STATE_ARCHIVE, world=request.world,
+            dense=self.dense, dense_geometry=self.dense_geometry, dense_inventory=request.inventory,
+            host_budget=host_budget, cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
+            same_host=request.same_host, rank_nodes=request.rank_nodes, rotation_arm=self.rotation_arm,
+            coordinate_arms=self.coordinate_arms, excluded=excluded,
+        )
+
+
+def preliminary_traversal_candidates(request, load_inventory):
+    """Construct the same supported exact candidates for both launchers.
+
+    Capabilities/environment are already negotiated across the assigned ranks.
+    This function owns no rendezvous, process launch, pilot or fresh deadline.
+    All coordinate compilers consume the caller's single absolute deadline.
+    """
+    graph = request.graph
+    capabilities, env, options = request.capabilities, request.environment, request.options
+    snapshot = request.inventory_json
+
+    def inventory():
+        nonlocal snapshot
+        if snapshot is None:
+            ranks = load_inventory()
+            if not ranks:
+                return ranks
+            if len(ranks) != request.world:
+                raise ValueError("TRAVERSAL_RANK_INVENTORY_SHAPE")
+            snapshot = json.dumps(ranks, sort_keys=True, separators=(",", ":"))
+        return json.loads(snapshot)
+
+    excluded, dense_status = {}, {}
+    dense, geometry = automatic_dense(
+        graph, capabilities, env, options, inventory, compact_allowed=request.compact_allowed,
+        certified_only=request.tune != "auto", save_all_states=request.output is TraversalOutput.STATE_ARCHIVE,
+        diagnostics=dense_status, rank_nodes=request.rank_nodes,
+    )
+    if dense is None and dense_status:
+        excluded["ranked_dense"] = dense_status
+    coordinate_status = {}
+    coordinates = (automatic_coordinate_arms(
+        graph, request.preset, capabilities, env, options, inventory,
+        compact_allowed=request.compact_allowed, save_all_states=request.output is TraversalOutput.STATE_ARCHIVE,
+        diagnostics=coordinate_status, deadline=request.deadline,
+    ) if request.automatic else ())
+    for key, status in coordinate_status.items():
+        excluded.update(status.get("plans_excluded", {}))
+        if status and status.get("status") != "CANDIDATE":
+            excluded[key] = status
+    rotation = (distributed_rotation_arm(
+        graph, request.preset, capabilities, env, world=request.world,
+        compact_allowed=request.compact_allowed, save_all_states=request.output is TraversalOutput.STATE_ARCHIVE,
+    ) if request.automatic else None)
+    return PreliminaryTraversal(replace(request, inventory_json=snapshot), dense, geometry, coordinates, rotation,
+                                json.dumps(excluded, sort_keys=True, separators=(",", ":")))
 
 
 class BitmapSuffixInterval(TypedDict):

@@ -317,8 +317,9 @@ class Cluster:
                                        TraversalOutput,
                                        WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
                                        WEIGHTED_ROTATION_MULTISET_ENV,
-                                       automatic_coordinate_arms, automatic_dense, cold_history_available, cold_history_coordinate_bytes,
-                                       distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
+                                       TraversalRequest, preliminary_traversal_candidates,
+                                       cold_history_available, cold_history_coordinate_bytes,
+                                       explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
                                        weighted_rotation_max_degree)
         from .native_distribution import native_runtime
@@ -764,30 +765,17 @@ class Cluster:
             dispatch_auto = (autotune and network and not manual and transport is None and packet_slots is None
                              and not policy_env["explicit_frontier_policy"])
             if dispatch_auto:
-                dense_status = {}
                 compact_allowed = world > 1 and packet_address is not None
-                distributed_rotation = distributed_rotation_arm(
-                    graph, preset, capabilities, policy_env, world=world,
-                    compact_allowed=compact_allowed, save_all_states=save_all_states,
+                request = TraversalRequest.build(
+                    graph, preset, job["tune"], output_contract, capabilities, policy_env, manual,
+                    world=world, compact_allowed=compact_allowed,
+                    same_host=preflight.get("interval_generation_same_host", False), rank_nodes=rank_nodes,
+                    max_seconds=job["max_seconds"], deadline=selection_deadline, inventory=inventory,
                 )
-                candidate, geometry = automatic_dense(
-                    graph, capabilities, policy_env, manual, load_inventory,
-                    compact_allowed=compact_allowed, certified_only=job["tune"] != "auto",
-                    save_all_states=save_all_states,
-                    diagnostics=dense_status, rank_nodes=rank_nodes,
-                )
-                if candidate is None and dense_status:
-                    excluded["ranked_dense"] = dense_status
-                coordinate_status = {}
-                coordinate_arms = (automatic_coordinate_arms(
-                    graph, preset, capabilities, policy_env, manual, load_inventory,
-                    compact_allowed=compact_allowed, save_all_states=save_all_states,
-                    diagnostics=coordinate_status, deadline=selection_deadline,
-                ) if job["tune"] == "auto" else ())
-                for key, status in coordinate_status.items():
-                    excluded.update(status.get("plans_excluded", {}))
-                    if status and status.get("status") != "CANDIDATE":
-                        excluded[key] = status
+                preliminary = preliminary_traversal_candidates(request, load_inventory)
+                candidate, geometry = preliminary.dense, preliminary.dense_geometry
+                coordinate_arms, distributed_rotation = preliminary.coordinate_arms, preliminary.rotation_arm
+                excluded.update(preliminary.excluded)
                 if geometry is not None and geometry[1]:
                     memory = candidate
                 enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
@@ -811,7 +799,7 @@ class Cluster:
                                  or distributed_rotation is not None or bool(orbit_devices) or host_history)
                 if portfolio:
                     from .memory_admission import (
-                        TraversalArm, bind_traversal_recipe, choose_traversal_fallback, compile_traversal_arms, ranked_dense_owner_arms,
+                        TraversalArm, bind_traversal_recipe, choose_traversal_fallback, ranked_dense_owner_arms,
                     )
 
                     # The preset arms use the same graph, ranks and full assignment.
@@ -819,16 +807,10 @@ class Cluster:
                     deadline = min(bound for bound in (selection_deadline, time.monotonic() + automatic_selection_seconds(job["max_seconds"]))
                                    if bound is not None)
                     certified = candidate if geometry is not None and geometry[1] else None
-                    configs = compile_traversal_arms(
-                        graph, preset, baseline, resolve, capabilities, policy_env, balanced_key="balanced_default",
-                        automatic=True, compact_allowed=compact_allowed, save_all_states=save_all_states,
-                        world=world, dense=candidate, dense_geometry=geometry, dense_inventory=inventory,
+                    configs = preliminary.compile(
+                        baseline, resolve, balanced_key="balanced_default",
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
-                        same_host=preflight.get("interval_generation_same_host", False),
-                        rank_nodes=rank_nodes,
-                        rotation_arm=distributed_rotation,
-                        coordinate_arms=coordinate_arms,
                         excluded=excluded,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
