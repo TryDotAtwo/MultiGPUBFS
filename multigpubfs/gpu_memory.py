@@ -10,6 +10,19 @@ _VISIBILITY = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVI
 _NVML_NOT_SUPPORTED = 3
 
 
+def physical_work_identity(graph_digest, report, *, save_all_states=False):
+    """Bind a physical sample to the actual request and returned committed work."""
+    sizes = report.get("layer_sizes")
+    if (not isinstance(graph_digest, str) or not graph_digest
+            or report.get("status") not in ("COMPLETE", "INCOMPLETE")
+            or not isinstance(report.get("reason"), str) or not report["reason"]
+            or not isinstance(sizes, (list, tuple)) or not sizes
+            or any(type(size) is not int or size < 1 for size in sizes)):
+        return None
+    return dict(graph_digest=graph_digest, status=report["status"], reason=report["reason"],
+                layer_sizes=list(sizes), result_contract="STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS")
+
+
 class _NvmlMemory(ct.Structure):
     _fields_ = [("total", ct.c_ulonglong), ("free", ct.c_ulonglong), ("used", ct.c_ulonglong)]
 

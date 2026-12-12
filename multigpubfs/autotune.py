@@ -7,7 +7,7 @@ from .launch import _PACKET_ENV
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query as native_query
 from .profile_cache import read_mapping as _read_profile_cache, write_mapping as _write_profile_cache
 
-_CAPACITY_POLICY = 'physical-half-peak-v1'
+_CAPACITY_POLICY = 'physical-half-peak-v2'
 _PHYSICAL_FIELDS = ('physical_peak_bytes_by_rank','physical_baseline_bytes_by_rank',
  'physical_peak_scope','physical_devices_by_rank','physical_work_identity')
 
@@ -221,17 +221,10 @@ def _balanced_segment_environment(env):
 
 def _capacity_peak_comparison(candidate,baseline):
  # A whole-pilot peak cannot prove the memory cost of a shorter common prefix.
- # Keep work identity, physical devices and idle pressure attached to the sample.
- work=candidate.get('physical_work_identity')
- if (not isinstance(work,dict) or not work.get('graph_digest')
-     or work!=baseline.get('physical_work_identity')
-     or any(work.get(key)!=candidate.get(key) or work.get(key)!=baseline.get(key)
-            for key in ('status','reason','layer_sizes'))):return None
+ # Use the same physical work/device/pressure rule as the outer selector.
  from .execution_selection import _capacity_comparison, _observed_memory
  row,reference=_observed_memory(candidate),_observed_memory(baseline)
- if (not row or not reference or not row['physical_devices_by_rank']
-     or row['physical_baseline_bytes_by_rank'] is None
-     or reference['physical_baseline_bytes_by_rank'] is None or not row['physical_peak_scope']):return None
+ if not row or not reference:return None
  row['comparison_seconds']=reference['comparison_seconds']=1.
  return _capacity_comparison(row,reference,'comparison_seconds')
 
@@ -521,7 +514,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     memory_fields=('device','free_bytes','total_bytes','additional_reserve_bytes')
     capacity_inventory=[{k:by_device[d].get(k) for k in memory_fields} for d in selected]
   capacity_cache_safe=not capacity_preset or capacity_inventory is not None
-  identity={'schema':21,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(__file__,Path(__file__).with_name('preset_policy.py'),Path(__file__).with_name('execution_selection.py'),Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'),Path(__file__).with_name('shard_policy.py'),Path(__file__).with_name('workload_geometry.py')),'configuration_digest':_configuration_digest(env),'baseline_geometry':{'plan':{k:plan.get(k) for k in ('capacity','batch','queue_capacity','state_bytes','history_layers','history_algorithm','owner_lanes','sorted_owner_bytes')},'rank_capacities':[p['capacity'] for p in baseline.get('rank_plans',[])]},'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE','NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
+  identity={'schema':21,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(__file__,Path(__file__).with_name('preset_policy.py'),Path(__file__).with_name('gpu_memory.py'),Path(__file__).with_name('execution_selection.py'),Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'),Path(__file__).with_name('shard_policy.py'),Path(__file__).with_name('workload_geometry.py')),'configuration_digest':_configuration_digest(env),'baseline_geometry':{'plan':{k:plan.get(k) for k in ('capacity','batch','queue_capacity','state_bytes','history_layers','history_algorithm','owner_lanes','sorted_owner_bytes')},'rank_capacities':[p['capacity'] for p in baseline.get('rank_plans',[])]},'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE','NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
   if any(x is not None for x in (capacity_slowdown_limit,pilot_limit,pilot_wall_seconds)):
    identity['selector_policy']={'capacity_slowdown_limit':capacity_slowdown_limit,'pilot_limit':pilot_limit,'pilot_wall_seconds':pilot_wall_seconds}
   key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
@@ -601,7 +594,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    try:
     with _evidence_directory(candidate_env,'mgbfs-candidate-'+label+'-') as trial:
      target=Path(trial)/label
-     from .gpu_memory import sample_local_peak
+     from .gpu_memory import physical_work_identity, sample_local_peak
      sampler=sample_local_peak(selected,candidate_env) if bounded_capacity else nullcontext({})
      with sampler as physical:
       report=run(target)
@@ -609,8 +602,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
       report=dict(report,physical_peak_bytes_by_rank=physical['peak_bytes_by_rank'],
        physical_baseline_bytes_by_rank=physical['baseline_bytes_by_rank'],
        physical_peak_scope=physical['scope'],physical_devices_by_rank=physical['pci_bus_ids_by_rank'],
-       physical_work_identity={'graph_digest':graph.digest(),'status':report.get('status'),
-        'reason':report.get('reason'),'layer_sizes':report.get('layer_sizes')})
+       physical_work_identity=physical_work_identity(graph.digest(),report))
      if segmented and str(report.get('reason','')).startswith('RESOURCE_'):
       report=dict(report,_validated_resource_receipt=_validate_segmented_resource_report(report,target,graph.digest(),selected,candidate_env,graph.state_elements))
      return report
