@@ -73,7 +73,7 @@ struct PacketBatchPolicy {
     mode: PacketBatchMode,
     tx_carousel: bool,
     rx_carousel: bool,
-    enable_next: bool,
+    last_positive_depth: Option<u64>,
     total: PacketBatchLayer,
     committed_batched_layers: u64,
     first_batched_source_depth: Option<u64>,
@@ -88,7 +88,16 @@ impl PacketBatchPolicy {
     }
 
     fn commit(&mut self, depth: u64, observation: PacketBatchLayer) {
-        self.enable_next = observation.predicts_savings();
+        if observation.remote_spans != 0 {
+            self.last_positive_depth = observation.predicts_savings().then_some(depth);
+        } else if self
+            .last_positive_depth
+            .is_some_and(|last| depth.saturating_sub(last) >= 2)
+        {
+            // Alternating owner waves need to retain the last real sample
+            // across one idle layer. A longer gap is a change in work mix.
+            self.last_positive_depth = None;
+        }
         if observation.enabled && observation.remote_spans > 0 {
             self.committed_batched_layers += 1;
             self.first_batched_source_depth.get_or_insert(depth);
@@ -271,7 +280,7 @@ impl Producer {
                 mode: PacketBatchMode::from_environment(),
                 tx_carousel: packet_carousels[0],
                 rx_carousel: packet_carousels[1],
-                enable_next: false,
+                last_positive_depth: None,
                 total: PacketBatchLayer::default(),
                 committed_batched_layers: 0,
                 first_batched_source_depth: None,
@@ -879,7 +888,7 @@ impl SegmentedDistributedBfs {
             .auto_eligible(producer.adjacency.is_some());
         let batch_packets = producer.packet_batch.tx_carousel
             && (producer.packet_batch.mode == PacketBatchMode::Forced
-                || (auto && producer.packet_batch.enable_next));
+                || (auto && producer.packet_batch.last_positive_depth.is_some()));
         stats.rank_prefilter.csr_packet.enabled = batch_packets;
         let mut shadow = PacketBatchShadow::default();
         let Producer {
