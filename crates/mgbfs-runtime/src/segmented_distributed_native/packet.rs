@@ -2488,6 +2488,29 @@ struct TransmitSlot {
     packed: Option<PacketEvent>,
 }
 
+impl TransmitSlot {
+    fn stage_header(
+        &self,
+        runs: &[ShardRun],
+        scratch: &mut Vec<u8>,
+        stream: &Stream,
+    ) -> Result<()> {
+        encode_runs(runs, scratch);
+        let bytes = scratch.len();
+        if let Some(pinned) = &self.header {
+            // The slot owns this pinned header until its send has finished.
+            unsafe { ptr::copy_nonoverlapping(scratch.as_ptr(), pinned.ptr.cast(), bytes) };
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(self.payload.ptr, pinned.ptr.cast(), bytes, 1, stream.ptr)
+            })
+        } else {
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(self.payload.ptr, scratch.as_ptr().cast(), bytes, 1)
+            })
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StagedSend {
     packet: Packet,
@@ -2582,12 +2605,15 @@ impl PacketRuntime {
         {
             return Err("CSR_PACKET_PRODUCER_CONFIG".into());
         }
+        let batch_packets = self.carousel.is_some()
+            && std::env::var("MGBFS_SEGMENT_CSR_PACKET_BATCH").as_deref() == Ok("1");
         self.csr = Some(csr::Producer::new(
             shard,
             queue_capacity,
             self.producer_rows,
             device,
             sender_filter,
+            batch_packets,
         )?);
         Ok(())
     }
@@ -2849,21 +2875,8 @@ impl PacketRuntime {
         if layout.total > transmit.payload.bytes {
             return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
         }
-        encode_runs(runs, &mut self.header);
         let header = layout.header;
-        if let Some(pinned) = &transmit.header {
-            // The host may format another packet while this header is being uploaded.
-            unsafe {
-                ptr::copy_nonoverlapping(self.header.as_ptr(), pinned.ptr.cast(), header);
-            }
-            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
-                cudaMemcpyAsync(transmit.payload.ptr, pinned.ptr.cast(), header, 1, st)
-            })?;
-        } else {
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(transmit.payload.ptr, self.header.as_ptr().cast(), header, 1)
-            })?;
-        }
+        transmit.stage_header(runs, &mut self.header, pack_stream)?;
         let rows = total_rows as usize;
         if let Some(codec) = self.config.codec {
             crate::generic_native::checked!(segmented_packet_encode, unsafe {
@@ -3125,6 +3138,7 @@ impl PacketRuntime {
         }
         if let Some(csr) = &self.csr {
             receipt.insert("csr_adjacency".into(), csr.adjacency_receipt());
+            receipt.insert("csr_packet_batch".into(), csr.packet_batch_receipt());
             receipt.insert("csr_rank_action".into(), true.into());
             receipt.insert("csr_sender_filter".into(), csr.sender_filter_receipt());
         }
