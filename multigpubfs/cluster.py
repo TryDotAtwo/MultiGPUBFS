@@ -790,7 +790,7 @@ class Cluster:
                 if portfolio:
                     from .distributed_launch import (
                         _cold_profile_inventory, cache_external_execution_geometry, execution_cache_owner_pin_status,
-                        profile_external_execution, readmit_external_execution,
+                        profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
                     from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
                                                       prefer_admitted_orbit)
@@ -1071,6 +1071,8 @@ class Cluster:
                             else:
                                 selected = default
                             execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
+                    if geometry is not None and execution_admission is not None:
+                        record_external_readmission(execution, geometry, execution_admission)
                     arm = configs[selected]
                     if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
                         execution["local_direct_rank_domain"] = arm.rank_domain
@@ -1192,6 +1194,7 @@ class Cluster:
                 if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and execution.get("production_geometry_confirmed") is True
+                        and not execution.get("live_admission")
                         and execution.get("production_cache_owner_pin_status") != "UNVERIFIED_NATIVE_PIN_RECEIPT"
                         and choice["selected"] == execution["selected"] and geometry is not None
                         and geometry.get("admission") is not None):

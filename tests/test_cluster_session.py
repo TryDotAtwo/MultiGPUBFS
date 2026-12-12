@@ -557,7 +557,7 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         follower.join(5)
 
 
-@pytest.mark.parametrize("live_accepts", [True, False])
+@pytest.mark.parametrize("live_accepts", [True, False, "repartition"])
 def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
     from dataclasses import replace
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
@@ -565,14 +565,22 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
     coordinator = current_thread()
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
+    repartition = live_accepts == "repartition"
     baseline = memory_admission.TraversalMemory("segmented24", "warp", "DEFAULT_HASH", {})
     variants = {f"geometry_{shards}": (shards, batch)
                 for shards, batch in [(2, 1024), (4, 512), (8, 256), (16, 128)]}
     winner = "geometry_16"
     rank_plan = dict(shards=16, batch=128, world=2, queue_capacity=1024, capacity=4096, state_bytes=16)
+    if repartition:
+        rank_plan['history_algorithm'] = 'HASH'
     admitted_plan = {"plan": rank_plan, "rank_plans": [rank_plan] * 2,
                      "owner_cuts": [0, 1 << 31, 1 << 32], "segment_rows": 4096}
     geometry = dict(shards=16, batch=128, admission=batch_profile_geometry(admitted_plan), segment_rows=4096)
+    live_plan = admitted_plan
+    if repartition:
+        geometry['live_hash_owner_map'] = True
+        live_plan = dict(admitted_plan, owner_cuts=[0, 2147685838, 1 << 32])
+    original_readmit = distributed_launch.readmit_external_execution
     physical_free = 9 << 30
     observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
 
@@ -583,7 +591,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert scratch == tmp_path
         observed["derive"].append(deadline)
         return {
-            key: replace(arm, memory=replace(arm.memory, launch_options={
+            key: replace(arm, memory=replace(arm.memory, strategy='warp' if repartition and key == winner else arm.memory.strategy, launch_options={
                 "shards": shards, "_batch": batch, **({"owner_lanes": 4} if key == winner else {}),
             }))
             for key, (shards, batch) in variants.items()
@@ -600,28 +608,39 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         observed["pilot"].append((cluster.placement.rank, deadline))
-        return {"selected": winner, "geometry": geometry,
-                "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
-                             "selected_rank_geometry": [rank_plan] * 2,
-                             "matched_layer_sizes": [1, 2, 3]}}
+        evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
+                    "selected_rank_geometry": [rank_plan] * 2, "matched_layer_sizes": [1, 2, 3]}
+        if repartition:
+            evidence['selected_admitted_hash_owner_cuts'] = admitted_plan['owner_cuts']
+            evidence['public_balanced_slowdown_status'] = 'MEASURED'
+        return {"selected": winner, "geometry": geometry, "evidence": evidence}
 
     def readmit(_graph, _native, env, inventory, cluster, requested_geometry):
         assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         assert requested_geometry == geometry
         observed["live"].append([row["physical_free_bytes"] for row in inventory])
+        if repartition:
+            return original_readmit(_graph, _native, env, inventory, cluster, requested_geometry)
         return admitted_plan if live_accepts else None
 
     def run_graph(_graph, output, *, device, _native_env, **options):
         if output is None:
             env = _native_env.copy()
+            if repartition:
+                env['MGBFS_SEGMENT_STRATEGY'] = options['segment_strategy']
             if options.get("owner_lanes") is not None:
                 env["MGBFS_SEGMENT_OWNER_LANES"] = str(options["owner_lanes"])
             return env
         observed["production"][device] = tuple(options.get(name) for name in (
             "shards", "_batch", "owner_lanes", "_external_admission", "autotune", "segment_rows",
         ))
+        if repartition:
+            assert options['segment_strategy'] == 'warp'
         return {"status": "COMPLETE", "layer_sizes": [1, 2, 3],
-                "rank_plans": [rank_plan] * 2 if options.get("_external_admission") else None}
+                "rank_plans": [rank_plan] * 2 if options.get("_external_admission") else None,
+                **({'owner_cuts': live_plan['owner_cuts'], 'segment_memory_by_rank': [
+                    {'admitted_owner_cuts': live_plan['owner_cuts']}] * 2,
+                    'backend': 'EXPERIMENTAL_SEGMENTED24', 'world': 2} if repartition else {})}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
@@ -634,6 +653,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(distributed_launch, "readmit_external_execution", readmit)
+    if repartition:
+        monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *_args: live_plan)
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: baseline)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
@@ -655,7 +676,18 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
         assert dict(observed["pilot"])[0] == observed["derive"][0]
         assert len(observed["live"]) == 1
-        if live_accepts:
+        if repartition:
+            binding = {'plan': live_plan, 'artifacts': {'native': 'bin', 'cuda': 'lib'}}
+            evidence = report['execution_selection']
+            assert evidence['selected'] == winner and evidence['launch_segment_strategy'] == 'warp'
+            assert evidence['live_admission']['status'] == 'REPARTITIONED_UNPINNED_HASH'
+            assert evidence['speed_status'] == evidence['public_balanced_slowdown_status'] == 'UNVERIFIED'
+            assert evidence['production_hash_owner_cuts_confirmed'] is False
+            assert evidence['production_performance_status'] == 'UNVERIFIED_OWNER_CUTS'
+            assert evidence['production_prefix_confirmed'] is False
+            assert 'production_cache_owner_pin_status' not in evidence and not peers[0]._execution_profiles
+            assert observed['production'] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
+        elif live_accepts:
             binding = {"plan": admitted_plan, "artifacts": {"native": "bin", "cuda": "lib"}}
             assert report["execution_selection"]["selected"] == winner
             assert report["execution_selection"]["production_geometry_confirmed"]
@@ -843,7 +875,8 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
         assert fresh == dict(admission, segment_rows=135)
 
 
-def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypatch):
+@pytest.mark.parametrize('hash_history', [False, True])
+def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypatch, hash_history):
     from time import monotonic, perf_counter
     from types import SimpleNamespace
 
@@ -864,6 +897,8 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
         local = [dict(world=2, shards=shards, batch=rows, queue_capacity=rows * 2) for rows in (
             (batch, batch) if batch is not None else (32, peer_batch)
         )]
+        if hash_history:
+            local = [dict(row, history_algorithm='HASH') for row in local]
         if arm == "mismatch":
             local[1]["shards"] += 1
         return dict(graph_digest=graph.digest(), devices=[0, 1], plan=local[0], rank_plans=local,
@@ -881,11 +916,13 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
             reports = [
                 dict(status="COMPLETE", reason="EXHAUSTED", layer_sizes=[1, 1], layer_committed_seconds=[0, 0.5],
                      graph_digest=admission["graph_digest"], plan=rank_plan, rank=rank, world=2, device=rank,
-                     backend="EXPERIMENTAL_PERMUTATION_BITMAP", segment_strategy="atomic", bfs_seconds=0.5,
-                     segment_memory={"admitted_batch": rank_plan["batch"]})
+                     backend="EXPERIMENTAL_SEGMENTED24" if hash_history else "EXPERIMENTAL_PERMUTATION_BITMAP",
+                     segment_strategy="atomic", bfs_seconds=0.5,
+                     segment_memory={"admitted_batch": rank_plan["batch"],
+                                     **({'admitted_owner_cuts': admission['owner_cuts']} if hash_history else {})})
                 for rank, rank_plan in enumerate(admission["rank_plans"])
             ]
-            bad_rank = dict(reports[1], segment_memory={"admitted_batch": peer_batch + 1})
+            bad_rank = dict(reports[1], segment_memory=dict(reports[1]["segment_memory"], admitted_batch=peer_batch + 1))
             with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH"):
                 distributed_launch._execution_prefix(admission, [reports[0], bad_rank])
             with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_RANK_GEOMETRY_MISMATCH"):
@@ -920,6 +957,7 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     assert requests == preflight + [preflight[0], ("auto", 8, None), *preflight[1:], preflight[1]]
     replay = profile["geometry"]
     assert replay["shards"] == 1 and replay["batch"] is None
+    assert replay.get('live_hash_owner_map', False) is hash_history
     live = distributed_launch.readmit_external_execution(
         graph, "mgbfs", environments["pinned"], inventory, cluster, replay,
     )
@@ -928,6 +966,42 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     assert distributed_launch.readmit_external_execution(
         graph, "mgbfs", environments["pinned"], inventory, cluster, replay,
     ) is None
+
+
+@pytest.mark.parametrize('change', ['live_cuts', 'state_bytes', 'queue_capacity', 'history_algorithm', 'owner_pin', 'path'])
+def test_live_hash_owner_readmission_keeps_recipe_and_pin_guards(tmp_path, monkeypatch, change):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from multigpubfs import distributed_launch
+    from multigpubfs.segmented_profile import batch_profile_geometry
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    # Keep the complete native rank shape from the real weighted-admission
+    # refusal, including dynamic sizing fields and absent normal-path keys.
+    rank = dict(world=2, shards=1, batch=524288, queue_capacity=1048576,
+                capacity=134217728, device_bytes=11904876538, driver_graph_reserve_bytes=0,
+                elements=2, generator_backend='cuda', generator_bytes=72,
+                history_algorithm='HASH', history_layers=1, owner_lanes=0,
+                parent_transport=False, sort_candidates=False, sorted_owner_bytes=0,
+                state_bytes=8, table_layout='SHARD_HASH_REGIONS_SHARED_OVERFLOW',
+                table_slots=536870912)
+    original = dict(plan=rank, rank_plans=[rank, rank], owner_cuts=[0, 1 << 31, 1 << 32],
+                    path_arena_copies=1, path_workspace_bytes=0, shared_path_queue_bytes=None)
+    geometry = dict(shards=1, batch=524288, admission=batch_profile_geometry(original), live_hash_owner_map=True)
+    live = deepcopy(original)
+    live['owner_cuts'] = [0, 2147685838, 1 << 32]
+    if change == 'owner_pin':
+        geometry['owner_weights'] = [1, 3]
+    elif change == 'path':
+        live['path_targets'] = [[0, 1]]
+    elif change != 'live_cuts':
+        live['rank_plans'][0][change] = {'state_bytes': 24, 'queue_capacity': 256,
+                                       'history_algorithm': 'PERMUTATION_BITMAP'}[change]
+    monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *_args: live)
+    admitted = distributed_launch.readmit_external_execution(
+        graph, 'mgbfs', {}, [{}] * 2, SimpleNamespace(scratch=tmp_path), geometry,
+    )
+    assert admitted is live if change == 'live_cuts' else admitted is None
 
 
 def test_external_rank_failure_preserves_bounded_native_cause(tmp_path):
