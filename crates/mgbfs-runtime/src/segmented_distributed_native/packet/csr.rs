@@ -13,12 +13,96 @@ use mgbfs_core::{
     csr::{CsrEdge, CsrEdgeCursor, CsrShard, CsrShardSpec},
     Result,
 };
-use std::{ffi::c_void, mem::size_of, ptr, slice};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    ptr, slice,
+    time::{Duration, Instant},
+};
 
 const TILE_ROWS: u32 = 4096;
 const UPLOAD_BYTES: usize = 1 << 20;
 const SENDER_CACHE_SLOTS: u32 = 1 << 16;
 const MAX_PACKET_BATCH_WAVES: u64 = 8;
+const MAX_PACKET_BATCH_DWELL: Duration = Duration::from_millis(1);
+const MIN_PACKET_BATCH_SAVINGS: u64 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PacketBatchMode {
+    Off,
+    Forced,
+    Auto,
+}
+
+impl PacketBatchMode {
+    pub(super) fn from_environment() -> Self {
+        match std::env::var("MGBFS_SEGMENT_CSR_PACKET_BATCH").as_deref() {
+            Ok("1") => Self::Forced,
+            Ok("auto") => Self::Auto,
+            _ => Self::Off,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Forced => "forced",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PacketBatchLayer {
+    enabled: bool,
+    remote_spans: u64,
+    actual_packets: u64,
+    shadow_packets: u64,
+    expired_flushes: u64,
+    peak_staging_micros: u64,
+}
+
+impl PacketBatchLayer {
+    fn predicts_savings(self) -> bool {
+        let saved = self.remote_spans.saturating_sub(self.shadow_packets);
+        saved >= MIN_PACKET_BATCH_SAVINGS && saved >= self.remote_spans.div_ceil(4)
+    }
+}
+
+struct PacketBatchPolicy {
+    mode: PacketBatchMode,
+    tx_carousel: bool,
+    rx_carousel: bool,
+    enable_next: bool,
+    total: PacketBatchLayer,
+    committed_batched_layers: u64,
+    first_batched_source_depth: Option<u64>,
+}
+
+impl PacketBatchPolicy {
+    fn auto_eligible(&self, device_adjacency: bool) -> bool {
+        self.mode == PacketBatchMode::Auto
+            && device_adjacency
+            && self.tx_carousel
+            && self.rx_carousel
+    }
+
+    fn commit(&mut self, depth: u64, observation: PacketBatchLayer) {
+        self.enable_next = observation.predicts_savings();
+        if observation.enabled && observation.remote_spans > 0 {
+            self.committed_batched_layers += 1;
+            self.first_batched_source_depth.get_or_insert(depth);
+        }
+        let total = &mut self.total;
+        total.remote_spans += observation.remote_spans;
+        total.actual_packets += observation.actual_packets;
+        total.shadow_packets += observation.shadow_packets;
+        total.expired_flushes += observation.expired_flushes;
+        total.peak_staging_micros = total
+            .peak_staging_micros
+            .max(observation.peak_staging_micros);
+    }
+}
 pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_weighted_rank_v1\0";
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
@@ -151,7 +235,7 @@ pub(super) struct Producer {
     edges: Vec<CsrEdge>,
     device_ids: RawBuffer,
     tile_rows: u32,
-    batch_packets: bool,
+    packet_batch: PacketBatchPolicy,
     partition: CsrPartition,
     sender_filter: CsrSenderFilter,
     device_filter: Option<DeviceSenderFilter>,
@@ -168,7 +252,7 @@ impl Producer {
         producer_rows: u32,
         device: i32,
         sender_filter: CsrSenderFilter,
-        batch_packets: bool,
+        packet_carousels: [bool; 2],
     ) -> Result<Self> {
         let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
         if tile_rows == 0 {
@@ -183,7 +267,15 @@ impl Producer {
             edges: vec![CsrEdge::default(); tile_rows as usize],
             device_ids: RawBuffer::try_new(bytes, device)?.ok_or("CSR_PACKET_DEVICE_IDS")?,
             tile_rows,
-            batch_packets,
+            packet_batch: PacketBatchPolicy {
+                mode: PacketBatchMode::from_environment(),
+                tx_carousel: packet_carousels[0],
+                rx_carousel: packet_carousels[1],
+                enable_next: false,
+                total: PacketBatchLayer::default(),
+                committed_batched_layers: 0,
+                first_batched_source_depth: None,
+            },
             partition,
             sender_filter,
             device_filter: None,
@@ -241,10 +333,27 @@ impl Producer {
         }
     }
 
+    pub(super) fn commit_packet_batch(&mut self, source_depth: u64, layer: PacketBatchLayer) {
+        self.packet_batch.commit(source_depth, layer);
+    }
+
     pub(super) fn packet_batch_receipt(&self) -> serde_json::Value {
+        let policy = &self.packet_batch;
+        let forced = policy.tx_carousel && policy.mode == PacketBatchMode::Forced;
+        let auto_eligible = policy.auto_eligible(self.adjacency.is_some());
         serde_json::json!({
-            "enabled": self.batch_packets,
-            "max_pending_waves": self.batch_packets.then_some(MAX_PACKET_BATCH_WAVES),
+            "mode": policy.mode.name(),
+            "enabled": forced || policy.committed_batched_layers != 0,
+            "auto_eligible": auto_eligible,
+            "max_pending_waves": (forced || auto_eligible).then_some(MAX_PACKET_BATCH_WAVES),
+            "max_pending_micros": (forced || auto_eligible).then_some(MAX_PACKET_BATCH_DWELL.as_micros() as u64),
+            "committed_batched_layers": policy.committed_batched_layers,
+            "first_batched_source_depth": policy.first_batched_source_depth,
+            "committed_remote_spans": policy.total.remote_spans,
+            "committed_packets": policy.total.actual_packets,
+            "committed_shadow_packets": auto_eligible.then_some(policy.total.shadow_packets),
+            "expired_flushes": policy.total.expired_flushes,
+            "peak_staging_micros": policy.total.peak_staging_micros,
             "additional_device_bytes": 0,
         })
     }
@@ -602,51 +711,122 @@ impl PreexpandedRankRoute {
     }
 }
 
-struct CsrPacketBatch {
+#[derive(Clone, Copy)]
+struct BatchWindow {
     destination: u32,
     rows: u32,
     first_wave: u64,
+    opened: Instant,
 }
 
-fn flush_csr_packet(
-    batch: &mut Option<CsrPacketBatch>,
-    transport: &mut PacketRuntime,
-    rank: u32,
-    sequence: &mut u64,
-) -> Result<()> {
-    let Some(batch) = batch.take() else {
-        return Ok(());
-    };
-    let ring = transport
-        .carousel
-        .as_ref()
-        .ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
-    let slot = ring.next_slot;
-    let tx = &transport.tx[slot];
-    tx.stage_header(
-        &[ShardRun {
-            shard: 0,
-            rows: batch.rows,
-        }],
-        &mut transport.header,
-        &ring.pack,
-    )?;
-    tx.packed
-        .as_ref()
-        .ok_or("CSR_PACKET_BATCH_EVENT")?
-        .record(&ring.pack)?;
-    let packet = Packet {
-        depth: transport.epoch,
-        sequence: *sequence,
-        source: rank,
-        destination: batch.destination,
-        descriptors: 1,
-        rows: batch.rows,
-    };
-    *sequence = sequence
-        .checked_add(1)
-        .ok_or("SEGMENT_PACKET_SEQUENCE_OVERFLOW")?;
-    transport.enqueue_transmit(StagedSend { packet, slot })
+impl BatchWindow {
+    fn expired_at(self, now: Instant) -> bool {
+        now.duration_since(self.opened) >= MAX_PACKET_BATCH_DWELL
+    }
+
+    fn accepts(self, span: &RouteSpan, wave: u64, capacity: u32, now: Instant) -> bool {
+        !self.expired_at(now)
+            && wave - self.first_wave < MAX_PACKET_BATCH_WAVES
+            && self.destination == span.queue
+            && span.rows <= capacity - self.rows
+    }
+
+    fn new(span: &RouteSpan, wave: u64, now: Instant) -> Self {
+        Self {
+            destination: span.queue,
+            rows: 0,
+            first_wave: wave,
+            opened: now,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PacketBatchShadow {
+    pending: Option<BatchWindow>,
+}
+
+impl PacketBatchShadow {
+    fn observe<'a>(
+        &mut self,
+        spans: impl Iterator<Item = &'a RouteSpan>,
+        wave: u64,
+        capacity: u32,
+        now: Instant,
+    ) -> u64 {
+        let mut opened_packets = 0;
+        for span in spans {
+            if !self
+                .pending
+                .is_some_and(|p| p.accepts(span, wave, capacity, now))
+            {
+                self.pending = Some(BatchWindow::new(span, wave, now));
+                opened_packets += 1;
+            }
+            let pending = self.pending.as_mut().expect("packet window for this span");
+            pending.rows += span.rows;
+            if pending.rows == capacity {
+                self.pending = None;
+            }
+        }
+        opened_packets
+    }
+}
+
+pub(super) struct CsrPacketBatch {
+    window: BatchWindow,
+    sequence: u64,
+}
+
+impl PacketRuntime {
+    pub(super) fn flush_expired_csr_packet(
+        &mut self,
+        rank: u32,
+        stats: &mut PacketLayerStats,
+    ) -> Result<()> {
+        if self
+            .csr_batch
+            .as_ref()
+            .is_some_and(|batch| batch.window.expired_at(Instant::now()))
+        {
+            stats.rank_prefilter.csr_packet.expired_flushes += 1;
+            self.flush_csr_packet(rank, stats)?;
+        }
+        Ok(())
+    }
+
+    fn flush_csr_packet(&mut self, rank: u32, stats: &mut PacketLayerStats) -> Result<()> {
+        let Some(batch) = self.csr_batch.take() else {
+            return Ok(());
+        };
+        let dwell_micros = batch.window.opened.elapsed().as_micros() as u64;
+        let observation = &mut stats.rank_prefilter.csr_packet;
+        observation.peak_staging_micros = observation.peak_staging_micros.max(dwell_micros);
+        let ring = self.carousel.as_ref().ok_or("CSR_PACKET_BATCH_CAROUSEL")?;
+        let slot = ring.next_slot;
+        let tx = &self.tx[slot];
+        tx.stage_header(
+            &[ShardRun {
+                shard: 0,
+                rows: batch.window.rows,
+            }],
+            &mut self.header,
+            &ring.pack,
+        )?;
+        tx.packed
+            .as_ref()
+            .ok_or("CSR_PACKET_BATCH_EVENT")?
+            .record(&ring.pack)?;
+        let packet = Packet {
+            depth: self.epoch,
+            sequence: batch.sequence,
+            source: rank,
+            destination: batch.window.destination,
+            descriptors: 1,
+            rows: batch.window.rows,
+        };
+        self.enqueue_transmit(StagedSend { packet, slot })
+    }
 }
 
 impl SegmentedDistributedBfs {
@@ -693,7 +873,15 @@ impl SegmentedDistributedBfs {
         }
         let mut sequence = 0;
         let slot = 0;
-        let mut batch = None;
+        let packets_before = transport.sent_packets;
+        let auto = producer
+            .packet_batch
+            .auto_eligible(producer.adjacency.is_some());
+        let batch_packets = producer.packet_batch.tx_carousel
+            && (producer.packet_batch.mode == PacketBatchMode::Forced
+                || (auto && producer.packet_batch.enable_next));
+        stats.rank_prefilter.csr_packet.enabled = batch_packets;
+        let mut shadow = PacketBatchShadow::default();
         let Producer {
             shard,
             parents,
@@ -701,7 +889,6 @@ impl SegmentedDistributedBfs {
             edges,
             device_ids,
             tile_rows: allocated_rows,
-            batch_packets,
             sender_filter,
             device_filter,
             adjacency,
@@ -799,6 +986,11 @@ impl SegmentedDistributedBfs {
                         edge_begin += u64::from(rows);
                         (rows as usize, rows)
                     } else {
+                        // File-backed CSR can block independently of the progress pump.
+                        if transport.csr_batch.is_some() {
+                            transport.flush_csr_packet(rank, &mut stats)?;
+                            self.service_source_grant(transport, future, &mut stats, stop)?;
+                        }
                         let (rows, next) = read_destinations(
                             shard,
                             cursor.ok_or("CSR_PACKET_CURSOR")?,
@@ -891,13 +1083,19 @@ impl SegmentedDistributedBfs {
                     local_owner.clear();
                     let local_start = spans.partition_point(|span| span.queue < rank);
                     let local_end = spans.partition_point(|span| span.queue <= rank);
-                    let (local, delivery_spans) = if *batch_packets {
+                    let remote_count = spans.len() - (local_end - local_start);
+                    stats.rank_prefilter.csr_packet.remote_spans += remote_count as u64;
+                    if auto && remote_count != 0 {
+                        let remote = spans.iter().filter(|span| span.queue != rank);
+                        stats.rank_prefilter.csr_packet.shadow_packets +=
+                            shadow.observe(remote, stats.waves, tile_rows, Instant::now());
+                    }
+                    let (local, delivery_spans) = if batch_packets {
                         self.stage_csr_packet_spans(
                             transport,
                             slot,
                             tile_rows,
                             spans,
-                            &mut batch,
                             &mut sequence,
                             future,
                             &mut stats,
@@ -932,8 +1130,10 @@ impl SegmentedDistributedBfs {
             }
         }
         check_packet_stop(stop)?;
-        flush_csr_packet(&mut batch, transport, rank, &mut sequence)?;
-        self.finish_packet_layer(transport, future, stats, None, stop)
+        transport.flush_csr_packet(rank, &mut stats)?;
+        let mut stats = self.finish_packet_layer(transport, future, stats, None, stop)?;
+        stats.rank_prefilter.csr_packet.actual_packets = transport.sent_packets - packets_before;
+        Ok(stats)
     }
 
     fn stage_csr_packet_spans(
@@ -942,18 +1142,18 @@ impl SegmentedDistributedBfs {
         route_slot: usize,
         max_rows: u32,
         spans: &[RouteSpan],
-        batch: &mut Option<CsrPacketBatch>,
         sequence: &mut u64,
         future: u32,
         stats: &mut PacketLayerStats,
         stop: &impl Fn() -> u32,
     ) -> PacketResult<()> {
         let rank = self.rank;
-        if batch
+        if transport
+            .csr_batch
             .as_ref()
-            .is_some_and(|pending| stats.waves - pending.first_wave >= MAX_PACKET_BATCH_WAVES)
+            .is_some_and(|batch| stats.waves - batch.window.first_wave >= MAX_PACKET_BATCH_WAVES)
         {
-            flush_csr_packet(batch, transport, rank, sequence)?;
+            transport.flush_csr_packet(rank, stats)?;
         }
         let Some(codec @ PacketCodec::RankGlobal { .. }) = transport.config.codec else {
             return Err("CSR_PACKET_BATCH_CODEC".into());
@@ -962,22 +1162,30 @@ impl SegmentedDistributedBfs {
             if span.rows > max_rows || max_rows > self.plan.queue_capacity {
                 return Err("CSR_PACKET_BATCH_ROWS".into());
             }
-            if batch.as_ref().is_some_and(|pending| {
-                pending.destination != span.queue || span.rows > max_rows - pending.rows
+            transport.flush_expired_csr_packet(rank, stats)?;
+            if transport.csr_batch.as_ref().is_some_and(|batch| {
+                batch.window.destination != span.queue || span.rows > max_rows - batch.window.rows
             }) {
-                flush_csr_packet(batch, transport, rank, sequence)?;
+                transport.flush_csr_packet(rank, stats)?;
             }
-            if batch.is_none() {
-                // While unpublished this slot is only used by this producer.
-                // Polling the carousel can release older slots, never advance next_slot.
+            if transport.csr_batch.is_none() {
+                // Polling can release older slots. No other producer advances next_slot.
                 let slots = transport.tx.len();
                 self.wait_for_transmit_room(transport, slots, future, stats, stop)?;
+                let packet_sequence = *sequence;
+                *sequence = sequence
+                    .checked_add(1)
+                    .ok_or("SEGMENT_PACKET_SEQUENCE_OVERFLOW")?;
+                transport.csr_batch = Some(CsrPacketBatch {
+                    window: BatchWindow::new(span, stats.waves, Instant::now()),
+                    sequence: packet_sequence,
+                });
             }
-            let pending = batch.get_or_insert(CsrPacketBatch {
-                destination: span.queue,
-                rows: 0,
-                first_wave: stats.waves,
-            });
+            let pending = &mut transport
+                .csr_batch
+                .as_mut()
+                .ok_or("CSR_PACKET_BATCH_MISSING")?
+                .window;
             let ring = transport
                 .carousel
                 .as_ref()
@@ -1010,11 +1218,11 @@ impl SegmentedDistributedBfs {
                     ring.pack.ptr,
                 )
             })?;
+            pending.rows = end_rows;
             let (last_read, pack) = transport.source_read_event(route_slot)?;
             last_read.record(pack)?;
-            pending.rows = end_rows;
             if end_rows == max_rows {
-                flush_csr_packet(batch, transport, rank, sequence)?;
+                transport.flush_csr_packet(rank, stats)?;
             }
         }
         self.service_source_grant(transport, future, stats, stop)?;

@@ -448,6 +448,7 @@ impl PacketRuntime {
         if terminal != 0 {
             return Err(PacketError::Terminal(terminal));
         }
+        self.flush_expired_csr_packet(ctx.rank, stats)?;
         let progress = self.advance_receive(ctx, stats, owners)?;
         let offered = match self.poll_transmit()? {
             TransmitPoll::Progressed => return Ok(true),
