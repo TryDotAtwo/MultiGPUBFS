@@ -211,3 +211,82 @@ def test_cyclic_phase_product_preserves_signed_periodic_steps_and_exact_layers()
     closed = PermutationCoordinates.compile(coupled, cyclic_phases=True)
     assert closed.domain == 9
     assert sum(map(len, coupled.exact_layers(9))) == 3
+
+
+def _prime_phase_graph(prime, *, repetitions=1, marker=False):
+    width = prime * repetitions
+    start = []
+    for block in range(3):
+        seed = ([-10 - block] * (prime - 1) + [100 + block] if marker
+                else [(-1 if digit % 2 else 1) * (1000 + block * 100 + digit)
+                      for digit in range(prime)])
+        start.extend(seed * repetitions)
+    # A fixed signed coordinate is part of the full-state bijection too.
+    start.append(-999999)
+    moves = []
+    for vector in ((1, 1, 0), (0, 1, 1), (1, 1, 0), (0, 0, 0)):
+        sources = list(range(len(start)))
+        for block, shift in enumerate(vector):
+            for digit in range(width):
+                sources[block * width + digit] = block * width + (digit + shift) % width
+        moves.append(sources)
+    return GraphDefinition.permutation(moves, start)
+
+
+@pytest.mark.parametrize("prime", [3, 5, 7])
+def test_prime_phase_span_preserves_all_original_labeled_edges_and_exact_layers(prime):
+    from multigpubfs.permutation_coordinates import PrimePhaseCoordinates
+
+    graph = _prime_phase_graph(prime, repetitions=2)
+    span = PrimePhaseCoordinates.compile(graph)
+    assert span.prime == prime and span.coordinates.domain == prime ** 3
+    assert span.domain == prime ** 2 and span.pivot_columns == (0, 1)
+    assert span.basis == ((1, 0, prime - 1), (0, 1, 1))
+    assert span.move_deltas == ((1, 1), (0, 1), (1, 1), (0, 0))
+    assert span.encode(graph.start) == 0
+    for rank in range(span.domain):
+        state = span.decode(rank)
+        assert span.encode(state) == rank
+        for label in range(graph.generator_count):
+            child = span.step(rank, label)
+            assert span.decode(child) == tuple(graph.successor(list(state), label))
+            assert span.predecessor(child, label) == rank
+        assert span.step(rank, 0) == span.step(rank, 2)
+        assert span.step(rank, 3) == rank
+    # Modular coordinates add by digit, without integer carries.
+    assert span.step(prime - 1, 0) == prime
+    with pytest.raises(ValueError, match="STATE_OUTSIDE_PRIME_PHASE_SPAN"):
+        span.encode(span.coordinates.decode(1))
+    with pytest.raises(ValueError, match="RANK_OUTSIDE_PRIME_PHASE_SPAN"):
+        span.decode(span.domain)
+
+    frontier, visited, layers = {0}, {0}, []
+    while frontier:
+        layers.append({span.decode(rank) for rank in frontier})
+        frontier = {span.step(rank, label) for rank in frontier for label in range(graph.generator_count)} - visited
+        visited.update(frontier)
+    assert len(visited) == span.domain
+    assert layers == [set(map(tuple, layer)) for layer in graph.exact_layers(span.domain)]
+
+
+def test_prime_phase_span_certifies_equal_multiset_phase_domain_and_rejects_nonfield_actions():
+    from multigpubfs.permutation_coordinates import PermutationCoordinates, PrimePhaseCoordinates
+
+    marker = _prime_phase_graph(3, marker=True)
+    # The ordinary compiler preserves its old metadata choice on equal sizes.
+    assert not PermutationCoordinates.compile(marker, cyclic_phases=True).has_cyclic_phases
+    span = PrimePhaseCoordinates.compile(marker)
+    assert span.coordinates.has_cyclic_phases and span.domain == 9
+    assert {span.decode(rank) for rank in range(9)} == {
+        tuple(state) for layer in marker.exact_layers(9) for state in layer
+    }
+    assert PrimePhaseCoordinates.compile(_prime_phase_graph(4)) is None
+    assert PrimePhaseCoordinates.compile(swap_graph(3, (3, 6))) is None
+
+    # A transposition alongside the cycle has no constant-translation proof.
+    data = marker.to_dict()
+    reflection = list(range(marker.state_elements))
+    reflection[0], reflection[1] = reflection[1], reflection[0]
+    data["action"]["generators"].append(reflection)
+    data["generator_names"].append("reflection")
+    assert PrimePhaseCoordinates.compile(GraphDefinition.from_dict(data)) is None
