@@ -1947,7 +1947,14 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
         assert evidence["status"] == "MEASURED"
         assert [row["slowdown_limit"] for row in evidence["attempts"]] == [4, 4, 10]
     else:
-        assert selected == "generic" and evidence["status"] in ("PHYSICAL_PEAK_UNAVAILABLE", "NO_ADMISSIBLE_MEMORY_GAIN")
+        assert selected == "generic"
+        if missing == "unfinished-work":
+            from multigpubfs.execution_selection import _observed_memory
+
+            assert evidence["status"] == "INCONCLUSIVE"
+            assert _observed_memory(launch("half_peak", None, 16, None))["physical_work_identity"] is None
+        else:
+            assert evidence["status"] in ("PHYSICAL_PEAK_UNAVAILABLE", "NO_ADMISSIBLE_MEMORY_GAIN")
         assert not any(row.get("slowdown_limit") == 10 for row in evidence["attempts"])
 
 
