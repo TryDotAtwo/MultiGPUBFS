@@ -104,8 +104,51 @@ __device__ bool bitmap_rank_component(const BitmapDeviceDomain& domain,const A& 
 
 
 // Product-domain metadata is immutable for one BFS job. Components are
-// positional orbits; every component's symbols/counts describe its own exact
-// multiset. Full-domain descriptors retain the original binary layout.
+// positional orbits. The ordinary kind describes an exact multiset; the
+// tagged kind describes certified cyclic phases of an original signed seed.
+// Full-domain and ordinary product descriptors retain their binary layout.
+struct BitmapComponentMetadata {
+ uint32_t elements;
+ uint32_t kind;
+ uint32_t positions_offset;
+ uint32_t symbols_offset;
+ uint32_t counts_offset;
+ uint32_t radix_low;
+ uint32_t radix_high;
+};
+static_assert(sizeof(BitmapComponentMetadata)==7*sizeof(uint32_t),
+              "Bitmap component metadata is exactly seven u32 words");
+constexpr uint32_t bitmap_component_words=7;
+constexpr uint32_t bitmap_cyclic_component_flag=0x80000000u;
+
+// For the tagged kind, kind's low bits are the exact least seed period p.
+// counts_offset is zero, radix is p, and symbols stores one physical-width
+// seed in cyclic order rather than a sorted alphabet. Rust certifies the
+// least period and that every original action is a shift in these coordinates.
+__device__ __forceinline__ bool bitmap_cyclic_component_shape(
+    uint32_t elements,uint32_t kind,uint64_t radix) {
+ const uint32_t period=kind&~bitmap_cyclic_component_flag;
+ return (kind&bitmap_cyclic_component_flag)&&elements&&elements<=64&&
+        period&&period<=elements&&elements%period==0&&radix==period;
+}
+
+template<class A>
+__device__ bool bitmap_rank_cyclic_component(const BitmapDeviceDomain& domain,
+                                             const A& a,uint32_t row,uint64_t* out) {
+ if(!out||!domain.symbols||!bitmap_cyclic_component_shape(domain.elements,domain.distinct,domain.total))
+  return false;
+ const uint32_t period=domain.distinct&~bitmap_cyclic_component_flag;
+ for(uint32_t phase=0;phase<period;++phase){
+  bool equal=true;
+  for(uint32_t i=0;i<domain.elements;++i){
+   const uint32_t shifted=i+phase;
+   const uint32_t source=shifted<domain.elements?shifted:shifted-domain.elements;
+   if(a.value(row,i)!=domain.symbols[source]){equal=false;break;}
+  }
+  if(equal){*out=phase;return true;}
+ }
+ return false;
+}
 template<class A> struct BitmapComponentAccessor {
  const A& source;
  const uint32_t* positions;
@@ -137,14 +180,27 @@ __device__ bool bitmap_product_rank(const BitmapDeviceDomain& domain,const A& a,
  if(!components||components>domain.elements)return false;
  uint64_t rank=0,product=1;uint32_t element_sum=0;
  for(uint32_t i=0;i<components;i++){
-  const uint32_t* m=domain.counts+uint64_t(i)*7;
+  const uint32_t* m=domain.counts+uint64_t(i)*bitmap_component_words;
   const uint32_t elements=m[0],distinct=m[1];
   const uint64_t radix=uint64_t(m[5])|(uint64_t(m[6])<<32);
-  if(!elements||!distinct||distinct>elements||elements>domain.elements-element_sum||!radix||
-     m[2]<components*7||m[4]<components*7||product>domain.total/radix)return false;
+  const bool cyclic=distinct&bitmap_cyclic_component_flag;
+  if(!elements||elements>domain.elements-element_sum||!radix||
+     m[2]<components*bitmap_component_words||product>domain.total/radix)return false;
+  if(cyclic){
+   if(m[4]||!bitmap_cyclic_component_shape(elements,distinct,radix))return false;
+   uint64_t seen=0;
+   for(uint32_t position=0;position<elements;++position){
+    const uint32_t column=domain.counts[m[2]+position];
+    if(column>=domain.elements||(seen&(uint64_t{1}<<column)))return false;
+    seen|=uint64_t{1}<<column;
+   }
+  }else if(!distinct||distinct>elements||m[4]<components*bitmap_component_words)return false;
   BitmapDeviceDomain component{domain.symbols+m[3],domain.counts+m[4],distinct,elements,radix};
   BitmapComponentAccessor<A> accessor{a,domain.counts+m[2]};
-  uint64_t digit=0;if(!bitmap_rank_component(component,accessor,row,&digit)||digit>=radix)return false;
+  uint64_t digit=0;
+  const bool valid=cyclic?bitmap_rank_cyclic_component(component,accessor,row,&digit):
+                          bitmap_rank_component(component,accessor,row,&digit);
+  if(!valid||digit>=radix)return false;
   if(rank>(UINT64_MAX-digit)/radix)return false;
   rank=rank*radix+digit;product*=radix;element_sum+=elements;
  }

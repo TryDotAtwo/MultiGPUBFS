@@ -196,17 +196,64 @@ class _Component:
 
 
 @dataclass(frozen=True)
+class _CyclicComponent:
+    """Exact rotations of a seed, indexed by its least distinct period."""
+
+    positions: tuple
+    seed: tuple
+    radix: int
+    weight: int
+
+    def encode(self, values):
+        values = tuple(values)
+        if len(values) == len(self.seed):
+            for phase in range(self.radix):
+                if all(value == self.seed[(index + phase) % len(self.seed)]
+                       for index, value in enumerate(values)):
+                    return phase
+        raise ValueError("STATE_OUTSIDE_COORDINATE_DOMAIN")
+
+    def decode(self, rank):
+        if type(rank) is not int or not 0 <= rank < self.radix:
+            raise ValueError("RANK_OUTSIDE_COORDINATE_DOMAIN")
+        return [self.seed[(index + rank) % len(self.seed)] for index in range(len(self.seed))]
+
+
+def _cyclic_component(block, start, generators, multiset_radix):
+    # Reuse the deterministic order certificate used by the analytical compiler.
+    # Finding an order alone is insufficient: every original action must be a
+    # uniform shift in it, including actions coupled to other components.
+    from .workload_geometry import _recover_cyclic_order
+
+    order = _recover_cyclic_order(block, generators, None)
+    if order is None:
+        return None
+    order = tuple(order)
+    index = {position: digit for digit, position in enumerate(order)}
+    width = len(order)
+    for move in generators:
+        shift = index[move[order[0]]]
+        if any(move[position] != order[(digit + shift) % width]
+               for digit, position in enumerate(order)):
+            return None
+    seed = tuple(start[position] for position in order)
+    period = next(phase for phase in range(1, width + 1)
+                  if all(value == seed[(digit + phase) % width] for digit, value in enumerate(seed)))
+    return _CyclicComponent(order, seed, period, 0) if period < multiset_radix else None
+
+
+@dataclass(frozen=True)
 class PermutationCoordinates:
     """A bijection on the independent component multisets, with exact steps."""
 
     elements: int
     domain: int
-    components: tuple[_Component, ...]
+    components: tuple[_Component | _CyclicComponent, ...]
     moves: tuple
     inverse_moves: tuple
 
     @classmethod
-    def compile(cls, graph):
+    def compile(cls, graph, *, cyclic_phases=False):
         action = graph.action
         if action["kind"] != "permutation":
             raise ValueError("PERMUTATION_COORDINATES_REQUIRED")
@@ -218,11 +265,18 @@ class PermutationCoordinates:
         weight = 1
         reversed_components = []
         for block, desc, radix in zip(reversed(blocks), reversed(descriptors), reversed(domains)):
-            symbols, counts = zip(*desc)
-            reversed_components.append(_Component(block, symbols, counts, radix, weight))
+            cyclic = _cyclic_component(block, start, generators, radix) if cyclic_phases else None
+            if cyclic is None:
+                symbols, counts = zip(*desc)
+                component = _Component(block, symbols, counts, radix, weight)
+            else:
+                radix = cyclic.radix
+                component = _CyclicComponent(cyclic.positions, cyclic.seed, radix, weight)
+            reversed_components.append(component)
             weight *= radix
         components = tuple(reversed(reversed_components))
-        local_indices = tuple({position: index for index, position in enumerate(block)} for block in blocks)
+        local_indices = tuple({position: index for index, position in enumerate(component.positions)}
+                              for component in components)
         compiled_moves = tuple(
             tuple((component, tuple(local[move[position]] for position in component.positions))
                   for component, local in zip(components, local_indices)
@@ -235,6 +289,10 @@ class PermutationCoordinates:
         )
         return cls(graph.state_elements, weight, components, compiled_moves, inverse_moves)
 
+    @property
+    def has_cyclic_phases(self):
+        return any(isinstance(component, _CyclicComponent) for component in self.components)
+
     def rank_transition_words(self, limit=8192):
         """Count native program words without materializing any digit tables."""
         words = len(self.moves) + 1
@@ -244,7 +302,11 @@ class PermutationCoordinates:
                 if component.radix == 1:
                     continue
                 words += 3
-                key = (component.counts, sources)
+                # Match the native table identity: cyclic moves depend on the
+                # exact period and local sources, not the signed seed labels.
+                shape = ((0x80000000, component.radix) if isinstance(component, _CyclicComponent)
+                         else component.counts)
+                key = (shape, sources)
                 if key not in tables:
                     tables.add(key)
                     words += component.radix

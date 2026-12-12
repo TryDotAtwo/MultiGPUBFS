@@ -1061,7 +1061,7 @@ fn plan_weighted_dense_owners(
     let mut rotation = None;
     let (domain, program_bytes) = match bitmap_dense_weighted_action()? {
         WeightedDenseAction::Mixed => {
-            let domain = PositionOrbitDomain::new(&graph.start, generators)?;
+            let domain = PositionOrbitDomain::for_native(&graph.start, generators)?;
             if domain.xor_generator_masks(generators).is_some() {
                 return Err("BITMAP_WEIGHTED_INTERVAL_REQUIRES_COMPILED_MIXED_ACTION".into());
             }

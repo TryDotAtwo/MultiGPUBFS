@@ -486,14 +486,32 @@ __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateByt
     }
     if (!(domain.distinct & 0x80000000u)) return unrank_component(domain, rank, nullptr, output);
     const uint32_t components = domain.distinct & 0x7fffffffu;
-    if (!components || components > domain.elements) return false;
+    if (!domain.symbols || !domain.counts || !components || components > domain.elements || domain.elements > 64)
+        return false;
     for (uint32_t index = components; index > 0; --index) {
-        const uint32_t* meta = domain.counts + uint64_t(index - 1) * 7;
+        const uint32_t* meta = domain.counts + uint64_t(index - 1) * bitmap_component_words;
         const uint64_t radix = uint64_t(meta[5]) | (uint64_t(meta[6]) << 32);
         if (!radix) return false;
-        const BitmapDeviceDomain component{domain.symbols + meta[3], domain.counts + meta[4], meta[1], meta[0], radix};
         const uint64_t digit = rank % radix;
         rank /= radix;
+        if (meta[1] & bitmap_cyclic_component_flag) {
+            if (meta[4] || !bitmap_cyclic_component_shape(meta[0], meta[1], radix)
+                || meta[2] < components * bitmap_component_words) return false;
+            uint64_t seen = 0;
+            for (uint32_t position = 0; position < meta[0]; ++position) {
+                const uint32_t column = domain.counts[meta[2] + position];
+                if (column >= domain.elements || (seen & (uint64_t{1} << column))) return false;
+                seen |= uint64_t{1} << column;
+            }
+            for (uint32_t position = 0; position < meta[0]; ++position) {
+                const uint32_t shifted = position + uint32_t(digit);
+                const uint32_t source = shifted < meta[0] ? shifted : shifted - meta[0];
+                output.write(domain.counts[meta[2] + position],
+                             domain.symbols[meta[3] + source]);
+            }
+            continue;
+        }
+        const BitmapDeviceDomain component{domain.symbols + meta[3], domain.counts + meta[4], meta[1], meta[0], radix};
         if (!unrank_component(component, digit, domain.counts + meta[2], output)) return false;
     }
     return rank == 0;
@@ -943,6 +961,7 @@ extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
 
 
 extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 

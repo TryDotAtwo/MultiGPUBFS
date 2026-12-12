@@ -456,7 +456,10 @@ def test_full_archive_can_use_mapped_batch_when_pilots_also_archive(missing_feat
 @pytest.mark.parametrize("preset,base_transport", [("balanced", "compact"), ("maxmemory", "exact")])
 @pytest.mark.parametrize("kind", ["permutation", "matrix"])
 def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
-    from multigpubfs.memory_admission import HASH_DEDUP_ALTERNATE, HASH_DEDUP_REDUCED
+    from multigpubfs.memory_admission import (
+        HASH_DEDUP_ALTERNATE, HASH_DEDUP_ARMS, HASH_DEDUP_REDUCED, HASH_RECIPE_EXCHANGES,
+        HASH_REDUCED_GENERATOR_ARMS, HASH_TRAVERSAL_RECIPES, HashTraversalRecipe,
+    )
 
     graph = (GraphDefinition.permutation([[1, 2, 0], [1, 2, 0], [2, 0, 1]], [0, 1, 2])
              if kind == "permutation" else GraphDefinition.matrix(1, 1, [([-1], 4), ([3], 4)], [1]))
@@ -466,10 +469,10 @@ def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
     features.update(segmented_hash_series_v1=True, segmented_warp_hash_safe_v1=True,
                     segmented_strategies_v1={"batch": True, "warp": True})
 
-    def plans(world=2, archive=False, env=None):
+    def plans(world=2, archive=False, env=None, *, compact=True, capabilities=features):
         return compile_traversal_arms(
-            graph, preset, baseline, lambda _: baseline, features, env or {},
-            balanced_key="current", automatic=True, compact_allowed=True, save_all_states=archive, world=world,
+            graph, preset, baseline, lambda _: baseline, capabilities, env or {},
+            balanced_key="current", automatic=True, compact_allowed=compact, save_all_states=archive, world=world,
         )
 
     key = f"hash_generator_reduced_{base_transport}"
@@ -485,12 +488,129 @@ def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
     assert combined.memory.strategy == candidates[HASH_DEDUP_ALTERNATE].memory.strategy == "warp"
     assert combined.memory.launch_options == control.memory.launch_options == baseline.launch_options
     assert combined.memory.compile_launch({})[1] == {"MGBFS_SEGMENT_REDUCE_GENERATORS": "1"}
+    recipe = HashTraversalRecipe(dedup="alternate", generators="reduced", transport=base_transport)
+    joint = candidates[recipe.candidate]
+    assert HASH_TRAVERSAL_RECIPES[recipe.candidate] == recipe
+    assert recipe.candidate in HASH_DEDUP_ARMS & HASH_REDUCED_GENERATOR_ARMS
+    assert HASH_RECIPE_EXCHANGES[recipe.candidate] == base_transport
+    assert joint.preset == preset
+    assert joint.memory.strategy == combined.memory.strategy
+    assert joint.memory.workers == combined.memory.workers
+    assert joint.memory.compile_launch({}) == (
+        dict(baseline.launch_options, transport=base_transport), {"MGBFS_SEGMENT_REDUCE_GENERATORS": "1"},
+    )
+    # One default plus one supported alternate exchange per owner/generation
+    # choice: seven non-baseline recipes, not an unbounded switch product.
+    assert len(set(candidates).intersection(HASH_TRAVERSAL_RECIPES)) == 7
     assert key not in plans(world=1)
     assert key not in plans(archive=True)
     assert key not in plans(env={"MGBFS_SEGMENT_EXACT_EXCHANGE": "1"})
     assert HASH_DEDUP_REDUCED not in plans(archive=True)
     assert HASH_DEDUP_REDUCED not in plans(env={"MGBFS_SEGMENT_STRATEGY": "batch"})
     assert HASH_DEDUP_REDUCED not in plans(env={"MGBFS_SEGMENT_REDUCE_GENERATORS": "0"})
+    assert recipe.candidate not in plans(world=1)
+    assert recipe.candidate not in plans(archive=True)
+    assert recipe.candidate not in plans(compact=False)
+    for setting, value in (("MGBFS_SEGMENT_EXACT_EXCHANGE", "1"),
+                           ("MGBFS_SEGMENT_STRATEGY", "batch"),
+                           ("MGBFS_SEGMENT_REDUCE_GENERATORS", "0")):
+        assert recipe.candidate not in plans(env={setting: value})
+    for capability in ("segmented_generator_reduction_v1", "segmented_packet_transport_v1",
+                       "segmented_exact_exchange_v1", "segmented_hash_series_v1"):
+        assert recipe.candidate not in plans(capabilities=dict(features, **{capability: False}))
+
+
+def test_cyclic_phase_compiles_when_ambient_dense_overflows_and_keeps_native_admission():
+    from multigpubfs.memory_admission import (
+        BITMAP_CYCLIC_PHASE_ABI, DENSE_CYCLIC_PHASE_ARM, DENSE_CYCLIC_PHASE_ENV,
+        LOCAL_DIRECT_RANK_ABI, automatic_cyclic_phase, bitmap_domain,
+    )
+
+    graph = GraphDefinition.permutation([list(range(1, 64)) + [0]], list(range(64)))
+    assert bitmap_domain(graph, position_orbits=True) is None
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        BITMAP_CYCLIC_PHASE_ABI, "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", "bitmap_dense_mixed_wide_states_v1", LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    diagnostics = {}
+
+    def candidate(*, features=capabilities, env=None, options=None, available=24):
+        return automatic_cyclic_phase(
+            graph, "balanced", features, env or {}, options or {},
+            lambda: [dict(free_bytes=available + 1, additional_reserve_bytes=1)] * 2,
+            compact_allowed=True, diagnostics=diagnostics,
+        )
+
+    phase = candidate()
+    assert phase.rank_domain == 64
+    assert diagnostics["plane_bytes_by_rank"] == [24, 24]
+    assert diagnostics["native_admission_required"] is True
+    assert diagnostics["reachability"] == "CLOSED_PRODUCT_NOT_FULL_ORBIT_CERTIFICATE"
+    options, env = phase.memory.compile_launch({})
+    assert options["transport"] == "compact" and options["bitmap_pack4"] is False
+    assert env[DENSE_CYCLIC_PHASE_ENV] == "1" and env["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+    baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
+
+    def compile_arms(automatic):
+        return compile_traversal_arms(
+            graph, "balanced", baseline, lambda _: baseline, capabilities, {}, balanced_key="current",
+            automatic=automatic, compact_allowed=True, save_all_states=False, world=2,
+            dense=None, cyclic_phase_arm=phase,
+        )
+
+    assert compile_arms(True)[DENSE_CYCLIC_PHASE_ARM] is phase
+    assert DENSE_CYCLIC_PHASE_ARM not in compile_arms(False)
+    assert candidate(available=23) is None
+    assert diagnostics["reason"] == "CYCLIC_PHASE_PLANES_EXCEED_RANK_VRAM"
+    assert candidate(features=dict(capabilities, **{BITMAP_CYCLIC_PHASE_ABI: False})) is None
+    assert diagnostics["reason"] == "CYCLIC_PHASE_NATIVE_ABI_UNAVAILABLE"
+    assert candidate(env={DENSE_CYCLIC_PHASE_ENV: "0"}) is None
+    assert candidate(options={"shards": 1}) is None
+
+
+def test_cyclic_phase_signed_periodic_product_retains_materialized_fallback(monkeypatch):
+    from multigpubfs.memory_admission import (
+        BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ABI, automatic_cyclic_phase,
+    )
+    from multigpubfs.permutation_coordinates import PermutationCoordinates
+
+    # One period-three rotation of six signed/repeated symbols and one
+    # noncyclic S3 component share generators; the closed domain has 3*6 ranks.
+    graph = GraphDefinition.permutation(
+        [[1, 2, 3, 4, 5, 0, 7, 8, 6], [0, 1, 2, 3, 4, 5, 7, 6, 8]],
+        [-7, 256, 11, -7, 256, 11, -9, 0, 9],
+    )
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        BITMAP_CYCLIC_PHASE_ABI, "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", BITMAP_MIXED_WIDE_ABI, LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    diagnostics = {}
+
+    def candidate(*, features=capabilities, env=None, world=2, archive=False):
+        return automatic_cyclic_phase(
+            graph, "maxmemory", features, env or {}, {}, lambda: [dict(free_bytes=1 << 20)] * world,
+            compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
+        )
+
+    direct = candidate()
+    assert direct.rank_domain == 18 and direct.preset == "maxmemory"
+    assert direct.memory.workers.direct_rank == "1"
+    assert candidate(world=1).memory.workers.local_direct_rank == "1"
+    for features, env in ((dict(capabilities, bitmap_dense_mixed_rank_v1=False), {}),
+                          (capabilities, {"MGBFS_DENSE_PRODUCT_RANK": "0"})):
+        materialized = candidate(features=features, env=env)
+        assert materialized.rank_domain == 18 and materialized.memory.workers.direct_rank == "0"
+        assert candidate(features=features, env=env, world=1) is None
+        assert diagnostics["reason"] == "CYCLIC_PHASE_LOCAL_DIRECT_UNAVAILABLE"
+    assert candidate(archive=True) is None
+    assert diagnostics["reason"] == "CYCLIC_PHASE_STATE_ARCHIVE_UNAVAILABLE"
+    monkeypatch.setattr(PermutationCoordinates, "rank_transition_words", lambda _: None)
+    assert candidate().memory.workers.direct_rank == "0"
+    assert candidate(world=1) is None
+    assert candidate(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
+    assert diagnostics["reason"] == "EXPLICIT_CYCLIC_PHASE_DIRECT_UNAVAILABLE"
 
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():

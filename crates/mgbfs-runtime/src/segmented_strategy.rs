@@ -858,6 +858,13 @@ pub fn agree_owner_page_geometry(
     {
         return Err("BITMAP_IMMUTABLE_ABI_RANK_MISMATCH");
     }
+    if bitmap != 0
+        && advertisements
+            .iter()
+            .any(|v| (v >> 22) & 1 != (first >> 22) & 1)
+    {
+        return Err("BITMAP_CYCLIC_PHASE_RANK_MISMATCH");
+    }
     if advertisements.iter().any(|v| (v >> 11) & 0x3f != code) {
         return Err("BITMAP_OWNER_PAGE_RANK_MISMATCH");
     }
@@ -1479,6 +1486,24 @@ pub fn bitmap_dense_binary_matrix_abi_ready() -> bool {
     false
 }
 
+/// A metadata codec capability, not a measured performance certificate.
+pub fn bitmap_dense_cyclic_phase_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_orbit_abi_ready()
+            && bitmap_dense_mixed_rank_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_cyclic_phase_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_binary_matrix_wide_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -2044,6 +2069,10 @@ mod bitmap_owner_page_agreement_tests {
     #[test]
     fn owner_page_requires_identical_bitmap_mode_mapping_and_native_capability() {
         let v2 = 1 << 21;
+        assert_eq!(
+            agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 22), ad(8, 1, 0, 1)]),
+            Err("BITMAP_CYCLIC_PHASE_RANK_MISMATCH")
+        );
         assert_eq!(
             agree_owner_page_geometry(&[ad(8, 1, 7, 1) | v2, ad(8, 1, 7, 1) | v2]),
             Ok((SegmentStrategy::Atomic, false, 64))
