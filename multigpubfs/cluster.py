@@ -311,13 +311,13 @@ class Cluster:
                                        COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
-                                       DENSE_CYCLIC_PHASE_ARM, DENSE_CYCLIC_PHASE_ENV,
+                                       DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV,
                                        DENSE_WEIGHTED_ROTATION_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
                                        TraversalOutput,
                                        WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV,
                                        WEIGHTED_ROTATION_MULTISET_ENV,
-                                       automatic_cyclic_phase, automatic_dense, cold_history_available, cold_history_coordinate_bytes,
+                                       automatic_coordinate_arms, automatic_dense, cold_history_available, cold_history_coordinate_bytes,
                                        distributed_rotation_arm, explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
                                        weighted_rotation_max_degree)
@@ -344,8 +344,8 @@ class Cluster:
             "MGBFS_GENERIC_VRAM_RESERVE_BYTES", "MGBFS_SEGMENT_LAYER_STATS",
             "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH", "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
             "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
-            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV, DENSE_CYCLIC_PHASE_ENV,
-            "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL",
+            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV,
+            "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
             "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
             MIXED_INTERVAL_GENERATION_ENV,
             "MGBFS_SEGMENT_EXACT_EXCHANGE", "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY",
@@ -778,23 +778,24 @@ class Cluster:
                 )
                 if candidate is None and dense_status:
                     excluded["ranked_dense"] = dense_status
-                phase_status = {}
-                phase_arm = (automatic_cyclic_phase(
+                coordinate_status = {}
+                coordinate_arms = (automatic_coordinate_arms(
                     graph, preset, capabilities, policy_env, manual, load_inventory,
                     compact_allowed=compact_allowed, save_all_states=save_all_states,
-                    diagnostics=phase_status,
-                ) if job["tune"] == "auto" else None)
-                excluded.update(phase_status.get("plans_excluded", {}))
-                if phase_arm is None and phase_status:
-                    excluded[DENSE_CYCLIC_PHASE_ARM] = phase_status
+                    diagnostics=coordinate_status,
+                ) if job["tune"] == "auto" else ())
+                for key, status in coordinate_status.items():
+                    excluded.update(status.get("plans_excluded", {}))
+                    if status.get("status") == "EXCLUDED":
+                        excluded[key] = status
                 if geometry is not None and geometry[1]:
                     memory = candidate
                 enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
                 host_history = cold_budget is not None or tmpfs_budget is not None
-                local_portfolio = (world == 1 and (candidate is not None or phase_arm is not None)
+                local_portfolio = (world == 1 and (candidate is not None or bool(coordinate_arms))
                                    and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
                 portfolio = (world > 1 or local_portfolio) and job["tune"] == "auto" and (
-                    enough_time or candidate is not None or phase_arm is not None or distributed_rotation is not None
+                    enough_time or candidate is not None or coordinate_arms or distributed_rotation is not None
                     or bool(orbit_devices) or host_history
                 )
                 if portfolio:
@@ -806,7 +807,7 @@ class Cluster:
                                                       prefer_admitted_orbit)
 
                     cold_inventory = _cold_profile_inventory(load_inventory())
-                    portfolio = (cold_inventory is not None or candidate is not None or phase_arm is not None
+                    portfolio = (cold_inventory is not None or candidate is not None or coordinate_arms
                                  or distributed_rotation is not None or bool(orbit_devices) or host_history)
                 if portfolio:
                     from .memory_admission import (
@@ -827,7 +828,7 @@ class Cluster:
                         same_host=preflight.get("interval_generation_same_host", False),
                         rank_nodes=rank_nodes,
                         rotation_arm=distributed_rotation,
-                        cyclic_phase_arm=phase_arm,
+                        coordinate_arms=coordinate_arms,
                         excluded=excluded,
                     )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"

@@ -50,6 +50,10 @@ class ColdHistoryIdentity(unittest.TestCase):
         expected = _segmented_environment_identity(first)
         self.assertEqual(expected, _segmented_environment_identity(second))
         self.assertNotEqual(expected, _segmented_environment_identity(transport))
+        # Exact coordinate codecs must agree at the consumer handshake too.
+        for setting in ("MGBFS_DENSE_CYCLIC_PHASE", "MGBFS_DENSE_PRIME_PHASE_SPAN"):
+            selected = dict(first, **{setting: "1"})
+            self.assertNotEqual(expected, _segmented_environment_identity(selected))
         second["MGBFS_SEGMENT_EXACT_EXCHANGE"] = "0"
         self.assertNotEqual(expected, _segmented_environment_identity(second))
 

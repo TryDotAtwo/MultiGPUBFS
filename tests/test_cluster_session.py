@@ -184,14 +184,22 @@ def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
         assert generic_session._active is None
 
 
-def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prime_span", [False, True])
+def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch, prime_span):
     import hashlib
     from types import SimpleNamespace
 
     from multigpubfs import distributed_launch, generic_session, launch, native_distribution
     from multigpubfs.cluster import _cluster_scope
-    from multigpubfs.memory_admission import LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV
+    from multigpubfs.memory_admission import (
+        BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI, DENSE_PRIME_PHASE_ARM, DENSE_PRIME_PHASE_ENV,
+        LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+    )
 
+    selected = DENSE_PRIME_PHASE_ARM if prime_span else LOCAL_DIRECT_RANK_ARM
+    certificate = dict(prime=3, rank=2, component_indices=[0, 1], pivot_columns=[0, 1],
+                       basis=[[1, 0], [0, 1]], move_deltas=[[1, 0], [0, 1]],
+                       domain=9, full_reachable_orbit_certified=True)
     graph = GraphDefinition.permutation(
         [[1, 2, 0, 3, 4, 5], [0, 1, 2, 4, 5, 3]], [0, 0, 1, 0, 0, 1],
     )
@@ -202,6 +210,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
         "segmented_network_agreement_v1", "segmented_exact_exchange_v1", "permutation_bitmap_v1",
         "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1",
         "bitmap_dense_mixed_rank_v1", LOCAL_DIRECT_RANK_ABI,
+        *((BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI) if prime_span else ()),
     ), True)
     direct_queries = []
 
@@ -229,12 +238,22 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
 
     def profile(_graph, _native, environments, _preset, _fallback, _inventory, _cluster, _deadline, *,
                 candidates, dense_domains, **_):
-        assert LOCAL_DIRECT_RANK_ARM in candidates and "balanced_default" in candidates
-        assert dense_domains[LOCAL_DIRECT_RANK_ARM] == 9
-        assert_local_direct(environments[LOCAL_DIRECT_RANK_ARM])
-        return {"selected": LOCAL_DIRECT_RANK_ARM, "geometry": {"shards": 1, "batch": 8, "admission": None},
-                "evidence": {"status": "MEASURED", "scope": "FULL_BFS", "selected": LOCAL_DIRECT_RANK_ARM,
-                             "matched_layer_sizes": layers, "selected_dense_local_direct_action": "mixed"}}
+        assert selected in candidates and "balanced_default" in candidates
+        assert dense_domains[selected] == 9
+        assert_local_direct(environments[selected])
+        evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": selected,
+                    "matched_layer_sizes": layers}
+        if prime_span:
+            assert environments[selected][DENSE_PRIME_PHASE_ENV] == "1"
+            recipe = _["dense_recipes"][selected]
+            assert recipe["coordinate_certificate"] == certificate
+            assert recipe["generation"] == "direct"
+            evidence["selected_cyclic_phase_rank"] = dict(domain=9, generation="local-mixed", generators=2,
+                                                          certificate=certificate)
+        else:
+            evidence["selected_dense_local_direct_action"] = "mixed"
+        return {"selected": selected, "geometry": {"shards": 1, "batch": 8, "admission": None},
+                "evidence": evidence}
 
     def launch_rank(command, env, _log, devices, *, _selection):
         assert command[1] == "graph-rank" and devices == [3]
@@ -255,6 +274,12 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
                                            resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                                            bitmap_owner_page=0, bitmap_logical_owner=0, bitmap_domain=9,
                                            bitmap_owner_rows=9, remote_records_sent=0))
+        if prime_span:
+            assert env[DENSE_PRIME_PHASE_ENV] == "1"
+            receipt["segment_memory"].update(
+                bitmap_coordinate_codec="prime-phase-span-v1", bitmap_prime_phase_span=certificate,
+                product_route_generators=2, bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24,
+            )
         (output / "report.json").write_text(json.dumps(receipt), encoding="utf-8")
         return SimpleNamespace(poll=lambda: 0, returncode=0, pid=123)
 
@@ -280,11 +305,16 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     with _cluster_scope(placement, 5) as cluster, open_session(gpus=1) as session:
         report = cluster.traverse(session, graph, tmp_path / "bfs", "balanced", None)
 
-    assert direct_queries == [("graph-plan", ["1", "auto"]), ("graph-plan", ["1", "auto", "8"]),
-                              ("graph-info", ["1", "auto", "8"])]
+    assert direct_queries[-2:] == [("graph-plan", ["1", "auto", "8"]), ("graph-info", ["1", "auto", "8"])]
+    if not prime_span:
+        assert direct_queries == [("graph-plan", ["1", "auto"]), *direct_queries[-2:]]
     assert report["devices"] == [3] and report["layer_sizes"] == layers
     assert report["execution_selection"]["production_prefix_confirmed"] is True
-    assert report["execution_selection"]["production_dense_local_direct_action"] == "mixed"
+    if prime_span:
+        assert report["execution_selection"]["production_cyclic_phase_rank_confirmed"] is True
+        assert report["execution_selection"]["production_direct_rank_confirmed"] is True
+    else:
+        assert report["execution_selection"]["production_dense_local_direct_action"] == "mixed"
 
 
 @pytest.mark.parametrize("mode,expected_preset", [

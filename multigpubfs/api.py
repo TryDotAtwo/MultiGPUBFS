@@ -637,7 +637,8 @@ class BfsSession:
                     and not explicit_frontier_environment(os.environ)
                     and not any(key in os.environ for key in (
                         "MGBFS_DENSE_PRODUCT_RANK", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN",
-                        "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_CYCLIC_PHASE",
+                        "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED", "MGBFS_DENSE_CYCLIC_PHASE",
+                        "MGBFS_DENSE_PRIME_PHASE_SPAN",
                     ))
                     and (cluster is not None or os.environ.get("WORLD_SIZE", "1") == "1")):
                 from .path_search import _deadline
@@ -931,7 +932,7 @@ class BfsSession:
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
-                                                   DENSE_CYCLIC_PHASE_ARM, automatic_cyclic_phase,
+                                                   automatic_coordinate_arms,
                                                    DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
                                                    MIXED_INTERVAL_ENV, TraversalArm, bind_traversal_recipe, choose_traversal_fallback,
                                                    compact_hash_pilot_group,
@@ -958,15 +959,16 @@ class BfsSession:
                         orbit = None
                     domain, certified = geometry or (None, False)
                     automatic = self._tune == "auto"
-                    phase_status = {}
-                    phase_arm = (automatic_cyclic_phase(
+                    coordinate_status = {}
+                    coordinate_arms = (automatic_coordinate_arms(
                         graph, preset, capabilities, env, manual, load_inventory,
                         compact_allowed=len(devices) > 1, save_all_states=save_all_states,
-                        diagnostics=phase_status,
-                    ) if automatic else None)
-                    excluded.update(phase_status.get("plans_excluded", {}))
-                    if phase_arm is None and phase_status:
-                        excluded[DENSE_CYCLIC_PHASE_ARM] = phase_status
+                        diagnostics=coordinate_status,
+                    ) if automatic else ())
+                    for key, status in coordinate_status.items():
+                        excluded.update(status.get("plans_excluded", {}))
+                        if status.get("status") == "EXCLUDED":
+                            excluded[key] = status
 
                     def host_budget():
                         from .host_memory import inventory as host_inventory
@@ -1013,7 +1015,7 @@ class BfsSession:
                         save_all_states=save_all_states, world=len(devices),
                         dense=candidate, dense_geometry=geometry, dense_inventory=inventory, host_budget=host_budget,
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, same_host=True,
-                        cyclic_phase_arm=phase_arm, excluded=excluded,
+                        coordinate_arms=coordinate_arms, excluded=excluded,
                     )
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"

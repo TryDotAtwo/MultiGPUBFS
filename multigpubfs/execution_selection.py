@@ -1,6 +1,7 @@
 """Select exact traversal candidates with one bounded, comparable pilot."""
 
 from collections import Counter
+import json
 from math import isfinite
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -16,6 +17,7 @@ from .memory_admission import (
     CYCLIC_ADJACENT_PREFILTER_ARM,
     DENSE_COLOR_ARMS,
     DENSE_COLOR_CONTROLS,
+    DENSE_COORDINATE_CODECS,
     DENSE_COORDINATE_RECIPES,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
@@ -133,6 +135,7 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING", "SEGMENT_WARP_SAFE_NATIVE_ABI_MISSING",
     "BITMAP_OWNER_PAGE_NATIVE_ABI_MISSING", "BITMAP_PACK4_NATIVE_ABI_MISSING",
     "DENSE_BITMAP_NATIVE_ABI_MISSING", "BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING",
+    "BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING",
     "BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_OWNER_MULTISET_INTERVAL_NATIVE_ABI_MISSING",
     "BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING",
     "DENSE_COLOR_MIXED_INTERVAL_NATIVE_ABI_MISSING", "DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING",
@@ -1747,9 +1750,28 @@ def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phas
 
 def _coordinate_recipe_evidence(report, domain, recipe):
     """Verify the requested coordinates, generation and physical frontier independently."""
-    phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=recipe["coordinate_codec"])
+    codec = next((codec for codec in DENSE_COORDINATE_CODECS
+                  if codec.receipt_codec == recipe.get("coordinate_codec")), None)
+    if (codec is None or recipe.get("generation") not in (None, "direct", "materialized")
+            or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)):
+        return None
+    phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec)
     if phase is None:
         return None
+    certificate_field = codec.certificate_field
+    if certificate_field is not None and recipe.get("coordinate_certificate_field") != certificate_field:
+        return None
+    if certificate_field is not None:
+        expected = recipe.get("coordinate_certificate")
+        if not isinstance(expected, dict) or expected.get("domain") != domain:
+            return None
+        # Canonical JSON distinguishes booleans from integers as well as binding
+        # every original labeled delta. Missing old cache evidence is inconclusive.
+        expected_json = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+        if any(json.dumps(rank.get(certificate_field), sort_keys=True, separators=(",", ":")) != expected_json
+               for rank in report["segment_memory_by_rank"]):
+            return None
+        phase["certificate"] = expected
     direct = phase["generation"] != "materialized"
     generation = recipe.get("generation")
     if generation is not None and direct != (generation == "direct"):
