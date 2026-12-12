@@ -95,6 +95,73 @@ class CoordinatorTests(unittest.TestCase):
    r=json.loads((Path(d)/'run-communication-evidence/report.json').read_text())
    self.assertEqual(len(r['attempts']),3)
    self.assertEqual(r['status'],'FAILED')
+ def test_cached_bitmap_memory_refusal_survives_only_matching_policy_failures(self):
+  import json, tempfile
+  from pathlib import Path
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  from multigpubfs import GraphDefinition
+  from multigpubfs.nccl_preflight import _run_graph_prefix, prepare
+  from multigpubfs.process_control import NativeGraphAdmissionError
+
+  class Process:
+   def __init__(self,code):self.returncode=code
+   def poll(self):return self.returncode
+   def wait(self,timeout=None):return self.returncode
+
+  graph=GraphDefinition.permutation([[1,0]],[0,1])
+  code='BITMAP_DOMAIN_NO_VRAM'
+  rejection=NativeGraphAdmissionError('native graph memory phase',code)
+  env={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_EXPERIMENTAL_BITMAP':'1'}
+  for outcome in ('memory','transport','fallback'):
+   def run_graph(graph, output, **kwargs):
+    if outcome=='fallback' and output.parent.name=='host-staged-ib':
+     receipt=dict(status='COMPLETE',reason='FRONTIER_EXHAUSTED',layer_sizes=[1,1])
+     output.mkdir()
+     (output/'report.json').write_text(json.dumps(receipt))
+     return receipt
+    raise rejection
+
+   def start(args, **kwargs):
+    root=Path(args[-2])
+    if args[-1]=='--prefix':
+     try:_run_graph_prefix(root)
+     except NativeGraphAdmissionError:return Process(1)
+     return Process(0)
+    if outcome=='transport' and root.name=='host-staged-ib':return Process(1)
+    rank=int(args[-1])
+    (root/f'rank-{rank}.json').write_text(json.dumps(
+     dict(verified=True,rank=rank,device=rank,nccl_device_bytes=100<<20)))
+    return Process(0)
+
+   key=('test','segmented24','old-graph')
+   pool=SimpleNamespace(prepare_family=lambda env:None,communication_profiles={
+    key:({},dict(status='VERIFIED',reserve_bytes=2<<30,policy={}))})
+   with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as d,
+         patch('multigpubfs.generic_session._active',pool),
+         patch('multigpubfs.nccl_preflight._bound_cache',return_value=pool.communication_profiles),
+         patch('multigpubfs.nccl_preflight._identity',return_value='test'),
+         patch('multigpubfs.nccl_preflight._cached_prefix',side_effect=rejection),
+         patch('multigpubfs.nccl_preflight.subprocess.Popen',side_effect=start),
+         patch('multigpubfs.launch.run_graph',side_effect=run_graph)):
+    output=Path(d)/'run'
+    if outcome=='fallback':
+     _,receipt=prepare('fake',[0,1],env,output,graph)
+     self.assertEqual(receipt['status'],'VERIFIED')
+     self.assertEqual(receipt['selected'],'host-staged-ib')
+     self.assertEqual([row.get('native_code') for row in receipt['prior_attempts']],[code,code])
+    else:
+     message='NCCL_PREFLIGHT_BFS_PREFIX_MEMORY' if outcome=='memory' else 'NO_VERIFIED_TRANSPORT'
+     error=NativeGraphAdmissionError if outcome=='memory' else RuntimeError
+     with self.assertRaisesRegex(error,message) as failure:
+      prepare('fake',[0,1],env,output,graph)
+     self.assertEqual(getattr(failure.exception,'native_code',None),code if outcome=='memory' else None)
+     report=json.loads((Path(d)/'run-communication-evidence/report.json').read_text())
+     self.assertEqual(report['status'],'FAILED')
+     self.assertEqual([row.get('native_code') for row in report['attempts']],
+                      [code,code,code if outcome=='memory' else None,code])
+     self.assertEqual(set(pool.communication_profiles),{key})
+
  def test_successful_retry_requires_readback_and_records_failure(self):
   import tempfile,json
   from pathlib import Path

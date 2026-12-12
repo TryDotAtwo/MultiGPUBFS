@@ -21,6 +21,7 @@ MiB = 1 << 20
 _MAX_PREFIX_RECEIPTS = 32
 _COLD_RESERVE_FLOOR = 2 << 30
 _PREFIX_HEADROOM = 'GENERIC_DISTRIBUTED_HEADROOM'
+_PREFIX_BITMAP_MEMORY_REFUSALS = ('BITMAP_DOMAIN_NO_VRAM', 'DENSE_BITMAP_NO_VRAM')
 _PREFIX_CAPACITY = 20_000
 _PREFIX_LAYERS = 4
 POLICY_KEYS = ('NCCL_NET_GDR_LEVEL', 'NCCL_IB_DISABLE', 'NCCL_P2P_DISABLE',
@@ -153,17 +154,25 @@ def _run_graph_prefix(root):
                          max_seconds=20, shards=1, autotune=False, backend='generic',
                          memory_backend=backend, _profile_layers=_PREFIX_LAYERS)
     except NativeGraphAdmissionError as error:
-        if error.native_code == _PREFIX_HEADROOM:
+        if error.native_code == _PREFIX_HEADROOM or _prefix_bitmap_memory_refusal(error):
             _write(root / 'prefix-admission.json', {'native_code': error.native_code})
         raise
+
+
+def _prefix_bitmap_memory_refusal(error):
+    return (isinstance(error, NativeGraphAdmissionError)
+            and error.native_code in _PREFIX_BITMAP_MEMORY_REFUSALS)
 
 
 def _check_prefix_exit(attempt, code):
     if not code:
         return
     rejection = read_json(attempt / 'prefix-admission.json')
-    if isinstance(rejection, dict) and rejection.get('native_code') == _PREFIX_HEADROOM:
+    native_code = rejection.get('native_code') if isinstance(rejection, dict) else None
+    if native_code == _PREFIX_HEADROOM:
         raise NativeGraphAdmissionError('NCCL_PREFLIGHT_BFS_PREFIX_FAILED', _PREFIX_HEADROOM)
+    if native_code in _PREFIX_BITMAP_MEMORY_REFUSALS:
+        raise NativeGraphAdmissionError(f'NCCL_PREFLIGHT_BFS_PREFIX_FAILED: {native_code}', native_code)
     raise RuntimeError('NCCL_PREFLIGHT_BFS_PREFIX_FAILED')
 
 
@@ -354,11 +363,14 @@ def prepare(native, devices, env, output, graph=None):
             _active.communication_profiles = cache
             return dict(env, **patch), report
         except (RuntimeError, TimeoutError, ValueError, OSError, KeyError) as error:
-            reports.append({'mode':'cached-transport-prefix','status':'FAILED',
-                            'error':str(error),'seconds':time.monotonic()-started})
-            _write(root / 'cached-transport-failure.json', reports[-1])
+            failure = {'mode':'cached-transport-prefix','status':'FAILED',
+                       'error':str(error),'seconds':time.monotonic()-started}
+            if _prefix_bitmap_memory_refusal(error):
+                failure['native_code'] = error.native_code
+            reports.append(failure)
+            _write(root / 'cached-transport-failure.json', failure)
             if isinstance(error, NativeGraphAdmissionError) and error.native_code == _PREFIX_HEADROOM:
-                _stop_at_mandatory_reserve(root, env, old_report.get('reserve_bytes'), reports[-1], reports,
+                _stop_at_mandatory_reserve(root, env, old_report.get('reserve_bytes'), failure, reports,
                                            cached=memory_backend != 'legacy')
     for name, policy in alternatives(env):
         attempt = root / name
@@ -442,6 +454,8 @@ def prepare(native, devices, env, output, graph=None):
         except (RuntimeError, TimeoutError) as error:
             report = {'mode': name, 'status': 'FAILED', 'error': str(error),
                       'seconds': time.monotonic() - started}
+            if _prefix_bitmap_memory_refusal(error):
+                report['native_code'] = error.native_code
             reports.append(report)
             _write(attempt / 'failure.json', report)
             if isinstance(error, NativeGraphAdmissionError) and error.native_code == _PREFIX_HEADROOM:
@@ -490,6 +504,13 @@ def prepare(native, devices, env, output, graph=None):
         if failures:
             report['child_error'] = failures[0]
     _write(root / 'report.json', {'status': 'FAILED', 'attempts': reports})
+    # Keep trying policies since their allocations can differ. Preserve the
+    # graph-memory error only when every attempted prefix refused identically.
+    native_code = reports[0].get('native_code') if reports else None
+    if native_code in _PREFIX_BITMAP_MEMORY_REFUSALS and all(
+            report.get('native_code') == native_code for report in reports):
+        raise NativeGraphAdmissionError(
+            f'NCCL_PREFLIGHT_BFS_PREFIX_MEMORY: {native_code}; evidence={root}', native_code)
     detail = '; '.join(f"{r['mode']}: {r.get('child_error', r['error'])}" for r in reports)
     raise RuntimeError(f'NCCL_PREFLIGHT_NO_VERIFIED_TRANSPORT: evidence={root}; {detail}')
 
