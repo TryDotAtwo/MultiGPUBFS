@@ -830,6 +830,7 @@ class BfsSession:
                       or execution_selection.get("production_hash_owner_cuts_confirmed") is False
                       or execution_selection.get("production_adaptation_confirmed") is False
                       or execution_selection.get("production_direct_rank_confirmed") is False
+                      or execution_selection.get("production_cyclic_phase_rank_confirmed") is False
                       or execution_selection.get("production_dense_color_confirmed") is False
                       or execution_selection.get("production_transport_confirmed") is False
                       or execution_selection.get("production_loop_free_confirmed") is False

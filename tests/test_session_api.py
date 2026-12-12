@@ -518,6 +518,7 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
 
 @pytest.mark.parametrize("basis_times_out, archive_without_pilots, owner_cuts_drift", [
     (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+    (False, False, "cyclic-proof"),
 ])
 def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     tmp_path, monkeypatch, basis_times_out, archive_without_pilots, owner_cuts_drift,
@@ -566,7 +567,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
         report = {"status": "COMPLETE", "reason": "FRONTIER_EXHAUSTED", "layer_sizes": sizes,
                   "bfs_seconds": 0.1 if geometry == winner else 1.0,
                   "rank_plans": [plan, plan], "graph_digest": actual.digest()}
-        if owner_cuts_drift:
+        if owner_cuts_drift is True:
             cuts = [0, (1 << 31) if len(launched) <= 1 else (1 << 30), 1 << 32]
             report.update(
                 world=2, owner_cuts=cuts,
@@ -589,9 +590,31 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    if owner_cuts_drift == "cyclic-proof":
+        from multigpubfs import execution_selection
+
+        original_confirm = execution_selection.confirms_execution
+
+        def confirm(selection, report):
+            confirmed = original_confirm(selection, report)
+            selection["production_cyclic_phase_rank_confirmed"] = len(launched) != 2
+            selection.pop("production_direct_rank_confirmed", None)
+            return confirmed and selection["production_cyclic_phase_rank_confirmed"]
+
+        monkeypatch.setattr(execution_selection, "confirms_execution", confirm)
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
         result = session.bfs(graph, save_all_states=archive_without_pilots)
+        if owner_cuts_drift == "cyclic-proof":
+            pilot_count = len(pilots)
+            drift = session.bfs(graph).report["execution_selection"]
+            assert drift["reused"] and len(pilots) == pilot_count
+            assert drift["production_cyclic_phase_rank_confirmed"] is False
+            assert "production_direct_rank_confirmed" not in drift
+            renewed = session.bfs(graph).report["execution_selection"]
+            assert not renewed.get("reused") and len(pilots) > pilot_count
+            assert renewed["production_cyclic_phase_rank_confirmed"] is True
+            return
         if owner_cuts_drift:
             pilot_count = len(pilots)
             assert pilot_count > 0
