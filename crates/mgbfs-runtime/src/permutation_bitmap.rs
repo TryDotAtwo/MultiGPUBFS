@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 mod cyclic;
 use cyclic::CyclicPhase;
+mod prime;
+pub(crate) use prime::PrimePhaseSpan;
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod binary_matrix;
@@ -311,6 +313,7 @@ pub struct PositionOrbitDomain {
     elements: usize,
     components: Vec<(Vec<u32>, ComponentDomain)>,
     size: u64,
+    prime_phase_span: Option<PrimePhaseSpan>,
 }
 impl PositionOrbitDomain {
     #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
@@ -335,7 +338,7 @@ impl PositionOrbitDomain {
     }
 
     pub fn new(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
-        Self::compile(start, generators, false)
+        Self::compile(start, generators, false, false)
     }
     /// Exact closed product of certified phase and multiset components. An
     /// unproved component retains the full multiset codec independently.
@@ -343,9 +346,26 @@ impl PositionOrbitDomain {
         start: &[i64],
         generators: &[Vec<u32>],
     ) -> Result<Self, &'static str> {
-        Self::compile(start, generators, true)
+        Self::compile(start, generators, true, false)
+    }
+    /// Exact reachable phase span, rather than its Cartesian superdomain.
+    pub fn new_with_prime_phases(
+        start: &[i64],
+        generators: &[Vec<u32>],
+    ) -> Result<Self, &'static str> {
+        let mut domain = Self::compile(start, generators, true, true)?;
+        let span = PrimePhaseSpan::compile(&domain, generators)?;
+        domain.size = span.size();
+        domain.prime_phase_span = Some(span);
+        Ok(domain)
     }
     pub(crate) fn for_native(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
+        if std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1") {
+            if !crate::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready() {
+                return Err("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING");
+            }
+            return Self::new_with_prime_phases(start, generators);
+        }
         if std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
             if !crate::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready() {
                 return Err("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING");
@@ -355,7 +375,12 @@ impl PositionOrbitDomain {
             Self::new(start, generators)
         }
     }
-    fn compile(start: &[i64], generators: &[Vec<u32>], cyclic: bool) -> Result<Self, &'static str> {
+    fn compile(
+        start: &[i64],
+        generators: &[Vec<u32>],
+        cyclic: bool,
+        force_phase: bool,
+    ) -> Result<Self, &'static str> {
         let n = start.len();
         if n == 0 || n > 64 || generators.is_empty() {
             return Err("BITMAP_ORBIT_SHAPE");
@@ -380,7 +405,7 @@ impl PositionOrbitDomain {
             let domain = if let Some((order, phase)) = phase.filter(|(_, phase)| {
                 multiset
                     .as_ref()
-                    .map_or(true, |domain| phase.size() < domain.size())
+                    .map_or(true, |domain| phase.size() < domain.size() || force_phase)
             }) {
                 pos = order;
                 ComponentDomain::Cyclic(phase)
@@ -396,6 +421,7 @@ impl PositionOrbitDomain {
             elements: n,
             components,
             size,
+            prime_phase_span: None,
         })
     }
     pub fn full(start: &[i64]) -> Result<Self, &'static str> {
@@ -407,6 +433,7 @@ impl PositionOrbitDomain {
                 ComponentDomain::Multiset(domain.clone()),
             )],
             size: domain.size(),
+            prime_phase_span: None,
         })
     }
     pub fn size(&self) -> u64 {
@@ -417,9 +444,25 @@ impl PositionOrbitDomain {
             .iter()
             .any(|(_, domain)| matches!(domain, ComponentDomain::Cyclic(_)))
     }
+    pub(crate) fn prime_phase_span(&self) -> Option<&PrimePhaseSpan> {
+        self.prime_phase_span.as_ref()
+    }
     pub fn rank(&self, state: &[i64]) -> Result<u64, &'static str> {
         if state.len() != self.elements {
             return Err("BITMAP_STATE_LENGTH");
+        }
+        if let Some(span) = &self.prime_phase_span {
+            let mut phases = vec![0; span.component_indices.len()];
+            for (index, (positions, domain)) in self.components.iter().enumerate() {
+                let values: Vec<_> = positions.iter().map(|&i| state[i as usize]).collect();
+                let digit = domain.rank(&values)?;
+                if let Some(column) = span.component_indices.iter().position(|&i| i == index) {
+                    phases[column] = digit as u32;
+                } else if digit != 0 {
+                    return Err("BITMAP_STATE_OUTSIDE_PRIME_PHASE_SPAN");
+                }
+            }
+            return span.encode(&phases);
         }
         let mut rank = 0u64;
         for (positions, domain) in &self.components {
@@ -438,6 +481,21 @@ impl PositionOrbitDomain {
     pub fn unrank(&self, rank: u64) -> Result<Vec<i64>, &'static str> {
         if rank >= self.size {
             return Err("BITMAP_RANK_RANGE");
+        }
+        if let Some(span) = &self.prime_phase_span {
+            let phases = span.decode(rank)?;
+            let mut state = vec![0; self.elements];
+            for (index, (positions, domain)) in self.components.iter().enumerate() {
+                let digit = span
+                    .component_indices
+                    .iter()
+                    .position(|&i| i == index)
+                    .map_or(0, |column| u64::from(phases[column]));
+                for (&position, value) in positions.iter().zip(domain.unrank(digit)?) {
+                    state[position as usize] = value;
+                }
+            }
+            return Ok(state);
         }
         let mut remaining = rank;
         let mut state = vec![0i64; self.elements];
@@ -458,6 +516,9 @@ impl PositionOrbitDomain {
     /// Constant components consume no bits. The least significant bit belongs
     /// to the last nonconstant component.
     pub(crate) fn xor_generator_masks(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
+        if self.prime_phase_span.is_some() {
+            return None;
+        }
         if !self.components.iter().all(|(positions, domain)| {
             domain.size() == 1 || (positions.len() == 2 && domain.size() == 2)
         }) {
@@ -499,6 +560,9 @@ impl PositionOrbitDomain {
     /// table offset) triples. Table entries are replacement digits.
     #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(dead_code))]
     pub(crate) fn rank_transition_program(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
+        if let Some(span) = &self.prime_phase_span {
+            return span.transition_program(self, generators);
+        }
         const MAX_WORDS: usize = 8192;
         let headers = generators.len().checked_add(1)?;
         if headers > MAX_WORDS {
@@ -597,6 +661,25 @@ impl PositionOrbitDomain {
     /// length, distinct, positions offset, symbols offset, counts offset,
     /// radix low, radix high. Offsets address flat, immutable per-job buffers.
     pub fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
+        let (symbols, metadata, kind) = self.product_device_layout();
+        if let Some(span) = &self.prime_phase_span {
+            let mut header = vec![
+                span.prime,
+                span.component_indices.len() as u32,
+                span.basis.len() as u32,
+                self.components.len() as u32,
+                0,
+            ];
+            header.extend(span.pivot_columns.iter().map(|&column| column as u32));
+            header.extend(span.basis.iter().flatten().copied());
+            header.extend(span.component_indices.iter().map(|&index| index as u32));
+            header[4] = header.len() as u32;
+            header.extend(metadata);
+            return (symbols, header, prime::DEVICE_CODEC);
+        }
+        (symbols, metadata, kind)
+    }
+    fn product_device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
         if self.components.len() == 1 {
             if let ComponentDomain::Multiset(domain) = &self.components[0].1 {
                 return (

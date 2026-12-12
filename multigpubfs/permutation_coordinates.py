@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import combinations
-from math import comb
+from math import comb, isqrt
 
 
 def position_components(elements, generators):
@@ -219,7 +219,7 @@ class _CyclicComponent:
         return [self.seed[(index + rank) % len(self.seed)] for index in range(len(self.seed))]
 
 
-def _cyclic_component(block, start, generators, multiset_radix):
+def _cyclic_component(block, start, generators, multiset_radix, *, allow_equal=False):
     # Reuse the deterministic order certificate used by the analytical compiler.
     # Finding an order alone is insufficient: every original action must be a
     # uniform shift in it, including actions coupled to other components.
@@ -239,7 +239,8 @@ def _cyclic_component(block, start, generators, multiset_radix):
     seed = tuple(start[position] for position in order)
     period = next(phase for phase in range(1, width + 1)
                   if all(value == seed[(digit + phase) % width] for digit, value in enumerate(seed)))
-    return _CyclicComponent(order, seed, period, 0) if period < multiset_radix else None
+    use_phase = period < multiset_radix or allow_equal and 1 < period == multiset_radix
+    return _CyclicComponent(order, seed, period, 0) if use_phase else None
 
 
 @dataclass(frozen=True)
@@ -253,7 +254,7 @@ class PermutationCoordinates:
     inverse_moves: tuple
 
     @classmethod
-    def compile(cls, graph, *, cyclic_phases=False):
+    def compile(cls, graph, *, cyclic_phases=False, include_equal_cyclic=False):
         action = graph.action
         if action["kind"] != "permutation":
             raise ValueError("PERMUTATION_COORDINATES_REQUIRED")
@@ -265,7 +266,8 @@ class PermutationCoordinates:
         weight = 1
         reversed_components = []
         for block, desc, radix in zip(reversed(blocks), reversed(descriptors), reversed(domains)):
-            cyclic = _cyclic_component(block, start, generators, radix) if cyclic_phases else None
+            cyclic = (_cyclic_component(block, start, generators, radix, allow_equal=include_equal_cyclic)
+                      if cyclic_phases else None)
             if cyclic is None:
                 symbols, counts = zip(*desc)
                 component = _Component(block, symbols, counts, radix, weight)
@@ -385,6 +387,119 @@ class PermutationCoordinates:
             new = component.encode(values[i] for i in sources)
             target += (new - old) * component.weight
         return target
+
+@dataclass(frozen=True)
+class PrimePhaseCoordinates:
+    """The exact reachable span of certified translations over one prime field.
+
+    This is a coordinate certificate, not a shortest-distance formula. Every
+    original generator translates all nontrivial components by a constant
+    vector. Its positive powers include its inverse, so their row span is
+    exactly reachable, rather than only a closed superset of the orbit.
+    """
+
+    coordinates: PermutationCoordinates
+    prime: int
+    component_indices: tuple[int, ...]
+    pivot_columns: tuple[int, ...]
+    basis: tuple[tuple[int, ...], ...]
+    move_deltas: tuple[tuple[int, ...], ...]
+    domain: int
+
+    @classmethod
+    def compile(cls, graph, *, check=None):
+        # Match the currently executable physical component codec. A rejected
+        # certificate leaves the ordinary exact coordinates available.
+        if (graph.action["kind"] != "permutation" or not 2 <= graph.state_elements <= 64
+                or graph.state_elements * graph.generator_count > 262_144):
+            return None
+        if check is not None:
+            check()
+        coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True, include_equal_cyclic=True)
+        active = tuple(i for i, component in enumerate(coordinates.components) if component.radix > 1)
+        if not active or any(not isinstance(coordinates.components[i], _CyclicComponent) for i in active):
+            return None
+        prime = coordinates.components[active[0]].radix
+        if (prime <= 2 or any(prime % divisor == 0 for divisor in range(2, isqrt(prime) + 1))
+                or any(coordinates.components[i].radix != prime for i in active)):
+            return None
+
+        columns = {coordinates.components[i].positions: column for column, i in enumerate(active)}
+        vectors = []
+        for move in coordinates.moves:
+            if check is not None:
+                check()
+            vector = [0] * len(active)
+            for component, sources in move:
+                if component.radix > 1:
+                    # The cyclic compiler certifies a uniform physical shift
+                    # of the seed; reducing it by its least period is exact.
+                    vector[columns[component.positions]] = sources[0] % prime
+            vectors.append(tuple(vector))
+
+        rows = [list(vector) for vector in vectors if any(vector)]
+        pivots = []
+        for column in range(len(active)):
+            if check is not None:
+                check()
+            pivot = next((i for i in range(len(pivots), len(rows)) if rows[i][column]), None)
+            if pivot is None:
+                continue
+            at = len(pivots)
+            rows[at], rows[pivot] = rows[pivot], rows[at]
+            inverse = pow(rows[at][column], -1, prime)
+            rows[at] = [value * inverse % prime for value in rows[at]]
+            for i, row in enumerate(rows):
+                if i != at and row[column]:
+                    coefficient = row[column]
+                    rows[i] = [(value - coefficient * basis_value) % prime
+                               for value, basis_value in zip(row, rows[at])]
+            pivots.append(column)
+        basis = tuple(tuple(row) for row in rows[:len(pivots)])
+        deltas = tuple(tuple(vector[column] for column in pivots) for vector in vectors)
+        return cls(coordinates, prime, active, tuple(pivots), basis, deltas, prime ** len(basis))
+
+    def _digits(self, rank):
+        if type(rank) is not int or not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_PRIME_PHASE_SPAN")
+        digits = []
+        for _ in self.basis:
+            rank, digit = divmod(rank, self.prime)
+            digits.append(digit)
+        return digits
+
+    def encode(self, state):
+        ambient = self.coordinates.encode(state)
+        phases = tuple(ambient // self.coordinates.components[i].weight % self.prime
+                       for i in self.component_indices)
+        digits = tuple(phases[column] for column in self.pivot_columns)
+        if any(sum(digit * row[column] for digit, row in zip(digits, self.basis)) % self.prime != phase
+               for column, phase in enumerate(phases)):
+            raise ValueError("STATE_OUTSIDE_PRIME_PHASE_SPAN")
+        return sum(digit * self.prime ** i for i, digit in enumerate(digits))
+
+    def decode(self, rank):
+        digits = self._digits(rank)
+        ambient = sum(
+            (sum(digit * row[column] for digit, row in zip(digits, self.basis)) % self.prime)
+            * self.coordinates.components[index].weight
+            for column, index in enumerate(self.component_indices)
+        )
+        return self.coordinates.decode(ambient)
+
+    def _step(self, rank, generator_id, direction):
+        digits = self._digits(rank)
+        if type(generator_id) is not int or not 0 <= generator_id < len(self.move_deltas):
+            raise ValueError("UNKNOWN_GENERATOR")
+        return sum((digit + direction * delta) % self.prime * self.prime ** i
+                   for i, (digit, delta) in enumerate(zip(digits, self.move_deltas[generator_id])))
+
+    def step(self, rank, generator_id):
+        return self._step(rank, generator_id, 1)
+
+    def predecessor(self, rank, generator_id):
+        return self._step(rank, generator_id, -1)
+
 
 @dataclass(frozen=True)
 class _XorPairBlock:
