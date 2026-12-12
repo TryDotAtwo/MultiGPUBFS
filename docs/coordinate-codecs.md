@@ -1,0 +1,76 @@
+# Exact coordinate codecs
+
+A codec changes the representation of one graph vertex. It must not merge
+vertices, change distances, or discard the original generator labels. Codec,
+generation, owner map, storage and output are separate decisions in a traversal
+recipe. A smaller rank domain does not by itself prove a faster BFS.
+
+## Certificates and forecasts
+
+`permutation_coordinates.py` certifies product, cyclic-phase and prime-phase
+translation coordinates. `affine_coordinates.py` compiles certified actions
+`T_g(x) = L_g x + t_g` over a prime field. Its graph adapters establish that
+these actions agree with the original physical graph semantics.
+
+The affine compiler starts at the physical origin, closes the span of seed
+displacements under **every** generator's linear action, and only then
+publishes a coordinate system. A generator fixing the start can still change
+later layers and must participate in closure. Budget or deadline exhaustion
+must not publish an incomplete span.
+
+In the public certificate, `basis` contains RREF basis vectors as rows;
+`pivot_columns` gives the coefficient projection. Decoding reconstructs the
+ambient state from the origin and a linear combination of these rows. The
+reduced transition reads the original coefficient vector to compute
+`M_g z + c_g`; it is not an in-place sequence of coordinate updates.
+Reconstruction, projection and each reduced action are checked algebraically.
+
+`domain = p**r` is the capacity of this closed affine hull. It is not generally
+the number of reachable vertices. For example, rotating three binary
+coordinates can reach three vertices in a four-slot hull. A full-orbit claim
+needs its own certificate; spanning translations provide one. A sampled BFS
+prefix or a successful pilot is not such a certificate.
+
+Scalar ranks use checked arithmetic. Digit-wise addition modulo `p` does not
+carry between digits and is not integer addition modulo `p**r`. Coordinate
+tuples can remain exact beyond a scalar ID's range; that does not make an
+unsupported native scalar ABI executable.
+
+## Physical semantics
+
+External states must round-trip through the physical adapter and lie in the
+certified hull. Unused hull slots need not decode to valid physical states.
+Only actually reached states may be exported as graph vertices.
+
+Matrix adapters follow the graph's left multiplication and signed-integer
+wrapping contract before reduction. Prime-field reasoning for odd moduli
+requires proving that the physical multiplication cannot overflow. Composite
+moduli, incompatible local actions and exhausted compilation budgets retain an
+exact fallback. Binary parity is a separate supported case.
+
+Column factorization and constant-position masks can reduce ambient algebra
+and physical reconstruction work. They do not further reduce the dimension
+of an already minimal affine hull. Their native storage or packet savings
+require a compatible physical codec, not merely a smaller host model.
+
+## Execution and result binding
+
+`DenseCoordinateCodec` and `DenseTraversalRecipe` bind a coordinate proof to
+concrete generation and frontier implementations. Each recipe requires the
+actual native capability, per-rank live memory admission and output support.
+Recognizing coordinates does not exclude other independently eligible plans.
+Failure of a three-plane screen does not exclude a supported two-bit recipe.
+
+Bits per visited/frontier position and bits encoding a phase, symbol or rank
+are different axes. A two-bit frontier does not imply a binary graph.
+
+Receipts must identify the executed codec and generation on every rank.
+Materialized generation can confirm a coordinate codec but cannot confirm
+direct rank-to-rank generation. A structural capacity result, a pilot timeout
+and a matched speed comparison are distinct outcomes. Cached plans still
+require live admission and compatible graph, start, output, topology and ABI.
+
+Rank-only generation is for the contracts its recipe supports. Archives must
+decode to the original state format. Path/window modes retain all required
+original labels, including equivalent actions and loops. Unsupported output
+contracts use an exact compatible plan.
