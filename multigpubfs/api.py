@@ -15,7 +15,10 @@ import time
 
 from . import generic_session
 from .artifact_paths import artifact_path
-from .csr import CsrDataset, CsrTraversalResult, _CSR_BATCH, collect_csr_result
+from .csr import (
+    CsrDataset, CsrTraversalResult, _CSR_BATCH, _adaptive_packet_environment,
+    _adaptive_packet_receipt, collect_csr_result,
+)
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
     _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
@@ -494,7 +497,11 @@ class BfsSession:
 
     def traverse_csr(self, dataset: CsrDataset, *, root: int, output=None, max_seconds=None,
                      save_all_states=False) -> CsrTraversalResult:
-        """Traverse a directed CSR dataset prepared with one shard per GPU rank."""
+        """Traverse a directed CSR dataset prepared with one shard per GPU rank.
+
+        Auto tuning can request adaptive packet batching for local two-GPU runs
+        with the device-layer sender filter and the standard compact transport.
+        """
         from .cluster import current_cluster
 
         if not isinstance(dataset, CsrDataset):
@@ -520,6 +527,7 @@ class BfsSession:
             if _native_key_info(native, env).get(capability) is not True:
                 code = "CSR_LOCAL_NATIVE_ABI_UNAVAILABLE" if single_gpu else "CSR_NATIVE_ABI_UNAVAILABLE"
                 raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
+            packet_env = _adaptive_packet_environment(env, len(devices)) if self._tune == "auto" else None
 
             destination = self._output(output)
             self._release_path_memory()
@@ -535,13 +543,16 @@ class BfsSession:
                     for rank, (shard, rank_path) in enumerate(zip(dataset.shards, rank_paths, strict=True))
                 ]
                 launch = launch_csr_workers(
-                    executable=native, executable_env=env, commands=commands, devices=devices,
+                    executable=native, executable_env=env if packet_env is None else packet_env,
+                    commands=commands, devices=devices,
                     output=destination, max_seconds=seconds,
                 )
             result = collect_csr_result(
                 dataset, root, destination, rank_paths, archive_layers=save_all_states, devices=devices,
             )
             result.report.update(launch)
+            if packet_env is not None:
+                result.report["csr_packet_batching_selection"] = _adaptive_packet_receipt(result.rank_reports)
             result._write_report()
             return result
 
