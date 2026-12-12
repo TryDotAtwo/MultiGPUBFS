@@ -971,19 +971,26 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 
 
 @pytest.mark.parametrize("case", [
-    "matched", "pinned", "pin-failed", "probe-only", "different-work", "trimmed-tail", "timed-checkpoints",
+    "matched", "folded", "folded-different-work", "pinned", "pin-failed", "probe-only", "different-work",
+    "trimmed-tail", "timed-checkpoints",
     "timed-late-policy", "slower", "boundary-matched", "boundary-mismatched-route", "boundary-different-generated",
     "boundary-timed", "boundary-timed-different-generated", "boundary-timed-legacy", "boundary-saturated",
 ])
 def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
     from multigpubfs.memory_admission import (
-        BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL,
+        BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL, REDUCED_WIDE_FILTER_ARM, REDUCED_WIDE_FILTER_CONTROL,
+        WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL,
     )
 
     boundary = case.startswith("boundary-")
     boundary_timed = case.startswith("boundary-timed")
-    filtered, control = ((BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL) if boundary
-                         else (WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL))
+    folded = case.startswith("folded")
+    if boundary:
+        filtered, control = BOUNDARY_WIDE_FILTER_ARM, BOUNDARY_WIDE_FILTER_CONTROL
+    elif folded:
+        filtered, control = REDUCED_WIDE_FILTER_ARM, REDUCED_WIDE_FILTER_CONTROL
+    else:
+        filtered, control = WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_CONTROL
     plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=8)
 
     def launch(candidate, _target, depth, _end):
@@ -996,7 +1003,7 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                   "committed_policy_removed_rows": 800} if adaptive else None
         if policy is not None and case == "probe-only":
             policy.update(first_committed_policy_removal_depth=None, committed_policy_removed_rows=0)
-        pinned = case in ("pinned", "pin-failed")
+        pinned = case in ("pinned", "pin-failed", "folded")
         packet = dict(protocol="nccl_compact_credit_v1" if pinned else "nccl_compact_credit_v2",
                       wide_sender_filter_enabled=adaptive,
                       wide_sender_filter_policy="auto" if adaptive else "off", wide_sender_filter_auto=policy,
@@ -1022,6 +1029,9 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
         if trimmed or boundary_timed:
             report["reason"] = "DEADLINE"
         rank = dict(admitted_batch=512, exact_exchange=True, packet_transport=packet)
+        if folded:
+            rank.update(traversal_input_generators=17,
+                        traversal_active_generators=11 - int(case == "folded-different-work" and not adaptive))
         if boundary:
             packet.update(producer_rows=48_640, producer_slots=1, tx_exchange_slots=3, rx_exchange_slots=3,
                           wire_record_bytes_per_row=32, wire_state_bytes_per_row=768)
@@ -1068,14 +1078,20 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
         pilot_depth=16 if boundary_timed or case in ("timed-checkpoints", "timed-late-policy") else 14,
     )
     assert chosen == (filtered if case in (
-        "matched", "pinned", "timed-checkpoints", "boundary-matched", "boundary-timed",
+        "matched", "folded", "pinned", "timed-checkpoints", "boundary-matched", "boundary-timed",
     ) else control)
-    if case in ("matched", "pinned", "boundary-matched"):
+    if case in ("matched", "folded", "pinned", "boundary-matched"):
         comparison = evidence["wide_sender_filter_comparison"]
         assert comparison["policy_removed_by_rank"] == [800, 800]
         assert comparison["adaptive_seconds"] < comparison["control_seconds"]
         production = launch(filtered, None, 14, None)
         assert confirms_execution(evidence, production)
+        if folded:
+            assert evidence["production_generator_counts"] == [17, 11]
+            for rank in production["segment_memory_by_rank"]:
+                rank["traversal_active_generators"] -= 1
+            assert not confirms_execution(evidence, production)
+            production = launch(filtered, None, 14, None)
         if boundary:
             assert comparison["generated_by_rank"] == [24_000, 24_000]
             production["segment_memory_by_rank"][1]["candidate_route"] = "all-generators"
@@ -1093,6 +1109,8 @@ def test_wide_sender_filter_requires_committed_benefit_against_same_scope(case):
                 committed_policy_removed_rows=800, first_committed_policy_removal_depth=15,
             )
         assert not confirms_execution(evidence, late)
+    elif case == "folded-different-work":
+        assert evidence["wide_sender_filter_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
     elif case == "timed-checkpoints":
         comparison = evidence["wide_sender_filter_comparison"]
         assert comparison["expansion_checkpoints"] == [0, 15]

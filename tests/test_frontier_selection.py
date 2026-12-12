@@ -166,7 +166,9 @@ def test_generic_loop_filter_uses_a_matched_batch_exact_recipe():
 
 def test_wide_sender_filter_reuses_an_identical_compact_control():
     from multigpubfs.memory_admission import (
+        REDUCED_WIDE_FILTER_ARM, REDUCED_WIDE_FILTER_CONTROL,
         WIDE_SENDER_FILTER_ARM, WIDE_SENDER_FILTER_AUTO_ABI, WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ENV,
+        compact_hash_pilot_group,
     )
 
     wide = GraphDefinition.permutation([[1, 2, 0]], [-2, 0, 1])
@@ -191,6 +193,23 @@ def test_wide_sender_filter_reuses_an_identical_compact_control():
         assert off[1].pop(WIDE_SENDER_FILTER_ENV) == "0"
         assert on[1].pop(WIDE_SENDER_FILTER_ENV) == "auto"
         assert on[1] == off[1] == {"MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0"}
+    folded_graph = GraphDefinition.permutation([[1, 2, 0], [1, 2, 0], [0, 1, 2]], wide.start)
+    for preset in ("balanced", "maxmemory"):
+        compiled = plans(graph=folded_graph, preset=preset, features=dict(caps, segmented_generator_reduction_v1=True))
+        assert WIDE_SENDER_FILTER_ARM not in compiled
+        assert compact_hash_pilot_group(compiled)[-2:] == (REDUCED_WIDE_FILTER_CONTROL, REDUCED_WIDE_FILTER_ARM)
+        assert compiled["current"].memory.workers.reduce_generators is None
+        assert compiled["hash_generator_reduced"].memory.workers.reduce_generators == "1"
+        off, on = [compiled[key].memory.compile_launch({}) for key in
+                   (REDUCED_WIDE_FILTER_CONTROL, REDUCED_WIDE_FILTER_ARM)]
+        assert on[0] == off[0] == {"shards": 8, "transport": "compact"}
+        assert off[1].pop(WIDE_SENDER_FILTER_ENV) == "0"
+        assert on[1].pop(WIDE_SENDER_FILTER_ENV) == "auto"
+        assert on[1] == off[1] == {
+            "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "0", "MGBFS_SEGMENT_REDUCE_GENERATORS": "1",
+        }
+    assert REDUCED_WIDE_FILTER_ARM not in plans(graph=folded_graph)
+    assert WIDE_SENDER_FILTER_ARM in plans(graph=folded_graph)
     for options in (dict(graph=narrow), dict(world=1), dict(compact=False), dict(archive=True),
                     dict(features=dict(caps, **{WIDE_SENDER_FILTER_AUTO_ABI: False})),
                     dict(env={WIDE_SENDER_FILTER_ENV: "0"}), dict(memory=TraversalMemory(

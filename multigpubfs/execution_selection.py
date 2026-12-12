@@ -40,6 +40,8 @@ from .memory_admission import (
     LOCAL_XOR_PULL_ARM,
     LOOP_FREE_HASH_ARM,
     MAX_DENSE_PULL_WORKSPACE_BYTES,
+    REDUCED_WIDE_FILTER_ARM,
+    REDUCED_WIDE_FILTER_CONTROL,
     WIDE_SENDER_FILTER_CONTROLS,
     compact_carousel_control,
     dense_grouped_prefix_bytes,
@@ -92,8 +94,7 @@ _SEGMENTED_EXCHANGE_ARMS = {
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
     COMPACT_CAROUSEL_ARM: "compact",
-    "hash_generation_control": "compact",
-    **dict.fromkeys((*WIDE_SENDER_FILTER_CONTROLS, BOUNDARY_WIDE_FILTER_CONTROL), "compact"),
+    **dict.fromkeys((*WIDE_SENDER_FILTER_CONTROLS, *WIDE_SENDER_FILTER_CONTROLS.values()), "compact"),
     "hash_generator_reduced_compact": "compact",
     "hash_generator_reduced_exact": "exact",
     DENSE_DIRECT_OWNER_ARM: "compact",
@@ -102,6 +103,7 @@ _SEGMENTED_EXCHANGE_ARMS = {
 _REDUCED_GENERATOR_ARMS = frozenset({
     "hash_generator_reduced", "hash_generator_reduced_compact", "hash_generator_reduced_exact",
     HASH_DEDUP_REDUCED,
+    REDUCED_WIDE_FILTER_ARM, REDUCED_WIDE_FILTER_CONTROL,
     *COLD_HISTORY_REDUCED_ARMS.values(),
 })
 _MIN_WORK = 4096
@@ -404,6 +406,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         matched = (_matched_compact_hash_geometry(wide_filter, wide_control, wide_filter=True)
                    and wide_filter.get("admitted_batches") is not None
                    and wide_filter["admitted_batches"] == wide_control.get("admitted_batches")
+                   and wide_filter.get("generator_counts") == wide_control.get("generator_counts")
                    and filtered is not None and reference is not None
                    and any(filtered["policy_removed_by_rank"])
                    and filtered["raw_by_rank"] == reference["raw_by_rank"]
@@ -2906,7 +2909,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
                   HASH_DEDUP_REDUCED, "hash_generator_reduced_compact", "hash_generator_reduced_exact",
-                  BOUNDARY_WIDE_FILTER_CONTROL, _HASH_GENERATION_CONTROL,
+                  *WIDE_SENDER_FILTER_CONTROLS.values(),
                   *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
     if carousel_control is not None:

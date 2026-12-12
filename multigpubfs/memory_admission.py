@@ -97,6 +97,8 @@ HASH_DEDUP_EXCHANGES = {f"{HASH_DEDUP_ALTERNATE}_{exchange}": exchange for excha
 HASH_DEDUP_ARMS = frozenset((HASH_DEDUP_ALTERNATE, HASH_DEDUP_REDUCED, *HASH_DEDUP_EXCHANGES))
 WIDE_SENDER_FILTER_ARM = "hash_wide_sender_filter"
 WIDE_SENDER_FILTER_CONTROL = "hash_generation_control"
+REDUCED_WIDE_FILTER_ARM = "hash_reduced_wide_sender_filter"
+REDUCED_WIDE_FILTER_CONTROL = "hash_reduced_wide_sender_control"
 WIDE_SENDER_FILTER_ENV = "MGBFS_SEGMENT_WIDE_SENDER_FILTER"
 WIDE_SENDER_FILTER_AUTO_ABI = "segmented_wide_sender_filter_auto_v1"
 BOUNDARY_WIDE_FILTER_ARM = "hash_boundary_wide_filter"
@@ -105,6 +107,7 @@ BOUNDARY_WIDE_FILTER_ABI = "segmented_compact_boundary_wide_filter_v1"
 WIDE_SENDER_FILTER_CONTROLS = {
     WIDE_SENDER_FILTER_ARM: WIDE_SENDER_FILTER_CONTROL,
     BOUNDARY_WIDE_FILTER_ARM: BOUNDARY_WIDE_FILTER_CONTROL,
+    REDUCED_WIDE_FILTER_ARM: REDUCED_WIDE_FILTER_CONTROL,
 }
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
 DENSE_PULL_SPARSE_ENV = "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE"
@@ -120,16 +123,18 @@ def compact_carousel_control(candidates):
 
 
 def compact_hash_pilot_group(candidates):
-    """Matched compact mechanisms that can share one timed reference."""
+    """Matched compact mechanisms that can share one launch geometry."""
     control = compact_carousel_control(candidates)
+    folded_pair = ((REDUCED_WIDE_FILTER_CONTROL, REDUCED_WIDE_FILTER_ARM)
+                   if REDUCED_WIDE_FILTER_CONTROL in candidates and REDUCED_WIDE_FILTER_ARM in candidates else ())
     if control is None:
-        return ()
+        return folded_pair
     arms = (COMPACT_CAROUSEL_ARM,)
     if control == BOUNDARY_WIDE_FILTER_CONTROL:
         arms += (BOUNDARY_WIDE_FILTER_ARM,)
     if control == WIDE_SENDER_FILTER_CONTROL:
         arms += (WIDE_SENDER_FILTER_ARM, "hash_generation_adaptive")
-    return (control, *(arm for arm in arms if arm in candidates))
+    return (control, *(arm for arm in arms if arm in candidates), *folded_pair)
 
 
 def bitmap_owner_interval_kind(graph) -> Literal["ordinal", "multiset"] | None:
@@ -1494,7 +1499,8 @@ def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save
     }
 
 
-def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact_allowed, save_all_states):
+def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact_allowed, save_all_states,
+                             reduced):
     if (world < 2 or not compact_allowed or save_all_states or explicit_frontier_environment(env)
             or memory.backend != "segmented24" or memory.launch_options.get("resident_alphabet8")
             or memory.launch_options.get("transport") not in (None, "compact")
@@ -1502,12 +1508,19 @@ def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact
                 "segmented_packet_transport_v1", "segmented_wide_sender_filter_v1", WIDE_SENDER_FILTER_AUTO_ABI,
             )) or graph.action["kind"] != "permutation" or all(0 <= value <= 255 for value in graph.start)):
         return {}
-    compact = replace(memory, launch_options=dict(memory.launch_options, transport="compact"))
     boundary = (memory.strategy == "batch"
                 and capabilities.get(BOUNDARY_WIDE_FILTER_ABI) is True
                 and _certified_adjacent_boundaries(graph, Counter(graph.start)))
-    control, candidate = ((BOUNDARY_WIDE_FILTER_CONTROL, BOUNDARY_WIDE_FILTER_ARM) if boundary
-                          else (WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM))
+    if boundary:
+        control, candidate = BOUNDARY_WIDE_FILTER_CONTROL, BOUNDARY_WIDE_FILTER_ARM
+    elif reduced is not None:
+        # Native builds the compact route over the reduced graph. Use that
+        # same graph on both arms so the timer isolates sender filtering.
+        memory = reduced
+        control, candidate = REDUCED_WIDE_FILTER_CONTROL, REDUCED_WIDE_FILTER_ARM
+    else:
+        control, candidate = WIDE_SENDER_FILTER_CONTROL, WIDE_SENDER_FILTER_ARM
+    compact = replace(memory, launch_options=dict(memory.launch_options, transport="compact"))
     return {
         key: replace(compact, workers=replace(
             compact.workers, generation_transfer="0", wide_sender_filter=policy,
@@ -1790,12 +1803,16 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             # admission sizes each retention policy against the live ranks.
             workers = replace(baseline.workers, hash_full_history="1")
             arms["hash_full_history"] = TraversalArm(replace(baseline, workers=workers), preset)
+        hash_reference, hash_preset = ((baseline, preset) if baseline.backend == "segmented24"
+                                       else (balanced, "balanced"))
+        reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,
+                                          save_all_states=save_all_states)
         generation = adaptive_hash_generation(
             baseline, capabilities, env, compact_allowed=compact_allowed, save_all_states=save_all_states,
         )
         generation.update(_wide_sender_filter_arms(
             graph, baseline, capabilities, env, world=world, compact_allowed=compact_allowed,
-            save_all_states=save_all_states,
+            save_all_states=save_all_states, reduced=reduced,
         ))
         exchange = _alternate_segmented_exchange(
             baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
@@ -1828,10 +1845,6 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 _, arm = alternate_exchange
                 transport = arm.memory.launch_options["transport"]
                 arms[f"{HASH_DEDUP_ALTERNATE}_{transport}"] = arm
-        hash_reference, hash_preset = ((baseline, preset) if baseline.backend == "segmented24"
-                                       else (balanced, "balanced"))
-        reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,
-                                          save_all_states=save_all_states)
         if reduced is not None:
             arms["hash_generator_reduced"] = TraversalArm(reduced, hash_preset)
             if alternate is not None and not explicit_frontier_environment(env):
