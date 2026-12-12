@@ -3994,14 +3994,14 @@ def test_cyclic_phase_two_bit_capacity_recipe_binds_all_axes_and_preserves_unver
                         bitmap_storage_bytes=8 * ((rows + 31) // 32), frontier_workspace_bytes=4096,
                         remote_payload_transfers=0)
             rank["frontier_tile_index"]["capacity_tiles"] = 0
-        report["segment_memory_by_rank"] = ranks
+        report.update(world=2, segment_memory_by_rank=ranks)
         return report
 
     winner, evidence = choose_execution(
         _binary_graph(), ("base", color), "balanced", monotonic() + 3, launch,
         dense_domains={color: domain}, dense_recipes={color: recipe}, excluded=excluded,
     )
-    assert winner == color and evidence["status"] == "MEASURED"
+    assert winner == color and evidence["status"] == "MEASURED", evidence
     comparison = f"{DENSE_CYCLIC_PHASE_ARM}_color_comparison"
     assert evidence[comparison]["status"] == "CONTROL_CAPACITY_REFUSED"
     production = launch(color, None, evidence["matched_depth"], None)
