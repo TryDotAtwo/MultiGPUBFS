@@ -7,6 +7,72 @@ import multigpubfs.api as api
 from multigpubfs import GraphDefinition, open_session
 
 
+@pytest.mark.parametrize(
+    ("tune", "world", "overrides", "worker_statuses", "requested"),
+    [
+        ("auto", 2, {}, ("ACTIVE", "DORMANT"), "auto"),
+        ("auto", 2, {}, ("INELIGIBLE", "WORKER_POLICY_UNAVAILABLE"), "auto"),
+        ("auto", 2, {"CSR_SENDER_FILTER": "0"}, (), None),
+        ("auto", 2, {"CSR_PACKET_BATCH": "0"}, (), "0"),
+        ("auto", 2, {"PACKET_ROUTE_LOOKAHEAD": "1"}, (), None),
+        ("auto", 2, {"CSR_GATHER": "degree"}, (), None),
+        ("auto", 2, {"PACKET_RX_SLOTS": "1"}, (), None),
+        ("auto", 3, {}, (), None),
+        ("off", 2, {}, (), None),
+    ],
+)
+def test_csr_adaptive_packet_public_dispatch(tmp_path, monkeypatch, tune, world, overrides,
+                                             worker_statuses, requested):
+    from multigpubfs.csr import CsrDataset, CsrTraversalResult
+
+    base_env = {"MGBFS_SEGMENT_CSR_SENDER_FILTER": "device"}
+    base_env.update({f"MGBFS_SEGMENT_{name}": value for name, value in overrides.items()})
+    original_env = base_env.copy()
+    packet_env = "MGBFS_SEGMENT_CSR_PACKET_BATCH"
+    devices = tuple(range(world))
+    dataset = CsrDataset.from_csr([0, 1, 2, 2], [1, 2], tmp_path / "csr", shards=world)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("mgbfs", base_env))
+    monkeypatch.setattr(api, "_native_key_info", lambda *args: {"segmented_explicit_csr_v1": True})
+
+    def launch(*, executable_env, commands, **kwargs):
+        assert executable_env.get(packet_env) == requested
+        assert set(executable_env) - set(original_env) <= {packet_env}
+        assert json.loads(Path(commands[0][1]).read_text())["archive_layers"] is True
+        return {}
+
+    def collect(dataset, root, output, rank_paths, archive_layers, *, devices):
+        ranks = []
+        for status in worker_statuses:
+            eligible = status in ("ACTIVE", "DORMANT")
+            transport = {
+                "tx_exchange_slots": 3,
+                "rx_exchange_slots": 3,
+                "csr_adjacency": {"placement": "device" if eligible else "host_file"},
+                "csr_sender_filter": {"strategy": "device_layer"},
+            }
+            if status != "WORKER_POLICY_UNAVAILABLE":
+                transport["csr_packet_batch"] = {
+                    "mode": "auto", "auto_eligible": eligible,
+                    "committed_batched_layers": 2 if status == "ACTIVE" else 0,
+                }
+            ranks.append({"segment_memory": {"packet_transport": transport}})
+        return CsrTraversalResult(output, {"rank_reports": ranks or [{} for _ in devices]})
+
+    monkeypatch.setattr(api, "launch_csr_workers", launch)
+    monkeypatch.setattr(api, "collect_csr_result", collect)
+    with open_session(devices=devices, tune=tune) as session:
+        result = session.traverse_csr(dataset, root=0, output=tmp_path / "out", save_all_states=True)
+
+    saved_report = json.loads((result.output / "report.json").read_text())
+    selection = saved_report.get("csr_packet_batching_selection")
+    assert base_env == original_env
+    if worker_statuses:
+        assert selection["requested_mode"] == "auto"
+        assert tuple(rank["status"] for rank in selection["ranks"]) == worker_statuses
+    else:
+        assert selection is None
+
+
 @pytest.mark.parametrize("all_ranks_cold", [True, False])
 def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypatch, all_ranks_cold):
     from contextlib import nullcontext

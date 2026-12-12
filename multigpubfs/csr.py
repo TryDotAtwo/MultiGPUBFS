@@ -27,10 +27,56 @@ _ARCHIVE_FILE = "frontiers.u64le"
 _ARCHIVE_FORMAT = "csr-frontier-u64le-v1"
 _CHUNK_BYTES = 1 << 20
 _CSR_BATCH = 4096
+_PACKET_BATCH_ENV = "MGBFS_SEGMENT_CSR_PACKET_BATCH"
 
 
 def _uint(value, maximum=_U64_MAX):
     return type(value) is int and 0 <= value <= maximum
+
+
+def _adaptive_packet_environment(env, world):
+    # Keep the measured device-filter recipe independent of other transport arms.
+    if (
+        world != 2 or _PACKET_BATCH_ENV in env
+        or env.get("MGBFS_SEGMENT_CSR_SENDER_FILTER") != "device"
+        or env.get("MGBFS_SEGMENT_CSR_ADJACENCY", "auto") not in ("auto", "device")
+        or env.get("MGBFS_SEGMENT_CSR_GATHER", "scalar") != "scalar"
+        or env.get("MGBFS_SEGMENT_CSR_PARTITION", "stock") != "stock"
+        or env.get("MGBFS_SEGMENT_PACKET_ROUTE_LOOKAHEAD", "0") != "0"
+        or env.get("MGBFS_SEGMENT_PACKET_RING_SLOTS", "3") != "3"
+        or env.get("MGBFS_SEGMENT_PACKET_RX_SLOTS", "3") != "3"
+    ):
+        return None
+    return {**env, _PACKET_BATCH_ENV: "auto"}
+
+
+def _adaptive_packet_receipt(rank_reports):
+    ranks = []
+    for rank, report in enumerate(rank_reports):
+        packet = report.get("segment_memory", {}).get("packet_transport") or {}
+        batching = packet.get("csr_packet_batch") or {}
+        adjacency = packet.get("csr_adjacency") or {}
+        sender_filter = packet.get("csr_sender_filter") or {}
+        layers = batching.get("committed_batched_layers")
+        eligible = batching.get("auto_eligible")
+        if batching.get("mode") != "auto" or type(eligible) is not bool or not _uint(layers):
+            status = "WORKER_POLICY_UNAVAILABLE"
+        elif not eligible:
+            status = "INELIGIBLE"
+        else:
+            status = "ACTIVE" if layers else "DORMANT"
+        ranks.append({
+            "rank": rank,
+            "status": status,
+            "mode": batching.get("mode"),
+            "committed_batched_layers": layers,
+            "adjacency": adjacency.get("placement"),
+            "adjacency_reason": adjacency.get("reason"),
+            "sender_filter": sender_filter.get("strategy"),
+            "tx_slots": packet.get("tx_exchange_slots"),
+            "rx_slots": packet.get("rx_exchange_slots"),
+        })
+    return {"requested_mode": "auto", "ranks": ranks}
 
 
 def _hex(value, length):
