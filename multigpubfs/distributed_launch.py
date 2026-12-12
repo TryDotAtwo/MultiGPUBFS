@@ -560,6 +560,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     evidence['capacity_recovery_replay_status'] = 'PILOT_OWNER_PIN_UNVERIFIED'
                 elif weights is not None:
                     geometry['owner_weights'] = weights
+                elif not save_all_states and _live_hash_owner_plan(selected_plan):
+                    # Preserve the selected kernel/packet recipe after fresh
+                    # capacity admission; its measured owner map stays evidence.
+                    geometry['live_hash_owner_map'] = True
             return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
@@ -570,6 +574,54 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         return run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
                                     prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
                                     rank_context=signature)
+
+
+def _live_hash_owner_plan(plan):
+    """Only normal, unpinned HASH traversal has a capacity-derived owner map."""
+    ranks = plan.get('rank_plans') or ()
+    cuts = plan.get('owner_cuts')
+    return (2 <= len(ranks) <= 128 and plan.get('segmented_owner_weights') is None
+            and 'weighted_dense_owner_ends' not in plan
+            and not plan.get('save_all_states') and not plan.get('path_bidirectional')
+            and plan.get('path_targets') is None and plan.get('path_window') is None
+            and all(isinstance(row, dict) and row.get('history_algorithm') == 'HASH'
+                    and row.get('world') == len(ranks) for row in ranks)
+            and isinstance(cuts, list) and len(cuts) == len(ranks) + 1
+            and all(type(cut) is int for cut in cuts)
+            and cuts[0] == 0 and cuts[-1] == 1 << 32
+            and all(left < right for left, right in zip(cuts, cuts[1:])))
+
+
+def _live_hash_recipe_matches(geometry, plan):
+    from .segmented_profile import batch_profile_geometry
+
+    measured = geometry.get('admission')
+    if (geometry.get('live_hash_owner_map') is not True
+            or geometry.get('owner_weights') is not None or geometry.get('cache_owner_pin')
+            or not _live_hash_owner_plan(plan)
+            or not isinstance(measured, list) or len(measured) != 2):
+        return False
+    cuts, ranks = measured
+    # Validate the original map as well; only the cut values may differ.
+    return (_live_hash_owner_plan({'owner_cuts': cuts, 'rank_plans': ranks})
+            and batch_profile_geometry(plan)[1] == ranks)
+
+
+def record_external_readmission(evidence, geometry, plan):
+    """Keep a usable recipe without extending old timing/PIN proof to new cuts."""
+    if (not _live_hash_recipe_matches(geometry, plan)
+            or plan['owner_cuts'] == geometry['admission'][0]):
+        return
+    evidence['live_admission'] = {
+        'status': 'REPARTITIONED_UNPINNED_HASH',
+        'pilot_owner_cuts': geometry['admission'][0],
+        'owner_cuts': plan['owner_cuts'],
+        'recipe_preserved': True,
+        'performance_status': 'UNVERIFIED_OWNER_CUTS',
+    }
+    evidence['speed_status'] = 'UNVERIFIED'
+    if 'public_balanced_slowdown_status' in evidence:
+        evidence['public_balanced_slowdown_status'] = 'UNVERIFIED'
 
 
 def readmit_external_execution(graph, native, env, inventory, cluster, geometry):
@@ -589,7 +641,8 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         plan = _pin_segmented_owner_weights(plan, geometry['owner_weights'])
     if (plan is None or not _execution_geometry_matches(
             plan, (geometry['shards'], geometry['batch']), len(inventory))
-            or (geometry['admission'] is not None and batch_profile_geometry(plan) != geometry['admission'])):
+            or (geometry['admission'] is not None and batch_profile_geometry(plan) != geometry['admission']
+                and not _live_hash_recipe_matches(geometry, plan))):
         return None
     if segment_rows is not None:
         plan = dict(plan, segment_rows=segment_rows)
