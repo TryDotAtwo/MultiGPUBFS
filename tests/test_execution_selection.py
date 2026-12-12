@@ -295,6 +295,13 @@ def _physical_fields(report, peaks, graph_digest="same-fixture-graph"):
                 physical_work_identity=physical_work_identity(graph_digest, report))
 
 
+def _bind_physical_work(report):
+    from multigpubfs.gpu_memory import physical_work_identity
+
+    report["physical_work_identity"] = physical_work_identity("same-fixture-graph", report)
+    return report
+
+
 def _prefix_report(depth, seconds, peak=None):
     report = {
         "status": "INCOMPLETE",
@@ -1536,11 +1543,10 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
                 report["layer_committed_seconds"] = [
                     (seconds - heavy) * layer / (depth - 2) for layer in range(depth - 1)
                 ] + [seconds - heavy / 2, seconds]
-            return dict(
-                report, **_prefix_report(depth, seconds, [peak << 20] * 2),
-                physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
-                physical_baseline_bytes_by_rank=[100 << 20] * 2,
-            )
+            report.update(_prefix_report(depth, seconds, [peak << 20] * 2))
+            report.update(physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                          physical_baseline_bytes_by_rank=[100 << 20] * 2)
+            return report
 
         return choose_execution(graph, order, "maxmemory", monotonic() + 4, capacity_probe, pilot_depth=16)
 
@@ -1912,7 +1918,7 @@ def test_execution_selection_rejects_wrong_layers_beyond_cpu_prefix():
 
 @pytest.mark.parametrize("missing", [None, "physical_peak_bytes_by_rank", "physical_peak_scope",
                                     "physical_devices_by_rank", "physical_baseline_bytes_by_rank",
-                                    "physical_work_identity", "work-contract", "work-boundary"])
+                                    "physical_work_identity", "work-contract", "work-boundary", "unfinished-work"])
 def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halved(missing):
     settings = {
         "generic": (1.0, [1200, 1100]),
@@ -1927,6 +1933,8 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
             report["physical_work_identity"]["result_contract"] = "STATE_ARCHIVE" if candidate == "half_peak" else "LAYER_COUNTS"
         elif missing == "work-boundary":
             report["physical_work_identity"]["layer_sizes"] = report["layer_sizes"][:-1]
+        elif missing == "unfinished-work":
+            report["reason"] = report["physical_work_identity"]["reason"] = "TIME_LIMIT"
         elif missing is not None:
             report.pop(missing)
         return report
@@ -3122,7 +3130,7 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
                       physical_baseline_bytes_by_rank=[100 << 20, 100 << 20])
         if full:
             report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
-        return report
+        return _bind_physical_work(report)
 
     selected, evidence = choose_execution(
         _binary_graph(19 if full else None), candidates, "maxmemory", budget, launch, pilot_depth=39,
@@ -3189,7 +3197,7 @@ def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypat
                 "traversal_input_generators": 12, "traversal_active_generators": 4,
                 "exact_cold_history": cold_history,
             }] * 2)
-        return report
+        return _bind_physical_work(report)
 
     selected, evidence = choose_execution(
         _binary_graph(None), candidates, "maxmemory", budget, launch, pilot_depth=39,
@@ -3242,7 +3250,7 @@ def test_short_maxmemory_portfolio_compares_an_admitted_cold_tier(monkeypatch, p
                 "exact_cold_history": dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
                                            ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20),
             }] * 2
-        return report
+        return _bind_physical_work(report)
 
     selected, evidence = choose_execution(_binary_graph(19), candidates, "maxmemory", 25.0, launch)
 
@@ -3527,8 +3535,8 @@ def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     def launch(candidate, target, depth, phase_end):
         launched.append(candidate)
         seconds, peak = plans[candidate]
-        return dict(_prefix_report(19, seconds, [peak << 20]),
-                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        return _bind_physical_work(dict(_prefix_report(19, seconds, [peak << 20]),
+                                        status="COMPLETE", reason="FRONTIER_EXHAUSTED"))
 
     selected, evidence = choose_execution(
         _binary_graph(), plans, "maxmemory", monotonic() + 110, launch,
@@ -3551,8 +3559,8 @@ def test_maxmemory_reuses_finished_reference_while_retrying_a_timeout():
         if candidate == "retry" and launched.count(candidate) == 1:
             raise ProfileBudgetExpired()
         peak = {"base": 1000, "packed": 500, "retry": 400, "other": 800}[candidate]
-        return dict(_prefix_report(19, 1.0 if candidate == "base" else 2.0, [peak << 20]),
-                    status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        return _bind_physical_work(dict(_prefix_report(19, 1.0 if candidate == "base" else 2.0, [peak << 20]),
+                                        status="COMPLETE", reason="FRONTIER_EXHAUSTED"))
 
     selected, evidence = choose_execution(
         _binary_graph(), plans, "maxmemory", monotonic() + 110, launch,
