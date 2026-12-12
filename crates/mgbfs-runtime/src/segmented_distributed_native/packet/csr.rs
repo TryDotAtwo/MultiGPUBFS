@@ -1,9 +1,9 @@
 //! Sources for compact ranked routing from rank-local explicit adjacency.
 
 use super::{
-    check_packet_stop, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts, DenseAdjacentRankArgs,
-    DenseWeightedAdjacentRouteFn, Packet, PacketCodec, PacketLayerStats, PacketResult,
-    PacketRuntime, PacketSourceScratch, PinnedStatus, Range, RawBuffer, RouteSpan,
+    check_packet_stop, cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, read_route_counts,
+    DenseAdjacentRankArgs, DenseWeightedAdjacentRouteFn, Packet, PacketCodec, PacketLayerStats,
+    PacketResult, PacketRuntime, PacketSourceScratch, PinnedStatus, Range, RawBuffer, RouteSpan,
     SegmentedDistributedBfs, ShardRun, StagedSend, PACKET_ROUTE_STATUS_BYTES,
     PACKET_ROUTE_STATUS_WORDS,
 };
@@ -1484,8 +1484,42 @@ impl SegmentedDistributedBfs {
         check_packet_stop(stop)?;
         transport.flush_csr_packet(rank, &mut stats)?;
         let mut stats = self.finish_packet_layer(transport, future, stats, None, stop)?;
+        if stats.rank_prefilter.csr_local_edges != 0 {
+            // Both the direct route stream and packet owner lanes have drained.
+            // A local-only layer never enters the packet owner's count readback.
+            self.refresh_csr_claim_count(future)?;
+        }
         stats.rank_prefilter.csr_packet.actual_packets = transport.sent_packets - packets_before;
         Ok(stats)
+    }
+
+    fn refresh_csr_claim_count(&mut self, future: u32) -> Result<()> {
+        let bank = future as usize;
+        let segment = self.segments[0]
+            .first_mut()
+            .ok_or("CSR_PACKET_DENSE_COUNTER")?;
+        let mut accepted = 0u64;
+        crate::generic_native::checked!(cudaMemcpy, unsafe {
+            cudaMemcpy(
+                (&mut accepted as *mut u64).cast(),
+                segment.counts.at(bank * size_of::<u64>()),
+                size_of::<u64>(),
+                2,
+            )
+        })?;
+        let previous = segment.banks[bank];
+        if accepted < previous || accepted > segment.desc.capacity {
+            return Err("CSR_PACKET_LOCAL_CLAIM_COUNT".into());
+        }
+        self.bank_totals[bank] = self.bank_totals[bank]
+            .checked_add(accepted - previous)
+            .ok_or("SEGMENTED_BANK_TOTAL_OVERFLOW")?;
+        segment.banks[bank] = accepted;
+        let live = self.bank_totals.iter().try_fold(0u64, |sum, &rows| {
+            sum.checked_add(rows).ok_or("SEGMENTED_LIVE_COUNT_OVERFLOW")
+        })?;
+        self.peak_live_rows = self.peak_live_rows.max(live);
+        Ok(())
     }
 
     fn stage_csr_packet_spans(
