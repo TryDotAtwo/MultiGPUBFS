@@ -236,6 +236,7 @@ pub(super) struct GenerationStaging {
     local_route_sample: u16,
     max_pairs_per_layer: usize,
     committed: CommittedGeneration,
+    owner_cutover_depth: Option<u64>,
 }
 
 impl GenerationStaging {
@@ -288,6 +289,7 @@ impl GenerationStaging {
             local_route_sample: 0,
             max_pairs_per_layer: 0,
             committed: CommittedGeneration::default(),
+            owner_cutover_depth: None,
         })
     }
 
@@ -342,6 +344,9 @@ impl GenerationStaging {
         out["generation_staging_bytes"] = self.bytes().into();
         out["generation_transfer_depth_limit"] = GENERATION_RECEIPT_SOURCE_LAYERS.into();
         out["generation_committed_transfers"] = serde_json::json!(&self.committed.transfers);
+        if let Some(depth) = self.owner_cutover_depth {
+            out["generation_last_owner_cutover_depth"] = depth.into();
+        }
         if let Some(depth) = self.committed.first_received_depth {
             out["generation_first_delegated_depth"] = depth.into();
         }
@@ -406,8 +411,11 @@ impl GenerationStaging {
         rank: u32,
         depth: u64,
         boundary: &[u64],
+        stride: usize,
     ) {
-        for (rank, words) in boundary.chunks_exact(2).enumerate() {
+        debug_assert!(matches!(stride, 2 | 4));
+        debug_assert_eq!(boundary.len(), self.peers.len() * stride);
+        for (rank, words) in boundary.chunks_exact(stride).enumerate() {
             let sample = (words[1] >> GENERATION_BOUNDARY_LOCALITY_SHIFT) as u16;
             if sample != 0 {
                 self.route_samples[rank] = Some((depth, sample));
@@ -439,7 +447,7 @@ impl GenerationStaging {
             {
                 self.committed.transfers.push((depth, transfer));
             }
-            let micros = (boundary[source * 2 + 1] >> GENERATION_BOUNDARY_LINK_SHIFT) as u16;
+            let micros = (boundary[source * stride + 1] >> GENERATION_BOUNDARY_LINK_SHIFT) as u16;
             if micros != 0 {
                 let ns = if micros == GENERATION_SAMPLE_MAX {
                     u64::MAX
@@ -452,6 +460,20 @@ impl GenerationStaging {
                 );
             }
         }
+    }
+
+    pub(super) fn owner_cutover_ready(&self) -> bool {
+        matches!(self.format, GenerationParentFormat::DenseLocalRanks)
+            && self.pending_transfers.is_empty()
+    }
+
+    pub(super) fn owner_map_changed(&mut self, depth: u64) {
+        // Parent payload has retired at Commit. Physical link timing remains
+        // valid, but the fraction of children returning to an owner does not.
+        debug_assert!(self.owner_cutover_ready());
+        self.route_samples.fill(None);
+        self.local_route_sample = 0;
+        self.owner_cutover_depth = Some(depth);
     }
 
     fn link_cost(
@@ -498,12 +520,28 @@ impl GenerationStaging {
     }
 }
 
+struct GenerationTransferPlan {
+    transfers: Vec<GenerationTransfer>,
+    baseline: u128,
+    estimated: u128,
+}
+
 fn generation_transfer_plan(
     counts: &[u64],
     measured_rates: &[u32],
     peers: &[GenerationPeer],
     link_cost: impl Fn(usize, usize) -> Option<(u64, u64)>,
 ) -> Vec<GenerationTransfer> {
+    generation_transfer_forecast(counts, measured_rates, peers, link_cost)
+        .map_or_else(Vec::new, |plan| plan.transfers)
+}
+
+fn generation_transfer_forecast(
+    counts: &[u64],
+    measured_rates: &[u32],
+    peers: &[GenerationPeer],
+    link_cost: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) -> Option<GenerationTransferPlan> {
     if counts.len() != measured_rates.len()
         || counts.len() != peers.len()
         || counts
@@ -511,7 +549,7 @@ fn generation_transfer_plan(
             .zip(measured_rates)
             .any(|(&rows, &rate)| rows != 0 && rate == 0)
     {
-        return Vec::new();
+        return None;
     }
     let rank_time: Vec<_> = counts
         .iter()
@@ -520,7 +558,11 @@ fn generation_transfer_plan(
         .collect();
     let baseline = rank_time.iter().copied().max().unwrap_or(0);
     if rank_time.iter().all(|&time| time == baseline) {
-        return Vec::new();
+        return Some(GenerationTransferPlan {
+            transfers: Vec::new(),
+            baseline,
+            estimated: baseline,
+        });
     }
     let mut slowest = 0u64;
     let mut slowest_normalized = 0u64;
@@ -615,7 +657,11 @@ fn generation_transfer_plan(
         }
     }
     transfers.truncate(best_count);
-    transfers
+    Some(GenerationTransferPlan {
+        transfers,
+        baseline,
+        estimated: best_time,
+    })
 }
 
 #[cfg(test)]
@@ -741,6 +787,11 @@ fn generation_transfer_relaxes_both_critical_ranks_in_one_layer() {
     let rates = [1; 4];
     let skewed = [10_000, 10_000, 100, 100];
     let pairs = generation_transfer_plan(&skewed, &rates, &peers, |_, _| Some((100, 0)));
+    let forecast =
+        generation_transfer_forecast(&skewed, &rates, &peers, |_, _| Some((100, 0))).unwrap();
+    assert_eq!(forecast.transfers, pairs);
+    assert_eq!(forecast.baseline, 10_000);
+    assert_eq!(forecast.estimated, 5_250);
     assert_eq!(
         pairs,
         [
@@ -800,6 +851,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         local_route_sample: 0,
         max_pairs_per_layer: 0,
         committed: CommittedGeneration::default(),
+        owner_cutover_depth: None,
     };
     let defaults = (100_000, 8);
     let counts = [100, 0, 0];
@@ -812,8 +864,8 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         .map(|transfer| transfer.helper)
     };
     assert_eq!(choose(5, &staging), Some(1));
-    staging.record_committed_observations(1, 3, &[100, 1 << 48, 0, 0, 0, 0]);
-    staging.record_committed_observations(1, 4, &[0; 6]);
+    staging.record_committed_observations(1, 3, &[100, 1 << 48, 0, 0, 0, 0], 2);
+    staging.record_committed_observations(1, 4, &[0; 6], 2);
     assert_eq!(staging.automatic_link_cost(5, 0, 1, 8, 8), Some(defaults));
     let transfer = GenerationTransfer {
         source: 0,
@@ -827,7 +879,12 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     assert_eq!(GenerationStaging::boundary_stop(boundary), Ok(3));
     assert!(GenerationStaging::boundary_stop(staging.boundary_sample(u32::MAX, 0)).is_err());
     assert_eq!(staging.committed.received, 0);
-    staging.record_committed_observations(1, 5, &[100, boundary, 0, 0, 0, 0]);
+    staging.record_committed_observations(
+        1,
+        5,
+        &[100, boundary, 987, 654, 0, 0, 321, 456, 0, 0, 99, 88],
+        4,
+    );
     assert_eq!(staging.committed.received, 10);
     assert_eq!(staging.committed.sent, 0);
     assert_eq!(staging.committed.first_received_depth, Some(5));
@@ -843,6 +900,11 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     assert!(staging.needs_link_sample(transfer, 7));
     assert_eq!(choose(6, &staging), Some(2));
     assert_eq!(choose(37, &staging), Some(1));
+    assert!(staging.owner_cutover_ready());
+    staging.owner_map_changed(6);
+    assert!(staging.route_samples.iter().all(Option::is_none));
+    assert_eq!(staging.automatic_link_cost(7, 0, 1, 8, 8), None);
+    assert_eq!(staging.owner_cutover_depth, Some(6));
 }
 
 #[cfg(test)]
@@ -868,11 +930,12 @@ fn raw_generation_witnesses_match_both_endpoints_and_bound_report_size() {
             local_route_sample: 0,
             max_pairs_per_layer: 0,
             committed: CommittedGeneration::default(),
+            owner_cutover_depth: None,
         };
         assert!(staging.committed.transfers.is_empty());
-        staging.record_committed_observations(rank, last, &[0; 6]);
+        staging.record_committed_observations(rank, last, &[0; 6], 2);
         staging.pending_transfers.push(transfer);
-        staging.record_committed_observations(rank, last + 1, &[0; 6]);
+        staging.record_committed_observations(rank, last + 1, &[0; 6], 2);
         assert_eq!(
             staging.committed.transfers,
             if rank == 1 {
@@ -909,6 +972,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local_route_sample: 0,
         max_pairs_per_layer: 0,
         committed: CommittedGeneration::default(),
+        owner_cutover_depth: None,
     };
     let choose = |depth, staging: &GenerationStaging| {
         generation_transfer_plan(
@@ -924,7 +988,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local: 760,
         remote: 140,
     };
-    staging.record_committed_observations(0, 1, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
+    staging.record_committed_observations(0, 1, &[0, u64::from(traffic.encode(2)) << 48, 0, 0], 2);
     assert_eq!(
         staging.automatic_link_cost(2, 0, 1, 40, 48),
         Some((100_000, 338))
@@ -948,7 +1012,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         remote: 760,
         ..traffic
     };
-    staging.record_committed_observations(0, 2, &[0, u64::from(traffic.encode(2)) << 48, 0, 0]);
+    staging.record_committed_observations(0, 2, &[0, u64::from(traffic.encode(2)) << 48, 0, 0], 2);
     assert_eq!(
         staging.automatic_link_cost(3, 0, 1, 40, 48),
         Some((100_000, 40))
@@ -3041,10 +3105,29 @@ impl PacketRuntime {
         world: u32,
         before: u32,
         after: u32,
+        drain_parent_consumers: bool,
     ) -> Result<PacketConfig> {
         let mut next = self.config;
         if !next.supports_dense_owner_swap() {
             return Err("BITMAP_MIGRATION_PACKET_LAYOUT".into());
+        }
+        // Commit rejects live receive/owner leases and finish_packet_layer
+        // retires parent sends before Seal. Verify that exact epoch and drain
+        // the last device consumers before reusing an owner or staging arena.
+        if drain_parent_consumers {
+            if self.epoch != depth
+                || self
+                    .client
+                    .as_ref()
+                    .map_or(true, |client| client.terminal_code() != 0)
+                || self
+                    .carousel
+                    .as_ref()
+                    .is_some_and(|tx| !tx.queue.is_empty())
+            {
+                return Err("BITMAP_MIGRATION_PACKET_EPOCH".into());
+            }
+            self.drain_device_consumers()?;
         }
         if let Some(PacketCodec::RankLocal {
             domain: codec_domain,
@@ -3081,7 +3164,7 @@ impl PacketRuntime {
             .as_ref()
             .ok_or_else(|| "SEGMENT_PACKET_EXCHANGE_STREAM".into())
     }
-    fn drain_after_abort(&self) -> Result<()> {
+    fn drain_device_consumers(&self) -> Result<()> {
         let stream = self.exchange_stream()?.ptr;
         let transfer = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
             cudaStreamSynchronize(stream)
@@ -3808,6 +3891,56 @@ impl SegmentedDistributedBfs {
         })
     }
 
+    pub(super) fn fixed_visited_delegation_saving(
+        &self,
+        previous_counts: &[u64],
+        recent_rates: &[Vec<u32>; 2],
+    ) -> Option<u128> {
+        let staging = self.generation_staging.as_ref()?;
+        if !staging.owner_cutover_ready() || recent_rates.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let packet = self.packet.as_ref()?;
+        let row_bytes = staging.format.row_bytes(&self.plan);
+        let candidate_bytes = packet
+            .wire_record_bytes
+            .saturating_add(packet.wire_payload_bytes) as u64;
+        let pinned = generation_link_cost();
+        let mut ceiling = 0;
+        for counts in [self.counts.as_slice(), previous_counts] {
+            for rates in recent_rates {
+                let missing_link = std::cell::Cell::new(false);
+                let forecast = generation_transfer_forecast(
+                    counts,
+                    rates,
+                    &staging.peers,
+                    |source, helper| {
+                        let cost = pinned.or_else(|| {
+                            staging.automatic_link_cost(
+                                self.depth,
+                                source,
+                                helper,
+                                row_bytes,
+                                candidate_bytes,
+                            )
+                        });
+                        if cost.is_none() {
+                            missing_link.set(true);
+                        }
+                        cost
+                    },
+                )?;
+                // An absent link observation is not evidence that delegation
+                // loses. Keep the existing fixed-owner path in that case.
+                if missing_link.get() {
+                    return None;
+                }
+                ceiling = ceiling.max(forecast.baseline.saturating_sub(forecast.estimated));
+            }
+        }
+        Some(ceiling)
+    }
+
     fn prepare_generation_transfer(
         &mut self,
         work: &[Range],
@@ -3817,6 +3950,11 @@ impl SegmentedDistributedBfs {
         let Some(staging) = staging else {
             return Ok(None);
         };
+        if staging.owner_cutover_depth == Some(self.depth) {
+            // This boundary already paid for an ownership change. Expand the
+            // new local planes before considering another control action.
+            return Ok(None);
+        }
         staging.pending_transfers.clear();
         let format = staging.format;
         let row_bytes = format.row_bytes(&self.plan);
@@ -5548,7 +5686,7 @@ impl SegmentedDistributedBfs {
             self.comm.abort_once();
             // Both single-slot exchanges and carousels can still reference
             // producer buffers when a stop interrupts packet progress.
-            let exchange = transport.drain_after_abort();
+            let exchange = transport.drain_device_consumers();
             let route = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(self.route_stream.ptr)
             });

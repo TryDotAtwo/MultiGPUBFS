@@ -119,7 +119,6 @@ impl SegmentedDistributedBfs {
         let packet = self.uses_packet_transport();
         let staged = self.generation_staging.is_some();
         let pipeline_gather = (packet
-            && !staged
             && self.dense_owner_adaptation_enabled
             && super::dense::owner_pipeline_policy())
         .then(super::dense::owner_boundary_gather)
@@ -216,7 +215,7 @@ impl SegmentedDistributedBfs {
         });
         if packet {
             if let Some(staging) = &mut self.generation_staging {
-                staging.record_committed_observations(self.rank, self.depth, &counts);
+                staging.record_committed_observations(self.rank, self.depth, &counts, words);
             }
             for rank in 0..world {
                 let status_and_rate = counts[words * rank + 1];
@@ -262,7 +261,8 @@ impl SegmentedDistributedBfs {
         self.previous_snapshot_valid = false;
         self.dense_previous_snapshot = None;
         if let Some(rates) = layer.owner_generation_rates {
-            self.dense_owner_migrations.generation_rates.record(rates);
+            self.dense_owner_migrations
+                .record_generation_rates(rates, self.generation_staging.is_some());
         }
         if let Some(times) = layer.owner_pipeline_times {
             self.dense_owner_migrations.pipeline_times.record(times);
