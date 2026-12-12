@@ -160,6 +160,7 @@ template<class A> struct BitmapComponentAccessor {
 // descending GF(2) basis rows. The original codec metadata follows it.
 constexpr uint32_t bitmap_xor_span_flag = 0x40000000u;
 constexpr uint32_t bitmap_binary_matrix_flag = 0x20000000u;
+constexpr uint32_t bitmap_prime_phase_span_flag = 0x08000000u;
 
 __device__ inline uint64_t bitmap_span_word(const uint32_t* words) {
  return uint64_t(words[0]) | (uint64_t(words[1]) << 32);
@@ -209,8 +210,67 @@ __device__ bool bitmap_product_rank(const BitmapDeviceDomain& domain,const A& a,
 }
 
 
+// Metadata: p, variable components, rank, all components, product metadata
+// offset; ascending pivots, row-major RREF basis, component indices, then the
+// unchanged seven-word component metadata (its offsets remain relative to it).
+__device__ inline bool bitmap_prime_phase_shape(const BitmapDeviceDomain& domain) {
+ if(!domain.counts||!domain.symbols||!domain.elements||domain.elements>64||!domain.total)return false;
+ const uint32_t p=domain.counts[0],m=domain.counts[1],r=domain.counts[2],c=domain.counts[3];
+ if(p<=2||p>64||!m||m>c||c>domain.elements||r>m||domain.counts[4]!=5+r+r*m+m)return false;
+ uint64_t size=1;
+ for(uint32_t i=0;i<r;++i){if(size>UINT64_MAX/p)return false;size*=p;}
+ return size==domain.total;
+}
+
+template<class A>
+__device__ bool bitmap_rank_prime_phase(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out) {
+ if(!out||!bitmap_prime_phase_shape(domain))return false;
+ const uint32_t p=domain.counts[0],m=domain.counts[1],r=domain.counts[2],c=domain.counts[3];
+ const uint32_t* pivots=domain.counts+5;
+ const uint32_t* basis=pivots+r;
+ const uint32_t* indices=basis+r*m;
+ const uint32_t* metadata=domain.counts+domain.counts[4];
+ uint32_t digits[64],phases[64];uint32_t element_sum=0;
+ for(uint32_t i=0;i<c;++i){
+  const uint32_t* meta=metadata+uint64_t(i)*bitmap_component_words;
+  const uint32_t n=meta[0];const uint64_t radix=bitmap_span_word(meta+5);
+  if(!n||n>domain.elements-element_sum||meta[2]<c*bitmap_component_words)return false;
+  const bool cyclic=meta[1]&bitmap_cyclic_component_flag;
+  BitmapDeviceDomain component{domain.symbols+meta[3],metadata+meta[4],meta[1],n,radix};
+  BitmapComponentAccessor<A> accessor{a,metadata+meta[2]};uint64_t digit=0;
+  for(uint32_t j=0;j<n;++j)if(metadata[meta[2]+j]>=domain.elements)return false;
+  if(cyclic){
+   if(meta[4]||!bitmap_cyclic_component_shape(n,meta[1],radix)||
+      (radix!=p&&radix!=1)||!bitmap_rank_cyclic_component(component,accessor,row,&digit))return false;
+  }else if(radix!=1||!meta[1]||meta[1]>n||meta[4]<c*bitmap_component_words||
+           !bitmap_rank_component(component,accessor,row,&digit))return false;
+  digits[i]=uint32_t(digit);element_sum+=n;
+ }
+ if(element_sum!=domain.elements)return false;
+ for(uint32_t j=0;j<m;++j){
+  if(indices[j]>=c||(j&&indices[j]<=indices[j-1]))return false;
+  if(bitmap_span_word(metadata+uint64_t(indices[j])*bitmap_component_words+5)!=p)return false;
+  phases[j]=digits[indices[j]];
+ }
+ uint64_t code=0,stride=1;
+ for(uint32_t i=0;i<r;++i){
+  if(pivots[i]>=m||(i&&pivots[i]<=pivots[i-1]))return false;
+  code+=uint64_t(phases[pivots[i]])*stride;stride*=p;
+ }
+ for(uint32_t j=0;j<m;++j){
+  uint32_t expected=0;
+  for(uint32_t i=0;i<r;++i){
+   const uint32_t value=basis[i*m+j];if(value>=p)return false;
+   expected=(expected+phases[pivots[i]]*value)%p;
+  }
+  if(expected!=phases[j])return false;
+ }
+ if(code>=domain.total)return false;*out=code;return true;
+}
+
 template<class A>
 __device__ bool bitmap_rank(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint64_t* out) {
+ if(domain.distinct==bitmap_prime_phase_span_flag)return bitmap_rank_prime_phase(domain,a,row,out);
  const bool matrix = domain.distinct == bitmap_binary_matrix_flag;
  if (!matrix && !(domain.distinct & bitmap_xor_span_flag))
   return bitmap_product_rank(domain, a, row, out);

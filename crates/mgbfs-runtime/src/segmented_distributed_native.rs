@@ -1671,6 +1671,7 @@ struct BitmapState {
     dense: Option<DenseBitmap>,
     domain: BitmapDeviceDomain,
     cyclic_phases: bool,
+    prime_phase_span: Option<serde_json::Value>,
     _symbols: Buffer,
     _counts: Buffer,
     bits: RawBuffer,
@@ -2595,7 +2596,9 @@ impl SegmentedDistributedBfs {
                 | (u64::from(crate::segmented_strategy::warp_safe_abi_ready()) << 20)
                 | (u64::from(immutable_routes.is_some()) << 21)
                 | (u64::from(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"))
-                    << 22);
+                    << 22)
+                | (u64::from(std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1"))
+                    << 23);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -3211,7 +3214,11 @@ impl SegmentedDistributedBfs {
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
             }
-            if std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
+            let prime_phase_requested = std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1");
+            if prime_phase_requested && !crate::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready() {
+                return Err("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING".into());
+            }
+            if prime_phase_requested || std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
                 if !crate::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready() {
                     return Err("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING".into());
                 }
@@ -3607,6 +3614,7 @@ impl SegmentedDistributedBfs {
             descriptor["packet_product_rank_action"] = serde_json::json!(product_program.is_some());
             descriptor["bitmap_cyclic_phase_requested"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"));
+            descriptor["bitmap_prime_phase_span_requested"] = serde_json::json!(prime_phase_requested);
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
@@ -4560,6 +4568,12 @@ impl SegmentedDistributedBfs {
                     .transpose()?;
                 Some(BitmapState {
                     dense,
+                    prime_phase_span: bitmap_domain.as_ref().and_then(|domain| domain.prime_phase_span()).map(|span| {
+                        serde_json::json!({"prime":span.prime,"rank":span.basis.len(),
+                            "component_indices":span.component_indices,"pivot_columns":span.pivot_columns,
+                            "basis":span.basis,"move_deltas":span.move_deltas,"domain":span.size(),
+                            "full_reachable_orbit_certified":true})
+                    }),
                     cyclic_phases: bitmap_domain
                         .as_ref()
                         .is_some_and(|domain| domain.has_cyclic_phases()),
@@ -5887,6 +5901,10 @@ impl SegmentedDistributedBfs {
             .is_some_and(|bitmap| bitmap.cyclic_phases)
         {
             out["bitmap_coordinate_codec"] = "cyclic-phase-product-v1".into();
+        }
+        if let Some(span) = self.bitmap.as_ref().and_then(|bitmap| bitmap.prime_phase_span.as_ref()) {
+            out["bitmap_coordinate_codec"] = "prime-phase-span-v1".into();
+            out["bitmap_prime_phase_span"] = span.clone();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self

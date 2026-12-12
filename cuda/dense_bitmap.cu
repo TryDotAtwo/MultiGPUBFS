@@ -440,6 +440,51 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
 template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
+    if (domain.distinct == bitmap_prime_phase_span_flag) {
+        if (!bitmap_prime_phase_shape(domain)) return false;
+        const uint32_t p = domain.counts[0], m = domain.counts[1];
+        const uint32_t r = domain.counts[2], c = domain.counts[3];
+        const uint32_t* basis = domain.counts + 5 + r;
+        const uint32_t* indices = basis + r * m;
+        const uint32_t* metadata = domain.counts + domain.counts[4];
+        uint32_t phases[64] = {}, digits[64] = {};
+        for (uint32_t i = 0; i < r; ++i) {
+            const uint32_t digit = uint32_t(rank % p);
+            rank /= p;
+            for (uint32_t j = 0; j < m; ++j) {
+                if (basis[i * m + j] >= p) return false;
+                phases[j] = (phases[j] + digit * basis[i * m + j]) % p;
+            }
+        }
+        for (uint32_t j = 0; j < m; ++j) {
+            if (indices[j] >= c || (j && indices[j] <= indices[j - 1])) return false;
+            digits[indices[j]] = phases[j];
+        }
+        uint32_t element_sum = 0;
+        for (uint32_t i = 0; i < c; ++i) {
+            const uint32_t* meta = metadata + uint64_t(i) * bitmap_component_words;
+            const uint64_t radix = bitmap_span_word(meta + 5);
+            if (!meta[0] || meta[0] > domain.elements - element_sum ||
+                meta[2] < c * bitmap_component_words) return false;
+            for (uint32_t j = 0; j < meta[0]; ++j)
+                if (metadata[meta[2] + j] >= domain.elements) return false;
+            if (meta[1] & bitmap_cyclic_component_flag) {
+                if (meta[4] || !bitmap_cyclic_component_shape(meta[0], meta[1], radix) ||
+                    (radix != p && radix != 1) || digits[i] >= radix) return false;
+                for (uint32_t j = 0; j < meta[0]; ++j) {
+                    const uint32_t shifted = (j + digits[i]) % meta[0];
+                    output.write(metadata[meta[2] + j], domain.symbols[meta[3] + shifted]);
+                }
+            } else {
+                if (radix != 1 || !meta[1] || meta[1] > meta[0] || meta[4] < c * bitmap_component_words)
+                    return false;
+                const BitmapDeviceDomain component{domain.symbols + meta[3], metadata + meta[4], meta[1], meta[0], radix};
+                if (!unrank_component(component, 0, metadata + meta[2], output)) return false;
+            }
+            element_sum += meta[0];
+        }
+        return rank == 0 && element_sum == domain.elements;
+    }
     if (domain.distinct == bitmap_binary_matrix_wide_flag) {
         if (!domain.counts || domain.elements <= 64 || domain.elements > bitmap_binary_matrix_max_width)
             return false;
@@ -962,6 +1007,7 @@ extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
 
 extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 
