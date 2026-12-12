@@ -83,3 +83,14 @@ __device__ inline void mgbfs_dense_mark(uint64_t* bits, uint32_t banks, uint64_t
         mgbfs_dense_register_tile(mgbfs_dense_active(bits), local / mgbfs_dense_bits_per_tile);
     }
 }
+
+__device__ __forceinline__ void mgbfs_dense_claim(
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
+    auto* word = reinterpret_cast<unsigned long long*>(visited) + local / 64;
+    const auto mask = 1ull << (local % 64);
+    if (atomicOr(word, mask) & mask) return;
+    mgbfs_dense_mark(frontier, banks, local);
+    const unsigned winners = __activemask();
+    if ((threadIdx.x & 31u) == unsigned(__ffs(int(winners)) - 1))
+        atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
+}

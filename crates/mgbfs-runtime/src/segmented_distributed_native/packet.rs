@@ -2650,12 +2650,17 @@ impl PacketRuntime {
         Ok(())
     }
 
-    pub(super) fn configure_csr_adjacency(&mut self, device: i32, reserve: u64) -> Result<()> {
+    pub(super) fn configure_csr_adjacency(
+        &mut self,
+        device: i32,
+        reserve: u64,
+        local_claim_supported: bool,
+    ) -> Result<()> {
         let peer_route = !self.config.is_local_rank();
         self.csr
             .as_mut()
             .ok_or("CSR_PACKET_PRODUCER_MISSING")?
-            .configure_adjacency(device, reserve, peer_route)
+            .configure_adjacency(device, reserve, peer_route, local_claim_supported)
     }
 
     pub(super) fn new(
@@ -3391,6 +3396,7 @@ impl PacketRuntime {
         if let Some(csr) = &mut self.csr {
             csr.commit_sender_filter(source_depth, layer.csr_removed_remote_rows);
             csr.commit_packet_batch(source_depth, layer.csr_packet);
+            csr.commit_local_claim(layer.csr_local_chunks, layer.csr_local_edges);
         }
         if let Some(auto) = &mut self.auto_prefilter {
             let wide = self.config.wide_sender_filter_enabled();
@@ -3446,6 +3452,8 @@ pub(super) struct PacketLayerStats {
 pub(super) struct RankPrefilterLayerStats {
     csr_removed_remote_rows: u64,
     csr_packet: csr::PacketBatchLayer,
+    csr_local_chunks: u64,
+    csr_local_edges: u64,
     raw_remote_rows: u64,
     filtered_waves: u64,
     filtered_remote_rows: u64,
