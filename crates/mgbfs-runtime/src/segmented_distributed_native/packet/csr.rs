@@ -386,25 +386,34 @@ impl DeviceAdjacency {
         reserve: u64,
     ) -> Result<std::result::Result<Self, &'static str>> {
         let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
-        let warp = match std::env::var("MGBFS_SEGMENT_CSR_GATHER").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("scalar") => false,
-            Ok("warp") => true,
-            _ => return Err("CSR_DEVICE_GATHER_OPTION".into()),
-        };
-        let warp_fn = if warp {
-            load(b"mgbfs_csr_gather_v2\0")
-        } else {
-            ptr::null_mut()
-        };
-        let (gather_fn, gather_symbol, gather_fallback) = if warp_fn.is_null() {
-            (
-                load(b"mgbfs_csr_gather_v1\0"),
-                "mgbfs_csr_gather_v1",
-                warp.then_some("warp_abi_unavailable"),
-            )
-        } else {
-            (warp_fn, "mgbfs_csr_gather_v2", None)
-        };
+        let (gather_abi, gather_name, fallback) =
+            match std::env::var("MGBFS_SEGMENT_CSR_GATHER").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("scalar") => {
+                    (b"mgbfs_csr_gather_v1\0", "mgbfs_csr_gather_v1", None)
+                }
+                Ok("warp") => (
+                    b"mgbfs_csr_gather_v2\0",
+                    "mgbfs_csr_gather_v2",
+                    Some("warp_abi_unavailable"),
+                ),
+                Ok("degree") => (
+                    b"mgbfs_csr_gather_v3\0",
+                    "mgbfs_csr_gather_v3",
+                    Some("degree_abi_unavailable"),
+                ),
+                _ => return Err("CSR_DEVICE_GATHER_OPTION".into()),
+            };
+        let requested_gather = load(gather_abi);
+        let (gather_fn, gather_symbol, gather_fallback) =
+            if requested_gather.is_null() && fallback.is_some() {
+                (
+                    load(b"mgbfs_csr_gather_v1\0"),
+                    "mgbfs_csr_gather_v1",
+                    fallback,
+                )
+            } else {
+                (requested_gather, gather_name, None)
+            };
         if prefix_fn.is_null() || gather_fn.is_null() {
             return Ok(Err("native_abi"));
         }
