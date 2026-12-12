@@ -305,11 +305,11 @@ def test_session_analytic_xor_complete_observed_weights(tmp_path, monkeypatch):
     masks = masks_of_weight(4, 8)
     graph = graph_with_masks([*masks, masks[0], 0])
     orbit = graph.xor_orbit()
-    assert orbit.hamming_layers is not None and orbit.domain == 256
+    assert len(orbit.hamming_layers) == 1 and orbit.domain == 256
     assert orbit.maximum_weight is None
     assert not graph_with_masks(masks[:1] + masks[2:]).xor_orbit().has_analytic_distance
     fast = graph_with_masks(masks_of_weight(1, 2)).xor_orbit()
-    assert fast.maximum_weight == 2 and fast.hamming_layers is None
+    assert fast.maximum_weight == 2 and not fast.hamming_layers
 
     exact = graph.exact_layers(256)
     assert graph.exact_layer_sizes(1) == tuple(map(len, exact)) == (1, 135, 120)
@@ -340,6 +340,60 @@ def test_session_analytic_xor_complete_observed_weights(tmp_path, monkeypatch):
     assert window.report["completed_through_length"] == 2
     assert _records(window) == expected
     assert (1, (len(masks),)) in expected and (1, (0, len(masks) + 1)) in expected
+
+
+def test_session_analytic_xor_weight_product(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("unexpected GPU probe"))
+    for setting in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW):
+        monkeypatch.delenv(setting, raising=False)
+
+    def graph_with_factors(width):
+        # Noncontiguous axes, an even-only factor and a full-span factor.
+        masks = [sum(1 << bit for bit in subset)
+                 for parity, weight in ((0, 4), (1, 3))
+                 for subset in combinations(range(parity, 2 * width, 2), weight)]
+        start = [1, -3] + [-3, 1] * (2 * width - 1)
+        moves = [tuple(i ^ ((mask >> (i // 2)) & 1) for i in range(len(start)))
+                 for mask in masks]
+        return start, moves, GraphDefinition.permutation([*moves, moves[0], tuple(range(len(start)))], start)
+
+    start, moves, graph = graph_with_factors(5)
+    orbit = graph.xor_orbit()
+    assert len(orbit.hamming_layers) == 2 and orbit.domain == 512
+    incomplete = GraphDefinition.permutation(moves[:6] + moves[7:], start)
+    assert not incomplete.xor_orbit().hamming_layers
+    exact = graph.exact_layers(512)
+    assert graph.exact_layer_sizes(1) == tuple(map(len, exact)) == (1, 15, 75, 181, 180, 60)
+    target = graph.successor(graph.successor(start, 0), 5)
+    unreachable = start.copy()
+    unreachable[0], unreachable[1] = unreachable[1], unreachable[0]
+    targets = [target, unreachable]
+
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        traversal = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=targets)
+        window = session.solve(graph, targets=targets, goal_mode="window", extra_steps=1)
+
+    assert traversal.bfs_completed and nearest.status == window.status == "COMPLETE"
+    assert traversal.report["backend"] == nearest.report["backend"] == window.report["backend"] == "analytic_xor"
+    for depth, layer in enumerate(exact):
+        archived = list(traversal.iter_states(depth))
+        assert len(archived) == len(layer) and set(archived) == set(map(tuple, layer))
+        for state in layer:
+            word = orbit.shortest_word(orbit.encode(state))
+            reached = start
+            for label in word:
+                reached = graph.successor(reached, label)
+            assert tuple(reached) == tuple(state) and len(word) == depth
+    assert nearest.report["d_min"] == window.report["d_min"] == 2
+    assert window.report["completed_through_length"] == 3
+    assert _records(window) == _oracle(graph, targets, 3)
+
+    _, _, large = graph_with_factors(12)
+    assert sum(large.exact_layer_sizes(1)) == 1 << 23
 
 
 def test_session_analytic_xor_relations_count_distinct_deltas(tmp_path, monkeypatch):
