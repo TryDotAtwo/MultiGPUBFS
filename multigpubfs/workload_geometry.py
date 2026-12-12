@@ -1473,6 +1473,166 @@ class _BinaryTranspositionWindowFactor:
 
 
 @dataclass(frozen=True)
+class _TernaryTranspositionDistances:
+    reference: tuple
+    symbol_indices: dict
+    check: Callable[[], None]
+
+    def get(self, state):
+        self.check()
+        if len(state) != len(self.reference):
+            return None
+        outgoing = [0] * 9
+        for actual, wanted in zip(state, self.reference):
+            source = self.symbol_indices.get(actual)
+            if source is None:
+                return None
+            outgoing[3 * source + wanted] += 1
+        # A balanced three-symbol mismatch graph consists of reciprocal
+        # pairs and directed triangles. Any matching of identical tokens
+        # splits into such cycles, since a repeated symbol can split a walk.
+        # Maximizing the number of cycles uses every available pair.
+        net_triangle = outgoing[1] - outgoing[3]
+        if net_triangle != outgoing[5] - outgoing[7] or net_triangle != outgoing[6] - outgoing[2]:
+            return None
+        pairs = min(outgoing[1], outgoing[3]) + min(outgoing[2], outgoing[6]) + min(outgoing[5], outgoing[7])
+        return pairs + 2 * abs(net_triangle)
+
+    def __getitem__(self, state):
+        distance = self.get(state)
+        if distance is None:
+            raise RuntimeError("ANALYTIC_PRODUCT_REVERSE_DOMAIN_MISMATCH")
+        return distance
+
+
+def _ternary_transposition_tables(multiplicities, depth=None):
+    """Unoriented counts of opposite pairs (01, 02, 12) and triangles."""
+    limit = min(multiplicities)
+    if depth is not None:
+        limit = min(limit, depth // 2)
+    for triangles in range(limit + 1):
+        first, second, third = (count - triangles for count in multiplicities)
+        for pair01 in range(min(first, second) + 1):
+            for pair02 in range(min(first - pair01, third) + 1):
+                maximum12 = min(second - pair01, third - pair02)
+                if depth is None:
+                    for pair12 in range(maximum12 + 1):
+                        yield pair01, pair02, pair12, triangles
+                else:
+                    pair12 = depth - pair01 - pair02 - 2 * triangles
+                    if 0 <= pair12 <= maximum12:
+                        yield pair01, pair02, pair12, triangles
+
+
+def _ternary_transposition_rows(pair01, pair02, pair12, forward, backward):
+    return (
+        (pair01 + forward, pair02 + backward),
+        (pair01 + backward, pair12 + forward),
+        (pair02 + forward, pair12 + backward),
+    )
+
+
+@dataclass(frozen=True)
+class _TernaryCompleteTranspositionFactor:
+    positions: tuple
+    seed: tuple
+    symbols: tuple
+    groups: tuple
+    labels: dict
+    sizes: tuple = ()
+
+    @classmethod
+    def from_labels(cls, positions, seed, labels):
+        groups = {}
+        for position, symbol in enumerate(seed):
+            groups.setdefault(symbol, []).append(position)
+        return cls(positions, seed, tuple(groups), tuple(map(tuple, groups.values())), labels)
+
+    def count_layers(self, work, check):
+        multiplicities = tuple(map(len, self.groups))
+        sizes = [0] * len(self.seed)
+        for pair01, pair02, pair12, triangles in _ternary_transposition_tables(multiplicities):
+            if check is not None:
+                check()
+            if work <= 0:
+                return None, work
+            work -= 1
+            rows = _ternary_transposition_rows(pair01, pair02, pair12, triangles, 0)
+            ways = prod(comb(count, first) * comb(count - first, second)
+                        for count, (first, second) in zip(multiplicities, rows))
+            # Reversing all triangle arcs preserves the diagonal and
+            # permutes the off-diagonal entries of the multinomial.
+            depth = pair01 + pair02 + pair12 + 2 * triangles
+            sizes[depth] += ways * (2 if triangles else 1)
+        while not sizes[-1]:
+            sizes.pop()
+        return replace(self, sizes=tuple(sizes)), work
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.seed)
+
+        def place_rows(rows, color):
+            if color == 3:
+                yield tuple(state)
+                return
+            positions = self.groups[color]
+            first_color, second_color = (value for slot, value in enumerate(self.symbols) if slot != color)
+            first_count, second_count = rows[color]
+            for first in combinations(positions, first_count):
+                remaining = tuple(position for position in positions if position not in first)
+                for position in first:
+                    state[position] = first_color
+                for second in combinations(remaining, second_count):
+                    for position in second:
+                        state[position] = second_color
+                    yield from place_rows(rows, color + 1)
+                    for position in second:
+                        state[position] = self.symbols[color]
+                for position in first:
+                    state[position] = self.symbols[color]
+
+        multiplicities = tuple(map(len, self.groups))
+        for pair01, pair02, pair12, triangles in _ternary_transposition_tables(multiplicities, depth):
+            yield from place_rows(_ternary_transposition_rows(pair01, pair02, pair12, triangles, 0), 0)
+            if triangles:
+                yield from place_rows(_ternary_transposition_rows(pair01, pair02, pair12, 0, triangles), 0)
+
+    def start_distances(self, check):
+        return self.target_distances(self.seed, check)[0]
+
+    def target_distances(self, target, check):
+        symbol_indices = {symbol: color for color, symbol in enumerate(self.symbols)}
+        reference = tuple(symbol_indices[symbol] for symbol in target)
+        # A ternary factor has a repeated symbol and every swap is allowed.
+        return _TernaryTranspositionDistances(reference, symbol_indices, check), 1
+
+    def shortest_word(self, target, _lookup, check):
+        mismatches = {(left, right): [] for left in self.symbols for right in self.symbols if left != right}
+        for position, (actual, wanted) in enumerate(zip(self.seed, target)):
+            if actual != wanted:
+                mismatches[actual, wanted].append(position)
+        for left, right in combinations(self.symbols, 2):
+            forward, backward = mismatches[left, right], mismatches[right, left]
+            while forward and backward:
+                check()
+                a, b = forward.pop(), backward.pop()
+                yield self.labels[min(a, b), max(a, b)]
+        first, second, third = self.symbols
+        if mismatches[first, third]:
+            second, third = third, second
+        cycle = (mismatches[first, second], mismatches[second, third], mismatches[third, first])
+        for a, b, c in zip(*cycle, strict=True):
+            check()
+            yield self.labels[min(a, b), max(a, b)]
+            yield self.labels[min(b, c), max(b, c)]
+
+
+@dataclass(frozen=True)
 class _CompleteTranspositionFactor:
     positions: tuple
     seed: tuple
@@ -1483,7 +1643,7 @@ class _CompleteTranspositionFactor:
     def compile(cls, positions, seed, moves, check):
         width = len(positions)
         distinct = len(set(seed))
-        if width < 3 or len(moves) != comb(width, 2) or distinct not in (2, width):
+        if width < 3 or len(moves) != comb(width, 2) or distinct not in (2, 3, width):
             return None
         labels = {}
         for move, label in moves:
@@ -1497,6 +1657,8 @@ class _CompleteTranspositionFactor:
             return None
         if distinct == 2:
             return _BinaryCompleteTranspositionFactor.from_labels(positions, seed, labels)
+        if distinct == 3 and distinct != width:
+            return _TernaryCompleteTranspositionFactor.from_labels(positions, seed, labels)
         sizes = [1]
         for previous_width in range(1, width):
             sizes.append(0)
@@ -2206,7 +2368,8 @@ class _IndependentProductPaths:
     start: tuple
     components: tuple[
         _EnumeratedPermutationFactor | _AnalyticPermutationFactor | _CompleteTranspositionFactor
-        | _BinaryCompleteTranspositionFactor | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
+        | _BinaryCompleteTranspositionFactor | _TernaryCompleteTranspositionFactor
+        | _BinaryTreeTranspositionFactor | _CyclicPermutationFactor
         | _BinaryBipartiteFactor | _BinaryTransportFactor | _BinaryTranspositionWindowFactor
         | _EnumeratedTranslationFactor | _ModularBoxTranslationFactor | _SynchronizedTranslationFactor
         | _EnumeratedMatrixBlock | _SynchronousMatrixBlock, ...
@@ -2369,6 +2532,8 @@ class IndependentPermutationLayers(_IndependentProductLayers):
             state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
             seed = tuple(start[position] for position in positions)
             factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
+            if isinstance(factor, _TernaryCompleteTranspositionFactor) and not paths_only:
+                factor, remaining_coefficients = factor.count_layers(remaining_coefficients, check)
             if factor is None and not complete_transpositions_only and not coupled:
                 factor = _BinaryTreeTranspositionFactor.compile(positions, seed, moves, check)
                 if factor is not None and not paths_only:
@@ -2426,7 +2591,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
             # These factors certify distances without providing a layer table.
             if not (paths_only and isinstance(factor, (
                 _BinaryTreeTranspositionFactor, _BinaryBipartiteFactor, _BinaryTransportFactor,
-                _BinaryTranspositionWindowFactor,
+                _BinaryTranspositionWindowFactor, _TernaryCompleteTranspositionFactor,
             ))):
                 counts = factor.layer_sizes()
                 if len(counts) < 2:
@@ -2444,6 +2609,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
             components.append(factor)
 
         standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
+                              _TernaryCompleteTranspositionFactor,
                               _BinaryTreeTranspositionFactor, _BinaryBipartiteFactor, _BinaryTransportFactor,
                               _BinaryTranspositionWindowFactor)
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
