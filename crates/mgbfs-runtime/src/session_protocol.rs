@@ -84,6 +84,7 @@ mod tests {
         for command in [
             None,
             Some("graph-rank"),
+            Some("csr-rank"),
             Some("bench"),
             Some("inventory"),
             Some("release-memory"),

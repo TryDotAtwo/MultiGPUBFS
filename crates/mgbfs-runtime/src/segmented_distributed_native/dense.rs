@@ -6,7 +6,9 @@ use super::{
 };
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
-use crate::segmented_strategy::{BitmapOwnerCopy, DenseOwnerGenerationRates};
+use crate::segmented_strategy::{
+    BitmapOwnerCopy, DenseOwnerGenerationRates, DenseOwnerPipelineTimes,
+};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
 use std::cell::Cell;
@@ -40,6 +42,15 @@ pub(super) fn adaptive_owner_swap() -> bool {
     std::env::var("MGBFS_SEGMENT_DENSE_OWNER_ADAPT").as_deref() == Ok("1")
 }
 
+pub(super) fn owner_pipeline_policy() -> bool {
+    std::env::var("MGBFS_SEGMENT_DENSE_OWNER_POLICY").as_deref() != Ok("producer")
+}
+
+pub(super) fn owner_boundary_gather() -> Option<PullGather> {
+    let gather = symbol(b"mgbfs_nccl_all_gather_words_v1\0");
+    (!gather.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, PullGather>(gather) })
+}
+
 pub(super) fn active_index_requested() -> bool {
     std::env::var("MGBFS_BITMAP_DENSE_ACTIVE_INDEX").as_deref() != Ok("0")
 }
@@ -58,6 +69,7 @@ pub(super) fn owner_swap_link_cost() -> (u64, u64) {
 #[derive(Default)]
 pub(super) struct OwnerMigrations {
     pub(super) generation_rates: DenseOwnerGenerationRates,
+    pub(super) pipeline_times: DenseOwnerPipelineTimes,
     forced_depths: Vec<u64>,
     forced_preparations: Vec<ForcedOwnerPreparation>,
     next_decision_depth: u64,
@@ -113,6 +125,16 @@ impl OwnerMigrations {
     pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
         if enabled {
             report["dense_owner_adaptation_enabled"] = true.into();
+            report["dense_owner_adaptation_cost_model"] = if owner_pipeline_policy() {
+                "exposed-source-tail-v1"
+            } else {
+                "producer-eight-layer-v1"
+            }
+            .into();
+            if owner_pipeline_policy() && owner_boundary_gather().is_none() {
+                report["dense_owner_adaptation_dormant_reason"] =
+                    "pipeline_boundary_abi_missing".into();
+            }
         }
         if enabled || !self.forced_preparations.is_empty() {
             report["dense_owner_migration_memory_rejections"] = self.memory_rejections.into();
@@ -1853,7 +1875,7 @@ impl DenseBitmap {
     }
 }
 
-type PullGather =
+pub(super) type PullGather =
     unsafe extern "C" fn(*mut c_void, *const u64, *mut u64, usize, *mut c_void) -> i32;
 type PullExchange = unsafe extern "C" fn(
     *mut c_void,
@@ -2507,11 +2529,16 @@ impl SegmentedDistributedBfs {
                     if migrations.rejected_pairs.contains(&pair) {
                         return None;
                     }
-                    let (saving, rate_difference) = migrations.generation_rates.estimate(
+                    let (producer_saving, rate_difference) = migrations.generation_rates.estimate(
                         &self.counts,
                         &self.dense_owner_previous_counts,
                         (critical, rank),
                     );
+                    let saving = if owner_pipeline_policy() {
+                        producer_saving.min(migrations.pipeline_times.saving_cap((critical, rank)))
+                    } else {
+                        producer_saving
+                    };
                     // Each direction copies visited and both frontier banks. Use
                     // serialized cost as a conservative estimate even when links overlap.
                     let words =
@@ -2530,7 +2557,11 @@ impl SegmentedDistributedBfs {
                     let cost = model_cost.max(u128::from(observed_cost));
                     let forecast = owner_swap_generation_forecast(
                         saving,
-                        horizon,
+                        if owner_pipeline_policy() {
+                            horizon.min(1)
+                        } else {
+                            horizon
+                        },
                         unseen_ranks,
                         rate_difference,
                     );
@@ -2889,6 +2920,7 @@ impl SegmentedDistributedBfs {
         migrations
             .generation_rates
             .invalidate_moved_ranks(left, right);
+        migrations.pipeline_times.invalidate();
         migrations.depths.push(self.depth);
         migrations.swap_pairs.push(pair);
         migrations.sent_bytes = migrations.sent_bytes.saturating_add(sent_bytes);

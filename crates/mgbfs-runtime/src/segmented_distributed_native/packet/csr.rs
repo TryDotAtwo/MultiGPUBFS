@@ -14,9 +14,12 @@ use mgbfs_core::{
     Result,
 };
 use std::{
+    cell::RefCell,
     ffi::c_void,
     mem::size_of,
-    ptr, slice,
+    ptr,
+    rc::Rc,
+    slice,
     time::{Duration, Instant},
 };
 
@@ -277,7 +280,7 @@ impl DeviceSenderFilter {
 }
 
 struct DeviceAdjacency {
-    payload: RawBuffer,
+    payload: Rc<RawBuffer>,
     parents: RawBuffer,
     prefix: RawBuffer,
     edge_total: PinnedStatus,
@@ -287,13 +290,53 @@ struct DeviceAdjacency {
     gather_symbol: &'static str,
     gather_fallback: Option<&'static str>,
     fused_fill: Option<FusedFillFn>,
-    locality: Option<CsrLocality>,
+    locality: Option<Rc<CsrLocality>>,
+    shard_reused: bool,
+    locality_reused: bool,
 }
 
 struct CsrLocality {
     remote_rows: RawBuffer,
     prefix: LocalityPrefixFn,
     claim: LocalClaimFn,
+}
+
+/// A single immutable snapshot per resident worker. Query scratch, visited,
+/// frontiers and packet state never enter this cache. The key is installed only
+/// after the incoming file has been independently validated for this request.
+#[derive(Default)]
+struct ResidentAdjacency {
+    key: Option<String>,
+    snapshot: Option<(Rc<RawBuffer>, Option<Rc<CsrLocality>>)>,
+}
+
+thread_local! {
+    static RESIDENT_ADJACENCY: RefCell<ResidentAdjacency> = RefCell::new(ResidentAdjacency::default());
+}
+
+pub(super) fn clear_resident() {
+    RESIDENT_ADJACENCY.with(|cache| *cache.borrow_mut() = ResidentAdjacency::default());
+}
+
+pub(super) fn prepare_resident(key: String) {
+    RESIDENT_ADJACENCY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.key.as_ref() != Some(&key) {
+            cache.snapshot = None;
+            cache.key = Some(key);
+        }
+    });
+}
+
+fn take_resident(
+    payload_bytes: usize,
+    device: i32,
+) -> Option<(Rc<RawBuffer>, Option<Rc<CsrLocality>>)> {
+    RESIDENT_ADJACENCY.with(|cache| {
+        cache.borrow_mut().snapshot.take().filter(|(payload, _)| {
+            payload.bytes == payload_bytes.max(1) && payload.device == device
+        })
+    })
 }
 
 enum CsrTileInput<'a> {
@@ -445,6 +488,10 @@ impl Producer {
                             adjacency.configure_locality(self.shard.spec(), device, reserve)?
                         };
                 }
+                if !self.local_claim_requested || self.local_claim_reason != "device_certified" {
+                    adjacency.locality = None;
+                    adjacency.locality_reused = false;
+                }
                 self.adjacency = Some(adjacency);
                 self.adjacency_reason = "device_admitted";
             }
@@ -487,6 +534,34 @@ impl Producer {
             },
             "partition_fallback": match self.partition { CsrPartition::Fallback(reason) => Some(reason), _ => None },
         })
+    }
+
+    pub(super) fn resident_receipt(&self) -> serde_json::Value {
+        let adjacency = self.adjacency.as_ref();
+        let locality = adjacency.and_then(|adjacency| adjacency.locality.as_ref());
+        let reused = adjacency.is_some_and(|adjacency| adjacency.shard_reused);
+        let locality_reused = adjacency.is_some_and(|adjacency| adjacency.locality_reused);
+        serde_json::json!({
+            "schema": 1,
+            "shard_reused": reused,
+            "device_payload_upload_bytes": if reused { 0 } else { adjacency.map_or(0, |adjacency| adjacency.payload.bytes) },
+            "locality_reused": locality_reused,
+            "locality_upload_bytes": 0,
+            "locality_build_bytes": if locality_reused { 0 } else { locality.map_or(0, |locality| locality.remote_rows.bytes) },
+        })
+    }
+
+    /// Only called after all ranks have quiesced and published this query.
+    pub(super) fn retain_resident(&self) {
+        RESIDENT_ADJACENCY.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.key.is_some() {
+                cache.snapshot = self
+                    .adjacency
+                    .as_ref()
+                    .map(|adjacency| (Rc::clone(&adjacency.payload), adjacency.locality.clone()));
+            }
+        });
     }
 
     pub(super) fn commit_sender_filter(&mut self, source_depth: u64, removed: u64) {
@@ -582,7 +657,10 @@ impl DeviceAdjacency {
         };
         let parent_bytes = tile_rows as usize * size_of::<u64>();
         let prefix_bytes = parent_bytes + size_of::<u64>();
-        let Some(required) = payload_bytes.checked_add(parent_bytes + prefix_bytes) else {
+        let resident = take_resident(payload_bytes, device);
+        let shard_reused = resident.is_some();
+        let required_payload = if shard_reused { 0 } else { payload_bytes };
+        let Some(required) = required_payload.checked_add(parent_bytes + prefix_bytes) else {
             return Ok(Err("address_space"));
         };
         let (mut free, mut total) = (0usize, 0usize);
@@ -592,8 +670,13 @@ impl DeviceAdjacency {
         if required as u64 > (free as u64).saturating_sub(reserve) {
             return Ok(Err("vram_budget"));
         }
-        let Some(payload) = RawBuffer::try_new(payload_bytes, device)? else {
-            return Ok(Err("vram_allocation"));
+        let (payload, locality) = if let Some(resident) = resident {
+            resident
+        } else {
+            let Some(payload) = RawBuffer::try_new(payload_bytes, device)? else {
+                return Ok(Err("vram_allocation"));
+            };
+            (Rc::new(payload), None)
         };
         let Some(parents) = RawBuffer::try_new(parent_bytes, device)? else {
             return Ok(Err("vram_allocation"));
@@ -609,24 +692,26 @@ impl DeviceAdjacency {
             .map_err(|_| "CSR_DEVICE_ADJACENCY_OFFSET")?
             .checked_mul(size_of::<u64>())
             .ok_or("CSR_DEVICE_ADJACENCY_OFFSET")?;
-        let mut staging = vec![0; UPLOAD_BYTES.min(payload_bytes)];
-        let upload = shard.stream_payload(&mut staging, |at, bytes| {
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                super::cudaMemcpy(
-                    payload.at::<c_void>(at),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    1,
-                )
-            })
-        });
-        // Pageable host-to-device copies can return after staging, before DMA
-        // completes. Drain the default stream before the nonblocking route
-        // stream can use the payload, including when a partial upload failed.
-        let drained = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
-            super::cudaStreamSynchronize(ptr::null_mut())
-        });
-        upload.and(drained)?;
+        if !shard_reused {
+            let mut staging = vec![0; UPLOAD_BYTES.min(payload_bytes)];
+            let upload = shard.stream_payload(&mut staging, |at, bytes| {
+                crate::generic_native::checked!(cudaMemcpy, unsafe {
+                    super::cudaMemcpy(
+                        payload.at::<c_void>(at),
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        1,
+                    )
+                })
+            });
+            // Pageable copies may return after staging. Drain even on error
+            // before a nonblocking consumer or the allocation destructor.
+            let drained = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                super::cudaStreamSynchronize(ptr::null_mut())
+            });
+            upload.and(drained)?;
+        }
+        let locality_reused = locality.is_some();
         Ok(Ok(Self {
             payload,
             parents,
@@ -639,7 +724,9 @@ impl DeviceAdjacency {
             gather_symbol,
             gather_fallback,
             fused_fill: None,
-            locality: None,
+            locality,
+            shard_reused,
+            locality_reused,
         }))
     }
 
@@ -654,6 +741,9 @@ impl DeviceAdjacency {
         let claim = load(b"mgbfs_csr_claim_local_v1\0");
         if prefix.is_null() || mark.is_null() || claim.is_null() {
             return Ok("native_abi");
+        }
+        if self.locality.is_some() {
+            return Ok("device_certified");
         }
         let rows = spec.source_end - spec.source_begin;
         if rows == 0 {
@@ -695,11 +785,11 @@ impl DeviceAdjacency {
             super::cudaStreamSynchronize(stream)
         });
         launched.and(completed)?;
-        self.locality = Some(CsrLocality {
+        self.locality = Some(Rc::new(CsrLocality {
             remote_rows,
             prefix: unsafe { std::mem::transmute::<*mut c_void, LocalityPrefixFn>(prefix) },
             claim: unsafe { std::mem::transmute::<*mut c_void, LocalClaimFn>(claim) },
-        });
+        }));
         Ok("device_certified")
     }
 

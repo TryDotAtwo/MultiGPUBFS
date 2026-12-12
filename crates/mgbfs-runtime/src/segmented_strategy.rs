@@ -192,6 +192,94 @@ pub(crate) struct DenseOwnerGenerationRates {
     previous: Vec<u32>,
 }
 
+/// Local monotonic intervals, gathered only at an already drained boundary.
+/// The estimate discounts the source tail by the observed post-source drain.
+/// It is a conservative heuristic, not a certificate of future layer cost.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[derive(Default)]
+pub(crate) struct DenseOwnerPipelineTimes {
+    latest: Vec<[u64; 2]>,
+    previous: Vec<[u64; 2]>,
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+impl DenseOwnerPipelineTimes {
+    pub(crate) fn record(&mut self, times: Vec<[u64; 2]>) {
+        self.previous = std::mem::replace(&mut self.latest, times);
+    }
+
+    pub(crate) fn saving_cap(&self, pair: (usize, usize)) -> u128 {
+        let exposure = |times: &[[u64; 2]]| {
+            let (left, right) = pair;
+            if times.len() < 2
+                || left >= times.len()
+                || right >= times.len()
+                || left == right
+                || times
+                    .iter()
+                    .any(|&[source, committed]| source == 0 || committed < source)
+            {
+                return 0;
+            }
+            let critical = (0..times.len()).max_by_key(|&rank| times[rank][0]).unwrap();
+            if critical != left {
+                return 0;
+            }
+            let source_end = times[critical][0];
+            let other_end = times
+                .iter()
+                .enumerate()
+                .filter(|&(rank, _)| rank != critical)
+                .map(|(_, time)| time[0])
+                .max()
+                .unwrap_or(source_end);
+            let drain = times
+                .iter()
+                .map(|time| time[1])
+                .max()
+                .unwrap_or(source_end)
+                .saturating_sub(source_end);
+            source_end.saturating_sub(other_end).saturating_sub(drain)
+        };
+        u128::from(exposure(&self.latest).min(exposure(&self.previous)))
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.latest.clear();
+        self.previous.clear();
+    }
+}
+
+#[test]
+fn dense_owner_pipeline_rejects_drain_dominated_and_unobserved_payoff() {
+    let mut times = DenseOwnerPipelineTimes::default();
+    assert_eq!(times.saving_cap((0, 1)), 0);
+    times.record(vec![[8_000_000, 40_000_000], [2_000_000, 40_000_000]]);
+    times.record(vec![[9_000_000, 40_000_000], [2_000_000, 40_000_000]]);
+    assert_eq!(times.saving_cap((0, 1)), 0);
+    times.record(vec![[20_000_000, 21_000_000], [2_000_000, 21_000_000]]);
+    assert_eq!(times.saving_cap((0, 1)), 0);
+    times.record(vec![[18_000_000, 20_000_000], [3_000_000, 20_000_000]]);
+    assert_eq!(times.saving_cap((0, 1)), 13_000_000);
+    assert_eq!(times.saving_cap((0, 2)), 0);
+    times.invalidate();
+    assert_eq!(times.saving_cap((0, 1)), 0);
+}
+
+#[test]
+fn dense_owner_pipeline_does_not_credit_an_unmoved_or_equal_source() {
+    let mut times = DenseOwnerPipelineTimes::default();
+    times.record(vec![[10, 21], [10, 21], [20, 21]]);
+    times.record(vec![[10, 21], [10, 21], [20, 21]]);
+    assert_eq!(times.saving_cap((0, 1)), 0);
+    assert_eq!(times.saving_cap((0, 2)), 0);
+    assert_eq!(times.saving_cap((2, 0)), 9);
+    times.record(vec![[10, 10], [10, 10], [10, 10]]);
+    assert_eq!(times.saving_cap((0, 2)), 0);
+    times.record(vec![[20, 19], [10, 21], [10, 21]]);
+    assert_eq!(times.saving_cap((0, 2)), 0);
+}
+
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 impl DenseOwnerGenerationRates {
     pub(crate) fn record(&mut self, rates: Vec<u32>) {

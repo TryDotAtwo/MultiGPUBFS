@@ -2134,6 +2134,14 @@ pub fn explicit_csr_abi_ready() -> bool {
         .all(|name| !unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }.is_null())
 }
 
+pub(crate) fn clear_csr_resident() {
+    packet::clear_csr_resident();
+}
+
+pub(crate) fn prepare_csr_resident(key: String) {
+    packet::prepare_csr_resident(key);
+}
+
 pub fn explicit_csr_local_abi_ready() -> bool {
     DenseFns::load().is_some()
         && !unsafe {
@@ -2149,6 +2157,18 @@ pub fn explicit_csr_local_abi_ready() -> bool {
 }
 
 impl SegmentedDistributedBfs {
+    pub(crate) fn csr_resident_receipt(&self) -> Option<serde_json::Value> {
+        self.packet
+            .as_ref()
+            .and_then(PacketRuntime::csr_resident_receipt)
+    }
+
+    pub(crate) fn retain_csr_resident(&self) {
+        if let Some(packet) = &self.packet {
+            packet.retain_csr_resident();
+        }
+    }
+
     pub(crate) fn new_csr(
         shard: CsrShard,
         owner_ends: &[u64],
@@ -3524,6 +3544,11 @@ impl SegmentedDistributedBfs {
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
             descriptor["dense_owner_adapt"] = serde_json::json!(dense::adaptive_owner_swap());
+            if dense::adaptive_owner_swap() {
+                descriptor["dense_owner_pipeline_policy"] = dense::owner_pipeline_policy().into();
+                descriptor["dense_owner_pipeline_gather"] =
+                    dense::owner_boundary_gather().is_some().into();
+            }
             descriptor["dense_active_index"] = serde_json::json!(dense_fns
                 .is_some()
                 .then(|| color_fns.is_none() && dense::active_index_requested()));
@@ -3747,7 +3772,12 @@ impl SegmentedDistributedBfs {
             };
             let route_stream = Stream::new(d)?;
             let route_errors = [Buffer::new(12, d)?, Buffer::new(12, d)?];
-            let control = Buffer::new(128 + p.world as usize * 16, d)?;
+            let boundary_words = if dense::adaptive_owner_swap() && dense::owner_pipeline_policy() {
+                4
+            } else {
+                2
+            };
+            let control = Buffer::new(128 + p.world as usize * boundary_words * 8, d)?;
             let producer_rows = transport.map(|transport| transport.producer_rows);
             let loop_free_route = loop_free.as_ref().map(|spec| spec.upload(d)).transpose()?;
             Ok((
@@ -8204,6 +8234,9 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
     ) -> Result<DistributedAdvance> {
         *next_stop = 0;
+        let owner_pipeline_started = (self.dense_owner_adaptation_enabled
+            && dense::owner_pipeline_policy())
+        .then(std::time::Instant::now);
         self.connect_packet_control()?;
         let transport_start = self.layer_stats_active().then(|| self.transport_totals());
         // Exact payload exchange and padded exchange have different NCCL message
@@ -8378,6 +8411,7 @@ impl SegmentedDistributedBfs {
             let mut generation_rate = 0u32;
             let mut generation_sample_parents = 0u64;
             let mut generation_transfer_ns = 0u64;
+            let mut owner_pipeline_times = [0; 2];
             let mut packet_pipeline_timing = None;
             let mut rank_prefilter_layer = None;
             let mut dense_pull = None;
@@ -8396,6 +8430,7 @@ impl SegmentedDistributedBfs {
                     &mut batch,
                     stats,
                     &boundary_stop,
+                    owner_pipeline_started,
                 )? {
                     Ok(layer) => layer,
                     Err(code) => {
@@ -8416,6 +8451,7 @@ impl SegmentedDistributedBfs {
                 packet_pipeline_timing = layer.pipeline_timing;
                 generation_sample_parents = layer.route_sample_parents;
                 generation_rate = layer.generation_rate;
+                owner_pipeline_times = [layer.pipeline_source_ns, layer.pipeline_wall_ns];
                 layer_peak_queue = layer.max_bucket;
                 if stats {
                     sent_counts = layer.sent;
@@ -8834,6 +8870,7 @@ impl SegmentedDistributedBfs {
                 next_stop,
                 generation_rate,
                 generation_transfer_ns,
+                owner_pipeline_times,
             )?;
             let local = ready.local;
             let global = ready.global;
@@ -8870,6 +8907,8 @@ impl SegmentedDistributedBfs {
                  "generation_ns_per_parent":generation_rate,
                  "generation_sample_parents":generation_sample_parents,
                  "generation_transfer_ns":generation_transfer_ns,
+                 "owner_pipeline_source_ns":owner_pipeline_times[0],
+                 "owner_pipeline_wall_ns":owner_pipeline_times[1],
                  "waves":stat_waves,"source_retries":self.source_retries-layer_retries_start,
                  "packet_peak_parents_per_wave":packet_peak_parents,
                  "send_by_peer_shard":sent_counts,"receive_by_peer_shard":received_counts,

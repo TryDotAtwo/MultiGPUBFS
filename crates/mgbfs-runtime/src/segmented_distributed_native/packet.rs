@@ -33,6 +33,14 @@ mod owner_banks;
 mod raw;
 mod receive;
 mod timing;
+
+pub(super) fn clear_csr_resident() {
+    csr::clear_resident();
+}
+
+pub(super) fn prepare_csr_resident(key: String) {
+    csr::prepare_resident(key);
+}
 pub(crate) use raw::{RawPacketTransport, RawShardRun};
 use receive::{ReceiveCarousel, ReceiveSlot};
 use timing::FullTileRouteSamples;
@@ -2663,6 +2671,16 @@ impl PacketRuntime {
             .configure_adjacency(device, reserve, peer_route, local_claim_supported)
     }
 
+    pub(super) fn csr_resident_receipt(&self) -> Option<serde_json::Value> {
+        self.csr.as_ref().map(csr::Producer::resident_receipt)
+    }
+
+    pub(super) fn retain_csr_resident(&self) {
+        if let Some(csr) = &self.csr {
+            csr.retain_resident();
+        }
+    }
+
     pub(super) fn new(
         config: PacketConfig,
         id: &[u8; 128],
@@ -3443,6 +3461,9 @@ pub(super) struct PacketLayerStats {
     pub(super) generation_rate: u32,
     pub(super) route_sample_parents: u64,
     pub(super) generation_transfer_ns: u64,
+    pipeline_started: Option<Instant>,
+    pub(super) pipeline_source_ns: u64,
+    pub(super) pipeline_wall_ns: u64,
     pub(super) pipeline_timing: Option<serde_json::Value>,
     generation_route: GenerationRouteSample,
     pub(super) rank_prefilter: RankPrefilterLayerStats,
@@ -4862,6 +4883,9 @@ impl SegmentedDistributedBfs {
         if let Some(ready) = donor_ready {
             wait_packet_completion(transport.client()?, stop, || ready.is_ready())?;
         }
+        // All local generation, packing and sends are complete here. The
+        // remaining epoch time exposes owner/credit drain and peer waiting.
+        stats.pipeline_source_ns = stats.pipeline_started.map_or(0, timing::elapsed_ns);
         let epoch = transport.epoch;
         transport.client()?.send(PacketFrame::Seal(epoch))?;
         if transport.receive.is_some() {
@@ -4894,6 +4918,7 @@ impl SegmentedDistributedBfs {
         generation: Option<&GenerationStaging>,
         incoming: Option<BorrowedRange>,
         stop: &impl Fn() -> u32,
+        pipeline_started: Option<Instant>,
     ) -> PacketResult<PacketLayerStats> {
         let p = self.plan.clone();
         let queues = p.world * p.shards;
@@ -4948,6 +4973,7 @@ impl SegmentedDistributedBfs {
         };
         local_owner.clear();
         let mut stats = PacketLayerStats::default();
+        stats.pipeline_started = pipeline_started;
         if stats_on {
             stats.sent = vec![0; queue_count];
             stats.received = vec![0; queue_count];
@@ -5370,6 +5396,7 @@ impl SegmentedDistributedBfs {
         batch: &mut u32,
         stats: bool,
         stop: &impl Fn() -> u32,
+        pipeline_started: Option<Instant>,
     ) -> Result<std::result::Result<PacketLayerStats, u32>> {
         let timing_started = self.packet_pipeline_timing.as_ref().map(|_| Instant::now());
         let wire_overlap_before = timing_started.and_then(|_| {
@@ -5425,8 +5452,10 @@ impl SegmentedDistributedBfs {
                     staging.as_ref(),
                     incoming,
                     stop,
+                    pipeline_started,
                 )?
             };
+            layer.pipeline_wall_ns = layer.pipeline_started.map_or(0, timing::elapsed_ns);
             if let (Some(diagnostics), Some(started)) =
                 (&self.packet_pipeline_timing, timing_started)
             {
