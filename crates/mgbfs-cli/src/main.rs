@@ -413,6 +413,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_rank_prefilter_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_rank_prefilter_abi_ready())),
         ("bitmap_dense_product_archive_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_product_rank_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_xor_span_abi_ready())),
         ("bitmap_dense_xor_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_xor_pull_abi_ready())),
+        ("bitmap_dense_xor_grouped_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_xor_grouped_pull_abi_ready())),
         (
             "bitmap_dense_local_direct_xor_pull_v1",
             Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_local_direct_pull_abi_ready(false)),

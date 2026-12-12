@@ -1961,6 +1961,8 @@ pub(super) struct DensePullPlan {
     pull: PullWords,
     policy: PullPolicy,
     program_offset: usize,
+    mixed_action: bool,
+    xor_grouping: Option<(u32, u32, usize)>,
     pub(super) remote_generators: u32,
     pub(super) peer_deltas: Vec<u32>,
 }
@@ -2022,7 +2024,7 @@ fn pull_peer(owner: u32, delta: u32, owner_map: &[u32], mixed: bool) -> (usize, 
 }
 
 impl DensePullPlan {
-    pub(super) fn load_xor(masks: &[u64], world: u32) -> Result<Option<Self>> {
+    pub(super) fn load_xor(program: &mut Vec<u64>, world: u32) -> Result<Option<Self>> {
         let policy = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
             Ok("1") => PullPolicy::Force,
             Ok("auto") => PullPolicy::Density,
@@ -2031,19 +2033,40 @@ impl DensePullPlan {
         if world > 128 || !world.is_power_of_two() {
             return Ok(None);
         }
-        let pull = symbol(b"mgbfs_dense_bitmap_xor_pull_v1\0");
+        let mut pull = symbol(b"mgbfs_dense_bitmap_xor_pull_v1\0");
         if pull.is_null() {
             return Ok(None);
         }
-        let (remote_generators, peer_deltas) = xor_pull_peers(masks, world);
+        let (remote_generators, peer_deltas) = xor_pull_peers(program, world);
         let Some(exchange) = PullFrontiers::load(world, Some(&peer_deltas))? else {
             return Ok(None);
         };
+        let grouped_requested = match std::env::var("MGBFS_DENSE_XOR_PULL_GROUPED").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("XOR_PULL_GROUPED_OPTION".into()),
+        };
+        let mut program_offset = 0;
+        let mut xor_grouping = None;
+        if grouped_requested {
+            let grouped = symbol(b"mgbfs_dense_bitmap_xor_grouped_pull_v1\0");
+            if !grouped.is_null() {
+                if let Some((compiled, groups)) = crate::dense_pull_groups::compile(program, world)
+                {
+                    program_offset = program.len();
+                    xor_grouping = Some((groups, program.len() as u32, compiled.len() * 8));
+                    program.extend(compiled);
+                    pull = grouped;
+                }
+            }
+        }
         Ok(Some(Self {
             exchange,
             pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
             policy,
-            program_offset: 0,
+            program_offset,
+            mixed_action: false,
+            xor_grouping,
             remote_generators,
             peer_deltas,
         }))
@@ -2089,13 +2112,19 @@ impl DensePullPlan {
             pull: unsafe { std::mem::transmute::<*mut c_void, PullWords>(pull) },
             policy,
             program_offset,
+            mixed_action: true,
+            xor_grouping: None,
             remote_generators,
             peer_deltas,
         }))
     }
 
     pub(super) fn mixed(&self) -> bool {
-        self.program_offset != 0
+        self.mixed_action
+    }
+
+    pub(super) fn xor_grouping(&self) -> Option<(u32, u32, usize)> {
+        self.xor_grouping
     }
 
     pub(super) fn uses_tail_policy(&self) -> bool {
