@@ -15,6 +15,8 @@ pub mod control_wire;
 #[cfg(feature = "cuda")]
 pub mod dense_device;
 pub mod dense_frames;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod dense_pull_groups;
 pub mod distributed_memory;
 #[cfg(feature = "cuda")]
 pub mod distributed_native;

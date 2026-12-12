@@ -3528,7 +3528,7 @@ impl SegmentedDistributedBfs {
             }
             if !mixed_rank_action {
                 dense_pull = product_program
-                    .as_ref()
+                    .as_mut()
                     .map(|(masks, _)| dense::DensePullPlan::load_xor(masks, p.world))
                     .transpose()?
                     .flatten();
@@ -3698,6 +3698,11 @@ impl SegmentedDistributedBfs {
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
                 .as_ref()
                 .map(|plan| (plan.mixed(), plan.exchange_name(), &plan.peer_deltas)));
+            descriptor["dense_xor_pull_grouped_requested"] = serde_json::json!(
+                std::env::var("MGBFS_DENSE_XOR_PULL_GROUPED").as_deref() == Ok("1")
+            );
+            descriptor["dense_xor_pull_grouping"] =
+                serde_json::json!(dense_pull.as_ref().and_then(|plan| plan.xor_grouping()));
             descriptor["dense_pull_capacity_limited"] = serde_json::json!(dense_pull
                 .as_ref()
                 .map(|_| std::env::var("MGBFS_SEGMENT_MAX_RANK_STATES").is_ok()));
@@ -6048,6 +6053,11 @@ impl SegmentedDistributedBfs {
         }
         if self.dense_pull_layers != 0 {
             out["dense_pull_layers"] = self.dense_pull_layers.into();
+            out["dense_xor_pull_grouping"] = serde_json::json!(self
+                .bitmap
+                .as_ref()
+                .and_then(|bitmap| bitmap.dense_pull.as_ref())
+                .and_then(|pull| pull.xor_grouping()));
             out["dense_pull_workspace_reused_layers"] =
                 self.dense_pull_workspace_reused_layers.into();
             out["dense_pull_frontier_clear_bytes_avoided"] =
@@ -6061,6 +6071,10 @@ impl SegmentedDistributedBfs {
                 .and_then(|bitmap| bitmap.dense_pull.as_ref().map(|pull| (bitmap, pull)))
             {
                 let world = self.plan.world as usize;
+                // A compiled grouping is a source-request model, not measured
+                // DRAM/NCCL traffic. Small domains execute the old scalar path.
+                out["dense_xor_pull_grouped_active"] =
+                    (pull.xor_grouping().is_some() && bitmap.owner_len >= 2048).into();
                 let peer_slice_bytes = bitmap.owner_len.div_ceil(64) * 8;
                 let peers = pull.received_slices(world) as u64;
                 out["dense_pull_peer_payload_received_bytes"] = peer_slice_bytes

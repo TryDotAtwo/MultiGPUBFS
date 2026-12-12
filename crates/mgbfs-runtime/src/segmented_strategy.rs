@@ -1424,6 +1424,24 @@ pub fn bitmap_dense_xor_pull_abi_ready() -> bool {
     }
 }
 
+pub fn bitmap_dense_xor_grouped_pull_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_xor_pull_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_xor_grouped_pull_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 fn dense_pull_peer_exchange_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
