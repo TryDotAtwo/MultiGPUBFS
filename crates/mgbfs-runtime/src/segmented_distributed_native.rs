@@ -2197,7 +2197,11 @@ impl SegmentedDistributedBfs {
             .as_mut()
             .ok_or_else(|| "CSR_PACKET_PRODUCER_MISSING".to_owned())
             .and_then(|packet| {
-                packet.configure_csr_adjacency(device as i32, bfs.reserve_bytes, local_claim_supported)
+                packet.configure_csr_adjacency(
+                    device as i32,
+                    bfs.reserve_bytes,
+                    local_claim_supported,
+                )
             });
         ready.agree("csr-adjacency", &configured, None)?;
         configured?;
