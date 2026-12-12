@@ -226,6 +226,19 @@ class AffineCoordinateCertificates(unittest.TestCase):
     changed=certify_affine_basis(coordinates,((1,1),(0,1)))
     self.assertFalse(changed.full_orbit)
     self.assertNotEqual(changed.M[1],coordinates.M[1])
+    import json
+    from multigpubfs.physical_coordinates import AffineLayoutPlan
+    explicit=AffineLayoutPlan(changed,changed.transform,changed.inverse_transform,(),(0,),(1,),(),
+                              None,None,1,'EXPLICIT','UNMEASURED')
+    certificate=dict(prime=prime,origin=list(coordinates.origin),pivot_columns=list(coordinates.pivot_columns),
+                     basis=[list(row) for row in coordinates.basis],
+                     move_linear=[[list(row) for row in matrix] for matrix in coordinates.move_linear],
+                     move_deltas=[list(row) for row in coordinates.move_deltas],domain=coordinates.domain,
+                     adapter=coordinates.adapter_kind,domain_kind='invariant-affine-hull',
+                     full_reachable_orbit_certified=False)
+    wire=json.loads(explicit.native_request(certificate))
+    self.assertEqual((wire['prime'],wire['r'],wire['transform']),(prime,2,[[1,1],[0,1]]))
+    self.assertEqual(explicit.native_lowering,'PENDING_EXPLICIT_LAYOUT_ABI')
     # Full edge/codec conjugacy plus the preceding original BFS proves the
     # same labeled layers without repeating the original graph traversal.
     for rank in range(coordinates.domain):
