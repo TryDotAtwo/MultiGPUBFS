@@ -3137,7 +3137,10 @@ impl PacketRuntime {
             receipt.insert("rotation_rank_action".into(), true.into());
         }
         if let Some(csr) = &self.csr {
-            receipt.insert("csr_adjacency".into(), csr.adjacency_receipt());
+            receipt.insert(
+                "csr_adjacency".into(),
+                csr.adjacency_receipt(self.route_prefetch.is_some()),
+            );
             receipt.insert("csr_packet_batch".into(), csr.packet_batch_receipt());
             receipt.insert("csr_rank_action".into(), true.into());
             receipt.insert("csr_sender_filter".into(), csr.sender_filter_receipt());
