@@ -73,6 +73,40 @@ def test_csr_adaptive_packet_public_dispatch(tmp_path, monkeypatch, tune, world,
         assert selection is None
 
 
+@pytest.mark.parametrize("capable, enabled", [(True, True), (False, True), (True, False)])
+def test_csr_session_reuses_only_supported_workers_and_releases_for_new_mode(tmp_path, monkeypatch, capable, enabled):
+    from multigpubfs.csr import CsrDataset, CsrTraversalResult
+
+    dataset = CsrDataset.from_csr([0, 1, 2, 2], [1, 2], tmp_path / "csr", shards=2)
+    env = {} if enabled else {"MGBFS_CSR_RESIDENT": "0"}
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("mgbfs", env))
+    monkeypatch.setattr(api, "_native_key_info", lambda *args: {
+        "segmented_explicit_csr_v1": True, "segmented_explicit_csr_resident_v1": capable,
+    })
+    releases, launches = [], []
+    monkeypatch.setattr(api.generic_session.Pool, "release_memory", lambda self: releases.append(True))
+
+    def launch(**options):
+        launches.append(options["resident"])
+        return {"csr_resident_workers": options["resident"]}
+
+    monkeypatch.setattr(api, "launch_csr_workers", launch)
+    monkeypatch.setattr(api, "collect_csr_result", lambda dataset, root, output, *args, **kwargs:
+                        CsrTraversalResult(output, {"rank_reports": [{}, {}]}))
+    with open_session(devices=(0, 1), tune="off") as session:
+        first = session.traverse_csr(dataset, root=0, output=tmp_path / "first")
+        second = session.traverse_csr(dataset, root=1, output=tmp_path / "second")
+        assert launches == [capable and enabled] * 2
+        assert len(releases) == (1 if capable and enabled else 2)
+        first_job = json.loads((first.output / "launch.json").read_text())
+        second_job = json.loads((second.output / "launch.json").read_text())
+        assert first_job["root"] != second_job["root"]
+        assert first_job["packet_job_token"] != second_job["packet_job_token"]
+        session._release_csr_memory()
+        session._release_csr_memory()
+        assert len(releases) == 2
+
+
 @pytest.mark.parametrize("all_ranks_cold", [True, False])
 def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypatch, all_ranks_cold):
     from contextlib import nullcontext

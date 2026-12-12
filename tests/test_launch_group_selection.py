@@ -47,3 +47,30 @@ def test_worker_submit_can_retry_when_job_rename_fails(monkeypatch, tmp_path):
         assert published["command"] == "inventory"
     finally:
         worker.log.close()
+
+
+def test_csr_dispatch_uses_rank_argument_and_pins_generation(monkeypatch, tmp_path):
+    import io
+
+    calls = []
+    directory = tmp_path / "worker"
+    directory.mkdir()
+    (directory / "worker.log").write_text("previous query\n")
+
+    def submit(command, args, env):
+        calls.append((command, args, env))
+        return SimpleNamespace(pid=73, sequence=4, worker=worker)
+
+    worker = SimpleNamespace(root=directory, process=SimpleNamespace(poll=lambda: None), submit=submit)
+    pool = SimpleNamespace(generation=3, workers=[worker], select=lambda *args: None)
+    monkeypatch.setattr(m, "_active", pool)
+    selected = m.launch_group_selection("/bin/native", [5], {})
+    command = ["/bin/native", "csr-rank", "manifest", "0", "shard", "bootstrap", "out"]
+    log = io.StringIO()
+    job = m.launch_csr(command, {}, log, [5], selection=selected)
+    assert calls == [("csr-rank", command[2:], {})]
+    assert job.log_offset == len("previous query\n") and job.receipt_log is log
+    assert json.loads(log.getvalue())["resident_pid"] == 73
+    pool.generation += 1
+    with pytest.raises(RuntimeError, match="SELECTION_CHANGED"):
+        m.launch_csr(command, {}, log, [5], selection=selected)
