@@ -349,7 +349,10 @@ impl PositionOrbitDomain {
         Self::compile(start, generators, true, false)
     }
     /// Exact reachable phase span, rather than its Cartesian superdomain.
-    pub fn new_with_prime_phases(start: &[i64], generators: &[Vec<u32>]) -> Result<Self, &'static str> {
+    pub fn new_with_prime_phases(
+        start: &[i64],
+        generators: &[Vec<u32>],
+    ) -> Result<Self, &'static str> {
         let mut domain = Self::compile(start, generators, true, true)?;
         let span = PrimePhaseSpan::compile(&domain, generators)?;
         domain.size = span.size();
@@ -372,7 +375,12 @@ impl PositionOrbitDomain {
             Self::new(start, generators)
         }
     }
-    fn compile(start: &[i64], generators: &[Vec<u32>], cyclic: bool, force_phase: bool) -> Result<Self, &'static str> {
+    fn compile(
+        start: &[i64],
+        generators: &[Vec<u32>],
+        cyclic: bool,
+        force_phase: bool,
+    ) -> Result<Self, &'static str> {
         let n = start.len();
         if n == 0 || n > 64 || generators.is_empty() {
             return Err("BITMAP_ORBIT_SHAPE");
@@ -478,7 +486,10 @@ impl PositionOrbitDomain {
             let phases = span.decode(rank)?;
             let mut state = vec![0; self.elements];
             for (index, (positions, domain)) in self.components.iter().enumerate() {
-                let digit = span.component_indices.iter().position(|&i| i == index)
+                let digit = span
+                    .component_indices
+                    .iter()
+                    .position(|&i| i == index)
                     .map_or(0, |column| u64::from(phases[column]));
                 for (&position, value) in positions.iter().zip(domain.unrank(digit)?) {
                     state[position as usize] = value;
@@ -505,7 +516,9 @@ impl PositionOrbitDomain {
     /// Constant components consume no bits. The least significant bit belongs
     /// to the last nonconstant component.
     pub(crate) fn xor_generator_masks(&self, generators: &[Vec<u32>]) -> Option<Vec<u64>> {
-        if self.prime_phase_span.is_some() { return None; }
+        if self.prime_phase_span.is_some() {
+            return None;
+        }
         if !self.components.iter().all(|(positions, domain)| {
             domain.size() == 1 || (positions.len() == 2 && domain.size() == 2)
         }) {
@@ -650,8 +663,13 @@ impl PositionOrbitDomain {
     pub fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
         let (symbols, metadata, kind) = self.product_device_layout();
         if let Some(span) = &self.prime_phase_span {
-            let mut header = vec![span.prime, span.component_indices.len() as u32,
-                                  span.basis.len() as u32, self.components.len() as u32, 0];
+            let mut header = vec![
+                span.prime,
+                span.component_indices.len() as u32,
+                span.basis.len() as u32,
+                self.components.len() as u32,
+                0,
+            ];
             header.extend(span.pivot_columns.iter().map(|&column| column as u32));
             header.extend(span.basis.iter().flatten().copied());
             header.extend(span.component_indices.iter().map(|&index| index as u32));

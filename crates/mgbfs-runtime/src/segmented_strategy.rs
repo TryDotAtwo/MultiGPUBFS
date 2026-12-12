@@ -866,7 +866,9 @@ pub fn agree_owner_page_geometry(
         return Err("BITMAP_CYCLIC_PHASE_RANK_MISMATCH");
     }
     if bitmap != 0
-        && advertisements.iter().any(|v| (v >> 23) & 1 != (first >> 23) & 1)
+        && advertisements
+            .iter()
+            .any(|v| (v >> 23) & 1 != (first >> 23) & 1)
     {
         return Err("BITMAP_PRIME_PHASE_RANK_MISMATCH");
     }
@@ -1515,9 +1517,14 @@ pub fn bitmap_dense_prime_phase_span_abi_ready() -> bool {
     {
         bitmap_dense_cyclic_phase_abi_ready()
             && !unsafe {
-                libc::dlsym(libc::RTLD_DEFAULT,
-                    b"mgbfs_dense_bitmap_prime_phase_span_abi_v1\0".as_ptr().cast())
-            }.is_null()
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_prime_phase_span_abi_v1\0"
+                        .as_ptr()
+                        .cast(),
+                )
+            }
+            .is_null()
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     false

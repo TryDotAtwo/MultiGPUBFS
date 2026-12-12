@@ -3214,11 +3214,16 @@ impl SegmentedDistributedBfs {
             if product_requested == Some(true) && rank_route_requested == Some(true) {
                 return Err("BITMAP_RANK_ROUTES_MUTUALLY_EXCLUSIVE".into());
             }
-            let prime_phase_requested = std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1");
-            if prime_phase_requested && !crate::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready() {
+            let prime_phase_requested =
+                std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1");
+            if prime_phase_requested
+                && !crate::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready()
+            {
                 return Err("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING".into());
             }
-            if prime_phase_requested || std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1") {
+            if prime_phase_requested
+                || std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1")
+            {
                 if !crate::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready() {
                     return Err("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING".into());
                 }
@@ -3614,7 +3619,8 @@ impl SegmentedDistributedBfs {
             descriptor["packet_product_rank_action"] = serde_json::json!(product_program.is_some());
             descriptor["bitmap_cyclic_phase_requested"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"));
-            descriptor["bitmap_prime_phase_span_requested"] = serde_json::json!(prime_phase_requested);
+            descriptor["bitmap_prime_phase_span_requested"] =
+                serde_json::json!(prime_phase_requested);
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
@@ -5902,7 +5908,11 @@ impl SegmentedDistributedBfs {
         {
             out["bitmap_coordinate_codec"] = "cyclic-phase-product-v1".into();
         }
-        if let Some(span) = self.bitmap.as_ref().and_then(|bitmap| bitmap.prime_phase_span.as_ref()) {
+        if let Some(span) = self
+            .bitmap
+            .as_ref()
+            .and_then(|bitmap| bitmap.prime_phase_span.as_ref())
+        {
             out["bitmap_coordinate_codec"] = "prime-phase-span-v1".into();
             out["bitmap_prime_phase_span"] = span.clone();
         }
