@@ -6042,7 +6042,10 @@ impl SegmentedDistributedBfs {
         {
             out["bitmap_coordinate_codec"] = if affine.get("layout").is_some() {
                 "affine-layout-v1"
-            } else { "affine-coordinates-v1" }.into();
+            } else {
+                "affine-coordinates-v1"
+            }
+            .into();
             out["bitmap_affine_coordinates"] = affine.clone();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
