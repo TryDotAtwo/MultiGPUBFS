@@ -223,6 +223,29 @@ jobs:
           print('VERIFIED_CLEAN_LINUX_PIP_INSTALL_NO_GPU')
           PY
           /tmp/pip-native-clean/bin/python -m pip check
+      - name: Check installed exact coordinate catalog and native ABI without GPU
+        if: inputs.reuse_package_run != ''
+        run: |
+          /tmp/pip-native-clean/bin/python -m pip install pytest
+          consumer="$RUNNER_TEMP/installed-coordinate-consumer"
+          mkdir -p "$consumer"
+          cp tests/test_session_api.py "$consumer/test_session_api.py"
+          cd "$consumer"
+          /tmp/pip-native-clean/bin/python - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          import multigpubfs.api as api
+          from multigpubfs.native_distribution import native_runtime
+          assert Path(api.__file__).is_relative_to(Path('/tmp/pip-native-clean'))
+          native, env = native_runtime()
+          capabilities = json.loads(subprocess.check_output([native, 'key-info'], env=env, text=True))
+          required = ('bitmap_dense_cyclic_phase_v1', 'bitmap_dense_prime_phase_span_v1',
+                      'bitmap_dense_affine_coordinates_v1')
+          assert all(capabilities.get(key) is True for key in required), capabilities
+          print('VERIFIED_INSTALLED_COORDINATE_ABI_NO_GPU')
+          PY
+          /tmp/pip-native-clean/bin/python -m pytest -q --import-mode=importlib \
+            test_session_api.py::test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe
       - name: Preserve wheel and build receipts in GitHub Actions
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
