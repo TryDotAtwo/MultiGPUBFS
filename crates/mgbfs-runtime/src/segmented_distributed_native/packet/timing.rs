@@ -2,9 +2,55 @@
 //! by the two producer slots and the admitted owner lanes.
 
 use super::{Result, RouteTiming};
+use crate::segmented_strategy::{generation_rate_sample, MIN_GENERATION_TIMED_PARENTS};
 use mgbfs_cuda::ffi::cudaEventRecord;
 use serde::Serialize;
 use std::{cell::Cell, ffi::c_void, time::Instant};
+
+pub(super) struct FullTileRouteSamples {
+    parents: u64,
+    cursors: [u64; 3],
+    elapsed_ns: [u64; 3],
+}
+
+impl FullTileRouteSamples {
+    pub(super) fn new(begin: u64, end: u64, batch: u32) -> Option<Self> {
+        let parents = u64::from(batch);
+        if parents < MIN_GENERATION_TIMED_PARENTS {
+            return None;
+        }
+        let full_tiles = end.checked_sub(begin)? / parents;
+        // Leave an untimed tile between samples so a one-tile lookahead
+        // cannot re-record the event pair before the preceding sample is read.
+        if full_tiles < 5 {
+            return None;
+        }
+        Some(Self {
+            parents,
+            cursors: [0, full_tiles / 2, full_tiles - 1].map(|tile| begin + tile * parents),
+            elapsed_ns: [0; 3],
+        })
+    }
+
+    pub(super) fn index(&self, cursor: u64) -> Option<usize> {
+        self.cursors.iter().position(|&selected| selected == cursor)
+    }
+
+    pub(super) fn record(&mut self, index: usize, elapsed_ns: Option<u64>) {
+        self.elapsed_ns[index] = elapsed_ns.unwrap_or(0);
+    }
+
+    pub(super) fn rate(mut self) -> Option<(u32, u64)> {
+        if self.elapsed_ns.contains(&0) {
+            return None;
+        }
+        self.elapsed_ns.sort_unstable();
+        Some((
+            generation_rate_sample(self.elapsed_ns[1], self.parents),
+            3 * self.parents,
+        ))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in super::super) enum PipelineWait {
@@ -175,10 +221,16 @@ impl PipelineTiming {
         }
     }
 
-    pub(super) fn collect_route(&self, slot: usize) {
+    pub(super) fn can_sample_routes(&self) -> bool {
+        self.route.iter().all(Option::is_some)
+    }
+
+    pub(super) fn collect_route(&self, slot: usize) -> Option<u64> {
+        let elapsed = self.route[slot].as_ref().and_then(Interval::read);
         let mut totals = self.route_times.get();
-        totals.add(self.route[slot].as_ref().and_then(Interval::read));
+        totals.add(elapsed);
         self.route_times.set(totals);
+        elapsed
     }
 
     pub(in super::super) fn begin_owner(&self, lane: usize, stream: *mut c_void) {
