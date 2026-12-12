@@ -298,6 +298,15 @@ def test_prime_phase_span_certifies_equal_multiset_phase_domain_and_rejects_nonf
     assert PrimePhaseCoordinates.compile(GraphDefinition.from_dict(data)) is None
 
 
+def _native_affine_certificate(coordinates):
+    return dict(prime=coordinates.prime, origin=list(coordinates.origin),
+                pivot_columns=list(coordinates.pivot_columns), basis=[list(row) for row in coordinates.basis],
+                move_linear=[[list(row) for row in matrix] for matrix in coordinates.move_linear],
+                move_deltas=[list(row) for row in coordinates.move_deltas], domain=coordinates.domain,
+                adapter=coordinates.adapter_kind, domain_kind="invariant-affine-hull",
+                full_reachable_orbit_certified=coordinates.full_orbit)
+
+
 @pytest.mark.parametrize("bit_cost", [0.0, 0.25])
 def test_host_layout_compiler_coalesces_heavy_differences_and_preserves_owners(bit_cost):
     from multigpubfs.affine_coordinates import compile_permutation_coordinates
@@ -348,11 +357,24 @@ def test_host_layout_compiler_coalesces_heavy_differences_and_preserves_owners(b
         frontier = following - seen
         seen.update(frontier)
     assert layers == expected and len(seen) == 32
+    import hashlib
+    import json
+
+    certificate = _native_affine_certificate(coordinates)
+    canonical = json.dumps(certificate, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    wire = plan.native_request(certificate)
+    assert len(wire.encode("ascii")) <= 24 << 10
+    assert json.loads(wire) == dict(schema=1, prime=2, r=5, owner_axes=[4],
+                                   transform=[list(row) for row in plan.transform],
+                                   inverse_transform=[list(row) for row in plan.inverse_transform],
+                                   canonical_digest=hashlib.sha256(canonical).hexdigest())
+    assert plan.execution_status == "HOST_CERTIFICATE_ONLY" and plan.measured_speed_status == "UNVERIFIED"
 
 
 @pytest.mark.parametrize("boundary", ["one-candidate", "work", "deadline", "nontranslation", "singular",
-                                      "owner", "weights"])
+                                      "owner", "weights", "binding", "inverse", "selected", "owner-transform"])
 def test_host_layout_compiler_has_exact_bounded_refusal_and_control(boundary):
+    from dataclasses import replace
     from multigpubfs.affine_coordinates import AffineBudgetExceeded, compile_permutation_coordinates
     from multigpubfs.physical_coordinates import AffineLayoutHardware, certify_affine_basis
 
@@ -377,6 +399,29 @@ def test_host_layout_compiler_has_exact_bounded_refusal_and_control(boundary):
     elif boundary == "owner":
         with pytest.raises(ValueError, match="HARDWARE"):
             coordinates.compile_layout(AffineLayoutHardware(owner_axes=(2, 2)))
-    else:
+    elif boundary == "weights":
         with pytest.raises(ValueError, match="WEIGHTS"):
             coordinates.compile_layout(hardware, generator_weights=(1, float("nan"), 1, 1))
+    else:
+        plan = coordinates.compile_layout(hardware, maximum_candidates=1)
+        certificate = _native_affine_certificate(coordinates)
+        if boundary == "binding":
+            for field in certificate:
+                altered = dict(certificate)
+                altered.pop(field)
+                with pytest.raises(ValueError, match="CANONICAL_BINDING"):
+                    plan.native_request(altered)
+            with pytest.raises(ValueError, match="CANONICAL_BINDING"):
+                plan.native_request(dict(certificate, prime=True))
+        elif boundary == "inverse":
+            altered = replace(plan, inverse_transform=((1, 1, 0), (0, 1, 0), (0, 0, 1)))
+            with pytest.raises(ValueError, match="INVERSE_PROOF"):
+                altered.native_request(certificate)
+        else:
+            transform = ((1, 1, 0), (0, 1, 0), (0, 0, 1)) if boundary == "selected" else (
+                (1, 0, 1), (0, 1, 0), (0, 0, 1))
+            changed = certify_affine_basis(coordinates, transform)
+            altered = replace(plan, transform=transform, inverse_transform=changed.inverse_transform,
+                              coordinates=coordinates if boundary == "selected" else changed)
+            with pytest.raises(ValueError, match="SELECTED_COORDINATES_PROOF" if boundary == "selected" else "OWNER_PROOF"):
+                altered.native_request(certificate)
