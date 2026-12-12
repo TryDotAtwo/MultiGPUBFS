@@ -189,7 +189,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     import hashlib
     from types import SimpleNamespace
 
-    from multigpubfs import distributed_launch, generic_session, launch, native_distribution
+    from multigpubfs import distributed_launch, generic_session, launch, memory_admission, native_distribution
     from multigpubfs.cluster import _cluster_scope
     from multigpubfs.memory_admission import (
         BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI, DENSE_PRIME_PHASE_ARM, DENSE_PRIME_PHASE_ENV,
@@ -213,6 +213,13 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
         *((BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI) if prime_span else ()),
     ), True)
     direct_queries = []
+    requests = []
+    prepare = memory_admission.preliminary_traversal_candidates
+
+    def preliminary(request, load_inventory):
+        prepared = prepare(request, load_inventory)
+        requests.append(prepared.request)
+        return prepared
 
     def assert_local_direct(env):
         assert env[LOCAL_DIRECT_RANK_ENV] == "1"
@@ -238,6 +245,10 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
 
     def profile(_graph, _native, environments, _preset, _fallback, _inventory, _cluster, _deadline, *,
                 candidates, dense_domains, **_):
+        assert requests[-1].graph.digest() == _graph.digest()
+        assert requests[-1].deadline == _deadline
+        assert requests[-1].world == 1 and requests[-1].inventory[0]["device"] == 3
+        assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         assert selected in candidates and "balanced_default" in candidates
         assert dense_domains[selected] == 9
         assert_local_direct(environments[selected])
@@ -298,6 +309,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     monkeypatch.setattr(launch, "native_query", native_query)
     monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
+    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", preliminary)
     monkeypatch.setattr(generic_session, "launch", launch_rank)
 
     port = _port()

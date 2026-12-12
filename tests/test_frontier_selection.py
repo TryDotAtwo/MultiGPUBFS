@@ -32,6 +32,57 @@ def test_dense_traversal_validates_resolved_strategy():
     assert (memory.backend, memory.strategy) == ("permutation_bitmap", "atomic")
 
 
+@pytest.mark.parametrize("archive", [False, True])
+def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(archive):
+    from dataclasses import FrozenInstanceError
+
+    from multigpubfs import memory_admission as policy
+
+    graph = GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4)))
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_CYCLIC_PHASE_ABI, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1", "graph_save_all_states_v1",
+    ), True)
+    caps["segmented_strategies_v1"] = {"batch": True}
+    ranks = [dict(device=device, free_bytes=1 << 20) for device in (7, 3)]
+    env, nodes = {"policy_note": ["original"]}, ["node-b", "node-a"]
+    request = policy.TraversalRequest.build(
+        graph, "maxmemory", "auto", policy.TraversalOutput.requested(archive), caps, env, {},
+        world=2, compact_allowed=True, rank_nodes=nodes, max_seconds=300, deadline=12345.0, inventory=ranks,
+    )
+    caps[policy.BITMAP_CYCLIC_PHASE_ABI] = False
+    caps["segmented_strategies_v1"]["batch"] = False
+    ranks[0]["free_bytes"] = 0
+    ranks.reverse()
+    env["policy_note"][0] = "changed"
+    nodes.reverse()
+    with pytest.raises(FrozenInstanceError):
+        request.deadline = 54321.0
+    assert request.capabilities["segmented_strategies_v1"] == {"batch": True}
+    assert request.environment["policy_note"] == ["original"]
+    assert request.rank_nodes == ("node-b", "node-a")
+    prepared = policy.preliminary_traversal_candidates(
+        request, lambda: pytest.fail("a frozen inventory must not be reacquired"),
+    )
+    baseline = TraversalMemory("segmented24", "batch", "BASELINE", {})
+    arms = prepared.compile(baseline, lambda _: baseline, balanced_key="control")
+    key = policy.DENSE_CYCLIC_PHASE_ARM
+    assert key in arms and f"{key}_materialized" in arms
+    assert {arm.recipe.frontier_bits for arm in arms.values() if arm.recipe is not None} == {3}
+    assert prepared.request.inventory == [dict(device=device, free_bytes=1 << 20) for device in (7, 3)]
+    assert prepared.request.deadline == 12345.0 and prepared.request.max_seconds == 300
+    assert prepared.request.output is policy.TraversalOutput.requested(archive)
+    assert prepared.excluded[policy.DENSE_PRIME_PHASE_ARM]["reason"] == "PRIME_PHASE_NATIVE_ABI_UNAVAILABLE"
+    unsupported = policy.TraversalRequest.build(
+        graph, "balanced", "auto", request.output, {}, {}, {}, world=2, compact_allowed=True,
+    )
+    empty = policy.preliminary_traversal_candidates(
+        unsupported, lambda: pytest.fail("unsupported codecs must retain the lazy exact fallback"),
+    )
+    assert empty.dense is None and not empty.coordinate_arms and empty.request.inventory is None
+
+
 @pytest.mark.parametrize("preset,expected", [("balanced", "compact"), ("maxmemory", "exact")])
 def test_shared_portfolio_can_change_only_the_segmented_exchange(preset, expected):
     from multigpubfs.api import _traversal_exchange_env

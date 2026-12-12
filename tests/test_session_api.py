@@ -174,7 +174,7 @@ def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypa
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory([False, not all_ranks_cold]))
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
@@ -256,7 +256,7 @@ def test_balanced_archive_generator_pair_reuses_only_warm_ranks(tmp_path, monkey
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
@@ -388,7 +388,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, {}))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
@@ -498,7 +498,7 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {"MGBFS_SEGMENT_STRATEGY": "batch"}))
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(api, "run_graph", run_graph)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
@@ -584,7 +584,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     capabilities = {"graph_save_all_states_v1": True} if archive_without_pilots else {}
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
@@ -728,7 +728,7 @@ def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monke
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(api, "run_graph", run_graph)
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api.generic_session.Pool, "release_memory", release)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, features))
@@ -1916,6 +1916,13 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
+    requests = []
+    prepare = memory_admission.preliminary_traversal_candidates
+
+    def preliminary(request, load_inventory):
+        prepared = prepare(request, load_inventory)
+        requests.append(prepared.request)
+        return prepared
 
     def launch(actual, output, *, _native_env, **options):
         if options.get("_prepare_execution_env"):
@@ -1933,6 +1940,11 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                     graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
 
     def choose(_graph, candidates, _preset, _end, _probe, **options):
+        assert requests[-1].deadline == _end
+        assert requests[-1].graph.digest() == _graph.digest()
+        assert requests[-1].inventory == inventory
+        assert requests[-1].world == 2 and requests[-1].same_host
+        assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         recipes = options["dense_recipes"]
         expected_codecs = ((memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
                            if prime_span else (codec,))
@@ -1953,7 +1965,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, features))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", preliminary)
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _g, _n, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
