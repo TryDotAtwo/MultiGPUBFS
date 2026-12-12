@@ -3543,7 +3543,6 @@ impl SegmentedDistributedBfs {
                         && !config.rank_prefilter_enabled()
                         && dense_pull.is_none()
                         && !save_all_states
-                        && !dense::adaptive_owner_swap()
                         && dense::owner_swap_depths().is_empty()
                     {
                         Some(packet::GenerationParentFormat::DenseLocalRanks)
