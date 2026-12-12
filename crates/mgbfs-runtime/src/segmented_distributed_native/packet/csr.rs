@@ -117,6 +117,7 @@ pub(super) const PREEXPANDED_ROUTE_SYMBOL: &[u8] =
 pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
     b"mgbfs_segmented_compact_preexpanded_local_rank_v1\0";
 const BINARY_PARTITION_SYMBOL: &[u8] = b"mgbfs_segmented_compact_csr_binary_partition_v1\0";
+const FILTERED_PARTITION_SYMBOL: &str = "mgbfs_segmented_compact_csr_filtered_partition_v1";
 
 type PrefixFn = unsafe extern "C" fn(
     *const u64,
@@ -203,14 +204,15 @@ impl DeviceSenderFilter {
         scratch: &RawBuffer,
         max_rows: u32,
         stream: *mut c_void,
+        partition: Option<LayerPrefilterFn>,
     ) -> Result<()> {
-        crate::native_fault::begin(
-            "mgbfs_segmented_compact_csr_layer_prefilter_v1",
-            file!(),
-            line!(),
-        );
+        let (route, symbol) = match partition {
+            Some(route) => (route, FILTERED_PARTITION_SYMBOL),
+            None => (self.route, "mgbfs_segmented_compact_csr_layer_prefilter_v1"),
+        };
+        crate::native_fault::begin(symbol, file!(), line!());
         let status = unsafe {
-            (self.route)(
+            route(
                 &args,
                 owner_ends,
                 self.cache.ptr.cast(),
@@ -330,7 +332,11 @@ impl Producer {
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
-            "partition_strategy": if matches!(self.partition, CsrPartition::Binary(_)) { "binary" } else { "stock" },
+            "partition_strategy": match self.partition {
+                CsrPartition::Binary(_) => "binary",
+                CsrPartition::BinaryFiltered(_) => "binary_filtered",
+                _ => "stock",
+            },
             "partition_fallback": match self.partition { CsrPartition::Fallback(reason) => Some(reason), _ => None },
         })
     }
@@ -632,6 +638,7 @@ fn filter_remote_destinations(rows: &mut [u64], local_begin: u64, local_end: u64
 enum CsrPartition {
     Stock,
     Binary(PreexpandedRankRoute),
+    BinaryFiltered(LayerPrefilterFn),
     Fallback(&'static str),
 }
 
@@ -642,8 +649,19 @@ impl CsrPartition {
             Ok("binary") => (),
             _ => return Err("CSR_PACKET_PARTITION_OPTION".into()),
         }
-        if sender_filter != CsrSenderFilter::Off {
-            return Ok(Self::Fallback("sender_filter"));
+        match sender_filter {
+            CsrSenderFilter::HostTile => return Ok(Self::Fallback("sender_filter")),
+            CsrSenderFilter::DeviceLayer => {
+                let symbol = load(b"mgbfs_segmented_compact_csr_filtered_partition_v1\0");
+                return if symbol.is_null() {
+                    Ok(Self::Fallback("binary_filtered_abi_unavailable"))
+                } else {
+                    Ok(Self::BinaryFiltered(unsafe {
+                        std::mem::transmute::<*mut c_void, LayerPrefilterFn>(symbol)
+                    }))
+                };
+            }
+            CsrSenderFilter::Off => (),
         }
         let symbol = load(BINARY_PARTITION_SYMBOL);
         if symbol.is_null() {
@@ -657,7 +675,8 @@ impl CsrPartition {
     fn select(&mut self, world: u32, stock: PreexpandedRankRoute) -> PreexpandedRankRoute {
         match *self {
             Self::Binary(route) if world == 2 => route,
-            Self::Binary(_) => {
+            Self::BinaryFiltered(_) if world == 2 => stock,
+            Self::Binary(_) | Self::BinaryFiltered(_) => {
                 *self = Self::Fallback("world_size");
                 stock
             }
@@ -871,6 +890,10 @@ impl SegmentedDistributedBfs {
             .csr_rank_route
             .ok_or("CSR_PACKET_PREEXPANDED_ROUTE_ABI_UNAVAILABLE")?;
         let route = producer.partition.select(p.world, stock);
+        let filtered_partition = match producer.partition {
+            CsrPartition::BinaryFiltered(route) => Some(route),
+            _ => None,
+        };
         let PacketSourceScratch {
             pageable_metadata,
             spans,
@@ -935,6 +958,7 @@ impl SegmentedDistributedBfs {
         // A new call produces a fresh layer. The same stream orders the reset
         // after any previous work and before the first candidate is marked.
         let filter = device_filter.as_ref();
+        let filter_route = filter.map(|filter| (filter, filtered_partition));
         let mut reset_filter = filter;
 
         for range in work {
@@ -1012,7 +1036,7 @@ impl SegmentedDistributedBfs {
                                 ids,
                                 rows,
                                 tile_rows,
-                                filter,
+                                filter_route,
                                 |stream| {
                                     device.gather(parents_count, edge_begin, rows, ids, stream)
                                 },
@@ -1058,7 +1082,7 @@ impl SegmentedDistributedBfs {
                             ids,
                             retained as u32,
                             tile_rows,
-                            filter,
+                            filter_route,
                             |stream| {
                                 crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
                                     cudaMemcpyAsync(
@@ -1092,7 +1116,7 @@ impl SegmentedDistributedBfs {
                             ids,
                             rows,
                             tile_rows,
-                            filter,
+                            filter_route,
                             |stream| device.gather(parents_count, edge_begin, rows, ids, stream),
                         )?;
                         self.copy_route_metadata(
@@ -1326,7 +1350,7 @@ impl SegmentedDistributedBfs {
         ids: *mut u64,
         rows: u32,
         tile_rows: u32,
-        filter: Option<&DeviceSenderFilter>,
+        filter: Option<(&DeviceSenderFilter, Option<LayerPrefilterFn>)>,
         prepare: impl FnOnce(*mut c_void) -> Result<()>,
     ) -> Result<()> {
         let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
@@ -1371,13 +1395,14 @@ impl SegmentedDistributedBfs {
             error,
             output: output.records.ptr.cast(),
         };
-        if let Some(filter) = filter {
+        if let Some((filter, partition)) = filter {
             filter.launch(
                 args,
                 owners.device_ends.ptr.cast(),
                 scratch.ok_or("CSR_DEVICE_SENDER_FILTER_SCRATCH")?,
                 tile_rows,
                 stream,
+                partition,
             )?;
         } else {
             unsafe {

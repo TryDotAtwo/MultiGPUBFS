@@ -714,14 +714,20 @@ constexpr uint32_t kCsrPartitionThreads = 256;
 constexpr uint32_t kCsrPartitionTileRows = 4096;
 constexpr uint32_t kCsrPartitionScanThreads = 32;
 static_assert(kCsrPartitionTileRows <= kCsrPartitionThreads * kCsrPartitionScanThreads);
+constexpr uint8_t kCsrDiscard = 2;
+
+__device__ bool csr_binary_owner_cut_valid(DenseAdjacentRankArgs args, const uint64_t* owner_ends) {
+    const uint64_t cut = owner_ends[0];
+    return cut && cut < args.domain && owner_ends[1] == args.domain &&
+        (args.owner == 0 ? cut : args.domain - cut) == args.owner_rows;
+}
 
 __global__ void csr_binary_histogram(DenseAdjacentRankArgs args, const uint64_t* owner_ends,
                                     uint32_t* zero_offsets) {
     using Reduce = cub::BlockReduce<uint32_t, kCsrPartitionThreads>;
     __shared__ Reduce::TempStorage temporary;
     const uint64_t cut = owner_ends[0];
-    if (!cut || cut >= args.domain || owner_ends[1] != args.domain ||
-        (args.owner == 0 ? cut : args.domain - cut) != args.owner_rows) {
+    if (!csr_binary_owner_cut_valid(args, owner_ends)) {
         if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(args.error, 8u);
         return;
     }
@@ -771,6 +777,69 @@ __global__ void csr_binary_scatter(DenseAdjacentRankArgs args, const uint64_t* o
         const uint32_t index = goes_to_zero ? zeros_before : args.counts[0] + (row - zeros_before);
         args.output[index] = GenericRouteRecord{id, 0, 0, 0, 0, 0};
     }
+}
+
+// Store both counts in one scalar scan. The tile cannot fill either half.
+__device__ uint64_t csr_live_bin_count(uint8_t bucket) {
+    return bucket == 0 ? uint64_t(1) : (bucket == 1 ? uint64_t(1) << 32 : 0);
+}
+
+__global__ void csr_filtered_bin_histogram(DenseAdjacentRankArgs args, const uint64_t* owner_ends,
+                                         unsigned long long* cache, uint32_t cache_mask,
+                                         uint8_t* classes, uint64_t* offsets) {
+    using Reduce = cub::BlockReduce<uint64_t, kCsrPartitionThreads>;
+    __shared__ Reduce::TempStorage temporary;
+    if (!csr_binary_owner_cut_valid(args, owner_ends)) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(args.error, 8u);
+        return;
+    }
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    uint8_t bucket = kCsrDiscard;
+    if (row < args.parents) {
+        const uint64_t rank = args.parent_locals[row];
+        if (rank >= args.domain) {
+            atomicOr(args.error, 8u);
+        } else {
+            const uint8_t owner = uint8_t(rank >= owner_ends[0]);
+            if (owner == args.owner || !csr_remote_seen(cache, cache_mask, rank)) bucket = owner;
+        }
+        // Persist the cache claim. A second probe would discard the first ID.
+        classes[row] = bucket;
+    }
+    const uint64_t total = Reduce(temporary).Sum(csr_live_bin_count(bucket));
+    if (threadIdx.x == 0) offsets[blockIdx.x] = total;
+}
+
+__global__ void csr_filtered_bin_scan(DenseAdjacentRankArgs args, uint32_t blocks, uint64_t* offsets) {
+    using Scan = cub::BlockScan<uint64_t, kCsrPartitionScanThreads>;
+    __shared__ Scan::TempStorage temporary;
+    const uint32_t block = threadIdx.x;
+    if (*args.error) {
+        if (block == 0) args.counts[0] = args.counts[1] = 0;
+        return;
+    }
+    uint64_t before, total;
+    Scan(temporary).ExclusiveSum(block < blocks ? offsets[block] : 0, before, total);
+    if (block < blocks) offsets[block] = before;
+    if (block == 0) {
+        args.counts[0] = uint32_t(total);
+        args.counts[1] = uint32_t(total >> 32);
+    }
+}
+
+__global__ void csr_filtered_bin_scatter(DenseAdjacentRankArgs args, const uint8_t* classes,
+                                       const uint64_t* offsets) {
+    using Scan = cub::BlockScan<uint64_t, kCsrPartitionThreads>;
+    __shared__ Scan::TempStorage temporary;
+    if (*args.error) return;
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint8_t bucket = row < args.parents ? classes[row] : kCsrDiscard;
+    uint64_t previous;
+    Scan(temporary).ExclusiveSum(csr_live_bin_count(bucket), previous);
+    if (bucket == kCsrDiscard) return;
+    previous += offsets[blockIdx.x];
+    const uint32_t index = bucket == 0 ? uint32_t(previous) : args.counts[0] + uint32_t(previous >> 32);
+    args.output[index] = GenericRouteRecord{args.parent_locals[row], 0, 0, 0, 0, 0};
 }
 
 template<uint32_t Degree, bool Relative, bool Weighted = false>
@@ -1363,6 +1432,41 @@ extern "C" int mgbfs_segmented_compact_csr_layer_prefilter_v1(
             dense_prepare_preexpanded_ranks<true><<<blocks, 256, 0, route_stream>>>(
                 *input, owner_ends, keys, origins, ids, cache, cache_slots - 1);
         }, {0, nullptr, true});
+}
+
+extern "C" int mgbfs_segmented_compact_csr_filtered_partition_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends,
+    unsigned long long* cache, uint32_t cache_slots, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends || !cache || uintptr_t(cache) % alignof(uint64_t) ||
+        cache_slots < 4 || (cache_slots & (cache_slots - 1)) ||
+        !scratch || uintptr_t(scratch) % alignof(uint64_t))
+        return int(cudaErrorInvalidValue);
+    const auto& args = *input;
+    if (args.world != 2 || args.owner >= args.world || args.shards != 1 || args.degree ||
+        args.rank_layout != mgbfs_bitmap_weighted_rank_interval || args.domain < 2 ||
+        !args.owner_rows || args.owner_rows >= args.domain || args.owner_map || !args.parents ||
+        args.parents > args.queue_capacity || args.parents > max_output_rows ||
+        args.parents > kCsrPartitionTileRows || !args.parent_locals || !args.counts ||
+        !args.error || !args.output)
+        return int(cudaErrorInvalidValue);
+    const uint32_t blocks = (args.parents + kCsrPartitionThreads - 1) / kCsrPartitionThreads;
+    // The existing prefiltered radix workspace admits these block counts and classes.
+    const size_t count_bytes = size_t(blocks) * sizeof(uint64_t);
+    if (scratch_bytes < count_bytes + args.parents) return int(cudaErrorInvalidValue);
+    auto* offsets = static_cast<uint64_t*>(scratch);
+    auto* classes = reinterpret_cast<uint8_t*>(offsets + blocks);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    csr_filtered_bin_histogram<<<blocks, kCsrPartitionThreads, 0, cuda_stream>>>(
+        args, owner_ends, cache, cache_slots - 1, classes, offsets);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return int(status);
+    csr_filtered_bin_scan<<<1, kCsrPartitionScanThreads, 0, cuda_stream>>>(args, blocks, offsets);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return int(status);
+    csr_filtered_bin_scatter<<<blocks, kCsrPartitionThreads, 0, cuda_stream>>>(
+        args, classes, offsets);
+    return int(cudaGetLastError());
 }
 
 extern "C" int mgbfs_segmented_compact_preexpanded_local_rank_v1(
