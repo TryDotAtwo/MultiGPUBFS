@@ -311,7 +311,7 @@ class Cluster:
                                        COLD_HISTORY_TMPFS_GROUPS_ABI,
                                        DENSE_COLOR_BITS_ENV, LOCAL_DIRECT_RANK_ABI,
                                        DENSE_COLOR_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS,
-                                       DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV,
+                                       DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, DENSE_AFFINE_ENV,
                                        DENSE_WEIGHTED_ROTATION_ARM,
                                        LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, MIXED_INTERVAL_GENERATION_ENV,
                                        TraversalOutput,
@@ -344,7 +344,7 @@ class Cluster:
             "MGBFS_GENERIC_VRAM_RESERVE_BYTES", "MGBFS_SEGMENT_LAYER_STATS",
             "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH", "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
             "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
-            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV,
+            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, DENSE_AFFINE_ENV,
             "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
             "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
             MIXED_INTERVAL_GENERATION_ENV,
@@ -782,11 +782,11 @@ class Cluster:
                 coordinate_arms = (automatic_coordinate_arms(
                     graph, preset, capabilities, policy_env, manual, load_inventory,
                     compact_allowed=compact_allowed, save_all_states=save_all_states,
-                    diagnostics=coordinate_status,
+                    diagnostics=coordinate_status, deadline=selection_deadline,
                 ) if job["tune"] == "auto" else ())
                 for key, status in coordinate_status.items():
                     excluded.update(status.get("plans_excluded", {}))
-                    if status.get("status") == "EXCLUDED":
+                    if status and status.get("status") != "CANDIDATE":
                         excluded[key] = status
                 if geometry is not None and geometry[1]:
                     memory = candidate
