@@ -999,11 +999,14 @@ __global__ void xor_pull_words(const uint64_t* const* current, uint64_t* visited
             const uint32_t peer = owner ^ (masks[move] & (partitions - 1));
             found |= xor_word_permute(current[peer][word ^ (delta / 64)], delta % 64) & unseen;
         }
-        if (found && next_banks == mgbfs_dense_active_banks) {
-            mgbfs_dense_mark(next, next_banks, word * 64 + __ffsll(found) - 1);
-        }
         next[word] = found;
         visited[word] |= found;
+        // Pull assigns this complete word to one writer. Register its tile
+        // directly: marking a representative bit would atomically rewrite
+        // the word that this lane has already produced in full.
+        if (found && next_banks == mgbfs_dense_active_banks) {
+            mgbfs_dense_register_tile(mgbfs_dense_active(next), word / mgbfs_dense_words_per_tile);
+        }
         count += __popcll(found);
     }
     const auto total = Count(scratch).Sum(count);
@@ -1037,11 +1040,13 @@ __global__ void mixed_pull_words(const uint64_t* const* current, uint64_t* visit
                 }
             }
         }
-        if (found && next_banks == mgbfs_dense_active_banks) {
-            mgbfs_dense_mark(next, next_banks, first + __ffsll(found) - 1);
-        }
         next[word] = found;
         visited[word] = previous | found;
+        // As in XOR Pull, this lane owns the whole output word. The active
+        // index retains its existing atomic deduplication and overflow path.
+        if (found && next_banks == mgbfs_dense_active_banks) {
+            mgbfs_dense_register_tile(mgbfs_dense_active(next), word / mgbfs_dense_words_per_tile);
+        }
         count += __popcll(found);
     }
     const auto total = Count(scratch).Sum(count);
