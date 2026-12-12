@@ -923,7 +923,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  cold_geometry=None
  if (not external and segmented and _path_targets is None and _profile_layers is None and exchange_capable
      and shards is None and _batch is None and segment_rows is None
-     and (not autotune or (_profile_options or {}).get('pilot_limit') is not None)):
+      and (not autotune or any((_profile_options or {}).get(key) is not None
+                              for key in ('startup_deadline','pilot_wall_seconds','pilot_limit')))):
   from .shard_policy import balanced_pack4_geometry
   cold_geometry=balanced_pack4_geometry(graph,len(selected or ()),native_env)
   if cold_geometry is not None:
