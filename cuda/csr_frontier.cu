@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "csr_frontier_access.cuh"
+#include "dense_bitmap_active.cuh"
 #include <cub/block/block_scan.cuh>
 #include <cstddef>
 #include <cstdint>
@@ -24,9 +25,11 @@ struct SaturatingAdd {
     }
 };
 
+template <bool check_locality>
 __global__ void csr_frontier_prefix(const uint64_t* parents, uint32_t rows,
                                     const uint64_t* offsets, uint64_t local_vertices,
-                                    uint64_t edge_count, uint64_t* prefix, uint32_t* error) {
+                                    uint64_t edge_count, uint64_t* prefix, uint32_t* error,
+                                    const uint32_t* remote_rows) {
     using Scan = cub::BlockScan<uint64_t, block_size>;
     __shared__ Scan::TempStorage temporary;
     const uint32_t lane = threadIdx.x;
@@ -34,9 +37,11 @@ __global__ void csr_frontier_prefix(const uint64_t* parents, uint32_t rows,
 
     const SaturatingAdd add;
     uint64_t carry = 0;
+    bool may_cross = false;
     for (uint32_t base = 0; base < rows; base += block_size) {
         const uint32_t index = base + lane;
         uint64_t degree = 0;
+        bool remote = false;
         if (index < rows) {
             const uint64_t parent = parents[index];
             if (parent < local_vertices) {
@@ -44,6 +49,9 @@ __global__ void csr_frontier_prefix(const uint64_t* parents, uint32_t rows,
                 const uint64_t end = offsets[parent + 1];
                 if (begin <= end && end <= edge_count) {
                     degree = end - begin;
+                    if constexpr (check_locality) {
+                        remote = (remote_rows[parent / 32] >> (parent % 32)) & 1u;
+                    }
                 } else {
                     atomicOr(error, invalid_frontier);
                 }
@@ -57,9 +65,62 @@ __global__ void csr_frontier_prefix(const uint64_t* parents, uint32_t rows,
         if (index < rows) prefix[index + 1] = add(carry, end);
         carry = add(carry, stripe_total);
         // All threads finish reading the scan scratch before its next use.
-        __syncthreads();
+        if constexpr (check_locality) {
+            const bool stripe_crosses = __syncthreads_or(remote);
+            may_cross |= stripe_crosses;
+        } else {
+            __syncthreads();
+        }
     }
     if (lane == 0 && carry > edge_count) atomicOr(error, invalid_frontier);
+    if constexpr (check_locality) {
+        if (lane == 0) error[1] = uint32_t(may_cross);
+    }
+}
+
+__global__ void csr_mark_remote_rows(
+    const uint64_t* offsets, const uint64_t* destinations, uint64_t edges,
+    uint64_t owner_begin, uint64_t owner_end, uint32_t* remote_rows) {
+    constexpr uint32_t all_lanes = 0xffffffffu;
+    const uint32_t lane = threadIdx.x % warp_size;
+    const uint64_t step = uint64_t(gridDim.x) * (blockDim.x / warp_size);
+    for (uint64_t row = uint64_t(blockIdx.x) * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+         row < owner_end - owner_begin; row += step) {
+        const uint64_t begin = offsets[row];
+        const uint64_t end = offsets[row + 1];
+        bool remote = begin > end || end > edges;
+        for (uint64_t base = begin; !remote && base < end; base += warp_size) {
+            bool crosses = false;
+            if (lane < end - base) {
+                const uint64_t id = destinations[base + lane];
+                crosses = id < owner_begin || id >= owner_end;
+            }
+            remote = __any_sync(all_lanes, crosses);
+        }
+        if (remote && lane == 0) atomicOr(remote_rows + row / 32, 1u << (row % 32));
+    }
+}
+
+__global__ void csr_claim_local(
+    CsrGatherView slab, uint32_t rows, uint64_t owner_begin, uint64_t owner_end,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    uint32_t* error) {
+    const uint64_t total = slab.prefix[slab.parent_rows];
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < rows; i += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t edge = slab.edge_begin + i;
+        if (edge >= total) {
+            atomicOr(error, invalid_frontier);
+            continue;
+        }
+        const uint64_t id = mgbfs_csr::scalar_destination(
+            slab.parents, slab.parent_rows, slab.offsets, slab.destinations, slab.prefix, edge);
+        if (id < owner_begin || id >= owner_end) {
+            atomicOr(error, invalid_frontier);
+            continue;
+        }
+        mgbfs_dense_claim(visited, frontier, banks, id - owner_begin, accepted);
+    }
 }
 
 __global__ void csr_gather(const uint64_t* parents, uint32_t parent_rows,
@@ -215,8 +276,55 @@ extern "C" int mgbfs_csr_frontier_prefix_v1(
         local_vertices >= max_device_rows || edge_count > max_device_rows) {
         return int(cudaErrorInvalidValue);
     }
-    csr_frontier_prefix<<<1, block_size, 0, static_cast<cudaStream_t>(stream)>>>(
-        parents, rows, offsets, local_vertices, edge_count, prefix, error);
+    csr_frontier_prefix<false><<<1, block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        parents, rows, offsets, local_vertices, edge_count, prefix, error, nullptr);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_csr_frontier_locality_v1(
+    const uint64_t* parents, uint32_t rows, const uint64_t* offsets,
+    uint64_t local_vertices, uint64_t edge_count, uint64_t* prefix,
+    uint32_t* status, const uint32_t* remote_rows, void* stream) {
+    constexpr uint64_t max_device_rows = SIZE_MAX / sizeof(uint64_t);
+    if (!prefix || !status || !remote_rows || rows > max_parent_rows ||
+        (rows && (!parents || !offsets)) || local_vertices >= max_device_rows ||
+        edge_count > max_device_rows) {
+        return int(cudaErrorInvalidValue);
+    }
+    csr_frontier_prefix<true><<<1, block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        parents, rows, offsets, local_vertices, edge_count, prefix, status, remote_rows);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_csr_mark_remote_rows_v1(
+    const uint64_t* offsets, const uint64_t* destinations, uint64_t edges,
+    uint64_t owner_begin, uint64_t owner_end, uint32_t* remote_rows, void* stream) {
+    constexpr uint64_t max_device_rows = SIZE_MAX / sizeof(uint64_t);
+    if (!offsets || !destinations || !remote_rows || owner_end <= owner_begin ||
+        owner_end - owner_begin >= max_device_rows || edges > max_device_rows) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint64_t blocks = (owner_end - owner_begin - 1) / (block_size / warp_size) + 1;
+    const uint32_t grid = blocks < max_grid_blocks ? uint32_t(blocks) : max_grid_blocks;
+    csr_mark_remote_rows<<<grid, block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        offsets, destinations, edges, owner_begin, owner_end, remote_rows);
+    return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_csr_claim_local_v1(
+    const CsrGatherView* slab, uint32_t rows, uint64_t owner_begin, uint64_t owner_end,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    uint32_t* error, void* stream) {
+    if (!slab || !slab->parents || !slab->offsets || !slab->destinations || !slab->prefix ||
+        !slab->parent_rows || slab->parent_rows > max_parent_rows || slab->reserved ||
+        slab->edge_begin > UINT64_MAX - rows || !rows || rows > (1u << 16) ||
+        owner_end <= owner_begin || !visited || !frontier || !mgbfs_dense_banks(banks) ||
+        !accepted || !error) {
+        return int(cudaErrorInvalidValue);
+    }
+    const uint32_t grid = (rows - 1) / block_size + 1;
+    csr_claim_local<<<grid, block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+        *slab, rows, owner_begin, owner_end, visited, frontier, banks, accepted, error);
     return int(cudaGetLastError());
 }
 

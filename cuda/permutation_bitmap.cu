@@ -300,14 +300,7 @@ __global__ void accept_weighted_bitmap_packet(
             atomicOr(error, uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));
             continue;
         }
-        const uint64_t local = rank - owner_begin;
-        auto* word = reinterpret_cast<unsigned long long*>(visited) + local / 64;
-        const auto mask = 1ull << (local % 64);
-        if (atomicOr(word, mask) & mask) continue;
-        mgbfs_dense_mark(frontier, banks, local);
-        const unsigned winners = __activemask();
-        if ((threadIdx.x & 31u) == unsigned(__ffs(int(winners)) - 1))
-            atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
+        mgbfs_dense_claim(visited, frontier, banks, rank - owner_begin, accepted);
     }
 }
 

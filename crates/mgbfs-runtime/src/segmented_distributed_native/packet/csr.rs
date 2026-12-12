@@ -21,6 +21,7 @@ use std::{
 };
 
 const TILE_ROWS: u32 = 4096;
+const LOCAL_CLAIM_ROWS: u32 = 1 << 16;
 const UPLOAD_BYTES: usize = 1 << 20;
 const SENDER_CACHE_SLOTS: u32 = 1 << 16;
 const MAX_PACKET_BATCH_WAVES: u64 = 8;
@@ -126,6 +127,31 @@ type PrefixFn = unsafe extern "C" fn(
     *const u64,
     u64,
     u64,
+    *mut u64,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type LocalityPrefixFn = unsafe extern "C" fn(
+    *const u64,
+    u32,
+    *const u64,
+    u64,
+    u64,
+    *mut u64,
+    *mut u32,
+    *const u32,
+    *mut c_void,
+) -> i32;
+type MarkRemoteRowsFn =
+    unsafe extern "C" fn(*const u64, *const u64, u64, u64, u64, *mut u32, *mut c_void) -> i32;
+type LocalClaimFn = unsafe extern "C" fn(
+    *const CsrGatherView,
+    u32,
+    u64,
+    u64,
+    *mut u64,
+    *mut u64,
+    u32,
     *mut u64,
     *mut u32,
     *mut c_void,
@@ -261,6 +287,13 @@ struct DeviceAdjacency {
     gather_symbol: &'static str,
     gather_fallback: Option<&'static str>,
     fused_fill: Option<FusedFillFn>,
+    locality: Option<CsrLocality>,
+}
+
+struct CsrLocality {
+    remote_rows: RawBuffer,
+    prefix: LocalityPrefixFn,
+    claim: LocalClaimFn,
 }
 
 enum CsrTileInput<'a> {
@@ -287,6 +320,10 @@ pub(super) struct Producer {
     adjacency_reason: &'static str,
     fused_fill_requested: bool,
     fused_fill_fallback: Option<&'static str>,
+    local_claim_requested: bool,
+    local_claim_reason: &'static str,
+    committed_local_chunks: u64,
+    committed_local_edges: u64,
     committed_removed_remote_rows: u64,
     first_committed_removal_depth: Option<u64>,
 }
@@ -309,6 +346,12 @@ impl Producer {
             Err(std::env::VarError::NotPresent) | Ok("staged") => false,
             Ok("fused") => true,
             _ => return Err("CSR_PACKET_FILL_OPTION".into()),
+        };
+        let local_claim_requested = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref()
+        {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
         };
         let bytes = tile_rows as usize * size_of::<u64>();
         Ok(Self {
@@ -334,6 +377,14 @@ impl Producer {
             adjacency_reason: "host_requested",
             fused_fill_requested,
             fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
+            local_claim_requested,
+            local_claim_reason: if local_claim_requested {
+                "host_adjacency"
+            } else {
+                "off"
+            },
+            committed_local_chunks: 0,
+            committed_local_edges: 0,
             committed_removed_remote_rows: 0,
             first_committed_removal_depth: None,
         })
@@ -344,6 +395,7 @@ impl Producer {
         device: i32,
         reserve: u64,
         peer_route: bool,
+        local_claim_supported: bool,
     ) -> Result<()> {
         if self.sender_filter == CsrSenderFilter::DeviceLayer {
             self.device_filter = Some(DeviceSenderFilter::new(device, reserve)?);
@@ -385,6 +437,14 @@ impl Producer {
                         }
                     }
                 }
+                if self.local_claim_requested {
+                    self.local_claim_reason =
+                        if !local_claim_supported || self.sender_filter != CsrSenderFilter::Off {
+                            "owner_configuration"
+                        } else {
+                            adjacency.configure_locality(self.shard.spec(), device, reserve)?
+                        };
+                }
                 self.adjacency = Some(adjacency);
                 self.adjacency_reason = "device_admitted";
             }
@@ -399,6 +459,10 @@ impl Producer {
             .adjacency
             .as_ref()
             .is_some_and(|v| v.fused_fill.is_some());
+        let locality = self
+            .adjacency
+            .as_ref()
+            .and_then(|device| device.locality.as_ref());
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -411,6 +475,11 @@ impl Producer {
             "device_fill_fallback": self.fused_fill_fallback,
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
+            "csr_local_claim": locality.is_some(),
+            "csr_local_claim_reason": self.local_claim_reason,
+            "csr_locality_bytes": locality.map_or(0, |v| v.remote_rows.bytes),
+            "csr_local_direct_chunks": self.committed_local_chunks,
+            "csr_local_direct_edges": self.committed_local_edges,
             "partition_strategy": match self.partition {
                 CsrPartition::Binary(_) => "binary",
                 CsrPartition::BinaryFiltered(_) => "binary_filtered",
@@ -430,6 +499,11 @@ impl Producer {
 
     pub(super) fn commit_packet_batch(&mut self, source_depth: u64, layer: PacketBatchLayer) {
         self.packet_batch.commit(source_depth, layer);
+    }
+
+    pub(super) fn commit_local_claim(&mut self, chunks: u64, edges: u64) {
+        self.committed_local_chunks += chunks;
+        self.committed_local_edges += edges;
     }
 
     pub(super) fn packet_batch_receipt(&self) -> serde_json::Value {
@@ -565,7 +639,68 @@ impl DeviceAdjacency {
             gather_symbol,
             gather_fallback,
             fused_fill: None,
+            locality: None,
         }))
+    }
+
+    fn configure_locality(
+        &mut self,
+        spec: CsrShardSpec,
+        device: i32,
+        reserve: u64,
+    ) -> Result<&'static str> {
+        let prefix = load(b"mgbfs_csr_frontier_locality_v1\0");
+        let mark = load(b"mgbfs_csr_mark_remote_rows_v1\0");
+        let claim = load(b"mgbfs_csr_claim_local_v1\0");
+        if prefix.is_null() || mark.is_null() || claim.is_null() {
+            return Ok("native_abi");
+        }
+        let rows = spec.source_end - spec.source_begin;
+        if rows == 0 {
+            return Ok("empty_shard");
+        }
+        let bytes = usize::try_from(rows.div_ceil(32) * size_of::<u32>() as u64)
+            .map_err(|_| "CSR_LOCALITY_ADDRESS_SPACE")?;
+        let (mut free, mut total) = (0usize, 0usize);
+        crate::generic_native::checked!(cudaMemGetInfo, unsafe {
+            mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
+        })?;
+        if bytes as u64 > (free as u64).saturating_sub(reserve) {
+            return Ok("vram_budget");
+        }
+        let Some(remote_rows) = RawBuffer::try_new(bytes, device)? else {
+            return Ok("vram_allocation");
+        };
+        let stream = ptr::null_mut();
+        let mark = unsafe { std::mem::transmute::<*mut c_void, MarkRemoteRowsFn>(mark) };
+        let launched = crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+            cudaMemsetAsync(remote_rows.ptr, 0, bytes, stream)
+        })
+        .and_then(|()| {
+            crate::native_fault::begin("mgbfs_csr_mark_remote_rows_v1", file!(), line!());
+            let status = unsafe {
+                mark(
+                    self.payload.ptr.cast(),
+                    self.payload.at(self.destinations_at),
+                    spec.edge_count,
+                    spec.source_begin,
+                    spec.source_end,
+                    remote_rows.ptr.cast(),
+                    stream,
+                )
+            };
+            crate::native_fault::finish(status)
+        });
+        let completed = crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+            super::cudaStreamSynchronize(stream)
+        });
+        launched.and(completed)?;
+        self.locality = Some(CsrLocality {
+            remote_rows,
+            prefix: unsafe { std::mem::transmute::<*mut c_void, LocalityPrefixFn>(prefix) },
+            claim: unsafe { std::mem::transmute::<*mut c_void, LocalClaimFn>(claim) },
+        });
+        Ok("device_certified")
     }
 
     fn prepare(
@@ -575,18 +710,35 @@ impl DeviceAdjacency {
         error: *mut u32,
         stream: *mut c_void,
     ) -> Result<()> {
-        crate::native_fault::begin("mgbfs_csr_frontier_prefix_v1", file!(), line!());
-        let status = unsafe {
-            (self.prefix_fn)(
-                self.parents.ptr.cast(),
-                rows,
-                self.payload.ptr.cast(),
-                spec.source_end - spec.source_begin,
-                spec.edge_count,
-                self.prefix.ptr.cast(),
-                error,
-                stream,
-            )
+        let status = if let Some(locality) = &self.locality {
+            crate::native_fault::begin("mgbfs_csr_frontier_locality_v1", file!(), line!());
+            unsafe {
+                (locality.prefix)(
+                    self.parents.ptr.cast(),
+                    rows,
+                    self.payload.ptr.cast(),
+                    spec.source_end - spec.source_begin,
+                    spec.edge_count,
+                    self.prefix.ptr.cast(),
+                    error,
+                    locality.remote_rows.ptr.cast(),
+                    stream,
+                )
+            }
+        } else {
+            crate::native_fault::begin("mgbfs_csr_frontier_prefix_v1", file!(), line!());
+            unsafe {
+                (self.prefix_fn)(
+                    self.parents.ptr.cast(),
+                    rows,
+                    self.payload.ptr.cast(),
+                    spec.source_end - spec.source_begin,
+                    spec.edge_count,
+                    self.prefix.ptr.cast(),
+                    error,
+                    stream,
+                )
+            }
         };
         crate::native_fault::finish(status)?;
         crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
@@ -1091,7 +1243,27 @@ impl SegmentedDistributedBfs {
                     if total > extent.edge_count {
                         return Err("CSR_PACKET_DEVICE_EDGE_COUNT".into());
                     }
-                    (None, total)
+                    // This is the second status word of the parent-prefix
+                    // launch, not one of the per-destination bucket counts.
+                    let may_cross = unsafe { *metadata[0].add(queues + 1) };
+                    if let Some(locality) = device.locality.as_ref().filter(|_| may_cross == 0) {
+                        if total != 0 {
+                            self.claim_csr_local_slab(
+                                transport,
+                                locality,
+                                device.gather_view(parents_count, 0),
+                                extent,
+                                total,
+                                future,
+                                unsafe { metadata[0].add(queues) },
+                                &mut stats,
+                                stop,
+                            )?;
+                        }
+                        (None, 0)
+                    } else {
+                        (None, total)
+                    }
                 } else {
                     let sources = unsafe {
                         slice::from_raw_parts_mut(parents.ptr.cast::<u64>(), parents_count as usize)
@@ -1430,6 +1602,93 @@ impl SegmentedDistributedBfs {
         })?;
         dense.select_locals_into(bitmap, range.bank, begin, rows, ids, error, stream)?;
         Ok(error)
+    }
+
+    fn claim_csr_local_slab(
+        &mut self,
+        transport: &mut PacketRuntime,
+        locality: &CsrLocality,
+        mut view: CsrGatherView,
+        extent: CsrShardSpec,
+        edges: u64,
+        future: u32,
+        host_status: *mut u32,
+        stats: &mut PacketLayerStats,
+        stop: &impl Fn() -> u32,
+    ) -> PacketResult<()> {
+        let bitmap = self.bitmap.as_ref().ok_or("CSR_PACKET_BITMAP_REQUIRED")?;
+        let dense = bitmap.dense.as_ref().ok_or("CSR_PACKET_DENSE_REQUIRED")?;
+        // A nonempty parent slab implies that the single Dense counter
+        // extent already exists. The same counter is used by packet owners.
+        let counter = self.segments[0]
+            .first()
+            .ok_or("CSR_PACKET_DENSE_COUNTER")?
+            .counts
+            .at(future as usize * size_of::<u64>());
+        let visited = bitmap.bits.ptr.cast();
+        let frontier = dense.bank(future);
+        let banks = dense.destination_kind();
+        let error = self.send[0]
+            .counts
+            .at::<u32>(self.send[0].counts.bytes - PACKET_ROUTE_STATUS_BYTES);
+        let stream = self.route_stream.ptr;
+        // The parent status was zero and only this stream writes this word.
+        // Each bounded claim drains before reuse of the source slab and Seal.
+        while view.edge_begin < edges {
+            check_packet_stop(stop)?;
+            let rows = (edges - view.edge_begin).min(u64::from(LOCAL_CLAIM_ROWS)) as u32;
+            crate::native_fault::begin("mgbfs_csr_claim_local_v1", file!(), line!());
+            let status = unsafe {
+                (locality.claim)(
+                    &view,
+                    rows,
+                    extent.source_begin,
+                    extent.source_end,
+                    visited,
+                    frontier,
+                    banks,
+                    counter,
+                    error,
+                    stream,
+                )
+            };
+            crate::native_fault::finish(status)?;
+            crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
+                cudaMemcpyAsync(
+                    host_status.cast(),
+                    error.cast(),
+                    size_of::<u32>(),
+                    2,
+                    stream,
+                )
+            })?;
+            if let Some(prefetch) = &transport.route_prefetch {
+                prefetch.ready[0].record(&self.route_stream)?;
+            }
+            self.wait_for_source_route(transport, 0, future, stats, stop, true)?;
+            if unsafe { *host_status } != 0 {
+                return Err("CSR_PACKET_LOCAL_CLAIM_STATUS".into());
+            }
+            view.edge_begin += u64::from(rows);
+            stats.rank_prefilter.csr_local_chunks += 1;
+        }
+        stats.rank_prefilter.csr_local_edges += edges;
+        stats.candidates = stats
+            .candidates
+            .checked_add(edges)
+            .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+        stats.waves += edges.div_ceil(u64::from(LOCAL_CLAIM_ROWS));
+        if !stats.sent.is_empty() {
+            stats.sent[self.rank as usize] += edges;
+            stats.received[self.rank as usize] += edges;
+        }
+        if self.input_stats_active() {
+            let chunks = edges.div_ceil(u64::from(LOCAL_CLAIM_ROWS));
+            self.input_valid += edges;
+            self.input_raw_elements += edges;
+            self.input_raw_tiles += chunks;
+        }
+        Ok(())
     }
 
     fn start_csr_route(

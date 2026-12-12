@@ -2186,11 +2186,19 @@ impl SegmentedDistributedBfs {
         )?;
         // All mandatory graph, frontier and transport allocations are live.
         // Each rank may keep a different CSR tier without changing the owner map.
+        let local_claim_supported = bfs.capacity_limit.is_none()
+            && bfs
+                .bitmap
+                .as_ref()
+                .and_then(|bitmap| bitmap.dense.as_ref())
+                .is_some_and(|dense| !dense.colored());
         let configured = bfs
             .packet
             .as_mut()
             .ok_or_else(|| "CSR_PACKET_PRODUCER_MISSING".to_owned())
-            .and_then(|packet| packet.configure_csr_adjacency(device as i32, bfs.reserve_bytes));
+            .and_then(|packet| {
+                packet.configure_csr_adjacency(device as i32, bfs.reserve_bytes, local_claim_supported)
+            });
         ready.agree("csr-adjacency", &configured, None)?;
         configured?;
         Ok(bfs)
