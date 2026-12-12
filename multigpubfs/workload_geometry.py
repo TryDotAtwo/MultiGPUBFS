@@ -21,6 +21,7 @@ _INDEPENDENT_LOCAL_ELEMENTS = 256_000
 _INDEPENDENT_COEFFICIENT_WORK = 250_000
 _BINARY_NEAREST_WORK = 16_000_000
 _XOR_RELATION_OPTIONS = 64
+_XOR_RELATION_COMPILE_WORK = 250_000
 _XOR_RELATION_HISTOGRAM_WORK = 250_000
 
 
@@ -2540,13 +2541,17 @@ class XorGeneratorRelations:
             if mask:
                 labels = redundant if mask & (mask - 1) else unit_labels
                 labels.setdefault(mask, label)
-        if (len(unit_labels) != len(orbit.basis) or not redundant
-                or len(redundant) >= _XOR_RELATION_OPTIONS):
+        if len(unit_labels) != len(orbit.basis) or not redundant:
             return None
 
         # Redundant moves in disjoint supports can be optimized separately.
         supports = []
+        work_left = _XOR_RELATION_COMPILE_WORK
         for mask in redundant:
+            check()
+            work_left -= len(supports)
+            if work_left < 0:
+                return None
             merged = mask
             independent = []
             for support in supports:
@@ -2557,10 +2562,14 @@ class XorGeneratorRelations:
             supports = [*independent, merged]
 
         blocks = []
-        limit = _XOR_RELATION_OPTIONS
         for support in supports:
+            check()
+            work_left -= len(redundant)
+            if work_left < 0:
+                return None
             moves = tuple((mask, label) for mask, label in redundant.items() if mask & support)
-            if limit == 0:
+            # Distinct nonzero moves already give this many distinct deltas.
+            if len(moves) >= _XOR_RELATION_OPTIONS:
                 return None
             # Only the resulting XOR delta affects which unit moves remain.
             # A bounded BFS keeps the shortest redundant word for each delta,
@@ -2569,14 +2578,16 @@ class XorGeneratorRelations:
             pending = [0]
             for delta in pending:
                 check()
+                work_left -= len(moves)
+                if work_left < 0:
+                    return None
                 for mask, label in moves:
                     child = delta ^ mask
                     if child not in minimum:
-                        if len(minimum) == limit:
+                        if len(minimum) == _XOR_RELATION_OPTIONS:
                             return None
                         minimum[child] = (*minimum[delta], label)
                         pending.append(child)
-            limit -= len(minimum)
             blocks.append((support, tuple(minimum.items())))
         return cls(orbit, unit_labels, (orbit.domain - 1) ^ sum(supports), tuple(blocks))
 
