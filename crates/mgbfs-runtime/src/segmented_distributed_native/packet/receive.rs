@@ -3,6 +3,7 @@
 use super::owner_banks::{OwnerBanks, OwnerLease, OwnerSource};
 use super::*;
 use crate::segmented_distributed_native::window::artifact_stop_code;
+use std::mem::size_of;
 
 #[derive(Clone, Copy)]
 pub(super) struct WireContext {
@@ -43,7 +44,11 @@ impl ReceiveSlot {
             } else {
                 Some(Buffer::new(decoded, device)?)
             },
-            header: PinnedStatus::try_new(header)?,
+            header: if header == 0 {
+                None
+            } else {
+                PinnedStatus::try_new(header)?
+            },
             events: if ring {
                 Some((PacketEvent::new(device)?, PacketEvent::new(device)?))
             } else {
@@ -55,6 +60,42 @@ impl ReceiveSlot {
             parked: VecDeque::new(),
             remaining: 0,
         })
+    }
+
+    pub(super) fn init_csr_row_counts(&self, capacity: u32) -> Result<()> {
+        // RankGlobal decode writes only the record plane. Reuse the unused
+        // states tail as an immutable exact count table for every RX slot.
+        // Even when slot zero decodes again, its writes end before the table.
+        let counts = self.csr_row_count(capacity, 1)?;
+        let mut tile = vec![0u32; (capacity as usize).min(16 * 1024)];
+        for start in (0..capacity as usize).step_by(tile.len()) {
+            let len = tile.len().min(capacity as usize - start);
+            for (offset, value) in tile[..len].iter_mut().enumerate() {
+                *value = (start + offset + 1) as u32;
+            }
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(
+                    counts.add(start).cast(),
+                    tile.as_ptr().cast(),
+                    len * size_of::<u32>(),
+                    1,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn csr_row_count(&self, capacity: u32, rows: u32) -> Result<*mut u32> {
+        let decoded = self.decoded.as_ref().ok_or("CSR_HEADERLESS_DECODED")?;
+        if rows == 0 || rows > capacity {
+            return Err("CSR_HEADERLESS_ROW_COUNT".into());
+        }
+        let capacity = capacity as usize;
+        let tail = capacity * size_of::<GenericRouteRecord>();
+        if tail + capacity * size_of::<u32>() > decoded.bytes {
+            return Err("CSR_HEADERLESS_COUNT_BUFFER".into());
+        }
+        Ok(decoded.at(tail + (rows as usize - 1) * size_of::<u32>()))
     }
 
     fn events(&self) -> Result<&(PacketEvent, PacketEvent)> {
@@ -134,12 +175,7 @@ impl PacketRuntime {
         {
             return Err("SEGMENT_PACKET_UNEXPECTED_GRANT".into());
         }
-        let layout = PacketBytes::new(
-            packet.descriptors,
-            packet.rows,
-            self.wire_record_bytes,
-            self.wire_payload_bytes,
-        )?;
+        let layout = self.wire_layout(packet.descriptors, packet.rows)?;
         let stream = self.exchange_stream()?.ptr;
         let peer = if source {
             packet.destination
@@ -218,21 +254,20 @@ impl PacketRuntime {
         stream: &Stream,
     ) -> Result<()> {
         let slot = &self.rx[index];
-        let header = PacketBytes::new(
-            packet.descriptors,
-            packet.rows,
-            self.wire_record_bytes,
-            self.wire_payload_bytes,
-        )?
-        .header;
+        let header = self.wire_layout(packet.descriptors, packet.rows)?.header;
         if let (Some(codec), Some(decoded)) = (self.config.codec, slot.decoded.as_ref()) {
+            let states = if self.config.csr_headerless {
+                ptr::null_mut()
+            } else {
+                decoded.at(packet.rows as usize * 32)
+            };
             crate::generic_native::checked!(segmented_packet_decode, unsafe {
                 codec.transform(
                     slot.payload.ptr,
                     packet.descriptors,
                     packet.rows,
                     ctx.elements,
-                    decoded.at(packet.rows as usize * 32),
+                    states,
                     decoded.ptr,
                     slot.payload.at(header),
                     1,
@@ -256,28 +291,34 @@ impl PacketRuntime {
         stats: &mut PacketLayerStats,
     ) -> Result<()> {
         let slot = &self.rx[index];
-        let layout = PacketBytes::new(
-            packet.descriptors,
-            packet.rows,
-            self.wire_record_bytes,
-            self.wire_payload_bytes,
-        )?;
+        let layout = self.wire_layout(packet.descriptors, packet.rows)?;
         let header = layout.header;
-        let incoming_header = if let Some(pinned) = &slot.header {
-            unsafe { std::slice::from_raw_parts(pinned.ptr.cast::<u8>(), header) }
+        let csr_rows = if self.config.csr_headerless {
+            let count = self.rx[0].csr_row_count(ctx.queue_capacity, packet.rows)?;
+            self.incoming_runs.clear();
+            self.incoming_runs.push(ShardRun {
+                shard: 0,
+                rows: packet.rows,
+            });
+            Some(count)
         } else {
-            self.header.resize(header, 0);
-            crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(self.header.as_mut_ptr().cast(), slot.payload.ptr, header, 2)
-            })?;
-            &self.header
+            let incoming_header = if let Some(pinned) = &slot.header {
+                unsafe { std::slice::from_raw_parts(pinned.ptr.cast::<u8>(), header) }
+            } else {
+                self.header.resize(header, 0);
+                crate::generic_native::checked!(cudaMemcpy, unsafe {
+                    cudaMemcpy(self.header.as_mut_ptr().cast(), slot.payload.ptr, header, 2)
+                })?;
+                &self.header
+            };
+            decode_runs(
+                incoming_header,
+                packet.rows,
+                ctx.shards,
+                &mut self.incoming_runs,
+            )?;
+            None
         };
-        decode_runs(
-            incoming_header,
-            packet.rows,
-            ctx.shards,
-            &mut self.incoming_runs,
-        )?;
         let rows = packet.rows as usize;
         let direct_pack4 = self.config.pack4_wire_owner.is_some();
         let byte_wire = self.config.byte_wire_owner.is_some();
@@ -298,13 +339,15 @@ impl PacketRuntime {
                     None => slot.payload.at(header + offset * self.wire_record_bytes),
                 },
                 states: match &slot.decoded {
+                    Some(_) if csr_rows.is_some() => ptr::null_mut(),
                     Some(decoded) => decoded.at(rows * 32 + offset * ctx.width),
                     None if direct_pack4 || byte_wire => ptr::null_mut(),
                     None => slot.payload.at(layout.states + offset * ctx.width),
                 },
-                counts: slot
-                    .payload
-                    .at((index + 1) * SHARD_DESCRIPTOR_BYTES - std::mem::size_of::<u32>()),
+                counts: csr_rows.unwrap_or_else(|| {
+                    slot.payload
+                        .at((index + 1) * SHARD_DESCRIPTOR_BYTES - size_of::<u32>())
+                }),
             };
             self.incoming_owner.push(PacketOwnerShard {
                 shard: run.shard as usize,

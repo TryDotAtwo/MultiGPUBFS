@@ -3036,7 +3036,8 @@ impl SegmentedDistributedBfs {
                                 config.enable_csr_ranks(spec.vertex_count, p.world, rank)
                             }
                         })
-                        .ok_or("SEGMENTED_CSR_COMPACT_NATIVE_ABI_MISSING")?,
+                        .ok_or("SEGMENTED_CSR_COMPACT_NATIVE_ABI_MISSING")?
+                        .configure_csr_rank_wire(&p)?,
                 );
                 weighted_owners = Some(owners);
             } else if let Some(
@@ -3561,6 +3562,9 @@ impl SegmentedDistributedBfs {
             }
             if let Some(root) = csr_root {
                 descriptor["explicit_csr_root"] = root.into();
+                if let Some(wire) = packet_config.and_then(PacketConfig::csr_rank_wire) {
+                    descriptor["csr_rank_wire"] = wire.into();
+                }
             }
             Ok((
                 p,
