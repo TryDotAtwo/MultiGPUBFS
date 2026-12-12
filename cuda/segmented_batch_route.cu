@@ -599,6 +599,18 @@ extern "C" int mgbfs_segmented_dense_origins(const uint32_t* offsets,uint32_t wo
 
 #include "dense_adjacent_rank.cuh"
 
+// This type is part of the dynamically loaded fused CSR C ABI.
+struct CsrGatherView {
+    const uint64_t* parents;
+    const uint64_t* offsets;
+    const uint64_t* destinations;
+    const uint64_t* prefix;
+    uint64_t edge_begin;
+    uint32_t parent_rows;
+    uint32_t reserved;
+};
+static_assert(sizeof(CsrGatherView) == 48);
+
 namespace {
 
 // Borrow the unused radix output before sorting. The cache keeps the first
@@ -664,17 +676,6 @@ __device__ bool csr_remote_seen(unsigned long long* cache, uint32_t mask, uint64
     }
     return false;
 }
-
-struct CsrGatherView {
-    const uint64_t* parents;
-    const uint64_t* offsets;
-    const uint64_t* destinations;
-    const uint64_t* prefix;
-    uint64_t edge_begin;
-    uint32_t parent_rows;
-    uint32_t reserved;
-};
-static_assert(sizeof(CsrGatherView) == 48);
 
 __device__ __forceinline__ uint64_t route_destination(const uint64_t* ids, uint32_t row) {
     return ids[row];
