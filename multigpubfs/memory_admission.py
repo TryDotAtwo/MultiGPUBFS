@@ -113,12 +113,13 @@ WIDE_SENDER_FILTER_CONTROLS = {
 MAX_DENSE_PULL_WORKSPACE_BYTES = 32 << 20
 DENSE_PULL_SPARSE_ENV = "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE"
 COMPACT_CAROUSEL_ARM = "segmented_exchange_compact_carousel"
+BALANCED_COMPACT_CONTROL_ARM = "balanced_exchange_compact_control"
 
 
 def compact_carousel_control(candidates):
     # A hash generation control replaces the ordinary compact recipe when
     # both would execute the same work. Neither uses adaptive delegation.
-    return next((key for key in ("segmented_exchange_compact", BOUNDARY_WIDE_FILTER_CONTROL,
+    return next((key for key in (BALANCED_COMPACT_CONTROL_ARM, "segmented_exchange_compact", BOUNDARY_WIDE_FILTER_CONTROL,
                                  WIDE_SENDER_FILTER_CONTROL)
                  if key in candidates), None)
 
@@ -1720,6 +1721,34 @@ def _loop_free_hash_arm(graph, memory, capabilities, env, *, world, save_all_sta
     ), "balanced")
 
 
+def _segmented_traversal_routes(graph, memory, preset, capabilities, env, *, world, compact_allowed,
+                                save_all_states, reduced):
+    generation = adaptive_hash_generation(
+        memory, capabilities, env, compact_allowed=compact_allowed, save_all_states=save_all_states,
+    )
+    generation.update(_wide_sender_filter_arms(
+        graph, memory, capabilities, env, world=world, compact_allowed=compact_allowed,
+        save_all_states=save_all_states, reduced=reduced,
+    ))
+    exchange = _alternate_segmented_exchange(
+        memory, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
+    )
+    if exchange is not None and exchange[0] == "segmented_exchange_compact":
+        # Delegation's off arm pins the ordinary producer. Preserve a
+        # separate compact arm when its native route certifies fewer moves.
+        duplicates_control = "hash_generation_control" in generation
+        compact_boundaries = (
+            duplicates_control and not save_all_states and memory.backend == "segmented24"
+            and memory.strategy == "batch" and capabilities.get("segmented_compact_loop_free_route_v1") is True
+            and memory.workers.generation_transfer is None and memory.workers.wide_sender_filter is None
+            and "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" not in env and WIDE_SENDER_FILTER_ENV not in env
+            and _certified_adjacent_boundaries(graph, Counter(graph.start))
+        )
+        if BOUNDARY_WIDE_FILTER_CONTROL in generation or (duplicates_control and not compact_boundaries):
+            exchange = None
+    return generation, exchange
+
+
 def cold_history_available(capabilities, env, *, save_all_states):
     strategies = capabilities.get("segmented_strategies_v1")
     archive_admitted = not save_all_states or all(capabilities.get(feature) is True for feature in (
@@ -1808,34 +1837,13 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                                        else (balanced, "balanced"))
         reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,
                                           save_all_states=save_all_states)
-        generation = adaptive_hash_generation(
-            baseline, capabilities, env, compact_allowed=compact_allowed, save_all_states=save_all_states,
-        )
-        generation.update(_wide_sender_filter_arms(
-            graph, baseline, capabilities, env, world=world, compact_allowed=compact_allowed,
+        generation, exchange = _segmented_traversal_routes(
+            graph, baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
             save_all_states=save_all_states, reduced=reduced,
-        ))
-        exchange = _alternate_segmented_exchange(
-            baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
         )
         if exchange is not None:
             key, arm = exchange
-            # Delegation's off arm pins the ordinary producer. Preserve a
-            # separate compact arm when its native route certifies fewer moves.
-            duplicates_control = (
-                key == "segmented_exchange_compact" and "hash_generation_control" in generation
-            )
-            compact_boundaries = (
-                duplicates_control and not save_all_states
-                and arm.memory.backend == "segmented24" and arm.memory.strategy == "batch"
-                and capabilities.get("segmented_compact_loop_free_route_v1") is True
-                and arm.memory.workers.generation_transfer is None and arm.memory.workers.wide_sender_filter is None
-                and "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS" not in env and WIDE_SENDER_FILTER_ENV not in env
-                and _certified_adjacent_boundaries(graph, Counter(graph.start))
-            )
-            duplicate_boundary = key == "segmented_exchange_compact" and BOUNDARY_WIDE_FILTER_CONTROL in generation
-            if not duplicate_boundary and (not duplicates_control or compact_boundaries):
-                arms[key] = arm
+            arms[key] = arm
         alternate = alternate_hash_dedup(baseline, capabilities, env, save_all_states=save_all_states)
         if alternate is not None:
             arms[HASH_DEDUP_ALTERNATE] = TraversalArm(alternate, preset)
@@ -1874,6 +1882,34 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 hybrid = replace(mapped, workers=replace(mapped.workers, hash_index_vram_bytes=None))
                 arms["hash_index_hybrid"] = TraversalArm(hybrid, preset)
 
+    if (automatic and world > 1 and compact_allowed and not save_all_states
+            and capabilities.get("segmented_packet_transport_v1") is True
+            and capabilities.get("segmented_exact_exchange_v1") is True
+            and not explicit_frontier_environment(env)
+            and balanced.launch_options.get("transport") is None
+            and "packet_slots" not in balanced.launch_options):
+        if preset == "balanced":
+            control = arms.get(compact_carousel_control(arms))
+        else:
+            # Keep Balanced's actual launch preset and representation. Its
+            # one-slot recipe can share a name with a different MaxMemory arm.
+            balanced_reduced = reduced_hash_generators(
+                graph, balanced, capabilities, env, save_all_states=save_all_states,
+            )
+            routes, exchange = _segmented_traversal_routes(
+                graph, balanced, "balanced", capabilities, env, world=world, compact_allowed=compact_allowed,
+                save_all_states=save_all_states, reduced=balanced_reduced,
+            )
+            control = exchange[1] if exchange is not None else None
+            if control is None and (key := compact_carousel_control(routes)) is not None:
+                control = TraversalArm(routes[key], "balanced")
+            if control is not None:
+                arms[BALANCED_COMPACT_CONTROL_ARM] = control
+        if control is not None and control.memory.launch_options.get("transport") == "compact":
+            # Native admission charges the extra transport windows before launch.
+            workers = replace(control.memory.workers, compact_packet_slots="3")
+            arms[COMPACT_CAROUSEL_ARM] = replace(control, memory=replace(control.memory, workers=workers))
+
     # This also pins the device-only recipes on workers that previously
     # defaulted to 512 MiB of mapped RAM on every rank.
     if "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env and bounded_hash_available(capabilities, env):
@@ -1883,18 +1919,6 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                     and memory.workers.hash_index_host_bytes is None):
                 workers = replace(memory.workers, hash_index_host_bytes="0")
                 arms[key] = replace(arm, memory=replace(memory, workers=workers))
-
-    if (automatic and preset == "balanced" and world > 1 and compact_allowed and not save_all_states
-            and capabilities.get("segmented_packet_transport_v1") is True
-            and capabilities.get("segmented_exact_exchange_v1") is True
-            and not explicit_frontier_environment(env)
-            and baseline.launch_options.get("transport") is None
-            and "packet_slots" not in baseline.launch_options):
-        control = arms.get(compact_carousel_control(arms))
-        if control is not None and control.memory.launch_options.get("transport") == "compact":
-            # Native admission charges the extra transport windows before launch.
-            workers = replace(control.memory.workers, compact_packet_slots="3")
-            arms[COMPACT_CAROUSEL_ARM] = replace(control, memory=replace(control.memory, workers=workers))
 
     if dense is not None:
         domain, certified = dense_geometry
