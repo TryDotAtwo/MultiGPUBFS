@@ -416,8 +416,8 @@ def _capture_rank_failure(jobs,output,error,*,when):
 
 
 def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_seconds,
-                       packet_control_addr=None,phase_files=None):
- """Launch detached local CSR ranks; callers validate rank reports separately.
+                       packet_control_addr=None,phase_files=None,resident=False):
+ """Launch local CSR ranks; callers validate rank reports separately.
 
  Each command contains the native arguments starting with 'csr-rank', ordered
  by rank. All ranks use the same manifest and a fresh attempt bootstrap path.
@@ -455,23 +455,39 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
   env.update({_PACKET_ADDR:address,_PACKET_BIND:address})
   env.setdefault(_PACKET_RING,'3')
   env.setdefault(_PACKET_RX,'3')
- jobs=[];started=time.monotonic()
+ jobs=[];logs=[];selection=None;started=time.monotonic()
  try:
+  if resident:
+   from .generic_session import launch_group_selection
+   selection=launch_group_selection(str(executable),devices,env)
+   if selection is None:raise RuntimeError('CSR_RESIDENT_SESSION_UNAVAILABLE')
   for rank,command in enumerate(commands):
-   with (output/f'rank-{rank}.log').open('x') as log:
+   log=(output/f'rank-{rank}.log').open('x');logs.append(log)
+   rank_env=_rank_environment(env,devices,rank,phase_files[rank])
+   if resident:
+    from .generic_session import launch_csr
+    jobs.append(launch_csr([str(executable),*command],rank_env,log,devices,selection=selection))
+   else:
     jobs.append(subprocess.Popen([str(executable),*command],
-                env=_rank_environment(env,devices,rank,phase_files[rank]),
+                env=rank_env,
                 stdout=log,stderr=subprocess.STDOUT))
-  _supervise_rank_jobs(jobs,output,started,max_seconds,phase_files=phase_files,setup_timeout=600)
+  _supervise_rank_jobs(jobs,output,started,max_seconds,
+                       phase_files=None if resident else phase_files,setup_timeout=600)
  except BaseException as error:
   try:
    _capture_rank_failure(jobs,output,error,when='before_cleanup')
   finally:
-   survivors=_stop_rank_jobs(jobs)
+   if selection is None:survivors=_stop_rank_jobs(jobs)
+   else:
+    from .generic_session import invalidate_launch_group
+    survivors=invalidate_launch_group(selection)
    if survivors:error.args=(str(error)+'; DISTRIBUTED_TEARDOWN_INCOMPLETE pids='+repr(survivors),)
    _capture_rank_failure(jobs,output,error,when='after_cleanup')
   raise
- return {'launch_wall_seconds':time.monotonic()-started,'rank_worker_pids':[job.pid for job in jobs]}
+ finally:
+  for log in logs:log.close()
+ return {'launch_wall_seconds':time.monotonic()-started,'rank_worker_pids':[job.pid for job in jobs],
+         'csr_resident_workers':resident}
 
 
 def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):

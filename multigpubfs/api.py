@@ -339,6 +339,7 @@ class BfsSession:
         self._scope = None
         self._pool = None
         self._path_ran = False
+        self._csr_resident_active = False
         self._execution_profiles = {}
 
     def __enter__(self):
@@ -364,6 +365,7 @@ class BfsSession:
             self._pool = None
             self._local_devices = None
             self._packet_address = None
+            self._csr_resident_active = False
             self._execution_profiles.clear()
             try:
                 return scope.__exit__(*exc)
@@ -376,6 +378,11 @@ class BfsSession:
 
             torch.cuda.empty_cache()
             self._path_ran = False
+
+    def _release_csr_memory(self):
+        if self._csr_resident_active:
+            self._pool.release_memory()
+            self._csr_resident_active = False
 
     def _output(self, requested):
         if self._scope is None:
@@ -524,14 +531,18 @@ class BfsSession:
             )
             single_gpu = len(devices) == 1
             capability = "segmented_explicit_csr_local_v1" if single_gpu else "segmented_explicit_csr_v1"
-            if _native_key_info(native, env).get(capability) is not True:
+            capabilities = _native_key_info(native, env)
+            if capabilities.get(capability) is not True:
                 code = "CSR_LOCAL_NATIVE_ABI_UNAVAILABLE" if single_gpu else "CSR_NATIVE_ABI_UNAVAILABLE"
                 raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
+            resident = (capabilities.get("segmented_explicit_csr_resident_v1") is True
+                        and env.get("MGBFS_CSR_RESIDENT", "1") != "0")
             packet_env = _adaptive_packet_environment(env, len(devices)) if self._tune == "auto" else None
 
             destination = self._output(output)
             self._release_path_memory()
-            self._pool.release_memory()
+            if not resident or not self._csr_resident_active:
+                self._pool.release_memory()
             destination.mkdir(parents=True, exist_ok=False)
             configuration = destination / "launch.json"
             configuration.write_text(json.dumps(manifest), encoding="utf-8")
@@ -546,10 +557,19 @@ class BfsSession:
                     executable=native, executable_env=env if packet_env is None else packet_env,
                     commands=commands, devices=devices,
                     output=destination, max_seconds=seconds,
+                    resident=resident,
                 )
-            result = collect_csr_result(
-                dataset, root, destination, rank_paths, archive_layers=save_all_states, devices=devices,
-            )
+            try:
+                result = collect_csr_result(
+                    dataset, root, destination, rank_paths, archive_layers=save_all_states, devices=devices,
+                )
+            except BaseException:
+                if resident:
+                    selection = (self._pool, self._pool.generation, tuple(self._pool.workers),
+                                 str(native), tuple(devices))
+                    generic_session.invalidate_launch_group(selection)
+                raise
+            self._csr_resident_active = resident
             result.report.update(launch)
             if packet_env is not None:
                 result.report["csr_packet_batching_selection"] = _adaptive_packet_receipt(result.rank_reports)
@@ -574,6 +594,7 @@ class BfsSession:
 
     def _traverse(self, graph, start, preset, output, max_seconds, native_options, save_all_states):
         with self._lock:
+            self._release_csr_memory()
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
             output_contract = TraversalOutput.requested(save_all_states)
@@ -1414,6 +1435,7 @@ class BfsSession:
               max_paths=None, max_output_bytes=None, lineage_dir=None,
               lineage_cache_bytes=None, max_lineage_bytes=None):
         with self._lock:
+            self._release_csr_memory()
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
             output = self._output(output)

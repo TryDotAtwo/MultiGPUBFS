@@ -373,9 +373,19 @@ def launch(command,env,log,devices,*,_selection=None):
  if _selection is None:_active.select(command[0],devices,env)
  elif _selection!=(_active,_active.generation,tuple(_active.workers),str(command[0]),tuple(devices)):raise RuntimeError('GENERIC_LAUNCH_GROUP_SELECTION_CHANGED')
  elif any(w.process.poll() is not None for w in _active.workers):raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')
- rank=int(command[4])
+ return _submit_rank(int(command[4]),'graph-rank',command[2:],env,log)
+
+def launch_csr(command,env,log,devices,*,selection):
+ """Submit CSR to the exact worker group selected before the first rank."""
+ if (_active is None or selection!=(_active,_active.generation,tuple(_active.workers),str(command[0]),tuple(devices))):
+  raise RuntimeError('GENERIC_LAUNCH_GROUP_SELECTION_CHANGED')
+ if any(worker.process.poll() is not None for worker in _active.workers):
+  raise RuntimeError('GENERIC_SESSION_FAILED_GROUP_NO_RESTART')
+ return _submit_rank(int(command[3]),'csr-rank',command[2:],env,log)
+
+def _submit_rank(rank,command,args,env,log):
  worker=_active.workers[rank];offset=(worker.root/'worker.log').stat().st_size
- job=worker.submit('graph-rank',command[2:],env);job.receipt_log=log;job.log_offset=offset
+ job=worker.submit(command,args,env);job.receipt_log=log;job.log_offset=offset
  log.write(json.dumps({'resident_pid':job.pid,'sequence':job.sequence,'worker_log':str(job.worker.root/'worker.log')})+'\n');log.flush()
  return job
 
