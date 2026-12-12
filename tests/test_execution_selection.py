@@ -1392,20 +1392,23 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     from multigpubfs.api import _traversal_exchange_env
     from multigpubfs.execution_selection import order_execution_candidates
     from multigpubfs.memory_admission import (
-        COMPACT_CAROUSEL_ARM, TraversalMemory, compact_carousel_control, compile_traversal_arms,
+        BALANCED_COMPACT_CONTROL_ARM, COMPACT_CAROUSEL_ARM, TraversalMemory, compact_carousel_control,
+        compile_traversal_arms,
     )
 
     graph = _binary_graph()
     base = TraversalMemory("segmented24", "warp", "DEFAULT", {"shards": 1})
+    capacity = replace(base, strategy="batch", launch_options={"shards": 1, "resident_alphabet8": True})
+    recipes = {"balanced": base, "maxmemory": capacity}
     caps = dict(segmented_exact_exchange_v1=True, segmented_packet_transport_v1=True,
                 segmented_generation_transfer_v1=generation_transfer)
     tx_env = "MGBFS_SEGMENT_PACKET_RING_SLOTS"
     rx_env = "MGBFS_SEGMENT_PACKET_RX_SLOTS"
 
-    def compile_arms(env, preset="balanced"):
+    def compile_arms(env, preset="balanced", archive=False):
         return compile_traversal_arms(
-            graph, preset, base, lambda _: base, caps, env, balanced_key="current",
-            automatic=True, compact_allowed=True, save_all_states=False, world=2,
+            graph, preset, recipes[preset], recipes.__getitem__, caps, env, balanced_key="current",
+            automatic=True, compact_allowed=True, save_all_states=archive, world=2,
         )
 
     arms = compile_arms({})
@@ -1415,7 +1418,14 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     carousel = arms[COMPACT_CAROUSEL_ARM].memory
     assert carousel == replace(ordinary, workers=replace(ordinary.workers, compact_packet_slots="3"))
     assert COMPACT_CAROUSEL_ARM not in compile_arms({tx_env: "1"})
-    assert COMPACT_CAROUSEL_ARM not in compile_arms({}, preset="maxmemory")
+    capacity_arms = compile_arms({}, preset="maxmemory")
+    assert capacity_arms[BALANCED_COMPACT_CONTROL_ARM] == arms[control]
+    assert capacity_arms[COMPACT_CAROUSEL_ARM] == arms[COMPACT_CAROUSEL_ARM]
+    assert capacity_arms["capacity_default"].memory == capacity
+    assert COMPACT_CAROUSEL_ARM not in compile_arms({tx_env: "1"}, preset="maxmemory")
+    assert COMPACT_CAROUSEL_ARM not in compile_arms({}, preset="maxmemory", archive=True)
+    remaining = order_execution_candidates(("current", control, COMPACT_CAROUSEL_ARM), {}, preset="maxmemory")
+    assert COMPACT_CAROUSEL_ARM not in remaining
     for external in (False, True):
         options, env = carousel.compile_launch({})
         launch_env = _traversal_exchange_env(env, caps, 2, options["transport"], "balanced", False,
@@ -1475,6 +1485,50 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
         rank["owner_weights_pinned"] = True
     production["segment_memory_by_rank"][-1]["packet_transport"]["rx_exchange_slots"] = 1
     assert not confirms_execution(evidence, production)
+
+    def select_capacity(capacity_peak):
+        order = order_execution_candidates(
+            ("current", "capacity_default", BALANCED_COMPACT_CONTROL_ARM, COMPACT_CAROUSEL_ARM),
+            {}, preset="maxmemory",
+        )
+
+        def capacity_probe(candidate, target, depth, deadline):
+            source = {BALANCED_COMPACT_CONTROL_ARM: control, "capacity_default": "current"}.get(candidate, candidate)
+            report = launch(source, target, depth, deadline)
+            peak = capacity_peak if candidate == "capacity_default" else 1400
+            seconds = 6.0 if candidate == "capacity_default" else report["bfs_seconds"]
+            if not pinned:
+                # The representative heavy window prefers current, but the
+                # whole committed prefix still proves the shared recipe faster.
+                heavy = {"current": 0.1, BALANCED_COMPACT_CONTROL_ARM: 0.4,
+                         COMPACT_CAROUSEL_ARM: 0.2, "capacity_default": 2.0}[candidate]
+                report["layer_committed_seconds"] = [
+                    (seconds - heavy) * layer / (depth - 2) for layer in range(depth - 1)
+                ] + [seconds - heavy / 2, seconds]
+            return dict(
+                report, **_prefix_report(depth, seconds, [peak << 20] * 2),
+                physical_devices_by_rank=["GPU-a", "GPU-b"], physical_peak_scope="device_wide",
+                physical_baseline_bytes_by_rank=[100 << 20] * 2,
+            )
+
+        return choose_execution(graph, order, "maxmemory", monotonic() + 4, capacity_probe, pilot_depth=16)
+
+    # The capacity arm is only 2× slower than current, but 6× slower
+    # than the measured Balanced recipe. That requires half the VRAM.
+    peak = 700 if pinned else 900
+    selected, comparison = select_capacity(peak)
+    expected_reference = COMPACT_CAROUSEL_ARM if pinned else "current"
+    assert selected == ("capacity_default" if pinned else expected_reference)
+    assert comparison["balanced_reference"] == expected_reference
+    assert comparison["balanced_reference_scope"] == "MATCHED_PILOT_COHORT"
+    assert comparison["public_balanced_slowdown_status"] == "UNVERIFIED"
+    candidate = next(row for row in comparison["attempts"] if row["candidate"] == "capacity_default")
+    assert candidate["slowdown_vs_balanced"] == (6.0 if pinned else 2.0)
+    assert candidate["slowdown_limit"] == (10 if pinned else 4)
+    if not pinned:
+        assert candidate["shared_balanced_recipe_refusal"] == {
+            "candidate": COMPACT_CAROUSEL_ARM, "slowdown": 6.0, "limit": 4.0,
+        }
 
 
 def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_path):

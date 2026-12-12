@@ -9,6 +9,7 @@ from time import monotonic
 
 from ._topspin import FrontierUnavailable
 from .memory_admission import (
+    BALANCED_COMPACT_CONTROL_ARM,
     COLD_HISTORY_MEDIA,
     COLD_HISTORY_REDUCED_ARMS,
     COMPACT_CAROUSEL_ARM,
@@ -91,6 +92,7 @@ _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS)
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_DEDUP_EXCHANGES,
+    BALANCED_COMPACT_CONTROL_ARM: "compact",
     "segmented_exchange_compact": "compact",
     "segmented_exchange_exact": "exact",
     COMPACT_CAROUSEL_ARM: "compact",
@@ -270,6 +272,19 @@ def _compatible_memory(row, reference):
         return baseline is reference_baseline
     return all(abs(current - previous) <= _PHYSICAL_BASELINE_TOLERANCE
                for current, previous in zip(baseline, reference_baseline))
+
+
+def _capacity_comparison(row, reference, timing):
+    reference_peaks = reference.get("physical_peak_bytes_by_rank")
+    if not reference_peaks or not _compatible_memory(row, reference):
+        return None
+    peaks = row["physical_peak_bytes_by_rank"]
+    baseline = row["physical_baseline_bytes_by_rank"]
+    reference_baseline = reference["physical_baseline_bytes_by_rank"]
+    peak = max(peaks) if baseline is None else max(
+        value + abs(idle - ref_idle) for value, idle, ref_idle in zip(peaks, baseline, reference_baseline)
+    )
+    return peak, row[timing] / reference[timing], maxmemory_slowdown_limit(max(reference_peaks), peak)
 
 
 def _heavy_prefix_window(sizes):
@@ -524,7 +539,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     comparable = [row for row in comparable if row[timing] is not None]
     carousel = next((row for row in comparable if row["candidate"] == COMPACT_CAROUSEL_ARM), None)
     if carousel is not None:
-        control_key = compact_carousel_control([row["candidate"] for row in comparable])
+        control_key = compact_carousel_control(evidence["candidates"])
         control = next((row for row in comparable if row["candidate"] == control_key), None)
         if control is None:
             evidence["compact_carousel_comparison"] = "MATCHED_CONTROL_UNAVAILABLE"
@@ -791,29 +806,47 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if preset == "balanced":
         return balanced["candidate"], dict(evidence, status="MEASURED")
 
+    # A separately requested Balanced run can select outside this cohort
+    # or use different admitted geometry. These measurements guard only
+    # this comparison, even when it contains a shared Balanced recipe.
+    evidence["balanced_reference_scope"] = "MATCHED_PILOT_COHORT"
     reference_peaks = balanced.get("physical_peak_bytes_by_rank")
     if not reference_peaks:
         return base["candidate"], dict(evidence, status="PHYSICAL_PEAK_UNAVAILABLE")
     reference = max(reference_peaks)
+    shared = min(
+        (row for row in comparable if row["candidate"] in (BALANCED_COMPACT_CONTROL_ARM, COMPACT_CAROUSEL_ARM)
+         and row[timing] < margin * base[timing]),
+        key=lambda row: row[timing], default=None,
+    )
+    if shared is balanced:
+        shared = None
     admissible = []
     compared_memory = False
+    retained = balanced
     for row in comparable:
-        if not _compatible_memory(row, balanced):
+        comparison = _capacity_comparison(row, balanced, timing)
+        if comparison is None:
             continue
         compared_memory |= row is not balanced
-        baseline = row["physical_baseline_bytes_by_rank"]
-        reference_baseline = balanced["physical_baseline_bytes_by_rank"]
-        peaks = row["physical_peak_bytes_by_rank"]
-        peak = (max(value + abs(idle - ref_idle) for value, idle, ref_idle in
-                    zip(peaks, baseline, reference_baseline)) if baseline is not None else max(peaks))
-        slowdown = row[timing] / balanced[timing]
-        limit = maxmemory_slowdown_limit(reference, peak)
+        peak, slowdown, limit = comparison
         row.update(slowdown_vs_balanced=slowdown, slowdown_limit=limit, guarded_peak_bytes=peak)
+        shared_comparison = _capacity_comparison(row, shared, timing) if shared is not None else None
+        if shared_comparison is not None and shared_comparison[1] > shared_comparison[2]:
+            # A comparable shared recipe can rule out a capacity arm without
+            # establishing that the separate Balanced request would choose it.
+            _, shared_slowdown, shared_limit = shared_comparison
+            row["shared_balanced_recipe_refusal"] = dict(
+                candidate=shared["candidate"], slowdown=shared_slowdown, limit=shared_limit,
+            )
+            if row is balanced:
+                retained = shared
+            continue
         if peak < reference and slowdown <= limit:
             admissible.append((peak, row[timing], row["candidate"]))
     if not admissible:
         if compared_memory:
-            return balanced["candidate"], dict(evidence, status="NO_ADMISSIBLE_MEMORY_GAIN")
+            return retained["candidate"], dict(evidence, status="NO_ADMISSIBLE_MEMORY_GAIN")
         return base["candidate"], dict(evidence, status="PHYSICAL_PEAK_UNAVAILABLE")
     return min(admissible)[2], dict(evidence, status="MEASURED")
 
@@ -2310,6 +2343,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
     started = monotonic()
     evidence = {"status": "INCONCLUSIVE", "candidates": list(candidates), "attempts": []}
+    if preset == "maxmemory":
+        evidence["public_balanced_slowdown_status"] = "UNVERIFIED"
     local_domain = (dense_domains or {}).get(LOCAL_DIRECT_RANK_ARM)
     if local_domain is not None:
         evidence["local_direct_rank_domain"] = local_domain
@@ -2341,7 +2376,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     or not isinstance(comparison, dict) or comparison.get("control") != control):
                 selected = result["selected"] = control if control in candidates else fallback
         if selected == COMPACT_CAROUSEL_ARM and (
-            result["status"] != "MEASURED" or not isinstance(result.get("compact_carousel_comparison"), dict)
+            result["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+            or not isinstance(result.get("compact_carousel_comparison"), dict)
         ):
             selected = result["selected"] = carousel_control or base
         if selected in LOCAL_PULL_ARMS and not isinstance(result.get("local_pull_comparison"), dict):
@@ -2916,6 +2952,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         if adaptive in candidates and control not in candidates:
             candidates.remove(adaptive)
     carousel_control = compact_carousel_control(candidates) if COMPACT_CAROUSEL_ARM in candidates else None
+    if preset == "maxmemory" and carousel_control != BALANCED_COMPACT_CONTROL_ARM:
+        carousel_control = None
     if carousel_control is None and COMPACT_CAROUSEL_ARM in candidates:
         candidates.remove(COMPACT_CAROUSEL_ARM)
     if DENSE_MIXED_INTERVAL_ARM in candidates and DENSE_MIXED_INTERVAL_CONTROL not in candidates:
@@ -2947,7 +2985,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   *WIDE_SENDER_FILTER_CONTROLS.values(),
                   *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
     priority = ([first_rotation] if first_rotation is not None else []) + structural
-    if carousel_control is not None:
+    if carousel_control is not None and carousel_control != BALANCED_COMPACT_CONTROL_ARM:
         priority.insert(priority.index(carousel_control) + 1, COMPACT_CAROUSEL_ARM)
     if preset == "maxmemory":
         # Try storage and index plans before changes to the generation or
@@ -2962,6 +3000,9 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         priority.extend(("capacity_default", "segmented_exchange_exact", HASH_DEDUP_ALTERNATE,
                          f"{HASH_DEDUP_ALTERNATE}_exact",
                          *COLD_HISTORY_MEDIA, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
+        if carousel_control == BALANCED_COMPACT_CONTROL_ARM:
+            index = priority.index("capacity_default") + 1
+            priority[index:index] = [carousel_control, COMPACT_CAROUSEL_ARM]
         return list(dict.fromkeys([
             *candidates[:1], *(key for key in priority if key in candidates), *action_variants,
             *(key for key in candidates if key not in generation_arms),
@@ -3545,7 +3586,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if recovery is not None:
         alternative, coverage = recovery
         selected = coverage["candidate"]
-        evidence = {key: final[key] for key in ("cpu_prefix", "pilot_depth", "excluded") if key in final}
+        evidence = {key: final[key] for key in ("cpu_prefix", "pilot_depth", "excluded", "public_balanced_slowdown_status")
+                    if key in final}
         evidence.update(selected=selected, status="CAPACITY_FALLBACK_UNVERIFIED",
                         speed_status="UNVERIFIED", capacity_recovery=coverage)
         _bind_selected_pilot(evidence, alternative)
