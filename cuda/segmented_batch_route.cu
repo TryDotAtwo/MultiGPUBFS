@@ -426,7 +426,7 @@ static int mgbfs_segmented_batch_route_impl(uint32_t bitmap,uint32_t word_shard,
   ((state_bytes!=1||elements>packed_route_max_elements)&&!states)||
   (kind==0&&(!permutations||elements!=n||m!=1))||
   (kind==1&&(!matrices||!moduli||uint64_t(n)*m!=elements))||
-  (bitmap&&((kind!=0&&!(kind==1&&domain.distinct==bitmap_affine_coordinates_flag))||domain.elements!=elements||!domain.symbols||!domain.counts||!domain.total))||
+  (bitmap&&((kind!=0&&!(kind==1&&bitmap_affine_domain(domain)))||domain.elements!=elements||!domain.symbols||!domain.counts||!domain.total))||
   uint64_t(world)*shards>SIZE_MAX/sizeof(GenericRouteRecord)/capacity)return int(cudaErrorInvalidValue);
  uint32_t children=count*generators;BatchWorkspace w{};cudaError_t rc=layout(children,world*shards,&w,false,FilterWide);
  if(rc!=cudaSuccess)return int(rc);

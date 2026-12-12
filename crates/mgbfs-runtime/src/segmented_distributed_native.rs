@@ -2588,6 +2588,10 @@ impl SegmentedDistributedBfs {
                     None
                 };
             let affine_adapter = AffineRank::requested()?;
+            let affine_layout = AffineRank::requested_layout()?;
+            if affine_layout.is_some() && affine_adapter.is_none() {
+                return Err("BITMAP_AFFINE_LAYOUT_REQUIRES_AFFINE_CODEC".into());
+            }
             let affine_code = match affine_adapter {
                 None => 0u64,
                 Some("matrix") => 1,
@@ -2608,7 +2612,8 @@ impl SegmentedDistributedBfs {
                     << 22)
                 | (u64::from(std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1"))
                     << 23)
-                | (affine_code << 24);
+                | (affine_code << 24)
+                | (u64::from(affine_layout.is_some()) << 26);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -2689,7 +2694,13 @@ impl SegmentedDistributedBfs {
                     // The legacy unbatched bitmap router accepts only permutations.
                     return Err("BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK".into());
                 }
-                let affine = AffineRank::compile(graph()?, adapter)?;
+                let mut affine = AffineRank::compile(graph()?, adapter)?;
+                if let Some(layout) = affine_layout.as_deref() {
+                    if !crate::segmented_strategy::bitmap_dense_affine_layout_abi_ready() {
+                        return Err("BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING".into());
+                    }
+                    affine = affine.with_layout(layout, p.world)?;
+                }
                 if affine.rank(&graph()?.start)? != 0 {
                     return Err("BITMAP_AFFINE_ORIGIN_PROOF".into());
                 }
@@ -3690,7 +3701,7 @@ impl SegmentedDistributedBfs {
             descriptor["bitmap_prime_phase_span_requested"] =
                 serde_json::json!(prime_phase_requested);
             if let Some(affine) = &affine_bitmap {
-                descriptor["bitmap_coordinate_codec"] = "affine-coordinates-v1".into();
+                descriptor["bitmap_coordinate_codec"] = affine.codec_name().into();
                 descriptor["bitmap_affine_coordinates"] = affine.describe();
             }
             descriptor["dense_xor_pull"] =
@@ -6029,7 +6040,9 @@ impl SegmentedDistributedBfs {
             .as_ref()
             .and_then(|bitmap| bitmap.affine_coordinates.as_ref())
         {
-            out["bitmap_coordinate_codec"] = "affine-coordinates-v1".into();
+            out["bitmap_coordinate_codec"] = if affine.get("layout").is_some() {
+                "affine-layout-v1"
+            } else { "affine-coordinates-v1" }.into();
             out["bitmap_affine_coordinates"] = affine.clone();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {

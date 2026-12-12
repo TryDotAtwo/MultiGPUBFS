@@ -468,7 +468,7 @@ __device__ __noinline__ bool unrank_affine(BitmapDeviceDomain domain, uint64_t r
 template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
-    if (domain.distinct == bitmap_affine_coordinates_flag) return unrank_affine(domain,rank,output);
+    if (bitmap_affine_domain(domain)) return unrank_affine(domain,rank,output);
     if (domain.distinct == bitmap_prime_phase_span_flag) {
         if (!bitmap_prime_phase_shape(domain)) return false;
         const uint32_t p = domain.counts[0], m = domain.counts[1];
@@ -773,9 +773,9 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     if (Colored && (bank > 1 || active_tiles || (!grouped && uses_wide_prefix(tiles))))
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
-    const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag || domain.distinct == bitmap_affine_coordinates_flag
+    const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag || bitmap_affine_domain(domain)
         ? bitmap_binary_matrix_max_width : 64;
-    if ((domain.distinct == bitmap_binary_matrix_wide_flag || domain.distinct == bitmap_affine_coordinates_flag) && (state_bytes != 8 || page))
+    if ((domain.distinct == bitmap_binary_matrix_wide_flag || bitmap_affine_domain(domain)) && (state_bytes != 8 || page))
         return int(cudaErrorInvalidValue);
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
         || !domain.symbols || !domain.counts || !domain.elements || domain.elements > width_limit
@@ -1038,6 +1038,7 @@ extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_coordinates_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_affine_layout_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 
