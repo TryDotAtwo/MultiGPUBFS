@@ -6,6 +6,10 @@ mod cyclic;
 use cyclic::CyclicPhase;
 mod prime;
 pub(crate) use prime::PrimePhaseSpan;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+mod affine;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) use affine::AffineRank;
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod binary_matrix;
