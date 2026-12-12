@@ -296,3 +296,87 @@ def test_prime_phase_span_certifies_equal_multiset_phase_domain_and_rejects_nonf
     data["action"]["generators"].append(reflection)
     data["generator_names"].append("reflection")
     assert PrimePhaseCoordinates.compile(GraphDefinition.from_dict(data)) is None
+
+
+@pytest.mark.parametrize("bit_cost", [0.0, 0.25])
+def test_host_layout_compiler_coalesces_heavy_differences_and_preserves_owners(bit_cost):
+    from multigpubfs.affine_coordinates import compile_permutation_coordinates
+    from multigpubfs.physical_coordinates import AffineLayoutHardware
+
+    # Heavy moves share a nonzero offset. Their DIFFERENCES span two local
+    # dimensions; simply choosing the span of individual masks misses that.
+    masks = (13, 14, 11, 1, 2, 4, 8, 16, 0)
+    weights = (100, 100, 100, 1, 1, 1, 1, 1, 50)
+    graph = swap_graph(5, masks)
+    coordinates = compile_permutation_coordinates(graph)
+    hardware = AffineLayoutHardware(owner_axes=(4,), word_bits=1, lane_bits=1, tile_load_cost=10,
+                                    word_load_cost=0, bit_shuffle_cost=bit_cost, lane_shuffle_cost=0)
+    plan = coordinates.compile_layout(hardware, generator_weights=weights)
+    assert plan.selected_cost.total < plan.baseline_cost.total
+    assert plan.execution_status == "HOST_CERTIFICATE_ONLY"
+    assert plan.native_lowering == "PENDING_EXPLICIT_LAYOUT_ABI"
+    assert plan.measured_speed_status == "UNVERIFIED"
+    assert plan.selected_cost.evidence == "COST_MODEL_ONLY"
+    assert plan.selected_cost.network_bytes == plan.baseline_cost.network_bytes
+    assert plan.owner_axes == (4,) and (len(plan.word_axes), len(plan.lane_axes), len(plan.tile_axes)) == (1, 1, 2)
+    routes = plan.selected_cost.routes
+    assert len(routes) == graph.generator_count and routes[-1].generator == len(masks) - 1
+    assert len({(route.owner_delta, route.tile_delta) for route in routes[:3]}) == 1
+    assert routes[0].tile_delta != 0
+    assert plan.selected_cost.bit_permutation_work == sum(
+        weight * route.bit_mask.bit_count() for weight, route in zip(weights, routes)
+    )
+    assert plan.selected_cost.distinct_source_tiles == len({(route.owner_delta, route.tile_delta) for route in routes})
+    selected = plan.coordinates
+    expected = [set(map(tuple, layer)) for layer in graph.exact_layers(32)]
+    frontier = {selected.encode(graph.start)}
+    seen, layers = set(frontier), []
+    while frontier:
+        states = {selected.decode(rank) for rank in frontier}
+        layers.append(states)
+        following = set()
+        for state in states:
+            old_digits, new_digits = coordinates.encode_digits(state), selected.encode_digits(state)
+            assert new_digits[4] == old_digits[4]
+            rank = selected.encode(state)
+            for label, route in enumerate(routes):
+                child = selected.step(rank, label)
+                physical = tuple(graph.successor(list(state), label))
+                assert selected.decode(child) == physical and selected.encode(physical) == child
+                assert (new_digits[4] ^ selected.encode_digits(physical)[4]) == route.owner_delta
+                following.add(child)
+        frontier = following - seen
+        seen.update(frontier)
+    assert layers == expected and len(seen) == 32
+
+
+@pytest.mark.parametrize("boundary", ["one-candidate", "work", "deadline", "nontranslation", "singular",
+                                      "owner", "weights"])
+def test_host_layout_compiler_has_exact_bounded_refusal_and_control(boundary):
+    from multigpubfs.affine_coordinates import AffineBudgetExceeded, compile_permutation_coordinates
+    from multigpubfs.physical_coordinates import AffineLayoutHardware, certify_affine_basis
+
+    graph = swap_graph(3, (1, 2, 4, 3))
+    coordinates = compile_permutation_coordinates(graph)
+    hardware = AffineLayoutHardware(owner_axes=(2,), word_bits=1, lane_bits=0)
+    if boundary == "one-candidate":
+        plan = coordinates.compile_layout(hardware, maximum_candidates=1)
+        assert plan.coordinates is coordinates and plan.candidate_count == 1
+        assert plan.baseline_cost == plan.selected_cost
+        assert plan.search_stop_reason == "CANDIDATE_LIMIT"
+    elif boundary in ("work", "deadline"):
+        with pytest.raises(AffineBudgetExceeded):
+            coordinates.compile_layout(hardware, **({"maximum_work": 1} if boundary == "work" else {"deadline": 0}))
+    elif boundary == "nontranslation":
+        cycle = compile_permutation_coordinates(GraphDefinition.permutation([[1, 2, 0]], [1, 0, 0]))
+        with pytest.raises(ValueError, match="BINARY_TRANSLATIONS_REQUIRED"):
+            cycle.compile_layout(hardware)
+    elif boundary == "singular":
+        with pytest.raises(ValueError, match="SINGULAR"):
+            certify_affine_basis(coordinates, ((1, 0, 0), (1, 0, 0), (0, 0, 1)))
+    elif boundary == "owner":
+        with pytest.raises(ValueError, match="HARDWARE"):
+            coordinates.compile_layout(AffineLayoutHardware(owner_axes=(2, 2)))
+    else:
+        with pytest.raises(ValueError, match="WEIGHTS"):
+            coordinates.compile_layout(hardware, generator_weights=(1, float("nan"), 1, 1))

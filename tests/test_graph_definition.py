@@ -222,6 +222,17 @@ class AffineCoordinateCertificates(unittest.TestCase):
     self.assertNotEqual(coordinates.move_linear[1],coordinates.move_linear[0])
     self.assertFalse(coordinates.full_orbit)
     self.assert_original_graph(graph,coordinates,prime**2)
+    from multigpubfs.physical_coordinates import certify_affine_basis
+    changed=certify_affine_basis(coordinates,((1,1),(0,1)))
+    self.assertFalse(changed.full_orbit)
+    self.assertNotEqual(changed.M[1],coordinates.M[1])
+    # Full edge/codec conjugacy plus the preceding original BFS proves the
+    # same labeled layers without repeating the original graph traversal.
+    for rank in range(coordinates.domain):
+     state=coordinates.decode(rank);mapped=changed.encode(state)
+     self.assertEqual(changed.decode(mapped),state)
+     for label in range(graph.generator_count):
+      self.assertEqual(changed.decode(changed.step(mapped,label)),tuple(graph.successor(list(state),label)))
     translations=GraphDefinition.permutation([graph.action['generators'][0]],graph.start)
     translation_coordinates=compile_cyclic_phase_coordinates(translations)
     self.assertTrue(translation_coordinates.full_orbit)
