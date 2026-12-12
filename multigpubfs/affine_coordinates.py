@@ -267,6 +267,12 @@ class AffineCoordinates:
     def step(self, rank, generator):
         return self.rank(self.step_digits(self.digits(rank), generator))
 
+    def compile_layout(self, hardware, **budget):
+        """Compile an explicit exact host layout; this does not enable native/auto."""
+        from .physical_coordinates import compile_affine_layout
+
+        return compile_affine_layout(self, hardware, **budget)
+
 
 def _matrix_field(graph, budget, maximum_dimension):
     """Validate the actual action arithmetic before any matrix representation."""
