@@ -1305,6 +1305,88 @@ def test_independent_permutation_factors_archive_the_reachable_product(tmp_path,
         assert set(result.iter_states(depth)) == set(map(tuple, layer))
 
 
+def _all_transpositions(width):
+    from itertools import combinations
+
+    moves = []
+    for left, right in combinations(range(width), 2):
+        move = list(range(width))
+        move[left], move[right] = move[right], move[left]
+        moves.append(move)
+    return moves
+
+
+def test_ternary_transpositions_dispatch_exact_archives_and_labelled_paths(tmp_path, monkeypatch):
+    from itertools import product
+
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    pytest.importorskip("pyarrow")
+    root = [11, 3, 7, 11, 3, 7]
+    moves = _all_transpositions(len(root))
+    incomplete = GraphDefinition.permutation(moves[1:], root)
+    assert IndependentPermutationLayers.compile(incomplete) is None
+    assert IndependentPermutationLayers.compile_paths(incomplete) is None
+
+    # Keep both labels of the same swap. Equal-color swaps are labelled loops.
+    graph = GraphDefinition.permutation(moves + [moves[0]], root)
+    oracle = graph.exact_layers(90)
+    target = (3, 7, 11, 11, 3, 7)
+    unreachable = (*target[:-1], 11)
+    assert list(target) in oracle[2]
+    expected = set()
+    for length in (2, 3):
+        for word in product(range(graph.generator_count), repeat=length):
+            endpoint = graph.start
+            for label in word:
+                endpoint = graph.successor(endpoint, label)
+            if tuple(endpoint) == target:
+                expected.add((1, word))
+    assert any(graph.generator_count - 1 in word for _, word in expected)
+    assert any(len(word) == 3 for _, word in expected)
+
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    monkeypatch.setattr(api.BfsSession, "_native_nearest", lambda *args, **kwargs: pytest.fail("native path"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        archive = session.traverse(graph, save_all_states=True)
+        nearest = session.solve(graph, targets=[unreachable, target])
+        window = session.solve(graph, targets=[unreachable, target], goal_mode="window",
+                               extra_steps=1, direction="bidirectional", max_lineage_bytes=0)
+
+    assert archive.bfs_completed and archive.report["backend"] == "analytic_independent_permutation"
+    assert archive.layer_sizes == list(map(len, oracle))
+    for depth, layer in enumerate(oracle):
+        archived = list(archive.iter_states(depth))
+        assert len(archived) == len(layer) and set(archived) == set(map(tuple, layer))
+    for result in (nearest, window):
+        assert result.status == "COMPLETE" and result.report["backend"] == "analytic_independent_permutation"
+        assert result.report["d_min"] == 2
+    [witness] = nearest.iter_paths()
+    assert (witness["target_index"], tuple(witness["generator_ids"])) in expected
+    assert len(witness["generator_ids"]) == 2
+    rows = [(row["target_index"], tuple(row["generator_ids"])) for row in window.iter_paths()]
+    assert len(rows) == len(expected) and set(rows) == expected
+
+
+def test_ternary_transpositions_count_large_orbit_without_bfs(tmp_path, monkeypatch):
+    from math import comb
+
+    width = 8
+    graph = GraphDefinition.permutation(_all_transpositions(3 * width), list(range(3)) * width)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.traverse(graph)
+
+    layers = result.layer_sizes
+    assert result.bfs_completed and result.report["backend"] == "analytic_independent_permutation"
+    assert sum(layers) == comb(3 * width, width) * comb(2 * width, width)
+    assert tuple(layers) == graph.exact_layer_sizes(1)
+    assert layers[:2] == [1, 3 * width * width]
+    # Maximum distance requires every position mismatched and all residual
+    # triangles oriented the same way. The two global color rotations attain it.
+    assert len(layers) == 2 * width + 1 and layers[-1] == 2
+
+
 def test_analytic_traverse_retains_exact_terminal_layers(tmp_path, monkeypatch):
     monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda *args: pytest.fail("native probe"))
     start = [1, 0, 2, 3, 4, 5]
