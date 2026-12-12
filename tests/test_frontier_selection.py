@@ -1665,6 +1665,72 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     assert candidate(700, 2700) == (None, None)
 
 
+@pytest.mark.parametrize("code,batch,expected,status", [
+    ("SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("GENERIC_DISTRIBUTED_NO_CAPACITY", None, False, "NATIVE_ADMISSION_REFUSED"),
+    ("REQUESTED_BATCH_EXCEEDS_ADMISSION", 8, False, "NATIVE_ADMISSION_REFUSED"),
+    ("REQUESTED_BATCH_EXCEEDS_ADMISSION", None, None, "ADMISSION_UNVERIFIED"),
+    ("UNKNOWN_NATIVE_ABI_MISSING", None, None, "ADMISSION_UNVERIFIED"),
+    (None, None, None, "ADMISSION_UNVERIFIED"),
+    ("deadline", None, None, "ADMISSION_UNVERIFIED"),
+    ("process_timeout", None, None, "ADMISSION_UNVERIFIED"),
+])
+def test_native_plan_refusal_keeps_compatibility_distinct_from_capacity(
+    monkeypatch, tmp_path, code, batch, expected, status,
+):
+    import subprocess
+
+    from multigpubfs import distributed_launch
+    from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+
+    def plan(*_args, **_kwargs):
+        if code == "deadline":
+            raise ProfileBudgetExpired("deadline")
+        if code == "process_timeout":
+            raise subprocess.TimeoutExpired("graph-plan", 1)
+        raise NativeGraphAdmissionError("native plan refused", code)
+
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    admitted, excluded = distributed_launch.preflight_execution_candidates(
+        graph, "native", {"current": lambda: {}}, [], float("inf"), scratch=tmp_path,
+        geometry_by_arm={"current": (1, batch)},
+    )
+    assert admitted == {"current": expected}
+    assert excluded["current"]["status"] == status
+    if code not in {"deadline", "process_timeout"}:
+        assert excluded["current"]["native_code"] == code
+
+
+@pytest.mark.parametrize("default_status,unknown,live,expected", [
+    ("NATIVE_PLAN_INCOMPATIBLE", False, "ranked_dense", ("ranked_dense", True)),
+    ("NATIVE_PLAN_INCOMPATIBLE", False, None, ("current", False)),
+    ("NATIVE_ADMISSION_REFUSED", False, None, ("hash_cold_history", True)),
+    ("NATIVE_ADMISSION_REFUSED", True, None, ("current", False)),
+])
+def test_admission_fallback_does_not_turn_incompatibility_into_cold_capacity_evidence(
+    default_status, unknown, live, expected,
+):
+    from multigpubfs.memory_admission import (
+        COLD_HISTORY_ARM, DENSE_OWNER_ARM, choose_traversal_fallback,
+    )
+    from multigpubfs.execution_selection import _dense_color_control_capacity_refused
+
+    arms = dict.fromkeys(("current", "ranked_dense", DENSE_OWNER_ARM, COLD_HISTORY_ARM))
+    admitted = {"current": False, "ranked_dense": live is not None, DENSE_OWNER_ARM: True,
+                COLD_HISTORY_ARM: True}
+    if unknown:
+        admitted["ranked_dense"] = None
+    excluded = {"current": {"status": default_status}}
+    assert _dense_color_control_capacity_refused("current", excluded) == (default_status == "NATIVE_ADMISSION_REFUSED")
+    candidates = [key for key, accepted in admitted.items() if accepted is True]
+    assert choose_traversal_fallback(
+        arms, admitted, candidates, {}, default="current", certified_dense=False, excluded=excluded,
+    ) == expected
+
+
 def test_weighted_adjacent_uses_exact_ordinal_actions_even_without_compiled_mixed():
     from math import factorial
 

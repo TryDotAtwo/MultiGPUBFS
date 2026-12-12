@@ -295,7 +295,7 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
                                    geometry_by_arm=None):
     """Check native launch plans before spending a pilot slot."""
-    from .execution_selection import EXECUTION_MEMORY_REFUSALS
+    from .execution_selection import native_execution_admission
     from .memory_admission import (
         DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM,
         weighted_reduces_weak_rank_planes, weighted_rotation_admitted,
@@ -336,12 +336,9 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                     else:
                         admitted[name] = True
             except NativeGraphAdmissionError as error:
-                rejected = error.native_code in EXECUTION_MEMORY_REFUSALS or (
-                    batch is not None and error.native_code == 'REQUESTED_BATCH_EXCEEDS_ADMISSION'
+                admitted[name], excluded[name] = native_execution_admission(
+                    error, requested_batch=batch is not None,
                 )
-                admitted[name] = False if rejected else None
-                excluded[name] = {"status": "NATIVE_ADMISSION_REFUSED" if rejected else "ADMISSION_UNVERIFIED",
-                                  "reason": str(error)}
             except (ProfileBudgetExpired, subprocess.TimeoutExpired) as error:
                 admitted[name] = None
                 excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": str(error)}

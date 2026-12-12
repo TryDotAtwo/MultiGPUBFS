@@ -319,11 +319,12 @@ def test_session_reuses_pool_and_records_graph_override(tmp_path, monkeypatch):
 @pytest.mark.parametrize("dense_start", [
     "admitted", "drained_refusal", "unsafe_refusal", "winner_refusal",
     "third_arm", "third_arm_unlimited", "third_arm_expired",
+    "abi_incompatible", "unknown_admission", "admission_timeout",
 ])
 def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, dense_start):
     from multigpubfs import _topspin, distributed_launch, execution_selection, memory_admission, profile_selection
     from multigpubfs.memory_admission import TraversalMemory
-    from multigpubfs.process_control import NativeGraphAdmissionError
+    from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
     # A 3-cycle keeps this fixture on the GPU selector after analytic swap detection.
     graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
@@ -345,6 +346,12 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     def graph_plan(_native, env, *_args, **_options):
         planned.append(env["backend"])
         if env["backend"] == "segmented24":
+            if dense_start == "abi_incompatible":
+                raise NativeGraphAdmissionError("missing batch ABI", "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING")
+            if dense_start == "unknown_admission":
+                raise NativeGraphAdmissionError("native query produced no structured code")
+            if dense_start == "admission_timeout":
+                raise ProfileBudgetExpired("native plan deadline")
             raise NativeGraphAdmissionError("insufficient VRAM", "GENERIC_DISTRIBUTED_NO_CAPACITY")
         return {"plan": {"shards": 1}}
 
@@ -444,9 +451,17 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         evidence = Path(selection["admission"].split("; evidence=", maxsplit=1)[1])
         assert evidence != result.output / "failure-evidence"
         assert (evidence / "summary.json").read_text() == '{"phase":"allocation"}'
+    elif dense_start in {"unknown_admission", "admission_timeout"}:
+        assert launched == ["segmented24"]
+        assert selection["selected"] == "current" and selection["status"] == "INCONCLUSIVE"
+        assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
     else:
         assert selection["selected"] == "ranked_dense"
         assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
+        if dense_start == "abi_incompatible":
+            assert launched == ["permutation_bitmap"]
+            assert selection["excluded"]["current"]["status"] == "NATIVE_PLAN_INCOMPATIBLE"
+            assert selection["excluded"]["current"]["native_code"] == "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING"
     assert selection["excluded"]["dihedral_dense"]["reason"] == "DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE"
 
 

@@ -2146,9 +2146,14 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
     return arms
 
 
-def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, certified_dense):
+def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, certified_dense, excluded=None):
     """Choose an exact production fallback from the shared admission outcomes."""
     from .execution_selection import admission_only_execution_eligible
+
+    excluded = excluded or {}
+
+    def incompatible(key):
+        return excluded.get(key, {}).get("status") == "NATIVE_PLAN_INCOMPATIBLE"
 
     fallback = default
     if certified_dense:
@@ -2160,13 +2165,18 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
         in_memory = next((key for key in candidates
                           if key not in rotations
                           and key not in COLD_HISTORY_MEDIA
+                          and admitted.get(key) is True
                           and admission_only_execution_eligible(key)), None)
         if in_memory is not None:
             fallback = in_memory
-        elif not any(admitted.get(key) is None for key in arms if key not in COLD_HISTORY_MEDIA):
-            # A timed-out or unsupported device plan is not a VRAM refusal.
-            fallback = next((key for key in COLD_HISTORY_MEDIA if key in candidates), fallback)
-    safe = admitted.get(default) is False and fallback in candidates
+        elif not any(admitted.get(key) is None or incompatible(key)
+                     for key in arms if key not in COLD_HISTORY_MEDIA):
+            # Only capacity refusals can justify unmeasured cold-history recovery.
+            # An incompatible implementation says nothing about its VRAM needs.
+            fallback = next((key for key in COLD_HISTORY_MEDIA
+                             if key in candidates and admitted.get(key) is True), fallback)
+    safe = (admitted.get(default) is False and fallback in candidates and admitted.get(fallback) is True
+            and admission_only_execution_eligible(fallback))
     return fallback, safe
 
 

@@ -1095,9 +1095,13 @@ class BfsSession:
                                         capabilities.get("dihedral_frontier_arena_modes", 0) or 0, phase_limit):
                                     orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
                         orbit_requests.update(rotations)
+                        # Dihedral frontiers passed their own live ABI/memory admission;
+                        # rotation descriptors still require execution comparison.
+                        admitted.update({key: True for key in orbit_requests if key not in rotations})
                         candidates.extend(orbit_requests)
                         fallback, safe_fallback = choose_traversal_fallback(
                             configurations, admitted, candidates, rotations, default=default, certified_dense=certified,
+                            excluded=excluded,
                         )
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback
