@@ -395,6 +395,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_mixed_rank_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_rank_abi_ready())),
         ("bitmap_dense_cyclic_phase_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_cyclic_phase_abi_ready())),
         ("bitmap_dense_prime_phase_span_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready())),
+        ("bitmap_dense_affine_coordinates_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_coordinates_abi_ready())),
         ("bitmap_dense_mixed_rank_interval_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready())),
         ("bitmap_dense_weighted_ordinal_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_weighted_ordinal_abi_ready())),
         ("bitmap_dense_weighted_adjacent_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_weighted_adjacent_abi_ready())),

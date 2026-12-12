@@ -438,8 +438,37 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
 }
 
 template<uint32_t StateBytes>
+__device__ __noinline__ bool unrank_affine(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
+        uint32_t digits[64];
+        if (!bitmap_affine_digits(domain, rank, digits)) return false;
+        const uint32_t m=domain.counts[1],kind=domain.counts[3],k=domain.counts[4];
+        if(kind<2){
+            for(uint32_t j=0;j<m;++j){
+                uint32_t value=0;if(!bitmap_affine_coordinate(domain,digits,j,&value))return false;
+                if(kind==1&&value>=k)return false;
+                output.write(j,kind==0?int64_t(value):domain.symbols[value]);
+            }
+        }else{
+            const uint32_t p=domain.counts[0];if(p>256)return false;
+            for(uint32_t j=0;j<domain.elements;++j)output.write(j,domain.symbols[j]);
+            const uint32_t* descriptors=domain.counts+domain.counts[5];uint64_t covered[4]={};
+            for(uint32_t j=0;j<m;++j){const uint32_t* meta=descriptors+3*j;const uint32_t n=meta[0];
+                if(!n||n>domain.elements||n%p||meta[1]<domain.counts[5]+3*m)return false;
+                uint32_t phase=0;if(!bitmap_affine_coordinate(domain,digits,j,&phase))return false;
+                for(uint32_t i=0;i<n;++i){const uint32_t position=domain.counts[meta[1]+i];
+                    if(position>=domain.elements||(covered[position/64]&(uint64_t{1}<<(position%64))))return false;
+                    covered[position/64]|=uint64_t{1}<<(position%64);
+                    output.write(position,domain.symbols[meta[2]+(i+phase)%n]);
+                }
+            }
+        }
+        return true;
+}
+
+template<uint32_t StateBytes>
 __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateBytes>& output) {
     if (rank >= domain.total) return false;
+    if (domain.distinct == bitmap_affine_coordinates_flag) return unrank_affine(domain,rank,output);
     if (domain.distinct == bitmap_prime_phase_span_flag) {
         if (!bitmap_prime_phase_shape(domain)) return false;
         const uint32_t p = domain.counts[0], m = domain.counts[1];
@@ -744,9 +773,9 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     if (Colored && (bank > 1 || active_tiles || (!grouped && uses_wide_prefix(tiles))))
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
-    const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag
+    const uint32_t width_limit = domain.distinct == bitmap_binary_matrix_wide_flag || domain.distinct == bitmap_affine_coordinates_flag
         ? bitmap_binary_matrix_max_width : 64;
-    if (domain.distinct == bitmap_binary_matrix_wide_flag && (state_bytes != 8 || page))
+    if ((domain.distinct == bitmap_binary_matrix_wide_flag || domain.distinct == bitmap_affine_coordinates_flag) && (state_bytes != 8 || page))
         return int(cudaErrorInvalidValue);
     if (!bits || !prefix || !soa || !error || !world || world > 128 || owner >= world || !domain.total
         || !domain.symbols || !domain.counts || !domain.elements || domain.elements > width_limit
@@ -1008,6 +1037,7 @@ extern "C" int mgbfs_dense_bitmap_active_select_local_v2(
 extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_affine_coordinates_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 

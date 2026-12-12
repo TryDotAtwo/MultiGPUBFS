@@ -16,6 +16,32 @@ impl CyclicPhase {
         if block.len() < 3 {
             return None;
         }
+        let (order, phase) = Self::candidate(block, start, generators)?;
+        for move_ in generators {
+            let shift = order
+                .iter()
+                .position(|&position| position == move_[order[0] as usize])?;
+            if order
+                .iter()
+                .enumerate()
+                .any(|(i, &position)| move_[position as usize] != order[(i + shift) % order.len()])
+            {
+                return None;
+            }
+        }
+        Some((order, phase))
+    }
+
+    /// Recover only a candidate cyclic order. Callers must certify every
+    /// original action on its complete physical phase domain before using it.
+    pub(super) fn candidate(
+        block: &[u32],
+        start: &[i64],
+        generators: &[Vec<u32>],
+    ) -> Option<(Vec<u32>, Self)> {
+        if block.len() < 2 {
+            return None;
+        }
         let origin = block[0];
         let cycle = |sources: &[u32]| {
             let mut order = vec![origin];
@@ -65,18 +91,6 @@ impl CyclicPhase {
             order = cycle(&composed).filter(|positions| positions.len() == block.len());
         }
         let order = order?;
-        for move_ in generators {
-            let shift = order
-                .iter()
-                .position(|&position| position == move_[origin as usize])?;
-            if order
-                .iter()
-                .enumerate()
-                .any(|(i, &position)| move_[position as usize] != order[(i + shift) % order.len()])
-            {
-                return None;
-            }
-        }
         let seed: Vec<_> = order
             .iter()
             .map(|&position| start[position as usize])

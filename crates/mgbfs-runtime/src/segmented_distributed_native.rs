@@ -4,7 +4,7 @@ use crate::{
     generic_distributed_native::DistributedAdvance,
     generic_memory::GenericMemoryPlan,
     generic_native::{Buffer, GenericNativeBfs, Stream},
-    permutation_bitmap::{BinaryMatrixRank, BitmapOwnerIntervals},
+    permutation_bitmap::{AffineRank, BinaryMatrixRank, BitmapOwnerIntervals},
     rotation_rank::RotationRank,
     segmented_history::{
         fit_packed_bitmap_segment_layout, fit_segment_layout_compact,
@@ -1672,6 +1672,7 @@ struct BitmapState {
     domain: BitmapDeviceDomain,
     cyclic_phases: bool,
     prime_phase_span: Option<serde_json::Value>,
+    affine_coordinates: Option<serde_json::Value>,
     _symbols: Buffer,
     _counts: Buffer,
     bits: RawBuffer,
@@ -2586,6 +2587,14 @@ impl SegmentedDistributedBfs {
                 } else {
                     None
                 };
+            let affine_adapter = AffineRank::requested()?;
+            let affine_code = match affine_adapter {
+                None => 0u64,
+                Some("matrix") => 1,
+                Some("cyclic") => 2,
+                Some("permutation") => 3,
+                _ => unreachable!(),
+            };
             let strategy_advertisement = strategy_code
                 | (u64::from(crate::segmented_strategy::batch_abi_ready()) << 8)
                 | (recovery_code << 9)
@@ -2598,7 +2607,8 @@ impl SegmentedDistributedBfs {
                 | (u64::from(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"))
                     << 22)
                 | (u64::from(std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1"))
-                    << 23);
+                    << 23)
+                | (affine_code << 24);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -2662,8 +2672,34 @@ impl SegmentedDistributedBfs {
                 3
             };
             let mut matrix_bitmap = None;
+            let affine_bitmap = if let Some(adapter) = affine_adapter {
+                if !bitmap_mode
+                    || dense_fns.is_none()
+                    || csr.is_some()
+                    || !bitmap_orbit_abi
+                    || pack4.is_some()
+                    || p.state_bytes != 8
+                {
+                    return Err("BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT".into());
+                }
+                if !crate::segmented_strategy::bitmap_dense_affine_coordinates_abi_ready() {
+                    return Err("BITMAP_AFFINE_NATIVE_ABI_MISSING".into());
+                }
+                if adapter == "matrix" && !p.compact_transport && !local_rank {
+                    // The legacy unbatched bitmap router accepts only permutations.
+                    return Err("BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK".into());
+                }
+                let affine = AffineRank::compile(graph()?, adapter)?;
+                if affine.rank(&graph()?.start)? != 0 {
+                    return Err("BITMAP_AFFINE_ORIGIN_PROOF".into());
+                }
+                Some(affine)
+            } else {
+                None
+            };
             if bitmap_mode {
-                if csr.is_none()
+                if affine_bitmap.is_none()
+                    && csr.is_none()
                     && !matches!(
                         &graph()?.action,
                         mgbfs_core::graph_definition::GraphAction::Permutation { .. }
@@ -3158,6 +3194,7 @@ impl SegmentedDistributedBfs {
                     return Err("BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING".into());
                 }
             } else if !mixed_rank_interval
+                && affine_bitmap.is_none()
                 && !weighted_requested
                 && rank_route_requested != Some(false)
                 && !route_provenance
@@ -3216,6 +3253,27 @@ impl SegmentedDistributedBfs {
             }
             let prime_phase_requested =
                 std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1");
+            if affine_bitmap.is_some() {
+                if prime_phase_requested
+                    || std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1")
+                    || relative_order
+                    || owner_suffix.is_some()
+                    || page_code != 0
+                    || rank_packet.is_some()
+                    || rank_route_requested == Some(true)
+                    || weighted_requested
+                    || mixed_rank_interval
+                    || route_provenance
+                {
+                    return Err("BITMAP_AFFINE_REQUIRES_CYCLIC_COMPONENT_OWNERS".into());
+                }
+                if matches!(
+                    local_pull_mode.as_deref(),
+                    Some("1" | "auto" | "mixed" | "mixed-density" | "mixed-auto")
+                ) {
+                    return Err("BITMAP_AFFINE_PULL_UNSUPPORTED".into());
+                }
+            }
             if prime_phase_requested
                 && !crate::segmented_strategy::bitmap_dense_prime_phase_span_abi_ready()
             {
@@ -3273,7 +3331,17 @@ impl SegmentedDistributedBfs {
                 && !relative_order
                 && owner_suffix.is_none()
             {
-                if let Some(matrix) = &matrix_bitmap {
+                if let Some(affine) = &affine_bitmap {
+                    if let Some(program) = affine.transition_program() {
+                        if let Some(config) = packet_config.and_then(|config| {
+                            config.enable_product_ranks(affine.size(), p.world, rank, true)
+                        }) {
+                            rank_packet = Some(config);
+                            product_program = Some((program, affine.move_linear.len() as u32));
+                            mixed_rank_action = true;
+                        }
+                    }
+                } else if let Some(matrix) = &matrix_bitmap {
                     if weighted_requested || mixed_rank_interval {
                         return Err("BITMAP_MATRIX_REQUIRES_CYCLIC_OWNERS".into());
                     }
@@ -3621,6 +3689,10 @@ impl SegmentedDistributedBfs {
                 serde_json::json!(std::env::var("MGBFS_DENSE_CYCLIC_PHASE").as_deref() == Ok("1"));
             descriptor["bitmap_prime_phase_span_requested"] =
                 serde_json::json!(prime_phase_requested);
+            if let Some(affine) = &affine_bitmap {
+                descriptor["bitmap_coordinate_codec"] = "affine-coordinates-v1".into();
+                descriptor["bitmap_affine_coordinates"] = affine.describe();
+            }
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
@@ -3702,6 +3774,7 @@ impl SegmentedDistributedBfs {
                 weighted_owners,
                 matrix_bitmap,
                 rotation,
+                affine_bitmap,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -3737,6 +3810,7 @@ impl SegmentedDistributedBfs {
             weighted_owners,
             matrix_bitmap,
             rotation,
+            affine_bitmap,
         ) = config?;
         let generation_topology_error = if interval_generation_v2 {
             Some("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS")
@@ -3907,7 +3981,11 @@ impl SegmentedDistributedBfs {
             crate::segmented_strategy::agree_owner_page_geometry(&strategy_codes)
                 .map_err(str::to_owned)?;
         let bitmap_plan: Result<_> = (|| {
-            let bitmap_domain = if bitmap_mode && matrix_bitmap.is_none() && csr.is_none() {
+            let bitmap_domain = if bitmap_mode
+                && affine_bitmap.is_none()
+                && matrix_bitmap.is_none()
+                && csr.is_none()
+            {
                 let g = graph()?;
                 let generators = if let mgbfs_core::graph_definition::GraphAction::Permutation {
                     generators,
@@ -3931,18 +4009,22 @@ impl SegmentedDistributedBfs {
             } else {
                 None
             };
-            let bitmap_size = rotation.as_ref().map(RotationRank::total).or_else(|| {
-                matrix_bitmap
-                    .as_ref()
-                    .map(BinaryMatrixRank::size)
-                    .or_else(|| {
-                        bitmap_domain.as_ref().map(|domain| {
-                            xor_span_layout
-                                .as_ref()
-                                .map_or(domain.size(), |(size, _)| *size)
+            let bitmap_size = affine_bitmap
+                .as_ref()
+                .map(AffineRank::size)
+                .or_else(|| rotation.as_ref().map(RotationRank::total))
+                .or_else(|| {
+                    matrix_bitmap
+                        .as_ref()
+                        .map(BinaryMatrixRank::size)
+                        .or_else(|| {
+                            bitmap_domain.as_ref().map(|domain| {
+                                xor_span_layout
+                                    .as_ref()
+                                    .map_or(domain.size(), |(size, _)| *size)
+                            })
                         })
-                    })
-            });
+                });
             let page_map = if let Some(size) = bitmap_size {
                 Some(
                     crate::permutation_bitmap::BitmapPageMap::new(size, p.world, owner_page)
@@ -4072,7 +4154,7 @@ impl SegmentedDistributedBfs {
             };
             if let Some(codec) = &rotation {
                 h = codec.encode(&graph()?.start)?;
-            } else if matrix_bitmap.is_some() {
+            } else if affine_bitmap.is_some() || matrix_bitmap.is_some() {
                 h = 0;
             } else if let Some(domain) = &bitmap_domain {
                 let g = graph()?;
@@ -4371,13 +4453,16 @@ impl SegmentedDistributedBfs {
                 .and_then(|v| v.checked_add(lane_fixed_bytes))
                 .and_then(|v| v.checked_add(min_owner_scratch as u64))
                 .ok_or("SEGMENTED_SPILL_SIZE")?;
-            let mut bitmap = if let Some((domain_size, layout)) = matrix_bitmap
+            let mut bitmap = if let Some((domain_size, layout)) = affine_bitmap
                 .as_ref()
-                .map(|matrix| {
-                    (
-                        matrix.size(),
-                        (vec![0], matrix.device_counts(), matrix.device_codec()),
-                    )
+                .map(|affine| (affine.size(), affine.device_layout()))
+                .or_else(|| {
+                    matrix_bitmap.as_ref().map(|matrix| {
+                        (
+                            matrix.size(),
+                            (vec![0], matrix.device_counts(), matrix.device_codec()),
+                        )
+                    })
                 })
                 .or_else(|| {
                     bitmap_domain
@@ -4431,12 +4516,28 @@ impl SegmentedDistributedBfs {
                     .then(|| dense::DenseArchiveLayout::new(p.elements, owner_len))
                     .transpose()?;
                 let archive_bytes = archive_layout.as_ref().map_or(0, |layout| layout.bytes);
+                let affine_metadata_bytes = if affine_bitmap.is_some() {
+                    layout
+                        .0
+                        .len()
+                        .checked_mul(8)
+                        .and_then(|v| layout.1.len().checked_mul(4).and_then(|n| v.checked_add(n)))
+                        .and_then(|v| {
+                            product_program.as_ref().map_or(Some(v), |(program, _)| {
+                                program.len().checked_mul(8).and_then(|n| v.checked_add(n))
+                            })
+                        })
+                        .ok_or("BITMAP_AFFINE_METADATA_SIZE")? as u64
+                } else {
+                    0
+                };
                 let (free, _) = segment_sizing_memory_info()?;
                 let available = u128::from(
                     (free as u64)
                         .saturating_sub(reserve)
                         .saturating_sub(min_layout.device_bytes)
                         .saturating_sub(lane_bytes)
+                        .saturating_sub(affine_metadata_bytes)
                         .saturating_sub(archive_bytes as u64),
                 );
                 let active_index = dense::active_index_requested();
@@ -4498,6 +4599,7 @@ impl SegmentedDistributedBfs {
                     && packet_config.is_some()
                     && pack4.is_none()
                     && matrix_bitmap.is_none()
+                    && affine_bitmap.is_none()
                     && rotation.is_none()
                     && domain_size <= 1u64 << 32
                     && std::env::var("MGBFS_SEGMENT_BITMAP_XOR_ROUTE").as_deref() == Ok("1")
@@ -4579,6 +4681,7 @@ impl SegmentedDistributedBfs {
                     .transpose()?;
                 Some(BitmapState {
                     dense,
+                    affine_coordinates: affine_bitmap.as_ref().map(AffineRank::describe),
                     prime_phase_span: bitmap_domain.as_ref().and_then(|domain| domain.prime_phase_span()).map(|span| {
                         serde_json::json!({"prime":span.prime,"rank":span.basis.len(),
                             "component_indices":span.component_indices,"pivot_columns":span.pivot_columns,
@@ -5920,6 +6023,14 @@ impl SegmentedDistributedBfs {
         {
             out["bitmap_coordinate_codec"] = "prime-phase-span-v1".into();
             out["bitmap_prime_phase_span"] = span.clone();
+        }
+        if let Some(affine) = self
+            .bitmap
+            .as_ref()
+            .and_then(|bitmap| bitmap.affine_coordinates.as_ref())
+        {
+            out["bitmap_coordinate_codec"] = "affine-coordinates-v1".into();
+            out["bitmap_affine_coordinates"] = affine.clone();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self
