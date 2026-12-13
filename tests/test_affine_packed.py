@@ -1,6 +1,9 @@
 """Consumers of the exact byte-key coordinate plan, without a scalar rank."""
 
 from copy import deepcopy
+from hashlib import sha256
+import json
+import struct
 from time import monotonic
 from types import SimpleNamespace
 
@@ -81,6 +84,54 @@ def _admission(proof):
                     key_bytes=proof["key_bytes"], program_digest=proof["program_digest"])
     plan = dict(elements=proof["key_bytes"], state_bytes=1, resident_state=resident)
     return dict(affine_packed=proof, plan=plan, rank_plans=[deepcopy(plan), deepcopy(plan)])
+
+
+@pytest.mark.parametrize("change", [None, "ordinary", "source-width", "key-width", "program",
+                                   "codec", "certificate", "archive-width"])
+def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_path, change):
+    from multigpubfs.traversal_receipt import read_rank_state_archive
+
+    graph, proof = _proof()
+    width = graph.state_elements if change != "archive-width" else 1
+    states = struct.pack(f"<{width}q", *graph.start[:width])
+    layer = dict(depth=0, rows=1, byte_offset=0, bytes=len(states), sha256=sha256(states).hexdigest())
+    layers = (json.dumps(layer) + "\n").encode()
+    identity = dict(schema=1, rank=0, world=1, graph_digest=graph.digest(),
+        state_encoding="signed_int64_le_vectors", state_width=width, rows=1,
+        archive_status="COMPLETE", completed_through_depth=0,
+        states=dict(file="states.bin", bytes=len(states), sha256=sha256(states).hexdigest()),
+        layers=dict(file="layers.jsonl", bytes=len(layers), sha256=sha256(layers).hexdigest()))
+    root = tmp_path / "states-all"
+    root.mkdir()
+    (root / "states.bin").write_bytes(states)
+    (root / "layers.jsonl").write_bytes(layers)
+    manifest = json.dumps(identity).encode()
+    (root / "manifest.json").write_bytes(manifest)
+    report = dict(rank=0, world=1, graph_digest=graph.digest(), status="COMPLETE",
+        plan=_admission(proof)["plan"], segment_memory=dict(affine_packed=proof),
+        state_archive=dict(identity, manifest="states-all/manifest.json",
+                           manifest_sha256=sha256(manifest).hexdigest()))
+    resident = report["plan"]["resident_state"]
+    if change == "ordinary":
+        report["plan"] = dict(elements=graph.state_elements, state_bytes=8)
+        report["segment_memory"] = {}
+    elif change == "source-width":
+        resident["source_elements"] -= 1
+    elif change == "key-width":
+        resident["key_bytes"] += 1
+    elif change == "program":
+        resident["program_digest"] = "0" * 64
+    elif change == "codec":
+        resident["codec"] = "unproved-codec"
+    elif change == "certificate":
+        report["segment_memory"] = {}
+    if change in (None, "ordinary"):
+        actual = read_rank_state_archive(tmp_path, report)
+        assert actual["state_width"] == graph.state_elements
+        assert actual["states"]["bytes"] == 8 * graph.state_elements
+    else:
+        with pytest.raises(RuntimeError, match="STATE_ARCHIVE_RANK_RECEIPT_WIDTH"):
+            read_rank_state_archive(tmp_path, report)
 
 
 def test_auto_retains_hash_for_exact_hull_beyond_u64_and_preserves_source_labels():
