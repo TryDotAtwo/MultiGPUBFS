@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 pub(crate) const DEVICE_CODEC: u32 = 0x0400_0000;
 pub(crate) const LAYOUT_DEVICE_CODEC: u32 = 0x0200_0000;
 pub(crate) const PROGRAM_TAG: u64 = u64::MAX;
+#[path = "affine_binary.rs"]
+mod binary;
 #[path = "affine_layout.rs"]
 mod layout;
 #[path = "matrix_structural.rs"]
@@ -685,6 +687,33 @@ mod tests {
         }
         code
     }
+    // Independent reader of the sparse binary wire format. Compare against
+    // original physical actions, not the compiler's internal matrix evaluator.
+    fn binary_step(program: &binary::BinaryProgram, label: usize, source: u64) -> u64 {
+        let words = &program.words;
+        if !program.mixed {
+            return source ^ words[label];
+        }
+        if words[0] == PROGRAM_TAG {
+            return step(words, label, source);
+        }
+        assert_eq!(words[0], binary::TAG);
+        let r = words[1] as usize;
+        assert!(source < 1u64 << r);
+        assert!(label < words[2] as usize);
+        let begin = words[3 + label] as usize;
+        let end = words[4 + label] as usize;
+        assert_eq!(end - begin, 2 + 2 * words[begin + 1] as usize);
+        let mut target = source ^ words[begin];
+        for pair in words[begin + 2..end].chunks_exact(2) {
+            let mut parity = 0;
+            for bit in 0..r {
+                parity ^= ((source >> bit) & (pair[1] >> bit)) & 1;
+            }
+            target ^= parity << pair[0];
+        }
+        target
+    }
     // Independent reader of the physical ABI, distinct from host unrank.
     fn decode_flat(plan: &AffineRank, mut rank: u64) -> Result<Vec<i64>, &'static str> {
         let (symbols, metadata, kind) = plan.device_layout();
@@ -842,6 +871,13 @@ mod tests {
     }
     fn compare_plan(graph: &GraphDefinitionV2, plan: AffineRank, count: usize) -> AffineRank {
         let program = plan.transition_program().unwrap();
+        let binary = (plan.prime == 2).then(|| plan.binary_program().unwrap());
+        if let Some(binary) = &binary {
+            assert_eq!(
+                binary.describe(&plan)["original_generators"],
+                graph.generator_names.len()
+            );
+        }
         let mut queue = VecDeque::from([graph.start.clone()]);
         let mut distances = BTreeMap::from([(graph.start.clone(), 0)]);
         while let Some(state) = queue.pop_front() {
@@ -879,6 +915,9 @@ mod tests {
                 assert_eq!(plan.rank(&state).unwrap(), code);
                 for label in 0..graph.generator_names.len() {
                     let target = step(&program, label, code);
+                    if let Some(binary) = &binary {
+                        assert_eq!(binary_step(binary, label, code), target);
+                    }
                     let child = graph.successor(&state, label).unwrap();
                     assert_eq!(plan.unrank(target).unwrap(), child);
                     assert_eq!(plan.rank(&child).unwrap(), target);
@@ -891,6 +930,64 @@ mod tests {
         }
         assert_eq!(seen.len(), count);
         plan
+    }
+    #[test]
+    fn binary_translations_use_original_masks_and_layout_without_losing_labels() {
+        let graph = make_graph(
+            vec![-7, 19, -7, 19, -7, 19],
+            GraphAction::Permutation {
+                degree: 6,
+                generators: vec![
+                    vec![1, 0, 2, 3, 4, 5],
+                    vec![0, 1, 3, 2, 4, 5],
+                    vec![0, 1, 2, 3, 5, 4],
+                    vec![1, 0, 2, 3, 4, 5],
+                    vec![0, 1, 2, 3, 4, 5],
+                ],
+            },
+        );
+        let plan = compare_original(&graph, "cyclic", 8);
+        let compiled = plan.binary_program().unwrap();
+        assert!(!compiled.mixed);
+        assert_eq!(compiled.words, vec![1, 2, 4, 1, 0]);
+        assert_eq!(compiled.describe(&plan)["mode"], "xor-masks-v1");
+        let q = vec![vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]];
+        let changed = plan
+            .clone()
+            .with_layout(&layout_request(&plan, &q, &q, &[0]), 2)
+            .unwrap();
+        let changed = compare_plan(&graph, changed, 8);
+        assert_eq!(changed.binary_program().unwrap().words, vec![1, 2, 6, 1, 0]);
+        // A nonbinary certificate remains executable using old tagged code.
+        let p3 = AffineRank::compile(&phase_fixture(3, true), "cyclic").unwrap();
+        assert_eq!(
+            p3.binary_program().err(),
+            Some("BITMAP_AFFINE_BINARY_REQUIRES_PRIME_TWO")
+        );
+        // A one-digit noninvertible action has a smaller full tagged program;
+        // the truthful selected mode must remain full affine in that case.
+        let reset = make_graph(
+            vec![1],
+            GraphAction::Matrix {
+                rows: 1,
+                cols: 1,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: vec![0],
+                        modulo: 2,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![1],
+                        modulo: 2,
+                    },
+                ],
+            },
+        );
+        let reset = compare_original(&reset, "matrix", 2);
+        assert_eq!(
+            reset.binary_program().unwrap().describe(&reset)["mode"],
+            "tagged-affine-v1"
+        );
     }
     fn phase_fixture(p: usize, periodic: bool) -> GraphDefinitionV2 {
         let n = p * if periodic { 2 } else { 1 };
@@ -998,6 +1095,10 @@ mod tests {
             },
         );
         let plan = compare_original(&graph, "matrix", 8);
+        assert_eq!(
+            plan.binary_program().unwrap().describe(&plan)["mode"],
+            "binary-delta-rows-v1"
+        );
         assert_eq!(plan.pivot_columns, [1, 2, 5]);
         assert!(!plan.full_orbit());
         assert_eq!(plan.size(), 8);

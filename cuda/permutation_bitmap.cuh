@@ -35,9 +35,28 @@ static __device__ __noinline__ uint64_t bitmap_affine_rank_move(
 }
 // Historical programs replace independent mixed-radix digits. A tagged affine
 // program is evaluated separately and retains every original generator label.
+static __device__ __noinline__ uint64_t bitmap_affine_binary_rank_move(
+    const uint64_t* program, uint32_t move, uint64_t rank) {
+    // [UINT64_MAX-1,r,G,absolute offsets[G+1]], then per original label
+    // [bias,n,(dst,mask(M-I))*n]. Every parity reads the original source.
+    const uint32_t r = uint32_t(program[1]), g = uint32_t(program[2]);
+    if (r > 63 || move >= g || (rank >> r)) return UINT64_MAX;
+    const uint64_t begin = program[3 + move], end = program[4 + move];
+    if (begin < uint64_t(g) + 4 || end < begin + 2 || end > 8192) return UINT64_MAX;
+    const uint64_t bias = program[begin], rows = program[begin + 1];
+    if ((bias >> r) || rows > r || end - begin != 2 + rows * 2) return UINT64_MAX;
+    uint64_t target = rank ^ bias;
+    for (uint32_t i = 0; i < rows; ++i) {
+        const uint64_t dst = program[begin + 2 + 2*i], mask = program[begin + 3 + 2*i];
+        if (dst >= r || (mask >> r)) return UINT64_MAX;
+        target ^= uint64_t(__popcll(rank & mask) & 1) << dst;
+    }
+    return target;
+}
 __device__ __forceinline__ uint64_t bitmap_mixed_rank_move(
     const uint64_t* program, uint32_t move, uint64_t rank) {
     if(program[0]==UINT64_MAX)return bitmap_affine_rank_move(program,move,rank);
+    if(program[0]==UINT64_MAX-1)return bitmap_affine_binary_rank_move(program,move,rank);
     uint64_t target = rank;
     for (uint64_t at = program[move]; at < program[move + 1]; at += 3) {
         const uint64_t stride = program[at];
