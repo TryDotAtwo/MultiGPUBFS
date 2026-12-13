@@ -253,6 +253,11 @@ impl AffineRank {
         }
     }
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
+        // Dense's physical CUDA decoder remains bounded independently of a
+        // structural model's much smaller affine ambient / packed HASH key.
+        if graph.start.len() > MAX_WIDTH {
+            return Err("BITMAP_AFFINE_PHYSICAL_WIDTH_LIMIT");
+        }
         Self::from_coordinates(AffineCoordinates::compile(graph, adapter)?)
     }
     fn from_coordinates(coordinates: AffineCoordinates) -> Result<Self, &'static str> {
@@ -273,12 +278,15 @@ impl AffineRank {
 impl AffineCoordinates {
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
         let width = graph.start.len();
-        if !(1..=MAX_WIDTH).contains(&width) || graph.generator_names.is_empty() {
+        if width == 0 || graph.generator_names.is_empty() {
             return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
         }
         let mut budget = Budget(MAX_WORK);
         if adapter == "matrix-structural" {
             return structural::compile(graph, &mut budget);
+        }
+        if width > MAX_WIDTH {
+            return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
         }
         let (p, origin, maps, translations, physical) = match (&graph.action, adapter) {
             (

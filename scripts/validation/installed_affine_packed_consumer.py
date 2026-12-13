@@ -61,6 +61,16 @@ def cases(capabilities):
     require(bridge is not None, "Structural inverse must be compiled from the source graph")
     yield "structural-dependent-columns", graph, "matrix-structural", bridge.coordinates, bridge
 
+    columns = 200
+    graph = GraphDefinition.matrix(2, columns,
+        [([1, 1, 0, 1], 3), ([1, 0, 0, 1], 3), ([1, 1, 0, 1], 3)],
+        [0] * columns + [1] * columns, generator_names=["wide-shear", "identity", "duplicate"])
+    bridge = compile_matrix_structural_bridge(graph, capabilities, require_dense_domain=False)
+    require(bridge is not None, "Wide original source must be factored before the ambient limit")
+    require(bridge.canonical is None and bridge.canonical_exclusion == "AFFINE_DIMENSION_LIMIT",
+            "The plain dimension-limited control remains independently unavailable")
+    yield "structural-wide-original-source", graph, "matrix-structural", bridge.coordinates, bridge
+
     width, prime = 5, 65537
     cycle = [int(column == (row + 1) % width) for row in range(width) for column in range(width)]
     graph = GraphDefinition.matrix(width, 1, [(cycle, prime)], [1] + [0] * (width - 1),
@@ -105,6 +115,9 @@ def main():
             if name == "structural-dependent-columns":
                 require(len(coordinates.origin) == 1 and expected["original_elements"] == 12
                         and expected["key_bytes"] == 1, "Structural inverse must preserve all original entries")
+            if name == "structural-wide-original-source":
+                require(len(coordinates.origin) == 1 and expected["original_elements"] == 400
+                        and expected["key_bytes"] == 1, "Packed output must retain all 400 original entries")
             if name == "structural-hull-beyond-u64":
                 require(coordinates.domain > (1 << 64) and expected["key_bytes"] == 9,
                         "Structural HASH must not inherit Dense scalar limits")

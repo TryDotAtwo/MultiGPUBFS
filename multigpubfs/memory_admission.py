@@ -1355,8 +1355,11 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("EXPLICIT_CONFIGURATION")
     structural = codec is MATRIX_STRUCTURAL_COORDINATES
     expected_kind = "matrix" if adapter in ("matrix", "matrix-structural") else "permutation"
-    if graph.action["kind"] != expected_kind or not 1 <= graph.state_elements <= 256:
+    if graph.action["kind"] != expected_kind:
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
+    if not 1 <= graph.state_elements <= 256:
+        return reject("AFFINE_DENSE_PHYSICAL_WIDTH_LIMIT", source_state_elements=graph.state_elements,
+                      supported_elements=256)
     if not all(capabilities.get(feature) is True for feature in (
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
         "permutation_bitmap_position_orbits_v1", BITMAP_AFFINE_ABI, codec.capability,
@@ -1627,6 +1630,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
             source_state_elements=graph.state_elements, scalar_rank_domain=None,
             hull_prime=coordinates.prime, hull_dimension=len(coordinates.basis),
             reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof)
+        if bridge is not None:
+            diagnostics["canonical_control_exclusion"] = bridge.canonical_exclusion
     return TraversalArm(memory, preset, recipe=recipe)
 
 
