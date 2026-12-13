@@ -2,6 +2,7 @@
 // readback. A completed tile is scattered only after every queue fits.
 #include "generic_route.h"
 #include "generic_action.cuh"
+#include "affine_packed_action.cuh"
 #include "packed_route_record.cuh"
 #include "permutation_bitmap.cuh"
 #include "bitmap_owner_page.cuh"
@@ -1779,4 +1780,175 @@ extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
     if (decode) dense_global_rank_packet<true><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
     else dense_global_rank_packet<false><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
     return int(cudaGetLastError());
+}
+
+namespace {
+/* Packed affine keys remain ordinary complete byte rows to all exact owners.
+ * Only generation and extraction know this descriptor. Program publication is
+ * stream ordered: validation -> ready -> immutable consumers -> retire. */
+bool affine_packed_bytes(uint64_t count,size_t width){
+ return count<=std::numeric_limits<size_t>::max()/width;
+}
+bool affine_packed_prime(uint32_t p){
+ if(p<2)return false;
+ if(!(p&1))return p==2;
+ for(uint32_t divisor=3;uint64_t(divisor)*divisor<=p;divisor+=2)
+  if(p%divisor==0)return false;
+ return true;
+}
+bool affine_packed_shape(const MgbfsAffinePackedProgramV1& p){
+ if(p.abi_version!=MGBFS_AFFINE_PACKED_ABI_V1||p.struct_bytes!=sizeof(p)||p.prime<2||
+    !p.generators||p.generators>=0x7fffffffU||!p.output_elements||
+    p.digit_bits!=mgbfs_affine_packed_digit_bits(p.prime)||
+    mgbfs_affine_packed_key_bytes(p.rank,p.digit_bits)!=p.packed_bytes||
+    p.transition_rows!=uint64_t(p.generators)*p.rank||
+    p.transition_rows==UINT64_MAX||!p.transition_row_offsets||
+    (p.transition_rows&&!p.transition_bias)||
+    (p.transition_nnz&&(!p.transition_columns||!p.transition_coefficients))||
+    !p.decode_row_offsets||!p.decode_bias||!p.decode_table_offsets||!p.decode_table_lengths||
+    (p.decode_nnz&&(!p.decode_columns||!p.decode_coefficients))||
+    (p.decode_table_values&&!p.decode_tables))return false;
+ return affine_packed_bytes(p.transition_rows+1,sizeof(uint64_t))&&
+  affine_packed_bytes(p.transition_rows,sizeof(uint32_t))&&
+  affine_packed_bytes(p.transition_nnz,sizeof(uint32_t))&&
+  affine_packed_bytes(uint64_t(p.output_elements)+1,sizeof(uint64_t))&&
+  affine_packed_bytes(p.decode_nnz,sizeof(uint32_t))&&
+  affine_packed_bytes(p.decode_table_values,sizeof(int64_t));
+}
+uint32_t affine_packed_blocks(uint64_t count){
+ return uint32_t(std::min((count+255)/256,UINT64_C(65535)));
+}
+__global__ void affine_packed_validate_program(MgbfsAffinePackedProgramV1 p,uint32_t* status){
+ const uint64_t first=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+ const uint64_t step=uint64_t(blockDim.x)*gridDim.x;
+ for(uint64_t row=first;row<=p.transition_rows;row+=step){
+  const uint64_t offset=p.transition_row_offsets[row];
+  if(offset>p.transition_nnz||(!row&&offset)||
+     (row==p.transition_rows&&offset!=p.transition_nnz)||
+     (row<p.transition_rows&&(offset>p.transition_row_offsets[row+1]||p.transition_bias[row]>=p.prime)))
+   atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+ }
+ for(uint64_t j=first;j<p.transition_nnz;j+=step)
+  if(p.transition_columns[j]>=p.rank||p.transition_coefficients[j]>=p.prime)
+   atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+ for(uint64_t row=first;row<=p.output_elements;row+=step){
+  const uint64_t offset=p.decode_row_offsets[row];
+  if(offset>p.decode_nnz||(!row&&offset)||(row==p.output_elements&&offset!=p.decode_nnz)||
+     (row<p.output_elements&&(offset>p.decode_row_offsets[row+1]||p.decode_bias[row]>=p.prime)))
+   atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+  if(row<p.output_elements){
+   const uint64_t table=p.decode_table_offsets[row];
+   const uint32_t length=p.decode_table_lengths[row];
+   if(table==UINT64_MAX?length!=0:(!length||length>p.prime||table>p.decode_table_values||uint64_t(length)>p.decode_table_values-table))
+    atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+  }
+ }
+ for(uint64_t j=first;j<p.decode_nnz;j+=step)
+  if(p.decode_columns[j]>=p.rank||p.decode_coefficients[j]>=p.prime)
+   atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+}
+__global__ void affine_packed_publish_program(uint32_t* status){
+ if(!status[0])status[1]=MGBFS_AFFINE_PACKED_READY_V1;
+}
+__global__ void affine_packed_validate_keys(MgbfsAffinePackedProgramV1 program,
+ const uint32_t* program_status,const uint8_t* input,uint64_t stride,uint64_t begin,
+ uint32_t count,uint32_t* error){
+ if(program_status[0]||program_status[1]!=MGBFS_AFFINE_PACKED_READY_V1){
+  if(!blockIdx.x&&!threadIdx.x)atomicOr(error,uint32_t(MGBFS_AFFINE_PACKED_NOT_READY));
+  return;
+ }
+ if(*error)return;
+ for(uint64_t row=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;row<count;row+=uint64_t(blockDim.x)*gridDim.x)
+  if(!mgbfs_affine_packed_key_is_canonical(input,stride,begin+row,program.prime,
+     program.rank,program.digit_bits,program.packed_bytes))
+   atomicOr(error,uint32_t(MGBFS_AFFINE_PACKED_BAD_KEY));
+}
+__global__ void affine_packed_decode(MgbfsAffinePackedDecodeArgsV1 args){
+ if(*args.error)return;
+ const uint64_t total=uint64_t(args.count)*args.program.output_elements;
+ for(uint64_t slot=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;slot<total;slot+=uint64_t(blockDim.x)*gridDim.x){
+  const uint32_t element=uint32_t(slot/args.count),row=uint32_t(slot%args.count);
+  int64_t value=0;
+  if(!mgbfs_affine_packed_decode_element(&args.program,args.input,args.input_stride,
+       args.input_begin+row,element,&value)){
+   atomicOr(args.error,uint32_t(MGBFS_AFFINE_PACKED_BAD_OUTPUT));
+  }else args.output[uint64_t(element)*args.output_stride+row]=value;
+ }
+}
+bool affine_packed_span(uint64_t stride,uint32_t elements,size_t width){
+ return !elements||stride<=std::numeric_limits<size_t>::max()/width/elements;
+}
+bool affine_packed_overlap(const void* a,size_t a_bytes,const void* b,size_t b_bytes){
+ const auto x=reinterpret_cast<uintptr_t>(a),y=reinterpret_cast<uintptr_t>(b);
+ if(x>UINTPTR_MAX-a_bytes||y>UINTPTR_MAX-b_bytes)return true;
+ return x<y+b_bytes&&y<x+a_bytes;
+}
+}
+
+extern "C" int mgbfs_segmented_affine_packed_abi_v1(void){return MGBFS_AFFINE_PACKED_ABI_V1;}
+extern "C" int mgbfs_segmented_affine_packed_output_abi_v1(void){return MGBFS_AFFINE_PACKED_ABI_V1;}
+
+extern "C" int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program,
+ uint32_t* status,void* opaque_stream){
+ if(!status||!affine_packed_shape(program)||!affine_packed_prime(program.prime))return int(cudaErrorInvalidValue);
+ const auto stream=static_cast<cudaStream_t>(opaque_stream);
+ cudaError_t rc=cudaMemsetAsync(status,0,2*sizeof(uint32_t),stream);
+ if(rc!=cudaSuccess)return int(rc);
+ const uint64_t entries=std::max(std::max(program.transition_rows+1,program.transition_nnz),
+  std::max(uint64_t(program.output_elements)+1,program.decode_nnz));
+ affine_packed_validate_program<<<affine_packed_blocks(entries),256,0,stream>>>(program,status);
+ if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
+ affine_packed_publish_program<<<1,1,0,stream>>>(status);
+ return int(cudaGetLastError());
+}
+
+extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
+ const auto& p=args.program;
+ const uint64_t children=uint64_t(args.count)*p.generators;
+ if(!affine_packed_shape(p)||!args.program_status||!args.parents||!args.records||!args.counts||!args.error||
+    args.reserved||args.inline_payload>1||(args.inline_payload&&p.packed_bytes>packed_route_max_elements)||
+    (!args.inline_payload&&!args.payload)||!args.world||args.world>128||args.source>=args.world||
+    !args.shards||args.shards>4096||!args.queue_capacity||args.hash_bits>64||
+    args.count>args.parent_stride||args.parent_begin>UINT64_MAX-args.count||
+    children>=0x7fffffffULL||children>max_output_rows||
+    !affine_packed_span(args.parent_stride,p.packed_bytes,1)||
+    !affine_packed_bytes(children,sizeof(GenericRouteRecord))||
+    !affine_packed_span(children,p.packed_bytes,1))return int(cudaErrorInvalidValue);
+ BatchWorkspace workspace{};
+ cudaError_t rc=layout(uint32_t(children),args.world*args.shards,&workspace);
+ if(rc!=cudaSuccess)return int(rc);
+ if(children&&(!scratch||uintptr_t(scratch)%kAlignment||scratch_bytes<workspace.total))return int(cudaErrorInvalidValue);
+ const auto stream=static_cast<cudaStream_t>(opaque_stream);
+ if(args.count){
+  affine_packed_validate_keys<<<affine_packed_blocks(args.count),256,0,stream>>>(p,args.program_status,
+   args.parents,args.parent_stride,0,args.count,args.error);
+  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
+ }
+ const AffinePackedAction action{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error};
+ if(args.inline_payload)return launch<uint8_t,false,true,true,true>(action,{},0,args.seed,args.hash_bits,
+  args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
+  args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+ return launch<uint8_t,false,false,true,true>(action,{},0,args.seed,args.hash_bits,
+  args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
+  args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+}
+
+extern "C" int mgbfs_segmented_affine_packed_decode_v1(MgbfsAffinePackedDecodeArgsV1 args,
+ uint32_t max_output_rows,void* opaque_stream){
+ const auto& p=args.program;
+ if(!affine_packed_shape(p)||!args.program_status||!args.input||!args.output||!args.error||args.reserved||
+    args.count>max_output_rows||args.input_begin>args.input_stride||args.count>args.input_stride-args.input_begin||
+    args.count>args.output_stride||!affine_packed_span(args.input_stride,p.packed_bytes,1)||
+    !affine_packed_span(args.output_stride,p.output_elements,sizeof(int64_t)))return int(cudaErrorInvalidValue);
+ const size_t input_bytes=size_t(args.input_stride)*p.packed_bytes;
+ const size_t output_bytes=size_t(args.output_stride)*p.output_elements*sizeof(int64_t);
+ if(affine_packed_overlap(args.input,input_bytes,args.output,output_bytes))return int(cudaErrorInvalidValue);
+ if(!args.count)return int(cudaSuccess);
+ const auto stream=static_cast<cudaStream_t>(opaque_stream);
+ affine_packed_validate_keys<<<affine_packed_blocks(args.count),256,0,stream>>>(p,args.program_status,
+  args.input,args.input_stride,args.input_begin,args.count,args.error);
+ cudaError_t rc=cudaGetLastError();if(rc!=cudaSuccess)return int(rc);
+ affine_packed_decode<<<affine_packed_blocks(uint64_t(args.count)*p.output_elements),256,0,stream>>>(args);
+ return int(cudaGetLastError());
 }
