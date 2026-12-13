@@ -448,6 +448,8 @@ __device__ __noinline__ bool unrank_affine(BitmapDeviceDomain domain, uint64_t r
                 if(kind==1&&value>=k)return false;
                 output.write(j,kind==0?int64_t(value):domain.symbols[value]);
             }
+        }else if(kind==3){
+            for(uint32_t j=0;j<domain.elements;++j){uint32_t value=0;if(!bitmap_matrix_structural_physical_value(domain,digits,j,&value))return false;output.write(j,int64_t(value));}
         }else{
             const uint32_t p=domain.counts[0];if(p>256)return false;
             for(uint32_t j=0;j<domain.elements;++j)output.write(j,domain.symbols[j]);
@@ -1038,6 +1040,7 @@ extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_coordinates_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_matrix_structural_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_layout_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
