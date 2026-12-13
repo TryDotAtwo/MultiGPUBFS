@@ -44,6 +44,12 @@ Install `pyarrow>=14` to run the native route examples in the
 [session guide](bfs-session.md). The packaged Linux wheel build is defined in
 [`package-native.yml`](../.github/workflows/package-native.yml).
 
+For maintainers, pushing a source candidate to `codex/package-native/**` builds
+the complete SM86 wheel and checks its installed Python/native interface outside
+the checkout. Manual workflow dispatch retains the other target architectures.
+This produces an Actions artifact, not a release. A diagnostic CUDA component
+built without Pack4 is not a replacement for the complete production bundle.
+
 ## Install the pinned dev44 release
 
 This is an experimental release for Linux x86_64 NVIDIA GPU jobs. The same
