@@ -1,6 +1,7 @@
 """Consumers of the exact byte-key coordinate plan, without a scalar rank."""
 
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 import json
 import struct
@@ -64,6 +65,100 @@ def _structural_decode(proof, digits):
 def _proof():
     graph = _matrix()
     return graph, packed.certificate(graph, compile_matrix_coordinates(graph, precompress=False))
+
+
+def _scalar_binary_reference(coordinates):
+    """The former scalar closure/proof, independent of packed XOR operations."""
+    width = len(coordinates.origin)
+    work = 0
+
+    def apply(matrix, vector):
+        nonlocal work
+        work += width * width
+        return tuple(sum(a * b for a, b in zip(row, vector)) % 2 for row in matrix)
+
+    rows, pending = {}, []
+
+    def insert(vector):
+        nonlocal work
+        vector = list(vector)
+        for pivot in sorted(rows):
+            if vector[pivot]:
+                work += width
+                vector = [(a - b) % 2 for a, b in zip(vector, rows[pivot])]
+        pivot = next((i for i, value in enumerate(vector) if value), None)
+        if pivot is None:
+            return
+        snapshot = tuple(vector)
+        for old_pivot, row in tuple(rows.items()):
+            if row[pivot]:
+                work += width
+                rows[old_pivot] = tuple((a - b) % 2 for a, b in zip(row, snapshot))
+        rows[pivot] = snapshot
+        pending.append(snapshot)
+
+    displacements = []
+    for matrix, shift in zip(coordinates.linear_maps, coordinates.translations):
+        displacement = tuple((a + b - origin) % 2 for a, b, origin in
+                             zip(apply(matrix, coordinates.origin), shift, coordinates.origin))
+        displacements.append(displacement)
+        insert(displacement)
+    at = 0
+    while at < len(pending):
+        vector = pending[at]
+        at += 1
+        for matrix in coordinates.linear_maps:
+            insert(apply(matrix, vector))
+    pivots = tuple(sorted(rows))
+    basis = tuple(rows[pivot] for pivot in pivots)
+    maps, deltas = [], []
+    for matrix, displacement in zip(coordinates.linear_maps, displacements):
+        images = tuple(apply(matrix, vector) for vector in basis)
+        reduced = tuple(tuple(image[pivot] for image in images) for pivot in pivots)
+        delta = tuple(displacement[pivot] for pivot in pivots)
+        for target, coefficients in ((displacement, delta), *zip(images, zip(*reduced))):
+            work += width * len(basis)
+            recovered = tuple(sum(value * vector[column] for value, vector in
+                                  zip(coefficients, basis)) % 2 for column in range(width))
+            assert recovered == target
+        maps.append(reduced)
+        deltas.append(delta)
+    return replace(coordinates, pivot_columns=pivots, basis=basis,
+                   move_linear=tuple(maps), move_deltas=tuple(deltas)), work
+
+
+@pytest.mark.parametrize("n", [9, 10])
+def test_binary_matrix_compile_budget_keeps_the_scalar_packed_certificate(n):
+    from multigpubfs.affine_coordinates import AffineBudgetExceeded
+
+    # These are the original previously refused row actions, not a graph-name
+    # hint. Their reachable orbit is n!, while the exact affine hull is larger.
+    row_maps = [list(range(1, n)) + [0], [1, 0] + list(range(2, n))]
+    matrices = [[int(j == move[i]) for i in range(n) for j in range(n)] for move in row_maps]
+    graph = GraphDefinition.matrix(n, n, [(matrix, 2) for matrix in matrices],
+        [int(i == j) for i in range(n) for j in range(n)],
+        generator_names=["original:row-cycle", "original:row-transposition01"])
+    coordinates = compile_matrix_coordinates(graph, precompress=False)
+    reference, scalar_work = _scalar_binary_reference(coordinates)
+    assert scalar_work > 2_000_000
+    proof = packed.certificate(graph, coordinates)
+    assert proof == packed.certificate(graph, reference)
+    assert packed.validate_certificate(proof)
+    assert len(coordinates.basis) == (n - 1) ** 2
+    assert coordinates.domain == 1 << ((n - 1) ** 2)
+    assert not coordinates.full_orbit
+    assert proof["key_bytes"] == ((n - 1) ** 2 + 7) // 8
+    # Check every original label on physical states, including a non-seed
+    # source. This would catch an intact rank paired with a changed action.
+    state = tuple(graph.start)
+    for label in (0, 1, 0, 0, 1, 0):
+        digits = coordinates.encode_digits(state)
+        for action in range(graph.generator_count):
+            assert coordinates.decode_digits(coordinates.step_digits(digits, action)) == tuple(
+                graph.successor(list(state), action))
+        state = tuple(graph.successor(list(state), label))
+    with pytest.raises(AffineBudgetExceeded, match="AFFINE_COMPILE_WORK_LIMIT"):
+        compile_matrix_coordinates(graph, precompress=False, maximum_work=1)
 
 
 def _report(proof, *, archive=False, route_launches=(1, 1)):
