@@ -232,8 +232,8 @@ class AssetManager:
   profile=self.profiles.get(selected)
   if profile is not None:
    return {**profile.get('diagnostics',{}),**({'shared-universal':profile['universal']} if profile.get('universal') else {})}
-  controls=dict(self.index['diagnostics']);universal=self.index['production']['universal']
-  if self.index['components'][universal]['build']['cuda_kernel_source_sha256']==self.index['components'][selected]['build']['cuda_kernel_source_sha256']:
+  controls=dict(self.index['diagnostics']);universal=self.index['production'].get('universal')
+  if universal and self.index['components'][universal]['build']['cuda_kernel_source_sha256']==self.index['components'][selected]['build']['cuda_kernel_source_sha256']:
    controls['shared-universal']=universal
   return controls
  def _remaining(self,deadline):
