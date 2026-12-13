@@ -212,7 +212,8 @@ jobs:
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
                   required += ('bitmap_dense_xor_i64_states_v1', 'graph_profile_soft_deadline_v1')
                   if os.environ['FRESH_TARGET'] or os.environ.get('REUSE_MATCHING_CUDA') == '1':
-                      required += ('bitmap_dense_local_ranked_colors_v1', 'bitmap_dense_mixed_uneven_pull_v1',
+                      required += ('bitmap_dense_ranked_colors_archive_v1',
+                                   'bitmap_dense_local_ranked_colors_v1', 'bitmap_dense_mixed_uneven_pull_v1',
                                    'segmented_wide_sender_filter_auto_v1',
                                    'bitmap_dense_weighted_ordinal_v1', 'bitmap_dense_local_direct_xor_pull_v1',
                                    'bitmap_dense_local_direct_mixed_pull_v1', 'segmented_exact_cold_history_tmpfs_v1')
@@ -235,6 +236,9 @@ jobs:
           /tmp/pip-native-clean/bin/python -m pip check
       - name: Check installed exact coordinate catalog and native ABI without GPU
         if: inputs.reuse_release == ''
+        env:
+          REBUILD_CLI: ${{ inputs.rebuild_cli }}
+          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && inputs.target_arch || '' }}
         run: |
           /tmp/pip-native-clean/bin/python -m pip install pytest
           consumer="$RUNNER_TEMP/installed-coordinate-consumer"
@@ -242,7 +246,7 @@ jobs:
           cp tests/test_session_api.py "$consumer/test_session_api.py"
           cd "$consumer"
           /tmp/pip-native-clean/bin/python - <<'PY'
-          import json, subprocess
+          import json, os, subprocess
           from pathlib import Path
           import multigpubfs.api as api
           from multigpubfs.native_distribution import native_runtime
@@ -254,6 +258,10 @@ jobs:
                       'bitmap_dense_matrix_structural_v1', 'bitmap_dense_affine_binary_v1',
                       'bitmap_dense_xor_grouped_pull_v1', 'segmented_compact_csr_split_local_v1',
                       'bitmap_dense_affine_sparse_v1')
+          if os.environ['FRESH_TARGET'] or (
+              os.environ['REBUILD_CLI'] == 'true' and os.environ.get('REUSE_MATCHING_CUDA') == '1'
+          ):
+              required += ('bitmap_dense_ranked_colors_archive_v1',)
           assert all(capabilities.get(key) is True for key in required), capabilities
           print('VERIFIED_INSTALLED_COORDINATE_ABI_NO_GPU')
           PY
