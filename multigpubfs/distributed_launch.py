@@ -591,13 +591,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                     rank_context=signature)
 
 
-def _live_hash_owner_plan(plan):
+def _live_hash_owner_plan(plan, *, archive=False):
     """Only normal, unpinned HASH traversal has a capacity-derived owner map."""
     ranks = plan.get('rank_plans') or ()
     cuts = plan.get('owner_cuts')
     return (2 <= len(ranks) <= 128 and plan.get('segmented_owner_weights') is None
             and 'weighted_dense_owner_ends' not in plan
-            and not plan.get('save_all_states') and not plan.get('path_bidirectional')
+            and (archive or not plan.get('save_all_states')) and not plan.get('path_bidirectional')
             and plan.get('path_targets') is None and plan.get('path_window') is None
             and all(isinstance(row, dict) and row.get('history_algorithm') == 'HASH'
                     and row.get('world') == len(ranks) for row in ranks)
@@ -607,14 +607,109 @@ def _live_hash_owner_plan(plan):
             and all(left < right for left, right in zip(cuts, cuts[1:])))
 
 
+def hash_archive_recipe(report):
+    """The complete original output contract, including a full packed program."""
+    from copy import deepcopy
+
+    archive = report.get('state_archive')
+    ranks = report.get('rank_plans') or ()
+    sizes = report.get('layer_sizes')
+    if (report.get('status') != 'COMPLETE' or not isinstance(archive, dict)
+            or archive.get('archive_status') != 'COMPLETE'
+            or archive.get('state_encoding') != 'signed_int64_le_vectors'
+            or archive.get('graph_digest') != report.get('graph_digest')
+            or archive.get('layer_sizes') != sizes or not isinstance(sizes, list) or not sizes
+            or any(type(size) is not int or not 0 < size < 1 << 64 for size in sizes)
+            or type(archive.get('state_width')) is not int or not 0 < archive['state_width'] < 1 << 32
+            or not ranks or any(not isinstance(row, dict) for row in ranks)):
+        return None
+    width = archive['state_width']
+    packed = None
+    if any(row.get('resident_state') is not None for row in ranks):
+        from .affine_packed import execution_evidence, validate_certificate
+
+        memory = report.get('segment_memory_by_rank') or ()
+        packed = memory[0].get('affine_packed') if memory else None
+        if (not validate_certificate(packed) or packed.get('original_elements') != width
+                or execution_evidence(report, packed, archive=True) is None):
+            return None
+    elif any(row.get('elements') != width for row in ranks):
+        return None
+    return dict(result_contract='STATE_ARCHIVE', graph_digest=report['graph_digest'],
+                source_elements=width, state_encoding=archive['state_encoding'],
+                complete_layer_sizes=list(sizes), packed_certificate=deepcopy(packed))
+
+
+def readmit_hash_archive(geometry, plan, context):
+    """Bound every owner by the entire previously completed original archive.
+
+    Hash cut lengths do not prove a distribution of reachable states. Native
+    quotas are logical limits, not reservations against concurrent disk users.
+    """
+    from .host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, parse_archive_disk_budget
+
+    recipe = geometry.get('hash_archive_recipe')
+    if (not isinstance(recipe, dict) or not isinstance(context, dict)
+            or context.get('save_all_states') is not True or context.get('rank_budget_capable') is not True
+            or plan.get('graph_digest') != recipe.get('graph_digest')):
+        return None
+    try:
+        ranks = plan['rank_plans']
+        width, sizes = recipe['source_elements'], recipe['complete_layer_sizes']
+        if recipe['packed_certificate'] is not None:
+            from .affine_packed import check_admission
+
+            check_admission(plan, recipe['packed_certificate'])
+        elif any(row.get('resident_state') is not None or row.get('elements') != width for row in ranks):
+            return None
+        # A native index line has four u64 values and a fixed 64-byte digest;
+        # 256 bytes bounds its complete compact JSON representation plus LF.
+        minimum = sum(sizes) * width * 8 + len(sizes) * 256 + archive_finalization_reserve(width)
+        if not 0 < minimum < 1 << 64:
+            return None
+        raw = context['environment'].get(STATE_ARCHIVE_DISK_ENV)
+        quota = minimum if raw is None else parse_archive_disk_budget(raw)
+        free = context.get('disk_free_bytes')
+        if (quota is None or quota < minimum or type(free) is not int
+                or not ranks or free < quota * len(ranks)):
+            return None
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    return dict(result_contract='STATE_ARCHIVE', source_elements=width,
+                state_encoding=recipe['state_encoding'], minimum_bytes_per_rank=minimum,
+                quota_bytes_per_rank=[quota] * len(ranks), disk_free_bytes=free,
+                capacity_scope='LIVE_LOGICAL_PER_RANK_BOUND_NOT_RESERVED')
+
+
+def _hash_archive_replay_matches(geometry, plan):
+    recipe = geometry.get('hash_archive_recipe')
+    proof = plan.get('hash_archive_readmission') or geometry.get('hash_archive_readmission')
+    if not isinstance(recipe, dict) or not isinstance(proof, dict):
+        return False
+    if 'state_archive' not in plan:
+        # The graph-plan ABI certifies the exact codec/program and VRAM plan;
+        # readmit_hash_archive separately bound the launch's logical quotas.
+        return plan.get('hash_archive_readmission') == proof
+    if hash_archive_recipe(plan) != recipe:
+        return False
+    memory = plan.get('segment_memory_by_rank') or ()
+    quotas = proof.get('quota_bytes_per_rank')
+    return (isinstance(quotas, list) and len(memory) == len(quotas)
+            and all(type(row.get('state_archive_disk_budget_bytes')) is int
+                    and row['state_archive_disk_budget_bytes'] == quota
+                    for row, quota in zip(memory, quotas)))
+
+
 def _live_hash_recipe_matches(geometry, plan):
     from .segmented_profile import batch_profile_geometry
 
     measured = geometry.get('admission')
     if (geometry.get('live_hash_owner_map') is not True
             or geometry.get('owner_weights') is not None or geometry.get('cache_owner_pin')
-            or not _live_hash_owner_plan(plan)
+            or not _live_hash_owner_plan(plan, archive='hash_archive_recipe' in geometry)
             or not isinstance(measured, list) or len(measured) != 2):
+        return False
+    if 'hash_archive_recipe' in geometry and not _hash_archive_replay_matches(geometry, plan):
         return False
     cuts, ranks = measured
     # Validate the original map as well; only the cut values may differ.
@@ -669,6 +764,10 @@ def bind_hash_recipe_replay(evidence, geometry, plan):
     live.update(status='HASH_RECIPE_READMITTED', recipe_preserved=True,
                 comparison_scope='ORIGINAL_PILOT_ONLY', geometry_changed=changed,
                 admitted_rank_geometry=deepcopy(ranks), owner_cuts=deepcopy(plan['owner_cuts']))
+    if 'hash_archive_recipe' in geometry:
+        proof = plan.get('hash_archive_readmission') or geometry.get('hash_archive_readmission')
+        geometry['hash_archive_readmission'] = deepcopy(proof)
+        live['archive_readmission'] = deepcopy(proof)
     if expected_storage is not None:
         live['storage_recipe'] = deepcopy(expected_storage)
     evidence['selected_rank_geometry'] = ranks
