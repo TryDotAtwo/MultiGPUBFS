@@ -234,7 +234,7 @@ jobs:
           PY
           /tmp/pip-native-clean/bin/python -m pip check
       - name: Check installed exact coordinate catalog and native ABI without GPU
-        if: inputs.reuse_package_run != ''
+        if: inputs.reuse_release == ''
         run: |
           /tmp/pip-native-clean/bin/python -m pip install pytest
           consumer="$RUNNER_TEMP/installed-coordinate-consumer"
@@ -250,7 +250,10 @@ jobs:
           native, env = native_runtime()
           capabilities = json.loads(subprocess.check_output([native, 'key-info'], env=env, text=True))
           required = ('bitmap_dense_cyclic_phase_v1', 'bitmap_dense_prime_phase_span_v1',
-                      'bitmap_dense_affine_coordinates_v1')
+                      'bitmap_dense_affine_coordinates_v1', 'bitmap_dense_affine_layout_v1',
+                      'bitmap_dense_matrix_structural_v1', 'bitmap_dense_affine_binary_v1',
+                      'bitmap_dense_xor_grouped_pull_v1', 'segmented_compact_csr_split_local_v1',
+                      'bitmap_dense_affine_sparse_v1')
           assert all(capabilities.get(key) is True for key in required), capabilities
           print('VERIFIED_INSTALLED_COORDINATE_ABI_NO_GPU')
           PY
