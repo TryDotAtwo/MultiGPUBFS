@@ -33,7 +33,11 @@ impl DenseArchiveLayout {
 /// Preserve the compact packet convention `local * world + owner` while
 /// assigning contiguous ordinal ranges to logical owners.
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-pub(crate) fn balanced_interval_owner_id(rank: u64, world: u32, total: u64) -> mgbfs_core::Result<u64> {
+pub(crate) fn balanced_interval_owner_id(
+    rank: u64,
+    world: u32,
+    total: u64,
+) -> mgbfs_core::Result<u64> {
     if world == 0 || rank >= total {
         return Err("BITMAP_OWNER_INTERVAL_RANK_RANGE".into());
     }

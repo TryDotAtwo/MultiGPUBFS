@@ -44,8 +44,8 @@ use crate::segmented_strategy::WeightedDenseAction;
 use cold_history::{ColdHistory, ColdHistorySpec};
 pub(crate) use dense::weighted_adjacent_domain;
 use dense::{
-    adjacent_transpositions, interval_owner_id, ordinal_permutation, relative_order_id, DenseBitmap,
-    DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT, RELATIVE_ORDER_LAYOUT,
+    adjacent_transpositions, interval_owner_id, ordinal_permutation, relative_order_id,
+    DenseBitmap, DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT, RELATIVE_ORDER_LAYOUT,
     WEIGHTED_RANK_INTERVAL_LAYOUT,
 };
 use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
@@ -3814,9 +3814,9 @@ impl SegmentedDistributedBfs {
                 .is_some()
                 .then(|| color_fns.is_none() && dense::active_index_requested()));
             descriptor["dense_color_bits"] = serde_json::json!(color_fns.is_some().then_some(2));
-            descriptor["dense_archive_mode"] = serde_json::json!(
-                (save_all_states && dense_fns.is_some()).then_some(DENSE_ARCHIVE_MODE)
-            );
+            descriptor["dense_archive_mode"] = serde_json::json!((save_all_states
+                && dense_fns.is_some())
+            .then_some(DENSE_ARCHIVE_MODE));
             descriptor["packet_rank_id_bytes"] =
                 serde_json::json!(packet_config.and_then(PacketConfig::rank_id_bytes));
             descriptor["packet_rank_prefilter"] =
