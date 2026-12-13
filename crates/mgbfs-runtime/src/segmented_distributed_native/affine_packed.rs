@@ -286,12 +286,17 @@ impl Device {
             // synchronous driver call per original coordinate.
             let mut values = vec![0i64; values_count];
             crate::generic_native::checked!(cudaMemcpy, unsafe {
-                cudaMemcpy(values.as_mut_ptr().cast(), self.output.ptr, payload_bytes, 2)
+                cudaMemcpy(
+                    values.as_mut_ptr().cast(),
+                    self.output.ptr,
+                    payload_bytes,
+                    2,
+                )
             })?;
             self.decode_readback_ns.set(
-                self.decode_readback_ns.get().saturating_add(
-                    readback.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-                ),
+                self.decode_readback_ns
+                    .get()
+                    .saturating_add(readback.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64),
             );
             self.decode_chunks
                 .set(self.decode_chunks.get().saturating_add(1));
