@@ -130,7 +130,9 @@ jobs:
           fi
       - name: Check private runtime contracts
         if: steps.packaging.outputs.mode != 'actions' || steps.packaging.outputs.rebuild_cli == 'true'
-        run: python3 -m unittest discover -s tests -p test_private_runtime_distribution.py
+        run: |
+          python3 -m unittest discover -s tests -p test_portable_reuse_inputs.py
+          python3 -m unittest discover -s tests -p test_private_runtime_distribution.py
       - name: Check certified workload bounds
         if: steps.packaging.outputs.mode != 'actions' || steps.packaging.outputs.rebuild_cli == 'true'
         run: python3 -m unittest discover -s tests -p test_workload_geometry.py

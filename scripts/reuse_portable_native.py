@@ -63,12 +63,13 @@ def changed_package(git, source, target, *, rebuild_cli=False):
     version = None
     for status, raw_path in zip(entries, entries):
         path = PurePosixPath(os.fsdecode(raw_path))
-        if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.as_posix() in {
+        # CI definitions and validation consumers do not enter the wheel or
+        # alter its native build. Classify their directories rather than keep
+        # a list that breaks whenever an independent check is added.
+        if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.parts[:2] in {
+            (".github", "workflows"), ("scripts", "validation"),
+        } or path.as_posix() in {
             "README.md",
-            ".github/workflows/native-contracts.yml",
-            ".github/workflows/package-native.yml",
-            ".github/workflows/upload-existing-native-release.yml",
-            ".github/workflows/verify-pip-release.yml",
             "scripts/benchmark_segmented_presets.py",
             "scripts/reuse_portable_native.py",
         }:
