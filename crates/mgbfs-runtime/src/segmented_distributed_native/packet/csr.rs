@@ -123,6 +123,11 @@ pub(super) const LOCAL_PREEXPANDED_ROUTE_SYMBOL: &[u8] =
 const BINARY_PARTITION_SYMBOL: &[u8] = b"mgbfs_segmented_compact_csr_binary_partition_v1\0";
 const FILTERED_PARTITION_SYMBOL: &str = "mgbfs_segmented_compact_csr_filtered_partition_v1";
 const FUSED_FILL_SYMBOL: &str = "mgbfs_segmented_compact_csr_fused_fill_v1";
+const SPLIT_LOCAL_SYMBOL: &str = "mgbfs_segmented_compact_csr_split_local_v1";
+
+pub(super) fn mixed_local_claim_requested() -> bool {
+    std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() == Ok("mixed")
+}
 
 type PrefixFn = unsafe extern "C" fn(
     *const u64,
@@ -180,7 +185,22 @@ type FusedFillFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> i32;
 
+type SplitLocalFn = unsafe extern "C" fn(
+    *const DenseAdjacentRankArgs,
+    *const u64,
+    *const CsrGatherView,
+    *mut u64,
+    *mut u64,
+    u32,
+    *mut u64,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+) -> i32;
+
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct CsrGatherView {
     parents: *const u64,
     offsets: *const u64,
@@ -290,6 +310,7 @@ struct DeviceAdjacency {
     gather_symbol: &'static str,
     gather_fallback: Option<&'static str>,
     fused_fill: Option<FusedFillFn>,
+    split_local: Option<SplitLocalFn>,
     locality: Option<Rc<CsrLocality>>,
     shard_reused: bool,
     locality_reused: bool,
@@ -444,6 +465,7 @@ pub(super) struct Producer {
     fused_fill_requested: bool,
     fused_fill_fallback: Option<&'static str>,
     local_claim_requested: bool,
+    mixed_local_claim_requested: bool,
     local_claim_reason: &'static str,
     committed_local_chunks: u64,
     committed_local_edges: u64,
@@ -473,7 +495,7 @@ impl Producer {
         let local_claim_requested = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref()
         {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") => true,
+            Ok("1") | Ok("mixed") => true,
             _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
         };
         let bytes = tile_rows as usize * size_of::<u64>();
@@ -501,6 +523,7 @@ impl Producer {
             fused_fill_requested,
             fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
             local_claim_requested,
+            mixed_local_claim_requested: mixed_local_claim_requested(),
             local_claim_reason: if local_claim_requested {
                 "host_adjacency"
             } else {
@@ -525,6 +548,9 @@ impl Producer {
         }
         let strict = match std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("auto") => false,
+            Ok("host") if self.mixed_local_claim_requested => {
+                return Err("CSR_MIXED_LOCAL_REQUIRES_DEVICE_ADJACENCY".into())
+            }
             Ok("host") => return Ok(()),
             Ok("device") => true,
             _ => return Err("CSR_ADJACENCY_OPTION".into()),
@@ -536,6 +562,23 @@ impl Producer {
         };
         match selected {
             Ok(mut adjacency) => {
+                if self.mixed_local_claim_requested {
+                    if !peer_route
+                        || !local_claim_supported
+                        || self.sender_filter != CsrSenderFilter::Off
+                        || !matches!(self.partition, CsrPartition::Stock)
+                        || self.fused_fill_requested
+                    {
+                        return Err("CSR_MIXED_LOCAL_OWNER_OR_ROUTE_CONFIGURATION".into());
+                    }
+                    let split = load(b"mgbfs_segmented_compact_csr_split_local_v1\0");
+                    if split.is_null() {
+                        return Err("CSR_MIXED_LOCAL_NATIVE_ABI".into());
+                    }
+                    adjacency.split_local =
+                        Some(unsafe { std::mem::transmute::<*mut c_void, SplitLocalFn>(split) });
+                    self.device_ids = None;
+                }
                 if self.fused_fill_requested {
                     if !peer_route {
                         self.fused_fill_fallback = Some("world_size");
@@ -572,10 +615,18 @@ impl Producer {
                     adjacency.locality = None;
                     adjacency.locality_reused = false;
                 }
+                if self.mixed_local_claim_requested && adjacency.locality.is_none() {
+                    return Err(format!(
+                        "CSR_MIXED_LOCAL_LOCALITY_{}",
+                        self.local_claim_reason
+                    ));
+                }
                 self.adjacency = Some(adjacency);
                 self.adjacency_reason = "device_admitted";
             }
-            Err(reason) if strict => return Err(format!("CSR_DEVICE_ADJACENCY_{reason}")),
+            Err(reason) if strict || self.mixed_local_claim_requested => {
+                return Err(format!("CSR_DEVICE_ADJACENCY_{reason}"))
+            }
             Err(reason) => self.adjacency_reason = reason,
         }
         Ok(())
@@ -590,6 +641,10 @@ impl Producer {
             .adjacency
             .as_ref()
             .and_then(|device| device.locality.as_ref());
+        let split_local = self
+            .adjacency
+            .as_ref()
+            .is_some_and(|v| v.split_local.is_some());
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -597,12 +652,13 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
-            "device_fill": if fused { "fused" } else { "staged" },
-            "device_fill_symbol": fused.then_some(FUSED_FILL_SYMBOL),
+            "device_fill": if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
+            "device_fill_symbol": if split_local { Some(SPLIT_LOCAL_SYMBOL) } else { fused.then_some(FUSED_FILL_SYMBOL) },
             "device_fill_fallback": self.fused_fill_fallback,
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "csr_local_claim": locality.is_some(),
+            "csr_local_claim_scope": if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
             "csr_local_claim_reason": self.local_claim_reason,
             "csr_locality_bytes": locality.map_or(0, |v| v.remote_rows.bytes),
             "csr_local_direct_chunks": self.committed_local_chunks,
@@ -807,6 +863,7 @@ impl DeviceAdjacency {
             gather_symbol,
             gather_fallback,
             fused_fill: None,
+            split_local: None,
             locality,
             shard_reused,
             locality_reused,
@@ -1375,6 +1432,9 @@ impl SegmentedDistributedBfs {
         // A new call produces a fresh layer. The same stream orders the reset
         // after any previous work and before the first candidate is marked.
         let filter = device_filter.as_ref();
+        let split_local = adjacency
+            .as_ref()
+            .is_some_and(|device| device.split_local.is_some());
         let filter_route = filter.map(|filter| (filter, filtered_partition));
         let mut reset_filter = filter;
 
@@ -1472,6 +1532,7 @@ impl SegmentedDistributedBfs {
                                 transport,
                                 route,
                                 slot,
+                                future,
                                 ids,
                                 rows,
                                 tile_rows,
@@ -1520,6 +1581,7 @@ impl SegmentedDistributedBfs {
                             transport,
                             route,
                             slot,
+                            future,
                             ids,
                             retained as u32,
                             tile_rows,
@@ -1544,6 +1606,7 @@ impl SegmentedDistributedBfs {
                             transport,
                             route,
                             next_slot,
+                            future,
                             ids,
                             rows,
                             tile_rows,
@@ -1582,7 +1645,27 @@ impl SegmentedDistributedBfs {
                     let removed = routed_rows
                         .checked_sub(produced)
                         .ok_or("CSR_PACKET_PRODUCER_COUNT")?;
-                    if filter.is_some() {
+                    if split_local {
+                        if counts[rank as usize] != 0 {
+                            return Err("CSR_MIXED_LOCAL_ROUTED_LOCAL_ROWS".into());
+                        }
+                        if removed != 0 {
+                            // No sender dedup is enabled in this mode. Every
+                            // omitted route record was an authoritative local
+                            // attempt, including previously visited endpoints.
+                            stats.rank_prefilter.csr_local_edges += u64::from(removed);
+                            stats.rank_prefilter.csr_local_chunks += 1;
+                            if stats_on {
+                                stats.sent[rank as usize] += u64::from(removed);
+                                stats.received[rank as usize] += u64::from(removed);
+                            }
+                            if self.input_stats_active() {
+                                self.input_valid += u64::from(removed);
+                                self.input_raw_elements += u64::from(removed);
+                                self.input_raw_tiles += 1;
+                            }
+                        }
+                    } else if filter.is_some() {
                         stats.rank_prefilter.csr_removed_remote_rows += u64::from(removed);
                     } else if removed != 0 {
                         return Err("CSR_PACKET_PRODUCER_COUNT".into());
@@ -1903,6 +1986,7 @@ impl SegmentedDistributedBfs {
         transport: &PacketRuntime,
         route: PreexpandedRankRoute,
         slot: usize,
+        future: u32,
         ids: Option<*mut u64>,
         rows: u32,
         tile_rows: u32,
@@ -1934,17 +2018,20 @@ impl SegmentedDistributedBfs {
         })?;
         // The matching metadata wait protects staged input or the shared
         // resident parent slab. Output slot ownership is identical in both paths.
-        let fused = match &input {
+        let resident = match &input {
             CsrTileInput::Resident {
                 device,
                 parent_rows,
                 edge_begin,
-            } => device
-                .fused_fill
-                .map(|fill| (fill, device.gather_view(*parent_rows, *edge_begin))),
+            } => Some((*device, *parent_rows, *edge_begin)),
             CsrTileInput::Host(_) => None,
         };
-        let parent_locals = if let Some((_, view)) = &fused {
+        let fused = resident.and_then(|(device, _, _)| device.fused_fill);
+        let split_local = resident.and_then(|(device, _, _)| device.split_local);
+        let view = resident
+            .filter(|_| fused.is_some() || split_local.is_some())
+            .map(|(device, parent_rows, edge_begin)| device.gather_view(parent_rows, edge_begin));
+        let parent_locals = if let Some(view) = &view {
             view.parents
         } else {
             let ids = ids.ok_or("CSR_PACKET_DEVICE_IDS")?;
@@ -1986,7 +2073,34 @@ impl SegmentedDistributedBfs {
             error,
             output: output.records.ptr.cast(),
         };
-        if let Some((fill, view)) = fused {
+        if let Some(split) = split_local {
+            let scratch = scratch.ok_or("CSR_MIXED_LOCAL_ROUTE_SCRATCH")?;
+            let view = view.ok_or("CSR_MIXED_LOCAL_GATHER_VIEW")?;
+            let dense = bitmap.dense.as_ref().ok_or("CSR_MIXED_LOCAL_DENSE")?;
+            let counter = self.segments[0]
+                .first()
+                .ok_or("CSR_MIXED_LOCAL_COUNTER")?
+                .counts
+                .at(future as usize * size_of::<u64>());
+            crate::native_fault::begin(SPLIT_LOCAL_SYMBOL, file!(), line!());
+            let status = unsafe {
+                split(
+                    &args,
+                    owners.device_ends.ptr.cast(),
+                    &view,
+                    bitmap.bits.ptr.cast(),
+                    dense.bank(future),
+                    dense.destination_kind(),
+                    counter,
+                    scratch.ptr.cast(),
+                    scratch.bytes,
+                    tile_rows,
+                    stream,
+                )
+            };
+            crate::native_fault::finish(status)?;
+        } else if let Some(fill) = fused {
+            let view = view.ok_or("CSR_PACKET_FUSED_GATHER_VIEW")?;
             let scratch = scratch.ok_or("SEGMENT_PACKET_ROUTE_SCRATCH")?;
             crate::native_fault::begin(FUSED_FILL_SYMBOL, file!(), line!());
             let status = unsafe {

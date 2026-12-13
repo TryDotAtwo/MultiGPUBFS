@@ -85,6 +85,19 @@ with TemporaryDirectory() as directory:
 
 With the device adjacency ABI, each rank tries to keep its offsets and destination IDs in VRAM after allocating the BFS working set and preserving the native memory reserve. Otherwise that rank reads its shard in bounded host tiles. Both placements preserve the same owner intervals and exact results. The native rank report records the selected placement in `segment_memory.packet_transport.csr_adjacency`. Set `MGBFS_SEGMENT_CSR_ADJACENCY=host` or `device` for a controlled comparison. `device` requires admission on every rank. An explicit host sender filter requires the host placement.
 
+The experimental `MGBFS_SEGMENT_CSR_LOCAL_CLAIM=mixed` mode requires resident
+device adjacency, multiple ranks, the stock partition, no sender filter, and
+ordinary Dense visited/frontiers without a per-rank capacity cutoff. It resolves
+bounded CSR edge windows cooperatively on the GPU. Local endpoints claim the
+same visited/frontier/counter as received packets; only remote endpoint records
+are scattered for delivery. Local discard keys still participate in the bounded
+radix step. No endpoint payload returns to the CPU. `LOCAL_CLAIM=1` retains the
+earlier whole-local-slab path, and the default is unchanged. An incompatible
+explicit `mixed` request fails before claims rather than silently using another
+mode. Receipts identify `fused_split_local`, all local edge attempts (including
+duplicates), and separately removed remote duplicates. Speed, VRAM and full-layer
+physical acceptance of `mixed` remain unverified; it is not an automatic choice.
+
 A local session with `segmented_explicit_csr_resident_v1` keeps one verified device CSR and its locality certificate across sequential `traverse_csr()` calls. Each query validates the pinned input files again and starts fresh visited, frontiers, packet identity and output files. Changing the graph, device layout or working geometry retires the snapshot. Switching to another search mode releases it before admission. Rank reports expose actual reuse and upload bytes in `csr_resident`. `MGBFS_CSR_RESIDENT=0` selects the detached process path for comparison. Older native bundles use that path automatically.
 
 Before each resident query, the worker measures free VRAM and retains the snapshot only if the previous mandatory constructor's measured peak plus the current reserve still fits. Otherwise it releases the snapshot before constructing the next query; automatic adjacency admission can select bounded host-file reads. The receipt reports that decision under `csr_resident.admission`. This bound applies to the same plan and does not guarantee future allocations against concurrent external memory changes. A failed resident rank retires its complete worker generation. Physical acceptance of this new reuse path is pending.

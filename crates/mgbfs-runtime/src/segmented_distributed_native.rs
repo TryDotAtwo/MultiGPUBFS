@@ -4861,7 +4861,9 @@ impl SegmentedDistributedBfs {
                         .ok_or("SEGMENTED_QUEUE_EXTENT")?;
                     let bytes = if let Some(spec) = &loop_free {
                         spec.scratch_bytes(children, buckets)?
-                    } else if csr_sender_filter == CsrSenderFilter::DeviceLayer {
+                    } else if csr_sender_filter == CsrSenderFilter::DeviceLayer
+                        || (csr.is_some() && packet::csr_mixed_local_claim_requested())
+                    {
                         packet::csr_layer_prefilter_scratch_bytes(children, buckets)?
                     } else if let Some(bytes) = packet_config
                         .map(|config| config.prefilter_scratch_bytes(children, buckets))
