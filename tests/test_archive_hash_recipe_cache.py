@@ -13,7 +13,7 @@ from multigpubfs.memory_admission import TraversalMemory
 from multigpubfs.traversal_receipt import write_state_archive
 
 
-@pytest.mark.parametrize('refusal', ['rank-quota', 'source-contract'])
+@pytest.mark.parametrize('refusal', ['rank-quota', 'source-contract', 'filesystem-change', 'filesystem-unavailable'])
 def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_path, monkeypatch, refusal):
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 8192), ([2, 1, 0, 1], 8192)], [0, 1])
     sizes = [1, *(1 << index for index in range(13))]
@@ -112,13 +112,21 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
         if refusal == 'source-contract':
             cached = next(iter(session._execution_profiles.values()))
             cached['_execution_cache_geometry']['hash_archive_recipe']['source_elements'] += 1
+        elif refusal == 'filesystem-change':
+            filesystem = api._archive_filesystem_identity(second.output.parent)
+            monkeypatch.setattr(api, '_archive_filesystem_identity', lambda _directory: (*filesystem, 'changed'))
+        elif refusal == 'filesystem-unavailable':
+            monkeypatch.setattr(api, '_archive_filesystem_identity', lambda _directory: None)
         third = session.bfs(graph, save_all_states=True)
 
     assert first.bfs_completed and second.bfs_completed and third.bfs_completed
-    assert len(pilots) == 2 and len(admissions) == 2
+    assert len(pilots) == 2 and len(admissions) == (1 if refusal.startswith('filesystem-') else 2)
     refused = third.report['execution_selection']
     assert not refused.get('reused')
-    assert refused['cache_decision']['reason'] == 'ARCHIVE_PER_RANK_RECIPE_OR_QUOTA_REFUSED'
+    assert refused['cache_decision']['reason'] == {
+        'filesystem-change': 'REQUEST_IDENTITY_NOT_FOUND',
+        'filesystem-unavailable': 'ARCHIVE_FILESYSTEM_IDENTITY_UNAVAILABLE',
+    }.get(refusal, 'ARCHIVE_PER_RANK_RECIPE_OR_QUOTA_REFUSED')
     assert refused['production_archive_prefix_confirmed']
 
 

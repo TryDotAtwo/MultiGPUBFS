@@ -240,6 +240,17 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
     return None
 
 
+def _archive_filesystem_identity(directory):
+    # Destination names do not change the original-state output contract.
+    # stat's device identifies the local filesystem; missing identity must not
+    # make two unknown destinations look like the same reusable storage.
+    try:
+        device = directory.stat().st_dev
+    except (OSError, ValueError):
+        return None
+    return ("stat-device-v1", os.name, device) if type(device) is int and device > 0 else None
+
+
 def _completed_archive_disk_bytes(graph, output, report):
     """Use a complete, checked archive footprint, never a pilot-prefix forecast."""
     from .host_memory import archive_finalization_reserve
@@ -1492,9 +1503,7 @@ class BfsSession:
 
                                 pilot_directory = output.parent.resolve()
                                 pilot_directory.mkdir(parents=True, exist_ok=True)
-                                archive_filesystem = (
-                                    pilot_directory, pilot_directory.stat().st_dev,
-                                )
+                                archive_filesystem = _archive_filesystem_identity(pilot_directory)
                             orbit_recipes = tuple(
                                 (key, json.dumps({field: value for field, value in request.items()
                                                   if field != "max_seconds"}, sort_keys=True))
@@ -1514,6 +1523,9 @@ class BfsSession:
 
                             def cached_execution(key):
                                 nonlocal live, inventory, cached_geometry_restored, cached_native_plan
+                                if key is None:
+                                    execution_cache_decision.update(status="MISS", reason="ARCHIVE_FILESYSTEM_IDENTITY_UNAVAILABLE")
+                                    return None
                                 archive_free = None
                                 saved = self._execution_profiles.get(key)
                                 if saved is None:
@@ -1573,7 +1585,7 @@ class BfsSession:
                                         cached_geometry_restored = True
                                 return saved
 
-                            execution_cache_key = identity
+                            execution_cache_key = (None if save_all_states and archive_filesystem is None else identity)
                             saved = cached_execution(execution_cache_key)
                             execution_cache_pressure = _execution_pressure(live)
                             if saved is None:
