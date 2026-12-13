@@ -95,6 +95,39 @@ def changed_package(git, source, target, *, rebuild_cli=False):
     return modules, version
 
 
+NATIVE_BUILD_INPUTS = (
+    "Cargo.toml", "Cargo.lock", "crates", "cuda",
+    "scripts/build_portable_native.py", "scripts/native_build_targets.py",
+    "scripts/fatbinary_inventory.py", "scripts/package_github_wheel.py",
+    "multigpubfs/architecture_support.py", "multigpubfs/artifact_metadata.py",
+    "kaggle/library-owner/kernel.py", "kaggle/native-primitives/kernel.py",
+)
+
+
+def check_auto_source(git, source, target):
+    """The push resolver may only reuse a source accepted by the normal repacker."""
+    changed_package(git, source, target)
+    if git("diff", "--no-ext-diff", "--no-renames", "--name-only", source, target,
+           "--", *NATIVE_BUILD_INPUTS):
+        raise ValueError("Native build inputs changed since the package run")
+
+
+def check_auto_manifest(git, manifest, target, auto_target):
+    runtimes = manifest.get("bundled_runtime")
+    if (auto_target != "sm86" or manifest.get("architectures") != [86]
+            or manifest.get("ptx_architectures") != []
+            or manifest.get("production_build") != "validation-sm86"
+            or manifest.get("cuda_runtime_linkage") != "Shared"
+            or manifest.get("platform") != "linux_x86_64"
+            or not isinstance(runtimes, list) or not runtimes):
+        raise ValueError("Auto reuse requires a production shared SM86 wheel without PTX")
+    for field in ("native_binary_source_commit", "cuda_library_source_commit"):
+        source = manifest.get(field, manifest.get("source_commit"))
+        if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source):
+            raise ValueError("Auto reuse needs immutable native source revisions")
+        check_auto_source(git, source, target)
+
+
 def update_wheel_version(tree, version):
     old, new = version
     source = tree / f"multigpubfs-{old}.dist-info"
@@ -166,7 +199,7 @@ def rebuild_native_cli(repo, native, scratch, manifest, target):
     return f"sha256={record_digest}", str(executable.stat().st_size)
 
 
-def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False):
+def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False, auto_target=None):
     repo = Path(__file__).resolve().parents[1]
 
     def git(*args):
@@ -185,6 +218,11 @@ def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False):
         raise ValueError("Actions wheel does not match the receipt size and SHA-256")
     if receipt["manifest"].get("package_source_commit") != source:
         raise ValueError("Actions wheel package source does not match --source")
+    if auto_target is not None:
+        if rebuild_cli:
+            raise ValueError("Auto reuse cannot rebuild the native CLI")
+        check_auto_source(git, source, target)
+        check_auto_manifest(git, receipt["manifest"], target, auto_target)
 
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -259,6 +297,21 @@ def repack_artifact(artifact_dir, source, output, *, rebuild_cli=False):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-auto-source":
+        repo = Path(__file__).resolve().parents[1]
+
+        def git(*args):
+            return subprocess.check_output(("git", *args), cwd=repo)
+
+        source = git("rev-parse", "--verify", "--end-of-options", sys.argv[2] + "^{commit}").decode().strip()
+        target = git("rev-parse", "HEAD").decode().strip()
+        try:
+            check_auto_source(git, source, target)
+        except ValueError as error:
+            print(f"AUTO_REUSE_SOURCE_INAPPLICABLE {error}")
+            raise SystemExit(3) from error
+        print(f"AUTO_REUSE_SOURCE_MATCH {source}")
+        return
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
         reuse_release(sys.argv[1])
         return
@@ -267,8 +320,10 @@ def main():
     parser.add_argument("--source", required=True, help="Git commit used to build the Actions wheel.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rebuild-cli", action="store_true", help="Rebuild Rust against the unchanged bundled CUDA library.")
+    parser.add_argument("--auto-target", choices=("sm86",), help="Require exact production build inputs for push-only auto reuse.")
     args = parser.parse_args()
-    repack_artifact(args.artifact_dir, args.source, args.output, rebuild_cli=args.rebuild_cli)
+    repack_artifact(args.artifact_dir, args.source, args.output,
+                    rebuild_cli=args.rebuild_cli, auto_target=args.auto_target)
 
 
 if __name__ == "__main__":

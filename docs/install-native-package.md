@@ -46,7 +46,9 @@ Install `pyarrow>=14` to run the native route examples in the
 
 For maintainers, pushing a source candidate to `codex/package-native/**` builds
 the complete SM86 wheel and checks its installed Python/native interface outside
-the checkout. Manual workflow dispatch retains the other target architectures.
+the checkout. Python-only candidates reuse a compatible unexpired production
+bundle after checking its native inputs and payload; native changes use a fresh
+build. Manual workflow dispatch retains the other target architectures.
 This produces an Actions artifact, not a release. A diagnostic CUDA component
 built without Pack4 is not a replacement for the complete production bundle.
 
