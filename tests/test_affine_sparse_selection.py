@@ -109,3 +109,64 @@ def test_explicit_sparse_request_never_silently_uses_old_abi(value, capability, 
             graph, "balanced", {policy.BITMAP_AFFINE_BINARY_ABI: True, policy.BITMAP_AFFINE_SPARSE_ABI: True},
             {policy.DENSE_AFFINE_BINARY_ENV: "1", policy.DENSE_AFFINE_SPARSE_ENV: "1"}, {}, lambda: [],
         )
+
+
+def test_maxmemory_coordinate_routes_share_proof_but_keep_distinct_collective_identity():
+    from dataclasses import replace
+
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    graph, features = _independent_rotations_and_reflections(4), _features()
+
+    def catalog(preset, *, env=None, options=None):
+        arm = policy.automatic_affine_coordinates(
+            graph, preset, features, env or {}, options or {},
+            lambda: [dict(free_bytes=2 << 30)] * 2, adapter="cyclic", compact_allowed=True,
+        )
+        return {} if arm is None else {item.recipe.candidate: item for item in (arm, *arm.alternatives)}
+
+    plans = catalog("maxmemory")
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "cyclic")
+    key = f"{codec.candidate}_sparse_colors"
+    normal = key + "_normal_geometry"
+    capacity, ordinary = plans[key], plans[normal]
+    assert capacity.preset == "maxmemory" and ordinary.preset == "balanced"
+    assert capacity.memory == ordinary.memory
+    assert capacity.recipe.certificate is ordinary.recipe.certificate
+    assert capacity.recipe.operator_certificate is ordinary.recipe.operator_certificate
+    assert capacity.recipe.logical_owners == ordinary.recipe.logical_owners
+    assert ordinary.recipe.control == capacity.recipe.control + "_normal_geometry"
+    assert policy.DENSE_COLOR_CONTROLS[normal] == ordinary.recipe.control
+    assert plans[ordinary.recipe.control].preset == ordinary.preset
+    assert policy.DENSE_COORDINATE_RECIPES[normal].route_geometry == "balanced"
+    # Other required controls must also stay inside the routing cohort, even
+    # for recipes not executable on this particular graph's prime field.
+    for recipe in policy.DENSE_COORDINATE_RECIPES.values():
+        if recipe.route_geometry != "balanced":
+            continue
+        for control in (recipe.control, recipe.execution_control, recipe.coordinate_control):
+            if control is not None:
+                assert policy.DENSE_COORDINATE_RECIPES[control].route_geometry == "balanced"
+
+    assert not any(arm.recipe.route_geometry == "balanced" for arm in catalog("balanced").values())
+    assert not catalog("maxmemory", options={"queue_capacity": 4096})
+    assert not catalog("maxmemory", env={policy.DENSE_AFFINE_SPARSE_ENV: "1"})
+
+    request = policy.TraversalRequest.build(
+        graph, "maxmemory", "auto", policy.TraversalOutput.LAYER_COUNTS,
+        features, {}, {}, world=2, compact_allowed=True,
+    )
+
+    def freeze(arms):
+        return TraversalCatalog.freeze(request, None, None, arms, {},
+                                       portfolio=True, resources={}, context={})
+
+    snapshot = freeze(plans)
+    restored = TraversalCatalog.receive(snapshot.wire(), request, context={}).plans({})[3]
+    assert restored == plans
+    assert restored[normal].recipe.certificate is restored[key].recipe.certificate
+    changed = dict(plans, **{normal: replace(ordinary, preset="maxmemory")})
+    assert freeze(changed).digest != snapshot.digest
+    changed = dict(plans, **{normal: replace(ordinary, recipe=replace(
+        ordinary.recipe, route_geometry="requested"))})
+    assert freeze(changed).digest != snapshot.digest
