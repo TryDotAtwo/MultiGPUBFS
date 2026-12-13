@@ -329,7 +329,7 @@ class Cluster:
                                        cold_history_available, cold_history_coordinate_bytes,
                                        explicit_frontier_environment, mapped_hash_index_available,
                                        resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
-                                       weighted_rotation_max_degree)
+                                       traversal_policy_environment, weighted_rotation_max_degree)
         from .native_distribution import native_runtime
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -349,23 +349,11 @@ class Cluster:
         manual = dict(job.get("native_options") or {})
         transport = manual.pop("transport", None)
         packet_slots = manual.pop("packet_slots", None)
-        policy_keys = (
-            "MGBFS_GENERIC_VRAM_RESERVE_BYTES", "MGBFS_SEGMENT_LAYER_STATS",
-            "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH", "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
-            "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
-            "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_PRODUCT_RANK", LOCAL_DIRECT_RANK_ENV, DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV,
-            "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN", "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
-            "MGBFS_DENSE_XOR_PULL_SPARSE_EXCHANGE", DENSE_COLOR_BITS_ENV, MIXED_INTERVAL_ENV,
-            MIXED_INTERVAL_GENERATION_ENV,
-            "MGBFS_SEGMENT_EXACT_EXCHANGE", "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY",
-            "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
-            "MGBFS_SEGMENT_REDUCE_GENERATORS", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
-            "MGBFS_SEGMENT_WIDE_SENDER_FILTER",
-            "MGBFS_SEGMENT_FULL_HISTORY",
-            WEIGHTED_INTERVAL_ENV, WEIGHTED_ORDINAL_ENV, WEIGHTED_ROTATION_ENV, WEIGHTED_ROTATION_MULTISET_ENV,
-            *BITMAP_OWNER_LAYOUT_ENV,
-        )
-        policy_env = {key: env[key] for key in policy_keys if key in env}
+        policy_env = traversal_policy_environment(env)
+        # Native generation V2 is an explicit protocol version, not a
+        # WorkerPlan lowering. Agree it even when no automatic arm is built.
+        if MIXED_INTERVAL_GENERATION_ENV in env:
+            policy_env[MIXED_INTERVAL_GENERATION_ENV] = env[MIXED_INTERVAL_GENERATION_ENV]
         interval_generation_v2 = env.get(MIXED_INTERVAL_GENERATION_ENV) == "2"
         weighted_generation = weighted_generation_requested(env)
         if interval_generation_v2 or weighted_generation:
@@ -383,6 +371,9 @@ class Cluster:
                 policy_env[_PACKET_ADDR] = env[_PACKET_ADDR]
             if packet_slots is None:
                 policy_env.update((key, env[key]) for key in (_PACKET_RING, _PACKET_RX) if key in env)
+        if transport == "exact" or packet_slots is not None:
+            for key in (_PACKET_RING, _PACKET_RX):
+                policy_env.pop(key, None)
         policy_env["bounded_hash"] = env.get("MGBFS_SEGMENT_HASH_SERIES") != "0"
         policy_env["explicit_frontier_policy"] = explicit_frontier_environment(env)
         if manual.get("bitmap_pack4") is not None:

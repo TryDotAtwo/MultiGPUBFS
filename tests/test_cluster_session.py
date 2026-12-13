@@ -1332,12 +1332,15 @@ def test_caught_dispatch_error_closes_generation(tmp_path, monkeypatch):
         peers[0].store.close()
 
 
-@pytest.mark.parametrize("rank_local_budgets,sparse_mismatch", [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize("rank_local_budgets,control", [
+    (True, None), (False, None), (True, "sparse"), (True, "packed-program"),
+    (True, "prefix"), (True, "packed-matching"),
+])
 def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypatch, rank_local_budgets,
-                                                           sparse_mismatch):
+                                                           control):
     from concurrent.futures import ThreadPoolExecutor
 
-    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+    from multigpubfs import affine_packed, distributed_launch, launch, memory_admission, native_distribution
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     coordinator = current_thread()
@@ -1349,19 +1352,33 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
         "segmented_exact_cold_history_v1": True,
         "segmented_exact_cold_history_rank_budget_v1": rank_local_budgets,
         memory_admission.BITMAP_AFFINE_SPARSE_ABI: True,
+        affine_packed.PACKED_AFFINE_ABI: True,
+        affine_packed.PACKED_AFFINE_OUTPUT_ABI: True,
+        "segmented_hash_series_v1": True,
+        "segmented_strategies_v1": {"batch": True},
     }
 
     def runtime(*_args, **_options):
         rank = int(current_thread() is not coordinator)
         env = dict(zip(keys, (directories[rank], *limits[rank])))
-        if sparse_mismatch:
+        if control == "sparse":
             env[memory_admission.DENSE_AFFINE_SPARSE_ENV] = str(rank)
+        if control in {"packed-program", "packed-matching"}:
+            env[affine_packed.PACKED_AFFINE_ENV] = "matrix"
+            env[affine_packed.PACKED_AFFINE_EXPECTED_ENV] = (
+                "ab"[rank] * 64 if control == "packed-program" else "a" * 64)
+        if control == "prefix":
+            env["MGBFS_BITMAP_DENSE_PREFIX"] = ("flat", "grouped")[rank]
         return "native", env
 
     launched = {}
 
     def run_graph(_graph, _output, *, device, _native_env, **_options):
         assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        if control == "packed-matching":
+            assert _native_env[affine_packed.PACKED_AFFINE_ENV] == "matrix"
+            assert _native_env[affine_packed.PACKED_AFFINE_EXPECTED_ENV] == "a" * 64
+            assert _options["segment_strategy"] == "batch"
         launched[device] = tuple(_native_env[key] for key in keys)
         return {}
 
@@ -1369,6 +1386,14 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
     monkeypatch.setattr(launch, "run_graph", run_graph)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    if control in {"packed-program", "prefix"}:
+        # Refuse the differing semantic program before any per-rank planner,
+        # inventory allocation or native collective can consume it.
+        def unexpected_planning(*_args, **_options):
+            pytest.fail("native planning reached before semantic environment agreement")
+
+        monkeypatch.setattr(Cluster, "inventory", unexpected_planning)
+        monkeypatch.setattr(memory_admission, "resolve_traversal_memory", unexpected_planning)
     port = _port()
     session_id = "rank-local-cold-capacity"
     stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
@@ -1378,7 +1403,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     try:
         with ThreadPoolExecutor(1) as pool:
             worker = pool.submit(peers[1].serve)
-            if rank_local_budgets and not sparse_mismatch:
+            if rank_local_budgets and control in {None, "packed-matching"}:
                 report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk",
                                            "maxmemory", None)
                 assert report["cluster_memory_backend"] == "segmented24"

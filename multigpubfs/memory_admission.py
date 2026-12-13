@@ -2723,6 +2723,64 @@ def _bitmap_reason(graph, preset, capabilities, env, options, load_inventory, *,
     return None
 
 
+_WORKER_ENVIRONMENT_FIELDS = (
+    ("MGBFS_DENSE_PRODUCT_RANK", "direct_rank"),
+    (LOCAL_DIRECT_RANK_ENV, "local_direct_rank"),
+    (MIXED_INTERVAL_ENV, "dense_mixed_interval"),
+    (WEIGHTED_INTERVAL_ENV, "dense_weighted_interval"),
+    (WEIGHTED_ORDINAL_ENV, "dense_weighted_ordinal"),
+    (WEIGHTED_ROTATION_ENV, "dense_weighted_rotation"),
+    (WEIGHTED_ROTATION_MULTISET_ENV, "dense_weighted_rotation_multiset"),
+    ("MGBFS_DENSE_ADJACENT_RANK", "adjacent_rank"),
+    (DENSE_CYCLIC_PHASE_ENV, "cyclic_phase"),
+    (DENSE_PRIME_PHASE_ENV, "prime_phase_span"),
+    (DENSE_AFFINE_ENV, "affine_coordinates"),
+    (DENSE_AFFINE_LAYOUT_ENV, "affine_layout"),
+    (DENSE_AFFINE_BINARY_ENV, "affine_binary"),
+    (DENSE_AFFINE_SPARSE_ENV, "affine_sparse"),
+    (PACKED_AFFINE_ENV, "affine_packed"),
+    (PACKED_AFFINE_EXPECTED_ENV, "affine_packed_expected"),
+    ("MGBFS_DENSE_XOR_PULL", "xor_pull"),
+    ("MGBFS_DENSE_XOR_PULL_GROUPED", "xor_pull_grouped"),
+    (DENSE_PULL_SPARSE_ENV, "xor_pull_sparse_exchange"),
+    ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", "dense_owner_adaptation"),
+    ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "generation_transfer"),
+    ("MGBFS_SEGMENT_GENERATION_OVERLAP", "generation_overlap"),
+    ("MGBFS_SEGMENT_REDUCE_GENERATORS", "reduce_generators"),
+    ("MGBFS_SEGMENT_LOOP_FREE_ROUTE", "loop_free_route"),
+    ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "hash_index_vram_bytes"),
+    ("MGBFS_SEGMENT_HASH_HOST_BYTES", "hash_index_host_bytes"),
+    ("MGBFS_SEGMENT_DENSE_RANK_PREFILTER", "rank_prefilter"),
+    (WIDE_SENDER_FILTER_ENV, "wide_sender_filter"),
+    ("MGBFS_SEGMENT_FULL_HISTORY", "hash_full_history"),
+    ("MGBFS_BITMAP_DENSE_PREFIX", "dense_prefix"),
+    ("MGBFS_BITMAP_DENSE_ACTIVE_INDEX", "dense_active_index"),
+    (DENSE_COLOR_BITS_ENV, "dense_color_bits"),
+    ("MGBFS_SEGMENT_PACKET_RING_SLOTS", "compact_packet_slots"),
+    ("MGBFS_SEGMENT_PACKET_RX_SLOTS", "compact_packet_slots"),
+)
+
+
+def traversal_policy_environment(env):
+    """Shared semantic controls, excluding already budgeted rank-local resources.
+
+    Every ordinary WorkerPlan switch participates in collective agreement. Keep
+    its native lowering as the source of keys, so a new coordinate, generation,
+    frontier or transport control cannot disappear from the frozen request.
+    Cold-history paths/quotas, archive quotas and packet bind addresses retain
+    their separate rank-local resource contracts.
+    """
+    global_controls = (
+        "MGBFS_GENERIC_VRAM_RESERVE_BYTES", "MGBFS_SEGMENT_LAYER_STATS",
+        "MGBFS_SEGMENT_LAYER_STATS_MIN_DEPTH", "MGBFS_SEGMENT_LAYER_STATS_MAX_DEPTH",
+        "MGBFS_SEGMENT_PACK4", "MGBFS_BITMAP_BANKS", "MGBFS_SEGMENT_RESIDENT_ALPHABET8",
+        "MGBFS_BITMAP_FRONTIER", "MGBFS_DENSE_XOR_SPAN", "MGBFS_SEGMENT_EXACT_EXCHANGE",
+        "MGBFS_SEGMENT_HASH_SERIES", "MGBFS_SEGMENT_STRATEGY", *BITMAP_OWNER_LAYOUT_ENV,
+    )
+    keys = dict.fromkeys((*global_controls, *(key for key, _ in _WORKER_ENVIRONMENT_FIELDS)))
+    return {key: env[key] for key in keys if key in env}
+
+
 @dataclass(frozen=True)
 class WorkerPlan:
     """Execution switches and rank-local resources lowered into the native environment."""
@@ -2764,42 +2822,8 @@ class WorkerPlan:
 
     def apply(self, env: dict[str, str]) -> dict[str, str]:
         worker_env = dict(env)
-        for setting, value in (
-            ("MGBFS_DENSE_PRODUCT_RANK", self.direct_rank),
-            (LOCAL_DIRECT_RANK_ENV, self.local_direct_rank),
-            (MIXED_INTERVAL_ENV, self.dense_mixed_interval),
-            (WEIGHTED_INTERVAL_ENV, self.dense_weighted_interval),
-            (WEIGHTED_ORDINAL_ENV, self.dense_weighted_ordinal),
-            (WEIGHTED_ROTATION_ENV, self.dense_weighted_rotation),
-            (WEIGHTED_ROTATION_MULTISET_ENV, self.dense_weighted_rotation_multiset),
-            ("MGBFS_DENSE_ADJACENT_RANK", self.adjacent_rank),
-            (DENSE_CYCLIC_PHASE_ENV, self.cyclic_phase),
-            (DENSE_PRIME_PHASE_ENV, self.prime_phase_span),
-            (DENSE_AFFINE_ENV, self.affine_coordinates),
-            (DENSE_AFFINE_LAYOUT_ENV, self.affine_layout),
-            (DENSE_AFFINE_BINARY_ENV, self.affine_binary),
-            (DENSE_AFFINE_SPARSE_ENV, self.affine_sparse),
-            (PACKED_AFFINE_ENV, self.affine_packed),
-            (PACKED_AFFINE_EXPECTED_ENV, self.affine_packed_expected),
-            ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
-            ("MGBFS_DENSE_XOR_PULL_GROUPED", self.xor_pull_grouped),
-            (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
-            ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
-            ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),
-            ("MGBFS_SEGMENT_GENERATION_OVERLAP", self.generation_overlap),
-            ("MGBFS_SEGMENT_REDUCE_GENERATORS", self.reduce_generators),
-            ("MGBFS_SEGMENT_LOOP_FREE_ROUTE", self.loop_free_route),
-            ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", self.hash_index_vram_bytes),
-            ("MGBFS_SEGMENT_HASH_HOST_BYTES", self.hash_index_host_bytes),
-            ("MGBFS_SEGMENT_DENSE_RANK_PREFILTER", self.rank_prefilter),
-            (WIDE_SENDER_FILTER_ENV, self.wide_sender_filter),
-            ("MGBFS_SEGMENT_FULL_HISTORY", self.hash_full_history),
-            ("MGBFS_BITMAP_DENSE_PREFIX", self.dense_prefix),
-            ("MGBFS_BITMAP_DENSE_ACTIVE_INDEX", self.dense_active_index),
-            (DENSE_COLOR_BITS_ENV, self.dense_color_bits),
-            ("MGBFS_SEGMENT_PACKET_RING_SLOTS", self.compact_packet_slots),
-            ("MGBFS_SEGMENT_PACKET_RX_SLOTS", self.compact_packet_slots),
-        ):
+        for setting, field in _WORKER_ENVIRONMENT_FIELDS:
+            value = getattr(self, field)
             if value is not None:
                 worker_env[setting] = value
         if self.cold_history is not None:
