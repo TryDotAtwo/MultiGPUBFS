@@ -21,6 +21,14 @@ on:
         description: Also check pinned Rust formatting in focused scope
         type: boolean
         default: false
+      cargo_package:
+        description: Focused workspace package for default-feature Rust CPU library tests
+        type: string
+        default: ''
+      cargo_test_filter:
+        description: Optional literal Rust library test-name filter, requires cargo_package
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -117,6 +125,8 @@ jobs:
     env:
       PYTEST_TARGETS: ${{ inputs.pytest_targets }}
       RUSTFMT_REQUESTED: ${{ inputs.check_rustfmt }}
+      CARGO_PACKAGE: ${{ inputs.cargo_package }}
+      CARGO_TEST_FILTER: ${{ inputs.cargo_test_filter }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -126,13 +136,20 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.scope == 'focused'
         run: |
           python3 - <<'PY'
-          import os, shlex
+          import os, re, shlex
           from pathlib import Path
           targets = shlex.split(os.environ['PYTEST_TARGETS'])
+          package = os.environ['CARGO_PACKAGE']
+          test_filter = os.environ['CARGO_TEST_FILTER']
           if os.environ['PYTEST_TARGETS'] and not targets:
               raise SystemExit('Focused pytest_targets must contain a path or node ID')
-          if not targets and os.environ['RUSTFMT_REQUESTED'] != 'true':
-              raise SystemExit('Focused scope requires pytest_targets or check_rustfmt')
+          if package and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', package) is None:
+              raise SystemExit('Focused cargo_package must be one workspace package name')
+          if test_filter and (not package or not test_filter.strip() or test_filter != test_filter.strip()
+                              or test_filter.startswith('-') or any(ord(char) < 32 for char in test_filter)):
+              raise SystemExit('Focused cargo_test_filter must be a nonblank literal name filter with cargo_package')
+          if not targets and os.environ['RUSTFMT_REQUESTED'] != 'true' and not package:
+              raise SystemExit('Focused scope requires pytest_targets, check_rustfmt or cargo_package')
           root = Path.cwd().resolve()
           for target in targets:
               path = Path(target.split('::', 1)[0])
@@ -178,8 +195,28 @@ jobs:
           import os, shlex, subprocess, sys
           subprocess.run([sys.executable, '-m', 'pytest', '-q', *shlex.split(os.environ['PYTEST_TARGETS'])], check=True)
           PY
-      - name: Check focused native Rust formatting
-        if: ${{ !cancelled() && steps.focused-request.outcome == 'success' && inputs.check_rustfmt }}
+      - name: Install focused pinned Rust
+        id: focused-rust
+        if: ${{ !cancelled() && steps.focused-request.outcome == 'success' && (inputs.check_rustfmt || inputs.cargo_package != '') }}
+        run: rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+      - name: Check focused Rust CPU library consumers
+        if: ${{ !cancelled() && steps.focused-request.outcome == 'success' && steps.focused-rust.outcome == 'success' && inputs.cargo_package != '' }}
         run: |
-          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
-          cargo +1.75.0 fmt -p mgbfs-core -p mgbfs-runtime -p mgbfs-cuda -p mgbfs-cli -- --check
+          python3 - <<'PY'
+          import json, os, subprocess
+          package = os.environ['CARGO_PACKAGE']
+          metadata = json.loads(subprocess.run(
+              ['cargo', '+1.75.0', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
+              check=True, capture_output=True, text=True,
+          ).stdout)
+          members = set(metadata['workspace_members'])
+          if not any(row['name'] == package and row['id'] in members for row in metadata['packages']):
+              raise SystemExit('Focused cargo_package is not a member of this workspace')
+          command = ['cargo', '+1.75.0', 'test', '--locked', '--package', package, '--lib']
+          if os.environ['CARGO_TEST_FILTER']:
+              command.append(os.environ['CARGO_TEST_FILTER'])
+          subprocess.run(command, check=True)
+          PY
+      - name: Check focused native Rust formatting
+        if: ${{ !cancelled() && steps.focused-request.outcome == 'success' && steps.focused-rust.outcome == 'success' && inputs.check_rustfmt }}
+        run: cargo +1.75.0 fmt -p mgbfs-core -p mgbfs-runtime -p mgbfs-cuda -p mgbfs-cli -- --check
