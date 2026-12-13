@@ -7,6 +7,7 @@ from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_T
                           STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
                           parse_archive_disk_budget)
 from .memory_admission import (
+ BITMAP_AFFINE_ABI, BITMAP_AFFINE_LAYOUT_ABI, DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
@@ -239,6 +240,51 @@ def _check_memory_backend_receipt(report,backend):
  expected={'segmented24':'EXPERIMENTAL_SEGMENTED24','permutation_bitmap':'EXPERIMENTAL_PERMUTATION_BITMAP'}.get(backend)
  if expected is not None and report.get('backend')!=expected:
   raise RuntimeError('NATIVE_MEMORY_BACKEND_RECEIPT_MISMATCH: expected '+expected+', got '+str(report.get('backend')))
+
+def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilities):
+ # Matrix AffineRank is a physical coordinate codec, independent of whether
+ # generation materializes a state or sends a direct destination rank.
+ from .matrix_native_bridge import _certificate, compile_matrix_structural_bridge
+ from .affine_coordinates import compile_matrix_coordinates
+ def encoded(value):
+  return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False)
+ if adapter=='matrix-structural':
+  bridge=compile_matrix_structural_bridge(graph,capabilities)
+  if bridge is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
+  expected=bridge.certificate()
+  codec='matrix-structural-affine-v1'
+ else:
+  coordinates=compile_matrix_coordinates(graph,precompress=False)
+  if coordinates is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
+  expected=json.loads(encoded(_certificate(coordinates)))
+  codec='affine-coordinates-v1'
+ request=environment.get(DENSE_AFFINE_LAYOUT_ENV,'0')
+ if request not in ('','0'):
+  if adapter!='matrix':raise RuntimeError('BITMAP_AFFINE_LAYOUT_REQUIRES_CANONICAL_MATRIX')
+  from .physical_coordinates import certify_affine_basis
+  value=json.loads(request)
+  changed=certify_affine_basis(coordinates,value['transform'],maximum_work=8_000_000)
+  canonical=expected
+  proof=dict(schema=1,convention='u=Qz',transform=value['transform'],
+             inverse_transform=value['inverse_transform'],owner_axes=value['owner_axes'],
+             projection=[list(row) for row in changed.P],canonical=canonical,
+             canonical_digest=hashlib.sha256(encoded(canonical).encode('ascii')).hexdigest(),
+             execution_status='NATIVE_EXPLICIT_LAYOUT_V1',measured_speed_status='UNVERIFIED',
+             source_group_cost_evidence='COST_MODEL_ONLY')
+  if (value.get('canonical_digest')!=proof['canonical_digest']
+      or encoded(value['inverse_transform'])!=encoded(changed.inverse_transform)):
+   raise RuntimeError('BITMAP_AFFINE_LAYOUT_CANONICAL_BINDING')
+  expected=dict(canonical,
+                basis=[[changed.B[column][axis] for column in range(len(coordinates.origin))]
+                       for axis in range(len(coordinates.basis))],
+                move_linear=changed.M,move_deltas=changed.c,layout=proof)
+  codec='affine-layout-v1'
+ certificate=encoded(expected)
+ if (not isinstance(ranks,list) or not ranks or any(
+     not isinstance(rank,dict) or rank.get('bitmap_coordinate_codec')!=codec
+     or encoded(rank.get('bitmap_affine_coordinates'))!=certificate
+     or rank.get('bitmap_domain')!=expected['domain'] for rank in ranks)):
+  raise RuntimeError('BITMAP_AFFINE_MATRIX_RECEIPT_MISMATCH')
 
 def _receipt(output,digest):
  report=json.loads((output/'report.json').read_text(encoding='utf-8'))
@@ -639,15 +685,24 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if memory_preset not in ('balanced','max_capacity'):raise ValueError('INVALID_MEMORY_PRESET')
  binary_matrix_dense=False
  binary_matrix_wide=False
+ affine_matrix_adapter=None
  if memory_backend=='permutation_bitmap':
   width_limit=64
   if graph.action['kind']=='matrix':
    from .permutation_coordinates import BINARY_MATRIX_RANK_MAX_WIDTH
 
-   binary_matrix_dense=(frontier_format=='dense' and packed=='0'
-                        and strategy_source.get('MGBFS_DENSE_PRODUCT_RANK')=='1')
-   if not binary_matrix_dense:raise ValueError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
-   binary_matrix_wide=graph.state_elements>64
+   adapter=strategy_source.get(DENSE_AFFINE_ENV,'0')
+   if adapter not in ('0','matrix','matrix-structural'):
+    raise ValueError('BITMAP_AFFINE_MATRIX_ADAPTER_MISMATCH')
+   if adapter!='0':
+    affine_matrix_adapter=adapter
+    if frontier_format!='dense' or packed!='0':
+     raise ValueError('BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT')
+   else:
+    binary_matrix_dense=(frontier_format=='dense' and packed=='0'
+                         and strategy_source.get('MGBFS_DENSE_PRODUCT_RANK')=='1')
+    if not binary_matrix_dense:raise ValueError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
+    binary_matrix_wide=graph.state_elements>64
    width_limit=BINARY_MATRIX_RANK_MAX_WIDTH
   elif graph.action['kind']!='permutation':raise ValueError('BITMAP_REQUIRES_PERMUTATION_ACTION')
   if not 1<=graph.state_elements<=width_limit:raise ValueError('BITMAP_UNSUPPORTED_DEGREE')
@@ -844,6 +899,16 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raise RuntimeError('BITMAP_OWNER_RELATIVE_ADJACENT_RANK_NATIVE_ABI_MISSING')
   if frontier_format=='dense' and capabilities.get('bitmap_dense_frontier_v1') is not True:
    raise RuntimeError('DENSE_BITMAP_NATIVE_ABI_MISSING: rebuild the native executable and CUDA library')
+  if affine_matrix_adapter is not None:
+   if (capabilities.get(BITMAP_AFFINE_ABI) is not True
+       or capabilities.get('permutation_bitmap_position_orbits_v1') is not True):
+    raise RuntimeError('BITMAP_AFFINE_NATIVE_ABI_MISSING')
+   if (affine_matrix_adapter=='matrix-structural'
+       and capabilities.get('bitmap_dense_matrix_structural_v1') is not True):
+    raise RuntimeError('BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING')
+   if (native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0') not in ('','0')
+       and capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True):
+    raise RuntimeError('BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING')
   if binary_matrix_dense and capabilities.get(BITMAP_BINARY_MATRIX_ABI) is not True:
    raise RuntimeError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
   if binary_matrix_wide and capabilities.get(BITMAP_BINARY_MATRIX_WIDE_ABI) is not True:
@@ -974,6 +1039,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  def finish(report, weighted_ends=None, weighted_rotation=None):
   _check_memory_backend_receipt(report,memory_backend)
   ranks=report.get('segment_memory_by_rank')
+  if affine_matrix_adapter is not None:
+   _check_affine_matrix_receipt(graph,ranks,affine_matrix_adapter,native_env,capabilities)
   matrix_codec='binary-matrix-wide-affine-v1' if binary_matrix_wide else 'binary-matrix-affine-v1'
   if binary_matrix_dense and (not isinstance(ranks,list) or not ranks or any(
    not isinstance(rank,dict) or rank.get('bitmap_coordinate_codec')!=matrix_codec
