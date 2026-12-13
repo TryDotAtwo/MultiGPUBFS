@@ -43,11 +43,11 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
         return dict.fromkeys(prepare, True), {}
 
     def choose(_graph, candidates, *_args, **options):
-        assert options['save_all_states'] is True and 'hash_dedup_alternate' in candidates
+        assert options['save_all_states'] is True and 'current' in candidates
         pilots.append(tuple(candidates))
         geometry = [{key: row[key] for key in ('world', 'shards', 'batch', 'queue_capacity', 'capacity', 'state_bytes')}
                     for row in plan()['rank_plans']]
-        return 'hash_dedup_alternate', dict(selected='hash_dedup_alternate', status='MEASURED', scope='FULL_BFS',
+        return 'current', dict(selected='current', status='MEASURED', scope='FULL_BFS',
             matched_layer_sizes=sizes, selected_rank_geometry=geometry, selected_admitted_batches=[128, 128], attempts=[])
 
     def run_graph(actual, output, *, _native_env, **options):
@@ -58,12 +58,12 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
                 # request identity. Aggregate space alone must not approve it.
                 prepared[STATE_ARCHIVE_DISK_ENV] = str(1 << 20)
             return prepared
-        assert options['save_all_states'] and options['segment_strategy'] == 'warp' and not options['autotune']
+        assert options['save_all_states'] and options['segment_strategy'] == 'batch' and not options['autotune']
         report = dict(plan(), status='COMPLETE', reason='FRONTIER_EXHAUSTED', layer_sizes=sizes,
                       bfs_seconds=0.1, backend='EXPERIMENTAL_SEGMENTED24')
         quota = _native_env.get(STATE_ARCHIVE_DISK_ENV)
         launches.append(quota)
-        report['segment_memory_by_rank'] = [dict(segment_strategy='warp', resident_codec='unpacked-soa',
+        report['segment_memory_by_rank'] = [dict(segment_strategy='batch', resident_codec='unpacked-soa',
             admitted_batch=128, **({'state_archive_disk_budget_bytes': int(quota)} if quota else {})) for _ in range(2)]
         output.mkdir()
         (output / 'states.json').write_text(json.dumps({'current': []}))
@@ -127,7 +127,7 @@ def test_archive_hash_readmission_requires_full_packed_program_and_actual_rank_q
     from multigpubfs.affine_packed import certificate, program_digest
 
     graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
-    proof = certificate(graph, compile_matrix_coordinates(graph))
+    proof = certificate(graph, compile_matrix_coordinates(graph, precompress=False))
     resident = dict(codec='affine-packed-v1', source_elements=1, key_bytes=proof['key_bytes'], program_digest=proof['program_digest'])
     ranks = [dict(world=2, shards=1, batch=128, queue_capacity=4096, capacity=4096,
                   state_bytes=1, elements=proof['key_bytes'], resident_state=resident, history_algorithm='HASH') for _ in range(2)]
