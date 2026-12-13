@@ -23,6 +23,7 @@ from .memory_admission import (
     DENSE_COORDINATE_PULL_CONTROLS,
     AFFINE_BINARY_GENERATION,
     affine_binary_program,
+    affine_binary_pull_groups,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
@@ -145,6 +146,7 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     "BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", "BITMAP_AFFINE_NATIVE_ABI_MISSING",
     "BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT", "BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK",
     "BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING",
+    "BITMAP_AFFINE_BINARY_GROUPED_PULL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_GROUPED_PULL_UNAVAILABLE",
     *("BITMAP_AFFINE_LAYOUT_" + suffix for suffix in (
         "REQUEST_LIMIT", "REQUEST_SHAPE", "BINDING", "CANONICAL_MISMATCH", "MATRIX_SHAPE",
         "OWNER_GEOMETRY", "OWNER_AXES", "OWNER_PROOF", "INVERSE_PROOF", "NATIVE_ABI_MISSING",
@@ -983,17 +985,31 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
 
 def _coordinate_pull_comparison(candidate, control, timing, evidence, preset):
     phase, reference = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
-    without_pull = {key: value for key, value in phase.items() if key != "pull"}
+    grouping = phase.get("pull", {}).get("grouping")
+    if grouping is None:
+        without_pull = {key: value for key, value in phase.items() if key != "pull"}
+    else:
+        without_pull = dict(phase, pull={key: value for key, value in phase["pull"].items() if key != "grouping"})
     if (not _matched_rank_geometry(candidate, control) or candidate.get("admitted_batches") is None
             or candidate["admitted_batches"] != control.get("admitted_batches")
             or without_pull != reference or "pull" not in phase):
-        return "MATCHED_BINARY_PUSH_UNAVAILABLE"
+        return "MATCHED_SCALAR_PULL_UNAVAILABLE" if grouping is not None else "MATCHED_BINARY_PUSH_UNAVAILABLE"
+    if grouping is not None and (candidate.get("dense_first_pull_depth") != control.get("dense_first_pull_depth")
+                                 or not candidate.get("dense_pull_layers_by_rank")
+                                 or candidate["dense_pull_layers_by_rank"] != control.get("dense_pull_layers_by_rank")):
+        return "MATCHED_SCALAR_PULL_POLICY_UNAVAILABLE"
     first, last = evidence.get("heavy_window_checkpoints", (0, candidate["last_depth"]
                                                           + int(candidate["scope"] == "FULL_BFS")))
     if not first <= candidate.get("dense_first_pull_depth", -1) < last:
         return "PULL_NOT_EXERCISED_IN_MATCHED_WORK"
     if preset == "balanced" and candidate[timing] >= control[timing]:
-        return "MATCHED_BINARY_PUSH_FASTER_OR_EQUAL"
+        return "MATCHED_SCALAR_PULL_FASTER_OR_EQUAL" if grouping is not None else "MATCHED_BINARY_PUSH_FASTER_OR_EQUAL"
+    # Source-word count is a static proposal. Contradictory whole-native timing
+    # cannot turn a favorable slice into a grouped-kernel performance proof.
+    if grouping is not None and preset == "balanced":
+        whole = [_seconds(row.get("native_seconds")) for row in (candidate, control)]
+        if any(value is None for value in whole) or whole[0] >= whole[1]:
+            return "SCALAR_PULL_FASTER_OR_CONTRADICTORY_NATIVE_TIMING"
     return dict(control=control["candidate"], timing_basis=timing, pull=phase["pull"],
                 generation_operator=phase["generation_operator"])
 
@@ -1854,7 +1870,7 @@ def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phas
                                       "shape": shape}
 
 
-def _coordinate_xor_pull_evidence(report):
+def _coordinate_xor_pull_evidence(report, grouping=None):
     ranks = report.get("segment_memory_by_rank", ())
     counts = _dense_pull_layers_by_rank(report)
     end = len(report.get("layer_sizes", ())) - int(report.get("status") != "COMPLETE")
@@ -1865,6 +1881,16 @@ def _coordinate_xor_pull_evidence(report):
             or any(rank.get("dense_pull_action") != "xor" or rank.get("dense_first_pull_depth") != first
                    for rank in ranks)):
         return None
+    if grouping is None:
+        if any(rank.get("dense_xor_pull_grouping") is not None
+               or rank.get("dense_xor_pull_grouped_active") is True for rank in ranks):
+            return None
+    else:
+        expected = json.dumps(grouping, separators=(",", ":"))
+        if any(rank.get("dense_xor_pull_grouped_active") is not True
+               or rank.get("bitmap_owner_rows", 0) < 2048
+               or json.dumps(rank.get("dense_xor_pull_grouping"), separators=(",", ":")) != expected for rank in ranks):
+            return None
     if len(ranks) == 1:
         rank = ranks[0]
         if (rank.get("dense_pull_exchange") != "local" or any(rank.get(key) != 0 for key in (
@@ -1893,6 +1919,10 @@ def _coordinate_recipe_evidence(report, domain, recipe):
             return None
     operator = recipe.get("generation_operator")
     action, pull = "mixed-radix", recipe.get("expansion_policy", "push") == "xor-pull-auto"
+    grouped = recipe.get("xor_pull_grouped", False)
+    if (type(grouped) is not bool or grouped != (recipe.get("xor_pull_grouping") is not None)
+            or grouped and not pull):
+        return None
     if operator is not None:
         ranks = report.get("segment_memory_by_rank")
         if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
@@ -1924,9 +1954,16 @@ def _coordinate_recipe_evidence(report, domain, recipe):
             return None
         phase["generation_operator"] = operator
     if pull:
-        observed_pull = _coordinate_xor_pull_evidence(report)
+        grouping = recipe.get("xor_pull_grouping")
+        if grouping is not None:
+            expected_grouping = affine_binary_pull_groups(recipe.get("coordinate_certificate"), report["world"])
+            if expected_grouping is None or json.dumps(grouping) != json.dumps(expected_grouping):
+                return None
+        observed_pull = _coordinate_xor_pull_evidence(report, grouping)
         if observed_pull is None:
             return None
+        if grouping is not None:
+            observed_pull["grouping"] = grouping
         phase["pull"] = observed_pull
     certificate_field = codec.certificate_field
     if certificate_field is not None and recipe.get("coordinate_certificate_field") != certificate_field:
