@@ -72,6 +72,9 @@ pub(crate) struct StateArchive {
     state_hash: Sha256,
     index_hash: Sha256,
     buffer: Vec<u8>,
+    stage_seconds: f64,
+    visitor_seconds: f64,
+    staged_layers: u64,
 }
 
 fn io(stage: &'static str) -> impl FnOnce(std::io::Error) -> String {
@@ -146,6 +149,9 @@ impl StateArchive {
             state_hash: Sha256::new(),
             index_hash: Sha256::new(),
             buffer: Vec::with_capacity(CHUNK_BYTES),
+            stage_seconds: 0.0,
+            visitor_seconds: 0.0,
+            staged_layers: 0,
         })
     }
 
@@ -162,6 +168,7 @@ impl StateArchive {
         alphabet: Option<&[i64]>,
         visit: impl FnOnce(&mut dyn FnMut(&[Vec<i64>]) -> Result<()>) -> Result<()>,
     ) -> Result<PendingLayer> {
+        let stage_started = std::time::Instant::now();
         if depth != self.layers {
             return Err("STATE_ARCHIVE_DEPTH".into());
         }
@@ -199,7 +206,10 @@ impl StateArchive {
         let mut state_hash = self.state_hash.clone();
         let mut layer_hash = Sha256::new();
         let mut remaining = row_count;
-        visit(&mut |batch| {
+        let visit_started = std::time::Instant::now();
+        let mut callback_seconds = 0.0;
+        let visited = visit(&mut |batch| {
+            let callback_started = std::time::Instant::now();
             remaining = remaining
                 .checked_sub(batch.len() as u64)
                 .ok_or("STATE_ARCHIVE_ROW_COUNT")?;
@@ -222,8 +232,11 @@ impl StateArchive {
             self.states.write_all(&self.buffer).map_err(io("WRITE"))?;
             layer_hash.update(&self.buffer);
             state_hash.update(&self.buffer);
+            callback_seconds += callback_started.elapsed().as_secs_f64();
             Ok(())
-        })?;
+        });
+        let visitor_seconds = (visit_started.elapsed().as_secs_f64() - callback_seconds).max(0.0);
+        visited?;
         if remaining != 0 {
             return Err("STATE_ARCHIVE_ROW_COUNT".into());
         }
@@ -240,12 +253,26 @@ impl StateArchive {
         self.index.sync_data().map_err(io("INDEX_SYNC"))?;
         let mut index_hash = self.index_hash.clone();
         index_hash.update(&record);
+        self.stage_seconds += stage_started.elapsed().as_secs_f64();
+        self.visitor_seconds += visitor_seconds;
+        self.staged_layers += 1;
         Ok(PendingLayer {
             state_bytes,
             index_bytes,
             rows,
             state_hash,
             index_hash,
+        })
+    }
+
+    pub(crate) fn timing(&self) -> serde_json::Value {
+        serde_json::json!({
+            "scope":"successfully_staged_layers_before_vote; excludes final receipt samples/manifest",
+            "staged_layers":self.staged_layers,
+            "stage_seconds":self.stage_seconds,
+            "visitor_seconds":self.visitor_seconds,
+            "cpu_stage_seconds":(self.stage_seconds-self.visitor_seconds).max(0.0),
+            "cpu_stage_scope":"serialize/hash/write/index/sync; visitor excludes its CPU callback"
         })
     }
 

@@ -2374,6 +2374,8 @@ fn run_segmented(
         None
     };
     let mut archive_committed = Vec::new();
+    let mut archive_decode = [0u64; 3];
+    let mut archive_vote_seconds = 0.0;
     let mut visited_count = 1u64;
     let dense_rank_domain = bfs.dense_rank_domain();
     let mut exhausted_rank_domain = false;
@@ -2411,12 +2413,18 @@ fn run_segmented(
             // Export only the committed frontier before an advance can reuse its bank.
             // Export is opt-in and uses one additional vote at the layer boundary.
             let depth = sizes.len() as u64 - 1;
+            let decode_before = bfs.archive_decode_stats();
             let staged = writer.stage(
                 depth,
                 bfs.archive_local_count(),
                 alphabet.as_deref(),
                 |emit| bfs.visit_archive_states(emit),
             );
+            let decode_after = bfs.archive_decode_stats();
+            for i in 0..archive_decode.len() {
+                archive_decode[i] = archive_decode[i]
+                    .saturating_add(decode_after[i].saturating_sub(decode_before[i]));
+            }
             if let Err(error) = &staged {
                 eprintln!("STATE_ARCHIVE_LAYER rank={rank} depth={depth} {error}");
             }
@@ -2425,7 +2433,9 @@ fn run_segmented(
                 Err(_) => 5,
                 Ok(_) => stop_reason(sizes.len()).max(next_stop),
             };
+            let vote_started = Instant::now();
             let stop = bfs.collective_stop(local)?;
+            archive_vote_seconds += vote_started.elapsed().as_secs_f64();
             if stop >= 4 {
                 archive_retirement = writer.discard();
                 let reason = if stop == 4 {
@@ -2600,6 +2610,15 @@ fn run_segmented(
             report["affine_packed_execution"] = execution;
         }
         if let Some(writer) = &archive {
+            let mut timing = writer.timing();
+            timing["collective_vote_seconds"] = archive_vote_seconds.into();
+            timing["packed_decode_readback_seconds"] = (archive_decode[0] as f64 * 1e-9).into();
+            timing["packed_decode_chunks"] = archive_decode[1].into();
+            timing["packed_payload_d2h_calls"] = archive_decode[1].into();
+            timing["packed_payload_d2h_bytes"] = archive_decode[2].into();
+            timing["packed_decode_scope"] =
+                "completed kernel/sync/status/slab-allocation/payload D2H chunks from attempted archive stages, possibly discarded; excludes CPU row transpose and final samples".into();
+            report["archive_export_timing"] = timing;
             report["state_archive"] = writer.finish(status)?;
             report["archive_layer_committed_seconds"] = serde_json::json!(archive_committed);
             if reason == crate::state_archive::DISK_BUDGET {

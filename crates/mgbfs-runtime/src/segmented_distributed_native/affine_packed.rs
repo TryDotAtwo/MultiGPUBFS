@@ -122,6 +122,9 @@ pub(super) struct Device {
     _arrays: Vec<Buffer>,
     output: Buffer,
     error: Buffer,
+    decode_readback_ns: Cell<u64>,
+    decode_chunks: Cell<u64>,
+    decode_payload_bytes: Cell<u64>,
 }
 impl Device {
     pub(super) fn new(
@@ -186,7 +189,11 @@ impl Device {
         if state != [0, 0x41504631] {
             return Err(format!("AFFINE_PACKED_PROGRAM_VALIDATION:{state:?}"));
         }
-        let output = Buffer::new(host.output_elements as usize * 8 * 1024, device)?;
+        let output_bytes = (host.output_elements as usize)
+            .checked_mul(size_of::<i64>())
+            .and_then(|bytes| bytes.checked_mul(1024))
+            .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
+        let output = Buffer::new(output_bytes, device)?;
         let error = Buffer::new(4, device)?;
         Ok(Self {
             host,
@@ -199,6 +206,9 @@ impl Device {
             _arrays: arrays,
             output,
             error,
+            decode_readback_ns: Cell::new(0),
+            decode_chunks: Cell::new(0),
+            decode_payload_bytes: Cell::new(0),
         })
     }
     pub(super) fn dispatch(
@@ -226,8 +236,21 @@ impl Device {
     ) -> Result<Vec<Vec<i64>>> {
         let mut result = Vec::with_capacity(count as usize);
         let mut done = 0u32;
+        let width = self.host.output_elements as usize;
+        let row_bytes = width
+            .checked_mul(size_of::<i64>())
+            .filter(|&bytes| bytes != 0)
+            .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
+        let chunk_rows = (crate::state_archive::CHUNK_BYTES / row_bytes).clamp(1, 1024) as u32;
         while done < count {
-            let rows = (count - done).min(1024);
+            let rows = (count - done).min(chunk_rows);
+            let values_count = width
+                .checked_mul(rows as usize)
+                .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
+            let payload_bytes = values_count
+                .checked_mul(size_of::<i64>())
+                .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
+            let readback = std::time::Instant::now();
             crate::generic_native::checked!(cudaMemsetAsync, unsafe {
                 cudaMemsetAsync(self.error.ptr, 0, 4, stream)
             })?;
@@ -236,9 +259,11 @@ impl Device {
                 program_status: self.status.ptr.cast(),
                 input,
                 input_stride: stride,
-                input_begin: begin + u64::from(done),
+                input_begin: begin
+                    .checked_add(u64::from(done))
+                    .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?,
                 output: self.output.ptr.cast(),
-                output_stride: 1024,
+                output_stride: u64::from(rows),
                 count: rows,
                 reserved: 0,
                 error: self.error.ptr.cast(),
@@ -256,19 +281,28 @@ impl Device {
             if failed != 0 {
                 return Err(format!("AFFINE_PACKED_OUTPUT_VALIDATION:{failed}"));
             }
-            let mut states = vec![vec![0i64; self.host.output_elements as usize]; rows as usize];
-            for element in 0..self.host.output_elements as usize {
-                let mut values = vec![0i64; rows as usize];
-                let source = unsafe { self.output.ptr.cast::<i64>().add(element * 1024) };
-                crate::generic_native::checked!(cudaMemcpy, unsafe {
-                    cudaMemcpy(
-                        values.as_mut_ptr().cast(),
-                        source.cast(),
-                        rows as usize * 8,
-                        2,
-                    )
-                })?;
-                for (state, value) in states.iter_mut().zip(values) {
+            // The existing kernel keeps coalesced SoA columns. A tight stride
+            // makes the entire bounded slab one payload transfer, not one
+            // synchronous driver call per original coordinate.
+            let mut values = vec![0i64; values_count];
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(values.as_mut_ptr().cast(), self.output.ptr, payload_bytes, 2)
+            })?;
+            self.decode_readback_ns.set(
+                self.decode_readback_ns.get().saturating_add(
+                    readback.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                ),
+            );
+            self.decode_chunks
+                .set(self.decode_chunks.get().saturating_add(1));
+            self.decode_payload_bytes.set(
+                self.decode_payload_bytes
+                    .get()
+                    .saturating_add(payload_bytes as u64),
+            );
+            let mut states = vec![vec![0i64; width]; rows as usize];
+            for (element, column) in values.chunks_exact(rows as usize).enumerate() {
+                for (state, &value) in states.iter_mut().zip(column) {
                     state[element] = value;
                 }
             }
@@ -276,6 +310,13 @@ impl Device {
             done += rows;
         }
         Ok(result)
+    }
+    pub(super) fn decode_stats(&self) -> [u64; 3] {
+        [
+            self.decode_readback_ns.get(),
+            self.decode_chunks.get(),
+            self.decode_payload_bytes.get(),
+        ]
     }
     pub(super) fn execution(&self) -> serde_json::Value {
         serde_json::json!({"generation":"cuda-packed-affine-delta-rows-v1","equality":"all-key-bytes",
