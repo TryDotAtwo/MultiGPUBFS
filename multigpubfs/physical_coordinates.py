@@ -287,7 +287,7 @@ class AffineLayoutPlan:
     native_lowering: str = "PENDING_EXPLICIT_LAYOUT_ABI"
     measured_speed_status: str = "UNVERIFIED"
 
-    def native_request(self, canonical_certificate):
+    def native_request(self, canonical_certificate, *, deadline=None, check=None):
         """Bind an explicit layout to the current native canonical hull ABI.
 
         Native must independently recompute this digest and prove Q/ownership.
@@ -322,7 +322,7 @@ class AffineLayoutPlan:
         # Comparing serialized types also rejects True in place of integer1.
         if type(canonical_certificate) is not dict or certificate != encode(expected):
             raise ValueError("AFFINE_LAYOUT_CANONICAL_BINDING")
-        proved = certify_affine_basis(source, self.transform, maximum_work=8_000_000)
+        proved = certify_affine_basis(source, self.transform, maximum_work=8_000_000, deadline=deadline, check=check)
         inverse = tuple(_vector(row, width, source.prime) for row in self.inverse_transform)
         if inverse != proved.inverse_transform:
             raise ValueError("AFFINE_LAYOUT_INVERSE_PROOF")

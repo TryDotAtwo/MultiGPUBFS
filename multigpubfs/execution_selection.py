@@ -19,6 +19,7 @@ from .memory_admission import (
     DENSE_COLOR_CONTROLS,
     DENSE_COORDINATE_CODECS,
     DENSE_COORDINATE_RECIPES,
+    DENSE_LAYOUT_CONTROLS,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
@@ -85,6 +86,7 @@ _RANK_PREFILTER_CONTROLS = {
 }
 _MATCHED_CONTROLS = (
     *DENSE_COLOR_CONTROLS.items(),
+    *DENSE_LAYOUT_CONTROLS.items(),
     (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL),
     (DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
@@ -95,6 +97,7 @@ _MATCHED_CONTROLS = (
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS) | {
     DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
+    *DENSE_LAYOUT_CONTROLS,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_RECIPE_EXCHANGES,
@@ -137,6 +140,11 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     "DENSE_BITMAP_NATIVE_ABI_MISSING", "BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING",
     "BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", "BITMAP_AFFINE_NATIVE_ABI_MISSING",
     "BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT", "BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK",
+    *("BITMAP_AFFINE_LAYOUT_" + suffix for suffix in (
+        "REQUEST_LIMIT", "REQUEST_SHAPE", "BINDING", "CANONICAL_MISMATCH", "MATRIX_SHAPE",
+        "OWNER_GEOMETRY", "OWNER_AXES", "OWNER_PROOF", "INVERSE_PROOF", "NATIVE_ABI_MISSING",
+        "REQUIRES_AFFINE_CODEC",
+    )),
     "BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_OWNER_MULTISET_INTERVAL_NATIVE_ABI_MISSING",
     "BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING",
     "DENSE_COLOR_MIXED_INTERVAL_NATIVE_ABI_MISSING", "DENSE_COLOR_GROUPED_PREFIX_ABI_MISSING",
@@ -411,6 +419,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             "status": "INCONCLUSIVE",
             "candidates": evidence["candidates"],
             "product_rank_domains": evidence.get("product_rank_domains", {}),
+            "dense_plan_recipes": evidence.get("dense_plan_recipes", {}),
             "excluded": evidence.get("excluded", {}),
         }
         reference, decision = _choose_measured("balanced", [dict(row) for row in reports], reference_evidence, stamps)
@@ -591,6 +600,17 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base[timing] is None:
         return base["candidate"], evidence
     comparable = [row for row in comparable if row[timing] is not None]
+    for candidate in tuple(comparable):
+        control_key = DENSE_LAYOUT_CONTROLS.get(candidate["candidate"])
+        if control_key is None:
+            continue
+        control = next((row for row in comparable if row["candidate"] == control_key), None)
+        comparison = _coordinate_layout_comparison(candidate, control, evidence, stamps)
+        evidence.setdefault("coordinate_layout_comparisons", {})[candidate["candidate"]] = comparison
+        if not isinstance(comparison, dict):
+            comparable.remove(candidate)
+    if base not in comparable:
+        return base["candidate"], evidence
     carousel = next((row for row in comparable if row["candidate"] == COMPACT_CAROUSEL_ARM), None)
     if carousel is not None:
         control_key = compact_carousel_control(evidence["candidates"])
@@ -903,6 +923,47 @@ def _choose_measured(preset, reports, evidence, stamps=None):
             return retained["candidate"], dict(evidence, status="NO_ADMISSIBLE_MEMORY_GAIN")
         return base["candidate"], dict(evidence, status="PHYSICAL_PEAK_UNAVAILABLE")
     return min(admissible)[2], dict(evidence, status="MEASURED")
+
+
+def _coordinate_layout_comparison(candidate, control, evidence, stamps):
+    """Use actual same-generation Push work; host XOR Pull costs are not timing."""
+    key = candidate["candidate"]
+    recipes = evidence.get("dense_plan_recipes", {})
+    recipe, reference = recipes.get(key, {}), recipes.get(DENSE_LAYOUT_CONTROLS[key], {})
+    changed, canonical = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
+    certificate = changed.get("certificate", {})
+    if (not _matched_rank_geometry(candidate, control) or candidate.get("admitted_batches") is None
+            or candidate["admitted_batches"] != control.get("admitted_batches")
+            or recipe.get("generation") not in ("direct", "materialized")
+            or recipe.get("generation") != reference.get("generation")
+            or recipe.get("frontier_bits") != reference.get("frontier_bits")
+            or recipe.get("logical_owners") != reference.get("logical_owners")
+            or changed.get("generation") != canonical.get("generation")
+            or changed.get("shape") != canonical.get("shape")
+            or certificate.get("layout", {}).get("canonical") != canonical.get("certificate")):
+        return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
+    left, right = (stamps or {}).get(key), (stamps or {}).get(control["candidate"])
+    if not left or not right:
+        return "POST_START_COMMIT_TIMING_UNAVAILABLE"
+    first, last = 1, min(len(left), len(right)) - 1
+    window = evidence.get("heavy_window_checkpoints")
+    if window and window[0] >= 1 and window[1] <= last:
+        first, last = window
+    if first >= last or sum(candidate["layer_sizes"][first:last]) < _MIN_WORK:
+        return "POST_START_COMMIT_WORK_UNAVAILABLE"
+    changed_seconds, canonical_seconds = _seconds(left[last] - left[first]), _seconds(right[last] - right[first])
+    changed_total, canonical_total = _seconds(candidate.get("native_seconds")), _seconds(control.get("native_seconds"))
+    if any(value is None for value in (changed_seconds, canonical_seconds, changed_total, canonical_total)):
+        return "MATCHED_CANONICAL_TIMING_UNAVAILABLE"
+    if changed_seconds >= canonical_seconds or changed_total >= canonical_total:
+        return "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING"
+    return dict(control=control["candidate"], generation=recipe["generation"],
+                timing_basis="post_start_commit_seconds", expansion_checkpoints=[first, last],
+                layout_seconds=changed_seconds, canonical_seconds=canonical_seconds,
+                layout_native_seconds=changed_total, canonical_native_seconds=canonical_total,
+                model_status="MODEL_PROPOSAL_ONLY", model_target="XOR_PULL_SOURCE_GROUPS",
+                actual_generation=("MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else
+                                   "MATERIALIZED_AFFINE_PUSH"))
 
 
 def _matched_rank_geometry(arm, control):
@@ -1503,7 +1564,8 @@ def _weighted_interval_workspace(report):
 
 
 def _dense_color_layout(report, domain, candidate):
-    bits = 2 if candidate in DENSE_COLOR_CONTROLS else 3
+    recipe = DENSE_COORDINATE_RECIPES.get(candidate)
+    bits = recipe.frontier_bits if recipe is not None else (2 if candidate in DENSE_COLOR_CONTROLS else 3)
     interval = candidate in (DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL)
     local = report.get("world") == 1
     if interval:
@@ -1756,6 +1818,13 @@ def _coordinate_recipe_evidence(report, domain, recipe):
     if (codec is None or recipe.get("generation") not in (None, "direct", "materialized")
             or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)):
         return None
+    if codec.canonical_candidate is not None:
+        digest = recipe.get("coordinate_request_digest")
+        control = DENSE_LAYOUT_CONTROLS.get(recipe.get("coordinate_plan"))
+        if (control is None or recipe.get("coordinate_control") != control
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)):
+            return None
     phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec)
     if phase is None:
         return None
@@ -1773,6 +1842,8 @@ def _coordinate_recipe_evidence(report, domain, recipe):
                for rank in report["segment_memory_by_rank"]):
             return None
         phase["certificate"] = expected
+    if codec.canonical_candidate is not None:
+        phase["layout_request_digest"] = recipe["coordinate_request_digest"]
     direct = phase["generation"] != "materialized"
     generation = recipe.get("generation")
     if generation is not None and direct != (generation == "direct"):
@@ -2096,6 +2167,10 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
+    if selected in DENSE_LAYOUT_CONTROLS:
+        comparison = selection.get("coordinate_layout_comparisons", {}).get(selected)
+        if not isinstance(comparison, dict) or comparison.get("control") != DENSE_LAYOUT_CONTROLS[selected]:
+            return False
     if selected in DENSE_COORDINATE_RECIPES:
         # Coordinate decoding can be materialized; it is not proof of rank->rank.
         selection.pop("production_direct_rank_confirmed", None)
@@ -2543,6 +2618,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             key = "xor_pull_comparison" if selected == _XOR_PULL_ARM else "mixed_pull_comparison"
             if not isinstance(result.get(key), dict):
                 control = _dense_pull_control(selected, candidates)
+                selected = result["selected"] = control if control in candidates else base
+        if selected in DENSE_LAYOUT_CONTROLS:
+            comparison = result.get("coordinate_layout_comparisons", {}).get(selected)
+            if not isinstance(comparison, dict) or comparison.get("control") != DENSE_LAYOUT_CONTROLS[selected]:
+                control = DENSE_LAYOUT_CONTROLS[selected]
                 selected = result["selected"] = control if control in candidates else base
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)

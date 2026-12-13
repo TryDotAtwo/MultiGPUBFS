@@ -938,6 +938,88 @@ def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(m
     assert diagnostics["reason"] == "AFFINE_COMPILE_DEADLINE"
 
 
+def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monkeypatch):
+    from dataclasses import replace
+    from hashlib import sha256
+    import json
+
+    from multigpubfs import affine_coordinates, memory_admission as policy
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    moves = []
+    for axis in range(3):
+        matrix = [int(i == j) for i in range(4) for j in range(4)]
+        matrix[4 * axis + 3] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_LAYOUT_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.DENSE_COLOR_ABI,
+    ), True)
+    original = affine_coordinates.AffineCoordinates.compile_layout
+    checked = []
+
+    def proposal(source, hardware, **options):
+        checked.append((hardware.owner_axes, options.get("deadline")))
+        plan = original(source, hardware, **options)
+        changed = certify_affine_basis(source, ((1, 0, 0), (0, 1, 1), (0, 0, 1)))
+        # A deterministic exact proposal tests the executable boundary; its
+        # model score is not asserted to predict Push performance.
+        return replace(plan, coordinates=changed, transform=changed.transform,
+                       inverse_transform=changed.inverse_transform)
+
+    monkeypatch.setattr(affine_coordinates.AffineCoordinates, "compile_layout", proposal)
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 100.0)
+    diagnostics = {}
+
+    def catalog(*, capabilities=features, world=2, env=None, free=1 << 20):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=True, diagnostics=diagnostics, deadline=12345.0,
+            topology=(True, (0,) * world),
+        )
+
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    canonical = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    codec = next(codec for codec in policy.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    assert len(plans) == 8 and checked[-1] == ((0,), 12345.0)
+    for key, plan in plans.items():
+        if plan.recipe.coordinates != codec:
+            continue
+        recipe = plan.recipe.evidence()
+        request = plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_LAYOUT_ENV]
+        payload = json.loads(request)
+        assert payload["owner_axes"] == [0] and len(request.encode("utf-8")) <= 24 << 10
+        assert recipe["coordinate_request_digest"] == sha256(request.encode()).hexdigest()
+        assert recipe["coordinate_certificate"]["layout"]["canonical"] == arm.recipe.certificate
+        assert recipe["coordinate_control"] == policy.DENSE_LAYOUT_CONTROLS[key]
+        assert recipe["coordinate_control"] in plans
+        proposal_evidence = recipe["coordinate_proposal"]
+        assert proposal_evidence["status"] == "MODEL_PROPOSAL_ONLY"
+        assert proposal_evidence["model_target"] == "XOR_PULL_SOURCE_GROUPS"
+        assert proposal_evidence["actual_generation"] == (
+            "MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else "MATERIALIZED_AFFINE_PUSH")
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    no_layout = catalog(capabilities=dict(features, **{policy.BITMAP_AFFINE_LAYOUT_ABI: False}))
+    assert all(plan.recipe.coordinates == canonical for plan in (no_layout, *no_layout.alternatives))
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_ABI_UNAVAILABLE"
+    assert catalog(world=3) is not None
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED"
+    assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
+    assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION"
+    # The canonical three planes fit24B; Q additionally owns4*r*r=36B.
+    assert catalog(free=24) is not None
+    assert diagnostics["layout_proposal"]["status"] == "EXCLUDED"
+    assert diagnostics["layout_proposal"]["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [60, 60]
+    monkeypatch.setattr(policy, "AFFINE_LAYOUT_REQUEST_BYTES", 1)
+    assert catalog() is not None
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT"
+
+
 def test_affine_catalog_discovers_cyclic_and_symbol_adapters_without_graph_names():
     from multigpubfs import memory_admission as policy
     from multigpubfs.affine_coordinates import compile_permutation_coordinates
@@ -2022,6 +2104,9 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_AFFINE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_REQUEST_LIMIT", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_WORK_LIMIT", None, None, "ADMISSION_UNVERIFIED"),
     ("GENERIC_DISTRIBUTED_NO_CAPACITY", None, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", 8, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", None, None, "ADMISSION_UNVERIFIED"),
