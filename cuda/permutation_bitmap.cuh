@@ -187,7 +187,7 @@ constexpr uint32_t bitmap_binary_matrix_flag = 0x20000000u;
 constexpr uint32_t bitmap_prime_phase_span_flag = 0x08000000u;
 constexpr uint32_t bitmap_affine_coordinates_flag = 0x04000000u;
 constexpr uint32_t bitmap_affine_layout_flag = 0x02000000u;
-__device__ inline bool bitmap_affine_domain(const BitmapDeviceDomain& domain) {
+__host__ __device__ inline bool bitmap_affine_domain(const BitmapDeviceDomain& domain) {
  return domain.distinct==bitmap_affine_coordinates_flag||domain.distinct==bitmap_affine_layout_flag;
 }
 
