@@ -1213,6 +1213,74 @@ def test_dense_owner_layout_reaches_native_preflight_per_job(tmp_path, monkeypat
     assert tuple(os.environ[key] for key in BITMAP_OWNER_LAYOUT_ENV) == ("4", "1", "3")
 
 
+def test_public_joint_recipe_reaches_preflight_and_execution_without_claiming_unmeasured_speed(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, memory_admission
+    from multigpubfs import profile_selection
+
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    selected = memory_admission.DENSE_DIRECT_JOINT_ARM
+    generic = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {
+        "bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic", "transport": "compact",
+    })
+    features = dict.fromkeys(("bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+                             "bitmap_dense_owner_adaptation_v1", "bitmap_dense_direct_owner_adaptation_v1",
+                             "bitmap_dense_generation_transfer_v1", "segmented_packet_transport_v1"), True)
+    inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
+    executions, preflights = [], []
+
+    def launch(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        executions.append((_native_env, options))
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
+                    graph_digest=actual.digest())
+
+    def preflight(_graph, _native, plans, *_args, **_options):
+        settings = plans[selected]()
+        assert settings["MGBFS_SEGMENT_DENSE_OWNER_ADAPT"] == "1"
+        assert settings["MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS"] == "auto"
+        preflights.append(settings)
+        return dict.fromkeys(plans, True), {}
+
+    def choose(_graph, candidates, _preset, _end, _probe, **options):
+        assert selected in candidates and memory_admission.DENSE_DIRECT_JOINT_CONTROL in candidates
+        assert memory_admission.DENSE_DIRECT_OWNER_CONTROL in candidates
+        assert options["dense_domains"][selected] == 6
+        # This boundary test injects a consumer choice, not a physical timing
+        # proof. Actual selection and bad receipt cases are tested separately.
+        return selected, dict(selected=selected, status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
+
+    monkeypatch.setenv("MGBFS_DENSE_CYCLIC_PHASE", "auto")  # Reach native instead of the independent analytic answer.
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", launch)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, features))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
+    with open_session(devices=(0, 1), output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert preflights and len(executions) == 1
+    settings, options = executions[0]
+    assert settings["MGBFS_DENSE_PRODUCT_RANK"] == "1" and settings["MGBFS_DENSE_XOR_PULL"] == "0"
+    assert settings["MGBFS_SEGMENT_DENSE_OWNER_ADAPT"] == "1"
+    assert settings["MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS"] == "auto"
+    assert options["shards"] == 1 and options["bitmap_pack4"] is False
+    evidence = result.report["execution_selection"]
+    assert evidence["selected"] == selected and evidence["speed_status"] == "UNVERIFIED"
+    assert evidence["production_adaptation_confirmed"] is False
+
+
 @pytest.mark.parametrize("degree,backend", [(12, "segmented24"), (13, "permutation_bitmap")])
 def test_balanced_excludes_hash_when_certified_live_rows_cannot_fit(monkeypatch, degree, backend):
     generators = [list(range(i)) + [i + 1, i] + list(range(i + 2, degree))

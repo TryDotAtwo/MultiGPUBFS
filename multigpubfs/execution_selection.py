@@ -26,6 +26,8 @@ from .memory_admission import (
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
+    DENSE_DIRECT_JOINT_ARM,
+    DENSE_DIRECT_JOINT_CONTROL,
     DENSE_GENERATION_ARM,
     DENSE_GENERATION_ARMS,
     DENSE_INTERVAL_COLOR_ARM,
@@ -100,7 +102,8 @@ _MATCHED_CONTROLS = (
     ("ranked_dense_grouped", "ranked_dense"),
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS) | {
-    DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
+    DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_JOINT_ARM,
+    *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
     *DENSE_LAYOUT_CONTROLS, *DENSE_COORDINATE_PULL_CONTROLS,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
@@ -110,6 +113,8 @@ _SEGMENTED_EXCHANGE_ARMS = {
     **dict.fromkeys((*WIDE_SENDER_FILTER_CONTROLS, *WIDE_SENDER_FILTER_CONTROLS.values()), "compact"),
     DENSE_DIRECT_OWNER_ARM: "compact",
     DENSE_DIRECT_OWNER_CONTROL: "compact",
+    DENSE_DIRECT_JOINT_ARM: "compact",
+    DENSE_DIRECT_JOINT_CONTROL: "compact",
 }
 _REDUCED_GENERATOR_ARMS = frozenset({
     *HASH_REDUCED_GENERATOR_ARMS,
@@ -187,12 +192,16 @@ def _dense_pull_control(candidate, candidates):
 
 
 def _dense_generation_control(candidate, candidates):
+    if candidate == DENSE_DIRECT_JOINT_CONTROL:
+        return DENSE_DIRECT_OWNER_CONTROL
     if candidate == DENSE_INTERVAL_GENERATION_ARM:
         return DENSE_MIXED_INTERVAL_ARM
     return "ranked_dense_product" if "ranked_dense_product" in candidates else "ranked_dense"
 
 
 def _dense_generation_comparison_key(candidate):
+    if candidate == DENSE_DIRECT_JOINT_CONTROL:
+        return "dense_direct_joint_delegation_comparison"
     return ("dense_mixed_interval_generation_comparison" if candidate == DENSE_INTERVAL_GENERATION_ARM
             else "dense_generation_comparison")
 
@@ -211,12 +220,15 @@ def _dense_color_control_capacity_refused(control, excluded):
 
 
 def _matched_controls(candidates):
+    # Resolve the joint dependency first: its delegation control itself needs
+    # the scalar control in the same finalist workload.
+    joint = ((DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL),) if DENSE_DIRECT_JOINT_ARM in candidates else ()
     generation = tuple((arm, _dense_generation_control(arm, candidates)) for arm in candidates
                        if arm in DENSE_GENERATION_ARMS)
     control = compact_carousel_control(candidates)
     carousel = ((COMPACT_CAROUSEL_ARM, control),) if COMPACT_CAROUSEL_ARM in candidates and control else ()
     # The interval delegation control can itself require its cyclic control.
-    return (*generation, *carousel, *_MATCHED_CONTROLS)
+    return (*joint, *generation, *carousel, *_MATCHED_CONTROLS)
 
 
 def automatic_selection_seconds(max_seconds):
@@ -734,6 +746,8 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         evidence["hash_generation_comparison"] = comparison
         if isinstance(comparison, str):
             comparable.remove(delegation)
+    joint_control = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_JOINT_CONTROL), None)
+    joint_scalar = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_CONTROL), None)
     for dense_delegation in tuple(row for row in comparable if row["candidate"] in DENSE_GENERATION_ARMS):
         candidate = dense_delegation["candidate"]
         control_name = _dense_generation_control(candidate, evidence["candidates"])
@@ -753,6 +767,44 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         evidence[_dense_generation_comparison_key(candidate)] = comparison
         if isinstance(comparison, str):
             comparable.remove(dense_delegation)
+    joint = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_JOINT_ARM), None)
+    if joint is not None:
+        end = joint["last_depth"] + int(joint["scope"] == "FULL_BFS")
+        first, last = evidence.get("heavy_window_checkpoints", (0, end))
+        depths = joint.get("dense_owner_migration_depths", ())
+        whole = "commit_seconds" if timing == "heavy_commit_seconds" else timing
+        if not any(first <= depth < last for depth in depths):
+            comparison = "JOINT_MIGRATION_NOT_EXERCISED"
+        elif any(not _matched_rank_geometry(joint, control)
+                 or joint.get("admitted_batches") is None
+                 or joint["admitted_batches"] != control.get("admitted_batches")
+                 for control in (joint_control, joint_scalar)):
+            comparison = "MATCHED_JOINT_CONTROL_UNAVAILABLE"
+        elif (joint.get("dense_joint_shape") != joint_control.get("dense_joint_shape")
+              or joint.get("dense_joint_policy") is None
+              or joint.get("generation_parent_overlap") != joint_control.get("generation_parent_overlap")):
+            comparison = "JOINT_PIPELINE_GEOMETRY_UNVERIFIED"
+        elif any(_seconds(row.get(whole)) is None for row in (joint, joint_control, joint_scalar)):
+            comparison = "JOINT_WHOLE_WORK_TIMING_UNAVAILABLE"
+        elif any(joint[timing] >= control[timing] or joint[whole] >= control[whole]
+                 for control in (joint_control, joint_scalar)):
+            comparison = "MATCHED_JOINT_CONTROL_FASTER_OR_EQUAL"
+        else:
+            comparison = dict(
+                control=DENSE_DIRECT_JOINT_CONTROL, scalar_control=DENSE_DIRECT_OWNER_CONTROL,
+                expansion_checkpoints=[first, last], depths=list(depths),
+                pairs=joint["dense_direct_owner_pairs"], policy=joint["dense_joint_policy"],
+                measured_transfers=_generation_window(joint["generation_transfers"], first, last),
+                parent_overlap=joint["generation_parent_overlap"], timing_basis=timing,
+                adaptive_seconds=joint[timing], control_seconds=joint_control[timing],
+                whole_work_comparison=dict(timing_basis=whole, adaptive_seconds=joint[whole],
+                                           control_seconds=joint_control[whole], scalar_seconds=joint_scalar[whole]),
+            )
+            if comparison["measured_transfers"] is None:
+                comparison = "JOINT_DELEGATION_SCOPE_UNVERIFIED"
+        evidence["dense_direct_joint_comparison"] = comparison
+        if isinstance(comparison, str):
+            comparable.remove(joint)
     direct_owner = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_ARM), None)
     if direct_owner is not None:
         control = next((row for row in comparable if row["candidate"] == DENSE_DIRECT_OWNER_CONTROL), None)
@@ -1121,6 +1173,7 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_owner_migration_depths", "dense_owner_migration_pairs", "cold_history_by_rank",
                   "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
+                  "dense_joint_shape", "dense_joint_policy",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
                   "boundary_filter_shape", "generator_counts", "cyclic_phase_rank"):
@@ -1436,7 +1489,7 @@ def _observed_cyclic_adjacent_rank(report, domain, prefilter_policy):
     return True
 
 
-def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False):
+def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_interval=False, allow_owner=False):
     """Identify the installed direct Push codec, owner map and packet geometry."""
     if type(domain) is not int or domain <= 0 or _segmented_exchange(report) != "compact":
         return None
@@ -1469,8 +1522,8 @@ def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_int
                 or packet.get("wire_state_bytes_per_row") != 0
                 or any(key not in packet for key in fields)
                 or not allow_pull and (rank.get("dense_pull_action") is not None or rank.get("dense_pull_layers", 0) != 0)
-                or rank.get("dense_owner_adaptation_enabled") is True
-                or rank.get("dense_owner_migration_depths") or rank.get("dense_owner_migrated_at") is not None
+                or not allow_owner and (rank.get("dense_owner_adaptation_enabled") is True
+                    or rank.get("dense_owner_migration_depths") or rank.get("dense_owner_migrated_at") is not None)
                 or not isinstance(index, dict) or index.get("prefix_layout") not in ("flat", "grouped")):
             return None
         shape.append({"domain": domain, "layout": layout, "owner": owner, "rows": rows,
@@ -1487,6 +1540,42 @@ def _dense_generation_shape(report, domain, *, allow_pull=False, allow_mixed_int
         for rank, count in zip(shape, generators):
             rank["product_route_generators"] = count
     return shape
+
+
+def _dense_joint_evidence(report, domain, *, active):
+    """Consume actual native joint decisions, never configured flags alone."""
+    if type(domain) is not int or domain <= 0:
+        return None
+    codec = _dense_direct_owner_codec(report, domain, active=active)
+    shape = _dense_generation_shape(report, domain, allow_owner=active)
+    geometry = _rank_geometry(report)
+    ranks = report.get("segment_memory_by_rank", ())
+    if (not 2 <= len(ranks) <= min(128, domain) or codec is None or shape is None
+            or shape[0]["action"] != "mixed-radix"
+            or geometry is None or len(geometry) != len(ranks)
+            or any(plan["shards"] != 1 or plan["world"] != len(ranks) for plan in geometry)
+            or any(rank.get("bitmap_owner_layout", "cyclic") != "cyclic"
+                   or rank.get("dense_owner_migration_forced_preparations") for rank in ranks)):
+        return None
+    # Logical owner IDs may legitimately move between physical ranks. Both
+    # decoders verify that map; compare the storage/packet shape per owner.
+    shape = sorted(shape, key=lambda row: row["owner"])
+    if not active:
+        return shape, None
+    fields = ("dense_joint_adaptation_model", "dense_joint_adaptation_status",
+              "dense_joint_adaptation_depth", "dense_joint_delegation_max_model_saving_ns")
+    policy = {field: ranks[0].get(field) for field in fields}
+    depth, saving = policy[fields[2]], policy[fields[3]]
+    if (policy[fields[0]] != "one-layer-whole-owner-heuristic-v1"
+            or policy[fields[1]] not in {"FIXED_VISITED_RETAINED", "OWNER_MIGRATION_SELECTED",
+                                        "OWNER_MIGRATION_MEMORY_REFUSED"}
+            or type(depth) is not int or not 0 < depth < len(report["layer_sizes"])
+            or type(saving) is not int or saving < 0
+            or any(rank.get("dense_owner_adaptation_cost_model") != "exposed-source-tail-v1"
+                   or rank.get("dense_owner_adaptation_dormant_reason") is not None
+                   or any(rank.get(field) != value for field, value in policy.items()) for rank in ranks)):
+        return None
+    return shape, policy
 
 
 def _dense_pull_push_shape(report, domain, *, action, allow_pull=False, allow_mixed_interval=False,
@@ -2318,7 +2407,7 @@ def confirms_execution(selection, report):
         selection["production_cyclic_phase_rank_confirmed"] = False
     if selected in _RANK_PREFILTER_CONTROLS:
         selection["production_adaptation_confirmed"] = False
-    if selected in DENSE_GENERATION_ARMS or selected == _HASH_GENERATION_ARM:
+    if selected in DENSE_GENERATION_ARMS or selected in (_HASH_GENERATION_ARM, DENSE_DIRECT_JOINT_ARM):
         selection["production_adaptation_confirmed"] = False
         selection.pop("production_dense_generation_parents", None)
         selection.pop("production_hash_generation_parents", None)
@@ -2489,8 +2578,10 @@ def confirms_execution(selection, report):
             return False
     elif domain is not None:
         selected = selection["selected"]
-        if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
-            signature = _dense_direct_owner_codec(report, domain, active=selected == DENSE_DIRECT_OWNER_ARM)
+        if selected in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL,
+                        DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL):
+            signature = _dense_direct_owner_codec(report, domain, active=selected in (
+                DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_JOINT_ARM))
             confirmed = signature is not None and signature == selection.get("selected_dense_direct_owner_codec")
         elif selected in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
             shape = _mixed_interval_shape(report, domain, selected)
@@ -2562,6 +2653,44 @@ def confirms_execution(selection, report):
         depth = ranks[0].get("dense_first_pull_depth") if counts is not None else None
         selection["production_pull_committed"] = depth is not None and 0 <= depth < len(actual) - 1
         return len(actual) >= len(expected)
+    if selected == DENSE_DIRECT_JOINT_ARM:
+        comparison = selection.get("dense_direct_joint_comparison")
+        observed = _dense_joint_evidence(report, domain, active=True)
+        ranks = report.get("segment_memory_by_rank", ())
+        depths = _dense_owner_migration_depths(ranks, len(actual) - 1) if observed is not None else None
+        pairs = _dense_owner_swap_pairs(ranks, depths) if depths is not None else None
+        transfers = _generation_window(_generation_transfers(report, actual, complete, dense=True), first, last)
+        matched = (isinstance(comparison, dict) and comparison.get("control") == DENSE_DIRECT_JOINT_CONTROL
+                   and comparison.get("scalar_control") == DENSE_DIRECT_OWNER_CONTROL
+                   and observed is not None and observed[0] == selection.get("selected_dense_joint_shape")
+                   and _generation_parent_overlap(report) is comparison.get("parent_overlap")
+                   and depths is not None and pairs is not None and transfers is not None)
+        if matched:
+            checkpoints = comparison.get("expansion_checkpoints")
+            measured_depths, measured_pairs = comparison.get("depths"), comparison.get("pairs")
+            measured = comparison.get("measured_transfers")
+            matched = (isinstance(checkpoints, list) and len(checkpoints) == 2
+                       and all(type(value) is int for value in checkpoints)
+                       and isinstance(measured_depths, list) and isinstance(measured_pairs, list)
+                       and len(measured_depths) == len(measured_pairs) and isinstance(measured, list))
+            if matched:
+                start, end = checkpoints
+                actual_rows = {tuple(row[:3]): row[3] for row in transfers}
+                matched = (first <= start < end <= last
+                           and all(isinstance(row, list) and len(row) == 4
+                                   and all(type(value) is int for value in row)
+                                   and actual_rows.get(tuple(row[:3]), 0) >= row[3] for row in measured)
+                           and any(type(d) is int and start <= d < end for d in measured_depths)
+                           and all(type(d) is int for d in measured_depths)
+                           and [(d, p) for d, p in zip(depths, pairs) if d < end]
+                           == [(d, p) for d, p in zip(measured_depths, measured_pairs) if d < end])
+        selection["production_adaptation_confirmed"] = matched
+        if not matched:
+            selection["production_performance_status"] = "UNVERIFIED_JOINT_POLICY"
+            return False
+        selection["production_dense_joint_policy"] = observed[1]
+        selection["production_dense_owner_migration_depths"] = depths
+        selection["production_dense_generation_parents"] = sum(row[3] for row in transfers)
     if selected in DENSE_GENERATION_ARMS:
         comparison = selection.get(_dense_generation_comparison_key(selected))
         shape = selection.get("selected_dense_generation_shape")
@@ -2740,6 +2869,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             selected = result["selected"] = _HASH_GENERATION_CONTROL if _HASH_GENERATION_CONTROL in candidates else base
         if selected == DENSE_DIRECT_OWNER_ARM and not isinstance(result.get("dense_direct_owner_comparison"), dict):
             selected = result["selected"] = DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates else base
+        if selected == DENSE_DIRECT_JOINT_ARM and not isinstance(result.get("dense_direct_joint_comparison"), dict):
+            # A dormant migration cannot promote the combined policy. Reuse
+            # delegation only when its own matched comparison is already valid.
+            delegated = result.get(_dense_generation_comparison_key(DENSE_DIRECT_JOINT_CONTROL))
+            selected = result["selected"] = (DENSE_DIRECT_JOINT_CONTROL if isinstance(delegated, dict)
+                                             else DENSE_DIRECT_OWNER_CONTROL if DENSE_DIRECT_OWNER_CONTROL in candidates
+                                             else base)
         if selected == DENSE_OWNER_ARM and not isinstance(result.get("dense_owner_adaptation_comparison"), dict):
             selected = result["selected"] = fallback if fallback not in _ADAPTATION_REQUIRES_CONTROL else base
         if selected in WIDE_SENDER_FILTER_CONTROLS:
@@ -2807,7 +2943,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                           "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                           DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, DENSE_WEIGHTED_INTERVAL_ARM,
                           DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
-                          DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)
+                          DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL,
+                          DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL)
         if candidate in candidates and candidate in dense_domains
     }
     if product_domains:
@@ -3011,12 +3148,23 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["product_route_generators_by_rank"] = generators
-            if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
-                codec = _dense_direct_owner_codec(report, product_domain, active=candidate == DENSE_DIRECT_OWNER_ARM)
+            if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL,
+                             DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL):
+                codec = _dense_direct_owner_codec(report, product_domain, active=candidate in (
+                    DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_JOINT_ARM))
                 if codec is None:
                     attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["dense_direct_owner_codec"] = codec
+            if candidate in (DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL):
+                joint = _dense_joint_evidence(report, product_domain, active=candidate == DENSE_DIRECT_JOINT_ARM)
+                transfers = _generation_transfers(report, sizes, complete, dense=True)
+                overlap = _generation_parent_overlap(report)
+                if joint is None or transfers is None or overlap is None:
+                    attempt["comparison_excluded"] = "DENSE_JOINT_PLAN_NOT_VERIFIED"
+                    continue
+                attempt.update(dense_joint_shape=joint[0], dense_joint_policy=joint[1],
+                               generation_transfers=transfers, generation_parent_overlap=overlap)
             if candidate in (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL):
                 shape = _mixed_interval_shape(report, product_domain, candidate)
                 if shape is None:
@@ -3179,9 +3327,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         attempt["comparison_excluded"] = "DENSE_OWNER_SCHEDULE_NOT_VERIFIED"
                         continue
                     attempt["dense_owner_migration_pairs"] = pairs
-                if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL):
+                if candidate in (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL,
+                                 DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL):
                     pairs = _dense_owner_swap_pairs(rank_memory, depths)
-                    if pairs is None or (candidate == DENSE_DIRECT_OWNER_CONTROL and pairs):
+                    if pairs is None or (candidate in (DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_JOINT_CONTROL) and pairs):
                         attempt["comparison_excluded"] = "DIRECT_RANK_PLAN_NOT_VERIFIED"
                         continue
                     attempt["dense_direct_owner_pairs"] = pairs
@@ -3334,7 +3483,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
         if adaptive in candidates and _dense_generation_control(adaptive, candidates) not in candidates:
             candidates.remove(adaptive)
     for adaptive, control in ((DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
-                              (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL)):
+                              (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
+                              (DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL)):
         if adaptive in candidates and control not in candidates:
             candidates.remove(adaptive)
     for adaptive, control in WIDE_SENDER_FILTER_CONTROLS.items():
@@ -3367,6 +3517,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
                   "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
                   DENSE_OWNER_ARM, DENSE_OWNER_CONTROL,
                   DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM,
+                  DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM,
                   "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
                   f"{HASH_DEDUP_ALTERNATE}_compact",
                   LOOP_FREE_HASH_ARM, "hash_generator_reduced",
@@ -3387,6 +3538,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             "hash_generation_adaptive", *WIDE_SENDER_FILTER_CONTROLS.values(), *WIDE_SENDER_FILTER_CONTROLS,
             DENSE_GENERATION_ARM,
             DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
+            DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL,
         )
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
@@ -3918,6 +4070,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             "REDUCED_GENERATOR_PLAN_NOT_VERIFIED", "COLD_HISTORY_PLAN_NOT_VERIFIED", "DENSE_COLOR_PLAN_NOT_VERIFIED",
             "LOOP_FREE_ROUTE_NOT_VERIFIED", "DENSE_GENERATION_PLAN_NOT_VERIFIED",
             "MIXED_INTERVAL_PLAN_NOT_VERIFIED", "COMPACT_CAROUSEL_NOT_VERIFIED", "DENSE_OWNER_SCHEDULE_NOT_VERIFIED",
+            "DENSE_JOINT_PLAN_NOT_VERIFIED",
         }
     }
     rejected_in_final.update(arm for arm in DENSE_GENERATION_ARMS
@@ -3928,6 +4081,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                              if isinstance(final.get(_dense_color_comparison_key(arm)), str))
     if isinstance(final.get("dense_direct_owner_comparison"), str):
         rejected_in_final.add(DENSE_DIRECT_OWNER_ARM)
+    if isinstance(final.get("dense_direct_joint_comparison"), str):
+        rejected_in_final.add(DENSE_DIRECT_JOINT_ARM)
     if winner == DENSE_OWNER_ARM:
         migration_depths = screening.get("selected_dense_owner_migration_depths") or ()
         if migration_depths and any(
@@ -4011,6 +4166,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                       "rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
                       "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
                       "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
+                      "dense_joint_shape", "dense_joint_policy",
                       "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy",
                       "xor_push_shape", "xor_pull_exchange", "dense_first_pull_depth", "dense_pull_layers_by_rank")
             if len(final_times) > 1 and all(

@@ -3939,6 +3939,150 @@ def test_direct_owner_adaptation_requires_matching_decoder_and_exercised_swap():
     assert no_migration["dense_direct_owner_comparison"] == "MIGRATION_NOT_EXERCISED"
 
 
+def _joint_dense_report(candidate, depth=16, proof="active"):
+    from multigpubfs.memory_admission import DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL
+
+    active = candidate == DENSE_DIRECT_JOINT_ARM
+    delegated = candidate in (DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL)
+    migrated = active and proof != "dormant"
+    domain, world = 3**11, 2
+    durations = [1 / 16] * (depth - 1) + [0.25 if active else 0.5 if delegated else 1.0]
+    if active and proof == "whole-loss":
+        durations[0] += 3
+    report = _prefix_report(depth, sum(durations))
+    report["layer_committed_seconds"] = list(accumulate(durations, initial=0))
+    plans = [dict(world=world, shards=1, batch=512, queue_capacity=16384,
+                  capacity=8192, state_bytes=1) for _ in range(world)]
+    owners = [1, 0] if migrated else [0, 1]
+    ranks = []
+    for physical, owner in enumerate(owners):
+        packet = dict(protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                      wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                      destination_rank_logical_owner=owner, tx_exchange_slots=3, rx_exchange_slots=3,
+                      producer_slots=2, producer_rows=512, tx_pack_stream_separate=True,
+                      rx_unpack_stream_separate=True, adjacent_rank_action=False,
+                      product_rank_action=True, mixed_rank_action=True, rank_prefilter_policy="off",
+                      rank_prefilter_enabled=False, rank_route_candidates=1000)
+        rank = dict(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                    bitmap_domain=domain, bitmap_owner_page=0, bitmap_owner_layout="cyclic",
+                    bitmap_logical_owner=owner, bitmap_owner_rows=(domain + world - 1 - owner) // world,
+                    admitted_batch=512, product_route_generators=2,
+                    frontier_tile_index={"prefix_layout": "flat"}, packet_transport=packet,
+                    dense_owner_adaptation_enabled=active)
+        if delegated:
+            sent, received = (8, 0) if physical == 0 else (0, 8)
+            rank.update(generation_parent_format="dense-local-rank-u64", generation_parent_row_bytes=8,
+                        generation_staging_rows=16, generation_staging_bytes=136,
+                        generation_transfer_depth_limit=65, generation_delegated_parents_sent=sent,
+                        generation_delegated_parents_received=received,
+                        generation_parent_payload_bytes_sent=sent * 8,
+                        generation_parent_payload_bytes_received=received * 8,
+                        generation_first_delegated_depth=depth - 1 if received else None,
+                        generation_committed_transfers=[[depth - 1, dict(source=0, helper=1, rows=8)]])
+        if active:
+            rank.update(dense_owner_adaptation_cost_model="exposed-source-tail-v1",
+                        dense_joint_adaptation_model="one-layer-whole-owner-heuristic-v1",
+                        dense_joint_adaptation_status="OWNER_MIGRATION_SELECTED" if migrated else "FIXED_VISITED_RETAINED",
+                        dense_joint_adaptation_depth=depth - 1, dense_joint_delegation_max_model_saving_ns=100)
+            if migrated:
+                rank.update(dense_owner_migrated_at=depth - 1, dense_owner_migration_depths=[depth - 1],
+                            dense_owner_migration_pairs=[[0, 1]], dense_owner_map=[1, 0])
+        ranks.append(rank)
+    if active:
+        if proof == "foreign-geometry":
+            plans[-1]["shards"] = 2
+        elif proof == "wrong-decoder":
+            ranks[-1]["packet_transport"]["destination_rank_logical_owner"] = 1 - owners[-1]
+        elif proof == "missing-peer":
+            ranks[-1]["generation_committed_transfers"] = []
+        elif proof == "missing-model":
+            ranks[-1].pop("dense_joint_adaptation_model")
+        elif proof in ("incomplete", "forced"):
+            ranks[-1]["dense_joint_adaptation_status"] = (
+                "INCOMPLETE_OBSERVATIONS" if proof == "incomplete" else "FORCED_OWNER_MIGRATION")
+        elif proof == "producer-policy":
+            ranks[-1]["dense_owner_adaptation_cost_model"] = "producer-eight-layer-v1"
+    return dict(report, world=world, rank_plans=plans, segment_memory_by_rank=ranks)
+
+
+@pytest.mark.parametrize("blocked", [None, "archive", "capability", "capacity", "pull", "map", "xor",
+                                     "owner-override", "generation-override", "producer-override"])
+def test_joint_catalog_keeps_supported_direct_controls_and_explicit_settings(blocked):
+    from dataclasses import replace
+    from multigpubfs.memory_admission import (
+        DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_ARM,
+        DENSE_DIRECT_OWNER_CONTROL, TraversalMemory, ranked_dense_arms,
+    )
+
+    graph = (GraphDefinition.permutation([[1, 0]], [0, 1]) if blocked == "xor" else
+             GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2]))
+    domain = 2 if blocked == "xor" else 6
+    capabilities = dict.fromkeys(("bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+                                 "bitmap_dense_owner_adaptation_v1", "bitmap_dense_direct_owner_adaptation_v1",
+                                 "bitmap_dense_generation_transfer_v1", "segmented_packet_transport_v1"), True)
+    memory = TraversalMemory("permutation_bitmap", "atomic", "DENSE", {
+        "bitmap_frontier": "dense", "bitmap_pack4": False, "bitmap_owner_layout": "cyclic",
+        "transport": "compact",
+    })
+    env = {}
+    if blocked == "capability":
+        capabilities["bitmap_dense_generation_transfer_v1"] = False
+    elif blocked == "capacity":
+        memory = replace(memory, launch_options=dict(memory.launch_options, capacity=8192))
+    elif blocked == "map":
+        memory = replace(memory, launch_options=dict(memory.launch_options, _owner_layout_plan={"layout": "cyclic"}))
+    elif blocked == "pull":
+        env["MGBFS_DENSE_XOR_PULL"] = "auto"
+    elif blocked in ("owner-override", "generation-override", "producer-override"):
+        key, value = {"owner-override": ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", "0"),
+                      "generation-override": ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "0"),
+                      "producer-override": ("MGBFS_SEGMENT_DENSE_OWNER_POLICY", "producer")}[blocked]
+        env[key] = value
+    arms = ranked_dense_arms(graph, memory, domain, capabilities, env, compact_allowed=True,
+                             save_all_states=blocked == "archive", world=2)
+    if blocked is not None:
+        assert DENSE_DIRECT_JOINT_ARM not in arms and DENSE_DIRECT_JOINT_CONTROL not in arms
+        return
+    assert {DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL} <= set(arms)
+    control, adaptive = (arms[key] for key in (DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM))
+    options, settings = control.memory.compile_launch({})
+    assert options == adaptive.memory.launch_options == dict(memory.launch_options, shards=1)
+    assert control.domain == adaptive.domain == domain
+    assert settings == {"MGBFS_DENSE_PRODUCT_RANK": "1", "MGBFS_DENSE_XOR_PULL": "0",
+                        "MGBFS_SEGMENT_DENSE_OWNER_ADAPT": "0", "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS": "auto"}
+    assert adaptive.memory.compile_launch({}) == (
+        options, dict(settings, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1"))
+
+
+@pytest.mark.parametrize("proof", ["active", "dormant", "foreign-geometry", "wrong-decoder", "missing-peer",
+                                   "missing-model", "incomplete", "forced", "producer-policy", "whole-loss"])
+def test_joint_public_selection_requires_actual_joint_work_and_matched_delegation(proof):
+    from copy import deepcopy
+    from multigpubfs.memory_admission import (
+        DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_CONTROL,
+    )
+
+    candidates = (DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM)
+    chosen, evidence = choose_execution(
+        _binary_graph(), candidates, "balanced", monotonic() + 3,
+        lambda candidate, _target, depth, _deadline: _joint_dense_report(candidate, depth, proof),
+        dense_domains=dict.fromkeys(candidates, 3**11), pilot_depth=16,
+    )
+    assert chosen == (DENSE_DIRECT_JOINT_ARM if proof == "active" else DENSE_DIRECT_JOINT_CONTROL)
+    assert isinstance(evidence["dense_direct_joint_delegation_comparison"], dict)
+    if proof != "active":
+        assert not isinstance(evidence.get("dense_direct_joint_comparison"), dict)
+        return
+    assert evidence["dense_direct_joint_comparison"]["pairs"] == [[0, 1]]
+    assert evidence["dense_direct_joint_comparison"]["policy"]["dense_joint_adaptation_depth"] == 15
+    assert confirms_execution(evidence, _joint_dense_report(chosen))
+    assert evidence["production_adaptation_confirmed"] is True
+    for mismatch in ("dormant", "foreign-geometry", "wrong-decoder", "missing-peer", "incomplete"):
+        changed = deepcopy(evidence)
+        assert not confirms_execution(changed, _joint_dense_report(chosen, proof=mismatch))
+        assert changed["production_adaptation_confirmed"] is False
+
+
 @pytest.mark.parametrize("control_layout,sequential,expected", [
     ("flat", 4, "ranked_dense_grouped"),
     ("flat", 0, "ranked_dense"),

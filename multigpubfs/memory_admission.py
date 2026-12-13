@@ -1795,6 +1795,8 @@ DENSE_OWNER_ARM = "ranked_dense_adaptive"
 DENSE_OWNER_CONTROL = "ranked_dense_adaptive_control"
 DENSE_DIRECT_OWNER_ARM = "ranked_dense_direct_owner_adaptive"
 DENSE_DIRECT_OWNER_CONTROL = "ranked_dense_direct_owner_control"
+DENSE_DIRECT_JOINT_ARM = "ranked_dense_direct_joint_adaptive"
+DENSE_DIRECT_JOINT_CONTROL = "ranked_dense_direct_joint_control"
 DENSE_COLOR_ARM = "ranked_dense_colors"
 DENSE_COLOR_CONTROL = "ranked_dense_colors_control"
 DENSE_INTERVAL_COLOR_ARM = "ranked_dense_product_interval_colors"
@@ -1814,7 +1816,7 @@ DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
 DENSE_WEIGHTED_INTERVAL_ARM = "ranked_dense_weighted_interval"
 DENSE_WEIGHTED_ROTATION_ARM = "ranked_dense_weighted_rotation"
 DENSE_INTERVAL_GENERATION_ARM = "ranked_dense_product_interval_generation"
-DENSE_GENERATION_ARMS = frozenset((DENSE_GENERATION_ARM, DENSE_INTERVAL_GENERATION_ARM))
+DENSE_GENERATION_ARMS = frozenset((DENSE_GENERATION_ARM, DENSE_INTERVAL_GENERATION_ARM, DENSE_DIRECT_JOINT_CONTROL))
 
 
 def _local_rank_options_compatible(capabilities, env, save_all_states):
@@ -2268,6 +2270,26 @@ def _dense_direct_owner_arms(product, capabilities, env, world):
     }
 
 
+def _dense_joint_arms(graph, owners, capabilities):
+    """Compare joint cutover against delegation with the same direct Push geometry.
+
+    Native owner cutover excludes its XOR codec. Keep that independent recipe
+    available, but never advertise a dormant XOR owner-migration combination.
+    The pilot must still prove live pipeline observations and a useful cutover.
+    """
+    if (DENSE_DIRECT_OWNER_ARM not in owners
+            or capabilities.get("bitmap_dense_generation_transfer_v1") is not True
+            or graph.action["kind"] != "permutation" or graph.xor_orbit() is not None):
+        return {}
+    return {
+        name: replace(owners[owner], memory=replace(
+            owners[owner].memory, workers=replace(owners[owner].memory.workers, generation_transfer="auto"),
+        ))
+        for name, owner in ((DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_CONTROL),
+                            (DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_OWNER_ARM))
+    }
+
+
 def _dense_rank_prefilter_arms(graph, product, capabilities, env, world, *, materialized=None):
     if (world <= 1 or capabilities.get("bitmap_dense_rank_prefilter_auto_v1") is not True
             or "MGBFS_SEGMENT_DENSE_RANK_PREFILTER" in env
@@ -2367,6 +2389,7 @@ def ranked_dense_arms(graph, candidate, domain, capabilities, env, *, compact_al
         arms.update(_dense_color_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_generation_arms(graph, materialized, domain, product, capabilities, env, world))
         arms.update(_dense_direct_owner_arms(product, capabilities, env, world))
+        arms.update(_dense_joint_arms(graph, arms, capabilities))
     if compact_allowed:
         arms.update(_dense_rank_prefilter_arms(
             graph, product, capabilities, env, world, materialized=RankedDenseArm(materialized, domain),
