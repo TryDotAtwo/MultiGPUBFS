@@ -3071,15 +3071,65 @@ def test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit(monkeyp
         # Only the two-bit program fits; the refused three-plane control does
         # not suppress the executable alternative before live admission.
         budget = 360 if world == 1 else 224
-        tight = catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}, free=budget)
+        tight = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"}, free=budget)
         assert set(tight) == {f"{codec.candidate}_binary_colors"}
         assert next(iter(tight.values())).recipe.operator_certificate["program_bytes"] == 80
         refused = diagnostics["plans_excluded"][f"{codec.candidate}_binary"]
         assert refused["minimum_storage_bytes_by_rank"] == [464 if world == 1 else 272] * world
         assert diagnostics["native_admission_required"] is True
-        assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}, free=budget - 1) == {}
+        assert catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"}, free=budget - 1) == {}
+        assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}) == {}
+        assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION"
     with_pull = dict(features, bitmap_dense_xor_pull_v1=True)
     plans = catalog(capabilities=with_pull)
     assert f"{codec.candidate}_binary_pull" in plans
     assert f"{codec.candidate}_binary_pull" not in catalog(
         env={"MGBFS_DENSE_XOR_PULL": "0"}, capabilities=with_pull)
+
+
+def test_affine_grouped_pull_catalog_charges_exact_program_and_rejects_scalar_fallback():
+    from multigpubfs import memory_admission as policy
+
+    moves = []
+    for axis in range(12):
+        matrix = [int(i == j) for i in range(13) for j in range(13)]
+        matrix[13 * axis + 12] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(13, 1, moves, [0] * 12 + [1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        "bitmap_dense_xor_pull_v1", "bitmap_dense_xor_grouped_pull_v1",
+    ), True)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    key, scalar = f"{codec.candidate}_binary_pull_grouped", f"{codec.candidate}_binary_pull"
+    diagnostics = {}
+
+    def catalog(*, world=2, free=1 << 20, capabilities=features):
+        diagnostics.clear()
+        arm = policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=True, diagnostics=diagnostics,
+        )
+        return {} if arm is None else {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+
+    plans = catalog()
+    plan = plans[key]
+    assert plan.recipe.pull_grouping == (2, 12, 264)
+    assert plan.recipe.execution_control == scalar
+    assert policy.affine_binary_pull_groups(plan.recipe.certificate, 2) == (2, 12, 264)
+    _, env = plan.memory.compile_launch({})
+    assert env["MGBFS_DENSE_XOR_PULL"] == "auto" and env["MGBFS_DENSE_XOR_PULL_GROUPED"] == "1"
+    assert plans[scalar].memory.compile_launch({})[1]["MGBFS_DENSE_XOR_PULL_GROUPED"] == "0"
+    assert plans[key].recipe.evidence()["xor_pull_grouped"] is True
+    assert key not in catalog(free=1127)  # 768B planes + 96B masks + 264B append.
+    assert diagnostics["plans_excluded"][key]["minimum_storage_bytes_by_rank"] == [1128, 1128]
+    assert key in catalog(free=1128)
+    assert key not in catalog(world=4)  # 1024 rows per owner would execute scalar CUDA.
+    assert key not in catalog(capabilities=dict(features, bitmap_dense_xor_grouped_pull_v1=False))
+    assert policy.affine_binary_pull_groups(plan.recipe.certificate, 3) is None
+    separate = dict(plan.recipe.certificate, move_linear=plan.recipe.certificate["move_linear"][:2],
+                    move_deltas=[[0] * 12, [0] * 11 + [1]])
+    # Distinct 2048-row source tiles have no shared source group.
+    assert policy.affine_binary_pull_groups(separate, 1) is None

@@ -4187,3 +4187,63 @@ def test_compiled_coordinate_binary_pull_requires_executed_policy_and_its_push_c
         assert confirms_execution(evidence, production)
         production["segment_memory_by_rank"][-1]["bitmap_affine_binary_generation"] = dict(program, mode="tagged-affine-v1")
         assert not confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("fault", [None, "inactive", "wrong-program", "no-scalar-control", "contradictory-native"])
+def test_compiled_grouped_binary_pull_needs_actual_grouped_kernel_and_scalar_control(fault):
+    from dataclasses import replace
+    from multigpubfs import memory_admission as policy
+
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    push = f"{codec.candidate}_binary"
+    scalar, grouped = f"{push}_pull", f"{push}_pull_grouped"
+    domain, width = 1 << 22, 22
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    certificate = dict(prime=2, basis=matrix, move_linear=[matrix] * 3,
+                       move_deltas=[[int(j == i) for j in range(width)] for i in range(3)], domain=domain)
+    program = policy.affine_binary_program(certificate)
+    grouping = policy.affine_binary_pull_groups(certificate, 2)
+    assert grouping == (2, 3, 120)
+    recipes = {key: replace(template, certificate=certificate, operator_certificate=program,
+                            pull_grouping=grouping if key == grouped else None,
+                            logical_owners=(0, 1)).evidence()
+               for key, template in policy.coordinate_dense_recipes(codec).items() if key in (push, scalar, grouped)}
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=8)
+
+    def launch(candidate, _target, depth, _deadline):
+        seconds = {"current": 2.5, push: 1.2, scalar: 1.0, grouped: 0.5}[candidate]
+        native = 2.0 if candidate == grouped and fault == "contradictory-native" else seconds
+        report = _prefix_report(depth, native)
+        report["layer_committed_seconds"] = [i * seconds / depth for i in range(depth + 1)]
+        if candidate == "current":
+            return report
+        ranks = _mixed_pull_ranks(domain, moves=3)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                        bitmap_affine_binary_generation=program, bitmap_storage_bits_per_state=3,
+                        bitmap_storage_bytes=24 * ((domain // 2 + 63) // 64))
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if candidate != push:
+                rank.update(dense_first_pull_depth=1, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                            dense_pull_action="xor", dense_pull_peer_planes_per_rank=1,
+                            dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+            if candidate == grouped:
+                rank.update(dense_xor_pull_grouped_active=fault != "inactive",
+                            dense_xor_pull_grouping=list(grouping if fault != "wrong-program" else (2, 3, 128)))
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    candidates = ("current", push, grouped) if fault == "no-scalar-control" else ("current", push, scalar, grouped)
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "balanced", monotonic() + 3, launch,
+        dense_domains={key: domain for key in recipes}, dense_recipes=recipes,
+    )
+    assert selected == (grouped if fault is None else push if fault == "no-scalar-control" else scalar)
+    if fault is None:
+        assert evidence["coordinate_pull_comparisons"][grouped]["control"] == scalar
+        assert evidence["selected_cyclic_phase_rank"]["pull"]["grouping"] == grouping
+        production = launch(grouped, None, evidence["matched_depth"] + 1, None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][-1]["dense_xor_pull_grouped_active"] = False
+        assert not confirms_execution(evidence, production)
+    else:
+        assert not isinstance(evidence.get("coordinate_pull_comparisons", {}).get(grouped), dict)

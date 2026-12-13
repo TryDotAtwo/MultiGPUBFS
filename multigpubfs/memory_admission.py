@@ -264,6 +264,8 @@ class DenseTraversalRecipe:
     operator_certificate: dict | None = None
     expansion: Literal["push", "xor-pull-auto"] = "push"
     execution_control: str | None = None
+    grouped_pull: bool = False
+    pull_grouping: tuple[int, int, int] | None = None
 
     def evidence(self):
         evidence = {
@@ -280,6 +282,9 @@ class DenseTraversalRecipe:
                 certificate=self.operator_certificate,
             )
             evidence["expansion_policy"] = self.expansion
+            evidence["xor_pull_grouped"] = self.grouped_pull
+            if self.grouped_pull:
+                evidence["xor_pull_grouping"] = self.pull_grouping
         if self.compilation is not None:
             evidence["coordinate_compilation"] = self.compilation
         if self.coordinates.request_environment is not None:
@@ -288,7 +293,7 @@ class DenseTraversalRecipe:
                 actual = {"xor-masks-v1": "XOR_MASK_PUSH", "binary-delta-rows-v1": "SPARSE_BINARY_AFFINE_PUSH",
                           "tagged-affine-v1": "TAGGED_AFFINE_PUSH"}[self.operator_certificate["mode"]]
                 if self.expansion == "xor-pull-auto":
-                    actual = "XOR_PULL_AUTO"
+                    actual = "XOR_GROUPED_PULL_AUTO" if self.grouped_pull else "XOR_PULL_AUTO"
             proposal = None if self.proposal is None else dict(self.proposal, actual_generation=actual)
             evidence.update(coordinate_plan=self.candidate,
                             coordinate_request_digest=(sha256(self.request.encode("utf-8")).hexdigest()
@@ -301,7 +306,8 @@ class DenseTraversalRecipe:
                           direct_rank="1" if self.generation == "direct" else "0")
         if self.operator is not None:
             workers = replace(workers, **{self.operator.worker_field: "1"},
-                              xor_pull="auto" if self.expansion == "xor-pull-auto" else "0")
+                              xor_pull="auto" if self.expansion == "xor-pull-auto" else "0",
+                              xor_pull_grouped="1" if self.grouped_pull else "0")
         if self.coordinates.request_worker_field is not None:
             if self.request is None:
                 raise ValueError("COORDINATE_NATIVE_REQUEST_REQUIRED")
@@ -370,6 +376,8 @@ def coordinate_dense_recipes(codec):
             DenseTraversalRecipe(f"{base}_colors", codec, "direct", 2, f"{base}_colors_control", operator=operator),
             DenseTraversalRecipe(f"{base}_pull", codec, "direct", operator=operator,
                                  expansion="xor-pull-auto", execution_control=base),
+            DenseTraversalRecipe(f"{base}_pull_grouped", codec, "direct", operator=operator,
+                                 expansion="xor-pull-auto", execution_control=f"{base}_pull", grouped_pull=True),
         )
     if codec.canonical_candidate is not None:
         templates = tuple(replace(
@@ -1078,6 +1086,22 @@ def affine_binary_program(certificate, limit=8192):
                 source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
 
 
+
+def affine_binary_pull_groups(certificate, world):
+    """The native source program's exact tuple, never a measured traffic saving."""
+    program = affine_binary_program(certificate)
+    if (program is None or program["mode"] != "xor-masks-v1" or type(world) is not int
+            or not 1 <= world <= 128 or world & (world - 1)):
+        return None
+    masks = [sum(value << bit for bit, value in enumerate(row)) for row in certificate["move_deltas"]]
+    if 6 * len(masks) + 1 > 128 * 1024:
+        return None
+    groups = len({(mask & (world - 1), (mask // world) >> 11) for mask in masks})
+    if groups == len(masks):
+        return None
+    # load_xor appends the full compiled program after the original G masks.
+    return groups, len(masks), 8 * (2 * len(masks) + 1 + 4 * groups)
+
 def _binary_generation_available(certificate, capabilities, env):
     return (env.get(DENSE_AFFINE_BINARY_ENV) != "0"
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
@@ -1421,7 +1445,16 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                 certificate, coordinates.domain, world, capabilities, env, save_all_states):
             unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_XOR_PULL_UNAVAILABLE"}
             continue
-        plan = replace(template, logical_owners=tuple(owners), operator_certificate=binary)
+        grouping = None
+        if template.grouped_pull:
+            grouping = affine_binary_pull_groups(certificate, world)
+            if (capabilities.get("bitmap_dense_xor_grouped_pull_v1") is not True
+                    or "MGBFS_DENSE_XOR_PULL_GROUPED" in env
+                    or min(owner_rows) < 2048 or grouping is None):
+                unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_GROUPED_PULL_UNAVAILABLE"}
+                continue
+        plan = replace(template, logical_owners=tuple(owners), operator_certificate=binary,
+                       pull_grouping=grouping)
         candidate = plan.lower(memory)
         if plan.color_control or plan.frontier_bits == 2:
             colored = (_dense_color_arms(graph, candidate, coordinates.domain,
@@ -1458,9 +1491,11 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     for plan, candidate in raw:
         # The binary program can fit when the full tagged program cannot. Its
         # own resident bytes still precede the color-index choice; optional
-        # Pull grouping/context/scratch are charged by mandatory live admission.
+        # Remaining context/scratch are charged by mandatory live admission.
         fixed_bytes = metadata_bytes + (0 if plan.operator_certificate is None else
                                         plan.operator_certificate["program_bytes"])
+        if plan.pull_grouping is not None:
+            fixed_bytes += plan.pull_grouping[2]
         if plan.frontier_bits == 2:
             floor = _dense_color_storage_floor(
                 owner_rows, [max(0, budget - fixed_bytes) for budget in budgets], capabilities)
@@ -2343,6 +2378,7 @@ class WorkerPlan:
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
+    xor_pull_grouped: Literal["0", "1"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
@@ -2377,6 +2413,7 @@ class WorkerPlan:
             (DENSE_AFFINE_LAYOUT_ENV, self.affine_layout),
             (DENSE_AFFINE_BINARY_ENV, self.affine_binary),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
+            ("MGBFS_DENSE_XOR_PULL_GROUPED", self.xor_pull_grouped),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
             ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", self.generation_transfer),

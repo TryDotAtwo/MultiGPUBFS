@@ -1876,7 +1876,7 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural", "binary"])
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural", "binary", "grouped"])
 def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
@@ -1886,7 +1886,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     prime_span = coordinate_kind == "prime"
     layout = coordinate_kind == "layout"
     structural = coordinate_kind == "structural"
-    binary = coordinate_kind == "binary"
+    grouped = coordinate_kind == "grouped"
+    binary = coordinate_kind in ("binary", "grouped")
     if structural:
         graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
                                             ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
@@ -1897,11 +1898,12 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         from multigpubfs.physical_coordinates import certify_affine_basis
 
         moves = []
-        for axis in range(3):
-            matrix = [int(i == j) for i in range(4) for j in range(4)]
-            matrix[4 * axis + 3] = 1
+        axes = 12 if grouped else 3
+        for axis in range(axes):
+            matrix = [int(i == j) for i in range(axes + 1) for j in range(axes + 1)]
+            matrix[(axes + 1) * axis + axes] = 1
             moves.append((matrix, 2))
-        graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+        graph = GraphDefinition.matrix(axes + 1, 1, moves, [0] * axes + [1])
         original = AffineCoordinates.compile_layout
 
         def proposal(source, hardware, **options):
@@ -1917,7 +1919,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     else:
         graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
                  GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
-    layers = graph.exact_layers(9)
+    layers = graph.exact_layers(14 if grouped else 9)
     if structural:
         codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, codec.capability,
@@ -1927,7 +1929,9 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_BINARY_ABI,
                           memory_admission.BITMAP_MIXED_WIDE_ABI)
         codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
-        domain, certificate = 8, None
+        domain, certificate = (4096 if grouped else 8), None
+        if grouped:
+            features_prime += ("bitmap_dense_xor_pull_v1", "bitmap_dense_xor_grouped_pull_v1")
     elif layout:
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_LAYOUT_ABI,
                           memory_admission.BITMAP_MIXED_WIDE_ABI)
@@ -1955,7 +1959,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory_admission.DENSE_COLOR_ABI,
         *features_prime,
     ), True)
-    selected = f"{codec.candidate}_binary" if binary else f"{codec.candidate}_materialized"
+    selected = (f"{codec.candidate}_binary_pull_grouped" if grouped else
+                f"{codec.candidate}_binary" if binary else f"{codec.candidate}_materialized")
     inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
@@ -1976,7 +1981,9 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
         ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
                       bitmap_logical_owner=rank, bitmap_owner_rows=domain // 2 + (rank < domain % 2),
-                      bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24) for rank in range(2)]
+                      bitmap_storage_bits_per_state=3,
+                      bitmap_storage_bytes=24 * ((domain // 2 + (rank < domain % 2) + 63) // 64))
+                 for rank in range(2)]
         proof = requested_recipe.get("coordinate_certificate", certificate)
         if proof is not None:
             for rank in ranks:
@@ -1995,6 +2002,12 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                                 rx_unpack_stream_separate=True, adjacent_rank_action=False,
                                 product_rank_action=True, mixed_rank_action=False,
                                 rank_prefilter_policy="off", rank_prefilter_enabled=False))
+                if grouped:
+                    rank.update(dense_pull_layers=2, dense_first_pull_depth=1, dense_pull_action="xor",
+                                dense_pull_exchange="all_gather", dense_pull_peer_planes_per_rank=1,
+                                dense_pull_exchange_workspace_bytes_per_rank=domain // 8,
+                                dense_xor_pull_grouping=list(requested_recipe["xor_pull_grouping"]),
+                                dense_xor_pull_grouped_active=True)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
                     graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
 
@@ -2011,7 +2024,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                            if prime_span else (codec,))
         expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
                     if recipe.coordinates in expected_codecs and (recipe.operator is None or binary)
-                    and recipe.expansion == "push"}
+                    and (grouped or recipe.expansion == "push")}
         assert set(recipes) == expected
         assert recipes[selected]["generation"] == ("direct" if binary else "materialized")
         assert recipes[codec.candidate]["generation"] == "direct"
@@ -2020,6 +2033,9 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         assert selected in candidates
         requested_recipe.update(recipes[selected])
         decision = dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+        if grouped:
+            decision["coordinate_pull_comparisons"] = {
+                selected: {"control": memory_admission.DENSE_COORDINATE_PULL_CONTROLS[selected]}}
         if layout:
             # The selector's measurement policy has independent cases. This
             # fixture supplies a chosen control to exercise only public dispatch
@@ -2051,6 +2067,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary else "0")
     if binary:
         assert executed[0][memory_admission.DENSE_AFFINE_BINARY_ENV] == "1"
+    if grouped:
+        assert executed[0]["MGBFS_DENSE_XOR_PULL_GROUPED"] == "1"
     if layout:
         assert json.loads(executed[0][memory_admission.DENSE_AFFINE_LAYOUT_ENV])["owner_axes"] == [0]
     evidence = result.report["execution_selection"]
