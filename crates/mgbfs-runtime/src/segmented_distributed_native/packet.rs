@@ -3541,6 +3541,10 @@ pub(super) fn csr_layer_prefilter_scratch_bytes(children: u32, buckets: u32) -> 
     csr::layer_prefilter_scratch_bytes(children, buckets)
 }
 
+pub(super) fn csr_mixed_local_claim_requested() -> bool {
+    csr::mixed_local_claim_requested()
+}
+
 #[derive(Default)]
 pub(super) struct PacketLayerStats {
     pub(super) parents: u64,
