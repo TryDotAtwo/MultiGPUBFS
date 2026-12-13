@@ -10,12 +10,12 @@ pub(crate) const PROGRAM_TAG: u64 = u64::MAX;
 mod binary;
 #[path = "affine_layout.rs"]
 mod layout;
+#[path = "affine_packed.rs"]
+mod packed;
 #[path = "affine_sparse.rs"]
 mod sparse;
 #[path = "matrix_structural.rs"]
 mod structural;
-#[path = "affine_packed.rs"]
-mod packed;
 pub(crate) use packed::PackedAffine;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
