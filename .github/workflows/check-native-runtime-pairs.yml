@@ -2,8 +2,8 @@ name: Check matched native runtime delivery
 on:
   workflow_dispatch:
   push:
-    branches: ['codex/native-runtime-pairs-*']
-    paths: ['multigpubfs/native_assets.py', 'tests/test_native_runtime_profiles.py', '.github/workflows/check-native-runtime-pairs.yml']
+    branches: ['candidate/native-runtime-pairs-*']
+    paths: ['multigpubfs/native_assets.py', 'multigpubfs/native_assets.json', 'tests/test_native_runtime_profiles.py', '.github/workflows/check-native-runtime-pairs.yml']
 permissions:
   contents: read
 jobs:
