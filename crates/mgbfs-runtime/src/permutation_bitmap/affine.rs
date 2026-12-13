@@ -8,6 +8,8 @@ pub(crate) const LAYOUT_DEVICE_CODEC: u32 = 0x0200_0000;
 pub(crate) const PROGRAM_TAG: u64 = u64::MAX;
 #[path = "affine_layout.rs"]
 mod layout;
+#[path = "matrix_structural.rs"]
+mod structural;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
 const MAX_WORK: usize = 2_000_000;
@@ -16,6 +18,7 @@ const MAX_PROGRAM: usize = 8192;
 #[derive(Clone, Debug)]
 enum Physical {
     Canonical,
+    Structural(structural::MatrixStructure),
     Alphabet(Vec<i64>),
     Phases {
         start: Vec<i64>,
@@ -127,6 +130,7 @@ impl AffineRank {
         match std::env::var("MGBFS_DENSE_AFFINE_COORDINATES").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
             Ok("matrix") => Ok(Some("matrix")),
+            Ok("matrix-structural") => Ok(Some("matrix-structural")),
             Ok("cyclic") => Ok(Some("cyclic")),
             Ok("permutation") => Ok(Some("permutation")),
             _ => Err("BITMAP_AFFINE_ADAPTER_INVALID"),
@@ -138,6 +142,9 @@ impl AffineRank {
             return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
         }
         let mut budget = Budget(MAX_WORK);
+        if adapter == "matrix-structural" {
+            return structural::compile(graph, &mut budget);
+        }
         let (p, origin, maps, translations, physical) = match (&graph.action, adapter) {
             (
                 GraphAction::Matrix {
@@ -431,6 +438,7 @@ impl AffineRank {
     pub(crate) fn adapter(&self) -> &'static str {
         match self.physical {
             Physical::Canonical => "matrix-left-gx",
+            Physical::Structural(_) => "matrix-structural",
             Physical::Alphabet(_) => "permutation-symbols",
             Physical::Phases { .. } => "cyclic-complete-local-tables",
         }
@@ -454,6 +462,7 @@ impl AffineRank {
         let x = self.ambient(rank)?;
         match &self.physical {
             Physical::Canonical => Ok(x.into_iter().map(i64::from).collect()),
+            Physical::Structural(model) => model.decode(&x, self.prime),
             Physical::Alphabet(symbols) => x
                 .into_iter()
                 .map(|v| {
@@ -477,6 +486,7 @@ impl AffineRank {
     }
     pub(crate) fn rank(&self, state: &[i64]) -> Result<u64, &'static str> {
         let x: Vec<u32> = match &self.physical {
+            Physical::Structural(model) => model.encode(state, self.prime)?,
             Physical::Canonical => state
                 .iter()
                 .map(|&v| {
@@ -563,6 +573,7 @@ impl AffineRank {
     pub(crate) fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
         let (kind, k, symbols) = match &self.physical {
             Physical::Canonical => (0, 0, vec![0]),
+            Physical::Structural(model) => (3, model.physical_width() as u32, vec![0]),
             Physical::Alphabet(symbols) => (1, symbols.len() as u32, symbols.clone()),
             Physical::Phases { start, .. } => (2, start.len() as u32, start.clone()),
         };
@@ -582,6 +593,9 @@ impl AffineRank {
         }
         metadata[5] = metadata.len() as u32;
         let mut symbols = symbols;
+        if let Physical::Structural(model) = &self.physical {
+            metadata.extend(model.metadata());
+        }
         if let Physical::Phases { components, .. } = &self.physical {
             let base = metadata.len();
             metadata.resize(base + components.len() * 3, 0);
@@ -605,6 +619,10 @@ impl AffineRank {
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
         let mut value = serde_json::json!({"prime":self.prime,"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"domain_kind":"invariant-affine-hull","full_reachable_orbit_certified":self.full_orbit()});
+        if let Physical::Structural(model) = &self.physical {
+            value["matrix_structure"] = model.describe();
+            value["device_metadata_words"] = self.device_layout().1.len().into();
+        }
         if let Some(layout) = &self.layout {
             value["layout"] = layout.describe(&self.pivot_columns, self.origin.len());
         }
@@ -613,6 +631,8 @@ impl AffineRank {
     pub(crate) fn codec_name(&self) -> &'static str {
         if self.layout.is_some() {
             "affine-layout-v1"
+        } else if matches!(self.physical, Physical::Structural(_)) {
+            "matrix-structural-affine-v1"
         } else {
             "affine-coordinates-v1"
         }
@@ -720,6 +740,29 @@ mod tests {
                 }
                 Ok(state)
             }
+            3 => {
+                assert_eq!(metadata[aux], 1);
+                let width = metadata[aux + 1] as usize;
+                let e = metadata[aux + 2] as usize;
+                let offsets = aux + 4 + width + m + 1 + 2 * e;
+                let data = offsets + width + 1;
+                Ok((0..width)
+                    .map(|row| {
+                        let mut value = metadata[aux + 4 + row];
+                        for at in
+                            metadata[offsets + row] as usize..metadata[offsets + row + 1] as usize
+                        {
+                            value = addmul(
+                                value,
+                                metadata[data + 2 * at + 1],
+                                x[metadata[data + 2 * at] as usize],
+                                p,
+                            );
+                        }
+                        i64::from(value)
+                    })
+                    .collect())
+            }
             _ => panic!("invalid codec"),
         }
     }
@@ -744,6 +787,23 @@ mod tests {
                                 == symbols[metadata[at + 2] as usize + (i + phase as usize) % n]
                         })
                     })
+                }
+                3 => {
+                    let aux = metadata[5] as usize;
+                    let width = metadata[aux + 1] as usize;
+                    let offsets = aux + 4 + width;
+                    let data = offsets + m + 1;
+                    let mut sum = 0;
+                    for at in
+                        metadata[offsets + column] as usize..metadata[offsets + column + 1] as usize
+                    {
+                        let physical = state[metadata[data + 2 * at] as usize];
+                        if physical < 0 || physical >= i64::from(p) {
+                            return Err("noncanonical physical coordinate");
+                        }
+                        sum = addmul(sum, metadata[data + 2 * at + 1], physical as u32, p);
+                    }
+                    Some(sum)
                 }
                 _ => None,
             }
@@ -945,6 +1005,16 @@ mod tests {
         let mut outside = graph.start.clone();
         outside[0] = 0;
         assert!(plan.rank(&outside).is_err());
+        let structural = compare_original(&graph, "matrix-structural", 8);
+        assert_eq!(structural.origin.len(), 3);
+        assert_eq!(structural.size(), plan.size());
+        assert!(!structural.full_orbit());
+        assert!(structural.rank(&outside).is_err());
+        assert!(rank_flat(&structural, &outside).is_err());
+        assert_eq!(
+            structural.describe()["matrix_structure"]["variable_entries"],
+            serde_json::json!([1, 2, 5])
+        );
         let q = vec![vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]];
         let request = layout_request(&plan, &q, &q, &[0]);
         let changed = plan.clone().with_layout(&request, 2).unwrap();
@@ -1050,6 +1120,145 @@ mod tests {
             format!("{:x}", Sha256::digest(br#"{"a":"ascii","z":[0,1,true]}"#))
         );
     }
+
+    #[test]
+    fn structural_matrix_physical_codec_matches_original_labeled_graphs() {
+        let row = vec![1, 2, 0, 1, 2, 1];
+        let graph = make_graph(
+            row.iter().chain(&row).copied().collect(),
+            GraphAction::Matrix {
+                rows: 2,
+                cols: 6,
+                generators: vec![MatrixGeneratorV2 {
+                    matrix: vec![1, 1, 0, 1],
+                    modulo: 3,
+                }],
+            },
+        );
+        let plain = AffineRank::compile(&graph, "matrix").unwrap();
+        let factored = compare_original(&graph, "matrix-structural", 3);
+        assert_eq!((plain.origin.len(), factored.origin.len()), (12, 1));
+        assert_eq!(plain.size(), factored.size());
+        let descriptor = factored.describe();
+        assert_eq!(
+            descriptor["matrix_structure"]["independent_columns"],
+            serde_json::json!([0])
+        );
+        assert_eq!(descriptor["matrix_structure"]["precompressed_elements"], 2);
+        for index in [2, 6] {
+            let mut bad = graph.start.clone();
+            bad[index] = (bad[index] + 1) % 3;
+            assert!(factored.rank(&bad).is_err());
+            assert!(rank_flat(&factored, &bad).is_err());
+        }
+
+        // Common flag is recovered from lower unitriangular actions, without
+        // relying on graph names or losing an original identity label.
+        let identity = vec![1, 0, 0, 0, 1, 0, 0, 0, 1];
+        let mut first = identity.clone();
+        first[3] = 1;
+        let mut second = identity.clone();
+        second[7] = 1;
+        let lower = make_graph(
+            identity.clone(),
+            GraphAction::Matrix {
+                rows: 3,
+                cols: 3,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: first,
+                        modulo: 2,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: second,
+                        modulo: 2,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: identity,
+                        modulo: 2,
+                    },
+                ],
+            },
+        );
+        let lower_plan = compare_original(&lower, "matrix-structural", 8);
+        assert_eq!(lower_plan.origin.len(), 3);
+        assert_eq!(
+            lower_plan.describe()["matrix_structure"]["basis_search"],
+            "CERTIFIED"
+        );
+        assert!(!lower_plan.full_orbit());
+
+        // Unreachable hull slots remain capacity, never an orbit claim.
+        for (matrix, kind, search) in [
+            (vec![2, 0, 0, 1], "triangular", "NOT_NEEDED"),
+            (
+                vec![0, 1, 1, 0],
+                "general-fixed-mask",
+                "NO_COMMON_UNITRIANGULAR_FLAG",
+            ),
+        ] {
+            let graph = make_graph(
+                vec![1, 0, 0, 1],
+                GraphAction::Matrix {
+                    rows: 2,
+                    cols: 2,
+                    generators: vec![MatrixGeneratorV2 { matrix, modulo: 3 }],
+                },
+            );
+            let plan = compare_original(&graph, "matrix-structural", 2);
+            assert!(!plan.full_orbit());
+            assert_eq!(plan.describe()["matrix_structure"]["kind"], kind);
+            assert_eq!(plan.describe()["matrix_structure"]["basis_search"], search);
+        }
+        let zero = make_graph(
+            vec![0; 4],
+            GraphAction::Matrix {
+                rows: 2,
+                cols: 2,
+                generators: vec![MatrixGeneratorV2 {
+                    matrix: vec![1, -3, 0, 1],
+                    modulo: 3,
+                }],
+            },
+        );
+        let zero_plan = compare_original(&zero, "matrix-structural", 1);
+        assert!(zero_plan.origin.is_empty());
+        assert_eq!(zero_plan.size(), 1);
+        assert!(structural::compile(&lower, &mut Budget(1)).is_err());
+
+        // A nontrivial reduced rank gives actual total descriptor savings,
+        // rather than inferring them solely from the smaller ambient width.
+        let mut unit = vec![0; 81];
+        for i in 0..9 {
+            unit[i * 9 + i] = 1;
+        }
+        let mut a = unit.clone();
+        a[1] = 1;
+        let mut b = unit.clone();
+        b[11] = 1;
+        let graph = make_graph(
+            unit,
+            GraphAction::Matrix {
+                rows: 9,
+                cols: 9,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: a,
+                        modulo: 2,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: b,
+                        modulo: 2,
+                    },
+                ],
+            },
+        );
+        let old = AffineRank::compile(&graph, "matrix").unwrap();
+        let new = compare_original(&graph, "matrix-structural", 8);
+        assert_eq!(new.size(), old.size());
+        assert_eq!((old.origin.len(), new.origin.len()), (81, 3));
+        assert!(new.device_layout().1.len() < old.device_layout().1.len());
+    }
     #[test]
     fn hull_can_strictly_exceed_orbit_and_keeps_signed_alphabet() {
         for start in [vec![1, 0, 0], vec![-7, 100, -7]] {
@@ -1090,6 +1299,7 @@ mod tests {
             },
         );
         compare_original(&graph, "matrix", 3);
+        compare_original(&graph, "matrix-structural", 3);
     }
     #[test]
     fn unsupported_models_reject_without_replacing_historical_codecs() {
@@ -1122,6 +1332,7 @@ mod tests {
                 },
             );
             assert!(AffineRank::compile(&graph, "matrix").is_err());
+            assert!(AffineRank::compile(&graph, "matrix-structural").is_err());
         }
         let composite = make_graph(
             vec![1, 0, 0, 0],
