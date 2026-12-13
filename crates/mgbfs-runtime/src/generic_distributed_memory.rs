@@ -1463,17 +1463,29 @@ impl GenericDistributedMemoryPlan {
     }
 
     pub fn source_elements(&self) -> u32 {
-        self.resident_state.as_ref().map_or(self.elements, |spec| spec.source_elements)
+        self.resident_state
+            .as_ref()
+            .map_or(self.elements, |spec| spec.source_elements)
     }
 
     pub fn validate(&self, generators: u32) -> Result<()> {
         if let Some(spec) = &self.resident_state {
-            if spec.codec != "affine-packed-v1" || spec.source_elements == 0
-                || !(1..=24).contains(&spec.key_bytes) || self.state_bytes != 1
-                || self.elements != spec.key_bytes || spec.program_digest.len() != 64
-                || !spec.program_digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || self.history_algorithm != "HASH" || self.parent_transport || self.sort_candidates
-            { return Err("AFFINE_PACKED_RESIDENT_PLAN".into()); }
+            if spec.codec != "affine-packed-v1"
+                || spec.source_elements == 0
+                || !(1..=24).contains(&spec.key_bytes)
+                || self.state_bytes != 1
+                || self.elements != spec.key_bytes
+                || spec.program_digest.len() != 64
+                || !spec
+                    .program_digest
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                || self.history_algorithm != "HASH"
+                || self.parent_transport
+                || self.sort_candidates
+            {
+                return Err("AFFINE_PACKED_RESIDENT_PLAN".into());
+            }
         }
         if *self != self.with_generator_count(generators)? {
             return Err("GENERIC_DISTRIBUTED_PLAN_MUTATED".into());
@@ -1844,7 +1856,8 @@ mod packet_plan_tests {
 
     #[test]
     fn affine_resident_geometry_keeps_source_width_and_checks_exact_key_identity() {
-        let mut plan = Plan::with_storage_layout(9, 2, 1, 128, 32, 1, 65536, 1, true, false).unwrap();
+        let mut plan =
+            Plan::with_storage_layout(9, 2, 1, 128, 32, 1, 65536, 1, true, false).unwrap();
         plan.resident_state = Some(super::ResidentStateSpec {
             codec: "affine-packed-v1".into(),
             source_elements: 67,
@@ -1852,13 +1865,27 @@ mod packet_plan_tests {
             program_digest: "a".repeat(64),
         });
         plan.validate(1).unwrap();
-        assert_eq!((plan.elements, plan.state_bytes, plan.source_elements()), (9, 1, 67));
+        assert_eq!(
+            (plan.elements, plan.state_bytes, plan.source_elements()),
+            (9, 1, 67)
+        );
         assert_eq!(plan.with_generator_count(1).unwrap(), plan);
         let mut malformed = plan.clone();
         malformed.resident_state.as_mut().unwrap().key_bytes = 8;
-        assert_eq!(malformed.validate(1).unwrap_err(), "AFFINE_PACKED_RESIDENT_PLAN");
+        assert_eq!(
+            malformed.validate(1).unwrap_err(),
+            "AFFINE_PACKED_RESIDENT_PLAN"
+        );
         malformed = plan;
-        malformed.resident_state.as_mut().unwrap().program_digest.clear();
-        assert_eq!(malformed.validate(1).unwrap_err(), "AFFINE_PACKED_RESIDENT_PLAN");
+        malformed
+            .resident_state
+            .as_mut()
+            .unwrap()
+            .program_digest
+            .clear();
+        assert_eq!(
+            malformed.validate(1).unwrap_err(),
+            "AFFINE_PACKED_RESIDENT_PLAN"
+        );
     }
 }

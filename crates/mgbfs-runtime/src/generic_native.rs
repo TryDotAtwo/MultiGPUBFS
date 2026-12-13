@@ -241,10 +241,16 @@ impl GenericNativeBfs {
         Ok(base)
     }
     pub(crate) fn new_coordinate_buffer_base(
-        device: u32, plan: GenericMemoryPlan, generators: u32,
+        device: u32,
+        plan: GenericMemoryPlan,
+        generators: u32,
     ) -> Result<Self> {
-        if plan.capacity != 1 || plan.state_bytes != 1 || !(1..=24).contains(&plan.elements)
-            || generators == 0 || generators >= 0x7fff_ffff {
+        if plan.capacity != 1
+            || plan.state_bytes != 1
+            || !(1..=24).contains(&plan.elements)
+            || generators == 0
+            || generators >= 0x7fff_ffff
+        {
             return Err("AFFINE_PACKED_BASE_SHAPE".into());
         }
         // Only shared CUDA resources and tiny buffers. The immutable compiled

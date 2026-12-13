@@ -51,7 +51,10 @@ fn reduced_segmented_traversal(
     enabled: bool,
 ) -> Option<GraphDefinitionV2> {
     if !enabled
-        || crate::permutation_bitmap::PackedAffine::requested().ok().flatten().is_some()
+        || crate::permutation_bitmap::PackedAffine::requested()
+            .ok()
+            .flatten()
+            .is_some()
         || std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref() != Ok("1")
         || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
     {
@@ -698,18 +701,25 @@ fn admit(
         segmented_path || std::env::var("MGBFS_GENERIC_PATH_APPEND_ONLY").as_deref() == Ok("1");
     let segmented = std::env::var("MGBFS_EXPERIMENTAL_SEGMENTED24").as_deref() == Ok("1");
     let packed = crate::permutation_bitmap::PackedAffine::from_env(g).map_err(str::to_owned)?;
-    if packed.is_some() && (!segmented || path_mode
-        || (devices.len()==1 && shards!=1)
-        || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
-        || std::env::var("MGBFS_SEGMENT_STRATEGY").as_deref() != Ok("batch")
-        || std::env::var("MGBFS_GENERIC_HISTORY").as_deref() == Ok("sorted")) {
+    if packed.is_some()
+        && (!segmented
+            || path_mode
+            || (devices.len() == 1 && shards != 1)
+            || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
+            || std::env::var("MGBFS_SEGMENT_STRATEGY").as_deref() != Ok("batch")
+            || std::env::var("MGBFS_GENERIC_HISTORY").as_deref() == Ok("sorted"))
+    {
         return Err("AFFINE_PACKED_REQUIRES_SEGMENTED_BATCH_TRAVERSAL".into());
     }
     if packed.is_some() && !crate::segmented_strategy::affine_packed_output_abi_ready() {
         return Err("AFFINE_PACKED_NATIVE_ABI_MISSING".into());
     }
-    let resident_elements = packed.as_ref().map_or(g.start.len() as u32, |p| p.key_bytes);
-    let generator_bytes = packed.as_ref().map_or_else(|| Ok(graph_bytes(g)), |p| p.generator_bytes())
+    let resident_elements = packed
+        .as_ref()
+        .map_or(g.start.len() as u32, |p| p.key_bytes);
+    let generator_bytes = packed
+        .as_ref()
+        .map_or_else(|| Ok(graph_bytes(g)), |p| p.generator_bytes())
         .map_err(str::to_owned)?;
     let extra_row_bytes = if segmented_nearest {
         crate::segmented_distributed_native::PATH_PARENT_BYTES
@@ -732,8 +742,11 @@ fn admit(
     // inserted in the byte arena. Recheck reverse roots at worker launch.
     let byte_targets = std::env::var("MGBFS_GENERIC_PATH_BYTE_TARGETS").as_deref() == Ok("1");
     let wide_path = path_mode && ((bidirectional && !byte_targets) || g.start.len() <= 24);
-    let resident_alphabet = packed.is_none() && !path_mode && segmented_byte_dictionary(g).is_some();
-    let state_bytes = if packed.is_some() { 1 } else if wide_path {
+    let resident_alphabet =
+        packed.is_none() && !path_mode && segmented_byte_dictionary(g).is_some();
+    let state_bytes = if packed.is_some() {
+        1
+    } else if wide_path {
         8
     } else if resident_alphabet {
         1
@@ -1027,8 +1040,10 @@ fn admit(
     if let Some(packed) = &packed {
         for plan in &mut rank_plans {
             plan.resident_state = Some(crate::generic_distributed_memory::ResidentStateSpec {
-                codec: "affine-packed-v1".into(), source_elements: packed.output_elements,
-                key_bytes: packed.key_bytes, program_digest: packed.digest.clone(),
+                codec: "affine-packed-v1".into(),
+                source_elements: packed.output_elements,
+                key_bytes: packed.key_bytes,
+                program_digest: packed.digest.clone(),
             });
             plan.validate(route_generators)?;
         }
@@ -1050,7 +1065,9 @@ fn admit(
         false => None,
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
-    if let Some(packed) = &packed { receipt["affine_packed"] = packed.receipt.clone(); }
+    if let Some(packed) = &packed {
+        receipt["affine_packed"] = packed.receipt.clone();
+    }
     if let Some((ends, rotation)) = weighted_ends {
         receipt["weighted_dense_owner_ends"] = serde_json::json!(ends);
         receipt["weighted_dense_admission"] = "LIVE_RANK_ALLOCATION_REQUIRED".into();
@@ -1475,13 +1492,23 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let validated: Result<_> = (|| {
         let g = graph(&args[0])?;
-        let packed = crate::permutation_bitmap::PackedAffine::from_env(&g).map_err(str::to_owned)?;
-        let generator_bytes = packed.as_ref().map_or_else(|| Ok(graph_bytes(&g)), |p| p.generator_bytes())
+        let packed =
+            crate::permutation_bitmap::PackedAffine::from_env(&g).map_err(str::to_owned)?;
+        let generator_bytes = packed
+            .as_ref()
+            .map_or_else(|| Ok(graph_bytes(&g)), |p| p.generator_bytes())
             .map_err(str::to_owned)?;
         if packed.is_some() != launch.plan.resident_state.is_some()
-            || packed.as_ref().zip(launch.plan.resident_state.as_ref()).is_some_and(|(codec,spec)|
-                spec.source_elements != codec.output_elements || spec.key_bytes != codec.key_bytes
-                || spec.program_digest != codec.digest || spec.codec != "affine-packed-v1") {
+            || packed
+                .as_ref()
+                .zip(launch.plan.resident_state.as_ref())
+                .is_some_and(|(codec, spec)| {
+                    spec.source_elements != codec.output_elements
+                        || spec.key_bytes != codec.key_bytes
+                        || spec.program_digest != codec.digest
+                        || spec.codec != "affine-packed-v1"
+                })
+        {
             return Err("AFFINE_PACKED_LAUNCH_IDENTITY".into());
         }
         if launch.graph_digest != digest(&g)?
@@ -2116,7 +2143,10 @@ fn run_segmented(
     terminal_depth: Option<u32>,
 ) -> Result<()> {
     let window = launch.path_window.as_ref();
-    let alphabet = (!nearest && window.is_none() && rank_plan.resident_state.is_none() && rank_plan.state_bytes == 1)
+    let alphabet = (!nearest
+        && window.is_none()
+        && rank_plan.resident_state.is_none()
+        && rank_plan.state_bytes == 1)
         .then(|| segmented_byte_dictionary(g))
         .flatten();
     let traversal_graph = reduced.unwrap_or(g);
@@ -2563,7 +2593,10 @@ fn run_segmented(
             memory["resident_alphabet_size"] = symbols.len().into();
         }
         let mut report = serde_json::json!({"schema":2,"rank":rank,"world":launch.plan.world,"device":launch.devices[rank as usize],"status":status,"reason":reason,"graph_digest":launch.graph_digest,"states_sha256":sha,"layer_sizes":sizes,"layer_seconds":times,"layer_committed_seconds":committed,"bfs_seconds":bfs_seconds,"source_retries":bfs.source_retries(),"peak_owner_lanes":bfs.peak_owner_lanes(),"segment_strategy":bfs.strategy_name(),"segment_memory":memory,"size_profile_count":launch.size_profiles.len(),"online_size_profile_events":bfs.size_profile_events(),"setup_seconds":setup_seconds,"plan":rank_plan,"backend":backend,"profile_status":"NOT_THROUGHPUT_TUNED"});
-        if let Some(execution) = report["segment_memory"].get("affine_packed_execution").cloned() {
+        if let Some(execution) = report["segment_memory"]
+            .get("affine_packed_execution")
+            .cloned()
+        {
             report["affine_packed_execution"] = execution;
         }
         if let Some(writer) = &archive {
