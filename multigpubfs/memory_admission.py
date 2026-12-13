@@ -6,6 +6,7 @@ from enum import Enum
 import json
 from math import factorial, prod
 from hashlib import sha256
+from time import monotonic
 from typing import Literal, TypeAlias, TypedDict
 
 from .host_memory import (
@@ -934,17 +935,32 @@ def automatic_dense(graph, capabilities, env, options, load_inventory, *, compac
     return TraversalMemory("permutation_bitmap", "atomic", reason, launch_options, workers), (domain, certified)
 
 
+class _CoordinateAnalysisExpired(TimeoutError):
+    """Stop analysis before publishing a partial phase certificate."""
+
+
+def _coordinate_analysis_check(deadline, reason):
+    if deadline is None:
+        return None
+
+    def check():
+        if monotonic() >= deadline:
+            raise _CoordinateAnalysisExpired(reason)
+
+    return check
+
+
 def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inventory, *,
-                           compact_allowed=False, save_all_states=False, diagnostics=None):
+                           compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None):
     """Compile a closed phase/multiset product independently of ambient Dense.
 
     The certificate preserves each component under every original action. It
     does not assert that coupled generators reach the entire product. Native
     admission still accounts for transport, scratch and the actual row codec.
     """
-    def reject(reason, **details):
+    def reject(reason, *, status="EXCLUDED", **details):
         if diagnostics is not None:
-            diagnostics.update(status="EXCLUDED", reason=reason, **details)
+            diagnostics.update(status=status, reason=reason, **details)
         return None
 
     if (options or explicit_frontier_environment(env)
@@ -965,7 +981,15 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
 
     from .permutation_coordinates import PermutationCoordinates
 
-    coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True)
+    check = _coordinate_analysis_check(deadline, "CYCLIC_PHASE_COMPILE_DEADLINE")
+    try:
+        if check is not None:
+            check()
+        coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True, check=check)
+        if check is not None:
+            check()
+    except _CoordinateAnalysisExpired as error:
+        return reject(str(error), status="ANALYSIS_UNVERIFIED")
     if not coordinates.has_cyclic_phases or not 1 < coordinates.domain < 1 << 64:
         return reject("NO_SMALLER_CYCLIC_PHASE_DOMAIN")
     ranks = load_inventory()
@@ -1015,11 +1039,11 @@ def _prime_phase_transition_words(coordinates, limit=8192):
 
 
 def automatic_prime_phase(graph, preset, capabilities, env, options, load_inventory, *,
-                          compact_allowed=False, save_all_states=False, diagnostics=None):
+                          compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None):
     """Offer the certified reachable prime-field translation span through the common catalog."""
-    def reject(reason, **details):
+    def reject(reason, *, status="EXCLUDED", **details):
         if diagnostics is not None:
-            diagnostics.update(status="EXCLUDED", reason=reason, **details)
+            diagnostics.update(status=status, reason=reason, **details)
         return None
 
     if (options or explicit_frontier_environment(env)
@@ -1036,7 +1060,15 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
         return reject("PRIME_PHASE_NATIVE_ABI_UNAVAILABLE")
     from .permutation_coordinates import PrimePhaseCoordinates
 
-    coordinates = PrimePhaseCoordinates.compile(graph)
+    check = _coordinate_analysis_check(deadline, "PRIME_PHASE_COMPILE_DEADLINE")
+    try:
+        if check is not None:
+            check()
+        coordinates = PrimePhaseCoordinates.compile(graph, check=check)
+        if check is not None:
+            check()
+    except _CoordinateAnalysisExpired as error:
+        return reject(str(error), status="ANALYSIS_UNVERIFIED")
     if coordinates is None or not 1 < coordinates.domain < 1 << 64:
         return reject("NO_PRIME_PHASE_TRANSLATION_CERTIFICATE")
     ranks = load_inventory()
@@ -1470,6 +1502,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         arm = compile_coordinates(
             graph, preset, capabilities, env, options, load_inventory,
             compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
+            deadline=deadline,
         )
         if diagnostics is not None:
             diagnostics[codec.candidate] = status

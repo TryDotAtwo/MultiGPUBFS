@@ -229,26 +229,33 @@ class _CyclicComponent:
         return [self.seed[(index + rank) % len(self.seed)] for index in range(len(self.seed))]
 
 
-def _cyclic_component(block, start, generators, multiset_radix, *, allow_equal=False):
+def _cyclic_component(block, start, generators, multiset_radix, *, allow_equal=False, check=None):
     # Reuse the deterministic order certificate used by the analytical compiler.
     # Finding an order alone is insufficient: every original action must be a
     # uniform shift in it, including actions coupled to other components.
     from .workload_geometry import _recover_cyclic_order
 
-    order = _recover_cyclic_order(block, generators, None)
+    if check is not None:
+        check()
+    order = _recover_cyclic_order(block, generators, check)
     if order is None:
         return None
     order = tuple(order)
     index = {position: digit for digit, position in enumerate(order)}
     width = len(order)
     for move in generators:
+        if check is not None:
+            check()
         shift = index[move[order[0]]]
         if any(move[position] != order[(digit + shift) % width]
                for digit, position in enumerate(order)):
             return None
     seed = tuple(start[position] for position in order)
-    period = next(phase for phase in range(1, width + 1)
-                  if all(value == seed[(digit + phase) % width] for digit, value in enumerate(seed)))
+    for period in range(1, width + 1):
+        if check is not None:
+            check()
+        if all(value == seed[(digit + period) % width] for digit, value in enumerate(seed)):
+            break
     use_phase = period < multiset_radix or allow_equal and 1 < period == multiset_radix
     return _CyclicComponent(order, seed, period, 0) if use_phase else None
 
@@ -284,7 +291,8 @@ class PermutationCoordinates:
         for block, desc, radix in zip(reversed(blocks), reversed(descriptors), reversed(domains)):
             if check is not None:
                 check()
-            cyclic = (_cyclic_component(block, start, generators, radix, allow_equal=include_equal_cyclic)
+            cyclic = (_cyclic_component(block, start, generators, radix,
+                                        allow_equal=include_equal_cyclic, check=check)
                       if cyclic_phases else None)
             if cyclic is None:
                 symbols, counts = zip(*desc)
@@ -439,7 +447,9 @@ class PrimePhaseCoordinates:
             return None
         if check is not None:
             check()
-        coordinates = PermutationCoordinates.compile(graph, cyclic_phases=True, include_equal_cyclic=True)
+        coordinates = PermutationCoordinates.compile(
+            graph, cyclic_phases=True, include_equal_cyclic=True, check=check,
+        )
         active = tuple(i for i, component in enumerate(coordinates.components) if component.radix > 1)
         if not active or any(not isinstance(coordinates.components[i], _CyclicComponent) for i in active):
             return None

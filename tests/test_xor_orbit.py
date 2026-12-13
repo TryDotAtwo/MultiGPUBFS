@@ -298,6 +298,32 @@ def test_prime_phase_span_certifies_equal_multiset_phase_domain_and_rejects_nonf
     assert PrimePhaseCoordinates.compile(GraphDefinition.from_dict(data)) is None
 
 
+@pytest.mark.parametrize("prime_span", [False, True])
+def test_phase_compilers_keep_analysis_check_in_nested_order_recovery(prime_span, monkeypatch):
+    from multigpubfs import workload_geometry
+    from multigpubfs.permutation_coordinates import PermutationCoordinates, PrimePhaseCoordinates
+
+    graph = _prime_phase_graph(3)
+    entered_recovery = []
+
+    def check():
+        if entered_recovery:
+            raise TimeoutError("analysis expired inside cyclic order recovery")
+
+    def recover(block, generators, actual_check):
+        assert actual_check is check
+        entered_recovery.append(True)
+        actual_check()
+
+    monkeypatch.setattr(workload_geometry, "_recover_cyclic_order", recover)
+    with pytest.raises(TimeoutError, match="analysis expired inside cyclic order recovery"):
+        if prime_span:
+            PrimePhaseCoordinates.compile(graph, check=check)
+        else:
+            PermutationCoordinates.compile(graph, cyclic_phases=True, check=check)
+    assert entered_recovery == [True]
+
+
 def _native_affine_certificate(coordinates):
     return dict(prime=coordinates.prime, origin=list(coordinates.origin),
                 pivot_columns=list(coordinates.pivot_columns), basis=[list(row) for row in coordinates.basis],
