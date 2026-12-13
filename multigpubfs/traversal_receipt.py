@@ -81,7 +81,31 @@ def read_rank_state_archive(rank_output, native_report, *, disk_budget=None):
     for field in ("rank", "world", "graph_digest"):
         if rank[field] != native_report[field]:
             raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_SCOPE")
-    if native_report.get("plan", {}).get("elements", rank["state_width"]) != rank["state_width"]:
+    plan = native_report.get("plan", {})
+    width = plan.get("elements", rank["state_width"])
+    resident = plan.get("resident_state")
+    if resident is not None:
+        from .affine_packed import validate_certificate
+
+        certificate = native_report.get("segment_memory", {}).get("affine_packed")
+        if not validate_certificate(certificate):
+            raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
+        source_width, key_bytes = certificate.get("original_elements"), certificate.get("key_bytes")
+        expected = dict(codec="affine-packed-v1", source_elements=source_width,
+                        key_bytes=key_bytes, program_digest=certificate["program_digest"])
+        if (not _count(source_width) or not 1 <= source_width < 1 << 32
+                or not _count(key_bytes) or not 1 <= key_bytes <= 24
+                or type(plan.get("elements")) is not int or plan["elements"] != key_bytes
+                or type(plan.get("state_bytes")) is not int or plan["state_bytes"] != 1
+                or not isinstance(resident, dict)
+                or any(type(resident.get(field)) is not int for field in ("source_elements", "key_bytes"))
+                or resident != expected
+                or certificate.get("source_graph_digest") != native_report["graph_digest"]):
+            raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
+        # Resident bytes address the exact hash key; archives always contain
+        # decoded original signed-i64 states, as declared by the same program.
+        width = source_width
+    if type(width) is not int or width != rank["state_width"]:
         raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
     if rank["archive_status"] != native_report["status"]:
         raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_STATUS")
