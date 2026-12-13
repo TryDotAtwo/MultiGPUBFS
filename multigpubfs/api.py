@@ -90,6 +90,29 @@ def _record_capacity_policy(policy, report):
         policy["execution_comparison_scope"] = execution["scope"]
 
 
+def _completed_archive_disk_bytes(graph, output, report):
+    """Use a complete, checked archive footprint, never a pilot-prefix forecast."""
+    from .host_memory import archive_finalization_reserve
+    from .traversal_receipt import _rank_location, validate_state_archive_prefix
+
+    archive = report.get("state_archive")
+    if (report.get("status") != "COMPLETE" or not isinstance(archive, dict)
+            or archive.get("archive_status") != "COMPLETE"
+            or archive.get("state_width") != graph.state_elements
+            or archive.get("layer_sizes") != report.get("layer_sizes")):
+        return None
+    try:
+        ranks = [dict(row, path=str(_rank_location(output, row["path"]).resolve()))
+                 for row in archive["ranks"]]
+        if (validate_state_archive_prefix(report, ranks) != archive["layer_sizes"]
+                or any(row["state_width"] != graph.state_elements for row in ranks)):
+            return None
+        return sum(row["states"]["bytes"] + row["layers"]["bytes"]
+                   + archive_finalization_reserve(graph.state_elements) for row in ranks)
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return None
+
+
 @dataclass(frozen=True)
 class TraversalResult:
     output: Path
@@ -845,9 +868,16 @@ class BfsSession:
                     self._execution_profiles.pop(execution_cache_key, None)
                     return
                 if confirmed and execution_selection["status"] != DORMANT_MIXED_PULL_STATUS:
+                    cached = deepcopy(execution_selection)
+                    if save_all_states:
+                        required = _completed_archive_disk_bytes(graph, output, report)
+                        if required is None:
+                            self._execution_profiles.pop(execution_cache_key, None)
+                            return
+                        cached["_archive_required_disk_bytes"] = required
                     if len(self._execution_profiles) >= 32:
                         self._execution_profiles.pop(next(iter(self._execution_profiles)))
-                    self._execution_profiles[execution_cache_key] = deepcopy(execution_selection)
+                    self._execution_profiles[execution_cache_key] = cached
                 elif (execution_selection["status"] == "LIVE_ADMISSION_FALLBACK"
                       or execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
                       or execution_selection.get("production_archive_prefix_confirmed") is False
@@ -1273,7 +1303,6 @@ class BfsSession:
                                 pilot_directory.mkdir(parents=True, exist_ok=True)
                                 archive_filesystem = (
                                     pilot_directory, pilot_directory.stat().st_dev,
-                                    disk_usage(pilot_directory).free // (128 << 20),
                                 )
                             orbit_recipes = tuple(
                                 (key, json.dumps({field: value for field, value in request.items()
@@ -1297,18 +1326,28 @@ class BfsSession:
                                     return None
                                 return identity + (tuple(row["free_bytes"] // (128 << 20) for row in rows),)
 
+                            def cached_execution(key):
+                                saved = self._execution_profiles.get(key)
+                                if saved is not None and save_all_states:
+                                    required = saved.get("_archive_required_disk_bytes")
+                                    if (type(required) is not int or required <= 0
+                                            or disk_usage(pilot_directory).free < required):
+                                        self._execution_profiles.pop(key, None)
+                                        return None
+                                return saved
+
                             live = load_inventory()
                             if probe_inventory is not None:
                                 # The warm inventory already includes reclaimable arena bytes.
                                 execution_cache_key = cache_key(live)
-                            saved = self._execution_profiles.get(execution_cache_key)
+                            saved = cached_execution(execution_cache_key)
                             if saved is None:
                                 self._pool.release_memory()
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                        for row in live):
                                     probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
                                 execution_cache_key = cache_key(probe_inventory)
-                                saved = self._execution_profiles.get(execution_cache_key)
+                                saved = cached_execution(execution_cache_key)
                             if saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
@@ -1320,6 +1359,7 @@ class BfsSession:
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
+                                execution_selection.pop("_archive_required_disk_bytes", None)
                                 selected = execution_selection["selected"]
                         else:
                             execution_selection = {

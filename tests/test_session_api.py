@@ -762,6 +762,124 @@ def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monke
         assert [item["scope"] for item in selections] == ["MATCHED_PREFIX", "MATCHED_PREFIX", "FULL_BFS"]
 
 
+@pytest.mark.parametrize("changed_scope", ["disk-pressure", "candidate-admission"])
+def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
+    tmp_path, monkeypatch, changed_scope,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, profile_selection
+    from multigpubfs.host_memory import archive_finalization_reserve
+    from multigpubfs.memory_admission import TraversalMemory
+    from multigpubfs.traversal_receipt import write_state_archive
+
+    modulus = 1 << 24
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1])
+    sizes = [1, *(1 << index for index in range(24))]
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    features = {"graph_save_all_states_v1": True, "graph_profile_state_archive_v1": True}
+    inventory = [dict(device=0, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0)]
+    free = 4 << 30
+    pilots, admissions, launches = [], [], []
+
+    def admit(_graph, _native, prepare, _inventory, _deadline):
+        for configure in prepare.values():
+            configure()
+        changed = changed_scope == "candidate-admission" and len(launches) == 2
+        admissions.append(changed)
+        admitted = {key: not (changed and key == "capacity_default") for key in prepare}
+        excluded = {"capacity_default": {"status": "NATIVE_ADMISSION_REFUSED"}} if changed else {}
+        return admitted, excluded
+
+    def choose(_graph, candidates, *_args, **options):
+        assert options["save_all_states"] is True
+        assert "capacity_default" in candidates
+        pressure = changed_scope == "disk-pressure" and len(launches) == 2
+        selected = "current" if pressure else "capacity_default"
+        pilots.append(selected)
+        return selected, dict(
+            selected=selected, status="MEASURED", scope="MATCHED_PREFIX" if pressure else "FULL_BFS",
+            matched_layer_sizes=sizes[:2] if pressure else sizes,
+            attempts=([{"candidate": "capacity_default", "capacity_stop": "STATE_ARCHIVE_DISK_BUDGET"}]
+                      if pressure else []),
+        )
+
+    def run_graph(actual, output, *, _native_env, **options):
+        nonlocal free
+        if options.get("_prepare_execution_env"):
+            return _native_env
+        assert options["save_all_states"] is True
+        pressure = changed_scope == "disk-pressure" and len(launches) == 2
+        launched_sizes = sizes[:2] if pressure else sizes
+        launches.append(options["memory_preset"])
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": []}))
+        report = dict(status="INCOMPLETE" if pressure else "COMPLETE", layer_sizes=launched_sizes,
+                      graph_digest=actual.digest(), world=1)
+        rows = sum(launched_sizes)
+        states_bytes, index_bytes = rows * actual.state_elements * 8, len(launched_sizes) * 256
+        locator = dict(
+            schema=1, rank=0, world=1, graph_digest=actual.digest(), state_width=actual.state_elements,
+            state_encoding="signed_int64_le_vectors", archive_status=report["status"],
+            completed_through_depth=len(launched_sizes) - 1, rows=rows,
+            states={"file": "states.bin", "bytes": states_bytes, "sha256": "a" * 64},
+            layers={"file": "layers.jsonl", "bytes": index_bytes, "sha256": "b" * 64},
+            path=str(output / "rank-0" / "states-all" / "manifest.json"),
+            manifest="states-all/manifest.json", manifest_sha256="c" * 64,
+        )
+        # The mocked native result represents a >128 MiB archive without
+        # allocating its payload; the real global locator/capacity consumer runs.
+        write_state_archive(output, report, [locator])
+        free -= states_bytes + index_bytes
+        return report
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, features))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_a: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_a: {})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_a: nullcontext({}))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_a: None)
+    monkeypatch.setattr("shutil.disk_usage", lambda _path: SimpleNamespace(free=free))
+
+    with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
+        first = session.bfs(graph, output=tmp_path / "run-0", save_all_states=True)
+        assert sum(sizes) * graph.state_elements * 8 > 128 << 20
+        required = api._completed_archive_disk_bytes(graph, first.output, first.report)
+        assert required == sum(sizes) * 16 + len(sizes) * 256 + archive_finalization_reserve(2)
+        second = session.bfs(graph, output=tmp_path / "run-1", save_all_states=True)
+        assert second.report["execution_selection"]["reused"] is True
+        assert "_archive_required_disk_bytes" not in second.report["execution_selection"]
+        if changed_scope == "disk-pressure":
+            free = required - 1
+        third = session.bfs(graph, output=tmp_path / "run-2", save_all_states=True)
+        free = 4 << 30
+        fourth = session.bfs(graph, output=tmp_path / "run-3", save_all_states=True)
+
+    selections = [result.report["execution_selection"] for result in (first, second, third, fourth)]
+    assert [item.get("reused", False) for item in selections] == (
+        [False, True, False, False] if changed_scope == "disk-pressure" else [False, True, False, True]
+    )
+    assert launches == ["maxmemory", "maxmemory", "balanced", "maxmemory"]
+    if changed_scope == "disk-pressure":
+        assert admissions == [False] * 4
+        assert pilots == ["capacity_default", "current", "capacity_default"]
+        assert not third.bfs_completed
+        assert api._completed_archive_disk_bytes(graph, third.output, third.report) is None
+    else:
+        assert admissions == [False, False, True, False]
+        assert pilots == ["capacity_default"]
+        assert third.bfs_completed
+        assert selections[2]["excluded"]["capacity_default"]["status"] == "NATIVE_ADMISSION_REFUSED"
+    assert all(result.bfs_completed for result in (first, second, fourth))
+
+
 def test_optional_atlas_publication_preserves_local_result(tmp_path, monkeypatch):
     from multigpubfs import atlas
 
