@@ -696,6 +696,13 @@ def explicit_frontier_environment(env):
                    for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV))
 
 
+def _explicit_dense_coordinate_action(env):
+    """Existing native action overrides competing with affine Dense or HASH."""
+    return (any(env.get(key) == "1" for key in (
+        DENSE_CYCLIC_PHASE_ENV, DENSE_PRIME_PHASE_ENV, "MGBFS_DENSE_ADJACENT_RANK"))
+        or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0"))
+
+
 def mixed_interval_generation_version(ranks):
     """Recognize a generation receipt for this world, including legacy V1."""
     if not isinstance(ranks, list) or not 2 <= len(ranks) <= 128:
@@ -1327,9 +1334,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("AFFINE_ADAPTER_UNSUPPORTED")
     if (options or explicit_frontier_environment(env)
             or env.get(DENSE_AFFINE_ENV) not in (None, adapter)
-            or env.get(DENSE_CYCLIC_PHASE_ENV) == "1" or env.get(DENSE_PRIME_PHASE_ENV) == "1"
-            or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
-            or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
+            or _explicit_dense_coordinate_action(env)):
         return reject("EXPLICIT_CONFIGURATION")
     structural = codec is MATRIX_STRUCTURAL_COORDINATES
     expected_kind = "matrix" if adapter in ("matrix", "matrix-structural") else "permutation"
@@ -1560,6 +1565,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
             diagnostics.update(status=status, reason=reason, **details)
         return None
     if (options or explicit_frontier_environment(env)
+            or _explicit_dense_coordinate_action(env)
             or any(key in env for key in (DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
                                           PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK") == "1"):

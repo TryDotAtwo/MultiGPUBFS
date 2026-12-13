@@ -118,7 +118,7 @@ def execution_evidence(report, expected, *, archive=False):
     if (not isinstance(ranks, list) or not ranks or not isinstance(devices, (list, tuple))
             or len(ranks) != len(devices)):
         return None
-    proofs = []
+    proofs, exercised = [], False
     for index, (rank, device) in enumerate(zip(ranks, devices)):
         if not isinstance(rank, dict) or rank.get("rank") != index or rank.get("device") != device:
             return None
@@ -134,9 +134,21 @@ def execution_evidence(report, expected, *, archive=False):
                 or proof.get("source_elements") != expected["original_elements"]
                 or proof.get("original_generators") != len(expected["original_generators"])
                 or proof.get("original_output") != "gpu-original-i64-v1"
+                or type(proof.get("route_launches")) is not int
+                or not 0 <= proof["route_launches"] < 1 << 64
                 or archive and proof.get("archive_output") != "gpu-original-i64-v1"):
             return None
-        proofs.append(dict(proof))
+        exercised |= proof["route_launches"] > 0
+        # Pilot and full BFS have different launch counts. Bind only the
+        # validated execution identity; retain counters in the original report.
+        identity = {key: proof[key] for key in (
+            "generation", "equality", "state_bytes", "elements", "source_elements",
+            "program_digest", "original_generators", "original_output")}
+        if archive:
+            identity["archive_output"] = proof["archive_output"]
+        proofs.append(identity)
+    if not exercised and any(type(size) is int and size > 0 for size in report.get("layer_sizes", ())[1:]):
+        return None
     return dict(program_digest=expected["program_digest"], shape=proofs)
 
 
