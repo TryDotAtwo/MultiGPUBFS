@@ -1,0 +1,70 @@
+name: Package matched runtime pair
+on:
+  push:
+    branches: ['candidate/runtime-pair-producer-*']
+    paths: ['scripts/package_runtime_pair.py', 'tests/test_package_runtime_pair.py', '.github/workflows/package-runtime-pair.yml']
+  workflow_dispatch:
+    inputs:
+      package_run:
+        description: Immutable successful package-native Actions run
+        required: true
+      artifact_id:
+        description: Exact native-pip-wheel artifact ID from that run
+        required: true
+      package_source:
+        description: Expected full package/head source SHA
+        required: true
+      native_source:
+        description: Expected full actual Rust CLI source SHA
+        required: true
+      cuda_source:
+        description: Expected full unchanged CUDA source SHA
+        required: true
+      release_tag:
+        description: New lowercase index ID and candidate Release tag (no upload here)
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  contracts:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exact runtime pair producer boundary
+        run: python3 -m unittest discover -s tests -p test_package_runtime_pair.py
+  package:
+    if: github.event_name == 'workflow_dispatch'
+    needs: contracts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Split the pinned Actions wheel without rebuilding or patching
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.package_run }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          PACKAGE_SOURCE: ${{ inputs.package_source }}
+          NATIVE_SOURCE: ${{ inputs.native_source }}
+          CUDA_SOURCE: ${{ inputs.cuda_source }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 scripts/package_runtime_pair.py \
+            --package-run "$PACKAGE_RUN" --artifact-id "$ARTIFACT_ID" \
+            --package-source "$PACKAGE_SOURCE" --native-source "$NATIVE_SOURCE" \
+            --cuda-source "$CUDA_SOURCE" --release-tag "$RELEASE_TAG" \
+            --output dist-runtime-pair
+      - name: Preserve the candidate index and two small components
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-runtime-pair
+          path: dist-runtime-pair/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
