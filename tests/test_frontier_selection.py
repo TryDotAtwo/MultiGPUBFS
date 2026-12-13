@@ -21,6 +21,25 @@ def test_shared_traversal_strategy_precedence(env, options, expected):
     assert "segment_strategy" not in memory.launch_options
 
 
+@pytest.mark.parametrize("value,capability,error", [
+    ("0", False, None), ("1", True, None),
+    ("1", False, "BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING"),
+    ("unsupported", True, "BITMAP_AFFINE_BINARY_OPTION"),
+])
+def test_explicit_affine_binary_request_never_silently_uses_old_runtime(value, capability, error):
+    from multigpubfs import memory_admission as policy
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    features = {policy.BITMAP_AFFINE_BINARY_ABI: capability}
+    env = {policy.DENSE_AFFINE_BINARY_ENV: value}
+    if error is not None:
+        with pytest.raises((ValueError, RuntimeError), match=error):
+            resolve_traversal_memory(graph, "balanced", features, env, {}, lambda: [])
+    else:
+        assert resolve_traversal_memory(graph, "balanced", features, env, {}, lambda: []).backend == "segmented24"
+    assert policy.explicit_frontier_environment(env) is (value != "0")
+
+
 def test_dense_traversal_validates_resolved_strategy():
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     env = {"MGBFS_SEGMENT_STRATEGY": "warp"}
@@ -30,6 +49,57 @@ def test_dense_traversal_validates_resolved_strategy():
     memory = resolve_traversal_memory(graph, "balanced", {}, env, dict(options, segment_strategy="atomic"),
                                      lambda: [])
     assert (memory.backend, memory.strategy) == ("permutation_bitmap", "atomic")
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(archive):
+    from dataclasses import FrozenInstanceError
+
+    from multigpubfs import memory_admission as policy
+
+    graph = GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4)))
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_CYCLIC_PHASE_ABI, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1", "graph_save_all_states_v1",
+    ), True)
+    caps["segmented_strategies_v1"] = {"batch": True}
+    ranks = [dict(device=device, free_bytes=1 << 20) for device in (7, 3)]
+    env, nodes = {"policy_note": ["original"]}, ["node-b", "node-a"]
+    request = policy.TraversalRequest.build(
+        graph, "maxmemory", "auto", policy.TraversalOutput.requested(archive), caps, env, {},
+        world=2, compact_allowed=True, rank_nodes=nodes, max_seconds=300, deadline=12345.0, inventory=ranks,
+    )
+    caps[policy.BITMAP_CYCLIC_PHASE_ABI] = False
+    caps["segmented_strategies_v1"]["batch"] = False
+    ranks[0]["free_bytes"] = 0
+    ranks.reverse()
+    env["policy_note"][0] = "changed"
+    nodes.reverse()
+    with pytest.raises(FrozenInstanceError):
+        request.deadline = 54321.0
+    assert request.capabilities["segmented_strategies_v1"] == {"batch": True}
+    assert request.environment["policy_note"] == ["original"]
+    assert request.rank_nodes == ("node-b", "node-a")
+    prepared = policy.preliminary_traversal_candidates(
+        request, lambda: pytest.fail("a frozen inventory must not be reacquired"),
+    )
+    baseline = TraversalMemory("segmented24", "batch", "BASELINE", {})
+    arms = prepared.compile(baseline, lambda _: baseline, balanced_key="control")
+    key = policy.DENSE_CYCLIC_PHASE_ARM
+    assert key in arms and f"{key}_materialized" in arms
+    assert {arm.recipe.frontier_bits for arm in arms.values() if arm.recipe is not None} == {3}
+    assert prepared.request.inventory == [dict(device=device, free_bytes=1 << 20) for device in (7, 3)]
+    assert prepared.request.deadline == 12345.0 and prepared.request.max_seconds == 300
+    assert prepared.request.output is policy.TraversalOutput.requested(archive)
+    assert prepared.excluded[policy.DENSE_PRIME_PHASE_ARM]["reason"] == "PRIME_PHASE_NATIVE_ABI_UNAVAILABLE"
+    unsupported = policy.TraversalRequest.build(
+        graph, "balanced", "auto", request.output, {}, {}, {}, world=2, compact_allowed=True,
+    )
+    empty = policy.preliminary_traversal_candidates(
+        unsupported, lambda: pytest.fail("unsupported codecs must retain the lazy exact fallback"),
+    )
+    assert empty.dense is None and not empty.coordinate_arms and empty.request.inventory is None
 
 
 @pytest.mark.parametrize("preset,expected", [("balanced", "compact"), ("maxmemory", "exact")])
@@ -818,6 +888,239 @@ def test_prime_phase_word_bound_retains_labels_and_equal_multiset_phase_certific
     assert _prime_phase_transition_words(coordinates) == words
     assert _prime_phase_transition_words(coordinates, limit=words) == words
     assert _prime_phase_transition_words(coordinates, limit=words - 1) is None
+
+
+def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(monkeypatch):
+    from multigpubfs import affine_coordinates, memory_admission as policy
+
+    graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", policy.DENSE_COLOR_ABI,
+        policy.LOCAL_DIRECT_RANK_ABI,
+    ), True)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    diagnostics = {}
+    original = affine_coordinates.compile_matrix_coordinates
+    compiler_options = []
+
+    def compile_matrix(actual, **options):
+        compiler_options.append(options)
+        return original(actual, **options)
+
+    monkeypatch.setattr(affine_coordinates, "compile_matrix_coordinates", compile_matrix)
+
+    def catalog(*, env=None, features=features, world=2, archive=False):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", features, env or {}, {}, lambda: [dict(free_bytes=1 << 20)] * world,
+            adapter="matrix", compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
+            deadline=12345.0,
+        )
+
+    # Supply a future monotonic deadline without running any separate pilot.
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 100.0)
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    assert len(plans) == 4 and arm.rank_domain == 3
+    certificate = arm.recipe.evidence()["coordinate_certificate"]
+    assert certificate == dict(prime=3, origin=[1], pivot_columns=[0], basis=[[1]], move_linear=[[[2]]],
+                               move_deltas=[[1]], domain=3, adapter="matrix-left-gx",
+                               domain_kind="invariant-affine-hull", full_reachable_orbit_certified=False)
+    assert sum(map(len, graph.exact_layers(3))) == 2  # Hull3 does not certify three reachable vertices.
+    assert diagnostics["reachability"] == "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"
+    assert compiler_options[-1]["precompress"] is False and compiler_options[-1]["deadline"] == 12345.0
+    for plan in plans.values():
+        _, env = plan.memory.compile_launch({})
+        assert env[policy.DENSE_AFFINE_ENV] == "matrix"
+        assert plan.recipe.certificate == certificate
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    assert catalog(world=1).memory.workers.local_direct_rank == "1"
+    assert catalog(features=dict(features, **{policy.BITMAP_AFFINE_ABI: False})) is None
+    assert diagnostics["reason"] == "AFFINE_NATIVE_ABI_UNAVAILABLE"
+    for env in ({policy.DENSE_AFFINE_ENV: "0"}, {policy.DENSE_AFFINE_ENV: "cyclic"},
+                {policy.DENSE_CYCLIC_PHASE_ENV: "1"}):
+        assert catalog(env=env) is None
+    assert catalog(env={policy.DENSE_AFFINE_ENV: "matrix"}) is not None
+    assert catalog(archive=True) is None
+    archived = catalog(archive=True, features=dict(features, bitmap_dense_product_archive_v1=True))
+    assert {plan.recipe.frontier_bits for plan in (archived, *archived.alternatives)} == {3}
+    assert any(plan.recipe.generation == "materialized" for plan in archived.alternatives)
+    monkeypatch.setattr(policy, "_affine_transition_words", lambda *_: None)
+    assert catalog().memory.workers.direct_rank == "0"
+    assert catalog(world=1) is None
+    assert catalog(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 20000.0)
+    assert catalog() is None
+    assert diagnostics["status"] == "ANALYSIS_UNVERIFIED"
+    assert diagnostics["reason"] == "AFFINE_COMPILE_DEADLINE"
+
+
+def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monkeypatch):
+    from dataclasses import replace
+    from hashlib import sha256
+    import json
+
+    from multigpubfs import affine_coordinates, memory_admission as policy
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    moves = []
+    for axis in range(3):
+        matrix = [int(i == j) for i in range(4) for j in range(4)]
+        matrix[4 * axis + 3] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_LAYOUT_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.DENSE_COLOR_ABI,
+    ), True)
+    original = affine_coordinates.AffineCoordinates.compile_layout
+    checked = []
+
+    def proposal(source, hardware, **options):
+        checked.append((hardware.owner_axes, options.get("deadline")))
+        plan = original(source, hardware, **options)
+        changed = certify_affine_basis(source, ((1, 0, 0), (0, 1, 1), (0, 0, 1)))
+        # A deterministic exact proposal tests the executable boundary; its
+        # model score is not asserted to predict Push performance.
+        return replace(plan, coordinates=changed, transform=changed.transform,
+                       inverse_transform=changed.inverse_transform)
+
+    monkeypatch.setattr(affine_coordinates.AffineCoordinates, "compile_layout", proposal)
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 100.0)
+    diagnostics = {}
+
+    def catalog(*, capabilities=features, world=2, env=None, free=1 << 20):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=True, diagnostics=diagnostics, deadline=12345.0,
+            topology=(True, (0,) * world),
+        )
+
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    canonical = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    codec = next(codec for codec in policy.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    assert len(plans) == 8 and checked[-1] == ((0,), 12345.0)
+    for key, plan in plans.items():
+        if plan.recipe.coordinates != codec:
+            continue
+        recipe = plan.recipe.evidence()
+        request = plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_LAYOUT_ENV]
+        payload = json.loads(request)
+        assert payload["owner_axes"] == [0] and len(request.encode("utf-8")) <= 24 << 10
+        assert recipe["coordinate_request_digest"] == sha256(request.encode()).hexdigest()
+        assert recipe["coordinate_certificate"]["layout"]["canonical"] == arm.recipe.certificate
+        assert recipe["coordinate_control"] == policy.DENSE_LAYOUT_CONTROLS[key]
+        assert recipe["coordinate_control"] in plans
+        proposal_evidence = recipe["coordinate_proposal"]
+        assert proposal_evidence["status"] == "MODEL_PROPOSAL_ONLY"
+        assert proposal_evidence["model_target"] == "XOR_PULL_SOURCE_GROUPS"
+        assert proposal_evidence["actual_generation"] == (
+            "MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else "MATERIALIZED_AFFINE_PUSH")
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    no_layout = catalog(capabilities=dict(features, **{policy.BITMAP_AFFINE_LAYOUT_ABI: False}))
+    assert all(plan.recipe.coordinates == canonical for plan in (no_layout, *no_layout.alternatives))
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_ABI_UNAVAILABLE"
+    assert catalog(world=3) is not None
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED"
+    assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
+    assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION"
+    # The canonical three planes fit24B; Q additionally owns4*r*r=36B.
+    assert catalog(free=24) is not None
+    assert diagnostics["layout_proposal"]["status"] == "EXCLUDED"
+    assert diagnostics["layout_proposal"]["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [60, 60]
+    monkeypatch.setattr(policy, "AFFINE_LAYOUT_REQUEST_BYTES", 1)
+    assert catalog() is not None
+    assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT"
+
+
+def test_structural_matrix_catalog_uses_native_bridge_not_full_ambient_coordinates(monkeypatch):
+    from multigpubfs import affine_coordinates, matrix_native_bridge, memory_admission as policy
+    from multigpubfs.execution_selection import admission_only_execution_eligible
+
+    graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
+                                        ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
+                                   [1, 0, 0, 0, 1, 0, 0, 0, 1])
+    codec = policy.MATRIX_STRUCTURAL_COORDINATES
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, codec.capability, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.DENSE_COLOR_ABI,
+    ), True)
+    bridge = matrix_native_bridge.compile_matrix_structural_bridge(graph, features)
+    diagnostics = {}
+
+    def catalog(*, capabilities=features, env=None, free=1 << 20):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * 2,
+            adapter="matrix-structural", compact_allowed=True, diagnostics=diagnostics,
+        )
+
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    assert len(plans) == 4 and arm.rank_domain == bridge.coordinates.domain == 8
+    for plan in plans.values():
+        proof = plan.recipe.evidence()
+        assert proof["coordinate_certificate"] == bridge.certificate()
+        assert proof["coordinate_compilation"]["canonical_certificate"] == bridge.canonical_certificate()
+        assert proof["coordinate_compilation"]["metadata_floor_bytes"] == bridge.metadata_floor_bytes
+        assert proof["coordinate_compilation"]["measured_speed_status"] == "UNVERIFIED"
+        assert plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_ENV] == "matrix-structural"
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    assert admission_only_execution_eligible(codec.candidate)
+    assert catalog(capabilities=dict(features, **{codec.capability: False})) is None
+    assert diagnostics["reason"] == "AFFINE_NATIVE_ABI_UNAVAILABLE"
+    assert catalog(env={policy.DENSE_AFFINE_ENV: "matrix"}) is None
+    assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
+    assert catalog(free=bridge.metadata_floor_bytes + 23) is None
+    assert diagnostics["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [
+        bridge.metadata_floor_bytes + 24] * 2
+    assert catalog(free=bridge.metadata_floor_bytes + 24) is not None
+
+    def work_limit(*_args, **_options):
+        raise affine_coordinates.AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")
+
+    monkeypatch.setattr(matrix_native_bridge, "compile_matrix_coordinates", work_limit)
+    arm = catalog()
+    assert arm is not None  # Canonical analysis failure is no memory/compatibility proof.
+    compilation = arm.recipe.evidence()["coordinate_compilation"]
+    assert compilation["canonical_certificate"] is None
+    assert compilation["canonical_analysis_exclusion"] == "AFFINE_COMPILE_WORK_LIMIT"
+    assert diagnostics["native_admission_required"] is True
+
+
+def test_affine_catalog_discovers_cyclic_and_symbol_adapters_without_graph_names():
+    from multigpubfs import memory_admission as policy
+    from multigpubfs.affine_coordinates import compile_permutation_coordinates
+
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+    ), True)
+    # Reflection fixes the start but acts nontrivially after the rotation.
+    graph = GraphDefinition.permutation([[1, 2, 0], [0, 2, 1]], [0, 1, 1], name="unlisted-fixture")
+    diagnostics = {}
+    arms = policy.automatic_coordinate_arms(
+        graph, "maxmemory", features, {}, {}, lambda: [dict(free_bytes=1 << 20)] * 2,
+        compact_allowed=True, diagnostics=diagnostics,
+    )
+    assert {arm.recipe.coordinates.worker_value for arm in arms} == {"cyclic", "permutation"}
+    for arm in arms:
+        assert arm.recipe.certificate["domain_kind"] == "invariant-affine-hull"
+        assert arm.recipe.certificate["full_reachable_orbit_certified"] is False
+        assert diagnostics[arm.recipe.candidate]["native_admission_required"] is True
+    coordinate = compile_permutation_coordinates(graph)
+    words = 4 + graph.generator_count * (len(coordinate.basis) + len(coordinate.basis) ** 2)
+    assert policy._affine_transition_words(coordinate, limit=words) == words
+    assert policy._affine_transition_words(coordinate, limit=words - 1) is None
 
 
 def test_certified_ranked_dense_checks_weakest_rank_and_keeps_overrides():
@@ -1876,6 +2179,11 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     ("SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_REQUEST_LIMIT", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_AFFINE_LAYOUT_WORK_LIMIT", None, None, "ADMISSION_UNVERIFIED"),
     ("GENERIC_DISTRIBUTED_NO_CAPACITY", None, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", 8, False, "NATIVE_ADMISSION_REFUSED"),
     ("REQUESTED_BATCH_EXCEEDS_ADMISSION", None, None, "ADMISSION_UNVERIFIED"),
@@ -2677,3 +2985,151 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
         assert arms_at(floor, archive=True) == {}
         assert set(arms_at(3072 // world, archive=True)) == {key}
         assert arms_at(floor, capabilities=caps) == {}
+
+
+def test_affine_binary_generation_compiler_preserves_labels_and_native_mode_bounds():
+    from multigpubfs.memory_admission import affine_binary_program
+
+    def proof(maps, deltas):
+        width = len(maps[0])
+        return dict(prime=2, basis=[[int(i == j) for j in range(width)] for i in range(width)],
+                    move_linear=maps, move_deltas=deltas)
+
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    # Zero and duplicate original actions remain separate program entries.
+    xor = proof([identity] * 4, [[0, 0, 0], [1, 0, 0], [1, 0, 0], [0, 1, 0]])
+    observed = affine_binary_program(xor)
+    assert (observed["mode"], observed["program_words"], observed["mixed_rank_action"]) == ("xor-masks-v1", 4, False)
+    assert observed["original_generators"] == 4 and observed["changed_rows"] == [0] * 4
+    assert observed["labels"] == "original-order-including-zero-and-duplicates"
+    sparse = proof([[[1, 1, 0], [0, 1, 0], [0, 0, 1]]], [[0, 1, 0]])
+    assert affine_binary_program(sparse)["mode"] == "binary-delta-rows-v1"
+    assert affine_binary_program(sparse)["program_words"] == 9
+    # A dense binary action can still execute the smaller historical program.
+    tagged = proof([[[0]]], [[1]])
+    assert affine_binary_program(tagged)["mode"] == "tagged-affine-v1"
+    assert affine_binary_program(tagged)["program_words"] == 6
+    assert affine_binary_program(tagged, limit=5) is None
+    limit = proof([[[1]]] * 8192, [[1]] * 8192)
+    assert affine_binary_program(limit)["program_words"] == 8192
+    limit["move_linear"].append([[1]])
+    limit["move_deltas"].append([0])
+    assert affine_binary_program(limit) is None
+    for malformed in (dict(xor, prime=True), dict(xor, move_linear=[None]),
+                      dict(xor, move_linear=[[None]]), dict(xor, move_deltas=[None])):
+        assert affine_binary_program(malformed) is None
+
+
+def test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit(monkeypatch):
+    from multigpubfs import memory_admission as policy
+
+    moves = []
+    for axis in range(10):
+        matrix = [int(i == j) for i in range(11) for j in range(11)]
+        matrix[11 * axis + 10] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(11, 1, moves, [0] * 10 + [1])
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.LOCAL_DIRECT_RANK_ABI, policy.DENSE_LOCAL_COLOR_ABI, policy.DENSE_COLOR_ABI,
+    ), True)
+    # Native binary masks have an independent program budget. A full tagged
+    # table refusal cannot discard the already certified physical rank codec.
+    monkeypatch.setattr(policy, "_affine_transition_words", lambda *_: None)
+    diagnostics = {}
+
+    def catalog(world=2, *, env=None, free=1 << 20, capabilities=features):
+        diagnostics.clear()
+        arm = policy.automatic_affine_coordinates(
+            graph, "maxmemory", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=world > 1, diagnostics=diagnostics,
+        )
+        return {} if arm is None else {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+
+    for world in (1, 2):
+        plans = catalog(world)
+        binaries = [plan for plan in plans.values() if plan.recipe.operator is not None]
+        assert binaries and all(plan.memory.workers.direct_rank == "1" for plan in binaries)
+        assert all(plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_BINARY_ENV] == "1" for plan in binaries)
+        assert any(plan.recipe.frontier_bits == 2 for plan in binaries)
+        assert all(plan.recipe.expansion == "push" for plan in binaries)  # No actual Pull ABI.
+        if world == 1:
+            assert all(plan.recipe.operator is not None for plan in plans.values())
+            assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "0"}) == {}
+        else:
+            assert plans[codec.candidate].recipe.generation == "materialized"
+            plain = catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "0"})
+            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+            plain = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "0"})
+            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+        forced = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"})
+        assert forced and all(plan.recipe.operator is not None for plan in forced.values())
+        # Per-plan program bytes are charged before choosing the color index.
+        # Only the two-bit program fits; the refused three-plane control does
+        # not suppress the executable alternative before live admission.
+        budget = 360 if world == 1 else 224
+        tight = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"}, free=budget)
+        assert set(tight) == {f"{codec.candidate}_binary_colors"}
+        assert next(iter(tight.values())).recipe.operator_certificate["program_bytes"] == 80
+        refused = diagnostics["plans_excluded"][f"{codec.candidate}_binary"]
+        assert refused["minimum_storage_bytes_by_rank"] == [464 if world == 1 else 272] * world
+        assert diagnostics["native_admission_required"] is True
+        assert catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"}, free=budget - 1) == {}
+        assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}) == {}
+        assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION"
+    with_pull = dict(features, bitmap_dense_xor_pull_v1=True)
+    plans = catalog(capabilities=with_pull)
+    assert f"{codec.candidate}_binary_pull" in plans
+    assert f"{codec.candidate}_binary_pull" not in catalog(
+        env={"MGBFS_DENSE_XOR_PULL": "0"}, capabilities=with_pull)
+
+
+def test_affine_grouped_pull_catalog_charges_exact_program_and_rejects_scalar_fallback():
+    from multigpubfs import memory_admission as policy
+
+    moves = []
+    for axis in range(12):
+        matrix = [int(i == j) for i in range(13) for j in range(13)]
+        matrix[13 * axis + 12] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(13, 1, moves, [0] * 12 + [1])
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        "bitmap_dense_xor_pull_v1", "bitmap_dense_xor_grouped_pull_v1",
+    ), True)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    key, scalar = f"{codec.candidate}_binary_pull_grouped", f"{codec.candidate}_binary_pull"
+    diagnostics = {}
+
+    def catalog(*, world=2, free=1 << 20, capabilities=features):
+        diagnostics.clear()
+        arm = policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=True, diagnostics=diagnostics,
+        )
+        return {} if arm is None else {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+
+    plans = catalog()
+    plan = plans[key]
+    assert plan.recipe.pull_grouping == (2, 12, 264)
+    assert plan.recipe.execution_control == scalar
+    assert policy.affine_binary_pull_groups(plan.recipe.certificate, 2) == (2, 12, 264)
+    _, env = plan.memory.compile_launch({})
+    assert env["MGBFS_DENSE_XOR_PULL"] == "auto" and env["MGBFS_DENSE_XOR_PULL_GROUPED"] == "1"
+    assert plans[scalar].memory.compile_launch({})[1]["MGBFS_DENSE_XOR_PULL_GROUPED"] == "0"
+    assert plans[key].recipe.evidence()["xor_pull_grouped"] is True
+    assert key not in catalog(free=1127)  # 768B planes + 96B masks + 264B append.
+    assert diagnostics["plans_excluded"][key]["minimum_storage_bytes_by_rank"] == [1128, 1128]
+    assert key in catalog(free=1128)
+    assert key not in catalog(world=4)  # 1024 rows per owner would execute scalar CUDA.
+    assert key not in catalog(capabilities=dict(features, bitmap_dense_xor_grouped_pull_v1=False))
+    assert policy.affine_binary_pull_groups(plan.recipe.certificate, 3) is None
+    separate = dict(plan.recipe.certificate, move_linear=plan.recipe.certificate["move_linear"][:2],
+                    move_deltas=[[0] * 12, [0] * 11 + [1]])
+    # Distinct 2048-row source tiles have no shared source group.
+    assert policy.affine_binary_pull_groups(separate, 1) is None

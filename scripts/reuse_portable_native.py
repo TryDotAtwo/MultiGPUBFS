@@ -64,6 +64,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
     for status, raw_path in zip(entries, entries):
         path = PurePosixPath(os.fsdecode(raw_path))
         if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.as_posix() in {
+            "README.md",
             ".github/workflows/native-contracts.yml",
             ".github/workflows/package-native.yml",
             ".github/workflows/upload-existing-native-release.yml",

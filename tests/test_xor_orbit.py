@@ -372,7 +372,7 @@ def test_host_layout_compiler_coalesces_heavy_differences_and_preserves_owners(b
 
 
 @pytest.mark.parametrize("boundary", ["one-candidate", "work", "deadline", "nontranslation", "singular",
-                                      "owner", "weights", "binding", "inverse", "selected", "owner-transform"])
+                                      "owner", "weights", "binding", "inverse", "selected", "owner-transform", "request-deadline"])
 def test_host_layout_compiler_has_exact_bounded_refusal_and_control(boundary):
     from dataclasses import replace
     from multigpubfs.affine_coordinates import AffineBudgetExceeded, compile_permutation_coordinates
@@ -405,7 +405,10 @@ def test_host_layout_compiler_has_exact_bounded_refusal_and_control(boundary):
     else:
         plan = coordinates.compile_layout(hardware, maximum_candidates=1)
         certificate = _native_affine_certificate(coordinates)
-        if boundary == "binding":
+        if boundary == "request-deadline":
+            with pytest.raises(AffineBudgetExceeded):
+                plan.native_request(certificate, deadline=0)
+        elif boundary == "binding":
             for field in certificate:
                 altered = dict(certificate)
                 altered.pop(field)

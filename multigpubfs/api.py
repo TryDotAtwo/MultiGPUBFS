@@ -27,7 +27,7 @@ from .launch import (
     _supports_segmented_path, launch_csr_workers, run_graph,
 )
 from .memory_admission import (
-    DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS, TraversalOutput, automatic_dense,
+    DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS, TraversalOutput,
     configure_bitmap_owner_layout, explicit_frontier_environment,
     resolve_traversal_memory,
 )
@@ -638,7 +638,8 @@ class BfsSession:
                     and not any(key in os.environ for key in (
                         "MGBFS_DENSE_PRODUCT_RANK", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN",
                         "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED", "MGBFS_DENSE_CYCLIC_PHASE",
-                        "MGBFS_DENSE_PRIME_PHASE_SPAN",
+                        "MGBFS_DENSE_PRIME_PHASE_SPAN", "MGBFS_DENSE_AFFINE_COORDINATES", "MGBFS_DENSE_AFFINE_LAYOUT",
+                        "MGBFS_DENSE_AFFINE_BINARY",
                     ))
                     and (cluster is not None or os.environ.get("WORLD_SIZE", "1") == "1")):
                 from .path_search import _deadline
@@ -932,43 +933,32 @@ class BfsSession:
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
-                                                   automatic_coordinate_arms,
+                                                   TraversalRequest, preliminary_traversal_candidates,
                                                    DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
                                                    MIXED_INTERVAL_ENV, TraversalArm, bind_traversal_recipe, choose_traversal_fallback,
                                                    compact_hash_pilot_group,
                                                    cold_history_available, cold_history_coordinate_bytes,
-                                                   compile_traversal_arms, mapped_hash_index_budget,
+                                                   mapped_hash_index_budget,
                                                    ranked_dense_owner_arms)
                     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
-                    dense_status = {}
-                    candidate, geometry = automatic_dense(
-                        graph, capabilities, env, manual, load_inventory, compact_allowed=True,
-                        certified_only=self._tune == "full", save_all_states=save_all_states,
-                        diagnostics=dense_status,
+                    request = TraversalRequest.build(
+                        graph, preset, self._tune, output_contract, capabilities, env, manual,
+                        world=len(devices), compact_allowed=len(devices) > 1, same_host=True,
+                        max_seconds=max_seconds, deadline=deadline, inventory=inventory,
                     )
+                    preliminary = preliminary_traversal_candidates(request, load_inventory)
+                    candidate, geometry = preliminary.dense, preliminary.dense_geometry
                     orbit = (dihedral_request(graph, max_seconds) if self._tune == "auto"
                              and not explicit_frontier_environment(env) else None)
                     rotations = (rotation_execution_candidates(graph, max_seconds, preset, env)
                                  if self._tune == "auto" and not save_all_states else {})
-                    excluded = {}
-                    if candidate is None and dense_status:
-                        excluded["ranked_dense"] = dense_status
+                    excluded = preliminary.excluded
                     if orbit is not None and save_all_states:
                         excluded["dihedral_dense"] = {"status": "UNSUPPORTED_ARCHIVE"}
                         orbit = None
                     domain, certified = geometry or (None, False)
-                    automatic = self._tune == "auto"
-                    coordinate_status = {}
-                    coordinate_arms = (automatic_coordinate_arms(
-                        graph, preset, capabilities, env, manual, load_inventory,
-                        compact_allowed=len(devices) > 1, save_all_states=save_all_states,
-                        diagnostics=coordinate_status,
-                    ) if automatic else ())
-                    for key, status in coordinate_status.items():
-                        excluded.update(status.get("plans_excluded", {}))
-                        if status.get("status") == "EXCLUDED":
-                            excluded[key] = status
+                    automatic = request.automatic
 
                     def host_budget():
                         from .host_memory import inventory as host_inventory
@@ -1009,13 +999,9 @@ class BfsSession:
                             if budgets:
                                 tmpfs_budget = budgets[0]
 
-                    configurations = compile_traversal_arms(
-                        graph, preset, baseline, resolve, capabilities, env, balanced_key="current",
-                        automatic=automatic, compact_allowed=automatic and len(devices) > 1,
-                        save_all_states=save_all_states, world=len(devices),
-                        dense=candidate, dense_geometry=geometry, dense_inventory=inventory, host_budget=host_budget,
-                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, same_host=True,
-                        coordinate_arms=coordinate_arms, excluded=excluded,
+                    configurations = preliminary.compile(
+                        baseline, resolve, balanced_key="current", host_budget=host_budget,
+                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, excluded=excluded,
                     )
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"

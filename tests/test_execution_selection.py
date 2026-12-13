@@ -4015,3 +4015,235 @@ def test_cyclic_phase_two_bit_capacity_recipe_binds_all_axes_and_preserves_unver
     assert not confirms_execution(evidence, production)  # No timing certificate from admission.
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
     assert evidence["speed_status"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("issue", [None, "no-stamps", "different-batch", "different-generation",
+                                   "different-canonical", "contradictory-native", "no-control"])
+def test_affine_layout_requires_actual_same_generation_canonical_measurement(issue):
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_COORDINATES, AFFINE_LAYOUT_COORDINATES
+
+    canonical = next(codec.candidate for codec in AFFINE_COORDINATES if codec.worker_value == "matrix")
+    changed = next(codec.candidate for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    certificate = {"domain": 1 << 24, "adapter": "matrix-left-gx"}
+    geometry = [dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=4096, state_bytes=8)] * 2
+    sizes = _layers(18)
+    rows = [dict(candidate=key, scope="MATCHED_PREFIX", last_depth=18, layer_sizes=sizes,
+                 states=sum(sizes), rank_geometry=geometry, admitted_batches=[512, 512],
+                 native_seconds=seconds, commit_seconds=seconds,
+                 cyclic_phase_rank={"generation": "materialized", "certificate": proof})
+            for key, seconds, proof in (
+                (canonical, 4.0, certificate), (changed, 2.0, {"layout": {"canonical": certificate}}))]
+    recipes = {key: dict(generation="materialized", frontier_bits=3, logical_owners=[0, 1])
+               for key in (canonical, changed)}
+    evidence = {"status": "INCONCLUSIVE", "candidates": [canonical, changed], "dense_plan_recipes": recipes}
+    stamps = {canonical: [i * 4.0 / 18 for i in range(19)], changed: [i * 2.0 / 18 for i in range(19)]}
+    if issue == "no-stamps":
+        stamps = {}
+    elif issue == "different-batch":
+        rows[1]["admitted_batches"] = [256, 256]
+    elif issue == "different-generation":
+        recipes[changed]["generation"] = "direct"
+    elif issue == "different-canonical":
+        rows[1]["cyclic_phase_rank"]["certificate"]["layout"]["canonical"] = {"domain": 123}
+    elif issue == "contradictory-native":
+        rows[1]["native_seconds"] = 5.0
+    elif issue == "no-control":
+        rows[0]["candidate"] = "unrelated"
+    winner, result = selection._choose_measured("balanced", rows, evidence, stamps)
+    assert winner == (changed if issue is None else rows[0]["candidate"])
+    comparison = result["coordinate_layout_comparisons"][changed]
+    if issue is None:
+        assert comparison["control"] == canonical
+        assert comparison["actual_generation"] == "MATERIALIZED_AFFINE_PUSH"
+        assert comparison["model_target"] == "XOR_PULL_SOURCE_GROUPS"
+        assert comparison["timing_basis"] == "post_start_commit_seconds"
+    else:
+        assert isinstance(comparison, str)
+    assert not selection.admission_only_execution_eligible(changed)
+
+
+def test_affine_layout_production_binds_all_rank_certificate_request_and_generation():
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_LAYOUT_COORDINATES, coordinate_dense_recipes
+
+    codec = next(codec for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    domain = 1 << 24
+    certificate = {"prime": 2, "domain": domain, "layout": {"canonical_digest": "c" * 64}}
+    recipe = replace(coordinate_dense_recipes(codec)[f"{codec.candidate}_materialized"],
+                     certificate=certificate, request="{\"schema\":1}", logical_owners=(0, 1)).evidence()
+    rows = domain // 2
+    ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
+                  bitmap_affine_coordinates=certificate, bitmap_logical_owner=owner,
+                  bitmap_owner_rows=rows, bitmap_storage_bits_per_state=3,
+                  bitmap_storage_bytes=24 * ((rows + 63) // 64)) for owner in range(2)]
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    assert selection._coordinate_recipe_evidence(report, domain, recipe) is not None
+    ranks[-1] = dict(ranks[-1], bitmap_affine_coordinates=dict(certificate, prime=True))
+    assert selection._coordinate_recipe_evidence(report, domain, recipe) is None
+    ranks[-1] = dict(ranks[0], bitmap_logical_owner=1)
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_request_digest=None)) is None
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_control="unrelated")) is None
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="direct")) is None
+
+
+@pytest.mark.parametrize("mode", ["xor", "sparse", "tagged"])
+def test_coordinate_binary_recipe_binds_actual_generation_on_every_rank(mode):
+    from copy import deepcopy
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs import memory_admission as policy
+
+    width = 1 if mode == "tagged" else 3
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    if mode == "sparse":
+        matrix[0][1] = 1
+    elif mode == "tagged":
+        matrix[0][0] = 0
+    domain = 1 << width
+    certificate = dict(prime=2, basis=[[int(i == j) for j in range(width)] for i in range(width)],
+                       move_linear=[matrix], move_deltas=[[1] + [0] * (width - 1)], domain=domain)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    recipe = replace(policy.coordinate_dense_recipes(codec)[f"{codec.candidate}_binary"],
+                     certificate=certificate, operator_certificate=policy.affine_binary_program(certificate),
+                     logical_owners=(0, 1)).evidence()
+    ranks = _mixed_pull_ranks(domain, moves=1)
+    for rank in ranks:
+        rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                    bitmap_affine_binary_generation=recipe["generation_operator"]["certificate"],
+                    bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24)
+        rank["packet_transport"]["mixed_rank_action"] = mode != "xor"
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    observed = selection._coordinate_recipe_evidence(report, domain, recipe)
+    assert observed is not None
+    assert observed["generation"] == ("compact-xor" if mode == "xor" else "compact-mixed")
+    assert observed["generation_operator"]["certificate"]["mode"] == {
+        "xor": "xor-masks-v1", "sparse": "binary-delta-rows-v1", "tagged": "tagged-affine-v1"}[mode]
+    for issue in ("different-mode", "boolean-schema", "wrong-action", "wrong-label-count"):
+        changed = deepcopy(report)
+        last = changed["segment_memory_by_rank"][-1]
+        if issue == "different-mode":
+            last["bitmap_affine_binary_generation"]["mode"] = "not-the-executed-program"
+        elif issue == "boolean-schema":
+            last["bitmap_affine_binary_generation"]["schema"] = True
+        elif issue == "wrong-action":
+            last["packet_transport"]["mixed_rank_action"] = mode == "xor"
+        else:
+            last["product_route_generators"] = 2
+        assert selection._coordinate_recipe_evidence(changed, domain, recipe) is None, issue
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="materialized")) is None
+    altered = deepcopy(recipe)
+    altered["generation_operator"]["certificate"]["schema"] = True
+    assert selection._coordinate_recipe_evidence(report, domain, altered) is None
+
+
+@pytest.mark.parametrize("preset,fault", [("balanced", None), ("maxmemory", None),
+                                           ("balanced", "no-pull"), ("balanced", "different-batch")])
+def test_compiled_coordinate_binary_pull_requires_executed_policy_and_its_push_control(preset, fault):
+    from dataclasses import replace
+    from multigpubfs import memory_admission as policy
+
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    push, pull = f"{codec.candidate}_binary", f"{codec.candidate}_binary_pull"
+    domain, width = 1 << 22, 22
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    certificate = dict(prime=2, basis=matrix, move_linear=[matrix, matrix],
+                       move_deltas=[[int(j == i) for j in range(width)] for i in range(2)], domain=domain)
+    program = policy.affine_binary_program(certificate)
+    recipes = {key: replace(template, certificate=certificate, operator_certificate=program,
+                            logical_owners=(0, 1)).evidence()
+               for key, template in policy.coordinate_dense_recipes(codec).items() if key in (push, pull)}
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=8)
+
+    def launch(candidate, _target, depth, _deadline):
+        is_pull = candidate == pull
+        seconds = 2.5 if candidate == "current" else (2.0 if preset == "maxmemory" else 0.5) if is_pull else 1.0
+        report = _prefix_report(depth, seconds, [(2 if is_pull else 4) << 30] * 2)
+        if candidate == "current":
+            return report
+        ranks = _mixed_pull_ranks(domain, batch=256 if is_pull and fault == "different-batch" else 512)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                        bitmap_affine_binary_generation=program, bitmap_storage_bits_per_state=3,
+                        bitmap_storage_bytes=24 * ((domain // 2 + 63) // 64))
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if is_pull and fault != "no-pull":
+                rank.update(dense_first_pull_depth=1, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                            dense_pull_action="xor", dense_pull_peer_planes_per_rank=1,
+                            dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", push, pull), preset, monotonic() + 3, launch,
+        dense_domains={push: domain, pull: domain}, dense_recipes=recipes,
+    )
+    assert selected == (push if fault else pull)
+    if fault:
+        assert not isinstance(evidence.get("coordinate_pull_comparisons", {}).get(pull), dict)
+    else:
+        assert evidence["coordinate_pull_comparisons"][pull]["control"] == push
+        production = launch(pull, None, evidence["matched_depth"] + 1, None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][-1]["bitmap_affine_binary_generation"] = dict(program, mode="tagged-affine-v1")
+        assert not confirms_execution(evidence, production)
+
+
+@pytest.mark.parametrize("fault", [None, "inactive", "wrong-program", "no-scalar-control", "contradictory-native"])
+def test_compiled_grouped_binary_pull_needs_actual_grouped_kernel_and_scalar_control(fault):
+    from dataclasses import replace
+    from multigpubfs import memory_admission as policy
+
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    push = f"{codec.candidate}_binary"
+    scalar, grouped = f"{push}_pull", f"{push}_pull_grouped"
+    domain, width = 1 << 22, 22
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    certificate = dict(prime=2, basis=matrix, move_linear=[matrix] * 3,
+                       move_deltas=[[int(j == i) for j in range(width)] for i in range(3)], domain=domain)
+    program = policy.affine_binary_program(certificate)
+    grouping = policy.affine_binary_pull_groups(certificate, 2)
+    assert grouping == (2, 3, 120)
+    recipes = {key: replace(template, certificate=certificate, operator_certificate=program,
+                            pull_grouping=grouping if key == grouped else None,
+                            logical_owners=(0, 1)).evidence()
+               for key, template in policy.coordinate_dense_recipes(codec).items() if key in (push, scalar, grouped)}
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=8)
+
+    def launch(candidate, _target, depth, _deadline):
+        seconds = {"current": 2.5, push: 1.2, scalar: 1.0, grouped: 0.5}[candidate]
+        native = 2.0 if candidate == grouped and fault == "contradictory-native" else seconds
+        report = _prefix_report(depth, native)
+        report["layer_committed_seconds"] = [i * seconds / depth for i in range(depth + 1)]
+        if candidate == "current":
+            return report
+        ranks = _mixed_pull_ranks(domain, moves=3)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                        bitmap_affine_binary_generation=program, bitmap_storage_bits_per_state=3,
+                        bitmap_storage_bytes=24 * ((domain // 2 + 63) // 64))
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if candidate != push:
+                rank.update(dense_first_pull_depth=1, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                            dense_pull_action="xor", dense_pull_peer_planes_per_rank=1,
+                            dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+            if candidate == grouped:
+                rank.update(dense_xor_pull_grouped_active=fault != "inactive",
+                            dense_xor_pull_grouping=list(grouping if fault != "wrong-program" else (2, 3, 128)))
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    candidates = ("current", push, grouped) if fault == "no-scalar-control" else ("current", push, scalar, grouped)
+    selected, evidence = choose_execution(
+        _binary_graph(), candidates, "balanced", monotonic() + 3, launch,
+        dense_domains={key: domain for key in recipes}, dense_recipes=recipes,
+    )
+    assert selected == (grouped if fault is None else push if fault == "no-scalar-control" else scalar)
+    if fault is None:
+        assert evidence["coordinate_pull_comparisons"][grouped]["control"] == scalar
+        assert evidence["selected_cyclic_phase_rank"]["pull"]["grouping"] == grouping
+        production = launch(grouped, None, evidence["matched_depth"] + 1, None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][-1]["dense_xor_pull_grouped_active"] = False
+        assert not confirms_execution(evidence, production)
+    else:
+        assert not isinstance(evidence.get("coordinate_pull_comparisons", {}).get(grouped), dict)

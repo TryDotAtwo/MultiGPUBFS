@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_BITS_ENV,
+                               coordinate_environment_keys,
                                LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
 from .preset_policy import maxmemory_slowdown_limit
@@ -145,6 +146,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
     frontier = "dense" if dense is not None else "queue"
     if (env.get("MGBFS_BITMAP_FRONTIER", frontier) != frontier or env.get(DENSE_COLOR_BITS_ENV) not in (None, "3")
         or env.get(MIXED_INTERVAL_ENV, interval_setting) != interval_setting
+        or any(env.get(key, "0") != "0" for key in coordinate_environment_keys())
         or dense is None and (env.get("MGBFS_DENSE_ADJACENT_RANK") == "1" or any(key in env for key in (
             "MGBFS_SEGMENT_BITMAP_OWNER_SUFFIX", "MGBFS_BITMAP_DENSE_PREFIX",
         )))
@@ -160,6 +162,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
             "MGBFS_SEGMENT_WIDE_SENDER_FILTER",
             "MGBFS_SEGMENT_BITMAP_OWNER_ORDER", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
             "MGBFS_SEGMENT_DENSE_OWNER_ADAPT", LOCAL_DIRECT_RANK_ENV,
+            "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
         )) or env.get("MGBFS_SEGMENT_FULL_HISTORY", retention) != retention):
         return None
     backend = profile["memory_backend"]

@@ -849,21 +849,51 @@ def test_registry_hash_replay_respects_live_lookup_bound(monkeypatch, registry_c
             assert recipe.settings["MGBFS_SEGMENT_HASH_SERIES"] == "1"
 
 
-@pytest.mark.parametrize("env", [
-    {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0", "MGBFS_SEGMENT_HASH_HOST_BYTES": str(128 << 20)},
-    {"MGBFS_BITMAP_FRONTIER": "dense"},
-    {"MGBFS_DENSE_PRODUCT_RANK": "1"},
-    {"MGBFS_DENSE_ADJACENT_RANK": "1"},
+@pytest.mark.parametrize("env, admitted", [
+    ({}, True),
+    ({key: "0" for key in (
+        "MGBFS_DENSE_CYCLIC_PHASE", "MGBFS_DENSE_PRIME_PHASE_SPAN",
+        "MGBFS_DENSE_AFFINE_COORDINATES", "MGBFS_DENSE_AFFINE_LAYOUT", "MGBFS_DENSE_AFFINE_BINARY",
+        "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
+    )}, True),
+    ({"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0", "MGBFS_SEGMENT_HASH_HOST_BYTES": str(128 << 20)}, False),
+    ({"MGBFS_BITMAP_FRONTIER": "dense"}, False),
+    ({"MGBFS_DENSE_PRODUCT_RANK": "1"}, False),
+    ({"MGBFS_DENSE_ADJACENT_RANK": "1"}, False),
+    ({"MGBFS_DENSE_CYCLIC_PHASE": "1"}, False),
+    ({"MGBFS_DENSE_CYCLIC_PHASE": "auto"}, False),
+    ({"MGBFS_DENSE_PRIME_PHASE_SPAN": "1"}, False),
+    ({"MGBFS_DENSE_AFFINE_COORDINATES": "matrix"}, False),
+    ({"MGBFS_DENSE_AFFINE_COORDINATES": "unsupported"}, False),
+    ({"MGBFS_DENSE_AFFINE_LAYOUT": "{}"}, False),
+    ({"MGBFS_DENSE_AFFINE_LAYOUT": "unsupported"}, False),
+    ({"MGBFS_DENSE_AFFINE_BINARY": "1"}, False),
+    ({"MGBFS_DENSE_AFFINE_BINARY": "unsupported"}, False),
+    ({"MGBFS_DENSE_XOR_PULL": "auto"}, False),
+    ({"MGBFS_DENSE_XOR_PULL_GROUPED": "1"}, False),
+    ({"MGBFS_DENSE_XOR_PULL_GROUPED": "unsupported"}, False),
 ])
-def test_registry_does_not_replay_with_unrecorded_worker_overrides(monkeypatch, registry_case, env):
+def test_registry_replay_respects_unrecorded_worker_overrides(monkeypatch, registry_case, env, admitted):
     case = registry_case
+    probes = []
+
+    def graph_plan(command, **_):
+        assert admitted, "must refuse before admission"
+        probes.append(command[1])
+        return CompletedProcess(command, 0, stdout=json.dumps({"plan": case["plan"], "owner_cuts": case["cuts"]}))
+
     monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
-    monkeypatch.setattr(profile_selection, "query", lambda *_, **__: pytest.fail("must refuse before admission"))
-    recipe, _ = profile_selection.select_registry_recipe(
+    monkeypatch.setattr(profile_selection, "query", graph_plan)
+    recipe, status = profile_selection.select_registry_recipe(
         {"source": str(case["catalog"]), "sha256": None}, case["graph"], "balanced", "fake-native",
         env, case["capabilities"], time.monotonic() + 5,
         hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
         inventory=lambda: case["inventory"], packet_address=None,
         catalog=json.loads(case["catalog"].read_bytes()),
     )
-    assert recipe is None
+    if admitted:
+        assert recipe is not None and probes == ["graph-plan"]
+        assert status["status"] == "LIVE_ADMITTED_REGISTRY_PROFILE"
+        assert status["evidence_sha256"] == case["evidence"]
+    else:
+        assert recipe is None and not probes

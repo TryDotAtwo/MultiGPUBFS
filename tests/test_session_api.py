@@ -174,7 +174,7 @@ def test_balanced_interval_arms_pin_only_uniform_worker_group(tmp_path, monkeypa
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory([False, not all_ranks_cold]))
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (6, False)))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
@@ -256,7 +256,7 @@ def test_balanced_archive_generator_pair_reuses_only_warm_ranks(tmp_path, monkey
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _graph, _native, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
@@ -388,7 +388,7 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, {}))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (ranked, (1 << 30, False)))
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", graph_plan)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: {"n": 2})
@@ -498,7 +498,7 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {"MGBFS_SEGMENT_STRATEGY": "batch"}))
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(api, "run_graph", run_graph)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
@@ -584,7 +584,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: inventory)
     capabilities = {"graph_save_all_states_v1": True} if archive_without_pilots else {}
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, capabilities))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
@@ -728,7 +728,7 @@ def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monke
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(api, "run_graph", run_graph)
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api.generic_session.Pool, "release_memory", release)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, features))
@@ -1876,17 +1876,75 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("prime_span", [False, True])
-def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, prime_span):
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural", "binary", "grouped"])
+def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
     from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, memory_admission
     from multigpubfs import profile_selection
 
-    graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
-             GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
-    layers = graph.exact_layers(9)
-    if prime_span:
+    prime_span = coordinate_kind == "prime"
+    layout = coordinate_kind == "layout"
+    structural = coordinate_kind == "structural"
+    grouped = coordinate_kind == "grouped"
+    binary = coordinate_kind in ("binary", "grouped")
+    if structural:
+        graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
+                                            ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
+                                       [1, 0, 0, 0, 1, 0, 0, 0, 1])
+    elif layout or binary:
+        from dataclasses import replace
+        from multigpubfs.affine_coordinates import AffineCoordinates
+        from multigpubfs.physical_coordinates import certify_affine_basis
+
+        moves = []
+        axes = 12 if grouped else 3
+        for axis in range(axes):
+            matrix = [int(i == j) for i in range(axes + 1) for j in range(axes + 1)]
+            matrix[(axes + 1) * axis + axes] = 1
+            moves.append((matrix, 2))
+        graph = GraphDefinition.matrix(axes + 1, 1, moves, [0] * axes + [1])
+        original = AffineCoordinates.compile_layout
+
+        def proposal(source, hardware, **options):
+            plan = original(source, hardware, **options)
+            changed = certify_affine_basis(source, ((1, 0, 0), (0, 1, 1), (0, 0, 1)))
+            return replace(plan, coordinates=changed, transform=changed.transform,
+                           inverse_transform=changed.inverse_transform)
+
+        if layout:
+            monkeypatch.setattr(AffineCoordinates, "compile_layout", proposal)
+    elif coordinate_kind == "affine":
+        graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    else:
+        graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
+                 GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
+    layers = graph.exact_layers(4096 if grouped else 9)
+    if structural:
+        codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, codec.capability,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        domain, certificate = 8, None
+    elif binary:
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_BINARY_ABI,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
+        domain, certificate = (4096 if grouped else 8), None
+        if grouped:
+            features_prime += ("bitmap_dense_xor_pull_v1", "bitmap_dense_xor_grouped_pull_v1")
+    elif layout:
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_LAYOUT_ABI,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+        domain, certificate = 8, None
+    elif coordinate_kind == "affine":
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
+        domain = 3
+        certificate = dict(prime=3, origin=[1], pivot_columns=[0], basis=[[1]], move_linear=[[[2]]],
+                           move_deltas=[[1]], domain=3, adapter="matrix-left-gx",
+                           domain_kind="invariant-affine-hull", full_reachable_orbit_certified=False)
+    elif prime_span:
         features_prime = (memory_admission.BITMAP_PRIME_PHASE_ABI,)
         codec = memory_admission.PRIME_PHASE_COORDINATES
         domain = 3
@@ -1901,10 +1959,19 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory_admission.DENSE_COLOR_ABI,
         *features_prime,
     ), True)
-    selected = f"{codec.candidate}_materialized"
+    selected = (f"{codec.candidate}_binary_pull_grouped" if grouped else
+                f"{codec.candidate}_binary" if binary else f"{codec.candidate}_materialized")
     inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
+    requests = []
+    requested_recipe = {}
+    prepare = memory_admission.preliminary_traversal_candidates
+
+    def preliminary(request, load_inventory):
+        prepared = prepare(request, load_inventory)
+        requests.append(prepared.request)
+        return prepared
 
     def launch(actual, output, *, _native_env, **options):
         if options.get("_prepare_execution_env"):
@@ -1914,26 +1981,68 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
         ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
                       bitmap_logical_owner=rank, bitmap_owner_rows=domain // 2 + (rank < domain % 2),
-                      bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24) for rank in range(2)]
-        if certificate is not None:
+                      bitmap_storage_bits_per_state=3,
+                      bitmap_storage_bytes=24 * ((domain // 2 + (rank < domain % 2) + 63) // 64))
+                 for rank in range(2)]
+        proof = requested_recipe.get("coordinate_certificate", certificate)
+        if proof is not None:
             for rank in ranks:
-                rank[codec.certificate_field] = certificate
+                rank[codec.certificate_field] = proof
+        if binary:
+            for owner, rank in enumerate(ranks):
+                rank.update(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                            bitmap_owner_page=0, product_route_generators=actual.generator_count,
+                            frontier_tile_index={"prefix_layout": "flat"},
+                            bitmap_affine_binary_generation=requested_recipe["generation_operator"]["certificate"],
+                            packet_transport=dict(
+                                protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                                wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                                destination_rank_logical_owner=owner, tx_exchange_slots=3, rx_exchange_slots=3,
+                                producer_slots=2, producer_rows=512, tx_pack_stream_separate=True,
+                                rx_unpack_stream_separate=True, adjacent_rank_action=False,
+                                product_rank_action=True, mixed_rank_action=False,
+                                rank_prefilter_policy="off", rank_prefilter_enabled=False))
+                if grouped:
+                    rank.update(dense_pull_layers=2, dense_first_pull_depth=1, dense_pull_action="xor",
+                                dense_pull_exchange="all_gather", dense_pull_peer_planes_per_rank=1,
+                                dense_pull_exchange_workspace_bytes_per_rank=domain // 8,
+                                dense_xor_pull_grouping=list(requested_recipe["xor_pull_grouping"]),
+                                dense_xor_pull_grouped_active=True)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
                     graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
 
     def choose(_graph, candidates, _preset, _end, _probe, **options):
+        assert requests[-1].deadline == _end
+        assert requests[-1].graph.digest() == _graph.digest()
+        assert requests[-1].inventory == inventory
+        assert requests[-1].world == 2 and requests[-1].same_host
+        assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         recipes = options["dense_recipes"]
-        expected = set(memory_admission.DENSE_COORDINATE_RECIPES) if prime_span else {
-            key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
-            if recipe.coordinates.candidate == memory_admission.DENSE_CYCLIC_PHASE_ARM
-        }
+        expected_codecs = ((next(c for c in memory_admission.AFFINE_COORDINATES if c.worker_value == "matrix"), codec)
+                           if layout or structural else
+                           (memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
+                           if prime_span else (codec,))
+        expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
+                    if recipe.coordinates in expected_codecs and (recipe.operator is None or binary)
+                    and (grouped or recipe.expansion == "push")}
         assert set(recipes) == expected
-        assert recipes[selected]["generation"] == "materialized"
+        assert recipes[selected]["generation"] == ("direct" if binary else "materialized")
         assert recipes[codec.candidate]["generation"] == "direct"
-        if prime_span:
+        if certificate is not None:
             assert recipes[selected]["coordinate_certificate"] == certificate
         assert selected in candidates
-        return selected, dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+        requested_recipe.update(recipes[selected])
+        decision = dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+        if grouped:
+            decision["coordinate_pull_comparisons"] = {
+                selected: {"control": memory_admission.DENSE_COORDINATE_PULL_CONTROLS[selected]}}
+        if layout:
+            # The selector's measurement policy has independent cases. This
+            # fixture supplies a chosen control to exercise only public dispatch
+            # and actual production receipt consumption, with no speed claim.
+            decision["coordinate_layout_comparisons"] = {
+                selected: {"control": memory_admission.DENSE_LAYOUT_CONTROLS[selected]}}
+        return selected, decision
 
     # Disable the separate analytic answer path, so this observes the actual
     # public recipe -> preflight -> selector -> launch boundary.
@@ -1942,7 +2051,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     monkeypatch.setattr(api, "run_graph", launch)
     monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (generic, features))
-    monkeypatch.setattr(api, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", preliminary)
     monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
                         lambda _g, _n, plan, *_a, **_k: (dict.fromkeys(plan, True), {}))
@@ -1953,14 +2063,21 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     with open_session(devices=(0, 1), output_root=tmp_path) as session:
         result = session.bfs(graph)
     assert len(executed) == 1
-    assert executed[0][codec.environment] == "1"
-    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+    assert executed[0][codec.environment] == codec.worker_value
+    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary else "0")
+    if binary:
+        assert executed[0][memory_admission.DENSE_AFFINE_BINARY_ENV] == "1"
+    if grouped:
+        assert executed[0]["MGBFS_DENSE_XOR_PULL_GROUPED"] == "1"
+    if layout:
+        assert json.loads(executed[0][memory_admission.DENSE_AFFINE_LAYOUT_ENV])["owner_axes"] == [0]
     evidence = result.report["execution_selection"]
-    assert evidence["dense_plan_recipes"][selected]["generation"] == "materialized"
+    assert evidence["dense_plan_recipes"][selected]["generation"] == ("direct" if binary else "materialized")
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
-    assert evidence.get("production_direct_rank_confirmed") is None
+    assert evidence.get("production_direct_rank_confirmed") is (True if binary else None)
     assert evidence["speed_status"] == "UNVERIFIED"
-    if prime_span:
+    certificate = requested_recipe.get("coordinate_certificate", certificate)
+    if certificate is not None:
         from copy import deepcopy
 
         # Every certificate item is consumed at the production boundary, rather
@@ -1973,5 +2090,5 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
             assert not execution_selection.confirms_execution(selection, changed), field
             assert selection["production_cyclic_phase_rank_confirmed"] is False
         changed = deepcopy(result.report)
-        changed["segment_memory_by_rank"][-1][codec.certificate_field]["rank"] = True
+        changed["segment_memory_by_rank"][-1][codec.certificate_field]["prime"] = True
         assert not execution_selection.confirms_execution(deepcopy(evidence), changed)
