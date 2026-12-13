@@ -4015,3 +4015,74 @@ def test_cyclic_phase_two_bit_capacity_recipe_binds_all_axes_and_preserves_unver
     assert not confirms_execution(evidence, production)  # No timing certificate from admission.
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
     assert evidence["speed_status"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("issue", [None, "no-stamps", "different-batch", "different-generation",
+                                   "different-canonical", "contradictory-native", "no-control"])
+def test_affine_layout_requires_actual_same_generation_canonical_measurement(issue):
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_COORDINATES, AFFINE_LAYOUT_COORDINATES
+
+    canonical = next(codec.candidate for codec in AFFINE_COORDINATES if codec.worker_value == "matrix")
+    changed = next(codec.candidate for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    certificate = {"domain": 1 << 24, "adapter": "matrix-left-gx"}
+    geometry = [dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=4096, state_bytes=8)] * 2
+    sizes = _layers(18)
+    rows = [dict(candidate=key, scope="MATCHED_PREFIX", last_depth=18, layer_sizes=sizes,
+                 states=sum(sizes), rank_geometry=geometry, admitted_batches=[512, 512],
+                 native_seconds=seconds, commit_seconds=seconds,
+                 cyclic_phase_rank={"generation": "materialized", "certificate": proof})
+            for key, seconds, proof in (
+                (canonical, 4.0, certificate), (changed, 2.0, {"layout": {"canonical": certificate}}))]
+    recipes = {key: dict(generation="materialized", frontier_bits=3, logical_owners=[0, 1])
+               for key in (canonical, changed)}
+    evidence = {"status": "INCONCLUSIVE", "candidates": [canonical, changed], "dense_plan_recipes": recipes}
+    stamps = {canonical: [i * 4.0 / 18 for i in range(19)], changed: [i * 2.0 / 18 for i in range(19)]}
+    if issue == "no-stamps":
+        stamps = {}
+    elif issue == "different-batch":
+        rows[1]["admitted_batches"] = [256, 256]
+    elif issue == "different-generation":
+        recipes[changed]["generation"] = "direct"
+    elif issue == "different-canonical":
+        rows[1]["cyclic_phase_rank"]["certificate"]["layout"]["canonical"] = {"domain": 123}
+    elif issue == "contradictory-native":
+        rows[1]["native_seconds"] = 5.0
+    elif issue == "no-control":
+        rows[0]["candidate"] = "unrelated"
+    winner, result = selection._choose_measured("balanced", rows, evidence, stamps)
+    assert winner == (changed if issue is None else rows[0]["candidate"])
+    comparison = result["coordinate_layout_comparisons"][changed]
+    if issue is None:
+        assert comparison["control"] == canonical
+        assert comparison["actual_generation"] == "MATERIALIZED_AFFINE_PUSH"
+        assert comparison["model_target"] == "XOR_PULL_SOURCE_GROUPS"
+        assert comparison["timing_basis"] == "post_start_commit_seconds"
+    else:
+        assert isinstance(comparison, str)
+    assert not selection.admission_only_execution_eligible(changed)
+
+
+def test_affine_layout_production_binds_all_rank_certificate_request_and_generation():
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_LAYOUT_COORDINATES, coordinate_dense_recipes
+
+    codec = next(codec for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+    domain = 1 << 24
+    certificate = {"prime": 2, "domain": domain, "layout": {"canonical_digest": "c" * 64}}
+    recipe = replace(coordinate_dense_recipes(codec)[f"{codec.candidate}_materialized"],
+                     certificate=certificate, request="{\"schema\":1}", logical_owners=(0, 1)).evidence()
+    rows = domain // 2
+    ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
+                  bitmap_affine_coordinates=certificate, bitmap_logical_owner=owner,
+                  bitmap_owner_rows=rows, bitmap_storage_bits_per_state=3,
+                  bitmap_storage_bytes=24 * ((rows + 63) // 64)) for owner in range(2)]
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    assert selection._coordinate_recipe_evidence(report, domain, recipe) is not None
+    ranks[-1] = dict(ranks[-1], bitmap_affine_coordinates=dict(certificate, prime=True))
+    assert selection._coordinate_recipe_evidence(report, domain, recipe) is None
+    ranks[-1] = dict(ranks[0], bitmap_logical_owner=1)
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_request_digest=None)) is None
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_control="unrelated")) is None
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="direct")) is None

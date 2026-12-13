@@ -1876,7 +1876,7 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine"])
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout"])
 def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
@@ -1884,13 +1884,39 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     from multigpubfs import profile_selection
 
     prime_span = coordinate_kind == "prime"
-    if coordinate_kind == "affine":
+    layout = coordinate_kind == "layout"
+    if layout:
+        from dataclasses import replace
+        from multigpubfs.affine_coordinates import AffineCoordinates
+        from multigpubfs.physical_coordinates import certify_affine_basis
+
+        moves = []
+        for axis in range(3):
+            matrix = [int(i == j) for i in range(4) for j in range(4)]
+            matrix[4 * axis + 3] = 1
+            moves.append((matrix, 2))
+        graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+        original = AffineCoordinates.compile_layout
+
+        def proposal(source, hardware, **options):
+            plan = original(source, hardware, **options)
+            changed = certify_affine_basis(source, ((1, 0, 0), (0, 1, 1), (0, 0, 1)))
+            return replace(plan, coordinates=changed, transform=changed.transform,
+                           inverse_transform=changed.inverse_transform)
+
+        monkeypatch.setattr(AffineCoordinates, "compile_layout", proposal)
+    elif coordinate_kind == "affine":
         graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
     else:
         graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
                  GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
     layers = graph.exact_layers(9)
-    if coordinate_kind == "affine":
+    if layout:
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_LAYOUT_ABI,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
+        domain, certificate = 8, None
+    elif coordinate_kind == "affine":
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_MIXED_WIDE_ABI)
         codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
         domain = 3
@@ -1917,6 +1943,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
     requests = []
+    requested_recipe = {}
     prepare = memory_admission.preliminary_traversal_candidates
 
     def preliminary(request, load_inventory):
@@ -1933,9 +1960,10 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
                       bitmap_logical_owner=rank, bitmap_owner_rows=domain // 2 + (rank < domain % 2),
                       bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24) for rank in range(2)]
-        if certificate is not None:
+        proof = requested_recipe.get("coordinate_certificate", certificate)
+        if proof is not None:
             for rank in ranks:
-                rank[codec.certificate_field] = certificate
+                rank[codec.certificate_field] = proof
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
                     graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
 
@@ -1946,7 +1974,9 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         assert requests[-1].world == 2 and requests[-1].same_host
         assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         recipes = options["dense_recipes"]
-        expected_codecs = ((memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
+        expected_codecs = ((next(c for c in memory_admission.AFFINE_COORDINATES if c.worker_value == "matrix"), codec)
+                           if layout else
+                           (memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
                            if prime_span else (codec,))
         expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
                     if recipe.coordinates in expected_codecs}
@@ -1956,7 +1986,15 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         if certificate is not None:
             assert recipes[selected]["coordinate_certificate"] == certificate
         assert selected in candidates
-        return selected, dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+        requested_recipe.update(recipes[selected])
+        decision = dict(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED", selected=selected)
+        if layout:
+            # The selector's measurement policy has independent cases. This
+            # fixture supplies a chosen control to exercise only public dispatch
+            # and actual production receipt consumption, with no speed claim.
+            decision["coordinate_layout_comparisons"] = {
+                selected: {"control": memory_admission.DENSE_LAYOUT_CONTROLS[selected]}}
+        return selected, decision
 
     # Disable the separate analytic answer path, so this observes the actual
     # public recipe -> preflight -> selector -> launch boundary.
@@ -1979,11 +2017,14 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     assert len(executed) == 1
     assert executed[0][codec.environment] == codec.worker_value
     assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+    if layout:
+        assert json.loads(executed[0][memory_admission.DENSE_AFFINE_LAYOUT_ENV])["owner_axes"] == [0]
     evidence = result.report["execution_selection"]
     assert evidence["dense_plan_recipes"][selected]["generation"] == "materialized"
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
     assert evidence.get("production_direct_rank_confirmed") is None
     assert evidence["speed_status"] == "UNVERIFIED"
+    certificate = requested_recipe.get("coordinate_certificate", certificate)
     if certificate is not None:
         from copy import deepcopy
 

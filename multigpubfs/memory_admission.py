@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import json
 from math import factorial, prod
+from hashlib import sha256
 from typing import Literal, TypeAlias, TypedDict
 
 from .host_memory import (
@@ -168,6 +169,7 @@ def preliminary_traversal_candidates(request, load_inventory):
         graph, request.preset, capabilities, env, options, inventory,
         compact_allowed=request.compact_allowed, save_all_states=request.output is TraversalOutput.STATE_ARCHIVE,
         diagnostics=coordinate_status, deadline=request.deadline,
+        topology=(request.same_host, request.rank_nodes),
     ) if request.automatic else ())
     for key, status in coordinate_status.items():
         excluded.update(status.get("plans_excluded", {}))
@@ -202,6 +204,9 @@ DENSE_PRIME_PHASE_ENV = "MGBFS_DENSE_PRIME_PHASE_SPAN"
 DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
 BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
 DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
+BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
+DENSE_AFFINE_LAYOUT_ENV = "MGBFS_DENSE_AFFINE_LAYOUT"
+AFFINE_LAYOUT_REQUEST_BYTES = 24 << 10
 
 
 @dataclass(frozen=True)
@@ -216,6 +221,9 @@ class DenseCoordinateCodec:
     selection_reason: str
     certificate_field: str | None = None
     worker_value: str = "1"
+    request_environment: str | None = None
+    request_worker_field: str | None = None
+    canonical_candidate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +238,9 @@ class DenseTraversalRecipe:
     color_control: bool = False
     logical_owners: tuple[int, ...] = ()
     certificate: dict | None = None
+    request: str | None = None
+    coordinate_control: str | None = None
+    proposal: dict | None = None
 
     def evidence(self):
         evidence = {
@@ -240,11 +251,23 @@ class DenseTraversalRecipe:
         if self.coordinates.certificate_field is not None:
             evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
                             coordinate_certificate=self.certificate)
+        if self.coordinates.request_environment is not None:
+            proposal = None if self.proposal is None else dict(
+                self.proposal, actual_generation=("MIXED_AFFINE_PUSH" if self.generation == "direct" else
+                                                  "MATERIALIZED_AFFINE_PUSH"))
+            evidence.update(coordinate_plan=self.candidate,
+                            coordinate_request_digest=(sha256(self.request.encode("utf-8")).hexdigest()
+                                                       if self.request is not None else None),
+                            coordinate_control=self.coordinate_control, coordinate_proposal=proposal)
         return evidence
 
     def lower(self, memory):
         workers = replace(memory.workers, **{self.coordinates.worker_field: self.coordinates.worker_value},
                           direct_rank="1" if self.generation == "direct" else "0")
+        if self.coordinates.request_worker_field is not None:
+            if self.request is None:
+                raise ValueError("COORDINATE_NATIVE_REQUEST_REQUIRED")
+            workers = replace(workers, **{self.coordinates.request_worker_field: self.request})
         if self.frontier_bits == 2 or self.color_control:
             workers = replace(workers, dense_color_bits=str(self.frontier_bits), xor_pull="0",
                               dense_prefix="flat", dense_active_index="0")
@@ -265,27 +288,49 @@ AFFINE_COORDINATES = tuple(
         "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
     ) for adapter in ("matrix", "cyclic", "permutation")
 )
+AFFINE_LAYOUT_COORDINATES = tuple(
+    DenseCoordinateCodec(
+        f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
+        "affine-layout-v1", "CERTIFIED_AFFINE_LAYOUT_PROPOSAL", codec.certificate_field, codec.worker_value,
+        DENSE_AFFINE_LAYOUT_ENV, "affine_layout", codec.candidate,
+    ) for codec in AFFINE_COORDINATES
+)
+
+
+def coordinate_environment_keys():
+    return frozenset(key for codec in DENSE_COORDINATE_CODECS
+                     for key in (codec.environment, codec.request_environment) if key is not None)
+
+
 # The legacy identity allows either generation only for old callers/receipts.
 # Newly compiled plans always bind one concrete generation before any pilot.
 
 
 def coordinate_dense_recipes(codec):
     """Finite executable generation/frontier products for a negotiated exact codec."""
-    return {
-        recipe.candidate: recipe for recipe in (
-            DenseTraversalRecipe(codec.candidate, codec, None),
-            DenseTraversalRecipe(f"{codec.candidate}_materialized", codec, "materialized"),
-            DenseTraversalRecipe(f"{codec.candidate}_colors_control", codec, "direct",
-                                 color_control=True),
-            DenseTraversalRecipe(f"{codec.candidate}_colors", codec, "direct", 2,
-                                 f"{codec.candidate}_colors_control"),
-        )
-    }
+    templates = (
+        DenseTraversalRecipe(codec.candidate, codec, None),
+        DenseTraversalRecipe(f"{codec.candidate}_materialized", codec, "materialized"),
+        DenseTraversalRecipe(f"{codec.candidate}_colors_control", codec, "direct", color_control=True),
+        DenseTraversalRecipe(f"{codec.candidate}_colors", codec, "direct", 2,
+                             f"{codec.candidate}_colors_control"),
+    )
+    if codec.canonical_candidate is not None:
+        templates = tuple(replace(
+            recipe, control=None,
+            coordinate_control=codec.canonical_candidate + recipe.candidate[len(codec.candidate):],
+        ) for recipe in templates)
+    return {recipe.candidate: recipe for recipe in templates}
 
 
-DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES, *AFFINE_COORDINATES)
+DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
+                           *AFFINE_COORDINATES, *AFFINE_LAYOUT_COORDINATES)
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
+}
+DENSE_LAYOUT_CONTROLS = {
+    key: recipe.coordinate_control for key, recipe in DENSE_COORDINATE_RECIPES.items()
+    if recipe.coordinate_control is not None
 }
 
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
@@ -558,7 +603,7 @@ def explicit_frontier_environment(env):
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
                or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV,
                           "MGBFS_DENSE_XOR_PULL_GROUPED")
-               for key in env if key not in infrastructure)
+               for key in env if key not in infrastructure) or env.get(DENSE_AFFINE_LAYOUT_ENV) not in (None, "0")
 
 
 def mixed_interval_generation_version(ranks):
@@ -943,7 +988,7 @@ def _affine_transition_words(coordinates, limit=8192):
 
 def automatic_affine_coordinates(graph, preset, capabilities, env, options, load_inventory, *,
                                  adapter, compact_allowed=False, save_all_states=False,
-                                 diagnostics=None, deadline=None):
+                                 diagnostics=None, deadline=None, topology=None):
     """Offer only the actual native physical affine adapter, preserving its hull semantics."""
     def reject(reason, *, status="EXCLUDED", **details):
         if diagnostics is not None:
@@ -1022,15 +1067,111 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         diagnostics.update(reachability=("FULL_TRANSLATION_ORBIT_CERTIFICATE" if coordinates.full_orbit else
                                         "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"),
                            native_coordinate_certificate=certificate)
-    return _coordinate_dense_catalog(
+    canonical = _coordinate_dense_catalog(
         graph, preset, codec, coordinates, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics,
         storage_refusal="AFFINE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
     )
+    if canonical is None:
+        return None
+    layout_status = {}
+    layout = _automatic_affine_layout(
+        graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
+        direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
+        deadline=deadline, topology=topology,
+    )
+    if diagnostics is not None:
+        diagnostics["layout_proposal"] = layout_status
+        diagnostics.setdefault("plans_excluded", {}).update(layout_status.get("plans_excluded", {}))
+        if layout is None and layout_status:
+            diagnostics["plans_excluded"][f"{codec.candidate}_layout"] = layout_status
+    if layout is None:
+        return canonical
+    return replace(canonical, alternatives=(*canonical.alternatives, layout, *layout.alternatives))
+
+
+def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
+                             capabilities, env, ranks, *, direct, save_all_states, diagnostics,
+                             deadline=None, topology=None):
+    """Propose one proved Q; only the matched native pilot may establish benefit.
+
+    Host search targets XOR Pull source groups. This ABI actually executes
+    tagged MIXED_AFFINE_PUSH, so the model is only a bounded proposal source.
+    """
+    def reject(reason, *, status="EXCLUDED", **details):
+        diagnostics.update(status=status, reason=reason, **details)
+        return None
+
+    codec = next(item for item in AFFINE_LAYOUT_COORDINATES
+                 if item.canonical_candidate == canonical_codec.candidate)
+    if capabilities.get(codec.capability) is not True:
+        return reject("AFFINE_LAYOUT_NATIVE_ABI_UNAVAILABLE")
+    world, remaining = len(ranks), len(ranks)
+    owner_count = 0
+    while remaining > 1 and remaining % coordinates.prime == 0:
+        owner_count += 1
+        remaining //= coordinates.prime
+    if remaining != 1 or owner_count > len(coordinates.basis):
+        return reject("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED", world=world, prime=coordinates.prime)
+    from .affine_coordinates import AffineBudgetExceeded
+    from .physical_coordinates import AffineLayoutHardware
+
+    hardware_description = {
+        "topology": topology, "world": world, "owner_axes": list(range(owner_count)),
+        "ranks": [{key: row.get(key) for key in ("device", "compute_major", "compute_minor", "sm_count")}
+                  for row in ranks],
+    }
+    hardware_key = sha256(json.dumps(hardware_description, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    hardware = AffineLayoutHardware(owner_axes=tuple(range(owner_count)), hardware_key=hardware_key)
+    try:
+        layout = coordinates.compile_layout(hardware, deadline=deadline)
+        # The helper independently proves Q/Qinv and canonical binding and owns
+        # the only native request serializer, including its 24KiB UTF8 bound.
+        request = layout.native_request(canonical_certificate, deadline=deadline)
+    except AffineBudgetExceeded as error:
+        return reject(str(error), status="ANALYSIS_UNVERIFIED")
+    except ValueError as error:
+        return reject(str(error))
+    width = len(coordinates.basis)
+    identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
+    if layout.transform == identity:
+        return reject("NO_NONIDENTITY_MODEL_PROPOSAL", search_stop_reason=layout.search_stop_reason)
+    if len(request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES:
+        return reject("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
+    changed = layout.coordinates
+    request_value = json.loads(request)
+    proof = dict(
+        schema=1, convention="u=Qz", transform=[list(row) for row in layout.transform],
+        inverse_transform=[list(row) for row in layout.inverse_transform], owner_axes=list(layout.owner_axes),
+        projection=[list(row) for row in changed.P], canonical=canonical_certificate,
+        canonical_digest=request_value["canonical_digest"], execution_status="NATIVE_EXPLICIT_LAYOUT_V1",
+        measured_speed_status="UNVERIFIED", source_group_cost_evidence="COST_MODEL_ONLY",
+    )
+    certificate = dict(
+        canonical_certificate,
+        basis=[[changed.B[column][axis] for column in range(len(coordinates.origin))] for axis in range(width)],
+        move_linear=[[list(row) for row in matrix] for matrix in changed.M],
+        move_deltas=[list(row) for row in changed.c], layout=proof,
+    )
+    proposal = dict(
+        status="MODEL_PROPOSAL_ONLY", model_target="XOR_PULL_SOURCE_GROUPS",
+        actual_generation="MIXED_AFFINE_PUSH" if direct else "MATERIALIZED_AFFINE_PUSH",
+        measured_speed_status="UNVERIFIED", hardware_key=hardware_key,
+        baseline_model_cost=layout.baseline_cost.total, proposed_model_cost=layout.selected_cost.total,
+        candidate_count=layout.candidate_count, search_stop_reason=layout.search_stop_reason,
+        requires_matched_canonical_pilot=True,
+    )
+    return _coordinate_dense_catalog(
+        graph, preset, codec, changed, capabilities, env, ranks, direct=direct,
+        save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
+        request=request, proposal=proposal, metadata_bytes=4 * width * width,
+        storage_refusal="AFFINE_LAYOUT_PLANES_AND_METADATA_EXCEED_RANK_VRAM",
+    )
 
 
 def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,
-                              compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None):
+                              compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None,
+                              topology=None):
     """Use the same bounded exact-coordinate catalog in local and external sessions."""
     arms = []
     for codec, compile_coordinates in (
@@ -1051,7 +1192,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         arm = automatic_affine_coordinates(
             graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
             compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
-            deadline=deadline,
+            deadline=deadline, topology=topology,
         )
         if diagnostics is not None:
             diagnostics[codec.candidate] = status
@@ -1062,7 +1203,8 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
 
 def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,
                               direct, save_all_states, diagnostics=None,
-                              storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM", certificate=None):
+                              storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM", certificate=None,
+                              request=None, proposal=None, metadata_bytes=0):
     """Compose already certified/negotiated coordinates with executable native operators.
 
     This is not a recognizer: its caller must establish the exact coordinate
@@ -1094,7 +1236,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         local_direct_rank="1" if local else None,
     )
     memory = TraversalMemory("permutation_bitmap", "atomic", codec.selection_reason, options, workers)
-    templates = {key: replace(template, certificate=certificate)
+    templates = {key: replace(template, certificate=certificate, request=request, proposal=proposal)
                  for key, template in coordinate_dense_recipes(codec).items()}
     recipe = replace(templates[codec.candidate],
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
@@ -1125,7 +1267,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     plans, refused = [], unavailable
     for plan, candidate in raw:
         if plan.frontier_bits == 2:
-            floor = _dense_color_storage_floor(owner_rows, budgets, capabilities)
+            floor = _dense_color_storage_floor(
+                owner_rows, [max(0, budget - metadata_bytes) for budget in budgets], capabilities)
             if floor is not None:
                 _, minimum, prefix = floor
                 candidate = replace(candidate, workers=replace(candidate.workers, dense_prefix=prefix))
@@ -1134,6 +1277,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                            for rows in owner_rows]
         else:
             minimum = planes
+        minimum = [size + metadata_bytes for size in minimum]
         if any(size > budget for size, budget in zip(minimum, budgets)) or plan.frontier_bits == 2 and floor is None:
             refused[plan.candidate] = {
                 "status": "CAPACITY_SCREEN_REFUSED",
@@ -1335,7 +1479,11 @@ DENSE_COLOR_CONTROLS = {
     DENSE_INTERVAL_COLOR_ARM: DENSE_INTERVAL_COLOR_CONTROL,
     **{name: recipe.control for name, recipe in DENSE_COORDINATE_RECIPES.items() if recipe.control is not None},
 }
-DENSE_COLOR_ARMS = frozenset((*DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.values()))
+DENSE_COLOR_ARMS = frozenset((
+    *DENSE_COLOR_CONTROLS, *DENSE_COLOR_CONTROLS.values(),
+    *(key for key, recipe in DENSE_COORDINATE_RECIPES.items()
+      if recipe.frontier_bits == 2 or recipe.color_control),
+))
 DENSE_MIXED_INTERVAL_ARM = "ranked_dense_product_interval"
 DENSE_MIXED_INTERVAL_CONTROL = "ranked_dense_product_interval_control"
 DENSE_WEIGHTED_INTERVAL_ARM = "ranked_dense_weighted_interval"
@@ -1997,6 +2145,7 @@ class WorkerPlan:
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
     affine_coordinates: Literal["matrix", "cyclic", "permutation"] | None = None
+    affine_layout: str | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -2029,6 +2178,7 @@ class WorkerPlan:
             (DENSE_CYCLIC_PHASE_ENV, self.cyclic_phase),
             (DENSE_PRIME_PHASE_ENV, self.prime_phase_span),
             (DENSE_AFFINE_ENV, self.affine_coordinates),
+            (DENSE_AFFINE_LAYOUT_ENV, self.affine_layout),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),
@@ -2740,6 +2890,10 @@ def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inv
                              default_backend="segmented24"):
     """Select storage and pass the same representation options to native admission."""
     options = dict(options)
+    layout_request = env.get(DENSE_AFFINE_LAYOUT_ENV)
+    if layout_request not in (None, "0") and (
+            not isinstance(layout_request, str) or len(layout_request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES):
+        raise ValueError("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
     if bitmap_owner_interval_suffix(graph, options.get("bitmap_owner_layout")) is not None:
         require_bitmap_owner_interval_capability(graph, capabilities)
     backend = options.pop("memory_backend", None)
