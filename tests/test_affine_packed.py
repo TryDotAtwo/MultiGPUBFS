@@ -63,13 +63,13 @@ def _proof():
     return graph, packed.certificate(graph, compile_matrix_coordinates(graph, precompress=False))
 
 
-def _report(proof, *, archive=False):
+def _report(proof, *, archive=False, route_launches=(1, 1)):
     ranks = []
     for rank, device in enumerate((7, 3)):
         execution = dict(generation="cuda-packed-affine-delta-rows-v1", equality="all-key-bytes",
             state_bytes=1, elements=proof["key_bytes"], source_elements=proof["original_elements"],
             program_digest=proof["program_digest"], original_generators=len(proof["original_generators"]),
-            original_output="gpu-original-i64-v1")
+            original_output="gpu-original-i64-v1", route_launches=route_launches[rank])
         if archive:
             execution["archive_output"] = "gpu-original-i64-v1"
         ranks.append(dict(rank=rank, device=device, affine_packed=deepcopy(proof), affine_packed_execution=execution))
@@ -233,6 +233,21 @@ def test_structural_packed_requires_new_host_lowering_capability_before_analysis
                                packed.PACKED_AFFINE_EXPECTED_ENV: "0" * 64}, features)
 
 
+@pytest.mark.parametrize("setting,value", [
+    (policy.DENSE_CYCLIC_PHASE_ENV, "1"), (policy.DENSE_PRIME_PHASE_ENV, "1"),
+    ("MGBFS_DENSE_ADJACENT_RANK", "1"), ("MGBFS_DENSE_XOR_PULL", "mixed-auto"),
+])
+def test_packed_auto_preserves_explicit_coordinate_action_before_analysis(monkeypatch, setting, value):
+    graph, environment = _matrix(), {setting: value}
+    monkeypatch.setattr(policy, "_compile_affine_semantics", lambda *_args, **_kwargs:
+        pytest.fail("explicit coordinate action must prevent packed compilation"))
+    diagnostics = {}
+    assert policy.automatic_packed_affine_hash(graph, "balanced", _features(), environment, {},
+        lambda: pytest.fail("explicit coordinate action must prevent GPU inventory"),
+        adapter="matrix", diagnostics=diagnostics) is None
+    assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION" and environment == {setting: value}
+
+
 def test_missing_capability_or_archive_decoder_keeps_existing_fallback():
     graph = _matrix()
     for features, archive, reason in (({}, False, "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"),
@@ -344,3 +359,41 @@ def test_selection_does_not_confuse_hash_coordinate_proof_with_measured_dense_ra
     report["segment_memory_by_rank"][1]["affine_packed_execution"]["equality"] = "fingerprint"
     assert not confirms_execution(selection, report)
     assert selection["production_affine_packed_confirmed"] is False
+
+
+@pytest.mark.parametrize("bad", [None, "codec", "output"])
+def test_selected_pilot_binds_identity_without_requiring_equal_route_launch_counts(bad):
+    from multigpubfs.execution_selection import _bind_selected_pilot, confirms_execution
+
+    _, proof = _proof()
+    recipe = packed.PackedAffineHashRecipe("matrix", packed.canonical(proof))
+    pilot = dict(_report(proof, route_launches=(1, 0)), status="INCOMPLETE", layer_sizes=[1, 1])
+    selection = dict(selected=recipe.candidate, status="MEASURED", scope="MATCHED_PREFIX",
+        matched_layer_sizes=[1, 1], hash_coordinate_recipes={recipe.candidate: recipe.evidence()})
+    _bind_selected_pilot(selection, {"affine_packed": packed.execution_evidence(pilot, proof)})
+    production = _report(proof, route_launches=(17, 0))
+    other = production["segment_memory_by_rank"][1]["affine_packed_execution"]
+    if bad == "codec":
+        other["generation"] = "cuda-materialized-original-state"
+    elif bad == "output":
+        other["original_output"] = "cpu-relay"
+    assert confirms_execution(selection, production) is (bad is None)
+    assert selection["production_affine_packed_confirmed"] is (bad is None)
+    assert "route_launches" not in selection["selected_affine_packed"]["shape"][0]
+    assert [rank["affine_packed_execution"]["route_launches"]
+            for rank in production["segment_memory_by_rank"]] == [17, 0]
+
+
+@pytest.mark.parametrize("counter", [None, -1, True, 1 << 64])
+def test_packed_execution_requires_real_u64_route_counters(counter):
+    _, proof = _proof()
+    assert packed.execution_evidence(_report(proof, route_launches=(1, counter)), proof) is None
+
+
+@pytest.mark.parametrize("status", ["COMPLETE", "INCOMPLETE"])
+def test_zero_work_and_canceled_prefix_allow_zero_route_counters(status):
+    _, proof = _proof()
+    report = dict(_report(proof, route_launches=(0, 0)), status=status, layer_sizes=[1])
+    assert packed.execution_evidence(report, proof) is not None
+    report["layer_sizes"].append(1)
+    assert packed.execution_evidence(report, proof) is None
