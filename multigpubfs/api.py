@@ -150,7 +150,7 @@ def _execution_catalog_identity(configurations, candidates, geometry_arms):
 def _cached_launch_geometry(report, arm, selection):
     """A complete realized native plan, never an estimated portfolio geometry."""
     from .execution_selection import _rank_geometry
-    from .distributed_launch import _live_hash_owner_plan, hash_recipe_storage
+    from .distributed_launch import _live_hash_owner_plan, hash_archive_recipe, hash_recipe_storage
     from .segmented_profile import batch_profile_geometry
 
     ranks = _rank_geometry(report)
@@ -171,18 +171,22 @@ def _cached_launch_geometry(report, arm, selection):
     plan = dict(report, owner_cuts=None if bitmap else cuts)
     geometry = dict(shards=ranks[0]["shards"], batch=ranks[0]["batch"], bitmap=bitmap,
                     admission=batch_profile_geometry(plan), rank_geometry=ranks)
-    if (not bitmap and report.get("state_archive") is None
-            and _live_hash_owner_plan(report)):
+    archive = hash_archive_recipe(report) if report.get("state_archive") is not None else None
+    if (not bitmap and _live_hash_owner_plan(report, archive=archive is not None)
+            and (report.get("state_archive") is None or archive is not None)):
         geometry["live_hash_owner_map"] = True
+        if archive is not None:
+            geometry["hash_archive_recipe"] = archive
         storage = hash_recipe_storage(report)
         if storage is not None:
             geometry["hash_storage_recipe"] = storage
     return geometry
 
 
-def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geometry, decision):
+def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geometry, decision, *, archive_context=None):
     """Fresh native admission, retaining exact plans or explicit HASH recipes."""
-    from .distributed_launch import _execution_geometry_matches, _execution_graph_plan, hash_recipe_readmission
+    from .distributed_launch import (_execution_geometry_matches, _execution_graph_plan,
+                                    hash_recipe_readmission, readmit_hash_archive)
     from .execution_selection import _rank_geometry
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
     from .segmented_profile import batch_profile_geometry
@@ -200,8 +204,9 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
             definition = directory / "graph.json"
             definition.write_text(graph.to_json(), encoding="utf-8")
             with profile_budget(deadline):
+                prepared = prepare()
                 plan = _execution_graph_plan(
-                    native, prepare(), definition, directory, inventory,
+                    native, prepared, definition, directory, inventory,
                     geometry["shards"], geometry["batch"], raise_refusal=True,
                 )
         if plan is None or not _execution_geometry_matches(
@@ -214,6 +219,13 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
                 and batch_profile_geometry(plan) == geometry["admission"]):
             decision.update(status="HIT", reason="EXACT_NATIVE_GEOMETRY_READMITTED")
             return plan
+        if "hash_archive_recipe" in geometry:
+            context = dict(archive_context or {}, environment=prepared)
+            proof = readmit_hash_archive(geometry, plan, context)
+            if proof is None:
+                decision.update(status="MISS", reason="ARCHIVE_PER_RANK_RECIPE_OR_QUOTA_REFUSED")
+                return None
+            plan = dict(plan, hash_archive_readmission=proof)
         if not geometry["bitmap"] and hash_recipe_readmission(geometry, plan):
             decision.update(status="HIT", reason="HASH_RECIPE_LIVE_GEOMETRY_READMITTED")
             return plan
@@ -226,6 +238,17 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
     except (KeyError, TypeError, ValueError):
         decision.update(status="MISS", reason="CACHED_GEOMETRY_UNVERIFIED")
     return None
+
+
+def _archive_filesystem_identity(directory):
+    # Destination names do not change the original-state output contract.
+    # stat's device identifies the local filesystem; missing identity must not
+    # make two unknown destinations look like the same reusable storage.
+    try:
+        device = directory.stat().st_dev
+    except (OSError, ValueError):
+        return None
+    return ("stat-device-v1", os.name, device) if type(device) is int and device > 0 else None
 
 
 def _completed_archive_disk_bytes(graph, output, report):
@@ -984,6 +1007,7 @@ class BfsSession:
             execution_cache_pressure = None
             execution_cache_decision = {"status": "NOT_CHECKED"}
             execution_replay_geometry = None
+            execution_archive_budget = None
             pilot_attempted = False
 
             def record_execution(report):
@@ -1081,6 +1105,10 @@ class BfsSession:
                             and not selection_budget_expired(selection_deadline))
                 launch_env = env if recipe is None else dict(env, **recipe.settings)
                 options, launch_env = memory.compile_launch(launch_env)
+                if execution_archive_budget is not None and not probing and not prepare_execution:
+                    from .host_memory import STATE_ARCHIVE_DISK_ENV
+
+                    launch_env = dict(launch_env, **{STATE_ARCHIVE_DISK_ENV: str(execution_archive_budget)})
                 if (output_contract.allows_layer_count_pilots and self._tune == "auto" and recipe is None
                         and not probing and not pilot_attempted
                         and not selection_budget_expired(selection_deadline)
@@ -1475,9 +1503,7 @@ class BfsSession:
 
                                 pilot_directory = output.parent.resolve()
                                 pilot_directory.mkdir(parents=True, exist_ok=True)
-                                archive_filesystem = (
-                                    pilot_directory, pilot_directory.stat().st_dev,
-                                )
+                                archive_filesystem = _archive_filesystem_identity(pilot_directory)
                             orbit_recipes = tuple(
                                 (key, json.dumps({field: value for field, value in request.items()
                                                   if field != "max_seconds"}, sort_keys=True))
@@ -1497,14 +1523,19 @@ class BfsSession:
 
                             def cached_execution(key):
                                 nonlocal live, inventory, cached_geometry_restored, cached_native_plan
+                                if key is None:
+                                    execution_cache_decision.update(status="MISS", reason="ARCHIVE_FILESYSTEM_IDENTITY_UNAVAILABLE")
+                                    return None
+                                archive_free = None
                                 saved = self._execution_profiles.get(key)
                                 if saved is None:
                                     execution_cache_decision.update(status="MISS", reason="REQUEST_IDENTITY_NOT_FOUND",
                                                                     existing_profiles=len(self._execution_profiles))
                                 if saved is not None and save_all_states:
                                     required = saved.get("_archive_required_disk_bytes")
+                                    archive_free = disk_usage(pilot_directory).free
                                     if (type(required) is not int or required <= 0
-                                            or disk_usage(pilot_directory).free < required):
+                                            or archive_free < required):
                                         self._execution_profiles.pop(key, None)
                                         execution_cache_decision.update(status="MISS", reason="ARCHIVE_DISK_RESERVE_REFUSED")
                                         return None
@@ -1538,6 +1569,9 @@ class BfsSession:
                                     cached_native_plan = _readmit_cached_execution(
                                         graph, native, configure, live, phase_limit,
                                         saved.get("_execution_cache_geometry"), execution_cache_decision,
+                                        archive_context=(dict(save_all_states=True, disk_free_bytes=archive_free,
+                                            rank_budget_capable=capabilities.get("graph_state_archive_rank_budget_v1") is True)
+                                            if save_all_states else None),
                                     )
                                     if cached_native_plan is None:
                                         self._execution_profiles.pop(key, None)
@@ -1551,7 +1585,7 @@ class BfsSession:
                                         cached_geometry_restored = True
                                 return saved
 
-                            execution_cache_key = identity
+                            execution_cache_key = (None if save_all_states and archive_filesystem is None else identity)
                             saved = cached_execution(execution_cache_key)
                             execution_cache_pressure = _execution_pressure(live)
                             if saved is None:
@@ -1591,6 +1625,9 @@ class BfsSession:
                                 replay_geometry = saved["_execution_cache_geometry"]
                                 if bind_hash_recipe_replay(execution_selection, replay_geometry, cached_native_plan):
                                     execution_replay_geometry = replay_geometry
+                                    if "hash_archive_readmission" in cached_native_plan:
+                                        execution_archive_budget = cached_native_plan[
+                                            "hash_archive_readmission"]["quota_bytes_per_rank"][0]
                                 if cached_geometry_restored:
                                     restored = saved["_execution_cache_geometry"]
                                     execution_selection["live_admission"].update(
@@ -1684,6 +1721,7 @@ class BfsSession:
                 except NativeGraphAdmissionError as error:
                     from .failure_evidence import prepare_admission_retry
 
+                    execution_archive_budget = None
                     if admission_retry is None:
                         raise
                     production_end = None if max_seconds in (None, 0) else started + max_seconds
