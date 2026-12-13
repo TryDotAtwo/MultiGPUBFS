@@ -106,6 +106,10 @@ def _execution_prefix(admission, reports):
     rank_memory = [report.get('segment_memory') for report in reports]
     if all(isinstance(row, dict) for row in rank_memory):
         result['segment_memory_by_rank'] = rank_memory
+        if admission.get('affine_packed') is not None:
+            result['devices'] = list(admission['devices'])
+            result['segment_memory_by_rank'] = [dict(row, rank=index, device=device)
+                for index, (row, device) in enumerate(zip(rank_memory, admission['devices']))]
     result.update(_physical_peak_fields([report.get('_execution_memory') for report in reports]))
     return result
 
@@ -154,7 +158,12 @@ def _execution_graph_plan(native, env, graph_path, directory, inventory, shards,
         from .process_control import check_graph_admission
 
         check_graph_admission(query)
-    return json.loads(query.stdout) if query.returncode == 0 else None
+    result = json.loads(query.stdout) if query.returncode == 0 else None
+    if result is not None and env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
+        from .affine_packed import check_admission
+
+        check_admission(result, env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
+    return result
 
 
 def execution_geometry_arms(graph, native, baseline, env, inventory, deadline, *, scratch=None):
@@ -1146,7 +1155,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if batch is not None:cmd.append(str(batch))
     options={} if resident else {'resident':False}
     p=native_query(cmd,env=admission_env,capture_output=True,text=True,**options)
-    return {'value':json.loads(p.stdout)} if p.returncode==0 else {'error':'EXTERNAL_GLOBAL_ADMISSION_FAILED '+p.stderr[-2000:]}
+    if p.returncode:return {'error':'EXTERNAL_GLOBAL_ADMISSION_FAILED '+p.stderr[-2000:]}
+    value=json.loads(p.stdout)
+    if admission_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
+     from .affine_packed import check_admission
+     check_admission(value,admission_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
+    return {'value':value}
 
    def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None):
     admission_env=_phase_environment(native_env,transport,order,history,lanes,generator)
@@ -1192,6 +1206,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       config['size_profiles']=[{'minimum_frontier':0,'batch':config['plan']['batch'],'generator_backend':profile.get('generator_backend','cuda')}]
      store.put(label+'/config',_with_packet_job_token(config,phase_env))
     config=store.get(label+'/config')
+    if phase_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
+     from .affine_packed import check_admission
+     check_admission(config,phase_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
     if config.get('owner_layout_selection')!=owner_selection:raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PHASE_MISMATCH')
     if phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation':
      rotation_multiset=phase_env.get(WEIGHTED_ROTATION_MULTISET_ENV)=='1'

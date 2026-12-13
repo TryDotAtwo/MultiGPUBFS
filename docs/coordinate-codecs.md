@@ -92,6 +92,24 @@ actual native capability, per-rank live memory admission and output support.
 Recognizing coordinates does not exclude other independently eligible plans.
 Failure of a three-plane screen does not exclude a supported two-bit recipe.
 
+The segmented hash portfolio can lower the same certified affine coordinates
+to exact packed byte keys without a scalar rank or a full Dense arena. For
+`r` digits over `GF(p)`, a key uses `max(1, ceil(r * bit_length(p-1) / 8))`
+bytes. Every byte participates in equality; padding is zero and each digit
+must be below `p`. The hull size remains distinct from the reached count.
+The first native implementation admits bounded Batch plans with keys up to
+24 bytes and one shard. Canonical matrix, exact symbol and complete cyclic
+adapters require their actual native generation and original-output ABIs.
+
+Generation, routing and owner deduplication operate on packed keys on the GPU.
+Samples, terminal states and archives decode on the GPU to the original signed
+integer state format. Source width and resident key width are admitted
+separately. The plan binds the original graph and ordered generator labels,
+coordinate program, packing and output contract across all ranks. Unsupported
+adapters, old native libraries and path/window requests keep an exact compatible
+fallback. Recognizing this representation does not establish a speed or physical
+VRAM improvement; those require a comparable completed run.
+
 Bits per visited/frontier position and bits encoding a phase, symbol or rank
 are different axes. A two-bit frontier does not imply a binary graph.
 

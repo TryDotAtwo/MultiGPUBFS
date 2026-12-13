@@ -240,6 +240,20 @@ impl GenericNativeBfs {
         base.terminal = true;
         Ok(base)
     }
+    pub(crate) fn new_coordinate_buffer_base(
+        device: u32, plan: GenericMemoryPlan, generators: u32,
+    ) -> Result<Self> {
+        if plan.capacity != 1 || plan.state_bytes != 1 || !(1..=24).contains(&plan.elements)
+            || generators == 0 || generators >= 0x7fff_ffff {
+            return Err("AFFINE_PACKED_BASE_SHAPE".into());
+        }
+        // Only shared CUDA resources and tiny buffers. The immutable compiled
+        // coordinate program supplies actions; original matrices are not uploaded.
+        let mut base = Self::new_internal(None, device, plan, 0, 64, false, false, false)?;
+        base.generators = generators;
+        base.terminal = true;
+        Ok(base)
+    }
     fn new_internal(
         graph: Option<&GraphDefinitionV2>,
         device: u32,

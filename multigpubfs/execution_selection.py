@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ._topspin import FrontierUnavailable
+from .affine_packed import PACKED_AFFINE_ARMS, execution_evidence as packed_affine_execution_evidence
 from .memory_admission import (
     BALANCED_COMPACT_CONTROL_ARM,
     COLD_HISTORY_MEDIA,
@@ -152,6 +153,8 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     "BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT", "BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK",
     "BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING",
     "BITMAP_AFFINE_SPARSE_NATIVE_ABI_MISSING",
+    "AFFINE_PACKED_NATIVE_ABI_MISSING", "AFFINE_PACKED_KEY_BYTES_LIMIT", "AFFINE_PACKED_PROGRAM_LIMIT",
+    "AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE", "AFFINE_PACKED_REQUIRES_SEGMENTED_BATCH_TRAVERSAL",
     "BITMAP_AFFINE_BINARY_GROUPED_PULL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_GROUPED_PULL_UNAVAILABLE",
     *("BITMAP_AFFINE_LAYOUT_" + suffix for suffix in (
         "REQUEST_LIMIT", "REQUEST_SHAPE", "BINDING", "CANONICAL_MISMATCH", "MATRIX_SHAPE",
@@ -1203,7 +1206,7 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_joint_shape", "dense_joint_policy",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
-                  "boundary_filter_shape", "generator_counts", "cyclic_phase_rank"):
+                  "boundary_filter_shape", "generator_counts", "cyclic_phase_rank", "affine_packed"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -2483,6 +2486,15 @@ def confirms_execution(selection, report):
         selection.pop("production_hash_generation_parents", None)
     pilot_contract = selection.get("pilot_result_contract")
     requested_contract = selection.get("requested_result_contract", pilot_contract)
+    if selected in PACKED_AFFINE_ARMS:
+        recipe = selection.get("hash_coordinate_recipes", {}).get(selected, {})
+        packed = packed_affine_execution_evidence(
+            report, recipe.get("coordinate_certificate"), archive=requested_contract == "STATE_ARCHIVE")
+        expected_packed = selection.get("selected_affine_packed")
+        confirmed = packed is not None and (expected_packed is None or packed == expected_packed)
+        selection["production_affine_packed_confirmed"] = confirmed
+        if not confirmed:
+            return False
     if pilot_contract is not None:
         selection["archive_performance_status"] = "UNVERIFIED"
     # Exact reference layers still apply if a runtime detail prevents a
@@ -2916,6 +2928,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         key: ((dense_recipes or {}).get(key) or template.evidence())
         for key, template in DENSE_COORDINATE_RECIPES.items() if key in candidates
     }
+    hash_recipes = {
+        key: recipe for key, recipe in (dense_recipes or {}).items()
+        if key in candidates and key in PACKED_AFFINE_ARMS
+        and recipe.get("kind") == "packed-affine-hash"
+    }
+    if hash_recipes:
+        evidence["hash_coordinate_recipes"] = hash_recipes
     if recipes:
         evidence["dense_plan_recipes"] = recipes
         evidence["coordinate_rank_domains"] = {
@@ -3208,6 +3227,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if peaks is not None:
                     attempt["mapped_hash_index_peak_bytes_by_rank"] = peaks
             product_domain = product_domains.get(candidate)
+            if candidate in PACKED_AFFINE_ARMS:
+                packed = packed_affine_execution_evidence(
+                    report, hash_recipes.get(candidate, {}).get("coordinate_certificate"), archive=save_all_states)
+                if packed is None:
+                    attempt["comparison_excluded"] = "AFFINE_PACKED_PLAN_NOT_VERIFIED"
+                    continue
+                attempt["affine_packed"] = packed
             if candidate in DENSE_COLOR_ARMS:
                 layout = _dense_color_layout(report, dense_domains.get(candidate), candidate)
                 if layout is None:
@@ -3587,7 +3613,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES, "ranked_dense",
+    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
+                  *sorted(PACKED_AFFINE_ARMS), "ranked_dense",
                   DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
                   DENSE_GENERATION_ARM, "ranked_dense_grouped",

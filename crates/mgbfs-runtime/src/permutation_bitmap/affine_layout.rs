@@ -197,7 +197,11 @@ impl AffineRank {
             .collect();
         let prime = self.prime;
         let coordinates = &mut self.coordinates;
-        for (matrix, delta) in coordinates.move_linear.iter_mut().zip(&mut coordinates.move_deltas) {
+        for (matrix, delta) in coordinates
+            .move_linear
+            .iter_mut()
+            .zip(&mut coordinates.move_deltas)
+        {
             // Conjugating identity cannot change it; pure translations need
             // no cubic work per original generator just to rediscover I.
             if !identity(matrix) {

@@ -97,7 +97,17 @@ mod csr_resident_admission_tests {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentStateSpec {
+    pub codec: String,
+    pub source_elements: u32,
+    pub key_bytes: u32,
+    pub program_digest: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericDistributedMemoryPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_state: Option<ResidentStateSpec>,
     #[serde(default = "cuda_generator")]
     pub generator_backend: String,
     #[serde(default = "hash_history_algorithm")]
@@ -486,6 +496,7 @@ impl GenericDistributedMemoryPlan {
             .checked_add(crate::generic_gemm::workspace(elements, generators, batch)?)
             .ok_or("GEMM_WORKSPACE_OVERFLOW")?;
         Self {
+            resident_state: None,
             generator_backend: if crate::generic_gemm::requested()? {
                 "gemm".into()
             } else {
@@ -1447,10 +1458,23 @@ impl GenericDistributedMemoryPlan {
                 self.driver_graph_reserve_bytes,
             )?;
         }
+        expected.resident_state = self.resident_state.clone();
         Ok(expected)
     }
 
+    pub fn source_elements(&self) -> u32 {
+        self.resident_state.as_ref().map_or(self.elements, |spec| spec.source_elements)
+    }
+
     pub fn validate(&self, generators: u32) -> Result<()> {
+        if let Some(spec) = &self.resident_state {
+            if spec.codec != "affine-packed-v1" || spec.source_elements == 0
+                || !(1..=24).contains(&spec.key_bytes) || self.state_bytes != 1
+                || self.elements != spec.key_bytes || spec.program_digest.len() != 64
+                || !spec.program_digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                || self.history_algorithm != "HASH" || self.parent_transport || self.sort_candidates
+            { return Err("AFFINE_PACKED_RESIDENT_PLAN".into()); }
+        }
         if *self != self.with_generator_count(generators)? {
             return Err("GENERIC_DISTRIBUTED_PLAN_MUTATED".into());
         }
@@ -1816,5 +1840,25 @@ mod packet_plan_tests {
         let wide = TargetLookupLayout::new(32768).unwrap();
         assert_eq!(wide.rows, 1);
         assert_eq!(wide.device_bytes().unwrap(), 262172);
+    }
+
+    #[test]
+    fn affine_resident_geometry_keeps_source_width_and_checks_exact_key_identity() {
+        let mut plan = Plan::with_storage_layout(9, 2, 1, 128, 32, 1, 65536, 1, true, false).unwrap();
+        plan.resident_state = Some(super::ResidentStateSpec {
+            codec: "affine-packed-v1".into(),
+            source_elements: 67,
+            key_bytes: 9,
+            program_digest: "a".repeat(64),
+        });
+        plan.validate(1).unwrap();
+        assert_eq!((plan.elements, plan.state_bytes, plan.source_elements()), (9, 1, 67));
+        assert_eq!(plan.with_generator_count(1).unwrap(), plan);
+        let mut malformed = plan.clone();
+        malformed.resident_state.as_mut().unwrap().key_bytes = 8;
+        assert_eq!(malformed.validate(1).unwrap_err(), "AFFINE_PACKED_RESIDENT_PLAN");
+        malformed = plan;
+        malformed.resident_state.as_mut().unwrap().program_digest.clear();
+        assert_eq!(malformed.validate(1).unwrap_err(), "AFFINE_PACKED_RESIDENT_PLAN");
     }
 }

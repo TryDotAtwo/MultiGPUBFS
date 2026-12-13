@@ -1,0 +1,264 @@
+//! Exact byte coordinates for segmented hash. No scalar hull rank is required.
+use super::{layout, AffineCoordinates, Physical, MAX_PROGRAM};
+use mgbfs_core::graph_definition::GraphDefinitionV2;
+
+pub(crate) const MAX_KEY_BYTES: usize = 24;
+#[derive(Clone, Debug)]
+pub(crate) struct PackedAffine {
+    pub(crate) coordinates: AffineCoordinates,
+    pub(crate) digit_bits: u32,
+    pub(crate) key_bytes: u32,
+    pub(crate) output_elements: u32,
+    pub(crate) transition_offsets: Vec<u64>,
+    pub(crate) transition_columns: Vec<u32>,
+    pub(crate) transition_coefficients: Vec<u32>,
+    pub(crate) transition_bias: Vec<u32>,
+    pub(crate) decode_offsets: Vec<u64>,
+    pub(crate) decode_columns: Vec<u32>,
+    pub(crate) decode_coefficients: Vec<u32>,
+    pub(crate) decode_bias: Vec<u32>,
+    pub(crate) table_offsets: Vec<u64>,
+    pub(crate) table_lengths: Vec<u32>,
+    pub(crate) tables: Vec<i64>,
+    pub(crate) receipt: serde_json::Value,
+    pub(crate) digest: String,
+}
+
+impl PackedAffine {
+    pub(crate) fn requested() -> Result<Option<String>, &'static str> {
+        match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED") {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Ok(value) if value == "0" => Ok(None),
+            Ok(value) if matches!(value.as_str(), "matrix" | "cyclic" | "permutation") => Ok(Some(value)),
+            _ => Err("AFFINE_PACKED_ADAPTER_INVALID"),
+        }
+    }
+    pub(crate) fn from_env(graph: &GraphDefinitionV2) -> Result<Option<Self>, &'static str> {
+        let Some(adapter) = Self::requested()? else { return Ok(None); };
+        let program = Self::compile(graph, &adapter)?;
+        match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED") {
+            Ok(expected) if expected != program.digest => return Err("AFFINE_PACKED_PROGRAM_IDENTITY"),
+            Err(std::env::VarError::NotUnicode(_)) => return Err("AFFINE_PACKED_PROGRAM_IDENTITY"),
+            _ => {},
+        }
+        Ok(Some(program))
+    }
+    pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
+        if adapter == "matrix-structural" { return Err("AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE"); }
+        let coordinates = AffineCoordinates::compile(graph, adapter)?;
+        let r = coordinates.basis.len();
+        let p = coordinates.prime;
+        let digit_bits = 32 - (p - 1).leading_zeros();
+        let key_bytes = r.checked_mul(digit_bits as usize).and_then(|v| v.checked_add(7))
+            .map(|v| (v / 8).max(1)).ok_or("AFFINE_PACKED_KEY_BYTES_LIMIT")?;
+        if key_bytes > MAX_KEY_BYTES { return Err("AFFINE_PACKED_KEY_BYTES_LIMIT"); }
+        let mut out = Self {
+            coordinates, digit_bits, key_bytes: key_bytes as u32,
+            output_elements: graph.start.len() as u32,
+            transition_offsets: vec![0], transition_columns: Vec::new(),
+            transition_coefficients: Vec::new(), transition_bias: Vec::new(),
+            decode_offsets: vec![0], decode_columns: Vec::new(), decode_coefficients: Vec::new(),
+            decode_bias: Vec::new(), table_offsets: Vec::new(), table_lengths: Vec::new(), tables: Vec::new(),
+            receipt: serde_json::Value::Null, digest: String::new(),
+        };
+        for (map, delta) in out.coordinates.move_linear.iter().zip(&out.coordinates.move_deltas) {
+            for (i, row) in map.iter().enumerate() {
+                out.transition_bias.push(delta[i]);
+                for (j, &coefficient) in row.iter().enumerate() {
+                    let value = (coefficient + p - u32::from(i == j)) % p;
+                    if value != 0 {
+                        out.transition_columns.push(j as u32);
+                        out.transition_coefficients.push(value);
+                    }
+                }
+                out.transition_offsets.push(out.transition_columns.len() as u64);
+            }
+        }
+        // Each physical output is a certified affine form followed by an
+        // optional exact signed-symbol table; constants use a one-entry table.
+        let mut physical = Vec::new();
+        for position in 0..graph.start.len() {
+            let (axis, table) = match &out.coordinates.physical {
+                Physical::Canonical => (Some(position), None),
+                Physical::Alphabet(symbols) => (Some(position), Some(symbols.clone())),
+                Physical::Phases { start, components } => {
+                    if let Some((axis, (positions, phase))) = components.iter().enumerate()
+                        .find(|(_, (positions, _))| positions.contains(&(position as u32))) {
+                        let at = positions.iter().position(|&i| i as usize == position).unwrap();
+                        let values = (0..p).map(|digit| phase.unrank(u64::from(digit)).map(|row| row[at]))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        (Some(axis), Some(values))
+                    } else { (None, Some(vec![start[position]])) }
+                }
+                Physical::Structural(_) => return Err("AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE"),
+            };
+            physical.push((axis, table));
+        }
+        for (axis, table) in physical {
+            out.decode_bias.push(axis.map_or(0, |i| out.coordinates.origin[i]));
+            if let Some(axis) = axis {
+                for (digit, vector) in out.coordinates.basis.iter().enumerate() {
+                    if vector[axis] != 0 {
+                        out.decode_columns.push(digit as u32);
+                        out.decode_coefficients.push(vector[axis]);
+                    }
+                }
+            }
+            out.decode_offsets.push(out.decode_columns.len() as u64);
+            if let Some(table) = table {
+                out.table_offsets.push(out.tables.len() as u64);
+                out.table_lengths.push(table.len() as u32);
+                out.tables.extend(table);
+            } else {
+                out.table_offsets.push(u64::MAX);
+                out.table_lengths.push(0);
+            }
+        }
+        if out.program_bytes()? > (MAX_PROGRAM * 8) as u64 { return Err("AFFINE_PACKED_PROGRAM_LIMIT"); }
+        let (source_symbols, source_metadata, _) = out.coordinates.source_device_layout(None);
+        let graph_digest = graph.semantic_digest().map_err(|_| "AFFINE_PACKED_GRAPH_DIGEST")?
+            .iter().map(|b| format!("{b:02x}")).collect::<String>();
+        out.receipt = serde_json::json!({"schema":1,"prime":p,"rank_digits":r,
+            "digit_bits":digit_bits,"key_bytes":key_bytes,"original_elements":graph.start.len(),
+            "adapter":out.coordinates.adapter(),"origin":out.coordinates.origin,
+            "pivot_columns":out.coordinates.pivot_columns,"basis":out.coordinates.basis,
+            "move_linear":out.coordinates.move_linear,"move_deltas":out.coordinates.move_deltas,
+            "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
+            "full_reachable_orbit_certified":out.coordinates.full_orbit(),
+            "domain_kind":"invariant-affine-hull","source_graph_digest":graph_digest,
+            "source_metadata":source_metadata,"source_symbols":source_symbols});
+        out.digest = layout::canonical_digest(&out.receipt);
+        out.receipt["program_digest"] = out.digest.clone().into();
+        Ok(out)
+    }
+    pub(crate) fn program_bytes(&self) -> Result<u64, &'static str> {
+        let mut bytes = 152usize + 8;
+        for (length, width) in [(self.transition_offsets.len(),8), (self.transition_columns.len(),4),
+            (self.transition_coefficients.len(),4), (self.transition_bias.len(),4),
+            (self.decode_offsets.len(),8), (self.decode_columns.len(),4), (self.decode_coefficients.len(),4),
+            (self.decode_bias.len(),4), (self.table_offsets.len(),8), (self.table_lengths.len(),4), (self.tables.len(),8)] {
+            bytes = bytes.checked_add(length.max(1).checked_mul(width).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?)
+                .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+        }
+        Ok(bytes as u64)
+    }
+    pub(crate) fn generator_bytes(&self) -> Result<u64, &'static str> {
+        // Charge immutable arrays and bounded expanded GPU output, even for a
+        // count-only traversal that may request terminal/source samples.
+        self.program_bytes()?.checked_add((self.output_elements as u64) * 8 * 1024 + 8)
+            .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")
+    }
+    pub(crate) fn seed(&self) -> Vec<u8> { vec![0; self.key_bytes as usize] }
+    pub(crate) fn pack(&self, digits: &[u32]) -> Result<Vec<u8>, &'static str> {
+        if digits.len() != self.coordinates.basis.len() || digits.iter().any(|&v| v >= self.coordinates.prime) {
+            return Err("AFFINE_PACKED_KEY_CANONICAL");
+        }
+        let mut key = self.seed();
+        for (i, &digit) in digits.iter().enumerate() {
+            for bit in 0..self.digit_bits as usize {
+                let at = i * self.digit_bits as usize + bit;
+                key[at / 8] |= (((digit >> bit) & 1) as u8) << (at % 8);
+            }
+        }
+        Ok(key)
+    }
+    pub(crate) fn unpack(&self, key: &[u8]) -> Result<Vec<u32>, &'static str> {
+        if key.len() != self.key_bytes as usize { return Err("AFFINE_PACKED_KEY_CANONICAL"); }
+        let mut digits = vec![0u32; self.coordinates.basis.len()];
+        for (i, digit) in digits.iter_mut().enumerate() {
+            for bit in 0..self.digit_bits as usize {
+                let at = i * self.digit_bits as usize + bit;
+                *digit |= u32::from((key[at / 8] >> (at % 8)) & 1) << bit;
+            }
+        }
+        if self.pack(&digits)? != key { return Err("AFFINE_PACKED_KEY_CANONICAL"); }
+        Ok(digits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgbfs_core::graph_definition::GraphAction;
+    // Independent readers of the actual CSR device program. These assertions
+    // catch a correct host codec lowered to incorrect generation/output arrays.
+    fn program_step(codec:&PackedAffine,label:usize,key:&[u8])->Vec<u8> {
+        let digits=codec.unpack(key).unwrap();
+        let rank=digits.len();
+        let target=(0..rank).map(|row| {
+            let at=label*rank+row;
+            (codec.transition_offsets[at]..codec.transition_offsets[at+1])
+                .fold((digits[row]+codec.transition_bias[at])%codec.coordinates.prime,|sum,index| {
+                    super::super::addmul(sum,codec.transition_coefficients[index as usize],
+                        digits[codec.transition_columns[index as usize] as usize],codec.coordinates.prime)
+                })
+        }).collect::<Vec<_>>();
+        codec.pack(&target).unwrap()
+    }
+    fn program_decode(codec:&PackedAffine,key:&[u8])->Vec<i64> {
+        let digits=codec.unpack(key).unwrap();
+        (0..codec.output_elements as usize).map(|row| {
+            let value=(codec.decode_offsets[row]..codec.decode_offsets[row+1])
+                .fold(codec.decode_bias[row],|sum,index|super::super::addmul(sum,
+                    codec.decode_coefficients[index as usize],
+                    digits[codec.decode_columns[index as usize] as usize],codec.coordinates.prime));
+            if codec.table_lengths[row]==0 {i64::from(value)} else {
+                assert!(value<codec.table_lengths[row]);
+                codec.tables[codec.table_offsets[row] as usize+value as usize]
+            }
+        }).collect()
+    }
+    #[test]
+    fn packed_keys_above_u64_preserve_source_states_and_reject_padding() {
+        let mut start = vec![0; 67]; start[0] = 1;
+        let graph = GraphDefinitionV2 { schema: 2, name: "packed-coordinate-witness".into(),
+            expected_max_unique_states:None, generator_names: vec!["shift".into()],
+            start, action: GraphAction::Permutation { degree:67,
+                generators:vec![(0..67).map(|i|(i+1)%67).collect()] } };
+        let codec = PackedAffine::compile(&graph, "permutation").unwrap();
+        assert_eq!(codec.key_bytes,9);
+        let mut state = graph.start.clone();
+        for _ in 0..67 {
+            let digits = codec.coordinates.encode_digits(&state).unwrap();
+            let key = codec.pack(&digits).unwrap();
+            assert_eq!(codec.coordinates.decode_digits(&codec.unpack(&key).unwrap()).unwrap(),state);
+            assert_eq!(program_decode(&codec,&key),state);
+            let child=program_step(&codec,0,&key);
+            assert_eq!(program_decode(&codec,&child),graph.successor(&state,0).unwrap());
+            let mut invalid = key; invalid[8] |= 128;
+            assert_eq!(codec.unpack(&invalid).err(),Some("AFFINE_PACKED_KEY_CANONICAL"));
+            state = graph.successor(&state,0).unwrap();
+        }
+    }
+    #[test]
+    fn packed_prime_tables_cross_bytes_preserve_duplicate_and_seed_fixing_labels() {
+        let mut start=Vec::new();
+        for marker in [-11,1000,1i64<<40] {start.extend([marker,-7,-7,-7,-7]);}
+        start.push(-999);
+        let mut generators=Vec::new();
+        for block in 0..3 {
+            let mut action=(0..16).collect::<Vec<u32>>();
+            for i in 0..5 {action[block*5+i]=(block*5+(i+1)%5) as u32;}
+            generators.push(action);
+        }
+        generators.push(generators[0].clone());
+        generators.push((0..16).collect());
+        let graph=GraphDefinitionV2 {schema:2,name:"prime-packed-labels".into(),start,
+            generator_names:(0..5).map(|i|format!("original-{i}")).collect(),
+            expected_max_unique_states:None,
+            action:GraphAction::Permutation {degree:16,generators}};
+        let codec=PackedAffine::compile(&graph,"cyclic").unwrap();
+        assert_eq!((codec.digit_bits,codec.key_bytes),(3,2));
+        assert_eq!(codec.coordinates.move_linear.len(),5);
+        for a in 0..5 {for b in 0..5 {for c in 0..5 {
+            let key=codec.pack(&[a,b,c]).unwrap();
+            let source=program_decode(&codec,&key);
+            assert_eq!(source,codec.coordinates.decode_digits(&[a,b,c]).unwrap());
+            for label in 0..5 {
+                let child=program_step(&codec,label,&key);
+                assert_eq!(program_decode(&codec,&child),graph.successor(&source,label).unwrap());
+            }
+        }}}
+        assert_eq!(codec.unpack(&[7,0]).err(),Some("AFFINE_PACKED_KEY_CANONICAL"));
+    }
+}

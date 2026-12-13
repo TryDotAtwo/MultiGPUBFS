@@ -1,0 +1,238 @@
+"""Consumers of the exact byte-key coordinate plan, without a scalar rank."""
+
+from copy import deepcopy
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+
+from multigpubfs import GraphDefinition
+from multigpubfs import affine_packed as packed
+from multigpubfs import memory_admission as policy
+from multigpubfs.affine_coordinates import (
+    compile_cyclic_phase_coordinates, compile_matrix_coordinates, compile_permutation_coordinates,
+)
+
+
+def _features():
+    features = dict.fromkeys((packed.PACKED_AFFINE_ABI, packed.PACKED_AFFINE_OUTPUT_ABI,
+        "segmented_hash_series_v1", "segmented_packet_transport_v1", "segmented_network_agreement_v1"), True)
+    features["segmented_strategies_v1"] = {"batch": True}
+    return features
+
+
+def _matrix():
+    return GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 3), ([1, 0, 1, 1], 3)], [1, 0],
+                                  generator_names=["first", "seed-fixing"])
+
+
+def _proof():
+    graph = _matrix()
+    return graph, packed.certificate(graph, compile_matrix_coordinates(graph, precompress=False))
+
+
+def _report(proof, *, archive=False):
+    ranks = []
+    for rank, device in enumerate((7, 3)):
+        execution = dict(generation="cuda-packed-affine-delta-rows-v1", equality="all-key-bytes",
+            state_bytes=1, elements=proof["key_bytes"], source_elements=proof["original_elements"],
+            program_digest=proof["program_digest"], original_generators=len(proof["original_generators"]),
+            original_output="gpu-original-i64-v1")
+        if archive:
+            execution["archive_output"] = "gpu-original-i64-v1"
+        ranks.append(dict(rank=rank, device=device, affine_packed=deepcopy(proof), affine_packed_execution=execution))
+    return dict(devices=[7, 3], segment_memory_by_rank=ranks, status="COMPLETE", layer_sizes=[1, 1, 2])
+
+
+def _admission(proof):
+    resident = dict(codec="affine-packed-v1", source_elements=proof["original_elements"],
+                    key_bytes=proof["key_bytes"], program_digest=proof["program_digest"])
+    plan = dict(elements=proof["key_bytes"], state_bytes=1, resident_state=resident)
+    return dict(affine_packed=proof, plan=plan, rank_plans=[deepcopy(plan), deepcopy(plan)])
+
+
+def test_auto_retains_hash_for_exact_hull_beyond_u64_and_preserves_source_labels():
+    width = 67
+    graph = GraphDefinition.permutation([list(range(1, width)) + [0]], [1] + [0] * (width - 1),
+                                       generator_names=["rotate-original"])
+    coordinates = compile_permutation_coordinates(graph)
+    assert coordinates.domain == 1 << 66 and not coordinates.full_orbit
+    diagnostics = {}
+    arm = policy.automatic_packed_affine_hash(
+        graph, "balanced", _features(), {}, {}, lambda: [dict(free_bytes=1 << 30)] * 2,
+        adapter="permutation", compact_allowed=True, diagnostics=diagnostics,
+        semantic_cache={"permutation": (coordinates, None)})
+    assert arm is not None and arm.rank_domain is None
+    assert arm.memory.backend == "segmented24" and arm.memory.strategy == "batch"
+    options, env = arm.memory.compile_launch({})
+    assert options == dict(shards=1, transport="compact")
+    proof = arm.recipe.certificate
+    assert proof["key_bytes"] == 9 and proof["original_elements"] == 67
+    assert proof["original_generators"] == ["rotate-original"]
+    assert env[packed.PACKED_AFFINE_EXPECTED_ENV] == proof["program_digest"]
+    assert "domain" not in proof and arm.recipe.evidence()["scalar_rank_domain"] is None
+    # A change in the original labels is not covered by graph.digest().
+    renamed = GraphDefinition.permutation(graph.action["generators"], graph.start, generator_names=["renamed"])
+    assert graph.digest() == renamed.digest()
+    assert packed.certificate(renamed, coordinates)["program_digest"] != proof["program_digest"]
+    state = tuple(graph.start)
+    for _ in range(width):
+        digits = coordinates.encode_digits(state)
+        child = tuple(state[index] for index in graph.action["generators"][0])
+        assert coordinates.decode_digits(coordinates.step_digits(digits, 0)) == child
+        state = child
+    assert state == tuple(graph.start)
+
+
+def test_dense_and_hash_share_one_bounded_semantic_compile(monkeypatch):
+    import multigpubfs.affine_coordinates as coordinates
+
+    graph = _matrix()
+    calls = []
+    original = coordinates.compile_matrix_coordinates
+
+    def compile_once(actual, **limits):
+        calls.append(limits)
+        return original(actual, **limits)
+
+    monkeypatch.setattr(coordinates, "compile_matrix_coordinates", compile_once)
+    caps = dict(_features(), **dict.fromkeys((policy.BITMAP_AFFINE_ABI, "permutation_bitmap_v1",
+        "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1"), True))
+    cache, deadline = {}, monotonic() + 30
+    inventory = lambda: [dict(free_bytes=1 << 30)] * 2
+    policy.automatic_affine_coordinates(graph, "balanced", caps, {}, {}, inventory, adapter="matrix",
+        compact_allowed=True, deadline=deadline, semantic_cache=cache)
+    arm = policy.automatic_packed_affine_hash(graph, "balanced", caps, {}, {}, inventory, adapter="matrix",
+        compact_allowed=True, deadline=deadline, semantic_cache=cache)
+    assert arm is not None and len(calls) == 1 and calls[0]["deadline"] == deadline
+    assert arm.recipe.certificate["move_deltas"][0] == [0] * len(cache["matrix"][0].basis)
+
+
+def test_cyclic_inverse_preserves_full_repeated_seed_not_only_minimal_period():
+    graph = GraphDefinition.permutation([[1, 2, 3, 4, 5, 0]], [-11, -7, -7, -11, -7, -7],
+                                       generator_names=["rotate"])
+    coordinates = compile_cyclic_phase_coordinates(graph)
+    assert coordinates.prime == 3
+    proof = packed.certificate(graph, coordinates)
+    metadata, symbols = proof["source_metadata"], proof["source_symbols"]
+    size, positions_at, symbols_at = metadata[metadata[5]:metadata[5] + 3]
+    assert size == 6 and len(metadata[positions_at:positions_at + size]) == 6
+    assert len(symbols[symbols_at:]) == 6
+    assert symbols[symbols_at:] == list(coordinates.physical_components[0][1])
+    state = tuple(graph.start)
+    for _ in range(3):
+        assert coordinates.decode_digits(coordinates.encode_digits(state)) == state
+        state = tuple(state[index] for index in graph.action["generators"][0])
+    assert state == tuple(graph.start)
+
+
+def test_missing_capability_or_archive_decoder_keeps_existing_fallback():
+    graph = _matrix()
+    for features, archive, reason in (({}, False, "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"),
+            (_features(), True, "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"),
+            (dict(_features(), segmented_hash_series_v1=False), False, "AFFINE_PACKED_REQUIRES_BATCH")):
+        diagnostics = {}
+        assert policy.automatic_packed_affine_hash(graph, "maxmemory", features, {}, {},
+            lambda: pytest.fail("unsupported candidate must not query or allocate GPU memory"),
+            adapter="matrix", save_all_states=archive, diagnostics=diagnostics) is None
+        assert diagnostics["reason"] == reason
+
+
+def test_common_catalog_preserves_complete_hash_program_and_ordered_devices():
+    from dataclasses import replace
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    graph = _matrix()
+    caps = _features()
+    arm = policy.automatic_packed_affine_hash(graph, "balanced", caps, {}, {},
+        lambda: [dict(device=device, free_bytes=1 << 30) for device in (7, 3)], adapter="matrix", compact_allowed=True)
+    request = policy.TraversalRequest.build(graph, "balanced", "auto", policy.TraversalOutput.LAYER_COUNTS,
+        caps, {}, {}, world=2, compact_allowed=True, rank_nodes=("node-b", "node-a"))
+    arms = {arm.recipe.candidate: arm}
+    catalog = TraversalCatalog.freeze(request, None, None, arms, {}, portfolio=True, resources={}, context={})
+    restored = TraversalCatalog.receive(catalog.wire(), replace(request, deadline=12345), context={}).plans({})[3]
+    assert restored == arms and restored[arm.recipe.candidate].recipe.evidence() == arm.recipe.evidence()
+    with pytest.raises(ValueError, match="REQUEST_BINDING"):
+        TraversalCatalog.receive(catalog.wire(), replace(request, rank_nodes=("node-a", "node-b")), context={})
+
+
+@pytest.mark.parametrize("bad", ["width", "source", "digest"])
+def test_native_plan_consumer_refuses_wrong_resident_sizing_before_workers(tmp_path, monkeypatch, bad):
+    from multigpubfs import distributed_launch
+
+    _, proof = _proof()
+    admission = _admission(proof)
+    if bad == "width":
+        admission["rank_plans"][1]["elements"] = proof["original_elements"]
+    elif bad == "source":
+        admission["rank_plans"][1]["resident_state"]["source_elements"] += 1
+    else:
+        admission["affine_packed"] = dict(proof, program_digest="0" * 64)
+    monkeypatch.setattr(distributed_launch, "native_query", lambda *_args, **_kwargs:
+        SimpleNamespace(returncode=0, stdout=packed.canonical(admission)))
+    with pytest.raises(RuntimeError, match="AFFINE_PACKED_ADMISSION"):
+        distributed_launch._execution_graph_plan("native", {packed.PACKED_AFFINE_EXPECTED_ENV: proof["program_digest"]},
+            tmp_path / "source.json", tmp_path,
+            [dict(device=7, additional_reserve_bytes=0), dict(device=3, additional_reserve_bytes=0)], 1)
+
+
+@pytest.mark.parametrize("bad", [None, "second-rank", "source-width", "output", "archive"])
+def test_actual_launch_requires_every_rank_generation_equality_and_source_output(tmp_path, monkeypatch, bad):
+    from multigpubfs import distributed_launch, launch, size_profiles
+
+    graph, proof = _proof()
+    env = {packed.PACKED_AFFINE_ENV: "matrix", packed.PACKED_AFFINE_EXPECTED_ENV: proof["program_digest"],
+           "MGBFS_SEGMENT_PACKET_CONTROL_ADDR": "127.0.0.1:10000"}
+    archive = bad == "archive"
+    features = _features()
+    if archive:
+        features.update({packed.PACKED_AFFINE_ARCHIVE_ABI: True, "graph_save_all_states_v1": True})
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr("multigpubfs.cluster.current_cluster", lambda: object())
+    monkeypatch.setattr(launch, "native_runtime", lambda *_args, **_kwargs: ("native", env.copy()))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_args: features)
+    monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *_args: {})
+    monkeypatch.setattr(size_profiles, "save_online_profiles", lambda *_args: None)
+
+    def external(actual, output, **settings):
+        assert actual.digest() == graph.digest() and actual.state_elements == 2
+        assert settings["native_env"][packed.PACKED_AFFINE_EXPECTED_ENV] == proof["program_digest"]
+        report = _report(proof, archive=archive)
+        report["backend"] = "EXPERIMENTAL_SEGMENTED24"
+        other = report["segment_memory_by_rank"][1]
+        if bad == "second-rank":
+            other.pop("affine_packed_execution")
+        elif bad == "source-width":
+            other["affine_packed_execution"]["source_elements"] = 1
+        elif bad == "output":
+            other["affine_packed_execution"]["original_output"] = "cpu-relay"
+        elif bad == "archive":
+            other["affine_packed_execution"].pop("archive_output")
+        output.mkdir()
+        return report
+
+    monkeypatch.setattr(distributed_launch, "run_external", external)
+    options = dict(backend="generic", memory_backend="segmented24", segment_strategy="batch",
+                   shards=1, autotune=False, _native_env=env, save_all_states=archive)
+    if bad:
+        with pytest.raises(RuntimeError, match="AFFINE_PACKED_EXECUTION_RECEIPT_MISMATCH"):
+            launch.run_graph(graph, tmp_path / "result", **options)
+    else:
+        assert launch.run_graph(graph, tmp_path / "result", **options)["backend"] == "EXPERIMENTAL_SEGMENTED24"
+
+
+def test_selection_does_not_confuse_hash_coordinate_proof_with_measured_dense_rank():
+    from multigpubfs.execution_selection import confirms_execution
+
+    graph, proof = _proof()
+    recipe = packed.PackedAffineHashRecipe("matrix", packed.canonical(proof))
+    selection = dict(selected=recipe.candidate, status="ADMISSION_ONLY_UNVERIFIED",
+                     hash_coordinate_recipes={recipe.candidate: recipe.evidence()})
+    report = _report(proof)
+    assert not confirms_execution(selection, report)  # No measured performance/prefix claim.
+    assert selection["production_affine_packed_confirmed"] is True
+    assert "production_direct_rank_confirmed" not in selection
+    report["segment_memory_by_rank"][1]["affine_packed_execution"]["equality"] = "fingerprint"
+    assert not confirms_execution(selection, report)
+    assert selection["production_affine_packed_confirmed"] is False
