@@ -7,12 +7,27 @@ on:
   pull_request:
     paths: ['Cargo.toml', 'Cargo.lock', 'crates/**', 'cuda/**', 'multigpubfs/**', 'pyproject.toml', 'setup.py', 'tests/**', 'scripts/nccl_dependency_cache.py', 'scripts/validation/test_focused_validation_selection.py', 'scripts/validation/dense-packet-prefetch-gate-kaggle.py', '.github/workflows/native-contracts.yml']
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Validation scope (ordinary push and PR checks always stay full)
+        type: choice
+        options: [full, focused]
+        default: full
+      pytest_targets:
+        description: Focused pytest paths or node IDs, quoted with shell-style argument syntax
+        type: string
+        default: ''
+      check_rustfmt:
+        description: Also check pinned Rust formatting in focused scope
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   contracts:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -58,6 +73,7 @@ jobs:
         run: cargo +1.75.0 fmt -p mgbfs-core -p mgbfs-runtime -p mgbfs-cuda -p mgbfs-cli -- --check
 
   dependency-cache:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
     runs-on: ubuntu-22.04
     timeout-minutes: 3
     steps:
@@ -80,6 +96,7 @@ jobs:
           PY
 
   cuda-library-typecheck:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -97,21 +114,49 @@ jobs:
   bfs-session:
     runs-on: ubuntu-22.04
     timeout-minutes: 12
+    env:
+      PYTEST_TARGETS: ${{ inputs.pytest_targets }}
+      RUSTFMT_REQUESTED: ${{ inputs.check_rustfmt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Validate focused manual request
+        id: focused-request
+        if: github.event_name == 'workflow_dispatch' && inputs.scope == 'focused'
+        run: |
+          python3 - <<'PY'
+          import os, shlex
+          from pathlib import Path
+          targets = shlex.split(os.environ['PYTEST_TARGETS'])
+          if os.environ['PYTEST_TARGETS'] and not targets:
+              raise SystemExit('Focused pytest_targets must contain a path or node ID')
+          if not targets and os.environ['RUSTFMT_REQUESTED'] != 'true':
+              raise SystemExit('Focused scope requires pytest_targets or check_rustfmt')
+          root = Path.cwd().resolve()
+          for target in targets:
+              path = Path(target.split('::', 1)[0])
+              resolved = (root / path).resolve()
+              if (not target or target.startswith('-') or path.is_absolute()
+                      or not resolved.is_relative_to(root) or not resolved.exists()):
+                  raise SystemExit('Focused pytest targets must be existing repository paths or node IDs')
+          PY
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused' || inputs.pytest_targets != ''
         with:
           python-version: '3.11'
       - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused' || inputs.pytest_targets != ''
       - run: python -m pip install '.[cayleypy,atlas]' pytest
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused' || inputs.pytest_targets != ''
       - name: Check the installed wheel outside the checkout
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
         working-directory: ${{ runner.temp }}
         run: |
           python -m multigpubfs --help
           python -c 'from multigpubfs import open_session; s = open_session(tune="off"); assert s.bfs == s.traverse'
       - name: Check public sessions, exact routes, Registry, Atlas, and segmented admission
+        if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
         run: >-
           python -m pytest -q tests/test_session_api.py tests/test_cluster_session.py
           tests/test_path_search.py tests/test_launch_cli.py tests/test_launch_group_selection.py
@@ -126,3 +171,15 @@ jobs:
           tests/test_host_memory.py tests/test_external_pilots.py tests/test_external_pilot_deadline.py
           tests/test_selective_build_diagnostics.py tests/test_fatbinary_inventory.py
           tests/test_native_assets_diagnostics.py tests/test_universal_architecture_diagnostics.py
+      - name: Check focused public consumers
+        if: github.event_name == 'workflow_dispatch' && inputs.scope == 'focused' && inputs.pytest_targets != ''
+        run: |
+          python - <<'PY'
+          import os, shlex, subprocess, sys
+          subprocess.run([sys.executable, '-m', 'pytest', '-q', *shlex.split(os.environ['PYTEST_TARGETS'])], check=True)
+          PY
+      - name: Check focused native Rust formatting
+        if: ${{ !cancelled() && steps.focused-request.outcome == 'success' && inputs.check_rustfmt }}
+        run: |
+          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+          cargo +1.75.0 fmt -p mgbfs-core -p mgbfs-runtime -p mgbfs-cuda -p mgbfs-cli -- --check
