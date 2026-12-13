@@ -945,7 +945,12 @@ def test_prime_phase_catalog_composes_reachable_coordinates_and_independent_gene
 
     arm = compile()
     plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
-    assert len(plans) == 4 and arm.rank_domain == 9
+    requested = {key: plan for key, plan in plans.items() if plan.recipe.route_geometry == "requested"}
+    normal = {key: plan for key, plan in plans.items() if plan.recipe.route_geometry == "balanced"}
+    assert len(requested) == len(normal) == 4 and arm.rank_domain == 9
+    assert {key + "_normal_geometry" for key in requested} == set(normal)
+    assert all(plan.preset == "maxmemory" for plan in requested.values())
+    assert all(plan.preset == "balanced" for plan in normal.values())
     assert diagnostics["ambient_phase_domain"] == 27
     assert diagnostics["reachability"] == "FULL_PRIME_TRANSLATION_ORBIT_CERTIFICATE"
     expected = dict(prime=3, rank=2, component_indices=[0, 1, 2], pivot_columns=[0, 1],
@@ -971,7 +976,8 @@ def test_prime_phase_catalog_composes_reachable_coordinates_and_independent_gene
         automatic=True, compact_allowed=True, save_all_states=False, world=2,
         coordinate_arms=all_arms,
     )
-    assert set(plans) <= set(compiled) and policy.DENSE_CYCLIC_PHASE_ARM in compiled
+    assert set(requested) <= set(compiled) and policy.DENSE_CYCLIC_PHASE_ARM in compiled
+    assert not set(normal).intersection(compiled)  # Ordinary balanced portfolio is unchanged.
     assert compile(features=dict(features, **{policy.BITMAP_PRIME_PHASE_ABI: False})) is None
     assert diagnostics["reason"] == "PRIME_PHASE_NATIVE_ABI_UNAVAILABLE"
     for env in ({policy.DENSE_PRIME_PHASE_ENV: "0"}, {policy.DENSE_CYCLIC_PHASE_ENV: "1"}):
@@ -3199,9 +3205,11 @@ def test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit(monkeyp
         else:
             assert plans[codec.candidate].recipe.generation == "materialized"
             plain = catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "0"})
-            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+            assert set(plain) == {codec.candidate, codec.candidate + "_normal_geometry"}
+            assert all(plan.recipe.generation == "materialized" for plan in plain.values())
             plain = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "0"})
-            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+            assert set(plain) == {codec.candidate, codec.candidate + "_normal_geometry"}
+            assert all(plan.recipe.generation == "materialized" for plan in plain.values())
         forced = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"})
         assert forced and all(plan.recipe.operator is not None for plan in forced.values())
         # Per-plan program bytes are charged before choosing the color index.
@@ -3209,8 +3217,10 @@ def test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit(monkeyp
         # not suppress the executable alternative before live admission.
         budget = 360 if world == 1 else 224
         tight = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"}, free=budget)
-        assert set(tight) == {f"{codec.candidate}_binary_colors"}
-        assert next(iter(tight.values())).recipe.operator_certificate["program_bytes"] == 80
+        key = f"{codec.candidate}_binary_colors"
+        assert set(tight) == {key, key + "_normal_geometry"}
+        assert {plan.preset for plan in tight.values()} == {"maxmemory", "balanced"}
+        assert all(plan.recipe.operator_certificate["program_bytes"] == 80 for plan in tight.values())
         refused = diagnostics["plans_excluded"][f"{codec.candidate}_binary"]
         assert refused["minimum_storage_bytes_by_rank"] == [464 if world == 1 else 272] * world
         assert diagnostics["native_admission_required"] is True
