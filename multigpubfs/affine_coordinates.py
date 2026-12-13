@@ -50,11 +50,36 @@ def _vector(values, width, prime):
 
 
 def _matvec(matrix, vector, prime, budget):
+    if isinstance(matrix, _BinaryMap):
+        return matrix.apply(vector, budget)
     result = []
     for row in matrix:
         budget.charge(len(vector))
         result.append(sum(a * b for a, b in zip(row, vector)) % prime)
     return tuple(result)
+
+
+def _binary_pack(vector, budget):
+    budget.charge(len(vector))
+    return sum(value << column for column, value in enumerate(vector))
+
+
+def _binary_unpack(value, width, budget):
+    budget.charge(width)
+    return tuple((value >> column) & 1 for column in range(width))
+
+
+class _BinaryMap:
+    """Immutable GF(2) rows; charge scalar setup and bounded word operations."""
+
+    def __init__(self, matrix, width, budget):
+        self.width, self.words = width, (width + 63) // 64
+        self.rows = tuple(_binary_pack(row, budget) for row in matrix)
+
+    def apply(self, vector, budget):
+        packed = _binary_pack(vector, budget)
+        budget.charge(self.width * max(1, self.words))
+        return tuple((row & packed).bit_count() & 1 for row in self.rows)
 
 
 def _identity(width):
@@ -100,7 +125,8 @@ class AffineCoordinates:
         ``encode``/``decode`` must certify an injective physical representation
         on reachable states. This entry point checks algebra, not that premise;
         graph adapters establish it. All original labels and zero-delta moves
-        are retained. The work bound counts scalar algebra/validation work.
+        are retained. The work bound counts scalar validation and algebra, or
+        bounded 64-bit word operations for the exact GF(2) backend.
         """
         budget = _budget or _Budget(maximum_work, deadline, check)
         prime = _prime(prime, budget)
@@ -121,6 +147,8 @@ class AffineCoordinates:
                 raise ValueError("AFFINE_GENERATOR_SHAPE")
             matrices.append(tuple(tuple(value % prime for value in row) for row in matrix))
         matrices = tuple(matrices)
+        operators = (tuple(_BinaryMap(matrix, width, budget) for matrix in matrices)
+                     if prime == 2 else matrices)
         translations = tuple(_vector(vector, width, prime) for vector in translations)
         labels = tuple(range(len(matrices))) if labels is None else tuple(labels)
         if len(labels) != len(matrices) or not callable(encode) or not callable(decode):
@@ -130,8 +158,29 @@ class AffineCoordinates:
             raise ValueError("AFFINE_CODEC_ORIGIN_MISMATCH")
 
         rows, pending = {}, deque()
+        binary_rows = {}
+        binary_words = (width + 63) // 64
 
         def insert(vector):
+            if prime == 2:
+                residual = _binary_pack(vector, budget)
+                for pivot in sorted(binary_rows):
+                    budget.charge()
+                    if (residual >> pivot) & 1:
+                        budget.charge(binary_words)
+                        residual ^= binary_rows[pivot]
+                if not residual:
+                    return
+                budget.charge(binary_words)
+                pivot = (residual & -residual).bit_length() - 1
+                for old_pivot, row in tuple(binary_rows.items()):
+                    budget.charge()
+                    if (row >> pivot) & 1:
+                        budget.charge(binary_words)
+                        binary_rows[old_pivot] = row ^ residual
+                binary_rows[pivot] = residual
+                pending.append(_binary_unpack(residual, width, budget))
+                return
             residual = list(vector)
             for pivot in sorted(rows):
                 coefficient = residual[pivot]
@@ -154,7 +203,7 @@ class AffineCoordinates:
             pending.append(snapshot)
 
         displacements = []
-        for matrix, translation in zip(matrices, translations):
+        for matrix, translation in zip(operators, translations):
             image = _matvec(matrix, origin, prime, budget)
             displacement = tuple((a + b - o) % prime for a, b, o in zip(image, translation, origin))
             displacements.append(displacement)
@@ -162,26 +211,39 @@ class AffineCoordinates:
         while pending:
             vector = pending.popleft()
             # A generator fixing origin can still enlarge the invariant span.
-            for matrix in matrices:
+            for matrix in operators:
                 insert(_matvec(matrix, vector, prime, budget))
 
+        if prime == 2:
+            rows = {pivot: _binary_unpack(row, width, budget) for pivot, row in binary_rows.items()}
         pivots = tuple(sorted(rows))
         basis = tuple(rows[pivot] for pivot in pivots)
+        packed_basis = tuple(binary_rows[pivot] for pivot in pivots) if prime == 2 else ()
         budget.charge(len(basis) ** 2)
         identity = _identity(len(basis))
         for column, pivot in enumerate(pivots):
             if tuple(vector[pivot] for vector in basis) != identity[column]:
                 raise ValueError("AFFINE_LEFT_INVERSE_PROOF")
         reduced_maps, reduced_deltas = [], []
-        for matrix, displacement in zip(matrices, displacements):
+        for matrix, displacement in zip(operators, displacements):
             images = tuple(_matvec(matrix, vector, prime, budget) for vector in basis)
             reduced = tuple(tuple(image[pivot] for image in images) for pivot in pivots)
             delta = tuple(displacement[pivot] for pivot in pivots)
             for target, coefficients in ((displacement, delta), *zip(images, zip(*reduced))):
-                budget.charge(width * len(basis))
-                recovered = tuple(sum(value * vector[column] for value, vector in zip(coefficients, basis)) % prime
-                                  for column in range(width))
-                if recovered != target:
+                if prime == 2:
+                    budget.charge(len(basis))
+                    recovered = 0
+                    for coefficient, vector in zip(coefficients, packed_basis):
+                        if coefficient:
+                            budget.charge(binary_words)
+                            recovered ^= vector
+                    valid = recovered == _binary_pack(target, budget)
+                else:
+                    budget.charge(width * len(basis))
+                    recovered = tuple(sum(value * vector[column] for value, vector in zip(coefficients, basis)) % prime
+                                      for column in range(width))
+                    valid = recovered == target
+                if not valid:
                     raise ValueError("AFFINE_INVARIANCE_PROOF")
             reduced_maps.append(reduced)
             reduced_deltas.append(delta)

@@ -373,6 +373,91 @@ mod tests {
             state = graph.successor(&state, 0).unwrap();
         }
     }
+
+    #[test]
+    fn binary_row_actions_compile_to_the_canonical_packed_program_above_u64() {
+        for n in [9usize, 10] {
+            let row_maps = [
+                (0..n).map(|row| (row + 1) % n).collect::<Vec<_>>(),
+                (0..n)
+                    .map(|row| if row < 2 { 1 - row } else { row })
+                    .collect(),
+            ];
+            let graph = GraphDefinitionV2 {
+                schema: 2,
+                name: "unlisted-row-action".into(),
+                generator_names: vec![
+                    "original:row-cycle".into(),
+                    "original:row-transposition01".into(),
+                ],
+                expected_max_unique_states: None,
+                start: (0..n * n)
+                    .map(|at| i64::from(at / n == at % n))
+                    .collect(),
+                action: GraphAction::Matrix {
+                    rows: n as u32,
+                    cols: n as u32,
+                    generators: row_maps
+                        .iter()
+                        .map(|map| MatrixGeneratorV2 {
+                            matrix: (0..n * n)
+                                .map(|at| i64::from(at % n == map[at / n]))
+                                .collect(),
+                            modulo: 2,
+                        })
+                        .collect(),
+                },
+            };
+            let codec = PackedAffine::compile(&graph, "matrix").unwrap();
+            let r = (n - 1) * (n - 1);
+            assert_eq!(codec.coordinates.basis.len(), r);
+            assert_eq!(codec.key_bytes as usize, (r + 7) / 8);
+            assert!(!codec.coordinates.full_orbit());
+            assert_eq!(
+                super::super::AffineRank::compile(&graph, "matrix").err(),
+                Some("BITMAP_AFFINE_DOMAIN_OVERFLOW")
+            );
+            // Independent affine-hull description: permutation matrices have
+            // every row/column sum equal to one. Their canonical difference
+            // basis is the four-corner square, with ascending interior pivots.
+            let expected_pivots = (0..n - 1)
+                .flat_map(|row| (0..n - 1).map(move |column| row * n + column))
+                .collect::<Vec<_>>();
+            assert_eq!(codec.coordinates.pivot_columns, expected_pivots);
+            for (basis, &pivot) in codec
+                .coordinates
+                .basis
+                .iter()
+                .zip(&expected_pivots)
+            {
+                let (row, column) = (pivot / n, pivot % n);
+                let mut expected = vec![0; n * n];
+                for at in [pivot, row * n + n - 1, (n - 1) * n + column, n * n - 1] {
+                    expected[at] = 1;
+                }
+                assert_eq!(basis, &expected);
+            }
+            let mut state = graph.start.clone();
+            for label in [0, 1, 0, 0, 1, 0] {
+                let key = codec
+                    .pack(&codec.coordinates.encode_digits(&state).unwrap())
+                    .unwrap();
+                assert_eq!(program_decode(&codec, &key), state);
+                for action in 0..2 {
+                    assert_eq!(
+                        program_decode(&codec, &program_step(&codec, action, &key)),
+                        graph.successor(&state, action).unwrap()
+                    );
+                }
+                state = graph.successor(&state, label).unwrap();
+            }
+            assert_eq!(
+                codec.receipt["original_generators"],
+                serde_json::json!(graph.generator_names)
+            );
+        }
+    }
+
     #[test]
     fn packed_prime_tables_cross_bytes_preserve_duplicate_and_seed_fixing_labels() {
         let mut start = Vec::new();

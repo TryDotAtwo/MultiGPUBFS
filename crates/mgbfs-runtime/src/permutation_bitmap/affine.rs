@@ -65,6 +65,8 @@ impl std::ops::DerefMut for AffineRank {
     }
 }
 
+// Scalar validation/algebra work, or bounded u64 operations for GF(2).
+// The cap and fail-closed behavior are shared by both exact backends.
 struct Budget(usize);
 impl Budget {
     fn charge(&mut self, work: usize) -> Result<(), &'static str> {
@@ -103,6 +105,98 @@ fn matvec(
                 .fold(0, |sum, (&a, &b)| addmul(sum, a, b, p))
         })
         .collect())
+}
+fn binary_pack(x: &[u32], budget: &mut Budget) -> Result<Vec<u64>, &'static str> {
+    budget.charge(x.len())?;
+    let mut packed = vec![0; (x.len() + 63) / 64];
+    for (column, &value) in x.iter().enumerate() {
+        packed[column / 64] |= u64::from(value & 1) << (column % 64);
+    }
+    Ok(packed)
+}
+fn binary_unpack(
+    x: &[u64],
+    width: usize,
+    budget: &mut Budget,
+) -> Result<Vec<u32>, &'static str> {
+    budget.charge(width)?;
+    Ok((0..width)
+        .map(|column| ((x[column / 64] >> (column % 64)) & 1) as u32)
+        .collect())
+}
+struct BinaryMap(Vec<Vec<u64>>);
+impl BinaryMap {
+    fn new(map: &[Vec<u32>], budget: &mut Budget) -> Result<Self, &'static str> {
+        Ok(Self(
+            map.iter()
+                .map(|row| binary_pack(row, budget))
+                .collect::<Result<_, _>>()?,
+        ))
+    }
+    fn apply(&self, x: &[u32], budget: &mut Budget) -> Result<Vec<u32>, &'static str> {
+        let packed = binary_pack(x, budget)?;
+        budget.charge(self.0.len() * packed.len().max(1))?;
+        Ok(self
+            .0
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&packed)
+                    .fold(0, |parity, (&a, &b)| parity ^ ((a & b).count_ones() & 1))
+            })
+            .collect())
+    }
+}
+fn apply_map(
+    map: &[Vec<u32>],
+    binary: Option<&BinaryMap>,
+    x: &[u32],
+    p: u32,
+    budget: &mut Budget,
+) -> Result<Vec<u32>, &'static str> {
+    match binary {
+        Some(map) => map.apply(x, budget),
+        None => matvec(map, x, p, budget),
+    }
+}
+fn insert_binary(
+    rows: &mut BTreeMap<usize, Vec<u64>>,
+    pending: &mut VecDeque<Vec<u32>>,
+    x: Vec<u32>,
+    budget: &mut Budget,
+) -> Result<(), &'static str> {
+    let width = x.len();
+    let mut x = binary_pack(&x, budget)?;
+    for (&pivot, row) in rows.iter() {
+        budget.charge(1)?;
+        if x[pivot / 64] & (1u64 << (pivot % 64)) != 0 {
+            budget.charge(x.len())?;
+            for (value, &basis) in x.iter_mut().zip(row) {
+                *value ^= basis;
+            }
+        }
+    }
+    budget.charge(x.len())?;
+    let Some(pivot) = x
+        .iter()
+        .enumerate()
+        .find(|(_, value)| **value != 0)
+        .map(|(word, value)| word * 64 + value.trailing_zeros() as usize)
+    else {
+        return Ok(());
+    };
+    for row in rows.values_mut() {
+        budget.charge(1)?;
+        if row[pivot / 64] & (1u64 << (pivot % 64)) != 0 {
+            budget.charge(x.len())?;
+            for (value, &basis) in row.iter_mut().zip(&x) {
+                *value ^= basis;
+            }
+        }
+    }
+    pending.push_back(binary_unpack(&x, width, budget)?);
+    rows.insert(pivot, x);
+    Ok(())
 }
 fn insert(
     rows: &mut BTreeMap<usize, Vec<u32>>,
@@ -384,11 +478,27 @@ impl AffineCoordinates {
         budget: &mut Budget,
     ) -> Result<Self, &'static str> {
         let width = origin.len();
+        let binary_maps = if p == 2 {
+            Some(
+                maps.iter()
+                    .map(|map| BinaryMap::new(map, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
         let mut rows = BTreeMap::new();
+        let mut binary_rows = BTreeMap::new();
         let mut pending = VecDeque::new();
         let mut displacements = Vec::new();
-        for (map, translation) in maps.iter().zip(&translations) {
-            let image = matvec(map, &origin, p, budget)?;
+        for (index, (map, translation)) in maps.iter().zip(&translations).enumerate() {
+            let image = apply_map(
+                map,
+                binary_maps.as_ref().map(|maps| &maps[index]),
+                &origin,
+                p,
+                budget,
+            )?;
             let displacement: Vec<_> = image
                 .iter()
                 .zip(translation)
@@ -398,28 +508,52 @@ impl AffineCoordinates {
                         as u32
                 })
                 .collect();
-            insert(&mut rows, &mut pending, displacement.clone(), p, budget)?;
+            if p == 2 {
+                insert_binary(&mut binary_rows, &mut pending, displacement.clone(), budget)?;
+            } else {
+                insert(&mut rows, &mut pending, displacement.clone(), p, budget)?;
+            }
             displacements.push(displacement);
         }
         while let Some(vector) = pending.pop_front() {
-            for map in &maps {
-                insert(
-                    &mut rows,
-                    &mut pending,
-                    matvec(map, &vector, p, budget)?,
+            for (index, map) in maps.iter().enumerate() {
+                let image = apply_map(
+                    map,
+                    binary_maps.as_ref().map(|maps| &maps[index]),
+                    &vector,
                     p,
                     budget,
                 )?;
+                if p == 2 {
+                    insert_binary(&mut binary_rows, &mut pending, image, budget)?;
+                } else {
+                    insert(&mut rows, &mut pending, image, p, budget)?;
+                }
             }
+        }
+        if p == 2 {
+            rows = binary_rows
+                .iter()
+                .map(|(&pivot, row)| Ok((pivot, binary_unpack(row, width, budget)?)))
+                .collect::<Result<_, &'static str>>()?;
         }
         let pivot_columns: Vec<_> = rows.keys().copied().collect();
         let basis: Vec<_> = rows.into_values().collect();
+        let packed_basis: Vec<_> = binary_rows.values().collect();
         let mut move_linear = Vec::new();
         let mut move_deltas = Vec::new();
-        for (map, displacement) in maps.iter().zip(&displacements) {
+        for (index, (map, displacement)) in maps.iter().zip(&displacements).enumerate() {
             let images = basis
                 .iter()
-                .map(|row| matvec(map, row, p, budget))
+                .map(|row| {
+                    apply_map(
+                        map,
+                        binary_maps.as_ref().map(|maps| &maps[index]),
+                        row,
+                        p,
+                        budget,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let linear: Vec<Vec<_>> = pivot_columns
                 .iter()
@@ -437,6 +571,23 @@ impl AffineCoordinates {
                         .map(|(i, image)| (image, linear.iter().map(|row| row[i]).collect())),
                 )
             {
+                if p == 2 {
+                    budget.charge(coefficients.len())?;
+                    let mut recovered = vec![0; (width + 63) / 64];
+                    budget.charge(recovered.len())?;
+                    for (&coefficient, row) in coefficients.iter().zip(&packed_basis) {
+                        if coefficient != 0 {
+                            budget.charge(recovered.len())?;
+                            for (value, &basis) in recovered.iter_mut().zip(row.iter()) {
+                                *value ^= basis;
+                            }
+                        }
+                    }
+                    if recovered != binary_pack(&target, budget)? {
+                        return Err("BITMAP_AFFINE_INVARIANCE_PROOF");
+                    }
+                    continue;
+                }
                 budget.charge(width * basis.len())?;
                 for j in 0..width {
                     if coefficients
@@ -734,6 +885,22 @@ mod tests {
     use super::*;
     use mgbfs_core::graph_definition::MatrixGeneratorV2;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn binary_closure_budget_refuses_instead_of_returning_an_initial_span() {
+        // Setup admits the first displacement, but the next closure action
+        // exhausts the same work guard. No partial coordinate plan escapes.
+        let mut budget = Budget(15);
+        let result = AffineCoordinates::lower(
+            2,
+            vec![0, 0],
+            vec![vec![vec![1, 0], vec![0, 1]]],
+            vec![vec![1, 0]],
+            Physical::Canonical,
+            &mut budget,
+        );
+        assert_eq!(result.err(), Some("BITMAP_AFFINE_COMPILE_WORK_LIMIT"));
+    }
 
     #[test]
     fn coordinate_hull_survives_scalar_overflow_without_claiming_full_orbit() {
