@@ -2595,6 +2595,7 @@ impl SegmentedDistributedBfs {
             let affine_code = match affine_adapter {
                 None => 0u64,
                 Some("matrix") => 1,
+                Some("matrix-structural") => 1,
                 Some("cyclic") => 2,
                 Some("permutation") => 3,
                 _ => unreachable!(),
@@ -2613,7 +2614,8 @@ impl SegmentedDistributedBfs {
                 | (u64::from(std::env::var("MGBFS_DENSE_PRIME_PHASE_SPAN").as_deref() == Ok("1"))
                     << 23)
                 | (affine_code << 24)
-                | (u64::from(affine_layout.is_some()) << 26);
+                | (u64::from(affine_layout.is_some()) << 26)
+                | (u64::from(affine_adapter == Some("matrix-structural")) << 27);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -2690,7 +2692,15 @@ impl SegmentedDistributedBfs {
                 if !crate::segmented_strategy::bitmap_dense_affine_coordinates_abi_ready() {
                     return Err("BITMAP_AFFINE_NATIVE_ABI_MISSING".into());
                 }
-                if adapter == "matrix" && !p.compact_transport && !local_rank {
+                if adapter == "matrix-structural"
+                    && !crate::segmented_strategy::bitmap_dense_matrix_structural_abi_ready()
+                {
+                    return Err("BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING".into());
+                }
+                if matches!(adapter, "matrix" | "matrix-structural")
+                    && !p.compact_transport
+                    && !local_rank
+                {
                     // The legacy unbatched bitmap router accepts only permutations.
                     return Err("BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK".into());
                 }
@@ -6042,6 +6052,10 @@ impl SegmentedDistributedBfs {
         {
             out["bitmap_coordinate_codec"] = if affine.get("layout").is_some() {
                 "affine-layout-v1"
+            } else if affine.get("adapter").and_then(serde_json::Value::as_str)
+                == Some("matrix-structural")
+            {
+                "matrix-structural-affine-v1"
             } else {
                 "affine-coordinates-v1"
             }
