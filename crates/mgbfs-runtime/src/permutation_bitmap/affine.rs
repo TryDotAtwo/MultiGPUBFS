@@ -645,6 +645,18 @@ mod tests {
     use mgbfs_core::graph_definition::MatrixGeneratorV2;
     use std::collections::{BTreeMap, BTreeSet};
 
+    fn check_host_bridge_fixture(plan: &AffineRank, name: &str) {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/matrix-structural-native-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(plan.describe(), fixtures[name]);
+        assert_eq!(
+            serde_json::json!(plan.device_layout().1),
+            fixtures["device_metadata"][name]
+        );
+    }
+
     fn make_graph(start: Vec<i64>, action: GraphAction) -> GraphDefinitionV2 {
         let count = match &action {
             GraphAction::Permutation { generators, .. } => generators.len(),
@@ -1008,6 +1020,7 @@ mod tests {
         let structural = compare_original(&graph, "matrix-structural", 8);
         assert_eq!(structural.origin.len(), 3);
         assert_eq!(structural.size(), plan.size());
+        check_host_bridge_fixture(&structural, "upper");
         assert!(!structural.full_orbit());
         assert!(structural.rank(&outside).is_err());
         assert!(rank_flat(&structural, &outside).is_err());
@@ -1181,6 +1194,7 @@ mod tests {
             },
         );
         let lower_plan = compare_original(&lower, "matrix-structural", 8);
+        check_host_bridge_fixture(&lower_plan, "lower");
         assert_eq!(lower_plan.origin.len(), 3);
         assert_eq!(
             lower_plan.describe()["matrix_structure"]["basis_search"],

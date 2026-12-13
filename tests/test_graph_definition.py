@@ -115,6 +115,7 @@ class AffineCoordinateCertificates(unittest.TestCase):
   self.assertFalse(coordinates.full_orbit) # Hull, although this particular orbit fills it.
   self.assertEqual(len(coordinates.basis),3) # E13 is still gained by affine closure.
   self.assert_original_graph(graph,coordinates,8)
+  self.assert_structural_native_bridge(graph,'upper')
 
  def test_matrix_dependent_columns_keep_physical_equality_and_constants(self):
   from multigpubfs.affine_coordinates import compile_matrix_coordinates
@@ -135,13 +136,16 @@ class AffineCoordinateCertificates(unittest.TestCase):
   tampered=graph.start;tampered[2]=1
   with self.assertRaisesRegex(ValueError,'COLUMN_SPACE'):coordinates.encode(tampered)
   with self.assertRaisesRegex(ValueError,'CONSTANT_MASK'):coordinates.encode(row+[0]*6)
+  bridge=self.assert_structural_native_bridge(graph)
+  self.assertEqual(len(bridge.device_metadata),52)
+  self.assertEqual(bridge.metadata_floor_bytes,216)
 
  def test_matrix_common_unitriangular_basis_and_bounded_fallback(self):
   from multigpubfs.affine_coordinates import compile_matrix_coordinates
   identity=[1,0,0,0,1,0,0,0,1]
   lower_first,lower_second=identity.copy(),identity.copy()
   lower_first[3]=lower_second[7]=1
-  graph=GraphDefinition.matrix(3,3,[(lower_first,2),(lower_second,2)],identity)
+  graph=GraphDefinition.matrix(3,3,[(lower_first,2),(lower_second,2),(identity,2)],identity)
   for search_budget in (100_000,1):
    with self.subTest(search_budget=search_budget):
     coordinates=compile_matrix_coordinates(graph,maximum_basis_work=search_budget)
@@ -152,6 +156,7 @@ class AffineCoordinateCertificates(unittest.TestCase):
      self.assertEqual(certificate.kind,'unitriangular')
      self.assertNotEqual(certificate.basis_change,((1,0,0),(0,1,0),(0,0,1)))
     self.assert_original_graph(graph,coordinates,8)
+  self.assert_structural_native_bridge(graph,'lower')
   # A nonunit triangular action has a variable diagonal and a fixed one.
   diagonal=GraphDefinition.matrix(2,2,[([2,0,0,1],3)],[1,0,0,1])
   coordinates=compile_matrix_coordinates(diagonal)
@@ -177,8 +182,80 @@ class AffineCoordinateCertificates(unittest.TestCase):
     self.assertEqual(coordinates.domain,1)
     self.assertTrue(coordinates.full_orbit)
     self.assert_original_graph(graph,coordinates,1)
+    self.assert_structural_native_bridge(graph)
     bad=graph.start;bad[0]=(bad[0]+1)%3
     with self.assertRaises(ValueError):coordinates.encode(bad)
+
+ def assert_structural_native_bridge(self,graph,fixture=None):
+  from copy import deepcopy
+  from pathlib import Path
+  from multigpubfs.matrix_native_bridge import CAPABILITY,compile_matrix_structural_bridge
+  bridge=compile_matrix_structural_bridge(graph,{CAPABILITY:True})
+  self.assertIsNotNone(bridge)
+  self.assertEqual(bridge.coordinates.labels,tuple(graph.generator_names))
+  self.assertEqual(bridge.graph_digest,graph.digest())
+  self.assertEqual(bridge.canonical_native_mode,'matrix')
+  self.assertEqual(bridge.coordinates.domain,bridge.canonical.domain)
+  self.assertEqual(bridge.metadata_floor_bytes,8+4*len(bridge.device_metadata))
+  self.assertTrue(bridge.native_admission_required)
+  self.assertEqual(bridge.selection_evidence,'COMPARABLE_MEASURED_WORK_REQUIRED')
+  certificate=bridge.certificate()
+  self.assertTrue(bridge.validate_native_certificate(certificate))
+  for field in ('domain','device_metadata_words','full_reachable_orbit_certified'):
+   tampered=deepcopy(certificate)
+   tampered[field]=None
+   with self.assertRaisesRegex(ValueError,'NATIVE_CERTIFICATE_MISMATCH'):bridge.validate_native_certificate(tampered)
+  tampered=deepcopy(certificate)
+  tampered['matrix_structure']['physical_projection']=[[]]
+  with self.assertRaisesRegex(ValueError,'NATIVE_CERTIFICATE_MISMATCH'):bridge.validate_native_certificate(tampered)
+  tampered=deepcopy(certificate)
+  tampered['full_reachable_orbit_certified']=int(tampered['full_reachable_orbit_certified'])
+  with self.assertRaisesRegex(ValueError,'NATIVE_CERTIFICATE_MISMATCH'):bridge.validate_native_certificate(tampered)
+  if fixture:
+   expected=json.loads((Path(__file__).parent/'fixtures'/'matrix-structural-native-v1.json').read_text())
+   self.assertEqual(certificate,expected[fixture])
+   self.assertEqual(list(bridge.device_metadata),expected['device_metadata'][fixture])
+  for layer in graph.exact_layers(100):
+   for state in layer:
+    rank=bridge.coordinates.encode(state)
+    control=bridge.canonical_rank(rank)
+    self.assertEqual(bridge.structural_rank(control),rank)
+    self.assertEqual(bridge.canonical.decode(control),tuple(state))
+    for label in range(graph.generator_count):
+     self.assertEqual(bridge.canonical_rank(bridge.coordinates.step(rank,label)),bridge.canonical.step(control,label))
+  env=bridge.native_environment({'keep':'value'})
+  self.assertEqual(env,{'keep':'value','MGBFS_DENSE_AFFINE_COORDINATES':'matrix-structural'})
+  for override in ('0','matrix','cyclic'):
+   with self.assertRaisesRegex(ValueError,'EXPLICIT_OVERRIDE'):
+    bridge.native_environment({'MGBFS_DENSE_AFFINE_COORDINATES':override})
+  with self.assertRaisesRegex(ValueError,'LAYOUT_NOT_BOUND'):
+   bridge.native_environment({'MGBFS_DENSE_AFFINE_LAYOUT':'{"schema":1}'})
+  return bridge
+
+ def test_structural_native_bridge_preserves_capability_deadline_and_unavailable_control(self):
+  from multigpubfs.affine_coordinates import AffineBudgetExceeded
+  from multigpubfs.matrix_native_bridge import CAPABILITY,compile_matrix_structural_bridge
+  graph=GraphDefinition.matrix(2,2,[([1,1,0,1],3)],[1,0,0,1])
+  with patch('multigpubfs.matrix_native_bridge.compile_structural_matrix_coordinates') as compile_model:
+   self.assertIsNone(compile_matrix_structural_bridge(graph,{}))
+   self.assertIsNone(compile_matrix_structural_bridge(graph,{CAPABILITY:1}))
+   compile_model.assert_not_called()
+  for limits in ({'deadline':0},{'maximum_work':1}):
+   with self.subTest(limits=limits),self.assertRaises(AffineBudgetExceeded):
+    compile_matrix_structural_bridge(graph,{CAPABILITY:True},**limits)
+  with patch('multigpubfs.matrix_native_bridge.compile_matrix_coordinates',
+             side_effect=AffineBudgetExceeded('AFFINE_COMPILE_WORK_LIMIT')):
+   bridge=compile_matrix_structural_bridge(graph,{CAPABILITY:True})
+  self.assertIsNone(bridge.canonical)
+  self.assertIsNone(bridge.canonical_certificate())
+  self.assertEqual(bridge.canonical_exclusion,'AFFINE_COMPILE_WORK_LIMIT')
+  self.assertTrue(bridge.validate_native_certificate(bridge.certificate()))
+  with self.assertRaisesRegex(ValueError,'CONTROL_UNAVAILABLE'):bridge.canonical_rank(0)
+  with self.assertRaisesRegex(ValueError,'CONTROL_UNAVAILABLE'):bridge.structural_rank(0)
+  with patch('multigpubfs.matrix_native_bridge.compile_matrix_coordinates',
+             side_effect=AffineBudgetExceeded('AFFINE_COMPILE_DEADLINE')):
+   with self.assertRaisesRegex(AffineBudgetExceeded,'DEADLINE'):
+    compile_matrix_structural_bridge(graph,{CAPABILITY:True})
 
  def test_permutation_plane_is_not_a_full_orbit(self):
   from multigpubfs.affine_coordinates import compile_permutation_coordinates
