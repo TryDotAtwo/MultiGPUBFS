@@ -193,8 +193,23 @@ class AssetManager:
   if not refs or any(x not in components for x in refs):raise AssetError('NATIVE_ASSET_INDEX_REFERENCE')
   core=components[index['common']]['files']
   if not {'bin/mgbfs','lib/libcudart.so.12','lib/libnccl.so.2'}<=set(core) or not any(p.startswith('licenses/') for p in core):raise AssetError('NATIVE_ASSET_COMMON_LAYOUT')
-  if 'executable' in index:
-   cli=components[index['executable']]['files']
+  # A newer target may need a newer CLI while other architectures retain their
+  # existing verified pair. Never attach a different source's contrast library.
+  self.profiles=index.get('runtime_profiles',{})
+  if not isinstance(self.profiles,dict) or not set(self.profiles)<=set(index['production'].values()):raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE')
+  executable_refs=[index['executable']] if 'executable' in index else []
+  for selected,profile in self.profiles.items():
+   if not isinstance(profile,dict) or set(profile)-{'executable','native_metadata','diagnostics','universal'}:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE')
+   executable=profile.get('executable');metadata=profile.get('native_metadata',{})
+   if executable not in components or not isinstance(metadata,dict) or set(metadata)-{'native_binary_source_commit'}:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_EXECUTABLE')
+   origin=metadata.get('native_binary_source_commit')
+   if not isinstance(origin,str) or not re.fullmatch('[0-9a-f]{40}',origin) or components[executable].get('build',{}).get('source_commit')!=origin:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_PROVENANCE')
+   executable_refs.append(executable)
+   controls=profile.get('diagnostics',{})
+   if not isinstance(controls,dict) or any(not re.fullmatch('[a-z0-9_-]+',name) or component not in components for name,component in controls.items()):raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_CONTROLS')
+   if profile.get('universal') is not None and profile['universal'] not in components:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_CONTROLS')
+  for executable in executable_refs:
+   cli=components[executable]['files']
    if set(cli)!={'bin/mgbfs'} or cli['bin/mgbfs']['mode']!=0o755:raise AssetError('NATIVE_ASSET_EXECUTABLE_LAYOUT')
   kernels=set()
   for target,name in index['production'].items():
@@ -203,9 +218,24 @@ class AssetManager:
   for name in [*index['production'].values(),*index['diagnostics'].values()]:
    build=components[name].get('build',{});fingerprint=build.get('cuda_kernel_source_sha256')
    if not checksum(fingerprint) or 'libmgbfs_cuda.so' not in components[name]['files']:raise AssetError('NATIVE_ASSET_BUILD_PROVENANCE')
-   kernels.add(fingerprint)
-  if len(kernels)!=1:raise AssetError('NATIVE_ASSET_KERNEL_INPUT_MISMATCH')
+   if name not in self.profiles:kernels.add(fingerprint)
+  if len(kernels)>1:raise AssetError('NATIVE_ASSET_KERNEL_INPUT_MISMATCH')
+  for selected in set(index['production'].values()):
+   fingerprint=components[selected]['build']['cuda_kernel_source_sha256']
+   for name in self._controls(selected).values():
+    build=components[name].get('build',{})
+    if build.get('cuda_kernel_source_sha256')!=fingerprint or 'libmgbfs_cuda.so' not in components[name]['files']:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_KERNEL_MISMATCH')
   self.identity=hashlib.sha256(canonical(index)).hexdigest()
+ def _executable(self,selected):
+  return self.profiles.get(selected,{}).get('executable',self.index.get('executable'))
+ def _controls(self,selected):
+  profile=self.profiles.get(selected)
+  if profile is not None:
+   return {**profile.get('diagnostics',{}),**({'shared-universal':profile['universal']} if profile.get('universal') else {})}
+  controls=dict(self.index['diagnostics']);universal=self.index['production']['universal']
+  if self.index['components'][universal]['build']['cuda_kernel_source_sha256']==self.index['components'][selected]['build']['cuda_kernel_source_sha256']:
+   controls['shared-universal']=universal
+  return controls
  def _remaining(self,deadline):
   remaining=deadline-time.monotonic()
   if remaining<=0:raise AssetError('NATIVE_ASSET_DOWNLOAD_TIMEOUT: component preparation exceeded its separate deadline')
@@ -305,7 +335,12 @@ class AssetManager:
   targets=list(self.index['production']) if all_architectures else [part.strip() for value in values for part in str(value).split(',')]
   if not targets or any(t not in self.index['production'] for t in targets):raise AssetError('NATIVE_PREFETCH_TARGET: choose '+','.join(self.index['production']))
   targets=sorted(set(targets),key=lambda t:(t=='universal',int(t) if t!='universal' else 0))
-  names=list(dict.fromkeys([self.index['common'],*([self.index['executable']] if 'executable' in self.index else []),*(self.index['production'][t] for t in targets)]));rows=[];deadline=time.monotonic()+self.timeout
+  names=[self.index['common']]
+  for target in targets:
+   selected=self.index['production'][target];executable=self._executable(selected)
+   if executable:names.append(executable)
+   names.append(selected)
+  names=list(dict.fromkeys(names));rows=[];deadline=time.monotonic()+self.timeout
   for name in names:
    self._remaining(deadline);c=self.index['components'][name];folder=self.cache/'components'/c['sha256']
    if folder.is_symlink():raise AssetError('NATIVE_ASSET_CACHE_SYMLINK')
@@ -322,9 +357,10 @@ class AssetManager:
  def _layout(self,selected):
   components=self.index['components'];production=components[selected];core=components[self.index['common']]
   files=dict(core['files'])
-  if 'executable' in self.index:files['bin/mgbfs']=components[self.index['executable']]['files']['bin/mgbfs']
+  executable=self._executable(selected)
+  if executable:files['bin/mgbfs']=components[executable]['files']['bin/mgbfs']
   files['lib/libmgbfs_cuda.so']=production['files']['libmgbfs_cuda.so'];metadata={};rows=[]
-  choices={'shared-sm120':selected,'shared-universal':self.index['production']['universal'],**self.index['diagnostics']}
+  choices={'shared-sm120':selected,**self._controls(selected)}
   for identifier,name in choices.items():
    c=components[name];build=dict(c['build']);library='lib/libmgbfs_cuda.so' if identifier=='shared-sm120' else 'diagnostic_variants/'+identifier+'/libmgbfs_cuda.so'
    proof=dict(build,id=identifier,packaged_sha256=c['files']['libmgbfs_cuda.so']['sha256'])
@@ -332,6 +368,7 @@ class AssetManager:
    rows.append({'id':identifier,'runtime':proof['runtime'],'architectures':proof['architectures'],'ptx_architectures':proof.get('ptx_architectures',[]),'library':library,'sha256':proof['packaged_sha256'],'receipt':receipt,'receipt_sha256':hashlib.sha256(data).hexdigest(),'source_commit':proof['source_commit'],'cuda_source_tree':proof['cuda_source_tree'],'cuda_kernel_source_sha256':proof['cuda_kernel_source_sha256'],'component_id':name})
   variants='diagnostic_variants/variants.json';metadata[variants]=canonical({'schema':1,'production_default':'shared-sm120','variants':rows,'unavailable_variants':[r['id'] for r in self.index.get('retired_diagnostic_controls',[]) if isinstance(r,dict) and 'id' in r],'scope':'Pinned components; explicitly retired controls are unavailable, other absent libraries are declarations until downloaded and verified'})
   build=production['build'];manifest=dict(self.index['native_metadata'])
+  manifest.update(self.profiles.get(selected,{}).get('native_metadata',{}))
   manifest.pop('package_source_commit',None)
   manifest.update(schema=1,architectures=build['architectures'],ptx_architectures=build.get('ptx_architectures',[]),production_build='shared-sm120',cuda_runtime_linkage='Shared',cuda_library_source_commit=build['source_commit'],cuda_source_tree=build['cuda_source_tree'],cuda_kernel_source_sha256=build['cuda_kernel_source_sha256'],native_delivery={'schema':1,'index_sha256':self.identity,'layout_schema':LAYOUT_SCHEMA,'selected_component':selected,'index_id':self.index['id']})
   manifest['sha256']={p:f['sha256'] for p,f in files.items()};manifest['sha256'][variants]=hashlib.sha256(metadata[variants]).hexdigest()
@@ -352,7 +389,8 @@ class AssetManager:
   selected=self.select(hardware,universal=universal,devices=devices);deadline=time.monotonic()+self.timeout;root=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
   with self._lock('bundle-'+root.name,deadline):
    if root.exists():return self._verify(root,selected)
-   common=self._component(self.index['common'],deadline);cli=self._component(self.index['executable'],deadline) if 'executable' in self.index else None;cuda=self._component(selected,deadline)
+   executable=self._executable(selected)
+   common=self._component(self.index['common'],deadline);cli=self._component(executable,deadline) if executable else None;cuda=self._component(selected,deadline)
    root.parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix='assemble-',dir=root.parent))
    try:
     files,metadata,manifest=self._layout(selected)
@@ -367,10 +405,10 @@ class AssetManager:
   return root
  def ensure_variant(self,root,identifier,timeout=None):
   if identifier=='shared-sm120':return Path(root)/'lib/libmgbfs_cuda.so'
-  controls={**self.index['diagnostics'],'shared-universal':self.index['production']['universal']}
-  if identifier not in controls:raise AssetError('NATIVE_ASSET_DIAGNOSTIC_VARIANT')
   root=Path(root).resolve();manifest=json.loads((root/'manifest.json').read_text());selected=manifest.get('native_delivery',{}).get('selected_component')
   if selected not in self.index['production'].values() or root!=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected):raise AssetError('NATIVE_ASSET_ROOT_IDENTITY')
+  controls=self._controls(selected)
+  if identifier not in controls:raise AssetError('NATIVE_ASSET_DIAGNOSTIC_VARIANT')
   self._verify(root,selected);name=controls[identifier];c=self.index['components'][name];target=root/'diagnostic_variants'/identifier/'libmgbfs_cuda.so';deadline=time.monotonic()+min(self.timeout,self.timeout if timeout is None else max(.001,timeout))
   with self._lock('variant-'+self.identity+'-'+identifier,deadline):
    if target.exists():return checked_file(target.parent,'libmgbfs_cuda.so',c['files']['libmgbfs_cuda.so'])
