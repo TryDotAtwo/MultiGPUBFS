@@ -125,6 +125,27 @@ def _execution_hardware(inventory):
     )) for row in inventory)
 
 
+def _geometry_family_identity(arm):
+    options = {key: value for key, value in arm.memory.launch_options.items()
+               if key not in ("shards", "_batch")}
+    return (_execution_arm_identity(arm, options=False), json.dumps(options, sort_keys=True))
+
+
+def _execution_catalog_identity(configurations, candidates, geometry_arms):
+    """Generated batch sizes are live proposals, not new logical requests."""
+    names, recipes = [], []
+    for key in candidates:
+        name = "native_hash_geometry_family_v1" if key in geometry_arms else key
+        if name not in names:
+            names.append(name)
+        if key in configurations:
+            recipe = (name, _geometry_family_identity(configurations[key]) if key in geometry_arms
+                      else _execution_arm_identity(configurations[key], options=False))
+            if recipe not in recipes:
+                recipes.append(recipe)
+    return tuple(names), tuple(recipes)
+
+
 def _cached_launch_geometry(report, arm, selection):
     """A complete realized native plan, never an estimated portfolio geometry."""
     from .execution_selection import _rank_geometry
@@ -975,6 +996,9 @@ class BfsSession:
                         self._execution_profiles.pop(execution_cache_key, None)
                         return
                     cached["_execution_cache_arm"] = _execution_arm_identity(arm)
+                    if (selected in geometry_arms
+                            or execution_selection.get("live_admission", {}).get("geometry_source") == "CACHED_EXACT_GEOMETRY"):
+                        cached["_execution_cache_geometry_arm"] = deepcopy(arm)
                     cached["_execution_cache_geometry"] = geometry
                     cached["_execution_cache_pressure"] = execution_cache_pressure
                     if save_all_states:
@@ -1417,18 +1441,19 @@ class BfsSession:
                                                   if field != "max_seconds"}, sort_keys=True))
                                 for key, request in orbit_requests.items() if key in candidates
                             )
-                            recipes = tuple((key, _execution_arm_identity(arm, options=False))
-                                            for key, arm in configurations.items() if key in candidates)
+                            catalog, recipes = _execution_catalog_identity(configurations, candidates, geometry_arms)
                             live = load_inventory()
                             hardware = _execution_hardware(live)
                             # The deadline controls how many arms and layers a pilot can cover.
-                            identity = (graph.digest(), preset, save_all_states, startup_budget, tuple(candidates),
+                            identity = (graph.digest(), preset, save_all_states, startup_budget, catalog,
                                         recipes, orbit_recipes, archive_filesystem,
                                         self._pool.worker_identity(native, devices, env), _configuration_digest(env),
                                         hardware)
 
+                            cached_geometry_restored = False
+
                             def cached_execution(key):
-                                nonlocal live, inventory
+                                nonlocal live, inventory, cached_geometry_restored
                                 saved = self._execution_profiles.get(key)
                                 if saved is not None and save_all_states:
                                     required = saved.get("_archive_required_disk_bytes")
@@ -1441,15 +1466,38 @@ class BfsSession:
                                     inventory = live
                                     selected = saved["selected"]
                                     arm = configurations.get(selected)
-                                    if (admitted.get(selected) is not True or arm is None
+                                    restored = False
+                                    configure = prepare.get(selected)
+                                    if arm is None:
+                                        previous = saved.get("_execution_cache_geometry_arm")
+                                        compatible = (previous is not None and any(
+                                            admitted.get(name) is True
+                                            and _geometry_family_identity(previous) == _geometry_family_identity(template)
+                                            for name, template in geometry_arms.items()
+                                        ))
+                                        if compatible:
+                                            arm = deepcopy(previous)
+                                            restored = True
+                                            configure = lambda arm=arm: launch(
+                                                arm.memory, capabilities, target=None, prepare_execution=True,
+                                                preset_override=arm.preset,
+                                            )
+                                    if (arm is None or (not restored and admitted.get(selected) is not True)
                                             or _execution_hardware(live) != hardware
                                             or saved.get("_execution_cache_arm") != _execution_arm_identity(arm)
                                             or not _readmit_cached_execution(
-                                                graph, native, prepare[selected], live, phase_limit,
+                                                graph, native, configure, live, phase_limit,
                                                 saved.get("_execution_cache_geometry"),
                                             )):
                                         self._execution_profiles.pop(key, None)
                                         return None
+                                    if restored:
+                                        # Only the successful exact native check admits the
+                                        # saved arm. It never changes this call's pilot set.
+                                        configurations[selected] = arm
+                                        prepare[selected] = configure
+                                        admitted[selected] = True
+                                        cached_geometry_restored = True
                                 return saved
 
                             execution_cache_key = identity
@@ -1482,6 +1530,13 @@ class BfsSession:
                                     "status": "EXACT_SELECTED_PLAN_READMITTED", "pressure_changed": pressure_changed,
                                     "comparison_scope": "ORIGINAL_PILOT_ONLY",
                                 }
+                                if cached_geometry_restored:
+                                    restored = saved["_execution_cache_geometry"]
+                                    execution_selection["live_admission"].update(
+                                        geometry_source="CACHED_EXACT_GEOMETRY",
+                                        admitted_shards=restored["shards"], admitted_batch=restored["batch"],
+                                        admitted_owner=deepcopy(restored["admission"][0]),
+                                    )
                                 if pressure_changed:
                                     execution_selection.update(
                                         speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
