@@ -1919,7 +1919,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     else:
         graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
                  GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
-    layers = graph.exact_layers(14 if grouped else 9)
+    layers = graph.exact_layers(4096 if grouped else 9)
     if structural:
         codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, codec.capability,
