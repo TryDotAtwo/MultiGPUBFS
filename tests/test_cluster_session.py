@@ -1810,10 +1810,10 @@ def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_p
                 assert address is None
                 assert all(key not in _native_env for key in packet_keys)
             transport_calls.append((device, explicit_transport))
-            return {}
+            return {"status": "INCOMPLETE", "layer_sizes": [1]}
         assert ("MGBFS_SEGMENT_PACKET_CONTROL_ADDR" in _native_env) == (memory_preset == "maxmemory")
         calls.append((device, memory_backend, options.get("bitmap_pack4"), options["segment_strategy"]))
-        return {}
+        return {"status": "INCOMPLETE", "layer_sizes": [1]}
 
     monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(launch, "run_graph", run_graph)
