@@ -892,11 +892,11 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
     ))
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
-        first = session.bfs(graph, output=tmp_path / "run-0", save_all_states=True)
+        first = session.bfs(graph, preset="maxmemory", output=tmp_path / "run-0", save_all_states=True)
         assert sum(sizes) * graph.state_elements * 8 > 128 << 20
         required = api._completed_archive_disk_bytes(graph, first.output, first.report)
         assert required == sum(sizes) * 16 + len(sizes) * 256 + archive_finalization_reserve(2)
-        second = session.bfs(graph, output=tmp_path / "run-1", save_all_states=True)
+        second = session.bfs(graph, preset="maxmemory", output=tmp_path / "run-1", save_all_states=True)
         assert second.report["execution_selection"]["reused"] is True
         assert second.report["execution_selection"]["live_admission"] == dict(
             status="EXACT_SELECTED_PLAN_READMITTED", pressure_changed=True, comparison_scope="ORIGINAL_PILOT_ONLY",
@@ -908,9 +908,9 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
         assert "_archive_required_disk_bytes" not in second.report["execution_selection"]
         if changed_scope == "disk-pressure":
             free = required - 1
-        third = session.bfs(graph, output=tmp_path / "run-2", save_all_states=True)
+        third = session.bfs(graph, preset="maxmemory", output=tmp_path / "run-2", save_all_states=True)
         free = 4 << 30
-        fourth = session.bfs(graph, output=tmp_path / "run-3", save_all_states=True)
+        fourth = session.bfs(graph, preset="maxmemory", output=tmp_path / "run-3", save_all_states=True)
 
     selections = [result.report["execution_selection"] for result in (first, second, third, fourth)]
     assert [item.get("reused", False) for item in selections] == (
