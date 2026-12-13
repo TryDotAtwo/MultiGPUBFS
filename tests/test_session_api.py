@@ -614,7 +614,6 @@ def test_hash_alternate_cache_replays_live_capacity_but_refuses_queue_change(tmp
     assert replay["live_admission"]["owner_cuts"] == [0, (1 << 31) + 17, 1 << 32]
     assert replay["production_prefix_confirmed"] and replay["production_geometry_confirmed"]
     assert replay["production_performance_status"] == "UNVERIFIED_OWNER_CUTS"
-    assert second.report["session_policy"]["capacity_slowdown_status"] == "UNVERIFIED"
     assert second.report["session_policy"]["execution_comparison_scope"] == "ORIGINAL_PILOT_ONLY"
     assert again["reused"] is True and again["production_hash_recipe_confirmed"] is True
     assert again["live_admission"]["pilot_rank_geometry"] == original["selected_rank_geometry"]

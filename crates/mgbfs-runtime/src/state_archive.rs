@@ -172,6 +172,17 @@ impl StateArchive {
         alphabet: Option<&[i64]>,
         visit: impl FnOnce(&mut dyn FnMut(&[Vec<i64>]) -> Result<()>) -> Result<()>,
     ) -> Result<PendingLayer> {
+        self.stage_with_pipeline(depth, row_count, alphabet, None, visit)
+    }
+
+    fn stage_with_pipeline(
+        &mut self,
+        depth: u64,
+        row_count: u64,
+        alphabet: Option<&[i64]>,
+        pipelined: Option<bool>,
+        visit: impl FnOnce(&mut dyn FnMut(&[Vec<i64>]) -> Result<()>) -> Result<()>,
+    ) -> Result<PendingLayer> {
         let stage_started = std::time::Instant::now();
         if depth != self.layers {
             return Err("STATE_ARCHIVE_DEPTH".into());
@@ -217,7 +228,9 @@ impl StateArchive {
                 width: self.width as usize,
                 rows: row_count,
                 alphabet,
-                pipelined: payload::pipeline_admitted(self.width as usize, row_count, self.world),
+                pipelined: pipelined.unwrap_or_else(|| {
+                    payload::pipeline_admitted(self.width as usize, row_count, self.world)
+                }),
             },
             self.state_hash.clone(),
             visit,
@@ -410,7 +423,7 @@ mod tests {
             writer.accept(first);
             let batch = vec![vec![i64::MIN]; CHUNK_BYTES / 8];
             assert!(writer
-                .stage(1, 3 * batch.len() as u64, None, |emit| {
+                .stage_with_pipeline(1, 3 * batch.len() as u64, None, Some(true), |emit| {
                     emit(&batch)?;
                     emit(&batch)?;
                     emit(&batch)?;

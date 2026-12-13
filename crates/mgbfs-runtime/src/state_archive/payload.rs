@@ -11,7 +11,8 @@ const WRITER_STACK_BYTES: usize = 256 * 1024;
 const CONTROL_BYTES: usize = 64 * 1024;
 
 fn extra_ram_bytes(slot_bytes: usize) -> Option<usize> {
-    slot_bytes.checked_mul(SLOTS - 1)?
+    slot_bytes
+        .checked_mul(SLOTS - 1)?
         .checked_add(WRITER_STACK_BYTES)?
         .checked_add(CONTROL_BYTES)
 }
@@ -39,9 +40,15 @@ pub(super) fn pipeline_admitted(width: usize, rows: u64, world: u32) -> bool {
 #[cfg(target_os = "linux")]
 fn live_headroom() -> Option<u128> {
     use std::{fs, path::Path};
-    let available = fs::read_to_string("/proc/meminfo").ok()?
-        .lines().find_map(|line| line.strip_prefix("MemAvailable:"))?
-        .split_whitespace().next()?.parse::<u128>().ok()?.checked_mul(1024)?;
+    let available = fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u128>()
+        .ok()?
+        .checked_mul(1024)?;
     // Restrict this optional optimization to an unambiguous cgroup-v2 root.
     // Other layouts remain exact through the inline path, including cgroup v1.
     if fs::read_to_string("/proc/self/cgroup").ok()?.trim() != "0::/" {
@@ -53,7 +60,8 @@ fn live_headroom() -> Option<u128> {
         let fields = left.split_whitespace().collect::<Vec<_>>();
         (fields.get(4) == Some(&"/sys/fs/cgroup")
             && right.split_whitespace().next() == Some("cgroup2"))
-            .then(|| fields.get(3).copied()).flatten()
+        .then(|| fields.get(3).copied())
+        .flatten()
     });
     // A backing subtree can conceal a tighter ancestor: do not infer a budget.
     if matched.next()? != "/" || matched.next().is_some() {
@@ -74,7 +82,10 @@ fn live_headroom() -> Option<u128> {
         (Err(maximum), Err(current))
             if maximum.kind() == std::io::ErrorKind::NotFound
                 && current.kind() == std::io::ErrorKind::NotFound
-                && root.join("cgroup.controllers").is_file() => Some(available),
+                && root.join("cgroup.controllers").is_file() =>
+        {
+            Some(available)
+        }
         _ => None,
     }
 }
@@ -191,7 +202,13 @@ fn write_inline(
                 let serializing = Instant::now();
                 encode(rows, plan, reusable)?;
                 timings.serialize_seconds += serializing.elapsed().as_secs_f64();
-                consume(output, reusable, &mut state_hash, &mut layer_hash, &mut timings)?;
+                consume(
+                    output,
+                    reusable,
+                    &mut state_hash,
+                    &mut layer_hash,
+                    &mut timings,
+                )?;
             }
             Ok(())
         })();
@@ -209,10 +226,7 @@ fn write_inline(
     })
 }
 
-fn prepare_slabs(
-    reusable: &mut Vec<u8>,
-    slot_bytes: usize,
-) -> Option<[Vec<u8>; SLOTS - 1]> {
+fn prepare_slabs(reusable: &mut Vec<u8>, slot_bytes: usize) -> Option<[Vec<u8>; SLOTS - 1]> {
     // Keep the original reusable allocation with the caller until all slabs
     // have been reserved. Failed optional preparation must not take its buffer.
     reusable.clear();
@@ -243,7 +257,9 @@ pub(super) fn write_payloads<W: Write + Send>(
     let chunk_rows = (CHUNK_BYTES / row_bytes).max(1);
     let slot_bytes = CHUNK_BYTES.max(row_bytes);
     if !plan.pipelined {
-        return write_inline(output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit);
+        return write_inline(
+            output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit,
+        );
     }
     // Optional pool arithmetic and allocations precede both the worker and
     // FnOnce visitor. Refusal leaves the exact inline implementation usable.
@@ -251,10 +267,14 @@ pub(super) fn write_payloads<W: Write + Send>(
         .checked_mul(SLOTS)
         .zip(extra_ram_bytes(slot_bytes))
     else {
-        return write_inline(output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit);
+        return write_inline(
+            output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit,
+        );
     };
     let Some(extra) = prepare_slabs(reusable, slot_bytes) else {
-        return write_inline(output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit);
+        return write_inline(
+            output, reusable, &plan, state_hash, chunk_rows, slot_bytes, visit,
+        );
     };
     let mut visit = Some(visit);
     let pipelined = std::thread::scope(|scope| {
@@ -263,7 +283,9 @@ pub(super) fn write_payloads<W: Write + Send>(
         for bytes in std::iter::once(std::mem::take(reusable)).chain(extra) {
             if let Err(error) = returned.try_send(bytes) {
                 let bytes = match error {
-                    mpsc::TrySendError::Full(bytes) | mpsc::TrySendError::Disconnected(bytes) => bytes,
+                    mpsc::TrySendError::Full(bytes) | mpsc::TrySendError::Disconnected(bytes) => {
+                        bytes
+                    }
                 };
                 *reusable = free.try_recv().unwrap_or(bytes);
                 return None;
@@ -394,7 +416,9 @@ pub(super) fn write_payloads<W: Write + Send>(
             state_hash,
             chunk_rows,
             slot_bytes,
-            visit.take().expect("refused worker did not consume archive visitor"),
+            visit
+                .take()
+                .expect("refused worker did not consume archive visitor"),
         ),
     }
 }
@@ -422,10 +446,15 @@ mod tests {
         let width = CHUNK_BYTES / 4;
         assert_eq!(pipeline_reserve(width, 1, 2), None);
         assert_eq!(pipeline_reserve(width, 2, 2), None);
-        assert_eq!(pipeline_reserve(width, 3, 2),
-            extra_ram_bytes(width * 8).map(|extra| extra * 2 * 4));
+        assert_eq!(
+            pipeline_reserve(width, 3, 2),
+            extra_ram_bytes(width * 8).map(|extra| extra * 2 * 4)
+        );
         assert_eq!(pipeline_reserve(1, (CHUNK_BYTES / 8 * 2) as u64, 2), None);
-        assert_eq!(pipeline_reserve(1, (CHUNK_BYTES / 8 * 2 + 1) as u64, 0), None);
+        assert_eq!(
+            pipeline_reserve(1, (CHUNK_BYTES / 8 * 2 + 1) as u64, 0),
+            None
+        );
     }
 
     struct PausedOutput {
@@ -437,7 +466,8 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if let Some((entered, release)) = self.first.take() {
                 entered.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(5))
+                release
+                    .recv_timeout(Duration::from_secs(5))
                     .map_err(|error| io::Error::other(error.to_string()))?;
             }
             self.bytes.extend_from_slice(bytes);
@@ -455,11 +485,19 @@ mod tests {
         let (release, paused) = channel();
         let (submitted, progress) = channel();
         let producer = std::thread::spawn(move || {
-            let mut output = PausedOutput { first: Some((entered, paused)), bytes: Vec::new() };
+            let mut output = PausedOutput {
+                first: Some((entered, paused)),
+                bytes: Vec::new(),
+            };
             let result = write_payloads(
                 &mut output,
                 &mut Vec::new(),
-                Plan { width: 1, rows: 4, alphabet: None, pipelined: true },
+                Plan {
+                    width: 1,
+                    rows: 4,
+                    alphabet: None,
+                    pipelined: true,
+                },
                 Sha256::new(),
                 |emit| {
                     for value in 1..=4i64 {
@@ -473,7 +511,10 @@ mod tests {
         });
         writing.recv_timeout(Duration::from_secs(5)).unwrap();
         for expected in 1..=3 {
-            assert_eq!(progress.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+            assert_eq!(
+                progress.recv_timeout(Duration::from_secs(5)).unwrap(),
+                expected
+            );
         }
         assert_eq!(progress.try_recv(), Err(TryRecvError::Empty));
         release.send(()).unwrap();
@@ -482,8 +523,14 @@ mod tests {
         let written = result.unwrap();
         let expected = (1..=4i64).flat_map(i64::to_le_bytes).collect::<Vec<_>>();
         assert_eq!(bytes, expected);
-        assert_eq!(written.state_hash.finalize()[..], Sha256::digest(&expected)[..]);
-        assert_eq!(written.layer_hash.finalize()[..], Sha256::digest(&expected)[..]);
+        assert_eq!(
+            written.state_hash.finalize()[..],
+            Sha256::digest(&expected)[..]
+        );
+        assert_eq!(
+            written.layer_hash.finalize()[..],
+            Sha256::digest(&expected)[..]
+        );
         assert_eq!(written.timings.max_payload_slots, 3);
         assert_eq!(written.timings.max_payload_bytes, 3 * CHUNK_BYTES);
     }
