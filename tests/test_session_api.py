@@ -828,9 +828,10 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
 
     def choose(_graph, candidates, *_args, **options):
         assert options["save_all_states"] is True
-        assert "capacity_default" in candidates
+        refused = changed_scope == "candidate-admission" and len(launches) == 2
+        assert ("capacity_default" in candidates) == (not refused)
         pressure = changed_scope == "disk-pressure" and len(launches) == 2
-        selected = "current" if pressure else "capacity_default"
+        selected = "current" if pressure or refused else "capacity_default"
         pilots.append(selected)
         return selected, dict(
             selected=selected, status="MEASURED", scope="MATCHED_PREFIX" if pressure else "FULL_BFS",
@@ -927,7 +928,7 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
         assert api._completed_archive_disk_bytes(graph, third.output, third.report) is None
     elif changed_scope == "candidate-admission":
         assert admissions == [False, False, True, False]
-        assert pilots == ["capacity_default"]
+        assert pilots == ["capacity_default", "current"]
         assert third.bfs_completed
         assert selections[2]["excluded"]["capacity_default"]["status"] == "NATIVE_ADMISSION_REFUSED"
     else:
