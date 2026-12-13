@@ -1042,6 +1042,7 @@ extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_coordinates_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_matrix_structural_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_layout_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_affine_binary_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_binary_matrix_wide_abi_v1() { return 1; }
 

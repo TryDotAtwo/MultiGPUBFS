@@ -886,6 +886,20 @@ pub fn agree_owner_page_geometry(
     {
         return Err("BITMAP_AFFINE_LAYOUT_RANK_MISMATCH");
     }
+    if bitmap != 0
+        && advertisements
+            .iter()
+            .any(|v| (v >> 27) & 1 != (first >> 27) & 1)
+    {
+        return Err("BITMAP_MATRIX_STRUCTURAL_RANK_MISMATCH");
+    }
+    if bitmap != 0
+        && advertisements
+            .iter()
+            .any(|v| (v >> 28) & 1 != (first >> 28) & 1)
+    {
+        return Err("BITMAP_AFFINE_BINARY_RANK_MISMATCH");
+    }
     if advertisements.iter().any(|v| (v >> 11) & 0x3f != code) {
         return Err("BITMAP_OWNER_PAGE_RANK_MISMATCH");
     }
@@ -1596,6 +1610,23 @@ pub fn bitmap_dense_affine_layout_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_affine_binary_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_affine_coordinates_abi_ready()
+            && bitmap_dense_mixed_rank_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_affine_binary_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_matrix_structural_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -2179,6 +2210,14 @@ mod bitmap_owner_page_agreement_tests {
     #[test]
     fn owner_page_requires_identical_bitmap_mode_mapping_and_native_capability() {
         let v2 = 1 << 21;
+        assert_eq!(
+            agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 28), ad(8, 1, 0, 1)]),
+            Err("BITMAP_AFFINE_BINARY_RANK_MISMATCH")
+        );
+        assert_eq!(
+            agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 27), ad(8, 1, 0, 1)]),
+            Err("BITMAP_MATRIX_STRUCTURAL_RANK_MISMATCH")
+        );
         assert_eq!(
             agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 26), ad(8, 1, 0, 1)]),
             Err("BITMAP_AFFINE_LAYOUT_RANK_MISMATCH")
