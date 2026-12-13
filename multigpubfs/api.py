@@ -100,7 +100,15 @@ def _record_capacity_policy(policy, report):
 
 def _execution_arm_identity(arm, *, options=True):
     """Semantic catalog identity; live limits matter only for the selected arm."""
-    return (arm.memory.backend, arm.memory.strategy, arm.memory.workers, arm.preset,
+    workers = arm.memory.workers
+    if not options and workers.cold_history is not None:
+        cold = workers.cold_history
+        workers = replace(workers, cold_history=replace(
+            cold, ram_bytes=0, disk_bytes=0,
+            archive_disk_bytes=None if cold.archive_disk_bytes is None else 0,
+            tmpfs_bytes=None if cold.tmpfs_bytes is None else 0,
+        ))
+    return (arm.memory.backend, arm.memory.strategy, workers, arm.preset,
             arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True) if options else None,
             json.dumps(arm.recipe.evidence(), sort_keys=True) if arm.recipe else None)
 
