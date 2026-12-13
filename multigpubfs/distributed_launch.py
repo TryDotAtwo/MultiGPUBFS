@@ -622,6 +622,69 @@ def _live_hash_recipe_matches(geometry, plan):
             and batch_profile_geometry(plan)[1] == ranks)
 
 
+def hash_recipe_readmission(geometry, plan):
+    """An exact unpinned recipe may receive fresh auto capacity and cuts.
+
+    This is not a replay of the original physical geometry or its speed proof.
+    Batch, queue, codec, history and storage fields remain exact. Explicit
+    capacity/segment limits remain part of the caller's environment identity.
+    """
+    from .execution_selection import _rank_geometry
+
+    ranks = _rank_geometry(plan) if isinstance(plan, dict) else None
+    return (isinstance(geometry, dict) and ranks is not None
+            and all(min(row.values()) > 0 for row in ranks)
+            and _live_hash_recipe_matches(geometry, plan))
+
+
+def hash_recipe_storage(report):
+    """Semantic storage identity, excluding headroom-derived extent geometry."""
+    ranks = report.get('segment_memory_by_rank')
+    fields = ('segment_strategy', 'resident_codec')
+    if (not isinstance(ranks, list) or not ranks
+            or any(not isinstance(rank, dict) or any(not isinstance(rank.get(key), str) for key in fields)
+                   for rank in ranks)):
+        return None
+    return [{key: rank[key] for key in fields} for rank in ranks]
+
+
+def bind_hash_recipe_replay(evidence, geometry, plan):
+    """Bind fresh native geometry while retaining the original pilot scope."""
+    from copy import deepcopy
+    from .execution_selection import _rank_geometry
+
+    if not hash_recipe_readmission(geometry, plan):
+        return False
+    expected_storage = geometry.get('hash_storage_recipe')
+    if (expected_storage is not None and 'segment_memory_by_rank' in plan
+            and hash_recipe_storage(plan) != expected_storage):
+        return False
+    ranks = _rank_geometry(plan)
+    live = evidence.setdefault('live_admission', {})
+    # Called after admission and again after production. Never overwrite the
+    # original pilot with an intermediate readmission or its launch counters.
+    original_ranks = live.setdefault('pilot_rank_geometry', deepcopy(evidence.get('selected_rank_geometry')))
+    original_cuts = live.setdefault('pilot_owner_cuts', deepcopy(geometry['admission'][0]))
+    changed = ranks != original_ranks or plan['owner_cuts'] != original_cuts
+    live.update(status='HASH_RECIPE_READMITTED', recipe_preserved=True,
+                comparison_scope='ORIGINAL_PILOT_ONLY', geometry_changed=changed,
+                admitted_rank_geometry=deepcopy(ranks), owner_cuts=deepcopy(plan['owner_cuts']))
+    if expected_storage is not None:
+        live['storage_recipe'] = deepcopy(expected_storage)
+    evidence['selected_rank_geometry'] = ranks
+    if evidence.get('selected') == evidence.get('completed_candidate'):
+        evidence['completed_candidate_geometry'] = deepcopy(ranks)
+    if 'selected_admitted_hash_owner_cuts' in evidence:
+        evidence['selected_admitted_hash_owner_cuts'] = deepcopy(plan['owner_cuts'])
+    if changed:
+        status = ('UNVERIFIED_OWNER_CUTS' if plan['owner_cuts'] != original_cuts
+                  else 'UNVERIFIED_AUTO_CAPACITY')
+        live['performance_status'] = status
+        evidence.update(speed_status='UNVERIFIED', production_performance_status=status,
+                        public_balanced_slowdown_status='UNVERIFIED')
+    return True
+
+
 def record_external_readmission(evidence, geometry, plan):
     """Keep a usable recipe without extending old timing/PIN proof to new cuts."""
     if (not _live_hash_recipe_matches(geometry, plan)
@@ -670,6 +733,9 @@ def cache_external_execution_geometry(geometry, plan, report, evidence, env, *, 
     from .launch import _PACKET_ADDR, _pin_segmented_owner_weights
     from .segmented_profile import batch_profile_geometry
 
+    storage = hash_recipe_storage(report)
+    if geometry.get('live_hash_owner_map') is True and storage is not None:
+        geometry = dict(geometry, hash_storage_recipe=storage)
     cuts = evidence.get("selected_admitted_hash_owner_cuts")
     world = report.get("world")
     if (not owner_pin_capable or cuts is None or evidence.get("production_hash_owner_cuts_confirmed") is not True

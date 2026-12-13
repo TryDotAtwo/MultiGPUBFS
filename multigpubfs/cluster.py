@@ -829,22 +829,17 @@ class Cluster:
                     baseline = resolve(preset)
                     preliminary = preliminary_traversal_candidates(request, load_inventory)
                     candidate, geometry = preliminary.dense, preliminary.dense_geometry
-                    coordinate_arms, distributed_rotation = preliminary.coordinate_arms, preliminary.rotation_arm
                     excluded.update(preliminary.excluded)
-                    host_history = cold_budget is not None or tmpfs_budget is not None
-                    # The common compiler owns legal single-rank HASH as well
-                    # as direct Dense recipes; coordinate availability is not
-                    # a prerequisite for native admission of the portfolio.
-                    portfolio = (job["tune"] == "auto"
-                                 and (enough_time or candidate is not None or coordinate_arms
-                                      or distributed_rotation is not None or bool(orbit_devices) or host_history)
-                                 and (cold_inventory is not None or candidate is not None or coordinate_arms
-                                      or distributed_rotation is not None or bool(orbit_devices) or host_history))
-                    configs = (preliminary.compile(
+                    # Admit the same legal recipes as the local consumer even
+                    # when a comparable pilot is unavailable. Cold physical
+                    # inventory and a long enough request govern can_profile,
+                    # not whether an exact alternative may fit and execute.
+                    portfolio = True
+                    configs = preliminary.compile(
                         baseline, resolve, balanced_key="balanced_default",
                         host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, excluded=excluded,
-                    ) if portfolio else {})
+                    )
                     catalog = TraversalCatalog.freeze(
                         request, candidate, geometry, configs, excluded, baseline=baseline,
                         portfolio=portfolio, resources=resources, context=catalog_context,
@@ -860,7 +855,7 @@ class Cluster:
                 memory = candidate if geometry is not None and geometry[1] else baseline
                 if portfolio:
                     from .distributed_launch import (
-                        cache_external_execution_geometry, execution_cache_owner_pin_status,
+                        bind_hash_recipe_replay, cache_external_execution_geometry, execution_cache_owner_pin_status,
                         profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
                     from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
@@ -1140,7 +1135,8 @@ class Cluster:
                                 selected = default
                             execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     if geometry is not None and execution_admission is not None:
-                        record_external_readmission(execution, geometry, execution_admission)
+                        if not bind_hash_recipe_replay(execution, geometry, execution_admission):
+                            record_external_readmission(execution, geometry, execution_admission)
                     arm = configs[selected]
                     bind_traversal_recipe(execution, selected, arm)
                     if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
@@ -1249,13 +1245,20 @@ class Cluster:
         if execution is not None:
             from .execution_selection import confirms_execution
 
+            replay_confirmed = True
+            live_admission = execution.get("live_admission") or {}
+            if live_admission.get("status") == "HASH_RECIPE_READMITTED":
+                # The actual rank plans must preserve the admitted recipe too;
+                # a fresh map/capacity does not inherit the pilot's timing proof.
+                replay_confirmed = bind_hash_recipe_replay(execution, geometry, report)
+                execution["production_hash_recipe_confirmed"] = replay_confirmed
             execution["requested_result_contract"] = output_contract.value
             if save_all_states:
                 if pilot_refusal is None:
                     execution["pilot_result_contract"] = output_contract.value
                 else:
                     execution["archive_performance_status"] = "UNVERIFIED"
-            execution["production_prefix_confirmed"] = confirms_execution(execution, report)
+            execution["production_prefix_confirmed"] = confirms_execution(execution, report) and replay_confirmed
             if (execution.get("reused") is True and geometry is not None and geometry.get("cache_owner_pin")
                     and choice["selected"] == execution["selected"]):
                 execution["production_cache_owner_pin_status"] = execution_cache_owner_pin_status(report, execution)
@@ -1265,7 +1268,9 @@ class Cluster:
                 if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and execution.get("production_geometry_confirmed") is True
-                        and not execution.get("live_admission")
+                        and (not live_admission or (live_admission.get("status") == "HASH_RECIPE_READMITTED"
+                                                   and live_admission.get("recipe_preserved") is True
+                                                   and execution.get("production_hash_recipe_confirmed") is True))
                         and execution.get("production_cache_owner_pin_status") != "UNVERIFIED_NATIVE_PIN_RECEIPT"
                         and choice["selected"] == execution["selected"] and geometry is not None
                         and geometry.get("admission") is not None):
