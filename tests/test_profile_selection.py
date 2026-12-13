@@ -508,7 +508,7 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
                         segmented_hash_history_retention_v1=retained_history)
     by_device = {row["device"]: row for row in case["inventory"]}
     cluster_inventory = [dict(row, hostname=socket.gethostname()) for row in case["inventory"]]
-    plans, runs = [], {}
+    plans, runs, fallback_admissions = [], {}, []
     native_admission = {
         "graph_digest": case["graph"].digest(), "inventory": cluster_inventory,
         "devices": list(case["devices"]), "plan": dict(case["plan"], world=2),
@@ -530,6 +530,8 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
             return [task.result(timeout=6) for task in tasks]
 
     def native_launch(graph, output, **options):
+        if output is None:
+            return dict(options["_native_env"])
         runs[options["device"]] = options
         report = _native_receipt(case)
         for rank in report["segment_memory_by_rank"]:
@@ -546,6 +548,12 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     monkeypatch.setattr(profile_selection, "query", graph_plan)
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
     monkeypatch.setattr(launch, "run_graph", native_launch)
+    def fallback_preflight(_graph, _native, arms, *_args, **_kwargs):
+        fallback_admissions.append(tuple(arms))
+        assert all(isinstance(prepare(), dict) for prepare in arms.values())
+        return dict.fromkeys(arms, True), {}
+
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", fallback_preflight)
     monkeypatch.setattr(Cluster, "inventory", lambda self, native, env, device: by_device[device])
     monkeypatch.setattr(Cluster, "_dispatch", dispatch)
 
@@ -558,10 +566,12 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     assert set(runs) == set(case["devices"])
     assert all(run["_external_inventory"] == cluster_inventory for run in runs.values())
     if metadata_timeout or legacy_placement:
-        assert not plans
+        assert not plans and len(fallback_admissions) == 1
         expected = "REGISTRY_STARTUP_DEADLINE" if metadata_timeout else "NO_COMPATIBLE_PROFILE"
         assert all(report["cluster_profile_registry"]["status"] == expected for report in reports)
-        assert all(run["autotune"] and "queue_capacity" not in run for run in runs.values())
+        assert all(not run["autotune"] and "queue_capacity" not in run for run in runs.values())
+        assert all(report["execution_selection"]["pilot_skip_reason"] == "COLD_INVENTORY_UNAVAILABLE"
+                   for report in reports)
         return
     assert len(plans) == 1
     for report, run in zip(reports, (runs[device] for device in case["devices"])):

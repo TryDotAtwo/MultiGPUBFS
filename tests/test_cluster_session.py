@@ -1799,6 +1799,8 @@ def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_p
 
     def run_graph(graph, output, *, device, memory_backend, memory_preset, _native_env, **options):
         assert _native_env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        if output is None:
+            return dict(_native_env)
         if explicit_transport is not None:
             address = _native_env.get("MGBFS_SEGMENT_PACKET_CONTROL_ADDR")
             if explicit_transport == "compact":
@@ -1815,6 +1817,8 @@ def test_cluster_memory_policy_respects_reserve_and_features_on_every_rank(tmp_p
 
     monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(launch, "run_graph", run_graph)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", lambda _g, _n, arms, *_a, **_k:
+                        (dict.fromkeys(arms, True), {}))
     worker = Thread(target=peers[1].serve, daemon=True)
     worker.start()
     n = 13
