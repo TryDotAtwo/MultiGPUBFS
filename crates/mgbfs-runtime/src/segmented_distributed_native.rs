@@ -9764,6 +9764,12 @@ impl SegmentedDistributedBfs {
         self.sample_ranges(&self.current, quota)
     }
 
+    pub(crate) fn archive_decode_stats(&self) -> [u64; 3] {
+        self.affine_packed
+            .as_ref()
+            .map_or([0; 3], |codec| codec.decode_stats())
+    }
+
     pub(crate) fn visit_archive_states(
         &self,
         emit: &mut dyn FnMut(&[Vec<i64>]) -> Result<()>,
