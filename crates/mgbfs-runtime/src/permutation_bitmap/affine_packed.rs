@@ -571,4 +571,96 @@ mod tests {
             }
         }
     }
+
+    fn wide_structural_graph(p: u32, columns: usize) -> GraphDefinitionV2 {
+        GraphDefinitionV2 {
+            schema: 2,
+            name: "unlisted-wide-source".into(),
+            start: (0..2 * columns)
+                .map(|at| i64::from(at >= columns))
+                .collect(),
+            generator_names: vec!["shear".into(), "identity".into(), "duplicate".into()],
+            expected_max_unique_states: None,
+            action: GraphAction::Matrix {
+                rows: 2,
+                cols: columns as u32,
+                generators: [vec![1, 1, 0, 1], vec![1, 0, 0, 1], vec![1, 1, 0, 1]]
+                    .into_iter()
+                    .map(|matrix| MatrixGeneratorV2 { matrix, modulo: p })
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn packed_structural_wide_source_preserves_all_original_outputs_and_labels() {
+        for p in [2, 3] {
+            let graph = wide_structural_graph(p, 200);
+            let codec = PackedAffine::compile(&graph, "matrix-structural").unwrap();
+            assert_eq!(codec.coordinates.origin.len(), 1);
+            assert_eq!((codec.key_bytes, codec.output_elements), (1, 400));
+            assert!(codec.coordinates.full_orbit());
+            assert_eq!(
+                PackedAffine::compile(&graph, "matrix").err(),
+                Some("BITMAP_AFFINE_DIMENSION_LIMIT")
+            );
+            assert_eq!(
+                super::super::AffineRank::compile(&graph, "matrix-structural").err(),
+                Some("BITMAP_AFFINE_PHYSICAL_WIDTH_LIMIT")
+            );
+            assert_eq!(
+                codec.receipt["original_generators"],
+                serde_json::json!(graph.generator_names)
+            );
+            for phase in 0..p {
+                let source: Vec<_> = (0..400)
+                    .map(|at| if at < 200 { i64::from(phase) } else { 1 })
+                    .collect();
+                let key = codec
+                    .pack(&codec.coordinates.encode_digits(&source).unwrap())
+                    .unwrap();
+                assert_eq!(program_decode(&codec, &key), source);
+                for label in 0..3 {
+                    assert_eq!(
+                        program_decode(&codec, &program_step(&codec, label, &key)),
+                        graph.successor(&source, label).unwrap()
+                    );
+                }
+            }
+            assert_eq!(
+                super::super::structural::compile(&graph, &mut super::super::Budget(1)).err(),
+                Some("BITMAP_AFFINE_COMPILE_WORK_LIMIT")
+            );
+        }
+    }
+
+    #[test]
+    fn packed_structural_source_and_ambient_limits_remain_independent() {
+        assert_eq!(
+            PackedAffine::compile(&wide_structural_graph(3, 2049), "matrix-structural").err(),
+            Some("BITMAP_AFFINE_DIMENSION_LIMIT")
+        );
+        let n = 17;
+        let graph = GraphDefinitionV2 {
+            schema: 2,
+            name: "ambient-overflow".into(),
+            start: (0..n * n).map(|at| i64::from(at / n == at % n)).collect(),
+            generator_names: vec!["cycle".into()],
+            expected_max_unique_states: None,
+            action: GraphAction::Matrix {
+                rows: n as u32,
+                cols: n as u32,
+                generators: vec![MatrixGeneratorV2 {
+                    matrix: (0..n * n)
+                        .map(|at| i64::from(at % n == (at / n + 1) % n))
+                        .collect(),
+                    modulo: 2,
+                }],
+            },
+        };
+        assert_eq!(
+            PackedAffine::compile(&graph, "matrix-structural").err(),
+            Some("BITMAP_AFFINE_DIMENSION_LIMIT")
+        );
+    }
 }

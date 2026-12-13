@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from .affine_coordinates import AffineCoordinates, _Budget, _identity, _matrix_field, _vector
 
 
+MAX_MATRIX_SOURCE_ELEMENTS = 4096
+MAX_MATRIX_AMBIENT_ELEMENTS = 256
+
+
 def _transpose(matrix):
     return tuple(map(tuple, zip(*matrix)))
 
@@ -244,12 +248,14 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
 
     The optional common unitriangular probe has its own work cap. Failure keeps
     the identity basis; global work/deadline failure publishes no partial plan.
-    Nonunit triangular structure is certified in the existing basis only.
+    Nonunit triangular structure is certified in the existing basis only. The
+    original source may be wider than the compressed affine ambient space;
+    packed output preserves it, while Dense applies its own physical limit.
     """
     if type(maximum_basis_work) is not int or maximum_basis_work < 0:
         raise ValueError("MATRIX_COORDINATE_BASIS_BUDGET")
     host_budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
-    validated = _matrix_field(graph, host_budget, limits.get("maximum_dimension", 256))
+    validated = _matrix_field(graph, host_budget, MAX_MATRIX_SOURCE_ELEMENTS)
     if validated is None:
         return None
     prime, action, flat = validated
@@ -295,6 +301,10 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
         right = right_inverse = _identity(rank)
     origin = _product(_product(inverse, left, prime, budget), right, prime, budget)
     variable = _variable_mask(transformed, origin, prime, budget)
+    maximum_dimension = limits.get("maximum_dimension", MAX_MATRIX_AMBIENT_ELEMENTS)
+    if (type(maximum_dimension) is not int or maximum_dimension < 1
+            or len(variable) > min(maximum_dimension, MAX_MATRIX_AMBIENT_ELEMENTS)):
+        raise ValueError("AFFINE_DIMENSION_LIMIT")
     flat_origin = tuple(value for row in origin for value in row)
     constants = tuple((index, value) for index, value in enumerate(flat_origin) if index not in variable)
 

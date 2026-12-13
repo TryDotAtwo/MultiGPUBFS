@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 type Matrix = Vec<Vec<u32>>;
 const MAX_DESCRIPTOR_WORDS: usize = 65_536;
+const MAX_SOURCE_ELEMENTS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub(super) struct MatrixStructure {
@@ -313,7 +314,7 @@ pub(super) fn compile(
     {
         return Err("BITMAP_AFFINE_MATRIX_CANONICAL_PRIME");
     }
-    if n.checked_mul(columns) != Some(width) || width == 0 || width > MAX_WIDTH {
+    if n.checked_mul(columns) != Some(width) || width == 0 || width > MAX_SOURCE_ELEMENTS {
         return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
     }
     budget.charge(n * n * generators.len())?;
@@ -404,6 +405,9 @@ pub(super) fn compile(
         product(&product(&inv, &left, p, budget)?, &right, p, budget)?
     };
     let variable = variable_mask(&transformed, &origin_matrix, p, budget)?;
+    if variable.len() > MAX_WIDTH {
+        return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
+    }
     let flat: Vec<_> = origin_matrix.iter().flatten().copied().collect();
     let constants = flat
         .iter()

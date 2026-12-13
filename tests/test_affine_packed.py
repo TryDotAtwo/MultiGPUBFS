@@ -365,6 +365,75 @@ def test_structural_bridge_hash_lowering_does_not_require_a_scalar_dense_domain(
             assert _structural_decode(arm.recipe.certificate, bridge.coordinates.encode_digits(state)) == tuple(state)
 
 
+def _wide_structural_matrix(prime, columns=200):
+    return GraphDefinition.matrix(2, columns,
+        [([1, 1, 0, 1], prime), ([1, 0, 0, 1], prime), ([1, 1, 0, 1], prime)],
+        [0] * columns + [1] * columns, generator_names=["shear", "identity", "duplicate"])
+
+
+@pytest.mark.parametrize("prime", [2, 3])
+def test_wide_structural_source_enters_ordinary_packed_catalog_with_original_archive(prime):
+    from multigpubfs.matrix_native_bridge import CAPABILITY, compile_matrix_structural_bridge
+
+    graph, diagnostics = _wide_structural_matrix(prime), {}
+    features = dict(_structural_features(archive=True), **{CAPABILITY: True})
+    with pytest.raises(ValueError, match="AFFINE_DIMENSION_LIMIT"):
+        compile_matrix_coordinates(graph, precompress=False)
+    with pytest.raises(ValueError, match="NATIVE_PHYSICAL_WIDTH_LIMIT"):
+        compile_matrix_structural_bridge(graph, features)
+    bridge = compile_matrix_structural_bridge(graph, features, require_dense_domain=False)
+    assert bridge.canonical is None and bridge.canonical_exclusion == "AFFINE_DIMENSION_LIMIT"
+    assert (len(bridge.coordinates.origin), bridge.coordinates.domain) == (1, prime)
+    arms = policy.automatic_coordinate_arms(graph, "balanced", features, {}, {},
+        lambda: [dict(device=device, free_bytes=1 << 30) for device in (7, 3)],
+        compact_allowed=True, save_all_states=True, diagnostics=diagnostics, deadline=monotonic() + 30)
+    recipes = {arm.recipe.candidate: arm for arm in arms if isinstance(arm.recipe, packed.PackedAffineHashRecipe)}
+    assert set(recipes) == {"hash_affine_packed_matrix-structural"}
+    arm = recipes["hash_affine_packed_matrix-structural"]
+    proof = arm.recipe.certificate
+    assert proof == packed.certificate(graph, bridge.coordinates, bridge=bridge)
+    assert (proof["key_bytes"], proof["original_elements"], proof["rank_digits"]) == (1, 400, 1)
+    assert proof["original_generators"] == ["shear", "identity", "duplicate"] and arm.recipe.archive
+    assert diagnostics[policy.MATRIX_STRUCTURAL_COORDINATES.candidate]["reason"] == "AFFINE_DENSE_PHYSICAL_WIDTH_LIMIT"
+    assert diagnostics[arm.recipe.candidate]["canonical_control_exclusion"] == "AFFINE_DIMENSION_LIMIT"
+    assert diagnostics["hash_affine_packed_matrix"]["detail"] == "AFFINE_DIMENSION_LIMIT"
+    options, environment = arm.memory.compile_launch({})
+    assert options == {"shards": 1, "transport": "compact"}
+    assert packed.request_digest(environment, features, archive=True) == proof["program_digest"]
+    layers = graph.exact_layers(prime + 1)
+    assert [len(layer) for layer in layers] == [1] * prime
+    for phase, layer in enumerate(layers):
+        state = next(iter(layer))
+        assert tuple(state) == (phase,) * 200 + (1,) * 200
+        digits = bridge.coordinates.encode_digits(state)
+        assert _structural_decode(proof, digits) == tuple(state)
+        for label in range(graph.generator_count):
+            assert _structural_decode(proof, bridge.coordinates.step_digits(digits, label)) == tuple(
+                graph.successor(state, label))
+    assert packed.execution_evidence(_report(proof, archive=True), proof, archive=True) is not None
+
+
+def test_wide_structural_source_still_obeys_source_ambient_and_shared_analysis_limits():
+    from multigpubfs.affine_coordinates import AffineBudgetExceeded
+    from multigpubfs.matrix_coordinates import compile_structural_matrix_coordinates
+    from multigpubfs.matrix_native_bridge import compile_matrix_structural_bridge
+
+    with pytest.raises(ValueError, match="AFFINE_DIMENSION_LIMIT"):
+        compile_structural_matrix_coordinates(_wide_structural_matrix(3, columns=2049))
+    # A row-cycle from I spreads all 17*17 entries; compression must not make
+    # a >256-dimensional ambient program eligible for the current native ABI.
+    n = 17
+    cycle = [int(column == (row + 1) % n) for row in range(n) for column in range(n)]
+    graph = GraphDefinition.matrix(n, n, [(cycle, 2)],
+        [int(row == column) for row in range(n) for column in range(n)], generator_names=["cycle"])
+    with pytest.raises(ValueError, match="AFFINE_DIMENSION_LIMIT"):
+        compile_structural_matrix_coordinates(graph, maximum_basis_work=0)
+    for limits in ({"maximum_work": 1}, {"deadline": 0}):
+        with pytest.raises(AffineBudgetExceeded):
+            compile_matrix_structural_bridge(_wide_structural_matrix(3), _structural_features(),
+                                             require_dense_domain=False, **limits)
+
+
 def test_structural_packed_requires_new_host_lowering_capability_before_analysis(monkeypatch):
     graph, features = _structural_matrix(), _features()
     monkeypatch.setattr(policy, "_compile_affine_semantics", lambda *_args, **_kwargs:

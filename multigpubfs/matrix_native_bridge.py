@@ -126,6 +126,8 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
     if (capabilities.get(CAPABILITY) is not True and (require_dense_domain
             or capabilities.get("segmented_affine_packed_structural_v1") is not True)):
         return None
+    if require_dense_domain and graph.state_elements > 256:
+        raise ValueError("MATRIX_STRUCTURAL_NATIVE_PHYSICAL_WIDTH_LIMIT")
     limits = {"maximum_work": maximum_work, "deadline": deadline, "check": check}
     coordinates = compile_structural_matrix_coordinates(graph, _native_probe=True, **limits)
     if coordinates is None:
@@ -137,6 +139,12 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
         # A larger control model's algebra limit must not exclude an exact
         # compressed model. A shared deadline/cancellation still stops both.
         if str(error) != "AFFINE_COMPILE_WORK_LIMIT":
+            raise
+        canonical, canonical_exclusion = None, str(error)
+    except ValueError as error:
+        # The plain control retains its original physical dimension bound;
+        # an independently certified compressed HASH model need not share it.
+        if str(error) != "AFFINE_DIMENSION_LIMIT":
             raise
         canonical, canonical_exclusion = None, str(error)
     if canonical is None and canonical_exclusion is None:
