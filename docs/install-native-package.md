@@ -52,6 +52,21 @@ build. Manual workflow dispatch retains the other target architectures.
 This produces an Actions artifact, not a release. A diagnostic CUDA component
 built without Pack4 is not a replacement for the complete production bundle.
 
+## Published native component identity
+
+An ordinary source installation resolves the installed component index for the
+allocated GPUs. Each target can pin its own matching CLI/CUDA pair; shared
+CUDA/NCCL runtime files are reused only when their checksums match. Updating one
+target does not update the binaries for other architectures or the universal
+cluster component. The installed package metadata and resolved native manifest
+record the Python package, native CLI and CUDA source revisions separately.
+
+`python -m multigpubfs prefetch --sm 86` prepares the components selected by that
+installed index. This checks files and hashes; successful GPU execution must be
+confirmed separately. A multi-node job needs a compatible published universal
+component and agreement across all ranks. A successful local SM86 run provides
+no execution evidence for another architecture or a multi-node deployment.
+
 ## Install the pinned dev44 release
 
 This is an experimental release for Linux x86_64 NVIDIA GPU jobs. The same
