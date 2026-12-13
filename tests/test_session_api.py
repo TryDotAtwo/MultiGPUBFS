@@ -835,6 +835,7 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
         pilots.append(selected)
         return selected, dict(
             selected=selected, status="MEASURED", scope="MATCHED_PREFIX" if pressure else "FULL_BFS",
+            excluded=options["excluded"],
             matched_layer_sizes=sizes[:2] if pressure else sizes,
             attempts=([{"candidate": "capacity_default", "capacity_stop": "STATE_ARCHIVE_DISK_BUDGET"}]
                       if pressure else []),
