@@ -52,11 +52,12 @@ def test_dense_traversal_validates_resolved_strategy():
 
 
 @pytest.mark.parametrize("archive", [False, True])
-def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(archive):
+def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(archive, monkeypatch):
     from dataclasses import FrozenInstanceError
 
     from multigpubfs import memory_admission as policy
 
+    monkeypatch.setattr(policy, "monotonic", lambda: 100.0)
     graph = GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4)))
     caps = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
@@ -120,6 +121,69 @@ def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(arch
         unsupported, lambda: pytest.fail("unsupported codecs must retain the lazy exact fallback"),
     )
     assert empty.dense is None and not empty.coordinate_arms and empty.request.inventory is None
+
+
+@pytest.mark.parametrize("expiry", ["never", "before", "during"])
+def test_shared_phase_catalog_uses_absolute_deadline_before_compilers_and_inventory(expiry, monkeypatch):
+    from multigpubfs import memory_admission as policy, workload_geometry
+    from multigpubfs.permutation_coordinates import PermutationCoordinates, PrimePhaseCoordinates
+
+    # Ambient29! cannot be a scalar bitmap domain; both exact phase codecs have
+    # domain29. This exercises the real shared consumer without a Dense probe
+    # acquiring inventory before the coordinate analysis under test.
+    graph = GraphDefinition.permutation([list(range(1, 29)) + [0]], list(range(29)))
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_CYCLIC_PHASE_ABI, policy.BITMAP_PRIME_PHASE_ABI,
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1",
+    ), True)
+    clock = [100.0]
+    monkeypatch.setattr(policy, "monotonic", lambda: clock[0])
+    if expiry == "before":
+        def unexpected_compile(*args, **kwargs):
+            pytest.fail("an expired shared deadline must precede phase compilation")
+
+        monkeypatch.setattr(PermutationCoordinates, "compile", unexpected_compile)
+        monkeypatch.setattr(PrimePhaseCoordinates, "compile", unexpected_compile)
+    elif expiry == "during":
+        original_recover = workload_geometry._recover_cyclic_order
+
+        def recover(block, generators, check):
+            clock[0] = 110.0
+            return original_recover(block, generators, check)
+
+        monkeypatch.setattr(workload_geometry, "_recover_cyclic_order", recover)
+    inventory_calls = []
+
+    def inventory():
+        inventory_calls.append(True)
+        return [dict(device=device, free_bytes=1 << 20) for device in (7, 3)]
+
+    request = policy.TraversalRequest.build(
+        graph, "balanced", "auto", policy.TraversalOutput.LAYER_COUNTS, features, {}, {},
+        world=2, compact_allowed=True, deadline=100.0 if expiry == "before" else 110.0,
+    )
+    prepared = policy.preliminary_traversal_candidates(request, inventory)
+    assert prepared.dense is None
+    baseline = TraversalMemory("segmented24", "batch", "BASELINE", {})
+    plans = prepared.compile(baseline, lambda _: baseline, balanced_key="current")
+    assert plans["current"].memory == baseline
+    assert prepared.request.deadline == request.deadline
+    phase_keys = (policy.DENSE_CYCLIC_PHASE_ARM, policy.DENSE_PRIME_PHASE_ARM)
+    if expiry != "never":
+        assert not prepared.coordinate_arms and not inventory_calls
+        assert prepared.request.inventory is None
+        for key, prefix in zip(phase_keys, ("CYCLIC", "PRIME")):
+            assert prepared.excluded[key] == {
+                "status": "ANALYSIS_UNVERIFIED", "reason": f"{prefix}_PHASE_COMPILE_DEADLINE",
+            }
+    else:
+        assert inventory_calls == [True]
+        assert {arm.recipe.candidate for arm in prepared.coordinate_arms} == set(phase_keys)
+        for key in phase_keys:
+            assert plans[key].rank_domain == 29
+            assert prepared.excluded.get(key) is None
 
 
 @pytest.mark.parametrize("preset,expected", [("balanced", "compact"), ("maxmemory", "exact")])

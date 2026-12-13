@@ -3685,6 +3685,8 @@ def _recover_cyclic_order(block, generators, check):
     prime_orders = tuple(part for part, _ in _prime_power_projections(width))
     powers = {}
     for move in generators:
+        if check is not None:
+            check()
         positions = _position_cycle(move, origin)
         order = len(positions)
         if order == width:
