@@ -519,6 +519,7 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
 @pytest.mark.parametrize("basis_times_out, archive_without_pilots, owner_cuts_drift", [
     (False, False, False), (True, False, False), (False, True, False), (False, False, True),
     (False, False, "cyclic-proof"),
+    (False, False, "geometry-family"),
 ])
 def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     tmp_path, monkeypatch, basis_times_out, archive_without_pilots, owner_cuts_drift,
@@ -546,7 +547,8 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
         planned.append((shards, batch))
         if basis_times_out and len(planned) == 1:
             raise RuntimeError("NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated by subprocess timeout")
-        plan = {"world": 2, "shards": shards, "batch": batch or 1024,
+        default_batch = 768 if owner_cuts_drift == "geometry-family" and launched else 1024
+        plan = {"world": 2, "shards": shards, "batch": batch or default_batch,
                 "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8, "elements": 2}
         admission = {"devices": [0, 1], "inventory": inventory, "plan": plan, "rank_plans": [plan, plan],
                      "owner_cuts": [0, 1 << 31, 1 << 32]}
@@ -569,6 +571,10 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
                   "bfs_seconds": 0.1 if geometry == winner else 1.0,
                   "rank_plans": [plan, plan], "graph_digest": actual.digest(), "world": 2,
                   "owner_cuts": [0, 1 << 31, 1 << 32]}
+        if owner_cuts_drift == "geometry-family" and "_profile_layers" not in options:
+            for row in inventory:
+                row["free_bytes"] -= 128 << 20
+                row["physical_free_bytes"] -= 128 << 20
         if owner_cuts_drift is True:
             cuts = [0, (1 << 31) if len(launched) <= 1 else (1 << 30), 1 << 32]
             report.update(
@@ -607,6 +613,23 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
         result = session.bfs(graph, save_all_states=archive_without_pilots)
+        if owner_cuts_drift == "geometry-family":
+            pilot_count, query_count = len(pilots), len(planned)
+            repeat = session.bfs(graph).report["execution_selection"]
+            assert repeat["reused"] is True and len(pilots) == pilot_count
+            assert repeat["selected"] == "hash_geometry_2_256"
+            assert repeat["live_admission"]["geometry_source"] == "CACHED_EXACT_GEOMETRY"
+            assert repeat["live_admission"]["status"] == "EXACT_SELECTED_PLAN_READMITTED"
+            assert repeat["live_admission"]["admitted_shards"] == 2
+            assert repeat["live_admission"]["admitted_batch"] == 256
+            assert repeat["live_admission"]["admitted_owner"] == [0, 1 << 31, 1 << 32]
+            assert repeat["production_geometry_confirmed"] is True
+            assert (2, 256) in planned[query_count:]
+            again = session.bfs(graph).report["execution_selection"]
+            assert again["reused"] is True and len(pilots) == pilot_count
+            assert again["live_admission"]["geometry_source"] == "CACHED_EXACT_GEOMETRY"
+            assert launched == [winner, winner, winner]
+            return
         if owner_cuts_drift == "cyclic-proof":
             pilot_count = len(pilots)
             drift = session.bfs(graph).report["execution_selection"]
