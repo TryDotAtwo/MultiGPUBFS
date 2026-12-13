@@ -21,8 +21,12 @@ on:
         description: Expected full unchanged CUDA source SHA
         required: true
       release_tag:
-        description: New lowercase index ID and candidate Release tag (no upload here)
+        description: New lowercase index ID and candidate Release tag
         required: true
+      publish_candidate:
+        description: Publish the checked components directly from GitHub as a new prerelease
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -68,3 +72,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_candidate
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish only this run's checked candidate without a laptop transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_SOURCE: ${{ inputs.package_source }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^native-runtime-sm86-[0-9]{8}$ ]]
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name native-runtime-pair --dir dist-runtime-pair
+          (cd dist-runtime-pair && sha256sum --check SHA256SUMS)
+          python3 - <<'PY' > "$RUNNER_TEMP/runtime-pair-notes.md"
+          import json
+          import os
+          from pathlib import Path
+          row = json.loads(Path('dist-runtime-pair/runtime-pair-manifest.json').read_text())
+          assert row['package_source_commit'] == os.environ['PACKAGE_SOURCE']
+          assert row['index_id'] == os.environ['RELEASE_TAG']
+          assert row['status'] == 'CHECKED_RUNTIME_PAIR_NEEDS_GPU_ACCEPTANCE'
+          print('Matched SM86 native components copied unchanged from one checked Actions wheel.')
+          print('Other architecture cohorts and the shared runtime remain unchanged.')
+          print('Package/native/CUDA source:', row['package_source_commit'],
+                row['native_binary_source_commit'], row['cuda_library_source_commit'])
+          print('GPU acceptance is separate from this artifact publication.')
+          PY
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --target "$PACKAGE_SOURCE" --title "Matched SM86 runtime candidate" \
+            --notes-file "$RUNNER_TEMP/runtime-pair-notes.md" --prerelease
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist-runtime-pair/*
