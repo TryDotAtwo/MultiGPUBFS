@@ -88,6 +88,100 @@ def _record_capacity_policy(policy, report):
     execution = report.get("execution_selection", {})
     if execution.get("scope"):
         policy["execution_comparison_scope"] = execution["scope"]
+    if execution.get("live_admission", {}).get("pressure_changed"):
+        # A reusable exact launch is not a new physical comparison under the
+        # changed pressure. Its original pilot remains historical evidence.
+        for field in ("capacity_slowdown_status", "cross_backend_slowdown_status",
+                      "same_backend_pilot_slowdown_status"):
+            if field in policy:
+                policy[field] = "UNVERIFIED"
+        policy["execution_comparison_scope"] = "ORIGINAL_PILOT_ONLY"
+
+
+def _execution_arm_identity(arm, *, options=True):
+    """Semantic catalog identity; live limits matter only for the selected arm."""
+    workers = arm.memory.workers
+    if not options and workers.cold_history is not None:
+        cold = workers.cold_history
+        workers = replace(workers, cold_history=replace(
+            cold, ram_bytes=0, disk_bytes=0,
+            archive_disk_bytes=None if cold.archive_disk_bytes is None else 0,
+            tmpfs_bytes=None if cold.tmpfs_bytes is None else 0,
+        ))
+    return (arm.memory.backend, arm.memory.strategy, workers, arm.preset,
+            arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True) if options else None,
+            json.dumps(arm.recipe.evidence(), sort_keys=True) if arm.recipe else None)
+
+
+def _execution_pressure(inventory):
+    return tuple(tuple(row.get(field) for field in (
+        "free_bytes", "physical_free_bytes", "additional_reserve_bytes", "cold_additional_reserve_bytes",
+    )) for row in inventory)
+
+
+def _execution_hardware(inventory):
+    return tuple(tuple(row.get(field) for field in (
+        "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor", "sm_count", "l2_bytes",
+    )) for row in inventory)
+
+
+def _cached_launch_geometry(report, arm, selection):
+    """A complete realized native plan, never an estimated portfolio geometry."""
+    from .execution_selection import _rank_geometry
+    from .segmented_profile import batch_profile_geometry
+
+    ranks = _rank_geometry(report)
+    if (not ranks or selection.get("selected_compact_hash_pin_shape") is not None
+            or any(row["world"] != len(ranks) or min(row.values()) <= 0 for row in ranks)
+            or len({row["shards"] for row in ranks}) != 1
+            or len({row["batch"] for row in ranks}) != 1):
+        return None
+    bitmap = arm.memory.backend == "permutation_bitmap"
+    cuts = report.get("owner_cuts")
+    if not bitmap and (not isinstance(cuts, list) or len(cuts) != len(ranks) + 1
+                       or any(type(cut) is not int for cut in cuts)
+                       or cuts[0] != 0 or cuts[-1] != 1 << 32
+                       or any(left >= right for left, right in zip(cuts, cuts[1:]))):
+        return None
+    # Bitmap ownership is proved by its codec/layout, not the hash planner's
+    # otherwise present cut points. launch._rank_launch_config does the same.
+    plan = dict(report, owner_cuts=None if bitmap else cuts)
+    return dict(shards=ranks[0]["shards"], batch=ranks[0]["batch"], bitmap=bitmap,
+                admission=batch_profile_geometry(plan), rank_geometry=ranks)
+
+
+def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geometry):
+    """Fresh native capacity check for exactly the cached owner/storage/batch."""
+    from .distributed_launch import _execution_geometry_matches, _execution_graph_plan
+    from .execution_selection import _rank_geometry
+    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
+    from .segmented_profile import batch_profile_geometry
+
+    if (not isinstance(geometry, dict) or not inventory
+            or any(type(row.get("free_bytes")) is not int or row["free_bytes"] <= 0
+                   or type(row.get("additional_reserve_bytes")) is not int
+                   or row["additional_reserve_bytes"] < 0 for row in inventory)
+            or len({row["additional_reserve_bytes"] for row in inventory}) != 1):
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="execution-reuse-") as temporary:
+            directory = Path(temporary)
+            definition = directory / "graph.json"
+            definition.write_text(graph.to_json(), encoding="utf-8")
+            with profile_budget(deadline):
+                plan = _execution_graph_plan(
+                    native, prepare(), definition, directory, inventory,
+                    geometry["shards"], geometry["batch"], raise_refusal=True,
+                )
+        if plan is None or not _execution_geometry_matches(
+                plan, (geometry["shards"], geometry["batch"]), len(inventory)):
+            return False
+        if geometry["bitmap"]:
+            plan = dict(plan, owner_cuts=None)
+        return (_rank_geometry(plan) == geometry["rank_geometry"]
+                and batch_profile_geometry(plan) == geometry["admission"])
+    except (NativeGraphAdmissionError, ProfileBudgetExpired, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+        return False
 
 
 def _completed_archive_disk_bytes(graph, output, report):
@@ -843,6 +937,7 @@ class BfsSession:
             execution_selection = None
             frontier_selection = None
             execution_cache_key = None
+            execution_cache_pressure = None
             pilot_attempted = False
 
             def record_execution(report):
@@ -869,6 +964,19 @@ class BfsSession:
                     return
                 if confirmed and execution_selection["status"] != DORMANT_MIXED_PULL_STATUS:
                     cached = deepcopy(execution_selection)
+                    selected = execution_selection["selected"]
+                    arm = configurations.get(selected)
+                    geometry = (_cached_launch_geometry(report, arm, execution_selection)
+                                if arm is not None else None)
+                    if (geometry is None or compact_geometry is not None
+                            and selected in compact_geometry["arms"]):
+                        # Do not silently reconstruct an unsupported owner pin,
+                        # orbit launch or incomplete native geometry.
+                        self._execution_profiles.pop(execution_cache_key, None)
+                        return
+                    cached["_execution_cache_arm"] = _execution_arm_identity(arm)
+                    cached["_execution_cache_geometry"] = geometry
+                    cached["_execution_cache_pressure"] = execution_cache_pressure
                     if save_all_states:
                         required = _completed_archive_disk_bytes(graph, output, report)
                         if required is None:
@@ -1309,24 +1417,18 @@ class BfsSession:
                                                   if field != "max_seconds"}, sort_keys=True))
                                 for key, request in orbit_requests.items() if key in candidates
                             )
-                            recipes = tuple(
-                                (key, arm.memory.backend, arm.memory.strategy, arm.memory.workers, arm.preset,
-                                 arm.rank_domain, json.dumps(arm.memory.launch_options, sort_keys=True),
-                                 json.dumps(arm.recipe.evidence(), sort_keys=True) if arm.recipe else None)
-                                for key, arm in configurations.items() if key in candidates
-                            )
+                            recipes = tuple((key, _execution_arm_identity(arm, options=False))
+                                            for key, arm in configurations.items() if key in candidates)
+                            live = load_inventory()
+                            hardware = _execution_hardware(live)
                             # The deadline controls how many arms and layers a pilot can cover.
                             identity = (graph.digest(), preset, save_all_states, startup_budget, tuple(candidates),
                                         recipes, orbit_recipes, archive_filesystem,
                                         self._pool.worker_identity(native, devices, env), _configuration_digest(env),
-                                        json.dumps(compact_geometry, sort_keys=True))
-
-                            def cache_key(rows):
-                                if rows is None:
-                                    return None
-                                return identity + (tuple(row["free_bytes"] // (128 << 20) for row in rows),)
+                                        hardware)
 
                             def cached_execution(key):
+                                nonlocal live, inventory
                                 saved = self._execution_profiles.get(key)
                                 if saved is not None and save_all_states:
                                     required = saved.get("_archive_required_disk_bytes")
@@ -1334,20 +1436,30 @@ class BfsSession:
                                             or disk_usage(pilot_directory).free < required):
                                         self._execution_profiles.pop(key, None)
                                         return None
+                                if saved is not None:
+                                    live = self._live_inventory(native, devices, env)
+                                    inventory = live
+                                    selected = saved["selected"]
+                                    arm = configurations.get(selected)
+                                    if (admitted.get(selected) is not True or arm is None
+                                            or _execution_hardware(live) != hardware
+                                            or saved.get("_execution_cache_arm") != _execution_arm_identity(arm)
+                                            or not _readmit_cached_execution(
+                                                graph, native, prepare[selected], live, phase_limit,
+                                                saved.get("_execution_cache_geometry"),
+                                            )):
+                                        self._execution_profiles.pop(key, None)
+                                        return None
                                 return saved
 
-                            live = load_inventory()
-                            if probe_inventory is not None:
-                                # The warm inventory already includes reclaimable arena bytes.
-                                execution_cache_key = cache_key(live)
+                            execution_cache_key = identity
                             saved = cached_execution(execution_cache_key)
+                            execution_cache_pressure = _execution_pressure(live)
                             if saved is None:
                                 self._pool.release_memory()
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                        for row in live):
                                     probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
-                                execution_cache_key = cache_key(probe_inventory)
-                                saved = cached_execution(execution_cache_key)
                             if saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
@@ -1359,6 +1471,25 @@ class BfsSession:
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
+                                pressure_changed = (saved.get("_execution_cache_pressure")
+                                                    != execution_cache_pressure)
+                                execution_selection["selected_rank_geometry"] = saved[
+                                    "_execution_cache_geometry"]["rank_geometry"]
+                                if execution_selection["selected"] == execution_selection.get("completed_candidate"):
+                                    execution_selection["completed_candidate_geometry"] = execution_selection[
+                                        "selected_rank_geometry"]
+                                execution_selection["live_admission"] = {
+                                    "status": "EXACT_SELECTED_PLAN_READMITTED", "pressure_changed": pressure_changed,
+                                    "comparison_scope": "ORIGINAL_PILOT_ONLY",
+                                }
+                                if pressure_changed:
+                                    execution_selection.update(
+                                        speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
+                                        production_performance_status="UNVERIFIED_PRESSURE",
+                                    )
+                                for field in tuple(execution_selection):
+                                    if field.startswith("_execution_cache_"):
+                                        execution_selection.pop(field)
                                 execution_selection.pop("_archive_required_disk_bytes", None)
                                 selected = execution_selection["selected"]
                         else:
