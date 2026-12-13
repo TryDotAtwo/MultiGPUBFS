@@ -128,9 +128,8 @@ impl PackedAffine {
                     .basis
                     .iter()
                     .map(|vector| {
-                        row.iter().fold(0, |sum, &(axis, value)| {
-                            addmul(sum, value, vector[axis], p)
-                        })
+                        row.iter()
+                            .fold(0, |sum, &(axis, value)| addmul(sum, value, vector[axis], p))
                     })
                     .collect();
                 physical.push((bias, coefficients, None));
@@ -458,7 +457,10 @@ mod tests {
         let codec = PackedAffine::compile(&graph, "matrix-structural").unwrap();
         let control = PackedAffine::compile(&graph, "matrix").unwrap();
         assert_eq!(
-            (codec.coordinates.origin.len(), control.coordinates.origin.len()),
+            (
+                codec.coordinates.origin.len(),
+                control.coordinates.origin.len()
+            ),
             (1, 12)
         );
         assert_eq!((codec.key_bytes, codec.output_elements), (1, 12));
