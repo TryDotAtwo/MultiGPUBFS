@@ -187,7 +187,7 @@ constexpr uint32_t bitmap_binary_matrix_flag = 0x20000000u;
 constexpr uint32_t bitmap_prime_phase_span_flag = 0x08000000u;
 constexpr uint32_t bitmap_affine_coordinates_flag = 0x04000000u;
 constexpr uint32_t bitmap_affine_layout_flag = 0x02000000u;
-__device__ inline bool bitmap_affine_domain(const BitmapDeviceDomain& domain) {
+__host__ __device__ inline bool bitmap_affine_domain(const BitmapDeviceDomain& domain) {
  return domain.distinct==bitmap_affine_coordinates_flag||domain.distinct==bitmap_affine_layout_flag;
 }
 
@@ -200,11 +200,14 @@ __device__ inline uint64_t bitmap_span_word(const uint32_t* words) {
 // Adapter0: canonical physical residues. Adapter1: injective signed alphabet.
 // Adapter2: m cyclic descriptors [length,positions_offset,seed_offset]; the
 // first k signed symbols are the fixed physical seed. No quotient vertices.
+// Adapter3: versioned sparse physical matrix projection/reconstruction.
+__device__ inline bool bitmap_matrix_structural_shape(const BitmapDeviceDomain& domain);
 __device__ inline bool bitmap_affine_shape(const BitmapDeviceDomain& domain) {
  if(!domain.counts||!domain.symbols||!domain.elements||domain.elements>256||!domain.total)return false;
  const uint32_t p=domain.counts[0],m=domain.counts[1],r=domain.counts[2],kind=domain.counts[3];
- if(p<2||p>=(1u<<31)||!m||m>256||r>=64||r>m||kind>2||domain.counts[5]!=6+m+r+r*m+(domain.distinct==bitmap_affine_layout_flag?r*r:0))return false;
+ if(p<2||p>=(1u<<31)||(!m&&kind!=3)||m>256||r>=64||r>m||kind>3||domain.counts[5]!=6+m+r+r*m+(domain.distinct==bitmap_affine_layout_flag?r*r:0))return false;
  if((kind<2&&m!=domain.elements)||(kind==1&&(!domain.counts[4]||domain.counts[4]>p))||(kind==2&&domain.counts[4]!=domain.elements))return false;
+ if(kind==3&&!bitmap_matrix_structural_shape(domain))return false;
  uint64_t size=1;for(uint32_t i=0;i<r;++i){if(size>UINT64_MAX/p)return false;size*=p;}
  return size==domain.total;
 }
@@ -222,9 +225,11 @@ __device__ inline bool bitmap_affine_coordinate(const BitmapDeviceDomain& domain
  for(uint32_t i=0;i<r;++i){const uint32_t coefficient=basis[i*m+column];if(coefficient>=p)return false;*value=bitmap_affine_addmul(*value,digits[i],coefficient,p);}
  return true;
 }
+#include "bitmap_matrix_structural.cuh"
 template<class A>
 __device__ inline bool bitmap_affine_physical_coordinate(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint32_t column,uint32_t* value){
  const uint32_t p=domain.counts[0],kind=domain.counts[3],k=domain.counts[4];
+ if(kind==3)return bitmap_matrix_structural_coordinate(domain,a,row,column,value);
  if(kind<2){const int64_t symbol=a.value(row,column);if(kind==0){if(symbol<0||uint64_t(symbol)>=p)return false;*value=uint32_t(symbol);return true;}uint32_t code=0;while(code<k&&domain.symbols[code]!=symbol)++code;if(code==k)return false;*value=code;return true;}
  const uint32_t* meta=domain.counts+domain.counts[5]+3*column;const uint32_t n=meta[0];
  for(uint32_t phase=0;phase<p;++phase){bool equal=true;for(uint32_t i=0;i<n;++i){const uint32_t position=domain.counts[meta[1]+i];if(position>=domain.elements)return false;if(a.value(row,position)!=domain.symbols[meta[2]+(i+phase)%n]){equal=false;break;}}if(equal){*value=phase;return true;}}
@@ -252,6 +257,7 @@ __device__ __noinline__ bool bitmap_rank_affine(const BitmapDeviceDomain& domain
  // Reuse the same bounded digit scratch for u; no second ambient/digit array.
  if(layout&&!bitmap_affine_digits(domain,rank,digits))return false;
  for(uint32_t j=0;j<m;++j){uint32_t expected=0,actual=0;if(!bitmap_affine_coordinate(domain,digits,j,&expected)||!bitmap_affine_physical_coordinate(domain,a,row,j,&actual)||expected!=actual)return false;}
+ if(kind==3)for(uint32_t j=0;j<domain.elements;++j){uint32_t expected=0;if(!bitmap_matrix_structural_physical_value(domain,digits,j,&expected)||a.value(row,j)!=int64_t(expected))return false;}
  if(rank>=domain.total)return false;
  *out=rank;return true;
 }
