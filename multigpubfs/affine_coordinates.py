@@ -1,4 +1,4 @@
-"""Exact bounded affine-coordinate certificates; no runtime/selector lowering.
+"""Exact bounded affine-coordinate certificates shared by native plan compilers.
 
 The common compiler consumes a *certified* representation T_g(x)=L_g*x+t_g.
 Its domain p**r is the invariant affine hull, not generally the reachable orbit.

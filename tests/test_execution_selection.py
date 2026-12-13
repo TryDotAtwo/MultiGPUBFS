@@ -4088,6 +4088,54 @@ def test_affine_layout_production_binds_all_rank_certificate_request_and_generat
     assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="direct")) is None
 
 
+@pytest.mark.parametrize("prime", [3, 5])
+def test_coordinate_sparse_recipe_binds_executed_program_on_every_rank(prime):
+    from copy import deepcopy
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs import memory_admission as policy
+
+    width = 3
+    identity = [[int(i == j) for j in range(width)] for i in range(width)]
+    matrix = deepcopy(identity)
+    matrix[0][1] = prime - 1
+    domain = prime ** width
+    certificate = dict(prime=prime, basis=identity, move_linear=[matrix],
+                       move_deltas=[[1, 0, 0]], domain=domain)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    recipe = replace(policy.coordinate_dense_recipes(codec)[f"{codec.candidate}_sparse"],
+                     certificate=certificate, operator_certificate=policy.affine_sparse_program(certificate),
+                     logical_owners=(0, 1)).evidence()
+    ranks = _mixed_pull_ranks(domain, moves=1)
+    for owner, rank in enumerate(ranks):
+        rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                    bitmap_affine_sparse_generation=recipe["generation_operator"]["certificate"],
+                    bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24,
+                    bitmap_owner_rows=domain // 2 + int(owner < domain % 2))
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    observed = selection._coordinate_recipe_evidence(report, domain, recipe)
+    assert observed is not None and observed["generation"] == "compact-mixed"
+    assert observed["generation_operator"]["certificate"]["mode"] == "prime-delta-rows-v1"
+    for issue in ("missing", "wrong-mode", "boolean-schema", "wrong-action", "wrong-label-count"):
+        changed = deepcopy(report)
+        last = changed["segment_memory_by_rank"][-1]
+        if issue == "missing":
+            last.pop("bitmap_affine_sparse_generation")
+        elif issue == "wrong-mode":
+            last["bitmap_affine_sparse_generation"]["mode"] = "tagged-affine-v1"
+        elif issue == "boolean-schema":
+            last["bitmap_affine_sparse_generation"]["schema"] = True
+        elif issue == "wrong-action":
+            last["packet_transport"]["mixed_rank_action"] = False
+        else:
+            last["product_route_generators"] = 2
+        assert selection._coordinate_recipe_evidence(changed, domain, recipe) is None, issue
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="materialized")) is None
+    forged = deepcopy(recipe)
+    forged["generation_operator"]["receipt_field"] = "bitmap_affine_binary_generation"
+    assert selection._coordinate_recipe_evidence(report, domain, forged) is None
+
+
 @pytest.mark.parametrize("mode", ["xor", "sparse", "tagged"])
 def test_coordinate_binary_recipe_binds_actual_generation_on_every_rank(mode):
     from copy import deepcopy

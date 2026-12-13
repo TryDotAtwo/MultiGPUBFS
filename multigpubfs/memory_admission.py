@@ -208,6 +208,8 @@ BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
 DENSE_AFFINE_LAYOUT_ENV = "MGBFS_DENSE_AFFINE_LAYOUT"
 DENSE_AFFINE_BINARY_ENV = "MGBFS_DENSE_AFFINE_BINARY"
 BITMAP_AFFINE_BINARY_ABI = "bitmap_dense_affine_binary_v1"
+DENSE_AFFINE_SPARSE_ENV = "MGBFS_DENSE_AFFINE_SPARSE"
+BITMAP_AFFINE_SPARSE_ABI = "bitmap_dense_affine_sparse_v1"
 AFFINE_LAYOUT_REQUEST_BYTES = 24 << 10
 
 
@@ -218,11 +220,17 @@ class DenseGenerationOperator:
     environment: str
     worker_field: str
     receipt_field: str
+    candidate_suffix: str = "binary"
+    supports_xor_pull: bool = False
 
 
 AFFINE_BINARY_GENERATION = DenseGenerationOperator(
     "affine-binary-v1", BITMAP_AFFINE_BINARY_ABI, DENSE_AFFINE_BINARY_ENV,
-    "affine_binary", "bitmap_affine_binary_generation",
+    "affine_binary", "bitmap_affine_binary_generation", supports_xor_pull=True,
+)
+AFFINE_SPARSE_GENERATION = DenseGenerationOperator(
+    "affine-sparse-v1", BITMAP_AFFINE_SPARSE_ABI, DENSE_AFFINE_SPARSE_ENV,
+    "affine_sparse", "bitmap_affine_sparse_generation", candidate_suffix="sparse",
 )
 
 
@@ -291,6 +299,7 @@ class DenseTraversalRecipe:
             actual = "MIXED_AFFINE_PUSH" if self.generation == "direct" else "MATERIALIZED_AFFINE_PUSH"
             if self.operator_certificate is not None:
                 actual = {"xor-masks-v1": "XOR_MASK_PUSH", "binary-delta-rows-v1": "SPARSE_BINARY_AFFINE_PUSH",
+                          "prime-delta-rows-v1": "SPARSE_PRIME_AFFINE_PUSH",
                           "tagged-affine-v1": "TAGGED_AFFINE_PUSH"}[self.operator_certificate["mode"]]
                 if self.expansion == "xor-pull-auto":
                     actual = "XOR_GROUPED_PULL_AUTO" if self.grouped_pull else "XOR_PULL_AUTO"
@@ -330,13 +339,14 @@ AFFINE_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"ranked_dense_affine_{adapter}", BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV, "affine_coordinates",
         "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
-        generation_operators=(AFFINE_BINARY_GENERATION,),
+        generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
     ) for adapter in ("matrix", "cyclic", "permutation")
 )
 MATRIX_STRUCTURAL_COORDINATES = DenseCoordinateCodec(
     "ranked_dense_matrix_structural", "bitmap_dense_matrix_structural_v1", DENSE_AFFINE_ENV,
     "affine_coordinates", "matrix-structural-affine-v1", "CERTIFIED_MATRIX_STRUCTURAL_PHYSICAL_CODEC",
-    "bitmap_affine_coordinates", "matrix-structural", generation_operators=(AFFINE_BINARY_GENERATION,),
+    "bitmap_affine_coordinates", "matrix-structural",
+    generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
 )
 AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
@@ -344,7 +354,7 @@ AFFINE_LAYOUT_COORDINATES = tuple(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
         "affine-layout-v1", "CERTIFIED_AFFINE_LAYOUT_PROPOSAL", codec.certificate_field, codec.worker_value,
         DENSE_AFFINE_LAYOUT_ENV, "affine_layout", codec.candidate,
-        generation_operators=(AFFINE_BINARY_GENERATION,),
+        generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
     ) for codec in AFFINE_COORDINATES
 )
 
@@ -369,16 +379,19 @@ def coordinate_dense_recipes(codec):
                              f"{codec.candidate}_colors_control"),
     )
     for operator in codec.generation_operators:
-        base = f"{codec.candidate}_binary"
+        base = f"{codec.candidate}_{operator.candidate_suffix}"
         templates += (
             DenseTraversalRecipe(base, codec, "direct", operator=operator),
             DenseTraversalRecipe(f"{base}_colors_control", codec, "direct", color_control=True, operator=operator),
             DenseTraversalRecipe(f"{base}_colors", codec, "direct", 2, f"{base}_colors_control", operator=operator),
-            DenseTraversalRecipe(f"{base}_pull", codec, "direct", operator=operator,
-                                 expansion="xor-pull-auto", execution_control=base),
-            DenseTraversalRecipe(f"{base}_pull_grouped", codec, "direct", operator=operator,
-                                 expansion="xor-pull-auto", execution_control=f"{base}_pull", grouped_pull=True),
         )
+        if operator.supports_xor_pull:
+            templates += (
+                DenseTraversalRecipe(f"{base}_pull", codec, "direct", operator=operator,
+                                     expansion="xor-pull-auto", execution_control=base),
+                DenseTraversalRecipe(f"{base}_pull_grouped", codec, "direct", operator=operator,
+                                     expansion="xor-pull-auto", execution_control=f"{base}_pull", grouped_pull=True),
+            )
     if codec.canonical_candidate is not None:
         templates = tuple(replace(
             recipe, control=None,
@@ -671,7 +684,9 @@ def explicit_frontier_environment(env):
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
                or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV,
                           "MGBFS_DENSE_XOR_PULL_GROUPED")
-               for key in env if key not in infrastructure) or any(env.get(key) not in (None, "0") for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV))
+               for key in env if key not in infrastructure) or any(
+                   env.get(key) not in (None, "0")
+                   for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV))
 
 
 def mixed_interval_generation_version(ranks):
@@ -1086,6 +1101,58 @@ def affine_binary_program(certificate, limit=8192):
                 source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
 
 
+def affine_sparse_program(certificate, limit=8192):
+    """Size the exact prime-field delta program, retaining the cheaper tagged form."""
+    if not isinstance(certificate, dict):
+        return None
+    prime = certificate.get("prime")
+    basis, maps, deltas = (certificate.get(key) for key in ("basis", "move_linear", "move_deltas"))
+    if (type(prime) is not int or not 2 <= prime < 1 << 31
+            or not isinstance(basis, (tuple, list)) or not 1 <= len(basis) <= 63
+            or not isinstance(maps, (tuple, list)) or not maps
+            or not isinstance(deltas, (tuple, list)) or len(maps) != len(deltas)):
+        return None
+    width = len(basis)
+    if prime ** width >= 1 << 64:
+        return None
+    changed, biases, coefficients = [], [], []
+    for matrix, delta in zip(maps, deltas):
+        if (not isinstance(matrix, (tuple, list)) or len(matrix) != width
+                or not isinstance(delta, (tuple, list)) or len(delta) != width
+                or any(type(value) is not int or not 0 <= value < prime for value in delta)
+                or any(not isinstance(row, (tuple, list)) or len(row) != width
+                       or any(type(value) is not int or not 0 <= value < prime for value in row)
+                       for row in matrix)):
+            return None
+        row_counts = [sum(value != int(i == j) for j, value in enumerate(row))
+                      for i, row in enumerate(matrix)]
+        changed.append(sum(bool(count) for count in row_counts))
+        coefficients.append(sum(row_counts))
+        biases.append(sum(value != 0 for value in delta))
+    count = len(maps)
+    sparse = 5 + count + sum(2 + 2 * (bias + rows + terms)
+                             for bias, rows, terms in zip(biases, changed, coefficients))
+    tagged = 4 + count * (width + width * width)
+    mode, words = (("tagged-affine-v1", tagged) if tagged <= sparse else
+                   ("prime-delta-rows-v1", sparse))
+    if words > limit:
+        return None
+    return dict(schema=1, mode=mode, prime=prime, rank_digits=width, original_generators=count,
+                program_words=words, program_bytes=8 * words, changed_rows=changed,
+                nonzero_biases=biases, nonzero_coefficients=coefficients, mixed_rank_action=True,
+                labels="original-order-including-zero-and-duplicates",
+                source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
+
+
+def coordinate_generation_program(operator, certificate):
+    """Resolve an executable operator by its registered identity, never graph name."""
+    if operator == AFFINE_BINARY_GENERATION:
+        return affine_binary_program(certificate)
+    if operator == AFFINE_SPARSE_GENERATION:
+        return affine_sparse_program(certificate)
+    return None
+
+
 
 def affine_binary_pull_groups(certificate, world):
     """The native source program's exact tuple, never a measured traffic saving."""
@@ -1104,11 +1171,27 @@ def affine_binary_pull_groups(certificate, world):
 
 def _binary_generation_available(certificate, capabilities, env):
     return (env.get(DENSE_AFFINE_BINARY_ENV) != "0"
+            and env.get(DENSE_AFFINE_SPARSE_ENV) != "1"
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
             and all(capabilities.get(cap) is True for cap in (
                 AFFINE_BINARY_GENERATION.capability, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
                 BITMAP_MIXED_WIDE_ABI))
             and affine_binary_program(certificate) is not None)
+
+
+def _sparse_generation_available(certificate, capabilities, env):
+    # GF(2) already has a cheaper bit-mask compiler. Retain explicit sparse
+    # requests there without adding redundant automatic binary-field pilots.
+    return (isinstance(certificate, dict)
+            and type(certificate.get("prime")) is int
+            and (certificate["prime"] > 2 or env.get(DENSE_AFFINE_SPARSE_ENV) == "1")
+            and env.get(DENSE_AFFINE_SPARSE_ENV) != "0"
+            and env.get(DENSE_AFFINE_BINARY_ENV) != "1"
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+            and all(capabilities.get(cap) is True for cap in (
+                AFFINE_SPARSE_GENERATION.capability, "bitmap_dense_product_rank_v1",
+                "bitmap_dense_mixed_rank_v1", BITMAP_MIXED_WIDE_ABI))
+            and affine_sparse_program(certificate) is not None)
 
 
 def _binary_coordinate_pull_available(certificate, domain, world, capabilities, env, archive):
@@ -1220,6 +1303,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
     }
     binary_available = _binary_generation_available(certificate, capabilities, env)
+    sparse_available = _sparse_generation_available(certificate, capabilities, env)
     # The affine native physical codec is i64 even for small nonnegative input.
     direct = (
         capabilities.get("bitmap_dense_product_rank_v1") is True
@@ -1229,9 +1313,10 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         and (bridge.transition_program_bytes is not None if bridge is not None else
              _affine_transition_words(coordinates) is not None)
     )
-    if local and (not (direct or binary_available) or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+    if local and (not (direct or binary_available or sparse_available)
+                  or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
         return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
-    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not (direct or binary_available):
+    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not (direct or binary_available or sparse_available):
         return reject("EXPLICIT_AFFINE_DIRECT_UNAVAILABLE")
     compilation = None
     if bridge is not None:
@@ -1430,16 +1515,26 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
     # Explicit binary/direct requests cannot be materialized or silently run the
     # old tagged program; the binary program is an independent executable arm.
-    legacy_allowed = env.get(DENSE_AFFINE_BINARY_ENV) != "1" and (
+    legacy_allowed = not any(env.get(key) == "1" for key in (
+        DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)) and (
         direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}
-    binary = affine_binary_program(certificate) if _binary_generation_available(certificate, capabilities, env) else None
+    programs = {
+        AFFINE_BINARY_GENERATION: (affine_binary_program(certificate)
+                                  if _binary_generation_available(certificate, capabilities, env) else None),
+        AFFINE_SPARSE_GENERATION: (affine_sparse_program(certificate)
+                                  if _sparse_generation_available(certificate, capabilities, env) else None),
+    }
     for template in templates.values():
         if template.operator is None:
             continue
-        if binary is None:
-            unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_GENERATION_UNAVAILABLE"}
+        program = programs.get(template.operator)
+        if program is None:
+            unavailable[template.candidate] = {
+                "status": "EXCLUDED", "reason": ("BINARY_GENERATION_UNAVAILABLE"
+                    if template.operator == AFFINE_BINARY_GENERATION else "SPARSE_GENERATION_UNAVAILABLE"),
+            }
             continue
         if template.expansion == "xor-pull-auto" and not _binary_coordinate_pull_available(
                 certificate, coordinates.domain, world, capabilities, env, save_all_states):
@@ -1453,7 +1548,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                     or min(owner_rows) < 2048 or grouping is None):
                 unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_GROUPED_PULL_UNAVAILABLE"}
                 continue
-        plan = replace(template, logical_owners=tuple(owners), operator_certificate=binary,
+        plan = replace(template, logical_owners=tuple(owners), operator_certificate=program,
                        pull_grouping=grouping)
         candidate = plan.lower(memory)
         if plan.color_control or plan.frontier_bits == 2:
@@ -2377,6 +2472,7 @@ class WorkerPlan:
     affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
+    affine_sparse: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_grouped: Literal["0", "1"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
@@ -2412,6 +2508,7 @@ class WorkerPlan:
             (DENSE_AFFINE_ENV, self.affine_coordinates),
             (DENSE_AFFINE_LAYOUT_ENV, self.affine_layout),
             (DENSE_AFFINE_BINARY_ENV, self.affine_binary),
+            (DENSE_AFFINE_SPARSE_ENV, self.affine_sparse),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             ("MGBFS_DENSE_XOR_PULL_GROUPED", self.xor_pull_grouped),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
@@ -3129,6 +3226,13 @@ def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inv
         raise ValueError("BITMAP_AFFINE_BINARY_OPTION")
     if binary == "1" and capabilities.get(BITMAP_AFFINE_BINARY_ABI) is not True:
         raise RuntimeError("BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING")
+    sparse = env.get(DENSE_AFFINE_SPARSE_ENV)
+    if sparse not in (None, "0", "1"):
+        raise ValueError("BITMAP_AFFINE_SPARSE_OPTION")
+    if binary == "1" and sparse == "1":
+        raise ValueError("BITMAP_AFFINE_GENERATION_CONFLICT")
+    if sparse == "1" and capabilities.get(BITMAP_AFFINE_SPARSE_ABI) is not True:
+        raise RuntimeError("BITMAP_AFFINE_SPARSE_NATIVE_ABI_MISSING")
     layout_request = env.get(DENSE_AFFINE_LAYOUT_ENV)
     if layout_request not in (None, "0") and (
             not isinstance(layout_request, str) or len(layout_request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES):

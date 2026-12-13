@@ -21,8 +21,7 @@ from .memory_admission import (
     DENSE_COORDINATE_RECIPES,
     DENSE_LAYOUT_CONTROLS,
     DENSE_COORDINATE_PULL_CONTROLS,
-    AFFINE_BINARY_GENERATION,
-    affine_binary_program,
+    coordinate_generation_program,
     affine_binary_pull_groups,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
@@ -146,6 +145,7 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     "BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", "BITMAP_AFFINE_NATIVE_ABI_MISSING",
     "BITMAP_AFFINE_REQUIRES_DENSE_EXACT_STATE_LAYOUT", "BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK",
     "BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING",
+    "BITMAP_AFFINE_SPARSE_NATIVE_ABI_MISSING",
     "BITMAP_AFFINE_BINARY_GROUPED_PULL_NATIVE_ABI_MISSING", "BITMAP_AFFINE_BINARY_GROUPED_PULL_UNAVAILABLE",
     *("BITMAP_AFFINE_LAYOUT_" + suffix for suffix in (
         "REQUEST_LIMIT", "REQUEST_SHAPE", "BINDING", "CANONICAL_MISMATCH", "MATRIX_SHAPE",
@@ -1927,17 +1927,17 @@ def _coordinate_recipe_evidence(report, domain, recipe):
         ranks = report.get("segment_memory_by_rank")
         if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
             return None
-        expected_program = affine_binary_program(recipe.get("coordinate_certificate"))
-        if (AFFINE_BINARY_GENERATION not in codec.generation_operators
-                or recipe.get("generation") != "direct" or not isinstance(operator, dict)
-                or operator.get("key") != AFFINE_BINARY_GENERATION.key
-                or operator.get("receipt_field") != AFFINE_BINARY_GENERATION.receipt_field
+        definition = next((item for item in codec.generation_operators
+                           if isinstance(operator, dict) and item.key == operator.get("key")), None)
+        expected_program = coordinate_generation_program(definition, recipe.get("coordinate_certificate"))
+        if (definition is None or recipe.get("generation") != "direct" or not isinstance(operator, dict)
+                or operator.get("receipt_field") != definition.receipt_field
                 or expected_program is None):
             return None
         serialized = json.dumps(expected_program, sort_keys=True, separators=(",", ":"))
         if json.dumps(operator.get("certificate"), sort_keys=True, separators=(",", ":")) != serialized:
             return None
-        if any(json.dumps(rank.get(AFFINE_BINARY_GENERATION.receipt_field), sort_keys=True,
+        if any(json.dumps(rank.get(definition.receipt_field), sort_keys=True,
                           separators=(",", ":")) != serialized
                for rank in report.get("segment_memory_by_rank", ())):
             return None

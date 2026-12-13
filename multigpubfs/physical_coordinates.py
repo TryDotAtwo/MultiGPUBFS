@@ -1,8 +1,9 @@
 """Bounded exact coordinate transforms and explicitly modeled physical layouts.
 
-This module has an actual host consumer, AffineCoordinates.compile_layout().
-It emits no native capability or automatic candidate. Explicit native requests
-remain certificates until a compatible runtime independently admits them.
+AffineCoordinates.compile_layout() constructs a checked change of coordinates.
+The shared traversal catalog can lower compatible proposals through the native
+layout ABI. Cost estimates remain models; native admission and comparable
+execution evidence are required before automatic performance selection.
 """
 
 from dataclasses import dataclass
