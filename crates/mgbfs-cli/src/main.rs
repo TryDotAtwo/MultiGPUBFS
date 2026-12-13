@@ -399,6 +399,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_affine_coordinates_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_coordinates_abi_ready())),
         ("segmented_affine_packed_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_abi_ready())),
         ("segmented_affine_packed_output_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_output_abi_ready())),
+        ("segmented_affine_packed_structural_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_output_abi_ready())),
         ("segmented_affine_packed_archive_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_archive_abi_ready())),
         ("segmented_affine_packed_max_key_bytes", Value::from(24)),
         ("segmented_affine_packed_max_rank_digits", Value::from(256)),

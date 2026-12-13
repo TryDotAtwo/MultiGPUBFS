@@ -26,6 +26,38 @@ def _matrix():
                                   generator_names=["first", "seed-fixing"])
 
 
+def _structural_matrix():
+    row = [1, 2, 0, 1, 2, 1]
+    return GraphDefinition.matrix(2, 6,
+        [([1, 1, 0, 1], 3), ([1, 0, 0, 1], 3), ([1, 1, 0, 1], 3)], row + row,
+        generator_names=["shear", "identity", "duplicate"])
+
+
+def _structural_features(*, archive=False):
+    features = dict(_features(), **{packed.PACKED_AFFINE_STRUCTURAL_ABI: True})
+    if archive:
+        features.update({packed.PACKED_AFFINE_ARCHIVE_ABI: True, "graph_save_all_states_v1": True})
+    return features
+
+
+def _structural_decode(proof, digits):
+    # Independent reading of the exact native kind3 h,D CSR inverse.
+    metadata, prime = proof["source_metadata"], proof["prime"]
+    _, ambient, _, kind, width, auxiliary = metadata[:6]
+    assert kind == 3 and metadata[auxiliary:auxiliary + 2] == [1, width]
+    e_nnz, d_nnz = metadata[auxiliary + 2:auxiliary + 4]
+    constant = metadata[auxiliary + 4:auxiliary + 4 + width]
+    at = auxiliary + 4 + width + ambient + 1 + 2 * e_nnz
+    offsets = metadata[at:at + width + 1]
+    entries = metadata[at + width + 1:]
+    assert offsets[-1] == d_nnz and len(entries) == 2 * d_nnz
+    values = [(origin + sum(row[axis] * digit for row, digit in zip(proof["basis"], digits))) % prime
+              for axis, origin in enumerate(proof["origin"])]
+    return tuple((constant[row] + sum(entries[2*i + 1] * values[entries[2*i]]
+                                    for i in range(offsets[row], offsets[row + 1]))) % prime
+                 for row in range(width))
+
+
 def _proof():
     graph = _matrix()
     return graph, packed.certificate(graph, compile_matrix_coordinates(graph, precompress=False))
@@ -127,6 +159,80 @@ def test_cyclic_inverse_preserves_full_repeated_seed_not_only_minimal_period():
     assert state == tuple(graph.start)
 
 
+def test_structural_hash_catalog_keeps_exact_dependent_columns_constants_labels_and_archive(monkeypatch):
+    graph, features = _structural_matrix(), _structural_features(archive=True)
+    compiled, diagnostics = {}, {}
+    original = policy._compile_affine_semantics
+
+    def capture(*args, **kwargs):
+        value = original(*args, **kwargs)
+        compiled[args[1]] = value
+        return value
+
+    monkeypatch.setattr(policy, "_compile_affine_semantics", capture)
+    arms = policy.automatic_coordinate_arms(graph, "balanced", features, {}, {},
+        lambda: [dict(device=device, free_bytes=1 << 30) for device in (7, 3)],
+        compact_allowed=True, save_all_states=True, diagnostics=diagnostics, deadline=monotonic() + 30)
+    recipes = {arm.recipe.candidate: arm for arm in arms if isinstance(arm.recipe, packed.PackedAffineHashRecipe)}
+    assert "hash_affine_packed_matrix" in recipes  # Canonical control remains independent.
+    arm = recipes["hash_affine_packed_matrix-structural"]
+    coordinates, bridge = compiled["matrix-structural"]
+    proof = arm.recipe.certificate
+    assert (len(coordinates.origin), proof["original_elements"], proof["key_bytes"]) == (1, 12, 1)
+    assert proof["source_symbols"] == [0] and proof["source_metadata"] == list(bridge.device_metadata)
+    assert proof["original_generators"] == ["shear", "identity", "duplicate"]
+    assert proof["adapter"] == "matrix-structural" and arm.recipe.archive
+    assert packed.validate_certificate(proof)
+    _, env = arm.memory.compile_launch({})
+    assert packed.request_digest(env, features, archive=True) == proof["program_digest"]
+    count = 0
+    for layer in graph.exact_layers(10):
+        for state in layer:
+            digits = coordinates.encode_digits(state)
+            assert _structural_decode(proof, digits) == tuple(state)
+            for label in range(graph.generator_count):
+                assert _structural_decode(proof, coordinates.step_digits(digits, label)) == tuple(
+                    graph.successor(state, label))
+            count += 1
+    assert count == 3
+    assert packed.execution_evidence(_report(proof, archive=True), proof, archive=True) is not None
+
+
+def test_structural_bridge_hash_lowering_does_not_require_a_scalar_dense_domain():
+    from multigpubfs.matrix_native_bridge import CAPABILITY, compile_matrix_structural_bridge
+
+    # Five original states in a four-dimensional hull whose p^4 exceeds u64.
+    prime, width = 65537, 5
+    cycle = [int(column == (row + 1) % width) for row in range(width) for column in range(width)]
+    graph = GraphDefinition.matrix(width, 1, [(cycle, prime)], [1, 0, 0, 0, 0], generator_names=["cycle"])
+    features = dict(_structural_features(), **{CAPABILITY: True})
+    with pytest.raises(ValueError, match="NATIVE_DOMAIN_LIMIT"):
+        compile_matrix_structural_bridge(graph, features)
+    bridge = compile_matrix_structural_bridge(graph, features, require_dense_domain=False)
+    assert bridge.coordinates.domain > (1 << 64) - 1 and not bridge.coordinates.full_orbit
+    arm = policy.automatic_packed_affine_hash(graph, "maxmemory", features, {}, {},
+        lambda: [dict(free_bytes=1 << 30)], adapter="matrix-structural",
+        semantic_cache={"matrix-structural": (bridge.coordinates, bridge)})
+    assert arm is not None and arm.rank_domain is None and arm.recipe.certificate["key_bytes"] == 9
+    for layer in graph.exact_layers(10):
+        for state in layer:
+            assert _structural_decode(arm.recipe.certificate, bridge.coordinates.encode_digits(state)) == tuple(state)
+
+
+def test_structural_packed_requires_new_host_lowering_capability_before_analysis(monkeypatch):
+    graph, features = _structural_matrix(), _features()
+    monkeypatch.setattr(policy, "_compile_affine_semantics", lambda *_args, **_kwargs:
+        pytest.fail("older packed ABI must not enter structural compilation"))
+    diagnostics = {}
+    assert policy.automatic_packed_affine_hash(graph, "balanced", features, {}, {},
+        lambda: pytest.fail("older packed ABI must not query GPU memory"),
+        adapter="matrix-structural", diagnostics=diagnostics) is None
+    assert diagnostics["reason"] == "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"
+    with pytest.raises(RuntimeError, match="AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"):
+        packed.request_digest({packed.PACKED_AFFINE_ENV: "matrix-structural",
+                               packed.PACKED_AFFINE_EXPECTED_ENV: "0" * 64}, features)
+
+
 def test_missing_capability_or_archive_decoder_keeps_existing_fallback():
     graph = _matrix()
     for features, archive, reason in (({}, False, "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"),
@@ -139,14 +245,16 @@ def test_missing_capability_or_archive_decoder_keeps_existing_fallback():
         assert diagnostics["reason"] == reason
 
 
-def test_common_catalog_preserves_complete_hash_program_and_ordered_devices():
+@pytest.mark.parametrize("structural", [False, True])
+def test_common_catalog_preserves_complete_hash_program_and_ordered_devices(structural):
     from dataclasses import replace
     from multigpubfs.traversal_catalog import TraversalCatalog
 
-    graph = _matrix()
-    caps = _features()
+    graph = _structural_matrix() if structural else _matrix()
+    caps = _structural_features() if structural else _features()
     arm = policy.automatic_packed_affine_hash(graph, "balanced", caps, {}, {},
-        lambda: [dict(device=device, free_bytes=1 << 30) for device in (7, 3)], adapter="matrix", compact_allowed=True)
+        lambda: [dict(device=device, free_bytes=1 << 30) for device in (7, 3)],
+        adapter="matrix-structural" if structural else "matrix", compact_allowed=True)
     request = policy.TraversalRequest.build(graph, "balanced", "auto", policy.TraversalOutput.LAYER_COUNTS,
         caps, {}, {}, world=2, compact_allowed=True, rank_nodes=("node-b", "node-a"))
     arms = {arm.recipe.candidate: arm}

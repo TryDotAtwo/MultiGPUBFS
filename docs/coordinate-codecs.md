@@ -101,6 +101,13 @@ The first native implementation admits bounded Batch plans with keys up to
 24 bytes and one shard. Canonical matrix, exact symbol and complete cyclic
 adapters require their actual native generation and original-output ABIs.
 
+For a proven structural matrix inverse `X = h + D x`, packed HASH composes
+`x = origin + B z` into the same sparse GPU decoder. Dependent columns and
+constant positions are reconstructed only for output. Its separate native
+structural capability prevents older packed binaries from admitting this
+lowering. The shared structural proof can exceed a scalar Dense domain;
+Dense keeps its checked scalar limits.
+
 Generation, routing and owner deduplication operate on packed keys on the GPU.
 Samples, terminal states and archives decode on the GPU to the original signed
 integer state format. Source width and resident key width are admitted
