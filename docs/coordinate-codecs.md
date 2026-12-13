@@ -73,6 +73,17 @@ remain identical. Sparse codec metadata may cost more than the canonical codec
 on a small or densely transformed matrix; no speed or capacity improvement is
 certified by recognizing the structure. Physical GPU acceptance is separate.
 
+`compile_matrix_structural_bridge` supplies the shared portfolio with an
+immutable kind3 proposal and the independent canonical control. Its complete
+certificate and flat descriptor match the native compiler, including the
+bounded basis probe. Exact digit maps relate the two physical hulls and every
+original labeled action. A work-limited canonical model does not exclude the
+compressed proposal. The full actual native receipt must match before it can
+count as execution evidence; the helper does not choose or promote a backend.
+`metadata_floor_bytes` includes the one i64 symbol and the entire u32 affine
+and physical descriptor. It excludes bitmaps, program, scratch, context and
+transport, and is never a measured physical peak.
+
 ## Execution and result binding
 
 `DenseCoordinateCodec` and `DenseTraversalRecipe` bind a coordinate proof to

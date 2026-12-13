@@ -67,6 +67,18 @@ def _inverse(matrix, prime, budget):
     return tuple(tuple(row[width:]) for row in rows)
 
 
+def _native_inverse(matrix, prime, budget):
+    """The kind3 compiler's exact RREF inverse, including probe accounting."""
+    width = len(matrix)
+    identity = _identity(width)
+    reduced, pivots = _rref(tuple(row + unit for row, unit in zip(matrix, identity)),
+                            2 * width, prime, budget)
+    if (len(reduced) != width or pivots != tuple(range(width))
+            or tuple(row[:width] for row in reduced) != identity):
+        raise ValueError("MATRIX_COORDINATE_SINGULAR_BASIS")
+    return tuple(row[width:] for row in reduced)
+
+
 def _independent(vectors, width, prime, budget):
     basis, selected = (), []
     for index, vector in enumerate(vectors):
@@ -77,7 +89,7 @@ def _independent(vectors, width, prime, budget):
     return tuple(selected)
 
 
-def _factor_columns(start, prime, budget):
+def _factor_columns(start, prime, budget, *, native_probe=False):
     columns = _transpose(start)
     selected = _independent(columns, len(start), prime, budget)
     if not selected:
@@ -85,7 +97,7 @@ def _factor_columns(start, prime, budget):
     left = tuple(tuple(row[column] for column in selected) for row in start)
     _, pivot_rows = _rref(_transpose(left), len(start), prime, budget)
     square = tuple(left[row] for row in pivot_rows)
-    inverse = _inverse(square, prime, budget)
+    inverse = (_native_inverse if native_probe else _inverse)(square, prime, budget)
     right = _product(inverse, tuple(start[row] for row in pivot_rows), prime, budget)
     if (_product(left, right, prime, budget) != start
             or tuple(tuple(row[column] for column in selected) for row in right) != _identity(len(selected))):
@@ -108,6 +120,25 @@ class _ProbeBudget:
         self.remaining -= work
 
 
+class _NativePreparationBudget:
+    """Native kind3 accounting before its optional representation choice.
+
+    The host's global work/deadline is separate and can abort, never silently
+    shrink the native probe. Native primality testing is not work-metered.
+    """
+    def __init__(self, host, validation_work):
+        self.host = host
+        self.remaining = 2_000_000 - validation_work
+        if self.remaining < 0:
+            raise ValueError("MATRIX_STRUCTURAL_NATIVE_COMPILE_WORK_LIMIT")
+
+    def charge(self, work=1):
+        if work > self.remaining:
+            raise ValueError("MATRIX_STRUCTURAL_NATIVE_COMPILE_WORK_LIMIT")
+        self.host.charge(work)
+        self.remaining -= work
+
+
 def _nullspace(constraints, width, prime, budget):
     basis, pivots = _rref(constraints, width, prime, budget)
     budget.charge(width * width)
@@ -121,7 +152,7 @@ def _upper(matrices):
                for row in range(len(matrix)) for column in range(row))
 
 
-def _unitriangular_basis(matrices, prime, budget):
+def _unitriangular_basis(matrices, prime, budget, *, native_probe=False):
     """Common flag V_(i+1)={v: (G-I)v in V_i for every G}; verify at end."""
     width = len(matrices[0])
     current, pivots, ordered = (), (), []
@@ -149,7 +180,7 @@ def _unitriangular_basis(matrices, prime, budget):
                 span = extended
         current, pivots = _rref(following, width, prime, budget)
     change = _transpose(ordered)
-    inverse = _inverse(change, prime, budget)
+    inverse = (_native_inverse if native_probe else _inverse)(change, prime, budget)
     transformed = tuple(_product(_product(inverse, matrix, prime, budget), change, prime, budget)
                         for matrix in matrices)
     if (not _upper(transformed) or any(matrix[i][i] != 1 for matrix in transformed for i in range(width))):
@@ -208,7 +239,7 @@ class MatrixStructure:
         return self.rows * len(self.independent_columns)
 
 
-def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, **limits):
+def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, _native_probe=False, **limits):
     """Factor dependent columns and certify structural constants before RREF.
 
     The optional common unitriangular probe has its own work cap. Failure keeps
@@ -217,14 +248,16 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
     """
     if type(maximum_basis_work) is not int or maximum_basis_work < 0:
         raise ValueError("MATRIX_COORDINATE_BASIS_BUDGET")
-    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
-    validated = _matrix_field(graph, budget, limits.get("maximum_dimension", 256))
+    host_budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    validated = _matrix_field(graph, host_budget, limits.get("maximum_dimension", 256))
     if validated is None:
         return None
     prime, action, flat = validated
     rows, columns = action["rows"], action["cols"]
+    budget = (_NativePreparationBudget(host_budget, rows * rows * len(action["generators"]))
+              if _native_probe else host_budget)
     start = tuple(tuple(flat[row * columns:(row + 1) * columns]) for row in range(rows))
-    selected, left, coefficients = _factor_columns(start, prime, budget)
+    selected, left, coefficients = _factor_columns(start, prime, budget, native_probe=_native_probe)
     rank = len(selected)
     if not rank:
         def encode_zero(state):
@@ -236,7 +269,7 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
                                     "zero", "NOT_NEEDED")
         return AffineCoordinates.compile(prime, [()] * len(action["generators"]),
                                          [()] * len(action["generators"]), (), labels=graph.generator_names,
-                                         encode=encode_zero, decode=lambda values: flat, _budget=budget,
+                                         encode=encode_zero, decode=lambda values: flat, _budget=host_budget,
                                          adapter_kind="matrix-structural", matrix_structure=structure, **limits)
 
     generators = tuple(tuple(tuple(move["matrix"][row * rows + column] % prime for column in range(rows))
@@ -245,7 +278,9 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
     transformed, search = generators, "NOT_NEEDED"
     if not _upper(generators):
         try:
-            result = _unitriangular_basis(generators, prime, _ProbeBudget(budget, maximum_basis_work))
+            allowance = min(maximum_basis_work, budget.remaining) if _native_probe else maximum_basis_work
+            result = _unitriangular_basis(generators, prime, _ProbeBudget(budget, allowance),
+                                          native_probe=_native_probe)
         except _BasisSearchLimit:
             result, search = None, "BUDGET_FALLBACK"
         else:
@@ -254,7 +289,7 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
             change, inverse, transformed = result
     if rank == rows:
         # Right normalization makes the transformed full-rank start identity.
-        right = _product(_inverse(left, prime, budget), change, prime, budget)
+        right = _product((_native_inverse if _native_probe else _inverse)(left, prime, budget), change, prime, budget)
         right_inverse = _product(inverse, left, prime, budget)
     else:
         right = right_inverse = _identity(rank)
@@ -302,7 +337,7 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
     structure = MatrixStructure(rows, columns, selected, coefficients, change, inverse, right, right_inverse,
                                 variable, constants, kind, search)
     return AffineCoordinates.compile(prime, matrices, translations, tuple(flat_origin[index] for index in variable),
-                                     labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
+                                     labels=graph.generator_names, encode=encode, decode=decode, _budget=host_budget,
                                      adapter_kind="matrix-structural", matrix_structure=structure, **limits)
 
 
