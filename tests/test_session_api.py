@@ -2043,7 +2043,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         certificate = dict(prime=3, rank=1, component_indices=[0, 1], pivot_columns=[0], basis=[[1, 1]],
                            move_deltas=[[1]], domain=3, full_reachable_orbit_certified=True)
     else:
-        features_prime, codec, domain, certificate = (), memory_admission.CYCLIC_PHASE_COORDINATES, 4, None
+        features_prime = (memory_admission.BITMAP_MIXED_WIDE_ABI,) if colors_archive else ()
+        codec, domain, certificate = memory_admission.CYCLIC_PHASE_COORDINATES, 4, None
     generic = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
     features = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
