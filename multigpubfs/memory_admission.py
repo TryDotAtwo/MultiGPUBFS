@@ -212,6 +212,21 @@ AFFINE_LAYOUT_REQUEST_BYTES = 24 << 10
 
 
 @dataclass(frozen=True)
+class DenseGenerationOperator:
+    key: str
+    capability: str
+    environment: str
+    worker_field: str
+    receipt_field: str
+
+
+AFFINE_BINARY_GENERATION = DenseGenerationOperator(
+    "affine-binary-v1", BITMAP_AFFINE_BINARY_ABI, DENSE_AFFINE_BINARY_ENV,
+    "affine_binary", "bitmap_affine_binary_generation",
+)
+
+
+@dataclass(frozen=True)
 class DenseCoordinateCodec:
     """One negotiated exact coordinate ABI, independent of generation/storage."""
 
@@ -226,6 +241,7 @@ class DenseCoordinateCodec:
     request_environment: str | None = None
     request_worker_field: str | None = None
     canonical_candidate: str | None = None
+    generation_operators: tuple[DenseGenerationOperator, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,6 +260,10 @@ class DenseTraversalRecipe:
     coordinate_control: str | None = None
     proposal: dict | None = None
     compilation: dict | None = None
+    operator: DenseGenerationOperator | None = None
+    operator_certificate: dict | None = None
+    expansion: Literal["push", "xor-pull-auto"] = "push"
+    execution_control: str | None = None
 
     def evidence(self):
         evidence = {
@@ -254,12 +274,22 @@ class DenseTraversalRecipe:
         if self.coordinates.certificate_field is not None:
             evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
                             coordinate_certificate=self.certificate)
+        if self.operator is not None:
+            evidence["generation_operator"] = dict(
+                key=self.operator.key, receipt_field=self.operator.receipt_field,
+                certificate=self.operator_certificate,
+            )
+            evidence["expansion_policy"] = self.expansion
         if self.compilation is not None:
             evidence["coordinate_compilation"] = self.compilation
         if self.coordinates.request_environment is not None:
-            proposal = None if self.proposal is None else dict(
-                self.proposal, actual_generation=("MIXED_AFFINE_PUSH" if self.generation == "direct" else
-                                                  "MATERIALIZED_AFFINE_PUSH"))
+            actual = "MIXED_AFFINE_PUSH" if self.generation == "direct" else "MATERIALIZED_AFFINE_PUSH"
+            if self.operator_certificate is not None:
+                actual = {"xor-masks-v1": "XOR_MASK_PUSH", "binary-delta-rows-v1": "SPARSE_BINARY_AFFINE_PUSH",
+                          "tagged-affine-v1": "TAGGED_AFFINE_PUSH"}[self.operator_certificate["mode"]]
+                if self.expansion == "xor-pull-auto":
+                    actual = "XOR_PULL_AUTO"
+            proposal = None if self.proposal is None else dict(self.proposal, actual_generation=actual)
             evidence.update(coordinate_plan=self.candidate,
                             coordinate_request_digest=(sha256(self.request.encode("utf-8")).hexdigest()
                                                        if self.request is not None else None),
@@ -269,6 +299,9 @@ class DenseTraversalRecipe:
     def lower(self, memory):
         workers = replace(memory.workers, **{self.coordinates.worker_field: self.coordinates.worker_value},
                           direct_rank="1" if self.generation == "direct" else "0")
+        if self.operator is not None:
+            workers = replace(workers, **{self.operator.worker_field: "1"},
+                              xor_pull="auto" if self.expansion == "xor-pull-auto" else "0")
         if self.coordinates.request_worker_field is not None:
             if self.request is None:
                 raise ValueError("COORDINATE_NATIVE_REQUEST_REQUIRED")
@@ -291,12 +324,13 @@ AFFINE_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"ranked_dense_affine_{adapter}", BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV, "affine_coordinates",
         "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
+        generation_operators=(AFFINE_BINARY_GENERATION,),
     ) for adapter in ("matrix", "cyclic", "permutation")
 )
 MATRIX_STRUCTURAL_COORDINATES = DenseCoordinateCodec(
     "ranked_dense_matrix_structural", "bitmap_dense_matrix_structural_v1", DENSE_AFFINE_ENV,
     "affine_coordinates", "matrix-structural-affine-v1", "CERTIFIED_MATRIX_STRUCTURAL_PHYSICAL_CODEC",
-    "bitmap_affine_coordinates", "matrix-structural",
+    "bitmap_affine_coordinates", "matrix-structural", generation_operators=(AFFINE_BINARY_GENERATION,),
 )
 AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
@@ -304,14 +338,15 @@ AFFINE_LAYOUT_COORDINATES = tuple(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
         "affine-layout-v1", "CERTIFIED_AFFINE_LAYOUT_PROPOSAL", codec.certificate_field, codec.worker_value,
         DENSE_AFFINE_LAYOUT_ENV, "affine_layout", codec.candidate,
+        generation_operators=(AFFINE_BINARY_GENERATION,),
     ) for codec in AFFINE_COORDINATES
 )
 
 
 def coordinate_environment_keys():
     return frozenset(key for codec in DENSE_COORDINATE_CODECS
-                     for key in (codec.environment, codec.request_environment) if key is not None) | {
-                         DENSE_AFFINE_BINARY_ENV}
+                     for key in (codec.environment, codec.request_environment,
+                                 *(operator.environment for operator in codec.generation_operators)) if key is not None)
 
 
 # The legacy identity allows either generation only for old callers/receipts.
@@ -327,6 +362,15 @@ def coordinate_dense_recipes(codec):
         DenseTraversalRecipe(f"{codec.candidate}_colors", codec, "direct", 2,
                              f"{codec.candidate}_colors_control"),
     )
+    for operator in codec.generation_operators:
+        base = f"{codec.candidate}_binary"
+        templates += (
+            DenseTraversalRecipe(base, codec, "direct", operator=operator),
+            DenseTraversalRecipe(f"{base}_colors_control", codec, "direct", color_control=True, operator=operator),
+            DenseTraversalRecipe(f"{base}_colors", codec, "direct", 2, f"{base}_colors_control", operator=operator),
+            DenseTraversalRecipe(f"{base}_pull", codec, "direct", operator=operator,
+                                 expansion="xor-pull-auto", execution_control=base),
+        )
     if codec.canonical_candidate is not None:
         templates = tuple(replace(
             recipe, control=None,
@@ -339,6 +383,10 @@ DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
                            *AFFINE_NATIVE_COORDINATES, *AFFINE_LAYOUT_COORDINATES)
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
+}
+DENSE_COORDINATE_PULL_CONTROLS = {
+    key: recipe.execution_control for key, recipe in DENSE_COORDINATE_RECIPES.items()
+    if recipe.execution_control is not None
 }
 DENSE_LAYOUT_CONTROLS = {
     key: recipe.coordinate_control for key, recipe in DENSE_COORDINATE_RECIPES.items()
@@ -991,6 +1039,75 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
     )
 
 
+def affine_binary_program(certificate, limit=8192):
+    """Predict the exact native generation receipt, including tagged fallback."""
+    if (not isinstance(certificate, dict) or type(certificate.get("prime")) is not int
+            or certificate["prime"] != 2):
+        return None
+    maps, deltas = certificate.get("move_linear"), certificate.get("move_deltas")
+    basis = certificate.get("basis")
+    if not isinstance(basis, (tuple, list)) or not 1 <= len(basis) <= 63:
+        return None
+    width = len(basis)
+    if (not isinstance(maps, (tuple, list)) or not maps or not isinstance(deltas, (tuple, list))
+            or len(maps) != len(deltas)):
+        return None
+    changed = []
+    for matrix, delta in zip(maps, deltas):
+        if (not isinstance(matrix, (tuple, list)) or not isinstance(delta, (tuple, list))
+                or len(matrix) != width or len(delta) != width
+                or any(type(value) is not int or value not in (0, 1) for value in delta)
+                or any(not isinstance(row, (tuple, list)) or len(row) != width
+                       or any(type(value) is not int or value not in (0, 1) for value in row)
+                       for row in matrix)):
+            return None
+        changed.append(sum(any(value != int(i == j) for j, value in enumerate(row))
+                           for i, row in enumerate(matrix)))
+    count = len(maps)
+    if not any(changed):
+        mode, words, mixed = "xor-masks-v1", count, False
+    else:
+        sparse, tagged = 4 + 3 * count + 2 * sum(changed), 4 + count * (width + width * width)
+        mode, words, mixed = (("tagged-affine-v1", tagged, True) if tagged <= sparse else
+                              ("binary-delta-rows-v1", sparse, True))
+    if words > limit:
+        return None
+    return dict(schema=1, mode=mode, prime=2, rank_bits=width, original_generators=count,
+                program_words=words, program_bytes=8 * words, changed_rows=changed, mixed_rank_action=mixed,
+                labels="original-order-including-zero-and-duplicates",
+                source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
+
+
+def _binary_generation_available(certificate, capabilities, env):
+    return (env.get(DENSE_AFFINE_BINARY_ENV) != "0"
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+            and all(capabilities.get(cap) is True for cap in (
+                AFFINE_BINARY_GENERATION.capability, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+                BITMAP_MIXED_WIDE_ABI))
+            and affine_binary_program(certificate) is not None)
+
+
+def _binary_coordinate_pull_available(certificate, domain, world, capabilities, env, archive):
+    if (archive or "MGBFS_DENSE_XOR_PULL" in env
+            or affine_binary_program(certificate).get("mode") != "xor-masks-v1"):
+        return False
+    if world == 1:
+        return capabilities.get("bitmap_dense_local_direct_xor_pull_v1") is True
+    if world & (world - 1) or capabilities.get("bitmap_dense_xor_pull_v1") is not True:
+        return False
+    slice_bytes = 8 * ((domain // world + 63) // 64)
+    if slice_bytes * world <= MAX_DENSE_PULL_WORKSPACE_BYTES:
+        return True
+    # The exact reduced masks expose peer deltas without unranking a graph.
+    deltas = {sum(value << bit for bit, value in enumerate(row)) & (world - 1)
+              for row in certificate["move_deltas"]} - {0}
+    exchange = env.get(DENSE_PULL_SPARSE_ENV, "auto")
+    if exchange == "0" or capabilities.get("bitmap_dense_xor_sparse_pull_v1") is not True:
+        return False
+    slices = len(deltas) if exchange == "1" or len(deltas) <= world // 2 else world
+    return slice_bytes * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
+
+
 def _affine_transition_words(coordinates, limit=8192):
     """The native tagged Mz+c program retains every original label without lookup tables."""
     rank = len(coordinates.basis)
@@ -1070,6 +1187,15 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
     archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
     if save_all_states and capabilities.get(archive_abi) is not True:
         return reject("AFFINE_STATE_ARCHIVE_UNAVAILABLE")
+    certificate = {
+        "prime": coordinates.prime, "origin": list(coordinates.origin),
+        "pivot_columns": list(coordinates.pivot_columns), "basis": [list(row) for row in coordinates.basis],
+        "move_linear": [[list(row) for row in matrix] for matrix in coordinates.move_linear],
+        "move_deltas": [list(row) for row in coordinates.move_deltas],
+        "domain": coordinates.domain, "adapter": coordinates.adapter_kind,
+        "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
+    }
+    binary_available = _binary_generation_available(certificate, capabilities, env)
     # The affine native physical codec is i64 even for small nonnegative input.
     direct = (
         capabilities.get("bitmap_dense_product_rank_v1") is True
@@ -1079,18 +1205,10 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         and (bridge.transition_program_bytes is not None if bridge is not None else
              _affine_transition_words(coordinates) is not None)
     )
-    if local and (not direct or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+    if local and (not (direct or binary_available) or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
         return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
-    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not direct:
+    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not (direct or binary_available):
         return reject("EXPLICIT_AFFINE_DIRECT_UNAVAILABLE")
-    certificate = {
-        "prime": coordinates.prime, "origin": list(coordinates.origin),
-        "pivot_columns": list(coordinates.pivot_columns), "basis": [list(row) for row in coordinates.basis],
-        "move_linear": [[list(row) for row in matrix] for matrix in coordinates.move_linear],
-        "move_deltas": [list(row) for row in coordinates.move_deltas],
-        "domain": coordinates.domain, "adapter": coordinates.adapter_kind,
-        "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
-    }
     compilation = None
     if bridge is not None:
         certificate = bridge.certificate()
@@ -1286,16 +1404,42 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                  for key, template in coordinate_dense_recipes(codec).items()}
     recipe = replace(templates[codec.candidate],
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
-    raw = [(recipe, recipe.lower(memory))]
+    # Explicit binary/direct requests cannot be materialized or silently run the
+    # old tagged program; the binary program is an independent executable arm.
+    legacy_allowed = env.get(DENSE_AFFINE_BINARY_ENV) != "1" and (
+        direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
+    raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}
-    if direct and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1":
+    binary = affine_binary_program(certificate) if _binary_generation_available(certificate, capabilities, env) else None
+    for template in templates.values():
+        if template.operator is None:
+            continue
+        if binary is None:
+            unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_GENERATION_UNAVAILABLE"}
+            continue
+        if template.expansion == "xor-pull-auto" and not _binary_coordinate_pull_available(
+                certificate, coordinates.domain, world, capabilities, env, save_all_states):
+            unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_XOR_PULL_UNAVAILABLE"}
+            continue
+        plan = replace(template, logical_owners=tuple(owners), operator_certificate=binary)
+        candidate = plan.lower(memory)
+        if plan.color_control or plan.frontier_bits == 2:
+            colored = (_dense_color_arms(graph, candidate, coordinates.domain,
+                        RankedDenseArm(candidate, coordinates.domain), capabilities, env, world)
+                       if not save_all_states else {})
+            if not colored:
+                unavailable[plan.candidate] = {"status": "EXCLUDED", "reason": "COLOR_PUSH_NATIVE_PLAN_UNAVAILABLE"}
+                continue
+            candidate = plan.lower(colored[DENSE_COLOR_CONTROL].memory)
+        raw.append((plan, candidate))
+    if legacy_allowed and direct and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1":
         materialized = templates[f"{codec.candidate}_materialized"]
         raw.append((replace(materialized, logical_owners=tuple(owners)), materialized.lower(memory)))
     colors = (_dense_color_arms(graph, memory, coordinates.domain, RankedDenseArm(memory, coordinates.domain),
-                                capabilities, env, world) if direct and not save_all_states else {})
+                                capabilities, env, world) if legacy_allowed and direct and not save_all_states else {})
     if colors:
         for template in templates.values():
-            if template.color_control or template.frontier_bits == 2:
+            if template.operator is None and (template.color_control or template.frontier_bits == 2):
                 colored = template.lower(colors[DENSE_COLOR_CONTROL].memory)
                 raw.append((replace(template, logical_owners=tuple(owners)), colored))
     else:
@@ -1303,7 +1447,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                   "COLOR_DIRECT_RANK_UNAVAILABLE" if not direct else "COLOR_PUSH_NATIVE_PLAN_UNAVAILABLE")
         unavailable.update((plan.candidate, {"status": "EXCLUDED", "reason": reason})
                            for plan in templates.values()
-                           if plan.color_control or plan.frontier_bits == 2)
+                           if plan.operator is None and (plan.color_control or plan.frontier_bits == 2))
     materialized_key = f"{codec.candidate}_materialized"
     if not any(plan.candidate == materialized_key for plan, _ in raw):
         unavailable[materialized_key] = {
@@ -1312,9 +1456,14 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         }
     plans, refused = [], unavailable
     for plan, candidate in raw:
+        # The binary program can fit when the full tagged program cannot. Its
+        # own resident bytes still precede the color-index choice; optional
+        # Pull grouping/context/scratch are charged by mandatory live admission.
+        fixed_bytes = metadata_bytes + (0 if plan.operator_certificate is None else
+                                        plan.operator_certificate["program_bytes"])
         if plan.frontier_bits == 2:
             floor = _dense_color_storage_floor(
-                owner_rows, [max(0, budget - metadata_bytes) for budget in budgets], capabilities)
+                owner_rows, [max(0, budget - fixed_bytes) for budget in budgets], capabilities)
             if floor is not None:
                 _, minimum, prefix = floor
                 candidate = replace(candidate, workers=replace(candidate.workers, dense_prefix=prefix))
@@ -1323,7 +1472,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                            for rows in owner_rows]
         else:
             minimum = planes
-        minimum = [size + metadata_bytes for size in minimum]
+        minimum = [size + fixed_bytes for size in minimum]
         if any(size > budget for size, budget in zip(minimum, budgets)) or plan.frontier_bits == 2 and floor is None:
             refused[plan.candidate] = {
                 "status": "CAPACITY_SCREEN_REFUSED",
@@ -2192,6 +2341,7 @@ class WorkerPlan:
     prime_phase_span: Literal["0", "1"] | None = None
     affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
     affine_layout: str | None = None
+    affine_binary: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
@@ -2225,6 +2375,7 @@ class WorkerPlan:
             (DENSE_PRIME_PHASE_ENV, self.prime_phase_span),
             (DENSE_AFFINE_ENV, self.affine_coordinates),
             (DENSE_AFFINE_LAYOUT_ENV, self.affine_layout),
+            (DENSE_AFFINE_BINARY_ENV, self.affine_binary),
             ("MGBFS_DENSE_XOR_PULL", self.xor_pull),
             (DENSE_PULL_SPARSE_ENV, self.xor_pull_sparse_exchange),
             ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", self.dense_owner_adaptation),

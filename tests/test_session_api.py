@@ -1876,7 +1876,7 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural"])
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural", "binary"])
 def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
@@ -1886,11 +1886,12 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     prime_span = coordinate_kind == "prime"
     layout = coordinate_kind == "layout"
     structural = coordinate_kind == "structural"
+    binary = coordinate_kind == "binary"
     if structural:
         graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
                                             ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
                                        [1, 0, 0, 0, 1, 0, 0, 0, 1])
-    elif layout:
+    elif layout or binary:
         from dataclasses import replace
         from multigpubfs.affine_coordinates import AffineCoordinates
         from multigpubfs.physical_coordinates import certify_affine_basis
@@ -1909,7 +1910,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
             return replace(plan, coordinates=changed, transform=changed.transform,
                            inverse_transform=changed.inverse_transform)
 
-        monkeypatch.setattr(AffineCoordinates, "compile_layout", proposal)
+        if layout:
+            monkeypatch.setattr(AffineCoordinates, "compile_layout", proposal)
     elif coordinate_kind == "affine":
         graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
     else:
@@ -1920,6 +1922,11 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, codec.capability,
                           memory_admission.BITMAP_MIXED_WIDE_ABI)
+        domain, certificate = 8, None
+    elif binary:
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_BINARY_ABI,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        codec = next(codec for codec in memory_admission.AFFINE_COORDINATES if codec.worker_value == "matrix")
         domain, certificate = 8, None
     elif layout:
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_LAYOUT_ABI,
@@ -1948,7 +1955,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory_admission.DENSE_COLOR_ABI,
         *features_prime,
     ), True)
-    selected = f"{codec.candidate}_materialized"
+    selected = f"{codec.candidate}_binary" if binary else f"{codec.candidate}_materialized"
     inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
@@ -1974,6 +1981,20 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         if proof is not None:
             for rank in ranks:
                 rank[codec.certificate_field] = proof
+        if binary:
+            for owner, rank in enumerate(ranks):
+                rank.update(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                            bitmap_owner_page=0, product_route_generators=actual.generator_count,
+                            frontier_tile_index={"prefix_layout": "flat"},
+                            bitmap_affine_binary_generation=requested_recipe["generation_operator"]["certificate"],
+                            packet_transport=dict(
+                                protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
+                                wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                                destination_rank_logical_owner=owner, tx_exchange_slots=3, rx_exchange_slots=3,
+                                producer_slots=2, producer_rows=512, tx_pack_stream_separate=True,
+                                rx_unpack_stream_separate=True, adjacent_rank_action=False,
+                                product_rank_action=True, mixed_rank_action=False,
+                                rank_prefilter_policy="off", rank_prefilter_enabled=False))
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
                     graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
 
@@ -1989,9 +2010,10 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                            (memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
                            if prime_span else (codec,))
         expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
-                    if recipe.coordinates in expected_codecs}
+                    if recipe.coordinates in expected_codecs and (recipe.operator is None or binary)
+                    and recipe.expansion == "push"}
         assert set(recipes) == expected
-        assert recipes[selected]["generation"] == "materialized"
+        assert recipes[selected]["generation"] == ("direct" if binary else "materialized")
         assert recipes[codec.candidate]["generation"] == "direct"
         if certificate is not None:
             assert recipes[selected]["coordinate_certificate"] == certificate
@@ -2026,13 +2048,15 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         result = session.bfs(graph)
     assert len(executed) == 1
     assert executed[0][codec.environment] == codec.worker_value
-    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == "0"
+    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary else "0")
+    if binary:
+        assert executed[0][memory_admission.DENSE_AFFINE_BINARY_ENV] == "1"
     if layout:
         assert json.loads(executed[0][memory_admission.DENSE_AFFINE_LAYOUT_ENV])["owner_axes"] == [0]
     evidence = result.report["execution_selection"]
-    assert evidence["dense_plan_recipes"][selected]["generation"] == "materialized"
+    assert evidence["dense_plan_recipes"][selected]["generation"] == ("direct" if binary else "materialized")
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
-    assert evidence.get("production_direct_rank_confirmed") is None
+    assert evidence.get("production_direct_rank_confirmed") is (True if binary else None)
     assert evidence["speed_status"] == "UNVERIFIED"
     certificate = requested_recipe.get("coordinate_certificate", certificate)
     if certificate is not None:

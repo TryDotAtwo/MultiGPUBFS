@@ -2985,3 +2985,101 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
         assert arms_at(floor, archive=True) == {}
         assert set(arms_at(3072 // world, archive=True)) == {key}
         assert arms_at(floor, capabilities=caps) == {}
+
+
+def test_affine_binary_generation_compiler_preserves_labels_and_native_mode_bounds():
+    from multigpubfs.memory_admission import affine_binary_program
+
+    def proof(maps, deltas):
+        width = len(maps[0])
+        return dict(prime=2, basis=[[int(i == j) for j in range(width)] for i in range(width)],
+                    move_linear=maps, move_deltas=deltas)
+
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    # Zero and duplicate original actions remain separate program entries.
+    xor = proof([identity] * 4, [[0, 0, 0], [1, 0, 0], [1, 0, 0], [0, 1, 0]])
+    observed = affine_binary_program(xor)
+    assert (observed["mode"], observed["program_words"], observed["mixed_rank_action"]) == ("xor-masks-v1", 4, False)
+    assert observed["original_generators"] == 4 and observed["changed_rows"] == [0] * 4
+    assert observed["labels"] == "original-order-including-zero-and-duplicates"
+    sparse = proof([[[1, 1, 0], [0, 1, 0], [0, 0, 1]]], [[0, 1, 0]])
+    assert affine_binary_program(sparse)["mode"] == "binary-delta-rows-v1"
+    assert affine_binary_program(sparse)["program_words"] == 9
+    # A dense binary action can still execute the smaller historical program.
+    tagged = proof([[[0]]], [[1]])
+    assert affine_binary_program(tagged)["mode"] == "tagged-affine-v1"
+    assert affine_binary_program(tagged)["program_words"] == 6
+    assert affine_binary_program(tagged, limit=5) is None
+    limit = proof([[[1]]] * 8192, [[1]] * 8192)
+    assert affine_binary_program(limit)["program_words"] == 8192
+    limit["move_linear"].append([[1]])
+    limit["move_deltas"].append([0])
+    assert affine_binary_program(limit) is None
+    for malformed in (dict(xor, prime=True), dict(xor, move_linear=[None]),
+                      dict(xor, move_linear=[[None]]), dict(xor, move_deltas=[None])):
+        assert affine_binary_program(malformed) is None
+
+
+def test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit(monkeypatch):
+    from multigpubfs import memory_admission as policy
+
+    moves = []
+    for axis in range(10):
+        matrix = [int(i == j) for i in range(11) for j in range(11)]
+        matrix[11 * axis + 10] = 1
+        moves.append((matrix, 2))
+    graph = GraphDefinition.matrix(11, 1, moves, [0] * 10 + [1])
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.LOCAL_DIRECT_RANK_ABI, policy.DENSE_LOCAL_COLOR_ABI, policy.DENSE_COLOR_ABI,
+    ), True)
+    # Native binary masks have an independent program budget. A full tagged
+    # table refusal cannot discard the already certified physical rank codec.
+    monkeypatch.setattr(policy, "_affine_transition_words", lambda *_: None)
+    diagnostics = {}
+
+    def catalog(world=2, *, env=None, free=1 << 20, capabilities=features):
+        diagnostics.clear()
+        arm = policy.automatic_affine_coordinates(
+            graph, "maxmemory", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * world,
+            adapter="matrix", compact_allowed=world > 1, diagnostics=diagnostics,
+        )
+        return {} if arm is None else {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+
+    for world in (1, 2):
+        plans = catalog(world)
+        binaries = [plan for plan in plans.values() if plan.recipe.operator is not None]
+        assert binaries and all(plan.memory.workers.direct_rank == "1" for plan in binaries)
+        assert all(plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_BINARY_ENV] == "1" for plan in binaries)
+        assert any(plan.recipe.frontier_bits == 2 for plan in binaries)
+        assert all(plan.recipe.expansion == "push" for plan in binaries)  # No actual Pull ABI.
+        if world == 1:
+            assert all(plan.recipe.operator is not None for plan in plans.values())
+            assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "0"}) == {}
+        else:
+            assert plans[codec.candidate].recipe.generation == "materialized"
+            plain = catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "0"})
+            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+            plain = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "0"})
+            assert set(plain) == {codec.candidate} and plain[codec.candidate].recipe.generation == "materialized"
+        forced = catalog(world, env={"MGBFS_DENSE_PRODUCT_RANK": "1"})
+        assert forced and all(plan.recipe.operator is not None for plan in forced.values())
+        # Per-plan program bytes are charged before choosing the color index.
+        # Only the two-bit program fits; the refused three-plane control does
+        # not suppress the executable alternative before live admission.
+        budget = 360 if world == 1 else 224
+        tight = catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}, free=budget)
+        assert set(tight) == {f"{codec.candidate}_binary_colors"}
+        assert next(iter(tight.values())).recipe.operator_certificate["program_bytes"] == 80
+        refused = diagnostics["plans_excluded"][f"{codec.candidate}_binary"]
+        assert refused["minimum_storage_bytes_by_rank"] == [464 if world == 1 else 272] * world
+        assert diagnostics["native_admission_required"] is True
+        assert catalog(world, env={policy.DENSE_AFFINE_BINARY_ENV: "1"}, free=budget - 1) == {}
+    with_pull = dict(features, bitmap_dense_xor_pull_v1=True)
+    plans = catalog(capabilities=with_pull)
+    assert f"{codec.candidate}_binary_pull" in plans
+    assert f"{codec.candidate}_binary_pull" not in catalog(
+        env={"MGBFS_DENSE_XOR_PULL": "0"}, capabilities=with_pull)
