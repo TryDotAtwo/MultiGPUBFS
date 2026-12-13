@@ -1,0 +1,166 @@
+//! Immutable per-job packed affine CUDA program and bounded source extraction.
+use super::*;
+use crate::permutation_bitmap::PackedAffine;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Program {
+    abi_version: u32, struct_bytes: u32, prime: u32, rank: u32,
+    digit_bits: u32, packed_bytes: u32, generators: u32, output_elements: u32,
+    transition_rows: u64, transition_nnz: u64, decode_nnz: u64, decode_table_values: u64,
+    transition_row_offsets: *const u64, transition_columns: *const u32,
+    transition_coefficients: *const u32, transition_bias: *const u32,
+    decode_row_offsets: *const u64, decode_columns: *const u32,
+    decode_coefficients: *const u32, decode_bias: *const u32,
+    decode_table_offsets: *const u64, decode_table_lengths: *const u32, decode_tables: *const i64,
+}
+#[repr(C)]
+pub(super) struct RouteArgs {
+    pub program: Program,
+    pub program_status: *const u32,
+    pub parents: *const u8,
+    pub parent_stride: u64, pub parent_begin: u64, pub seed: u64,
+    pub count: u32, pub world: u32, pub source: u32, pub shards: u32,
+    pub queue_capacity: u32, pub hash_bits: u32, pub inline_payload: u32, pub reserved: u32,
+    pub owner_to_rank: *const u32, pub owner_cuts: *const u64,
+    pub records: *mut c_void, pub payload: *mut u8, pub counts: *mut u32, pub error: *mut u32,
+}
+#[repr(C)]
+struct DecodeArgs {
+    program: Program, program_status: *const u32, input: *const u8,
+    input_stride: u64, input_begin: u64, output: *mut i64, output_stride: u64,
+    count: u32, reserved: u32, error: *mut u32,
+}
+const _: [();152] = [();size_of::<Program>()];
+const _: [();272] = [();size_of::<RouteArgs>()];
+const _: [();216] = [();size_of::<DecodeArgs>()];
+const _: [();8] = [();std::mem::align_of::<Program>()];
+const _: [();8] = [();std::mem::align_of::<RouteArgs>()];
+const _: [();8] = [();std::mem::align_of::<DecodeArgs>()];
+
+type Validate = unsafe extern "C" fn(Program,*mut u32,*mut c_void)->i32;
+pub(super) type Route = unsafe extern "C" fn(RouteArgs,*mut c_void,usize,u32,*mut c_void)->i32;
+type Decode = unsafe extern "C" fn(DecodeArgs,u32,*mut c_void)->i32;
+#[derive(Clone,Copy)]
+struct Functions { validate:Validate, route:Route, decode:Decode }
+impl Functions {
+    fn load()->Option<Self> {
+        unsafe fn symbol<T:Copy>(name:&[u8])->Option<T> {
+            let raw=unsafe {libc::dlsym(libc::RTLD_DEFAULT,name.as_ptr().cast())};
+            if raw.is_null(){None}else{Some(unsafe{std::mem::transmute_copy(&raw)})}
+        }
+        type Version=unsafe extern "C" fn()->i32;
+        unsafe {
+            let generation:Version=symbol(b"mgbfs_segmented_affine_packed_abi_v1\0")?;
+            let output:Version=symbol(b"mgbfs_segmented_affine_packed_output_abi_v1\0")?;
+            if generation()!=1 || output()!=1{return None;}
+            Some(Self {
+                validate:symbol(b"mgbfs_segmented_affine_packed_validate_v1\0")?,
+                route:symbol(b"mgbfs_segmented_compact_affine_packed_route_v1\0")?,
+                decode:symbol(b"mgbfs_segmented_affine_packed_decode_v1\0")?,
+            })
+        }
+    }
+}
+pub(super) fn ready()->bool {Functions::load().is_some()}
+
+pub(super) struct Device {
+    pub(super) host:PackedAffine,
+    pub(super) program:Program,
+    pub(super) status:Buffer,
+    route:Route,
+    route_launches:Cell<u64>,
+    archive_output:bool,
+    functions:Functions,
+    _arrays:Vec<Buffer>,
+    output:Buffer,
+    error:Buffer,
+}
+impl Device {
+    pub(super) fn new(host:PackedAffine,device:i32,stream:*mut c_void,archive_output:bool)->Result<Self> {
+        let functions=Functions::load().ok_or("AFFINE_PACKED_NATIVE_ABI_MISSING")?;
+        fn upload<T:Copy>(values:&[T],device:i32,arrays:&mut Vec<Buffer>)->Result<*const T>{
+            let bytes=values.len().checked_mul(size_of::<T>()).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+            let buffer=Buffer::new(bytes,device)?;
+            buffer.upload(values)?;
+            let ptr=buffer.ptr.cast();arrays.push(buffer);Ok(ptr)
+        }
+        let mut arrays=Vec::new();
+        let program=Program {
+            abi_version:1,struct_bytes:152,prime:host.coordinates.prime,
+            rank:host.coordinates.basis.len() as u32,digit_bits:host.digit_bits,
+            packed_bytes:host.key_bytes,generators:host.coordinates.move_linear.len() as u32,
+            output_elements:host.output_elements,transition_rows:host.transition_bias.len() as u64,
+            transition_nnz:host.transition_columns.len() as u64,decode_nnz:host.decode_columns.len() as u64,
+            decode_table_values:host.tables.len() as u64,
+            transition_row_offsets:upload(&host.transition_offsets,device,&mut arrays)?,
+            transition_columns:upload(&host.transition_columns,device,&mut arrays)?,
+            transition_coefficients:upload(&host.transition_coefficients,device,&mut arrays)?,
+            transition_bias:upload(&host.transition_bias,device,&mut arrays)?,
+            decode_row_offsets:upload(&host.decode_offsets,device,&mut arrays)?,
+            decode_columns:upload(&host.decode_columns,device,&mut arrays)?,
+            decode_coefficients:upload(&host.decode_coefficients,device,&mut arrays)?,
+            decode_bias:upload(&host.decode_bias,device,&mut arrays)?,
+            decode_table_offsets:upload(&host.table_offsets,device,&mut arrays)?,
+            decode_table_lengths:upload(&host.table_lengths,device,&mut arrays)?,
+            decode_tables:upload(&host.tables,device,&mut arrays)?,
+        };
+        let status=Buffer::new(8,device)?;
+        crate::generic_native::checked!(mgbfs_segmented_affine_packed_validate_v1,unsafe{
+            (functions.validate)(program,status.ptr.cast(),stream)
+        })?;
+        crate::generic_native::checked!(cudaStreamSynchronize,unsafe{cudaStreamSynchronize(stream)})?;
+        let mut state=[0u32;2];
+        crate::generic_native::checked!(cudaMemcpy,unsafe{
+            cudaMemcpy(state.as_mut_ptr().cast(),status.ptr,8,2)
+        })?;
+        if state != [0,0x41504631]{return Err(format!("AFFINE_PACKED_PROGRAM_VALIDATION:{state:?}"));}
+        let output=Buffer::new(host.output_elements as usize*8*1024,device)?;
+        let error=Buffer::new(4,device)?;
+        Ok(Self{host,program,status,route:functions.route,route_launches:Cell::new(0),archive_output,functions,_arrays:arrays,output,error})
+    }
+    pub(super) fn dispatch(&self,args:RouteArgs,scratch:*mut c_void,bytes:usize,max_rows:u32,stream:*mut c_void)->Result<()> {
+        crate::generic_native::checked!(mgbfs_segmented_compact_affine_packed_route_v1,unsafe{
+            (self.route)(args,scratch,bytes,max_rows,stream)
+        })?;
+        self.route_launches.set(self.route_launches.get().saturating_add(1));
+        Ok(())
+    }
+    pub(super) fn decode(&self,input:*const u8,stride:u64,begin:u64,count:u32,stream:*mut c_void)->Result<Vec<Vec<i64>>>{
+        let mut result=Vec::with_capacity(count as usize);
+        let mut done=0u32;
+        while done<count {
+            let rows=(count-done).min(1024);
+            crate::generic_native::checked!(cudaMemsetAsync,unsafe{cudaMemsetAsync(self.error.ptr,0,4,stream)})?;
+            let args=DecodeArgs {program:self.program,program_status:self.status.ptr.cast(),input,
+                input_stride:stride,input_begin:begin+u64::from(done),output:self.output.ptr.cast(),
+                output_stride:1024,count:rows,reserved:0,error:self.error.ptr.cast()};
+            crate::generic_native::checked!(mgbfs_segmented_affine_packed_decode_v1,unsafe{
+                (self.functions.decode)(args,1024,stream)
+            })?;
+            crate::generic_native::checked!(cudaStreamSynchronize,unsafe{cudaStreamSynchronize(stream)})?;
+            let mut failed=0u32;
+            crate::generic_native::checked!(cudaMemcpy,unsafe{cudaMemcpy((&mut failed as *mut u32).cast(),self.error.ptr,4,2)})?;
+            if failed!=0{return Err(format!("AFFINE_PACKED_OUTPUT_VALIDATION:{failed}"));}
+            let mut states=vec![vec![0i64;self.host.output_elements as usize];rows as usize];
+            for element in 0..self.host.output_elements as usize {
+                let mut values=vec![0i64;rows as usize];
+                let source=unsafe{self.output.ptr.cast::<i64>().add(element*1024)};
+                crate::generic_native::checked!(cudaMemcpy,unsafe{
+                    cudaMemcpy(values.as_mut_ptr().cast(),source.cast(),rows as usize*8,2)
+                })?;
+                for (state,value) in states.iter_mut().zip(values){state[element]=value;}
+            }
+            result.extend(states);done+=rows;
+        }
+        Ok(result)
+    }
+    pub(super) fn execution(&self)->serde_json::Value {
+        serde_json::json!({"generation":"cuda-packed-affine-delta-rows-v1","equality":"all-key-bytes",
+            "state_bytes":1,"elements":self.host.key_bytes,"source_elements":self.host.output_elements,
+            "original_output":"gpu-original-i64-v1","program_digest":self.host.digest,
+            "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
+            "original_generators":self.host.coordinates.move_linear.len(),
+            "route_launches":self.route_launches.get()})
+    }
+}

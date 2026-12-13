@@ -1092,6 +1092,17 @@ pub fn bitmap_dense_generation_transfer_abi_ready() -> bool {
     false
 }
 
+pub fn affine_packed_output_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        batch_abi_ready() && crate::segmented_distributed_native::affine_packed_capability()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+pub fn affine_packed_abi_ready() -> bool { affine_packed_output_abi_ready() }
+pub fn affine_packed_archive_abi_ready() -> bool { affine_packed_output_abi_ready() }
+
 pub fn bitmap_dense_ranked_colors_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

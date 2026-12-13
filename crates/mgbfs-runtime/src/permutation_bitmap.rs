@@ -10,6 +10,8 @@ pub(crate) use prime::PrimePhaseSpan;
 mod affine;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub(crate) use affine::AffineRank;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) use affine::PackedAffine;
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod binary_matrix;

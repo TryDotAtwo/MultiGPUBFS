@@ -577,6 +577,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if _prepare_external_env and (not external or autotune or _path_targets is not None):
   raise ValueError('INVALID_EXTERNAL_TRIAL_ENVIRONMENT')
  strategy_source=_native_env if _native_env is not None else os.environ
+ packed_affine=strategy_source.get('MGBFS_SEGMENT_AFFINE_PACKED') not in (None,'0')
+ if packed_affine:
+  if memory_backend not in (None,'segmented','segmented24','segmented32') or bitmap_frontier=='dense':
+   raise ValueError('AFFINE_PACKED_REQUIRES_SEGMENTED_HASH')
+  if _path_targets is not None:raise ValueError('AFFINE_PACKED_PATH_UNAVAILABLE')
+  memory_backend='segmented24'
  cold_history=_COLD_HISTORY_ENV[0] in strategy_source
  tmpfs_history=HISTORY_TMPFS_ENV in strategy_source
  tmpfs_cgroup=HISTORY_TMPFS_CGROUP_ENV in strategy_source
@@ -834,6 +840,15 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   else:native_env.setdefault('MGBFS_SEGMENT_MAX_ROWS',str(1<<32))
   if backend not in ('auto','generic') or peer_transport=='lsa' or transport not in ('auto','full') or candidate_order not in ('auto','none'):raise ValueError('SEGMENTED_BACKEND_OPTION_CONFLICT')
   capabilities=_require_memory_backend(native,native_env,memory_backend)
+  if packed_affine:
+   from .affine_packed import request_digest
+   packed_affine_digest=request_digest(native_env,capabilities,archive=save_all_states,path=_path_targets is not None)
+   if (not bounded_hash_available(capabilities,native_env) or not implicit_strategy and segment_strategy!='batch'
+       or resident_alphabet8 or dictionary_requested or requested_shards not in (None,1)
+       or _path_targets is not None):
+    raise ValueError('AFFINE_PACKED_REQUIRES_BATCH_EXACT_TRAVERSAL')
+   segment_strategy='batch'
+   shards=1
   if cold_history and capabilities.get('segmented_exact_cold_history_v1') is not True:
    raise RuntimeError('EXACT_HISTORY_NATIVE_UNAVAILABLE: update the native runtime')
   if tmpfs_history and capabilities.get(COLD_HISTORY_TMPFS_ABI) is not True:
@@ -1038,6 +1053,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  native_env=dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
  def finish(report, weighted_ends=None, weighted_rotation=None):
   _check_memory_backend_receipt(report,memory_backend)
+  if packed_affine:
+   from .affine_packed import check_execution
+   check_execution(report,packed_affine_digest,archive=save_all_states)
   ranks=report.get('segment_memory_by_rank')
   if affine_matrix_adapter is not None:
    _check_affine_matrix_receipt(graph,ranks,affine_matrix_adapter,native_env,capabilities)
@@ -1219,6 +1237,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   admission_seconds=time.monotonic()-admission_started
   if profile is not None:profile['launch_admission_reused']=accepted is not None
   raw_admission=json.loads(probe.stdout)
+  if packed_affine:
+   from .affine_packed import check_admission
+   check_admission(raw_admission,packed_affine_digest)
   if (implicit_legacy and not segmented and _path_targets is None and _profile_layers is None
       and _registry_recipe is None and peer_transport!='lsa' and transport in ('auto','full')
       and candidate_order in ('auto','none') and (max_seconds is None or max_seconds>0)

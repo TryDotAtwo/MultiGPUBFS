@@ -4410,7 +4410,17 @@ impl SegmentedDistributedBfs {
         } else {
             0
         };
-        if let Some(route) = &self.loop_free_route {
+        if let Some(affine) = &self.affine_packed {
+            affine.dispatch(super::affine_packed::RouteArgs {
+                program:affine.program,program_status:affine.status.ptr.cast(),parents:parent.cast(),
+                parent_stride:stride,parent_begin:parent_base,seed:self.seed,
+                count,world:p.world,source:self.rank,shards:p.shards,queue_capacity:p.queue_capacity,
+                hash_bits:self.bits,inline_payload:1,reserved:0,owner_to_rank:self.map.ptr.cast(),
+                owner_cuts:self.cuts.as_ref().map_or(ptr::null(),|v|v.ptr.cast()),
+                records:output.records.ptr,payload:output.states.ptr.cast(),
+                counts:output.counts.ptr.cast(),error,
+            },scratch.ptr,scratch.bytes,transport.producer_rows,stream)?;
+        } else if let Some(route) = &self.loop_free_route {
             let route_bound = route.route_bound(self.base.generators);
             if u64::from(count) * u64::from(route_bound) > u64::from(transport.producer_rows) {
                 return Err("SEGMENT_PACKET_PRODUCER_SIZE".into());

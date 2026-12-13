@@ -86,6 +86,7 @@ class AffineCoordinates:
     local_phase_tables: tuple = ()
     local_verification: str | None = None
     matrix_structure: object | None = None
+    physical_components: tuple = ()
     _encode_state: Callable = field(default=tuple, repr=False, compare=False)
     _decode_state: Callable = field(default=tuple, repr=False, compare=False)
 
@@ -93,7 +94,7 @@ class AffineCoordinates:
     def compile(cls, prime, linear_maps, translations, origin, *, labels=None,
                 encode=tuple, decode=tuple, maximum_dimension=256, maximum_work=2_000_000,
                 deadline=None, check=None, _budget=None, adapter_kind="certified-affine",
-                local_phase_tables=(), local_verification=None, matrix_structure=None):
+                local_phase_tables=(), local_verification=None, matrix_structure=None, physical_components=()):
         """Compile a supplied certified model or raise without returning a span.
 
         ``encode``/``decode`` must certify an injective physical representation
@@ -192,7 +193,8 @@ class AffineCoordinates:
         return cls(prime, origin, labels, matrices, translations, pivots, basis,
                    tuple(reduced_maps), tuple(reduced_deltas), prime ** len(basis), full_orbit,
                    adapter_kind, local_phase_tables=tuple(local_phase_tables), local_verification=local_verification,
-                   matrix_structure=matrix_structure, _encode_state=encode, _decode_state=decode)
+                   matrix_structure=matrix_structure, physical_components=tuple(physical_components),
+                   _encode_state=encode, _decode_state=decode)
 
     @property
     def B(self):
@@ -476,4 +478,6 @@ def compile_cyclic_phase_coordinates(graph, **limits):
     return AffineCoordinates.compile(prime, matrices, translations, (0,) * width,
                                      labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
                                      adapter_kind="cyclic-complete-local-tables", local_phase_tables=tuple(map(tuple, tables)),
-                                     local_verification="COMPLETE", **limits)
+                                     local_verification="COMPLETE",
+                                     physical_components=tuple((order, rotations[0]) for order, rotations in components),
+                                     **limits)

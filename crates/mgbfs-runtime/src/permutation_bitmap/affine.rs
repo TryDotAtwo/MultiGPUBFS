@@ -14,6 +14,9 @@ mod layout;
 mod sparse;
 #[path = "matrix_structural.rs"]
 mod structural;
+#[path = "affine_packed.rs"]
+mod packed;
+pub(crate) use packed::PackedAffine;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
 const MAX_WORK: usize = 2_000_000;
@@ -52,10 +55,14 @@ pub(crate) struct AffineRank {
 
 impl std::ops::Deref for AffineRank {
     type Target = AffineCoordinates;
-    fn deref(&self) -> &Self::Target { &self.coordinates }
+    fn deref(&self) -> &Self::Target {
+        &self.coordinates
+    }
 }
 impl std::ops::DerefMut for AffineRank {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.coordinates }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.coordinates
+    }
 }
 
 struct Budget(usize);
@@ -161,10 +168,15 @@ impl AffineRank {
     fn from_coordinates(coordinates: AffineCoordinates) -> Result<Self, &'static str> {
         let mut size = 1u64;
         for _ in &coordinates.basis {
-            size = size.checked_mul(u64::from(coordinates.prime))
+            size = size
+                .checked_mul(u64::from(coordinates.prime))
                 .ok_or("BITMAP_AFFINE_DOMAIN_OVERFLOW")?;
         }
-        Ok(Self { coordinates, size, layout: None })
+        Ok(Self {
+            coordinates,
+            size,
+            layout: None,
+        })
     }
 }
 
@@ -552,7 +564,8 @@ impl AffineCoordinates {
     pub(crate) fn encode_digits(&self, state: &[i64]) -> Result<Vec<u32>, &'static str> {
         let x = self.physical_coordinates(state)?;
         let digits: Vec<_> = self
-            .pivot_columns.iter()
+            .pivot_columns
+            .iter()
             .map(|&pivot| (x[pivot] + self.prime - self.origin[pivot]) % self.prime)
             .collect();
         if self.ambient_digits(&digits)? != x {
@@ -563,25 +576,35 @@ impl AffineCoordinates {
 }
 
 impl AffineRank {
-    pub(crate) fn size(&self) -> u64 { self.size }
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
     fn ambient(&self, rank: u64) -> Result<Vec<u32>, &'static str> {
-        if rank >= self.size { return Err("BITMAP_AFFINE_RANK_RANGE"); }
+        if rank >= self.size {
+            return Err("BITMAP_AFFINE_RANK_RANGE");
+        }
         let mut remaining = rank;
-        let digits: Vec<_> = (0..self.basis.len()).map(|_| {
-            let digit = (remaining % u64::from(self.prime)) as u32;
-            remaining /= u64::from(self.prime);
-            digit
-        }).collect();
+        let digits: Vec<_> = (0..self.basis.len())
+            .map(|_| {
+                let digit = (remaining % u64::from(self.prime)) as u32;
+                remaining /= u64::from(self.prime);
+                digit
+            })
+            .collect();
         self.ambient_digits(&digits)
     }
     pub(crate) fn unrank(&self, rank: u64) -> Result<Vec<i64>, &'static str> {
-        if rank >= self.size { return Err("BITMAP_AFFINE_RANK_RANGE"); }
+        if rank >= self.size {
+            return Err("BITMAP_AFFINE_RANK_RANGE");
+        }
         let mut remaining = rank;
-        let digits: Vec<_> = (0..self.basis.len()).map(|_| {
-            let digit = (remaining % u64::from(self.prime)) as u32;
-            remaining /= u64::from(self.prime);
-            digit
-        }).collect();
+        let digits: Vec<_> = (0..self.basis.len())
+            .map(|_| {
+                let digit = (remaining % u64::from(self.prime)) as u32;
+                remaining /= u64::from(self.prime);
+                digit
+            })
+            .collect();
         self.decode_digits(&digits)
     }
     pub(crate) fn rank(&self, state: &[i64]) -> Result<u64, &'static str> {
@@ -628,7 +651,10 @@ impl AffineRank {
         }
         Some(program)
     }
-    pub(crate) fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
+}
+
+impl AffineCoordinates {
+    fn source_device_layout(&self, layout: Option<&layout::Layout>) -> (Vec<i64>, Vec<u32>, u32) {
         let (kind, k, symbols) = match &self.physical {
             Physical::Canonical => (0, 0, vec![0]),
             Physical::Structural(model) => (3, model.physical_width() as u32, vec![0]),
@@ -646,7 +672,7 @@ impl AffineRank {
         metadata.extend(&self.origin);
         metadata.extend(self.pivot_columns.iter().map(|&v| v as u32));
         metadata.extend(self.basis.iter().flatten());
-        if let Some(layout) = &self.layout {
+        if let Some(layout) = layout {
             metadata.extend(layout.transform.iter().flatten());
         }
         metadata[5] = metadata.len() as u32;
@@ -668,12 +694,18 @@ impl AffineRank {
         (
             symbols,
             metadata,
-            if self.layout.is_some() {
+            if layout.is_some() {
                 LAYOUT_DEVICE_CODEC
             } else {
                 DEVICE_CODEC
             },
         )
+    }
+}
+
+impl AffineRank {
+    pub(crate) fn device_layout(&self) -> (Vec<i64>, Vec<u32>, u32) {
+        self.coordinates.source_device_layout(self.layout.as_ref())
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
         let mut value = serde_json::json!({"prime":self.prime,"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"domain_kind":"invariant-affine-hull","full_reachable_orbit_certified":self.full_orbit()});
@@ -707,23 +739,32 @@ mod tests {
     fn coordinate_hull_survives_scalar_overflow_without_claiming_full_orbit() {
         let mut start = vec![0; 67];
         start[0] = 1;
-        let graph = make_graph(start, GraphAction::Permutation {
-            degree: 67,
-            generators: vec![(0..67).map(|i| (i + 1) % 67).collect()],
-        });
+        let graph = make_graph(
+            start,
+            GraphAction::Permutation {
+                degree: 67,
+                generators: vec![(0..67).map(|i| (i + 1) % 67).collect()],
+            },
+        );
         let coordinates = AffineCoordinates::compile(&graph, "permutation").unwrap();
         assert_eq!(coordinates.basis.len(), 66);
         assert!(!coordinates.full_orbit());
-        assert_eq!(AffineRank::compile(&graph, "permutation").err(),
-            Some("BITMAP_AFFINE_DOMAIN_OVERFLOW"));
+        assert_eq!(
+            AffineRank::compile(&graph, "permutation").err(),
+            Some("BITMAP_AFFINE_DOMAIN_OVERFLOW")
+        );
         let mut state = graph.start.clone();
         for _ in 0..67 {
             let digits = coordinates.encode_digits(&state).unwrap();
             assert_eq!(coordinates.decode_digits(&digits).unwrap(), state);
-            let next: Vec<_> = coordinates.move_linear[0].iter()
+            let next: Vec<_> = coordinates.move_linear[0]
+                .iter()
                 .zip(&coordinates.move_deltas[0])
-                .map(|(row, &bias)| row.iter().zip(&digits)
-                    .fold(bias, |sum, (&a, &b)| addmul(sum, a, b, coordinates.prime)))
+                .map(|(row, &bias)| {
+                    row.iter()
+                        .zip(&digits)
+                        .fold(bias, |sum, (&a, &b)| addmul(sum, a, b, coordinates.prime))
+                })
                 .collect();
             state = graph.successor(&state, 0).unwrap();
             assert_eq!(coordinates.decode_digits(&next).unwrap(), state);
