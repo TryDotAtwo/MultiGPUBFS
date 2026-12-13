@@ -825,6 +825,7 @@ class BfsSession:
             def record_execution(report):
                 from .execution_selection import DORMANT_MIXED_PULL_STATUS, confirms_execution
 
+                execution_selection["requested_result_contract"] = output_contract.value
                 if save_all_states:
                     if output_contract.pilot_refusal(capabilities) is None:
                         execution_selection["pilot_result_contract"] = output_contract.value

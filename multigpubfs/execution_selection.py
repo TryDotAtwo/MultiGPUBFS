@@ -23,6 +23,7 @@ from .memory_admission import (
     DENSE_COORDINATE_PULL_CONTROLS,
     coordinate_generation_program,
     affine_binary_pull_groups,
+    dense_archive_layout,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
@@ -1775,6 +1776,49 @@ def _dense_color_layout(report, domain, candidate):
     return {"shape": shape, "storage_bytes_by_rank": storage, "workspace_bytes_by_rank": workspace}
 
 
+def _dense_color_archive(report):
+    """Bind actual export scratch to the existing, fully committed archive locator.
+
+    Payload/hash verification remains with the ordinary archive writer/reader;
+    selection consumes that receipt without rereading every exported state.
+    """
+    from .traversal_receipt import _archive_prefix, _digest, _validate_rank_archive
+
+    archive = report.get("state_archive")
+    ranks = report.get("segment_memory_by_rank")
+    if not isinstance(archive, dict) or not isinstance(ranks, list) or not ranks:
+        return None
+    try:
+        locators = archive["ranks"]
+        width, world = archive["state_width"], report["world"]
+        if (type(world) is not int or len(ranks) != world or not isinstance(locators, list)
+                or len(locators) != world or archive.get("manifest") != "state-archive.json"
+                or not _digest(archive.get("manifest_sha256"))):
+            return None
+        expected = dense_archive_layout(width, [rank["bitmap_owner_rows"] for rank in ranks])
+        fields = dict(schema=1, world=world, graph_digest=report["graph_digest"], state_width=width,
+                      state_encoding="signed_int64_le_vectors", archive_status=report["status"],
+                      completed_through_depth=archive["completed_through_depth"])
+        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"))
+        if canonical({key: archive.get(key) for key in fields}) != canonical(fields):
+            return None
+        sizes = _archive_prefix(report, archive["completed_through_depth"])
+        if (archive.get("layer_sizes") != sizes or type(archive.get("rows")) is not int
+                or archive["rows"] != sum(sizes)):
+            return None
+        for owner, (rank, locator, layout) in enumerate(zip(ranks, locators, expected)):
+            _validate_rank_archive(locator)
+            if (canonical(rank.get("dense_archive")) != canonical(layout)
+                    or locator["rank"] != owner
+                    or canonical({key: locator.get(key) for key in fields}) != canonical(fields)):
+                return None
+        if sum(locator["rows"] for locator in locators) != archive["rows"]:
+            return None
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return None
+    return expected
+
+
 def _dense_mixed_tail_policy(ranks):
     policy = ranks[0].get("dense_mixed_tail_policy") if ranks else None
     if (not isinstance(policy, dict) or policy.get("exchange") not in ("local", "sparse_peers", "all_gather")
@@ -2438,6 +2482,7 @@ def confirms_execution(selection, report):
         selection.pop("production_dense_generation_parents", None)
         selection.pop("production_hash_generation_parents", None)
     pilot_contract = selection.get("pilot_result_contract")
+    requested_contract = selection.get("requested_result_contract", pilot_contract)
     if pilot_contract is not None:
         selection["archive_performance_status"] = "UNVERIFIED"
     # Exact reference layers still apply if a runtime detail prevents a
@@ -2572,6 +2617,11 @@ def confirms_execution(selection, report):
         selection["production_dense_color_confirmed"] = layout is not None and (
             expected_color_layout is None or layout == expected_color_layout
         )
+        if requested_contract == "STATE_ARCHIVE":
+            archived = _dense_color_archive(report)
+            selection["production_archive_prefix_confirmed"] = archived is not None
+            if archived is None:
+                return False
     mapped_index = selected in {"hash_index_mapped", "hash_index_hybrid"}
     mapped = None
     if mapped_index:
@@ -3046,6 +3096,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
+            if save_all_states and candidate in DENSE_COLOR_ARMS and _dense_color_archive(report) is None:
+                attempt["comparison_excluded"] = "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
+                continue
             if rotation_archive or archive_reductions and (candidate == base or candidate in archive_reductions):
                 archive = report.get("state_archive")
                 attempt["archive_pilot_output_verified"] = (

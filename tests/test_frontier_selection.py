@@ -692,6 +692,17 @@ def test_cyclic_phase_signed_periodic_product_retains_materialized_fallback(monk
                                                     bitmap_dense_local_ranked_colors_v1=True))
     assert any(arm.recipe.frontier_bits == 2 and arm.memory.workers.local_direct_rank == "1"
                for arm in local_colors.alternatives)
+    local_archive_features = dict(capabilities, bitmap_dense_ranked_colors_v1=True,
+                                 bitmap_dense_local_ranked_colors_v1=True,
+                                 bitmap_dense_local_direct_archive_v1=True,
+                                 bitmap_dense_ranked_colors_archive_v1=True)
+    local_archive = candidate(world=1, archive=True, features=local_archive_features)
+    assert any(arm.recipe.frontier_bits == 2 and arm.memory.workers.local_direct_rank == "1"
+               for arm in local_archive.alternatives)
+    old_local = candidate(world=1, archive=True, features=dict(local_archive_features,
+                                                            bitmap_dense_ranked_colors_archive_v1=False))
+    assert all(arm.recipe.frontier_bits == 3 and not arm.recipe.color_control
+               for arm in (old_local, *old_local.alternatives))
     for features, env in ((dict(capabilities, bitmap_dense_mixed_rank_v1=False), {}),
                           (capabilities, {"MGBFS_DENSE_PRODUCT_RANK": "0"})):
         materialized = candidate(features=features, env=env)
@@ -710,7 +721,8 @@ def test_cyclic_phase_signed_periodic_product_retains_materialized_fallback(monk
 
 def test_cyclic_phase_composes_generation_and_frontier_without_ambient_dense():
     from multigpubfs.memory_admission import (
-        BITMAP_CYCLIC_PHASE_ABI, DENSE_COLOR_ABI, DENSE_COLOR_CONTROLS, DENSE_COORDINATE_RECIPES,
+        BITMAP_CYCLIC_PHASE_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARCHIVE_ABI,
+        DENSE_COLOR_CONTROLS, DENSE_COORDINATE_RECIPES,
         DENSE_CYCLIC_PHASE_ARM, automatic_cyclic_phase,
     )
 
@@ -758,12 +770,20 @@ def test_cyclic_phase_composes_generation_and_frontier_without_ambient_dense():
     archived = catalog(archive=True, features=dict(features, bitmap_dense_product_archive_v1=True))
     assert color not in archived and control not in archived
     assert materialized in archived
+    archive_features = dict(features, bitmap_dense_product_archive_v1=True,
+                            **{DENSE_COLOR_ARCHIVE_ABI: True})
+    archived = catalog(archive=True, features=archive_features)
+    assert color in archived and control in archived and materialized in archived
+    assert archived[color].memory.workers.dense_color_bits == "2"
+    assert color not in catalog(archive=True, features=dict(archive_features,
+                                                          bitmap_dense_product_archive_v1=False))
 
 
-def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit():
+@pytest.mark.parametrize("archive", [False, True])
+def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit(archive):
     from multigpubfs.memory_admission import (
-        BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_ABI, DENSE_CYCLIC_PHASE_ARM,
-        automatic_cyclic_phase,
+        BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARCHIVE_ABI,
+        DENSE_CYCLIC_PHASE_ARM, automatic_cyclic_phase, dense_archive_layout,
     )
     from multigpubfs.permutation_coordinates import PermutationCoordinates
 
@@ -790,33 +810,36 @@ def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit():
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
         BITMAP_CYCLIC_PHASE_ABI, BITMAP_MIXED_WIDE_ABI, "segmented_packet_transport_v1",
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", DENSE_COLOR_ABI,
+        DENSE_COLOR_ARCHIVE_ABI, "bitmap_dense_product_archive_v1",
     ), True)
     owners = list(range(102))
     owners[0], owners[99] = owners[99], owners[0]
-    planes = [24 * ((192 + (owner < 99) + 63) // 64) for owner in owners]
+    export = ([item["scratch_bytes"] for item in dense_archive_layout(
+        graph.state_elements, [192 + (owner < 99) for owner in owners])] if archive else [0] * 102)
+    planes = [24 * ((192 + (owner < 99) + 63) // 64) + output for owner, output in zip(owners, export)]
 
     def catalog(budgets):
         diagnostics = {}
         phase = automatic_cyclic_phase(
             graph, "maxmemory", features, {}, {},
             lambda: [dict(free_bytes=size + 7, additional_reserve_bytes=7) for size in budgets],
-            compact_allowed=True, diagnostics=diagnostics,
+            compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
         )
         baseline = TraversalMemory("legacy", "atomic", "DEFAULT", {})
         excluded = dict(diagnostics.get("plans_excluded", {}))
         plans = compile_traversal_arms(
             graph, "maxmemory", baseline, lambda _: baseline, features, {}, balanced_key="current",
-            automatic=True, compact_allowed=True, save_all_states=False, world=102,
+            automatic=True, compact_allowed=True, save_all_states=archive, world=102,
             cyclic_phase_arm=phase, excluded=excluded,
         )
         return plans, diagnostics, excluded
 
     plans, diagnostics, _ = catalog(planes)
-    assert diagnostics["plane_bytes_by_rank"] == planes
-    assert planes[0] == 72 and planes[1] == 96
+    assert diagnostics["plane_bytes_by_rank"] == [size - output for size, output in zip(planes, export)]
+    assert planes[0] - export[0] == 72 and planes[1] - export[1] == 96
     assert plans[DENSE_CYCLIC_PHASE_ARM].recipe.logical_owners == tuple(owners)
     assert diagnostics["native_admission_required"] is True
-    tight = [72] * 102  # Three planes fail on 99 physical owners; colors + flat index need only 72 B.
+    tight = [72 + output for output in export]  # The output tile is charged on every physical owner.
     plans, diagnostics, excluded = catalog(tight)
     color = f"{DENSE_CYCLIC_PHASE_ARM}_colors"
     control = f"{color}_control"
@@ -825,6 +848,12 @@ def test_cyclic_phase_per_physical_owner_screen_keeps_two_bit_only_fit():
     assert excluded[control]["reason"] == "THREE_PLANE_STORAGE_EXCEEDS_RANK_VRAM"
     assert plans[color].recipe.frontier_bits == 2
     assert plans[color].memory.workers.direct_rank == "1"
+    if archive:
+        short = list(tight)
+        short[1] -= 1  # A 193-row owner needs all 72 storage/index bytes.
+        plans, _, excluded = catalog(short)
+        assert color not in plans
+        assert excluded[color]["status"] == "CAPACITY_SCREEN_REFUSED"
 
 def test_prime_phase_catalog_composes_reachable_coordinates_and_independent_generation(monkeypatch):
     from multigpubfs import memory_admission as policy
@@ -1377,7 +1406,7 @@ def test_multiset_owner_interval_prices_full_domain_and_uses_suffix_coordinate_o
 
 
 def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
-    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM
+    from multigpubfs.memory_admission import DENSE_COLOR_ABI, DENSE_COLOR_ARM, dense_archive_layout
 
     start = list(range(24))
     generators = []
@@ -1418,8 +1447,11 @@ def test_xor_span_admits_dense_when_ambient_planes_do_not_fit():
                            compact_allowed=True) == (None, None)
     assert automatic_dense(graph, capabilities, {}, {}, inventory, compact_allowed=True,
                            save_all_states=True) == (None, None)
+    archive_inventory = [dict(free_bytes=row["free_bytes"] + layout["scratch_bytes"])
+                         for row, layout in zip(inventory(), dense_archive_layout(graph.state_elements, [1024] * 2))]
     archived, archived_geometry = automatic_dense(
-        graph, dict(capabilities, bitmap_dense_product_archive_v1=True), {}, {}, inventory,
+        graph, dict(capabilities, bitmap_dense_product_archive_v1=True), {}, {},
+        lambda: archive_inventory,
         compact_allowed=True, save_all_states=True,
     )
     assert archived == candidate
@@ -1473,7 +1505,7 @@ def test_xor_constant_cycle_preserves_ranked_dense_and_old_wheel_control():
 def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain():
     from multigpubfs.memory_admission import (
         LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
-        LOCAL_XOR_PULL_ARM,
+        LOCAL_XOR_PULL_ARM, dense_archive_layout,
     )
 
     start = list(range(24))
@@ -1491,6 +1523,10 @@ def test_singleton_direct_rank_uses_native_local_geometry_and_compressed_domain(
 
     def compile_arms(free_bytes, env=None, *, features=capabilities, archive=False):
         env = {} if env is None else env
+        if archive:
+            # free_bytes names the graph-storage budget; export scratch is
+            # compulsory for either exact archived representation.
+            free_bytes += dense_archive_layout(graph.state_elements, [2048])[0]["scratch_bytes"]
         candidate, geometry = automatic_dense(
             graph, features, env, {}, lambda: [{"free_bytes": free_bytes}], save_all_states=archive,
         )
@@ -1528,7 +1564,7 @@ def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
     from multigpubfs.memory_admission import (
         BITMAP_XOR_I64_ABI, DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_CONTROL,
         DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI, LOCAL_DIRECT_RANK_ABI,
-        LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+        LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV, dense_archive_layout,
     )
 
     identity = list(range(24))
@@ -1549,6 +1585,8 @@ def test_signed_xor_rank_and_single_gpu_colors_use_independent_abis():
 
     def compile_arms(caps, budget, *, world=1, archive=False):
         launch = dict(compact_allowed=world > 1, save_all_states=archive)
+        if archive:
+            budget += dense_archive_layout(graph.state_elements, [(2048 + world - 1) // world])[0]["scratch_bytes"]
         candidate, geometry = automatic_dense(
             graph, caps, {}, {}, lambda: [{"free_bytes": budget}] * world, **launch,
         )
@@ -2552,6 +2590,15 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
             assert env == {**interval_env, DENSE_COLOR_BITS_ENV: bits,
                            "MGBFS_BITMAP_DENSE_PREFIX": "flat", "MGBFS_BITMAP_DENSE_ACTIVE_INDEX": "0"}
 
+        archive_variants = ranked_dense_arms(
+            graph, memory, geometry[0], dict(capabilities, bitmap_dense_ranked_colors_archive_v1=True,
+                                           bitmap_dense_product_archive_v1=True), {},
+            world=2, compact_allowed=True, save_all_states=True,
+        )
+        assert DENSE_INTERVAL_COLOR_ARM in archive_variants
+        assert DENSE_INTERVAL_COLOR_CONTROL not in archive_variants
+        assert DENSE_MIXED_INTERVAL_ARM not in archive_variants
+
         from multigpubfs import launch
 
         monkeypatch.delenv("WORLD_SIZE", raising=False)
@@ -2774,7 +2821,9 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
     assert len(parents) >= 32
     assert len(calls) == len(parents) * graph.generator_count <= 4096
 def test_wide_binary_matrix_dense_requires_its_live_abi():
-    from multigpubfs.memory_admission import BITMAP_BINARY_MATRIX_WIDE_ABI, LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense
+    from multigpubfs.memory_admission import (
+        BITMAP_BINARY_MATRIX_WIDE_ABI, LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense, dense_archive_layout,
+    )
     from multigpubfs.permutation_coordinates import XorOrbit, binary_matrix_rank_domain, binary_matrix_rank_moves
 
     width, anchor = 65, 32
@@ -2802,7 +2851,8 @@ def test_wide_binary_matrix_dense_requires_its_live_abi():
     ), True)
     for world in (1, 2):
         def candidate(features):
-            return automatic_dense(graph, features, {}, {}, lambda: [{"free_bytes": 24}] * world,
+            export = dense_archive_layout(width, [4 // world])[0]["scratch_bytes"]
+            return automatic_dense(graph, features, {}, {}, lambda: [{"free_bytes": 24 + export}] * world,
                                    compact_allowed=world > 1, save_all_states=True)
 
         assert candidate(caps) == (None, None)
@@ -2814,7 +2864,7 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
     from multigpubfs.memory_admission import (
         DENSE_COLOR_ABI, DENSE_COLOR_ARM, DENSE_COLOR_BITS_ENV, DENSE_COLOR_CONTROL, DENSE_GENERATION_ARM,
         DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_LOCAL_COLOR_ABI, LOCAL_DIRECT_ARCHIVE_ABI,
-        LOCAL_XOR_PULL_ARM, automatic_dense, ranked_dense_arms,
+        LOCAL_XOR_PULL_ARM, automatic_dense, dense_archive_layout, ranked_dense_arms,
     )
     from multigpubfs.permutation_coordinates import binary_matrix_rank_domain
 
@@ -2981,6 +3031,8 @@ def test_binary_matrix_dense_uses_the_affine_domain_in_both_launchers():
 
         def arms_at(budget, *, archive=False, capabilities=colors_caps):
             options = dict(compact_allowed=world > 1, save_all_states=archive)
+            if archive:
+                budget += dense_archive_layout(distributed.state_elements, [8192 // world])[0]["scratch_bytes"]
             candidate, geometry = automatic_dense(
                 distributed, capabilities, {}, {}, lambda: [{"free_bytes": budget}] * world,
                 diagnostics=diagnostics, **options,

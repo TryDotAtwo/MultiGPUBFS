@@ -3858,8 +3858,9 @@ def test_singleton_pull_needs_an_exercised_local_path_and_same_push_geometry(act
     assert mismatched["local_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
 
 
-def test_singleton_two_bit_receipt_confirms_storage_without_measured_speed():
-    from multigpubfs.memory_admission import DENSE_COLOR_ARM
+@pytest.mark.parametrize("archive", [False, True])
+def test_singleton_two_bit_receipt_confirms_storage_without_measured_speed(archive):
+    from multigpubfs.memory_admission import DENSE_COLOR_ARM, dense_archive_layout
 
     domain = 3 ** 12
     plan = {"selected": DENSE_COLOR_ARM, "status": "ADMISSION_ONLY_UNVERIFIED",
@@ -3875,10 +3876,29 @@ def test_singleton_two_bit_receipt_confirms_storage_without_measured_speed():
     }
     report = {"status": "INCOMPLETE", "reason": "TIME_LIMIT", "layer_sizes": [1, 2, 3],
               "world": 1, "segment_memory_by_rank": [rank]}
+    if archive:
+        plan["requested_result_contract"] = "STATE_ARCHIVE"
+        rank["dense_archive"] = dense_archive_layout(2, [domain])[0]
+        report["graph_digest"] = "a" * 64
+        identity = dict(schema=1, world=1, graph_digest=report["graph_digest"], state_width=2,
+                        state_encoding="signed_int64_le_vectors", archive_status="INCOMPLETE",
+                        completed_through_depth=2)
+        locator = dict(identity, rank=0, rows=6, path="rank-0/states-all/manifest.json",
+                       manifest="states-all/manifest.json", manifest_sha256="b" * 64,
+                       states=dict(file="states.bin", bytes=96, sha256="c" * 64),
+                       layers=dict(file="layers.jsonl", bytes=64, sha256="d" * 64))
+        report["state_archive"] = dict(identity, manifest="state-archive.json", manifest_sha256="e" * 64,
+                                       rows=6, layer_sizes=[1, 2, 3], ranks=[locator])
 
     assert not confirms_execution(plan, report)
     assert plan["production_dense_color_confirmed"] is True
     assert plan["speed_status"] == "UNVERIFIED"
+    if archive:
+        assert plan["production_archive_prefix_confirmed"] is True
+        allocation = rank.pop("dense_archive")
+        assert not confirms_execution(plan, report)
+        assert plan["production_archive_prefix_confirmed"] is False
+        rank["dense_archive"] = allocation
 
     rank["remote_payload_transfers"] = 1
     assert not confirms_execution(plan, report)

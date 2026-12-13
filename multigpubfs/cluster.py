@@ -1249,6 +1249,7 @@ class Cluster:
         if execution is not None:
             from .execution_selection import confirms_execution
 
+            execution["requested_result_contract"] = output_contract.value
             if save_all_states:
                 if pilot_refusal is None:
                     execution["pilot_result_contract"] = output_contract.value

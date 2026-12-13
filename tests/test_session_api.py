@@ -1955,7 +1955,7 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural", "binary", "grouped",
-                                             "sparse-prime"])
+                                             "sparse-prime", "colors-archive"])
 def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
@@ -1968,6 +1968,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     grouped = coordinate_kind == "grouped"
     binary = coordinate_kind in ("binary", "grouped")
     sparse = coordinate_kind == "sparse-prime"
+    colors_archive = coordinate_kind == "colors-archive"
     if structural:
         graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
                                             ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
@@ -2005,6 +2006,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     else:
         graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
                  GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
+        if colors_archive:
+            graph = GraphDefinition.permutation([[1, 2, 3, 0], [1, 2, 3, 0], [0, 1, 2, 3]], [3, -7, 11, 0])
     layers = graph.exact_layers(4096 if grouped else 27 if sparse else 9)
     if structural:
         codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
@@ -2048,9 +2051,14 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory_admission.DENSE_COLOR_ABI,
         *features_prime,
     ), True)
+    if colors_archive:
+        features.update(dict.fromkeys((memory_admission.DENSE_COLOR_ARCHIVE_ABI,
+                                       "bitmap_dense_product_archive_v1", "graph_save_all_states_v1",
+                                       "graph_profile_state_archive_v1"), True))
     selected = (f"{codec.candidate}_binary_pull_grouped" if grouped else
                 f"{codec.candidate}_binary" if binary else
-                f"{codec.candidate}_sparse" if sparse else f"{codec.candidate}_materialized")
+                f"{codec.candidate}_sparse" if sparse else
+                f"{codec.candidate}_colors" if colors_archive else f"{codec.candidate}_materialized")
     inventory = [dict(device=rank, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for rank in range(2)]
     executed = []
@@ -2071,43 +2079,75 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
         ranks = [dict(bitmap_domain=domain, bitmap_coordinate_codec=codec.receipt_codec,
                       bitmap_logical_owner=rank, bitmap_owner_rows=domain // 2 + (rank < domain % 2),
-                      bitmap_storage_bits_per_state=3,
-                      bitmap_storage_bytes=24 * ((domain // 2 + (rank < domain % 2) + 63) // 64))
+                      bitmap_storage_bits_per_state=2 if colors_archive else 3,
+                      bitmap_storage_bytes=(8 * ((domain // 2 + (rank < domain % 2) + 31) // 32)
+                                            if colors_archive else
+                                            24 * ((domain // 2 + (rank < domain % 2) + 63) // 64)))
                  for rank in range(2)]
         proof = requested_recipe.get("coordinate_certificate", certificate)
         if proof is not None:
             for rank in ranks:
                 rank[codec.certificate_field] = proof
-        if binary or sparse:
+        if binary or sparse or colors_archive:
             operator = memory_admission.AFFINE_SPARSE_GENERATION if sparse else memory_admission.AFFINE_BINARY_GENERATION
             for owner, rank in enumerate(ranks):
                 rank.update(exact_exchange=True, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                             bitmap_owner_page=0, product_route_generators=actual.generator_count,
-                            frontier_tile_index={"prefix_layout": "flat"},
+                            frontier_tile_index={"prefix_layout": "flat", "capacity_tiles": 0},
+                            frontier_workspace_bytes=16,
                             packet_transport=dict(
                                 protocol="nccl_compact_credit_v2", wire_record_bytes_per_row=4,
                                 wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
                                 destination_rank_logical_owner=owner, tx_exchange_slots=3, rx_exchange_slots=3,
                                 producer_slots=2, producer_rows=512, tx_pack_stream_separate=True,
                                 rx_unpack_stream_separate=True, adjacent_rank_action=False,
-                                product_rank_action=True, mixed_rank_action=sparse,
+                                product_rank_action=True, mixed_rank_action=sparse or colors_archive,
                                 rank_prefilter_policy="off", rank_prefilter_enabled=False))
-                rank[operator.receipt_field] = requested_recipe["generation_operator"]["certificate"]
+                if binary or sparse:
+                    rank[operator.receipt_field] = requested_recipe["generation_operator"]["certificate"]
                 if grouped:
                     rank.update(dense_pull_layers=2, dense_first_pull_depth=1, dense_pull_action="xor",
                                 dense_pull_exchange="all_gather", dense_pull_peer_planes_per_rank=1,
                                 dense_pull_exchange_workspace_bytes_per_rank=domain // 8,
                                 dense_xor_pull_grouping=list(requested_recipe["xor_pull_grouping"]),
                                 dense_xor_pull_grouped_active=True)
-        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
-                    graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
+        report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=list(map(len, layers)),
+                      graph_digest=actual.digest(), world=2, segment_memory_by_rank=ranks)
+        if colors_archive:
+            from hashlib import sha256
+            from types import SimpleNamespace
+            from multigpubfs.traversal_receipt import write_analytic_state_archive, write_state_archive
+
+            assert options["save_all_states"] is True
+            archive_layout = memory_admission.dense_archive_layout(
+                actual.state_elements, [rank["bitmap_owner_rows"] for rank in ranks])
+            locators = []
+            for owner, rank in enumerate(ranks):
+                rank["dense_archive"] = archive_layout[owner]
+                # Exercise the ordinary on-disk signed-state output contract.
+                # This fake launcher makes no claim about GPU ownership/timing.
+                part = [sorted(layer)[owner::2] for layer in layers]
+                directory = output / f"rank-{owner}"
+                directory.mkdir()
+                orbit = SimpleNamespace(iter_layer_states=lambda depth, part=part: iter(part[depth]))
+                locator, *_ = write_analytic_state_archive(
+                    directory, actual, orbit, list(map(len, part)), None, count_complete=True, sample_limit=32)
+                path = Path(locator["path"])
+                manifest = json.loads(path.read_text())
+                manifest.update(rank=owner, world=2)
+                raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                path.write_bytes(raw)
+                locators.append(dict(locator, **manifest, manifest_sha256=sha256(raw).hexdigest()))
+            write_state_archive(output, report, locators)
+        return report
 
     def choose(_graph, candidates, _preset, _end, _probe, **options):
         assert requests[-1].deadline == _end
         assert requests[-1].graph.digest() == _graph.digest()
         assert requests[-1].inventory == inventory
         assert requests[-1].world == 2 and requests[-1].same_host
-        assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
+        assert requests[-1].output is (memory_admission.TraversalOutput.STATE_ARCHIVE if colors_archive
+                                      else memory_admission.TraversalOutput.LAYER_COUNTS)
         recipes = options["dense_recipes"]
         expected_codecs = ((next(c for c in memory_admission.AFFINE_COORDINATES if c.worker_value == "matrix"), codec)
                            if layout or structural else
@@ -2118,7 +2158,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                     and (recipe.operator is None or features.get(recipe.operator.capability) is True)
                     and (grouped or recipe.expansion == "push")}
         assert set(recipes) == expected
-        assert recipes[selected]["generation"] == ("direct" if binary or sparse else "materialized")
+        assert recipes[selected]["generation"] == ("direct" if binary or sparse or colors_archive else "materialized")
         assert recipes[codec.candidate]["generation"] == "direct"
         if certificate is not None:
             assert recipes[selected]["coordinate_certificate"] == certificate
@@ -2160,10 +2200,10 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     with open_session(devices=(0, 1), output_root=tmp_path) as session:
-        result = session.bfs(graph)
+        result = session.bfs(graph, save_all_states=colors_archive)
     assert len(executed) == 1
     assert executed[0][codec.environment] == codec.worker_value
-    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary or sparse else "0")
+    assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary or sparse or colors_archive else "0")
     if binary:
         assert executed[0][memory_admission.DENSE_AFFINE_BINARY_ENV] == "1"
     if sparse:
@@ -2174,10 +2214,39 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     if layout:
         assert json.loads(executed[0][memory_admission.DENSE_AFFINE_LAYOUT_ENV])["owner_axes"] == [0]
     evidence = result.report["execution_selection"]
-    assert evidence["dense_plan_recipes"][selected]["generation"] == ("direct" if binary or sparse else "materialized")
+    assert evidence["dense_plan_recipes"][selected]["generation"] == (
+        "direct" if binary or sparse or colors_archive else "materialized")
     assert evidence["production_cyclic_phase_rank_confirmed"] is True
-    assert evidence.get("production_direct_rank_confirmed") is (True if binary or sparse else None)
+    assert evidence.get("production_direct_rank_confirmed") is (True if binary or sparse or colors_archive else None)
     assert evidence["speed_status"] == "UNVERIFIED"
+    if colors_archive:
+        from copy import deepcopy
+
+        assert executed[0][memory_admission.DENSE_COLOR_BITS_ENV] == "2"
+        assert evidence["requested_result_contract"] == "STATE_ARCHIVE"
+        assert evidence["production_dense_color_confirmed"] is True
+        assert evidence["production_archive_prefix_confirmed"] is True
+        assert graph.generator_count == 3
+        assert all(rank["product_route_generators"] == 3 for rank in result.report["segment_memory_by_rank"])
+        for depth, layer in enumerate(layers):
+            assert set(result.iter_states(depth)) == set(map(tuple, layer))
+        for fault in ("missing-allocation", "wrong-scratch", "wrong-width", "missing-archive", "short-archive"):
+            changed, selection = deepcopy(result.report), deepcopy(evidence)
+            # An archive request must be proved even when no timed archive pilot
+            # was available; it must never inherit a layer-count-only profile.
+            selection.pop("pilot_result_contract", None)
+            if fault == "missing-allocation":
+                changed["segment_memory_by_rank"][-1].pop("dense_archive")
+            elif fault == "wrong-scratch":
+                changed["segment_memory_by_rank"][-1]["dense_archive"]["scratch_bytes"] -= 1
+            elif fault == "wrong-width":
+                changed["segment_memory_by_rank"][-1]["dense_archive"]["state_elements"] += 1
+            elif fault == "missing-archive":
+                changed.pop("state_archive")
+            else:
+                changed["state_archive"]["layer_sizes"].pop()
+            assert not execution_selection.confirms_execution(selection, changed), fault
+            assert selection["production_archive_prefix_confirmed"] is False
     certificate = requested_recipe.get("coordinate_certificate", certificate)
     if certificate is not None:
         from copy import deepcopy
