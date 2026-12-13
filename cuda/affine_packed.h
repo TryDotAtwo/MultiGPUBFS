@@ -1,0 +1,203 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "generic_route.h"
+
+/* Version 1 is a byte-SoA exact key, not an integer rank. Digit i occupies
+ * [i*digit_bits,(i+1)*digit_bits), little endian. Padding is zero. For rank=0
+ * the sole key is one zero byte. Device arrays and this descriptor are immutable
+ * from validation through the last route/decode consumer. */
+enum {
+ MGBFS_AFFINE_PACKED_ABI_V1 = 1,
+ MGBFS_AFFINE_PACKED_READY_V1 = 0x41504631u,
+ MGBFS_AFFINE_PACKED_BAD_PROGRAM = 1u << 16,
+ MGBFS_AFFINE_PACKED_BAD_KEY = 1u << 17,
+ MGBFS_AFFINE_PACKED_NOT_READY = 1u << 18,
+ MGBFS_AFFINE_PACKED_BAD_OUTPUT = 1u << 19
+};
+
+typedef struct MgbfsAffinePackedProgramV1 {
+ uint32_t abi_version, struct_bytes, prime, rank;
+ uint32_t digit_bits, packed_bytes, generators, output_elements;
+ uint64_t transition_rows, transition_nnz, decode_nnz, decode_table_values;
+ /* rows = generators*rank; CSR offsets[rows+1], bias[rows]. Coefficients
+  * encode M-I, not M. Every source digit is read from the ORIGINAL parent. */
+ const uint64_t* transition_row_offsets;
+ const uint32_t* transition_columns;
+ const uint32_t* transition_coefficients;
+ const uint32_t* transition_bias;
+ /* Original output element e is its sparse affine form modulo prime,
+  * followed by an optional exact signed-i64 lookup. CSR has output_elements
+  * rows. Offsets/lengths have output_elements entries. UINT64_MAX offset
+  * with length=0 denotes the identity field-value output; otherwise the
+  * field value must be <length before tables[offset+value] is read. */
+ const uint64_t* decode_row_offsets;
+ const uint32_t* decode_columns;
+ const uint32_t* decode_coefficients;
+ const uint32_t* decode_bias;
+ const uint64_t* decode_table_offsets;
+ const uint32_t* decode_table_lengths;
+ const int64_t* decode_tables;
+} MgbfsAffinePackedProgramV1;
+
+typedef struct MgbfsAffinePackedRouteArgsV1 {
+ MgbfsAffinePackedProgramV1 program;
+ /* status[2] is written only by validate_v1: [error bits, ready cookie]. */
+ const uint32_t* program_status;
+ const uint8_t* parents;
+ /* parents starts at this tile's first physical row; parent_begin is only
+  * the logical origin-ID base, as in the ordinary Batch route. */
+ uint64_t parent_stride, parent_begin, seed;
+ uint32_t count, world, source, shards;
+ uint32_t queue_capacity, hash_bits, inline_payload, reserved;
+ const uint32_t* owner_to_rank;
+ const uint64_t* owner_cuts;
+ struct GenericRouteRecord* records;
+ uint8_t* payload;
+ uint32_t* counts;
+ uint32_t* error;
+} MgbfsAffinePackedRouteArgsV1;
+
+typedef struct MgbfsAffinePackedDecodeArgsV1 {
+ MgbfsAffinePackedProgramV1 program;
+ const uint32_t* program_status;
+ const uint8_t* input;
+ uint64_t input_stride, input_begin;
+ int64_t* output;
+ uint64_t output_stride;
+ uint32_t count, reserved;
+ uint32_t* error;
+} MgbfsAffinePackedDecodeArgsV1;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Capability names: segmented_affine_packed_v1 and
+ * segmented_affine_packed_output_v1. Both return exactly 1. */
+int mgbfs_segmented_affine_packed_abi_v1(void);
+int mgbfs_segmented_affine_packed_output_abi_v1(void);
+/* Validate the full immutable device program ONCE per job, asynchronously.
+ * This clears status[2], checks every CSR bound/coefficient/column/table range,
+ * then publishes READY only if status[0]==0. The host checks the same descriptor
+ * shape plus primality before enqueuing. Caller retains status/program arrays.
+ * Subsequent kernels wait by ordinary same-stream ordering or a CUDA event. */
+int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program,
+ uint32_t* status, void* stream);
+/* Same bounded scratch layout as mgbfs_segmented_batch_route_scratch_bytes.
+ * inline_payload=1 requires packed_bytes<=24 and consumes the record's origin
+ * fields. It is not a lineage/path format. inline_payload=0 preserves origins
+ * and requires a separate complete byte payload, including for small keys.
+ * All input keys are validated before producing any route output. Nonzero
+ * error invalidates the whole tile, as for the existing route. */
+int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream);
+/* Bounded original-i64 SoA extraction only. input points to packed_bytes planes
+ * of input_stride bytes; output has output_elements planes of output_stride
+ * i64 values. Output starts at row zero. Every input key is checked first.
+ * A nonzero error invalidates the output tile; no partial archive commit. */
+int mgbfs_segmented_affine_packed_decode_v1(MgbfsAffinePackedDecodeArgsV1 args,
+ uint32_t max_output_rows, void* stream);
+#ifdef __cplusplus
+}
+static_assert(sizeof(void*) == 8, "affine packed ABI requires 64-bit pointers");
+static_assert(sizeof(MgbfsAffinePackedProgramV1) == 152 && alignof(MgbfsAffinePackedProgramV1) == 8,
+ "affine packed program ABI v1");
+static_assert(sizeof(MgbfsAffinePackedRouteArgsV1) == 272 && alignof(MgbfsAffinePackedRouteArgsV1) == 8,
+ "affine packed route ABI v1");
+static_assert(sizeof(MgbfsAffinePackedDecodeArgsV1) == 216 && alignof(MgbfsAffinePackedDecodeArgsV1) == 8,
+ "affine packed decode ABI v1");
+static_assert(offsetof(MgbfsAffinePackedProgramV1, transition_row_offsets) == 64,
+ "affine packed program pointer offset");
+static_assert(offsetof(MgbfsAffinePackedRouteArgsV1, parents) == 160,
+ "affine packed route parent offset");
+static_assert(offsetof(MgbfsAffinePackedDecodeArgsV1, output) == 184,
+ "affine packed decode output offset");
+#endif
+
+#if defined(__CUDACC__)
+#define MGBFS_AFFINE_PACKED_HD __host__ __device__
+#else
+#define MGBFS_AFFINE_PACKED_HD
+#endif
+/* CPU-consumable exact primitives; no CUDA include, allocation or scalar rank. */
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_digit_bits(uint32_t prime) {
+ uint32_t bits=0, value=prime?prime-1:0;
+ while(value){++bits;value>>=1;}
+ return bits;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint64_t mgbfs_affine_packed_key_bytes(uint32_t rank,uint32_t bits) {
+ const uint64_t total=(uint64_t)rank*bits;
+ return total?(total+7)/8:1;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_read_digit(
+ const uint8_t* input,uint64_t stride,uint64_t row,uint32_t bits,uint32_t digit) {
+ const uint64_t first=(uint64_t)digit*bits;
+ const uint32_t shift=(uint32_t)(first&7u);
+ const uint32_t bytes=(shift+bits+7)/8;
+ uint64_t word=0;
+ for(uint32_t j=0;j<bytes;++j)word|=(uint64_t)input[((first>>3)+j)*stride+row]<<(8*j);
+ const uint64_t mask=bits==32?UINT64_C(0xffffffff):((UINT64_C(1)<<bits)-1);
+ return (uint32_t)((word>>shift)&mask);
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_add_product(
+ uint32_t accumulator,uint32_t coefficient,uint32_t value,uint32_t prime) {
+ const uint64_t term=((uint64_t)coefficient*value)%prime;
+ return (uint32_t)(((uint64_t)accumulator+term)%prime);
+}
+static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_key_is_canonical(
+ const uint8_t* input,uint64_t stride,uint64_t row,uint32_t prime,uint32_t rank,uint32_t bits,uint32_t bytes) {
+ if(!rank)return input[row]==0;
+ const uint64_t used=(uint64_t)rank*bits;
+ const uint32_t tail=(uint32_t)(used&7u);
+ if(tail && (input[((uint64_t)bytes-1)*stride+row]>>tail))return 0;
+ for(uint32_t digit=0;digit<rank;++digit)
+  if(mgbfs_affine_packed_read_digit(input,stride,row,bits,digit)>=prime)return 0;
+ return 1;
+}
+/* These exact operations are shared by the device producer/decoder and the
+ * independent host selectors. Sparse rows always read the unchanged parent;
+ * no in-place row update or integer addition modulo p^rank is permitted. */
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_transition_digit(
+ const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
+ uint64_t parent,uint32_t generator,uint32_t digit) {
+ const uint64_t row=(uint64_t)generator*program->rank+digit;
+ uint32_t value=mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,digit);
+ value=(uint32_t)(((uint64_t)value+program->transition_bias[row])%program->prime);
+ for(uint64_t j=program->transition_row_offsets[row];j<program->transition_row_offsets[row+1];++j)
+  value=mgbfs_affine_packed_add_product(value,program->transition_coefficients[j],
+   mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,program->transition_columns[j]),program->prime);
+ return value;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_transition_byte(
+ const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
+ uint64_t parent,uint32_t generator,uint32_t byte) {
+ if(!program->rank)return 0;
+ const uint64_t start=(uint64_t)byte*8;
+ const uint64_t first=start/program->digit_bits,last=(start+7)/program->digit_bits;
+ uint32_t out=0;
+ for(uint64_t digit=first;digit<=last && digit<program->rank;++digit){
+  const uint32_t value=mgbfs_affine_packed_transition_digit(program,input,stride,parent,generator,(uint32_t)digit);
+  const uint64_t bit=digit*program->digit_bits;
+  out|=bit<=start?value>>(uint32_t)(start-bit):value<<(uint32_t)(bit-start);
+ }
+ return (uint8_t)out;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_decode_field(
+ const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
+ uint64_t row,uint32_t element) {
+ uint32_t value=program->decode_bias[element];
+ for(uint64_t j=program->decode_row_offsets[element];j<program->decode_row_offsets[element+1];++j)
+  value=mgbfs_affine_packed_add_product(value,program->decode_coefficients[j],
+   mgbfs_affine_packed_read_digit(input,stride,row,program->digit_bits,program->decode_columns[j]),program->prime);
+ return value;
+}
+static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_decode_element(
+ const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
+ uint64_t row,uint32_t element,int64_t* output) {
+ const uint32_t value=mgbfs_affine_packed_decode_field(program,input,stride,row,element);
+ const uint64_t offset=program->decode_table_offsets[element];
+ if(offset==UINT64_MAX){*output=(int64_t)value;return 1;}
+ if(value>=program->decode_table_lengths[element])return 0;
+ *output=program->decode_tables[offset+value];return 1;
+}
+#undef MGBFS_AFFINE_PACKED_HD

@@ -1,0 +1,174 @@
+// Hosted CPU contract for the SAME exact math used by AffinePackedAction and
+// the bounded CUDA output decoder. No BFS, CUDA runtime or device is needed.
+#include "../affine_packed.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+static void check(bool value,const char* message){
+ if(!value){std::fprintf(stderr,"affine packed primitive failure: %s\n",message);std::exit(1);}
+}
+struct Program {
+ MgbfsAffinePackedProgramV1 p{};
+ std::vector<uint64_t> rows,decode_rows,table_offsets;
+ std::vector<uint32_t> columns,coefficients,bias,decode_columns,decode_coefficients,decode_bias,table_lengths;
+ std::vector<int64_t> tables;
+ Program(uint32_t prime,uint32_t rank,uint32_t generators,uint32_t output){
+  p.abi_version=1;p.struct_bytes=sizeof(p);p.prime=prime;p.rank=rank;
+  p.digit_bits=mgbfs_affine_packed_digit_bits(prime);
+  p.packed_bytes=uint32_t(mgbfs_affine_packed_key_bytes(rank,p.digit_bits));
+  p.generators=generators;p.output_elements=output;p.transition_rows=uint64_t(rank)*generators;
+  rows.push_back(0);decode_rows.push_back(0);
+ }
+ void transition(uint32_t constant,const std::vector<uint32_t>& delta){
+  check(delta.size()==p.rank,"transition width");bias.push_back(constant);
+  for(uint32_t c=0;c<p.rank;++c)if(delta[c]){columns.push_back(c);coefficients.push_back(delta[c]);}
+  rows.push_back(columns.size());
+ }
+ void output(uint32_t constant,const std::vector<uint32_t>& form,const std::vector<int64_t>& table={}){
+  check(form.size()==p.rank,"output width");decode_bias.push_back(constant);
+  for(uint32_t c=0;c<p.rank;++c)if(form[c]){decode_columns.push_back(c);decode_coefficients.push_back(form[c]);}
+  decode_rows.push_back(decode_columns.size());
+  table_offsets.push_back(table.empty()?UINT64_MAX:tables.size());
+  table_lengths.push_back(uint32_t(table.size()));tables.insert(tables.end(),table.begin(),table.end());
+ }
+ MgbfsAffinePackedProgramV1 view(){
+  check(rows.size()==p.transition_rows+1&&bias.size()==p.transition_rows,"program transition extent");
+  check(decode_rows.size()==uint64_t(p.output_elements)+1,"program decode extent");
+  p.transition_nnz=columns.size();p.decode_nnz=decode_columns.size();p.decode_table_values=tables.size();
+  p.transition_row_offsets=rows.data();p.transition_columns=columns.data();p.transition_coefficients=coefficients.data();p.transition_bias=bias.data();
+  p.decode_row_offsets=decode_rows.data();p.decode_columns=decode_columns.data();p.decode_coefficients=decode_coefficients.data();p.decode_bias=decode_bias.data();
+  p.decode_table_offsets=table_offsets.data();p.decode_table_lengths=table_lengths.data();p.decode_tables=tables.data();return p;
+ }
+};
+// Independent bit-by-bit packing, intentionally different from byte extraction.
+static std::vector<uint8_t> pack(const MgbfsAffinePackedProgramV1& p,const std::vector<uint32_t>& z){
+ check(z.size()==p.rank,"coordinate width");std::vector<uint8_t> bytes(p.packed_bytes,0);
+ for(uint32_t d=0;d<p.rank;++d){check(z[d]<p.prime,"fixture field value");
+  for(uint32_t b=0;b<p.digit_bits;++b)if((z[d]>>b)&1u){const uint64_t at=uint64_t(d)*p.digit_bits+b;bytes[at/8]|=uint8_t(1u<<(at%8));}}
+ return bytes;
+}
+static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::vector<uint8_t>& input,uint32_t g){
+ // Nontrivial stride and row test the real resident byte-SoA addressing.
+ constexpr uint64_t stride=3,row=1;std::vector<uint8_t> soa(uint64_t(p.packed_bytes)*stride,0x93);
+ for(uint32_t b=0;b<p.packed_bytes;++b)soa[uint64_t(b)*stride+row]=input[b];
+ check(mgbfs_affine_packed_key_is_canonical(soa.data(),stride,row,p.prime,p.rank,p.digit_bits,p.packed_bytes),"source canonical");
+ std::vector<uint8_t> output(p.packed_bytes);
+ for(uint32_t b=0;b<p.packed_bytes;++b)output[b]=mgbfs_affine_packed_transition_byte(&p,soa.data(),stride,row,g,b);
+ check(mgbfs_affine_packed_key_is_canonical(output.data(),1,0,p.prime,p.rank,p.digit_bits,p.packed_bytes),"destination canonical");
+ return output;
+}
+static std::vector<int64_t> decode(const MgbfsAffinePackedProgramV1& p,const std::vector<uint8_t>& bytes){
+ std::vector<int64_t> output(p.output_elements);
+ for(uint32_t e=0;e<p.output_elements;++e)check(mgbfs_affine_packed_decode_element(&p,bytes.data(),1,0,e,&output[e]),"output lookup");
+ return output;
+}
+static void unitriangular(){
+ Program source(2,3,4,9);
+ // Coordinates are (X12,X23,X13). G12: (a+1,b,c+b), G23: (a,b+1,c).
+ // The third source label is identity and the fourth repeats G12.
+ for(uint32_t g=0;g<4;++g)for(uint32_t row=0;row<3;++row){
+  std::vector<uint32_t> delta(3,0);if((g==0||g==3)&&row==2)delta[1]=1;
+  source.transition(((g==0||g==3)&&row==0)||(g==1&&row==1),delta);
+ }
+ for(uint32_t e=0;e<9;++e){std::vector<uint32_t> form(3,0);
+  if(e==1){form[0]=1;}
+  if(e==5){form[1]=1;}
+  if(e==2){form[2]=1;}
+  source.output(e==0||e==4||e==8,form);
+ }
+ const auto p=source.view();
+ for(uint32_t bits=0;bits<8;++bits){const std::vector<uint32_t> z{bits&1u,(bits>>1)&1u,(bits>>2)&1u};
+  const std::vector<int64_t> original{1,int64_t(z[0]),int64_t(z[2]),0,1,int64_t(z[1]),0,0,1};
+  const auto bytes=pack(p,z);check(decode(p,bytes)==original,"UT source inverse");
+  for(uint32_t g=0;g<4;++g){std::vector<int64_t> matrix{1,0,0,0,1,0,0,0,1},expected(9,0);
+   if(g==0||g==3){matrix[1]=1;}
+   if(g==1){matrix[5]=1;}
+   // Independent original left GX, not an affine-coordinate reference.
+   for(uint32_t i=0;i<3;++i)for(uint32_t j=0;j<3;++j)for(uint32_t k=0;k<3;++k)
+    expected[i*3+j]^=matrix[i*3+k]&original[k*3+j];
+   check(decode(p,step(p,bytes,g))==expected,"UT original labeled GX");
+  }
+ }
+}
+static void wide_cycle(){
+ // Original 67-coordinate cycle from e0. The affine hull has 66 bits;
+ // coordinates are x[1..66], with x0=1+sum(z) mod2. No scalar u64 rank.
+ Program source(2,66,1,67);
+ for(uint32_t row=0;row<66;++row){std::vector<uint32_t> delta(66,0);
+  if(!row){std::fill(delta.begin(),delta.end(),1);delta[0]=0;}
+  else{delta[row]=1;delta[row-1]=1;}
+  source.transition(!row,delta);
+ }
+ for(uint32_t e=0;e<67;++e){std::vector<uint32_t> form(66,0);
+  if(!e){std::fill(form.begin(),form.end(),1);}else{form[e-1]=1;}
+  source.output(!e,form);
+ }
+ const auto p=source.view();check(p.packed_bytes==9,"wide byte key");
+ for(uint32_t position=0;position<67;++position){std::vector<uint32_t> z(66,0);if(position)z[position-1]=1;
+  std::vector<int64_t> original(67,0),expected(67,0);original[position]=1;expected[(position+1)%67]=1;
+  const auto bytes=pack(p,z);check(decode(p,bytes)==original,"wide original inverse");
+  check(decode(p,step(p,bytes,0))==expected,"wide original cyclic permutation");
+ }
+}
+static void dependent_phases(uint32_t prime){
+ // Three physical marker blocks; b=c. R advances all, S reflects blocks1/2.
+ // S fixes the seed but changes later states, so its label must remain.
+ Program source(prime,2,4,3*prime);
+ for(uint32_t g=0;g<4;++g)for(uint32_t row=0;row<2;++row){std::vector<uint32_t> delta(2,0);
+  if(g==1&&row==1){delta[1]=prime-2;}
+  source.transition(g==0||g==3,delta);}
+ for(uint32_t block=0;block<3;++block)for(uint32_t position=0;position<prime;++position){
+  std::vector<uint32_t> form(2,0);form[block?1:0]=1;std::vector<int64_t> table(prime,0);table[position]=1;source.output(0,form,table);}
+ const auto p=source.view();
+ for(uint32_t a=0;a<prime;++a)for(uint32_t b=0;b<prime;++b){const auto bytes=pack(p,{a,b});
+  std::vector<int64_t> original(3*prime,0);original[a]=1;original[prime+b]=1;original[2*prime+b]=1;
+  check(decode(p,bytes)==original,"phase marker inverse");
+  for(uint32_t g=0;g<4;++g){std::vector<int64_t> expected(3*prime,0);
+   for(uint32_t block=0;block<3;++block)for(uint32_t pos=0;pos<prime;++pos){
+    uint32_t to=pos;if(g==0||g==3)to=(pos+1)%prime;else if(g==1&&block)to=(prime-pos)%prime;
+    expected[block*prime+to]=original[block*prime+pos];}
+   check(decode(p,step(p,bytes,g))==expected,"original phase permutation labels");
+  }
+ }
+}
+static void odd_byte_crossing(){
+ constexpr uint32_t prime=5,rank=5;Program source(prime,rank,2,rank);
+ for(uint32_t g=0;g<2;++g)for(uint32_t row=0;row<rank;++row){std::vector<uint32_t> delta(rank,0);
+  if(!g){delta[(row+1)%rank]=(row+1)%prime;}
+  source.transition(!g?(row+2)%prime:0,delta);}
+ const std::vector<int64_t> alphabet{-19,0,7,23,INT64_MAX};
+ for(uint32_t row=0;row<rank;++row){std::vector<uint32_t> form(rank,0);form[row]=1;source.output(0,form,alphabet);}
+ const auto p=source.view();check(p.packed_bytes==2&&p.digit_bits==3,"odd crossing geometry");
+ for(uint32_t ordinal=0;ordinal<3125;++ordinal){uint32_t q=ordinal;std::vector<uint32_t> z(rank);
+  for(auto& d:z){d=q%prime;q/=prime;}const auto bytes=pack(p,z);
+  for(uint32_t g=0;g<2;++g){std::vector<uint32_t> expected=z;
+   if(!g)for(uint32_t row=0;row<rank;++row)expected[row]=(z[row]+(row+1)*z[(row+1)%rank]+(row+2)%prime)%prime;
+   check(step(p,bytes,g)==pack(p,expected),"odd original affine action");
+   std::vector<int64_t> physical;for(auto d:expected)physical.push_back(alphabet[d]);
+   check(decode(p,step(p,bytes,g))==physical,"odd signed alphabet inverse");
+  }
+ }
+ auto invalid=pack(p,{0,0,0,0,0});invalid.back()|=0x80;
+ check(!mgbfs_affine_packed_key_is_canonical(invalid.data(),1,0,prime,rank,p.digit_bits,p.packed_bytes),"padding rejected");
+ invalid.assign(p.packed_bytes,0);invalid[0]=7;
+ check(!mgbfs_affine_packed_key_is_canonical(invalid.data(),1,0,prime,rank,p.digit_bits,p.packed_bytes),"out of field digit rejected");
+ Program short_table(5,1,1,1);short_table.transition(0,{0});short_table.output(0,{1},{-5,8});
+ const auto limited=short_table.view();const auto absent=pack(limited,{2});int64_t output=0;
+ check(!mgbfs_affine_packed_decode_element(&limited,absent.data(),1,0,0,&output),"lookup domain rejected");
+}
+static void zero_and_wide_prime(){
+ Program source(2,0,2,1);source.output(0,{}, {-9223372036854775807LL});const auto p=source.view();
+ const auto key=pack(p,{});check(key.size()==1&&key[0]==0,"zero rank sole key");
+ for(uint32_t g=0;g<2;++g)check(step(p,key,g)==key,"zero rank original loops");
+ check(decode(p,key)[0]==-9223372036854775807LL,"zero rank constant inverse");
+ const uint8_t invalid=1;check(!mgbfs_affine_packed_key_is_canonical(&invalid,1,0,2,0,1,1),"zero rank invalid key");
+ constexpr uint32_t large=4294967291U;
+ check(mgbfs_affine_packed_add_product(large-1,large-1,large-1,large)==0,"u32 prime multiply plus add");
+ check(mgbfs_affine_packed_add_product(large-2,large-1,large-2,large)==0,"u32 prime product reduction");
+}
+int main(){
+ unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
+ std::puts("PASS affine packed shared transition/decode vs original matrix/permutation arithmetic");return 0;
+}

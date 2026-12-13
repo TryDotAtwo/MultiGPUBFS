@@ -76,6 +76,8 @@ jobs:
         run: g++ -std=c++17 -Itests/nccl_stubs tests/nccl_transport_failure.cpp -o /tmp/nccl-transport-failure && /tmp/nccl-transport-failure
       - name: Verify probe finalize-before-destroy lifetime
         run: g++ -std=c++17 tests/nccl_probe_teardown.cpp -o /tmp/nccl-probe-teardown && /tmp/nccl-probe-teardown
+      - name: Verify exact packed affine transition and output primitives without CUDA
+        run: g++ -std=c++17 -Wall -Wextra -Werror -Icuda cuda/tests/affine_packed_primitives.cpp -o /tmp/affine-packed-primitives && /tmp/affine-packed-primitives
 
       - name: Check native Rust formatting
         run: cargo +1.75.0 fmt -p mgbfs-core -p mgbfs-runtime -p mgbfs-cuda -p mgbfs-cli -- --check
