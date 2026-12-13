@@ -184,7 +184,9 @@ def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
         assert generic_session._active is None
 
 
-@pytest.mark.parametrize("mode", ["direct", "prime", "hash", "hash-refused"])
+@pytest.mark.parametrize("mode", [
+    "direct", "prime", "hash", "hash-refused", "hash-refused-no-cold", "hash-refused-short",
+])
 def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch, mode):
     import hashlib
     from types import SimpleNamespace
@@ -199,7 +201,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
 
     prime_span = mode == "prime"
     hashed = mode.startswith("hash")
-    refused = mode == "hash-refused"
+    refused = "refused" in mode
     selected = (HASH_DEDUP_ALTERNATE if refused else "balanced_default") if hashed else (
         DENSE_PRIME_PHASE_ARM if prime_span else LOCAL_DIRECT_RANK_ARM)
     certificate = dict(prime=3, rank=2, component_indices=[0, 1], pivot_columns=[0, 1],
@@ -337,10 +339,15 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
         return "native", {}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
-        "device": device, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30,
-        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
-    })
+    def inventory(_s, _n, _e, device):
+        # Native capacity admission needs live free_bytes, while comparable
+        # pilots additionally need cold physical-memory/reserve observations.
+        row = dict(device=device, free_bytes=8 << 30, additional_reserve_bytes=0)
+        if mode != "hash-refused-no-cold":
+            row.update(physical_free_bytes=8 << 30, cold_additional_reserve_bytes=0)
+        return row
+
+    monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(native_distribution, "native_runtime", runtime)
     monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: {})
     monkeypatch.setattr(launch, "native_runtime", runtime)
@@ -355,7 +362,8 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     port = _port()
     placement = Placement(0, 3, 1, "127.0.0.1", port, port + 1, port + 2, "singleton-direct-rank")
     with _cluster_scope(placement, 5) as cluster, open_session(gpus=1) as session:
-        report = cluster.traverse(session, graph, tmp_path / "bfs", "balanced", None)
+        report = cluster.traverse(session, graph, tmp_path / "bfs", "balanced",
+                                  5 if mode == "hash-refused-short" else None)
 
     if hashed:
         assert not direct_queries and requests[-1].world == 1
@@ -702,7 +710,7 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         follower.join(5)
 
 
-@pytest.mark.parametrize("live_accepts", [True, False, "repartition"])
+@pytest.mark.parametrize("live_accepts", [True, False, "repartition", "capacity"])
 def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
     from dataclasses import replace
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
@@ -711,20 +719,25 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     coordinator = current_thread()
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
     repartition = live_accepts == "repartition"
+    hash_replay = live_accepts in ("repartition", "capacity")
     baseline = memory_admission.TraversalMemory("segmented24", "warp", "DEFAULT_HASH", {})
     variants = {f"geometry_{shards}": (shards, batch)
                 for shards, batch in [(2, 1024), (4, 512), (8, 256), (16, 128)]}
     winner = "geometry_16"
     rank_plan = dict(shards=16, batch=128, world=2, queue_capacity=1024, capacity=4096, state_bytes=16)
-    if repartition:
+    if hash_replay:
         rank_plan['history_algorithm'] = 'HASH'
     admitted_plan = {"plan": rank_plan, "rank_plans": [rank_plan] * 2,
                      "owner_cuts": [0, 1 << 31, 1 << 32], "segment_rows": 4096}
     geometry = dict(shards=16, batch=128, admission=batch_profile_geometry(admitted_plan), segment_rows=4096)
     live_plan = admitted_plan
-    if repartition:
+    if hash_replay:
         geometry['live_hash_owner_map'] = True
+    if repartition:
         live_plan = dict(admitted_plan, owner_cuts=[0, 2147685838, 1 << 32])
+    elif live_accepts == "capacity":
+        live_rank = dict(rank_plan, capacity=8192)
+        live_plan = dict(admitted_plan, plan=live_rank, rank_plans=[live_rank] * 2)
     original_readmit = distributed_launch.readmit_external_execution
     physical_free = 9 << 30
     observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
@@ -755,23 +768,26 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         observed["pilot"].append((cluster.placement.rank, deadline))
         evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
                     "selected_rank_geometry": [rank_plan] * 2, "matched_layer_sizes": [1, 2, 3]}
-        if repartition:
+        if hash_replay:
             evidence['selected_admitted_hash_owner_cuts'] = admitted_plan['owner_cuts']
             evidence['public_balanced_slowdown_status'] = 'MEASURED'
+            evidence['selected_rank_geometry'] = [{key: row[key] for key in (
+                'world', 'shards', 'batch', 'queue_capacity', 'capacity', 'state_bytes',
+            )} for row in admitted_plan['rank_plans']]
         return {"selected": winner, "geometry": geometry, "evidence": evidence}
 
     def readmit(_graph, _native, env, inventory, cluster, requested_geometry):
         assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         assert requested_geometry == geometry
         observed["live"].append([row["physical_free_bytes"] for row in inventory])
-        if repartition:
+        if hash_replay:
             return original_readmit(_graph, _native, env, inventory, cluster, requested_geometry)
         return admitted_plan if live_accepts else None
 
     def run_graph(_graph, output, *, device, _native_env, **options):
         if output is None:
             env = _native_env.copy()
-            if repartition:
+            if hash_replay:
                 env['MGBFS_SEGMENT_STRATEGY'] = options['segment_strategy']
             if options.get("owner_lanes") is not None:
                 env["MGBFS_SEGMENT_OWNER_LANES"] = str(options["owner_lanes"])
@@ -779,13 +795,13 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         observed["production"][device] = tuple(options.get(name) for name in (
             "shards", "_batch", "owner_lanes", "_external_admission", "autotune", "segment_rows",
         ))
-        if repartition:
+        if hash_replay:
             assert options['segment_strategy'] == 'warp'
         return {"status": "COMPLETE", "layer_sizes": [1, 2, 3],
-                "rank_plans": [rank_plan] * 2 if options.get("_external_admission") else None,
+                "rank_plans": live_plan['rank_plans'] if options.get("_external_admission") else None,
                 **({'owner_cuts': live_plan['owner_cuts'], 'segment_memory_by_rank': [
                     {'admitted_owner_cuts': live_plan['owner_cuts']}] * 2,
-                    'backend': 'EXPERIMENTAL_SEGMENTED24', 'world': 2} if repartition else {})}
+                    'backend': 'EXPERIMENTAL_SEGMENTED24', 'world': 2} if hash_replay else {})}
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
@@ -798,7 +814,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(distributed_launch, "readmit_external_execution", readmit)
-    if repartition:
+    if hash_replay:
         monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *_args: live_plan)
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: baseline)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
@@ -821,17 +837,33 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
         assert dict(observed["pilot"])[0] == observed["derive"][0]
         assert len(observed["live"]) == 1
-        if repartition:
+        if hash_replay:
             binding = {'plan': live_plan, 'artifacts': {'native': 'bin', 'cuda': 'lib'}}
             evidence = report['execution_selection']
             assert evidence['selected'] == winner and evidence['launch_segment_strategy'] == 'warp'
-            assert evidence['live_admission']['status'] == 'REPARTITIONED_UNPINNED_HASH'
+            assert evidence['live_admission']['status'] == 'HASH_RECIPE_READMITTED'
+            assert evidence['live_admission']['comparison_scope'] == 'ORIGINAL_PILOT_ONLY'
+            assert evidence['live_admission']['geometry_changed'] is True
+            assert evidence['live_admission']['pilot_owner_cuts'] == admitted_plan['owner_cuts']
+            assert evidence['live_admission']['pilot_rank_geometry'][0]['capacity'] == 4096
             assert evidence['speed_status'] == evidence['public_balanced_slowdown_status'] == 'UNVERIFIED'
-            assert evidence['production_hash_owner_cuts_confirmed'] is False
-            assert evidence['production_performance_status'] == 'UNVERIFIED_OWNER_CUTS'
-            assert evidence['production_prefix_confirmed'] is False
-            assert 'production_cache_owner_pin_status' not in evidence and not peers[0]._execution_profiles
+            assert evidence['production_hash_recipe_confirmed'] is True
+            assert evidence['production_hash_owner_cuts_confirmed'] is True
+            assert evidence['production_performance_status'] == (
+                'UNVERIFIED_OWNER_CUTS' if repartition else 'UNVERIFIED_AUTO_CAPACITY')
+            assert evidence['production_prefix_confirmed'] is True
+            assert evidence['production_geometry_confirmed'] is True
+            assert 'production_cache_owner_pin_status' not in evidence and peers[0]._execution_profiles
             assert observed['production'] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
+
+            physical_free = 6 << 30
+            repeated = peers[0].traverse(session, graph, tmp_path / "repeated", "balanced", None)
+            replay = repeated['execution_selection']
+            assert replay['reused'] is True and replay['production_hash_recipe_confirmed'] is True
+            assert replay['production_prefix_confirmed'] is True and replay['production_geometry_confirmed'] is True
+            assert replay['live_admission']['pilot_owner_cuts'] == admitted_plan['owner_cuts']
+            assert replay['speed_status'] == 'UNVERIFIED' and len(observed['pilot']) == 2
+            assert observed['live'] == [[9 << 30] * 2, [6 << 30] * 2]
         elif live_accepts:
             binding = {"plan": admitted_plan, "artifacts": {"native": "bin", "cuda": "lib"}}
             assert report["execution_selection"]["selected"] == winner

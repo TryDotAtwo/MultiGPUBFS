@@ -516,6 +516,114 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     assert selection["speed_status"] == "UNVERIFIED"
 
 
+def test_hash_alternate_cache_replays_live_capacity_but_refuses_queue_change(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from subprocess import CompletedProcess
+
+    from multigpubfs import _topspin, distributed_launch, execution_selection, gpu_memory, profile_selection
+    from multigpubfs.memory_admission import TraversalMemory
+
+    modulus = 1 << 13
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1])
+    sizes = [1, *(1 << index for index in range(13))]
+    memory = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
+    features = {"segmented_strategies_v1": {"batch": True, "warp": True},
+                "segmented_warp_hash_safe_v1": True, "segmented_hash_series_v1": True}
+    inventory = [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30,
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for device in range(2)]
+    pilots, launches, readmissions = [], [], []
+
+    def native_plan():
+        # A resident communicator changes auto headroom and the resulting
+        # legacy capacity/cuts, without changing the Warp recipe or queues.
+        phase = min(len(launches), 3)
+        ranks = [dict(world=2, shards=1, batch=128, queue_capacity=8192 if phase == 3 else 4096,
+                      capacity=(1 << 20) - phase * 101 - rank, state_bytes=8, elements=2,
+                      history_algorithm="HASH", table_layout="SHARD_HASH_REGIONS_SHARED_OVERFLOW")
+                 for rank in range(2)]
+        return dict(plan=ranks[0], rank_plans=ranks, owner_cuts=[0, (1 << 31) + phase * 17, 1 << 32],
+                    devices=[0, 1], world=2)
+
+    def native_query(command, **_options):
+        assert command[1] == "graph-plan" and command[4:] == ["1", "auto", "128"]
+        plan = native_plan()
+        readmissions.append(plan)
+        return CompletedProcess(command, 0, json.dumps(plan), "")
+
+    def admit(_graph, _native, prepare, _inventory, _deadline):
+        assert prepare["hash_dedup_alternate"]()["MGBFS_SEGMENT_STRATEGY"] == "warp"
+        return dict.fromkeys(prepare, True), {}
+
+    def choose(_graph, candidates, *_args, **_options):
+        assert "hash_dedup_alternate" in candidates
+        pilots.append(tuple(candidates))
+        ranks = native_plan()["rank_plans"]
+        geometry = [{field: row[field] for field in
+                     ("world", "shards", "batch", "queue_capacity", "capacity", "state_bytes")} for row in ranks]
+        return "hash_dedup_alternate", dict(selected="hash_dedup_alternate", status="MEASURED",
+            scope="FULL_BFS", matched_layer_sizes=sizes, selected_rank_geometry=geometry,
+            selected_admitted_batches=[128, 128], attempts=[])
+
+    def run_graph(actual, output, *, _native_env, **options):
+        if options.get("_prepare_execution_env"):
+            return dict(_native_env, MGBFS_SEGMENT_STRATEGY=options["segment_strategy"])
+        assert options["segment_strategy"] == "warp" and options["shards"] == 1 and options["_batch"] == 128
+        assert not options["autotune"]
+        plan = native_plan()
+        launches.append(plan)
+        for row in inventory:
+            row["free_bytes"] -= 32 << 20
+            row["physical_free_bytes"] -= 32 << 20
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": [[modulus // 2, 1]]}))
+        return dict(plan, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                    bfs_seconds=0.1, graph_digest=actual.digest(), backend="EXPERIMENTAL_SEGMENTED24",
+                    segment_memory_by_rank=[dict(segment_strategy="warp", resident_codec="unpacked-soa",
+                                                 admitted_batch=128) for _ in range(2)])
+
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_a: inventory)
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, features))
+    monkeypatch.setattr("multigpubfs.memory_admission.automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_a: None)
+    monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_a: {})
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    monkeypatch.setattr(distributed_launch, "execution_geometry_arms", lambda *_a, **_k: {})
+    monkeypatch.setattr(distributed_launch, "native_query", native_query)
+    monkeypatch.setattr(execution_selection, "choose_execution", choose)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_a: nullcontext({}))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_a: None)
+
+    with open_session(devices=(0, 1), output_root=tmp_path, tune="auto") as session:
+        first = session.bfs(graph)
+        second = session.bfs(graph)
+        third = session.bfs(graph)
+        fourth = session.bfs(graph)
+
+    assert len(pilots) == 2 and len(launches) == 4 and len(readmissions) == 3
+    original, replay, again, changed_queue = [result.report["execution_selection"]
+                                            for result in (first, second, third, fourth)]
+    assert original["cache_store"]["status"] == "STORED"
+    assert replay["reused"] is True and replay["production_hash_recipe_confirmed"] is True
+    assert replay["cache_decision"]["reason"] == "HASH_RECIPE_LIVE_GEOMETRY_READMITTED"
+    assert replay["live_admission"]["status"] == "HASH_RECIPE_READMITTED"
+    assert replay["live_admission"]["pilot_rank_geometry"] == original["selected_rank_geometry"]
+    assert replay["selected_rank_geometry"][0]["capacity"] == (1 << 20) - 101
+    assert replay["live_admission"]["pilot_owner_cuts"] == [0, 1 << 31, 1 << 32]
+    assert replay["live_admission"]["owner_cuts"] == [0, (1 << 31) + 17, 1 << 32]
+    assert replay["production_prefix_confirmed"] and replay["production_geometry_confirmed"]
+    assert replay["production_performance_status"] == "UNVERIFIED_OWNER_CUTS"
+    assert second.report["session_policy"]["capacity_slowdown_status"] == "UNVERIFIED"
+    assert second.report["session_policy"]["execution_comparison_scope"] == "ORIGINAL_PILOT_ONLY"
+    assert again["reused"] is True and again["production_hash_recipe_confirmed"] is True
+    assert again["live_admission"]["pilot_rank_geometry"] == original["selected_rank_geometry"]
+    assert again["live_admission"]["pilot_owner_cuts"] == [0, 1 << 31, 1 << 32]
+    assert not changed_queue.get("reused")
+    assert changed_queue["cache_decision"]["reason"] == "NATIVE_RECIPE_OR_GEOMETRY_CHANGED"
+    assert changed_queue["production_prefix_confirmed"] and changed_queue["production_geometry_confirmed"]
+
+
 @pytest.mark.parametrize("basis_times_out, archive_without_pilots, owner_cuts_drift", [
     (False, False, False), (True, False, False), (False, True, False), (False, False, True),
     (False, False, "cyclic-proof"),
