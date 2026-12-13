@@ -2328,16 +2328,21 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
             return {}
         memory, domain, direct, adjacent = product.memory, product.domain, "1", "0"
     options = memory.launch_options
-    # The flat CUDA prefix scans 512 ranks per tile and CUB accepts int items.
-    if (not world <= domain <= world * 512 * ((1 << 31) - 1)
+    if (domain < world
             or options.get("transport") != (None if local else "compact")
             or options.get("bitmap_owner_layout") not in (None, "cyclic")
             or options.get("bitmap_owner_page", 0) != 0
             or options.get("_owner_layout_plan") is not None):
         return {}
+    whole, extra = divmod(domain, world)
+    storage = _dense_color_storage_floor(
+        [whole + (owner < extra) for owner in range(world)], None, capabilities,
+    )
+    if storage is None:
+        return {}
     options = dict(options, shards=1, bitmap_owner_layout="cyclic")
     workers = replace(memory.workers, direct_rank=direct, adjacent_rank=adjacent, xor_pull="0",
-                      dense_prefix="flat", dense_active_index="0")
+                      dense_prefix=storage[2], dense_active_index="0")
     return {
         name: RankedDenseArm(replace(memory, launch_options=options, workers=replace(workers, dense_color_bits=bits)),
                              domain)
@@ -2346,17 +2351,24 @@ def _dense_color_arms(graph, materialized, domain, product, capabilities, env, w
 
 
 def _dense_color_storage_floor(owner_rows, budgets, capabilities, *, archive_bytes=None):
-    """Pin a supported prefix by the compulsory arena and index bytes per owner."""
+    """Pin a legal prefix and optional compulsory byte floor per physical owner.
+
+    Template construction has no live budgets yet. Colored flat kernels accept
+    at most INT_MAX tiles; their grouped ABI uses bounded u64 prefix segments
+    without the u32 active-tile index. Native admission still charges scratch
+    and all other peak allocations after this lower-bound screen.
+    """
     arena = [8 * max(1, (rows + 31) // 32) for rows in owner_rows]
     tiles = [(rows + 511) // 512 for rows in owner_rows]
     archive_bytes = [0] * len(owner_rows) if archive_bytes is None else archive_bytes
     flat = [size + 8 * (count + 1) + output for size, count, output in zip(arena, tiles, archive_bytes)]
-    if all(budget >= size for budget, size in zip(budgets, flat)):
+    if (all(count <= (1 << 31) - 1 for count in tiles)
+            and (budgets is None or all(budget >= size for budget, size in zip(budgets, flat)))):
         return arena, flat, "flat"
     if capabilities.get(DENSE_GROUPED_COLOR_ABI) is True:
         grouped = [size + dense_grouped_prefix_bytes(count) + output
                    for size, count, output in zip(arena, tiles, archive_bytes)]
-        if all(budget >= size for budget, size in zip(budgets, grouped)):
+        if budgets is None or all(budget >= size for budget, size in zip(budgets, grouped)):
             return arena, grouped, "grouped"
     return None
 
@@ -2445,17 +2457,20 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
         DENSE_MIXED_INTERVAL_CONTROL: RankedDenseArm(control, product.domain),
         DENSE_MIXED_INTERVAL_ARM: RankedDenseArm(interval, product.domain),
     }
-    if (_dense_color_archive_allowed(capabilities, world, save_all_states)
+    whole, extra = divmod(product.domain, world)
+    storage = _dense_color_storage_floor(
+        [whole + (owner < extra) for owner in range(world)], None, capabilities,
+    )
+    if (storage is not None and _dense_color_archive_allowed(capabilities, world, save_all_states)
             and capabilities.get(DENSE_COLOR_ABI) is True
-            and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is True
-            and product.domain <= world * 512 * ((1 << 31) - 1)):
-        # Use the same flat prefix on both arms. The colored kernel cannot
+            and capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is True):
+        # Use the same legal prefix on both arms. The colored kernel cannot
         # consume the active-tile index used by ordinary Dense.
-        flat = replace(interval.workers, dense_prefix="flat", dense_active_index="0")
+        colored = replace(interval.workers, dense_prefix=storage[2], dense_active_index="0")
         representations = ((DENSE_INTERVAL_COLOR_ARM, "2"),) if save_all_states else (
             (DENSE_INTERVAL_COLOR_CONTROL, "3"), (DENSE_INTERVAL_COLOR_ARM, "2"))
         for name, bits in representations:
-            arms[name] = RankedDenseArm(replace(interval, workers=replace(flat, dense_color_bits=bits)), product.domain)
+            arms[name] = RankedDenseArm(replace(interval, workers=replace(colored, dense_color_bits=bits)), product.domain)
     if not save_all_states and same_host and world == 2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_ABI) is True:
         overlap = capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI) is True
         delegated = replace(interval, workers=replace(
