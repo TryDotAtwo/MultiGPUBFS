@@ -14,6 +14,7 @@ from .host_memory import (
 )
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
+    PACKED_AFFINE_STRUCTURAL_ABI,
     PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PackedAffineHashRecipe,
 )
 
@@ -1289,7 +1290,8 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
         bridge = None
         if adapter == "matrix-structural":
             from .matrix_native_bridge import compile_matrix_structural_bridge
-            bridge = compile_matrix_structural_bridge(graph, capabilities, deadline=deadline)
+            bridge = compile_matrix_structural_bridge(
+                graph, capabilities, deadline=deadline, require_dense_domain=False)
             if bridge is not None:
                 if bridge.graph_digest != graph.digest():
                     raise ValueError("MATRIX_STRUCTURAL_GRAPH_BINDING")
@@ -1538,16 +1540,15 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-        if codec.worker_value != "matrix-structural":
-            status = {}
-            packed = automatic_packed_affine_hash(
-                graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
-                compact_allowed=compact_allowed, save_all_states=save_all_states,
-                diagnostics=status, deadline=deadline, semantic_cache=semantic_cache)
-            if diagnostics is not None:
-                diagnostics[f"hash_affine_packed_{codec.worker_value}"] = status
-            if packed is not None:
-                arms.append(packed)
+        status = {}
+        packed = automatic_packed_affine_hash(
+            graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
+            compact_allowed=compact_allowed, save_all_states=save_all_states,
+            diagnostics=status, deadline=deadline, semantic_cache=semantic_cache)
+        if diagnostics is not None:
+            diagnostics[f"hash_affine_packed_{codec.worker_value}"] = status
+        if packed is not None:
+            arms.append(packed)
     return tuple(arms)
 
 
@@ -1563,9 +1564,11 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
                                           PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK") == "1"):
         return reject("EXPLICIT_CONFIGURATION")
-    if graph.action["kind"] != ("matrix" if adapter == "matrix" else "permutation"):
+    if graph.action["kind"] != ("matrix" if adapter in ("matrix", "matrix-structural") else "permutation"):
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
+    if adapter == "matrix-structural":
+        needed.append(PACKED_AFFINE_STRUCTURAL_ABI)
     if save_all_states:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if not all(capabilities.get(feature) is True for feature in needed):
@@ -1575,10 +1578,10 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import certificate, canonical
     try:
-        coordinates, _ = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
+        coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
         if coordinates is None:
             return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
-        proof = certificate(graph, coordinates)
+        proof = certificate(graph, coordinates, bridge=bridge)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
@@ -2691,7 +2694,7 @@ class WorkerPlan:
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None
-    affine_packed: Literal["matrix", "cyclic", "permutation"] | None = None
+    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
     affine_packed_expected: str | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_grouped: Literal["0", "1"] | None = None

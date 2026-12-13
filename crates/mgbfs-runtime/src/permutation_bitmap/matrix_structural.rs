@@ -535,6 +535,9 @@ impl MatrixStructure {
     pub(super) fn physical_width(&self) -> usize {
         self.rows * self.columns
     }
+    pub(super) fn inverse_row(&self, row: usize) -> (&[(usize, u32)], u32) {
+        (&self.decode[row], self.physical_constant[row])
+    }
     fn prove(
         &self,
         generators: &[Matrix],

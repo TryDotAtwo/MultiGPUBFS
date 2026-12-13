@@ -6,10 +6,12 @@ import json
 
 PACKED_AFFINE_ABI = "segmented_affine_packed_v1"
 PACKED_AFFINE_OUTPUT_ABI = "segmented_affine_packed_output_v1"
+PACKED_AFFINE_STRUCTURAL_ABI = "segmented_affine_packed_structural_v1"
 PACKED_AFFINE_ARCHIVE_ABI = "segmented_affine_packed_archive_v1"
 PACKED_AFFINE_ENV = "MGBFS_SEGMENT_AFFINE_PACKED"
 PACKED_AFFINE_EXPECTED_ENV = "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED"
-PACKED_AFFINE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in ("matrix", "cyclic", "permutation"))
+PACKED_AFFINE_ADAPTERS = ("matrix", "cyclic", "permutation", "matrix-structural")
+PACKED_AFFINE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
 
 
 def canonical(value):
@@ -21,7 +23,7 @@ def program_digest(value):
     return sha256(canonical({key: item for key, item in value.items() if key != "program_digest"}).encode()).hexdigest()
 
 
-def certificate(graph, coordinates):
+def certificate(graph, coordinates, *, bridge=None):
     """The native no-layout physical metadata from one already proved closure."""
     prime, width, digits = coordinates.prime, len(coordinates.origin), len(coordinates.basis)
     adapter = coordinates.adapter_kind
@@ -34,13 +36,20 @@ def certificate(graph, coordinates):
         kind, count, symbols = 2, graph.state_elements, list(graph.start)
         if len(coordinates.physical_components) != width:
             raise ValueError("AFFINE_PACKED_CYCLIC_INVERSE_MISSING")
+    elif adapter == "matrix-structural":
+        if (bridge is None or bridge.coordinates is not coordinates or bridge.graph_digest != graph.digest()):
+            raise ValueError("AFFINE_PACKED_STRUCTURAL_INVERSE_MISSING")
+        kind, count, symbols = 3, graph.state_elements, [0]
     else:
-        raise ValueError("AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE")
+        raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
     metadata = [prime, width, digits, kind, count, 0]
     metadata.extend(coordinates.origin)
     metadata.extend(coordinates.pivot_columns)
     metadata.extend(value for row in coordinates.basis for value in row)
     metadata[5] = len(metadata)
+    if kind == 3:
+        # This is the existing certified E,D,h inverse, not a second model.
+        metadata = list(bridge.device_metadata)
     if kind == 2:
         base = len(metadata)
         metadata.extend([0] * (3 * width))
@@ -152,11 +161,13 @@ def request_digest(env, capabilities, *, archive=False, path=False):
         if PACKED_AFFINE_EXPECTED_ENV in env:
             raise ValueError("AFFINE_PACKED_EXPECTED_WITHOUT_ADAPTER")
         return None
-    if adapter not in ("matrix", "cyclic", "permutation"):
+    if adapter not in PACKED_AFFINE_ADAPTERS:
         raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
     if path:
         raise ValueError("AFFINE_PACKED_PATH_UNAVAILABLE")
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
+    if adapter == "matrix-structural":
+        needed.append(PACKED_AFFINE_STRUCTURAL_ABI)
     if archive:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if not all(capabilities.get(feature) is True for feature in needed):

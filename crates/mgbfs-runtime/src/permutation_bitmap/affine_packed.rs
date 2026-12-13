@@ -1,5 +1,5 @@
 //! Exact byte coordinates for segmented hash. No scalar hull rank is required.
-use super::{layout, AffineCoordinates, Physical, MAX_PROGRAM};
+use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM, MAX_WORK};
 use mgbfs_core::graph_definition::GraphDefinitionV2;
 
 pub(crate) const MAX_KEY_BYTES: usize = 24;
@@ -29,7 +29,12 @@ impl PackedAffine {
         match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED") {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Ok(value) if value == "0" => Ok(None),
-            Ok(value) if matches!(value.as_str(), "matrix" | "cyclic" | "permutation") => {
+            Ok(value)
+                if matches!(
+                    value.as_str(),
+                    "matrix" | "cyclic" | "permutation" | "matrix-structural"
+                ) =>
+            {
                 Ok(Some(value))
             }
             _ => Err("AFFINE_PACKED_ADAPTER_INVALID"),
@@ -50,9 +55,6 @@ impl PackedAffine {
         Ok(Some(program))
     }
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
-        if adapter == "matrix-structural" {
-            return Err("AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE");
-        }
         let coordinates = AffineCoordinates::compile(graph, adapter)?;
         let r = coordinates.basis.len();
         let p = coordinates.prime;
@@ -105,8 +107,35 @@ impl PackedAffine {
         }
         // Each physical output is a certified affine form followed by an
         // optional exact signed-symbol table; constants use a one-entry table.
-        let mut physical = Vec::new();
+        let mut physical: Vec<(u32, Vec<u32>, Option<Vec<i64>>)> = Vec::new();
+        let mut output_work = 0usize;
         for position in 0..graph.start.len() {
+            if let Physical::Structural(model) = &out.coordinates.physical {
+                // Compose the already proved X=h+D*x with x=origin+B*z.
+                // The device sees one ordinary sparse affine output row.
+                let (row, constant) = model.inverse_row(position);
+                output_work = row
+                    .len()
+                    .checked_mul(r + 1)
+                    .and_then(|work| output_work.checked_add(work))
+                    .filter(|&work| work <= MAX_WORK)
+                    .ok_or("AFFINE_PACKED_OUTPUT_WORK_LIMIT")?;
+                let bias = row.iter().fold(constant, |sum, &(axis, value)| {
+                    addmul(sum, value, out.coordinates.origin[axis], p)
+                });
+                let coefficients = out
+                    .coordinates
+                    .basis
+                    .iter()
+                    .map(|vector| {
+                        row.iter().fold(0, |sum, &(axis, value)| {
+                            addmul(sum, value, vector[axis], p)
+                        })
+                    })
+                    .collect();
+                physical.push((bias, coefficients, None));
+                continue;
+            }
             let (axis, table) = match &out.coordinates.physical {
                 Physical::Canonical => (Some(position), None),
                 Physical::Alphabet(symbols) => (Some(position), Some(symbols.clone())),
@@ -129,20 +158,24 @@ impl PackedAffine {
                     }
                 }
                 Physical::Structural(_) => {
-                    return Err("AFFINE_PACKED_STRUCTURAL_OUTPUT_UNAVAILABLE")
+                    unreachable!("structural output was composed above")
                 }
             };
-            physical.push((axis, table));
+            let bias = axis.map_or(0, |i| out.coordinates.origin[i]);
+            let coefficients = out
+                .coordinates
+                .basis
+                .iter()
+                .map(|vector| axis.map_or(0, |i| vector[i]))
+                .collect();
+            physical.push((bias, coefficients, table));
         }
-        for (axis, table) in physical {
-            out.decode_bias
-                .push(axis.map_or(0, |i| out.coordinates.origin[i]));
-            if let Some(axis) = axis {
-                for (digit, vector) in out.coordinates.basis.iter().enumerate() {
-                    if vector[axis] != 0 {
-                        out.decode_columns.push(digit as u32);
-                        out.decode_coefficients.push(vector[axis]);
-                    }
+        for (bias, coefficients, table) in physical {
+            out.decode_bias.push(bias);
+            for (digit, coefficient) in coefficients.into_iter().enumerate() {
+                if coefficient != 0 {
+                    out.decode_columns.push(digit as u32);
+                    out.decode_coefficients.push(coefficient);
                 }
             }
             out.decode_offsets.push(out.decode_columns.len() as u64);
@@ -250,7 +283,7 @@ impl PackedAffine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mgbfs_core::graph_definition::GraphAction;
+    use mgbfs_core::graph_definition::{GraphAction, MatrixGeneratorV2};
     // Independent readers of the actual CSR device program. These assertions
     // catch a correct host codec lowered to incorrect generation/output arrays.
     fn program_step(codec: &PackedAffine, label: usize, key: &[u8]) -> Vec<u8> {
@@ -392,5 +425,70 @@ mod tests {
             codec.unpack(&[7, 0]).err(),
             Some("AFFINE_PACKED_KEY_CANONICAL")
         );
+    }
+
+    #[test]
+    fn packed_structural_inverse_composes_constants_and_dependent_columns() {
+        let row = vec![1, 2, 0, 1, 2, 1];
+        let graph = GraphDefinitionV2 {
+            schema: 2,
+            name: "packed-structural-inverse".into(),
+            start: row.iter().chain(&row).copied().collect(),
+            generator_names: vec!["shear".into(), "identity".into(), "duplicate".into()],
+            expected_max_unique_states: None,
+            action: GraphAction::Matrix {
+                rows: 2,
+                cols: 6,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 1, 0, 1],
+                        modulo: 3,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 0, 0, 1],
+                        modulo: 3,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 1, 0, 1],
+                        modulo: 3,
+                    },
+                ],
+            },
+        };
+        let codec = PackedAffine::compile(&graph, "matrix-structural").unwrap();
+        let control = PackedAffine::compile(&graph, "matrix").unwrap();
+        assert_eq!(
+            (codec.coordinates.origin.len(), control.coordinates.origin.len()),
+            (1, 12)
+        );
+        assert_eq!((codec.key_bytes, codec.output_elements), (1, 12));
+        assert_eq!(codec.receipt["source_metadata"][3], 3);
+        assert_eq!(
+            codec.receipt["original_generators"],
+            serde_json::json!(graph.generator_names)
+        );
+        assert_eq!(&codec.decode_bias[6..], &[1, 2, 0, 1, 2, 1]);
+        assert!(codec.table_lengths.iter().all(|&length| length == 0));
+        for value in 0..3 {
+            let key = codec.pack(&[value]).unwrap();
+            let source = program_decode(&codec, &key);
+            assert_eq!(source, codec.coordinates.decode_digits(&[value]).unwrap());
+            assert_eq!(&source[6..], row.as_slice());
+            let control_key = control
+                .pack(&control.coordinates.encode_digits(&source).unwrap())
+                .unwrap();
+            assert_eq!(program_decode(&control, &control_key), source);
+            for label in 0..3 {
+                let expected = graph.successor(&source, label).unwrap();
+                assert_eq!(
+                    program_decode(&codec, &program_step(&codec, label, &key)),
+                    expected
+                );
+                assert_eq!(
+                    program_decode(&control, &program_step(&control, label, &control_key)),
+                    expected
+                );
+            }
+        }
     }
 }

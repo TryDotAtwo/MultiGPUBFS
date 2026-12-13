@@ -113,15 +113,18 @@ class MatrixStructuralBridge:
 
 
 def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, check=None,
-                                     maximum_work=2_000_000):
+                                     maximum_work=2_000_000, require_dense_domain=True):
     """Compile a finite-prime matrix proposal matching native kind3 ordering.
 
-    Missing capability or unsupported original arithmetic returns None. Global
+    Missing capability or unsupported original arithmetic returns None. Dense
+    callers keep the scalar-domain guard; packed HASH reuses the same proof
+    without requiring a scalar rank or the old Dense output kernel. Global
     budget failure publishes no partial model. The fixed native probe uses its
     own RREF accounting; a later native-budget-dependent refusal/mismatch stays
     a refusal and must not consume compatibility evidence from another model.
     """
-    if capabilities.get(CAPABILITY) is not True:
+    if (capabilities.get(CAPABILITY) is not True and (require_dense_domain
+            or capabilities.get("segmented_affine_packed_structural_v1") is not True)):
         return None
     limits = {"maximum_work": maximum_work, "deadline": deadline, "check": check}
     coordinates = compile_structural_matrix_coordinates(graph, _native_probe=True, **limits)
@@ -138,8 +141,9 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
         canonical, canonical_exclusion = None, str(error)
     if canonical is None and canonical_exclusion is None:
         raise ValueError("MATRIX_STRUCTURAL_CANONICAL_ARITHMETIC_MISMATCH")
-    if ((canonical is not None and coordinates.domain != canonical.domain) or coordinates.rank_bits > 64
-            or coordinates.domain > (1 << 64) - 1 or len(coordinates.basis) > 63):
+    if ((canonical is not None and coordinates.domain != canonical.domain)
+            or require_dense_domain and (coordinates.rank_bits > 64
+                or coordinates.domain > (1 << 64) - 1 or len(coordinates.basis) > 63)):
         raise ValueError("MATRIX_STRUCTURAL_NATIVE_DOMAIN_LIMIT")
     budget = _Budget(maximum_work, deadline, check)
     model, p = coordinates.matrix_structure, coordinates.prime
@@ -207,7 +211,7 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
     # Both coordinate systems cover the identical physical invariant hull. The
     # explicit digit maps also specify the control relation without enumerating it.
     forward = backward = ()
-    if tuple(coordinates.decode(0)) != tuple(graph.start):
+    if coordinates.decode_digits((0,) * r) != tuple(graph.start):
         raise ValueError("MATRIX_STRUCTURAL_CONTROL_ORIGIN_PROOF")
     if canonical is not None:
         forward = _product(_product(canonical.P, reconstruction, p, budget), coordinates.B, p, budget)
@@ -215,7 +219,7 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
         if r and (_product(forward, backward, p, budget) != _identity(r)
                   or _product(backward, forward, p, budget) != _identity(r)):
             raise ValueError("MATRIX_STRUCTURAL_CONTROL_HULL_PROOF")
-        if canonical.decode(0) != tuple(graph.start):
+        if canonical.decode_digits((0,) * len(canonical.basis)) != tuple(graph.start):
             raise ValueError("MATRIX_STRUCTURAL_CONTROL_ORIGIN_PROOF")
         for old_map, old_delta, new_map, new_delta in zip(canonical.M, canonical.c, coordinates.M, coordinates.c):
             if (_product(old_map, forward, p, budget) != _product(forward, new_map, p, budget)
