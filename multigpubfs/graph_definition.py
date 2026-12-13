@@ -108,9 +108,16 @@ class GraphDefinition:
   for g in gs:
    if g['modulo'] and any(not 0<=x<g['modulo'] for x in self._data['start']):return False
   return True
- def xor_orbit(self):
-  """Compile exact reachable swap coordinates, when the action permits."""
-  return self._xor_orbit
+ def xor_orbit(self, *, check=None):
+  """Compile exact swap coordinates; cache only a completed analysis."""
+  if check is None:return self._xor_orbit
+  check()
+  if '_xor_orbit' not in self.__dict__:
+   from .permutation_coordinates import XorOrbit
+   orbit=XorOrbit.compile(self,check=check)
+   check()
+   self.__dict__['_xor_orbit']=orbit
+  return self.__dict__['_xor_orbit']
  @cached_property
  def _xor_orbit(self):
   from .permutation_coordinates import XorOrbit

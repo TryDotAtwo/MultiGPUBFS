@@ -268,17 +268,26 @@ def _cpu_prefix(graph, deadline):
     # graph is too large for the startup oracle to enumerate.
     if (graph.generator_count * width <= _CPU_EDGE_LIMIT
             and monotonic() < deadline):
-        plan = graph.xor_orbit()
-        if plan is not None and plan.has_analytic_distance:
-            return {"layer_sizes": list(plan.layer_sizes()), "checked_edges": 0,
-                    "stop": "EXHAUSTED", "method": "CERTIFIED_XOR_WEIGHT"}
-        if monotonic() < deadline and plan is None:
-            from .workload_geometry import transposition_geometry
+        from .process_control import ProfileBudgetExpired
 
-            geometry = transposition_geometry(graph, include_layers=True)
-            if geometry is not None and "layer_sizes" in geometry:
-                return {"layer_sizes": list(geometry["layer_sizes"]), "checked_edges": 0,
-                        "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
+        def check_analysis():
+            if monotonic() >= deadline:
+                raise ProfileBudgetExpired("EXECUTION_CPU_PREFIX_DEADLINE")
+
+        try:
+            plan = graph.xor_orbit(check=check_analysis)
+            if plan is not None and plan.has_analytic_distance:
+                return {"layer_sizes": list(plan.layer_sizes()), "checked_edges": 0,
+                        "stop": "EXHAUSTED", "method": "CERTIFIED_XOR_WEIGHT"}
+            if monotonic() < deadline and plan is None:
+                from .workload_geometry import transposition_geometry
+
+                geometry = transposition_geometry(graph, include_layers=True, check=check_analysis)
+                if geometry is not None and "layer_sizes" in geometry:
+                    return {"layer_sizes": list(geometry["layer_sizes"]), "checked_edges": 0,
+                            "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
+        except ProfileBudgetExpired:
+            return receipt("TIME_LIMIT")
     state_limit = _CPU_RAM_BYTES // (128 + 40 * width)
     start = tuple(graph.start)
     seen = {start}

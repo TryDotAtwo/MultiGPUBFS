@@ -69,9 +69,11 @@ def independent_swap_frontier_bound(graph):
          "maximum_frontier": comb(dimensions, dimensions // 2)}
 
 
-def _path_layer_polynomial(path_counts):
+def _path_layer_polynomial(path_counts, check=None):
     sizes = [1]
     for counts in path_counts:
+        if check is not None:
+            check()
         previous = counts[0]
         for count in counts[1:]:
             # Multiply by the Gaussian binomial for interleaving the new
@@ -81,6 +83,8 @@ def _path_layer_polynomial(path_counts):
                 numerator_shift = previous + i
                 out = [0] * (len(sizes) + previous)
                 for depth in range(len(out)):
+                    if check is not None and depth % 256 == 0:
+                        check()
                     if depth < len(sizes):
                         out[depth] = sizes[depth]
                     if depth >= numerator_shift:
@@ -102,13 +106,15 @@ def _convolve_layers(left, right, check=None):
     return sizes
 
 
-def transposition_path_components(graph):
+def transposition_path_components(graph, *, check=None):
     """Compile disjoint position paths and their original generator IDs."""
     if graph.action["kind"] != "permutation":
         return None
     start = graph.start
     neighbors = [{} for _ in start]
     for label, move in enumerate(graph.action["generators"]):
+        if check is not None:
+            check()
         changed = [position for position, source in enumerate(move) if position != source]
         if not changed:
             continue
@@ -120,6 +126,8 @@ def transposition_path_components(graph):
     unseen = set(range(len(start)))
     paths = []
     while unseen:
+        if check is not None:
+            check()
         component = [unseen.pop()]
         for position in component:
             adjacent = neighbors[position].keys() & unseen
@@ -262,11 +270,13 @@ def _unused_before(occurrences, consumed, position):
                           for indices, count in zip(occurrences, consumed))
 
 
-def _interleaved_suffix_histograms(path, strides, slots, keep_paths):
+def _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=None):
     """Count inversions internal to the unused suffix for every count vector."""
     histograms = [None] * slots
     histograms[-1] = [1]
     for key in range(slots - 2, -1, -1):
+        if check is not None:
+            check()
         consumed = tuple(key // stride % (count + 1) for stride, count in zip(strides, path.counts))
         histogram = []
         for symbol, count in enumerate(consumed):
@@ -288,7 +298,9 @@ def _interleaved_suffix_histograms(path, strides, slots, keep_paths):
     return result, maxima
 
 
-def _path_histograms(paths, keep_paths):
+def _path_histograms(paths, keep_paths, check=None):
+    if check is not None:
+        check()
     contiguous = [path for path in paths if not path.occurrences]
     degree = sum(path.maximum for path in contiguous)
     counts = [sorted(path.counts, reverse=True) for path in contiguous]
@@ -296,6 +308,8 @@ def _path_histograms(paths, keep_paths):
     cells = 0
     interleaved = {}
     for index, path in enumerate(paths):
+        if check is not None:
+            check()
         if not path.occurrences:
             continue
         strides, slots = [], 1
@@ -313,23 +327,27 @@ def _path_histograms(paths, keep_paths):
     if work > _PATH_COEFFICIENT_WORK:
         return None, ()
 
-    sizes = _path_layer_polynomial(counts)
+    sizes = _path_layer_polynomial(counts, check=check)
     for index, (strides, slots) in interleaved.items():
         path = paths[index]
-        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths)
-        sizes = _convolve_layers(sizes, histogram)
+        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=check)
+        sizes = _convolve_layers(sizes, histogram, check)
         if keep_paths:
             paths[index] = replace(path, maximum=len(histogram) - 1, strides=strides, suffix_maxima=maxima)
     return tuple(sizes), tuple(paths) if keep_paths else ()
 
 
-def _transposition_geometry(graph, *, keep_paths=False):
+def _transposition_geometry(graph, *, keep_paths=False, check=None):
+    if check is not None:
+        check()
     action = graph.action
     if action['kind'] != 'permutation':
         return None
     start = graph.start
     neighbors = [set() for _ in start]
     for generator in action['generators']:
+        if check is not None:
+            check()
         changed = [index for index, source in enumerate(generator) if index != source]
         if not changed:
             continue
@@ -344,8 +362,12 @@ def _transposition_geometry(graph, *, keep_paths=False):
     paths = []
     exact_paths = True
     while unseen:
+        if check is not None:
+            check()
         component = [unseen.pop()]
         for position in component:
+            if check is not None:
+                check()
             new = neighbors[position] & unseen
             unseen.difference_update(new)
             component.extend(new)
@@ -366,6 +388,8 @@ def _transposition_geometry(graph, *, keep_paths=False):
         ordered = []
         prior = None
         while position is not None:
+            if check is not None:
+                check()
             ordered.append(position)
             following = next((p for p in neighbors[position] if p != prior), None)
             prior, position = position, following
@@ -375,7 +399,7 @@ def _transposition_geometry(graph, *, keep_paths=False):
         _append_path_factors(paths, ordered, occurrences)
 
     diameter = min(diameter, domain - 1)
-    layers, plans = _path_histograms(paths, keep_paths) if exact_paths else (None, ())
+    layers, plans = _path_histograms(paths, keep_paths, check=check) if exact_paths else (None, ())
     if layers is not None:
         if sum(layers) != domain:
             raise RuntimeError("TRANSPOSITION_LAYER_DOMAIN_MISMATCH")
@@ -388,7 +412,7 @@ def _transposition_geometry(graph, *, keep_paths=False):
     return geometry, layers, plans
 
 
-def transposition_geometry(graph, *, include_layers=False):
+def transposition_geometry(graph, *, include_layers=False, check=None):
     """Certify domain and frontier bounds of isolated adjacent-swap components.
 
     In a connected position component the exact domain is multinomial,
@@ -398,7 +422,7 @@ def transposition_geometry(graph, *, include_layers=False):
     Contiguous symbol blocks use Gaussian multinomials. Interleaving is
     factored into disjoint regions and counted with bounded suffix histograms.
     """
-    planned = _transposition_geometry(graph)
+    planned = _transposition_geometry(graph, check=check)
     if planned is None:
         return None
     geometry, layers, _ = planned
@@ -417,12 +441,14 @@ class TranspositionPathLayers:
     domain: int
 
     @classmethod
-    def compile(cls, graph):
+    def compile(cls, graph, *, check=None):
+        if check is not None:
+            check()
         # Bound recursive enumeration depth independently of the number
         # and size of coefficients in the layer histogram.
         if graph.state_elements > 256:
             return None
-        planned = _transposition_geometry(graph, keep_paths=True)
+        planned = _transposition_geometry(graph, keep_paths=True, check=check)
         if planned is None:
             return None
         geometry, sizes, paths = planned
@@ -721,9 +747,9 @@ class _AnalyticPermutationFactor:
         check = check if check is not None else lambda: None
         check()
         graph = GraphDefinition.permutation([list(move) for move, _ in moves], list(seed))
-        paths = transposition_path_components(graph)
+        paths = transposition_path_components(graph, check=check)
         if paths is not None:
-            layers = TranspositionPathLayers.compile(graph)
+            layers = TranspositionPathLayers.compile(graph, check=check)
             plan = paths
         else:
             plan = StarTranspositionPaths.compile(graph, check)

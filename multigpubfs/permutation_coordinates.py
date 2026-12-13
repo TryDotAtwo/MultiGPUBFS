@@ -7,7 +7,9 @@ from itertools import combinations
 from math import comb, isqrt
 
 
-def position_components(elements, generators):
+def position_components(elements, generators, *, check=None):
+    if check is not None:
+        check()
     parent = list(range(elements))
 
     def root(index):
@@ -18,25 +20,33 @@ def position_components(elements, generators):
 
     for move in generators:
         for target, source in enumerate(move):
+            if check is not None and target % 256 == 0:
+                check()
             parent[root(target)] = root(source)
     components = {}
     for position in range(elements):
+        if check is not None and position % 256 == 0:
+            check()
         components.setdefault(root(position), []).append(position)
     return tuple(tuple(group) for group in components.values())
 
 
-def multiset_domain(counts):
+def multiset_domain(counts, *, check=None):
     used = 0
     ways = 1
     for count in counts:
+        if check is not None:
+            check()
         ways *= comb(used + count, count)
         used += count
     return ways
 
 
-def _inverse_sources(sources):
+def _inverse_sources(sources, *, check=None):
     inverse = [0] * len(sources)
     for target, source in enumerate(sources):
+        if check is not None and target % 256 == 0:
+            check()
         inverse[source] = target
     return tuple(inverse)
 
@@ -254,18 +264,26 @@ class PermutationCoordinates:
     inverse_moves: tuple
 
     @classmethod
-    def compile(cls, graph, *, cyclic_phases=False, include_equal_cyclic=False):
+    def compile(cls, graph, *, cyclic_phases=False, include_equal_cyclic=False, check=None):
+        if check is not None:
+            check()
         action = graph.action
         if action["kind"] != "permutation":
             raise ValueError("PERMUTATION_COORDINATES_REQUIRED")
         generators = action["generators"]
         start = graph.start
-        blocks = position_components(graph.state_elements, generators)
-        descriptors = [tuple(sorted(Counter(start[i] for i in block).items())) for block in blocks]
-        domains = [multiset_domain(count for _, count in desc) for desc in descriptors]
+        blocks = position_components(graph.state_elements, generators, check=check)
+        descriptors = []
+        for block in blocks:
+            if check is not None:
+                check()
+            descriptors.append(tuple(sorted(Counter(start[i] for i in block).items())))
+        domains = [multiset_domain((count for _, count in desc), check=check) for desc in descriptors]
         weight = 1
         reversed_components = []
         for block, desc, radix in zip(reversed(blocks), reversed(descriptors), reversed(domains)):
+            if check is not None:
+                check()
             cyclic = (_cyclic_component(block, start, generators, radix, allow_equal=include_equal_cyclic)
                       if cyclic_phases else None)
             if cyclic is None:
@@ -279,16 +297,22 @@ class PermutationCoordinates:
         components = tuple(reversed(reversed_components))
         local_indices = tuple({position: index for index, position in enumerate(component.positions)}
                               for component in components)
-        compiled_moves = tuple(
-            tuple((component, tuple(local[move[position]] for position in component.positions))
-                  for component, local in zip(components, local_indices)
-                  if any(move[position] != position for position in component.positions))
-            for move in generators
-        )
+        compiled_moves = []
+        for move in generators:
+            if check is not None:
+                check()
+            compiled_moves.append(tuple(
+                (component, tuple(local[move[position]] for position in component.positions))
+                for component, local in zip(components, local_indices)
+                if any(move[position] != position for position in component.positions)
+            ))
+        compiled_moves = tuple(compiled_moves)
         inverse_moves = tuple(
-            tuple((component, _inverse_sources(sources)) for component, sources in move)
+            tuple((component, _inverse_sources(sources, check=check)) for component, sources in move)
             for move in compiled_moves
         )
+        if check is not None:
+            check()
         return cls(graph.state_elements, weight, components, compiled_moves, inverse_moves)
 
     @property
@@ -582,10 +606,12 @@ def _xor_support_groups(dimensions, masks, check=None):
     return sorted(groups)
 
 
-def _multipartite_pair_blocks(original_masks, rank_masks, dimensions):
+def _multipartite_pair_blocks(original_masks, rank_masks, dimensions, *, check=None):
     moves = {rank: mask for rank, mask in zip(rank_masks, original_masks) if rank}
     ambient_axes = 0
     for mask in moves.values():
+        if check is not None:
+            check()
         if mask.bit_count() > 2:
             return ()
         ambient_axes |= mask
@@ -597,7 +623,7 @@ def _multipartite_pair_blocks(original_masks, rank_masks, dimensions):
     # attached to vertex 0. Nonbasis edges tie together the basis edges on
     # their fundamental cycles. The resulting disjoint rank supports make
     # distances additive even when the ambient graphs share a cut vertex.
-    groups = _xor_support_groups(dimensions, moves)
+    groups = _xor_support_groups(dimensions, moves, check)
     owner = {1 << axis: group for group in groups for axis in range(dimensions)
              if group & (1 << axis)}
     edges = {group: [] for group in groups}
@@ -607,6 +633,8 @@ def _multipartite_pair_blocks(original_masks, rank_masks, dimensions):
     blocks = []
     work = 250_000
     for rank_axes, component in edges.items():
+        if check is not None:
+            check()
         adjacent = {}
         for mask in component:
             left = mask & -mask
@@ -630,6 +658,8 @@ def _multipartite_pair_blocks(original_masks, rank_masks, dimensions):
 
         counts = {(0, 0): 1}
         for part in parts:
+            if check is not None:
+                check()
             work -= len(counts) * (len(part) + 1)
             if work < 0:
                 return ()
@@ -896,15 +926,20 @@ class XorOrbit:
     hamming_layers: tuple[_XorHammingLayers, ...] = ()
 
     @classmethod
-    def compile(cls, graph):
+    def compile(cls, graph, *, check=None):
+        if check is not None:
+            check()
         if graph.action["kind"] != "permutation":
             return None
-        coordinates = PermutationCoordinates.compile(graph)
+        coordinates = PermutationCoordinates.compile(graph, check=check)
         if any(len(c.positions) != 2 for c in coordinates.components if c.radix != 1):
             return None
-        original_masks = tuple(sum(c.weight for c, _ in move if c.radix == 2)
-                               for move in coordinates.moves)
-        return cls._compile_masks(coordinates, coordinates.encode(graph.start), original_masks)
+        original_masks = []
+        for move in coordinates.moves:
+            if check is not None:
+                check()
+            original_masks.append(sum(c.weight for c, _ in move if c.radix == 2))
+        return cls._compile_masks(coordinates, coordinates.encode(graph.start), tuple(original_masks), check=check)
 
     @classmethod
     def compile_binary_matrix(cls, graph, *, check=None):
@@ -970,11 +1005,11 @@ class XorOrbit:
         for candidate_basis, candidate_masks, candidate_elimination in candidates:
             if check is not None:
                 check()
-            blocks = cls._distance_blocks(dimensions, candidate_masks)
+            blocks = cls._distance_blocks(dimensions, candidate_masks, check=check)
             if blocks:
                 return cls(coordinates, origin, candidate_basis, candidate_masks,
                            complete_weights(candidate_masks), candidate_elimination, blocks)
-        pair_blocks = _multipartite_pair_blocks(original_masks, masks, dimensions)
+        pair_blocks = _multipartite_pair_blocks(original_masks, masks, dimensions, check=check)
         hamming_layers = () if pair_blocks else _XorHammingLayers.compile_blocks(
             coordinates.domain.bit_length() - 1, original_masks, basis, check,
         )
@@ -982,12 +1017,12 @@ class XorOrbit:
                    pair_blocks=pair_blocks, hamming_layers=hamming_layers)
 
     @staticmethod
-    def _distance_blocks(dimensions, masks):
+    def _distance_blocks(dimensions, masks, *, check=None):
         # Supports in distinct components never share a move. Within a
         # component certify that every mask of weight 1 through k exists.
         nonzero = set(masks) - {0}
         blocks = []
-        for group in _xor_support_groups(dimensions, nonzero):
+        for group in _xor_support_groups(dimensions, nonzero, check):
             moves = [mask for mask in nonzero if mask & group]
             maximum = max((mask.bit_count() for mask in moves), default=0)
             width = group.bit_count()

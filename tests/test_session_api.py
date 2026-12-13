@@ -2204,21 +2204,48 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         assert selection["production_cyclic_phase_rank_confirmed"] is False
 
 
-@pytest.mark.parametrize("analysis", ["xor-prepass", "cooperative"])
-def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, monkeypatch, analysis):
+@pytest.mark.parametrize("analysis", ["xor-components", "xor-elimination", "path-scan", "path-histogram"])
+@pytest.mark.parametrize("consumer", ["public", "prefix"])
+def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, monkeypatch, analysis, consumer):
     from contextlib import nullcontext
 
-    from multigpubfs import execution_selection, gpu_memory, memory_admission, profile_selection
+    from multigpubfs import (execution_selection, gpu_memory, memory_admission, permutation_coordinates,
+                             profile_selection, workload_geometry)
 
-    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
-    layers = graph.exact_layers(6)
+    xor = analysis.startswith("xor-")
+    graph = (GraphDefinition.permutation([[1, 0, 3, 2, 4, 5], [1, 0, 2, 3, 5, 4]], list(range(6)))
+             if xor else GraphDefinition.permutation(
+                 [[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [0, 1, 0, 2],
+             ))
+    layers = graph.exact_layers(16)
     baseline = memory_admission.TraversalMemory("segmented24", "batch", "EXACT_BASELINE", {})
     clock = [100.0]
+    target, name = {
+        "xor-components": (permutation_coordinates, "position_components"),
+        "xor-elimination": (permutation_coordinates.XorOrbit, "_compile_masks"),
+        "path-scan": (workload_geometry, "_transposition_geometry"),
+        "path-histogram": (workload_geometry, "_interleaved_suffix_histograms"),
+    }[analysis]
+    original = getattr(target, name)
+    entered = []
 
-    def exhausted(_graph):
-        if analysis == "xor-prepass":
-            clock[0] += 111.0
-        return None
+    def timed(*args, check=None, **options):
+        # Enter the real helper and expire at its second inner checkpoint;
+        # replacing the compiler itself would miss a dropped callback.
+        assert check is not None
+        entered.append(analysis)
+        calls = 0
+
+        def expire():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                clock[0] += 111.0
+            check()
+
+        return original(*args, check=expire, **options)
+
+    monkeypatch.setattr(target, name, staticmethod(timed) if isinstance(target, type) else timed)
 
     def launch(actual, output, **options):
         # Optional analysis may expire; required admission/production must still
@@ -2236,26 +2263,22 @@ def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, mon
     monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(GraphDefinition, "xor_orbit", exhausted)
-    if analysis == "cooperative":
-        from multigpubfs.workload_geometry import StarTranspositionLayers
-
-        def compile(_graph, *, check):
-            assert check is not None
-            clock[0] += 111.0
-            check()
-            pytest.fail("analysis ignored the shared deadline")
-
-        monkeypatch.setattr(StarTranspositionLayers, "compile", compile)
-    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("native", {}))
-    monkeypatch.setattr(api.BfsSession, "_native_devices", lambda *_: (0,))
-    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (baseline, {}))
-    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
-    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_a, **_k: nullcontext({}))
-    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates",
-                        lambda *_a, **_k: pytest.fail("discovery deadline was renewed"))
-    monkeypatch.setattr(api, "run_graph", launch)
-    with open_session(devices=(0,), output_root=tmp_path) as session:
-        result = session.traverse(graph)
-    assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
-    assert result.report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"
+    if consumer == "prefix":
+        reference = execution_selection._cpu_prefix(graph, 210.0)
+        assert reference == {"layer_sizes": [1], "checked_edges": 0, "stop": "TIME_LIMIT"}
+    else:
+        monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("native", {}))
+        monkeypatch.setattr(api.BfsSession, "_native_devices", lambda *_: (0,))
+        monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (baseline, {}))
+        monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+        monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_a, **_k: nullcontext({}))
+        monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates",
+                            lambda *_a, **_k: pytest.fail("discovery deadline was renewed"))
+        monkeypatch.setattr(api, "run_graph", launch)
+        with open_session(devices=(0,), output_root=tmp_path) as session:
+            result = session.traverse(graph)
+        assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
+        assert result.report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"
+    assert entered == [analysis]
+    if xor:
+        assert "_xor_orbit" not in graph.__dict__  # Interrupted discovery is not a negative certificate.

@@ -668,7 +668,7 @@ class BfsSession:
 
                 try:
                     check_analysis()
-                    orbit = graph.xor_orbit()
+                    orbit = graph.xor_orbit(check=check_analysis)
                     check_analysis()
                 except ProfileBudgetExpired:
                     orbit = None
@@ -699,7 +699,7 @@ class BfsSession:
 
                     try:
                         check_analysis()
-                        paths = TranspositionPathLayers.compile(graph)
+                        paths = TranspositionPathLayers.compile(graph, check=check_analysis)
                         check_analysis()
                     except ProfileBudgetExpired:
                         paths = None
