@@ -1,5 +1,7 @@
 name: Package native pip wheel
 on:
+  push:
+    branches: ['codex/package-native/**']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -89,8 +91,11 @@ jobs:
       - name: Build portable native binaries on Ubuntu 22.04
         if: inputs.reuse_release == '' && inputs.reuse_package_run == ''
         env:
-          NATIVE_TARGET: ${{ inputs.target_arch }}
+          NATIVE_TARGET: ${{ inputs.target_arch || 'sm86' }}
         run: |
+          # A packaging candidate needs the production Pack4 modules. Diagnostic
+          # component artifacts omit them and cannot replace this fresh build.
+          unset MGBFS_DIAGNOSTIC_VARIANT
           case "$NATIVE_TARGET" in
             sm86) export MGBFS_TARGET_ARCH=86 ;;
             sm70) export MGBFS_TARGET_ARCH=70 ;;
@@ -153,7 +158,7 @@ jobs:
         env:
           REQUIRE_SEGMENTED_ABI: ${{ inputs.reuse_release == '' && '1' || '0' }}
           REBUILD_CLI: ${{ inputs.rebuild_cli }}
-          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && inputs.target_arch || '' }}
+          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && (inputs.target_arch || 'sm86') || '' }}
         run: |
           python3 -m venv /tmp/pip-native-clean
           /tmp/pip-native-clean/bin/python -m pip install dist-native/*.whl
@@ -207,6 +212,9 @@ jobs:
                                'bitmap_dense_affine_layout_v1', 'bitmap_dense_matrix_structural_v1',
                                'bitmap_dense_affine_binary_v1', 'bitmap_dense_affine_sparse_v1', 'bitmap_dense_xor_grouped_pull_v1',
                                'segmented_compact_csr_split_local_v1')
+              if os.environ['FRESH_TARGET'] or os.environ.get('REUSE_MATCHING_CUDA') == '1':
+                  required += ('segmented_affine_packed_v1', 'segmented_affine_packed_output_v1',
+                               'segmented_affine_packed_archive_v1', 'segmented_affine_packed_structural_v1')
               if os.environ['REBUILD_CLI'] != 'true' or os.environ.get('REUSE_MATCHING_CUDA') == '1':
                   required += ('bitmap_dense_ranked_colors_v1', 'bitmap_dense_xor_constant_orbits_v1')
               if os.environ['FRESH_TARGET'] or os.environ['REBUILD_CLI'] == 'true':
@@ -238,12 +246,13 @@ jobs:
         if: inputs.reuse_release == ''
         env:
           REBUILD_CLI: ${{ inputs.rebuild_cli }}
-          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && inputs.target_arch || '' }}
+          FRESH_TARGET: ${{ inputs.reuse_release == '' && inputs.reuse_package_run == '' && (inputs.target_arch || 'sm86') || '' }}
         run: |
           /tmp/pip-native-clean/bin/python -m pip install pytest
           consumer="$RUNNER_TEMP/installed-coordinate-consumer"
           mkdir -p "$consumer"
           cp tests/test_session_api.py "$consumer/test_session_api.py"
+          cp scripts/validation/installed_affine_packed_consumer.py "$consumer/installed_affine_packed_consumer.py"
           cd "$consumer"
           /tmp/pip-native-clean/bin/python - <<'PY'
           import json, os, subprocess
@@ -262,9 +271,16 @@ jobs:
               os.environ['REBUILD_CLI'] == 'true' and os.environ.get('REUSE_MATCHING_CUDA') == '1'
           ):
               required += ('bitmap_dense_ranked_colors_archive_v1',)
+              required += ('segmented_affine_packed_v1', 'segmented_affine_packed_output_v1',
+                           'segmented_affine_packed_archive_v1', 'segmented_affine_packed_structural_v1')
           assert all(capabilities.get(key) is True for key in required), capabilities
           print('VERIFIED_INSTALLED_COORDINATE_ABI_NO_GPU')
           PY
+          if [[ -n "$FRESH_TARGET" || "${REUSE_MATCHING_CUDA:-}" == 1 ]]; then
+            /tmp/pip-native-clean/bin/python installed_affine_packed_consumer.py
+          else
+            echo 'PACKED_AFFINE_INSTALLED_CONSUMER_INAPPLICABLE_OLDER_CUDA_REPACK'
+          fi
           /tmp/pip-native-clean/bin/python -m pytest -q --import-mode=importlib \
             test_session_api.py::test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe
       - name: Preserve wheel and build receipts in GitHub Actions
