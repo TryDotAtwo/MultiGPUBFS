@@ -853,7 +853,7 @@ def test_registry_hash_replay_respects_live_lookup_bound(monkeypatch, registry_c
     ({}, True),
     ({key: "0" for key in (
         "MGBFS_DENSE_CYCLIC_PHASE", "MGBFS_DENSE_PRIME_PHASE_SPAN",
-        "MGBFS_DENSE_AFFINE_COORDINATES", "MGBFS_DENSE_AFFINE_LAYOUT",
+        "MGBFS_DENSE_AFFINE_COORDINATES", "MGBFS_DENSE_AFFINE_LAYOUT", "MGBFS_DENSE_AFFINE_BINARY",
         "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED",
     )}, True),
     ({"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0", "MGBFS_SEGMENT_HASH_HOST_BYTES": str(128 << 20)}, False),
@@ -867,6 +867,8 @@ def test_registry_hash_replay_respects_live_lookup_bound(monkeypatch, registry_c
     ({"MGBFS_DENSE_AFFINE_COORDINATES": "unsupported"}, False),
     ({"MGBFS_DENSE_AFFINE_LAYOUT": "{}"}, False),
     ({"MGBFS_DENSE_AFFINE_LAYOUT": "unsupported"}, False),
+    ({"MGBFS_DENSE_AFFINE_BINARY": "1"}, False),
+    ({"MGBFS_DENSE_AFFINE_BINARY": "unsupported"}, False),
     ({"MGBFS_DENSE_XOR_PULL": "auto"}, False),
     ({"MGBFS_DENSE_XOR_PULL_GROUPED": "1"}, False),
     ({"MGBFS_DENSE_XOR_PULL_GROUPED": "unsupported"}, False),
