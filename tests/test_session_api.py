@@ -1014,6 +1014,98 @@ def test_external_segmented_capacity_is_a_rank_cap(tmp_path, monkeypatch, archiv
                      queue_capacity=32768, owner_lanes=4, save_all_states=archive)
 
 
+@pytest.mark.parametrize("adapter,direct,invalid", [
+    ("matrix", "0", None),
+    ("matrix", "1", None),
+    ("matrix-structural", "0", None),
+    ("matrix", "0", "codec"),
+    ("matrix", "1", "certificate"),
+])
+def test_matrix_affine_actual_launcher_accepts_materialized_and_direct_receipts(
+        tmp_path, monkeypatch, adapter, direct, invalid):
+    from copy import deepcopy
+    from multigpubfs import distributed_launch, launch, size_profiles
+    from multigpubfs.affine_coordinates import compile_matrix_coordinates
+    from multigpubfs.matrix_native_bridge import _certificate, compile_matrix_structural_bridge
+    from multigpubfs.memory_admission import BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV
+
+    graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    capabilities = dict.fromkeys((
+        BITMAP_AFFINE_ABI, "bitmap_dense_matrix_structural_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", "segmented_network_agreement_v1",
+        "segmented_packet_transport_v1",
+    ), True)  # Deliberately no legacy binary matrix capability.
+    env = {DENSE_AFFINE_ENV: adapter, "MGBFS_DENSE_PRODUCT_RANK": direct,
+           "MGBFS_SEGMENT_PACKET_CONTROL_ADDR": "127.0.0.1:10000"}
+    if adapter == "matrix-structural":
+        certificate = compile_matrix_structural_bridge(graph, capabilities).certificate()
+        codec = "matrix-structural-affine-v1"
+    else:
+        certificate = json.loads(json.dumps(_certificate(compile_matrix_coordinates(graph, precompress=False))))
+        codec = "affine-coordinates-v1"
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr("multigpubfs.cluster.current_cluster", lambda: object())
+    monkeypatch.setattr(launch, "native_runtime", lambda *_args, **_kwargs: ("native", env.copy()))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_args: capabilities)
+    monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *_args: {})
+    monkeypatch.setattr(size_profiles, "save_online_profiles", lambda *_args: None)
+
+    def run_external(definition, path, *, native_env, **_options):
+        assert definition.digest() == graph.digest()
+        assert native_env[DENSE_AFFINE_ENV] == adapter
+        assert native_env["MGBFS_DENSE_PRODUCT_RANK"] == direct
+        rank = dict(resident_codec="dense-ranked-v1", bitmap_coordinate_codec=codec,
+                    bitmap_domain=certificate["domain"], bitmap_affine_coordinates=certificate)
+        ranks = [deepcopy(rank), deepcopy(rank)]
+        if invalid == "codec":
+            ranks[1]["bitmap_coordinate_codec"] = "binary-matrix-affine-v1"
+        elif invalid == "certificate":
+            ranks[1]["bitmap_affine_coordinates"]["move_deltas"][0][0] = 0
+        path.mkdir()
+        return dict(backend="EXPERIMENTAL_PERMUTATION_BITMAP", segment_memory_by_rank=ranks)
+
+    monkeypatch.setattr(distributed_launch, "run_external", run_external)
+    options = dict(backend="generic", memory_backend="permutation_bitmap", bitmap_frontier="dense",
+                   bitmap_pack4=False, autotune=False, shards=1, _native_env=env)
+    if invalid:
+        with pytest.raises(RuntimeError, match="BITMAP_AFFINE_MATRIX_RECEIPT_MISMATCH"):
+            launch.run_graph(graph, tmp_path / "result", **options)
+    else:
+        report = launch.run_graph(graph, tmp_path / "result", **options)
+        assert report["segment_memory_by_rank"][0]["bitmap_affine_coordinates"] == certificate
+
+
+@pytest.mark.parametrize("adapter,direct,affine_cap,error", [
+    ("matrix", "0", True, None),
+    ("matrix", "1", True, None),
+    ("matrix", "0", False, "BITMAP_AFFINE_NATIVE_ABI_MISSING"),
+    ("cyclic", "0", True, "BITMAP_AFFINE_MATRIX_ADAPTER_MISMATCH"),
+    ("0", "0", True, "BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI"),
+    ("0", "1", True, "BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI"),
+])
+def test_matrix_affine_local_launcher_requires_its_own_abi(
+        monkeypatch, adapter, direct, affine_cap, error):
+    from multigpubfs import launch
+    from multigpubfs.memory_admission import BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV
+
+    graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
+    env = {DENSE_AFFINE_ENV: adapter, "MGBFS_DENSE_PRODUCT_RANK": direct,
+           "MGBFS_SEGMENT_PACKET_CONTROL_ADDR": "127.0.0.1:10000"}
+    capabilities = {BITMAP_AFFINE_ABI: affine_cap, "bitmap_dense_frontier_v1": True,
+                    "permutation_bitmap_position_orbits_v1": True, "segmented_packet_transport_v1": True}
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(launch, "native_runtime", lambda *_args, **_kwargs: ("native", env.copy()))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_args: capabilities)
+    options = dict(devices=(0, 1), backend="generic", memory_backend="permutation_bitmap",
+                   bitmap_frontier="dense", autotune=False, _prepare_execution_env=True, _native_env=env)
+    if error:
+        with pytest.raises((ValueError, RuntimeError), match=error):
+            launch.run_graph(graph, None, **options)
+    else:
+        prepared = launch.run_graph(graph, None, **options)
+        assert prepared[DENSE_AFFINE_ENV] == adapter and prepared["MGBFS_DENSE_PRODUCT_RANK"] == direct
+
+
 @pytest.mark.parametrize("devices,support_v2,error", [
     ((0, 1), True, "BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY"),
     ((0, 1, 2, 3), False, "BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING"),
