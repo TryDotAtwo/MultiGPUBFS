@@ -639,6 +639,7 @@ class BfsSession:
                         "MGBFS_DENSE_PRODUCT_RANK", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_XOR_SPAN",
                         "MGBFS_DENSE_XOR_PULL", "MGBFS_DENSE_XOR_PULL_GROUPED", "MGBFS_DENSE_CYCLIC_PHASE",
                         "MGBFS_DENSE_PRIME_PHASE_SPAN", "MGBFS_DENSE_AFFINE_COORDINATES", "MGBFS_DENSE_AFFINE_LAYOUT",
+                        "MGBFS_DENSE_AFFINE_BINARY",
                     ))
                     and (cluster is not None or os.environ.get("WORLD_SIZE", "1") == "1")):
                 from .path_search import _deadline

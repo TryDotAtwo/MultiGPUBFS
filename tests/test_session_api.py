@@ -1876,7 +1876,7 @@ def test_analytic_star_traversal_streams_exact_cycle_layers(tmp_path, monkeypatc
 
 
 
-@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout"])
+@pytest.mark.parametrize("coordinate_kind", ["cyclic", "prime", "affine", "layout", "structural"])
 def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe(tmp_path, monkeypatch, coordinate_kind):
     from contextlib import nullcontext
 
@@ -1885,7 +1885,12 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
 
     prime_span = coordinate_kind == "prime"
     layout = coordinate_kind == "layout"
-    if layout:
+    structural = coordinate_kind == "structural"
+    if structural:
+        graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
+                                            ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
+                                       [1, 0, 0, 0, 1, 0, 0, 0, 1])
+    elif layout:
         from dataclasses import replace
         from multigpubfs.affine_coordinates import AffineCoordinates
         from multigpubfs.physical_coordinates import certify_affine_basis
@@ -1911,7 +1916,12 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         graph = (GraphDefinition.permutation([[1, 2, 0, 4, 5, 3]], list(range(6))) if prime_span else
                  GraphDefinition.permutation([[1, 2, 3, 0]], list(range(4))))
     layers = graph.exact_layers(9)
-    if layout:
+    if structural:
+        codec = memory_admission.MATRIX_STRUCTURAL_COORDINATES
+        features_prime = (memory_admission.BITMAP_AFFINE_ABI, codec.capability,
+                          memory_admission.BITMAP_MIXED_WIDE_ABI)
+        domain, certificate = 8, None
+    elif layout:
         features_prime = (memory_admission.BITMAP_AFFINE_ABI, memory_admission.BITMAP_AFFINE_LAYOUT_ABI,
                           memory_admission.BITMAP_MIXED_WIDE_ABI)
         codec = next(codec for codec in memory_admission.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
@@ -1975,7 +1985,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         recipes = options["dense_recipes"]
         expected_codecs = ((next(c for c in memory_admission.AFFINE_COORDINATES if c.worker_value == "matrix"), codec)
-                           if layout else
+                           if layout or structural else
                            (memory_admission.CYCLIC_PHASE_COORDINATES, memory_admission.PRIME_PHASE_COORDINATES)
                            if prime_span else (codec,))
         expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()

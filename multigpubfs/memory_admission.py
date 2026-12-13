@@ -206,6 +206,8 @@ BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
 DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
 BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
 DENSE_AFFINE_LAYOUT_ENV = "MGBFS_DENSE_AFFINE_LAYOUT"
+DENSE_AFFINE_BINARY_ENV = "MGBFS_DENSE_AFFINE_BINARY"
+BITMAP_AFFINE_BINARY_ABI = "bitmap_dense_affine_binary_v1"
 AFFINE_LAYOUT_REQUEST_BYTES = 24 << 10
 
 
@@ -241,6 +243,7 @@ class DenseTraversalRecipe:
     request: str | None = None
     coordinate_control: str | None = None
     proposal: dict | None = None
+    compilation: dict | None = None
 
     def evidence(self):
         evidence = {
@@ -251,6 +254,8 @@ class DenseTraversalRecipe:
         if self.coordinates.certificate_field is not None:
             evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
                             coordinate_certificate=self.certificate)
+        if self.compilation is not None:
+            evidence["coordinate_compilation"] = self.compilation
         if self.coordinates.request_environment is not None:
             proposal = None if self.proposal is None else dict(
                 self.proposal, actual_generation=("MIXED_AFFINE_PUSH" if self.generation == "direct" else
@@ -288,6 +293,12 @@ AFFINE_COORDINATES = tuple(
         "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
     ) for adapter in ("matrix", "cyclic", "permutation")
 )
+MATRIX_STRUCTURAL_COORDINATES = DenseCoordinateCodec(
+    "ranked_dense_matrix_structural", "bitmap_dense_matrix_structural_v1", DENSE_AFFINE_ENV,
+    "affine_coordinates", "matrix-structural-affine-v1", "CERTIFIED_MATRIX_STRUCTURAL_PHYSICAL_CODEC",
+    "bitmap_affine_coordinates", "matrix-structural",
+)
+AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
@@ -299,7 +310,8 @@ AFFINE_LAYOUT_COORDINATES = tuple(
 
 def coordinate_environment_keys():
     return frozenset(key for codec in DENSE_COORDINATE_CODECS
-                     for key in (codec.environment, codec.request_environment) if key is not None)
+                     for key in (codec.environment, codec.request_environment) if key is not None) | {
+                         DENSE_AFFINE_BINARY_ENV}
 
 
 # The legacy identity allows either generation only for old callers/receipts.
@@ -324,7 +336,7 @@ def coordinate_dense_recipes(codec):
 
 
 DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
-                           *AFFINE_COORDINATES, *AFFINE_LAYOUT_COORDINATES)
+                           *AFFINE_NATIVE_COORDINATES, *AFFINE_LAYOUT_COORDINATES)
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
 }
@@ -603,7 +615,7 @@ def explicit_frontier_environment(env):
     return any(key.startswith(("MGBFS_BITMAP_", "MGBFS_SEGMENT_", "MGBFS_GENERIC_", "MGBFS_EXPERIMENTAL_"))
                or key in ("MGBFS_MEMORY_PRESET", LOCAL_DIRECT_RANK_ENV, DENSE_COLOR_BITS_ENV,
                           "MGBFS_DENSE_XOR_PULL_GROUPED")
-               for key in env if key not in infrastructure) or env.get(DENSE_AFFINE_LAYOUT_ENV) not in (None, "0")
+               for key in env if key not in infrastructure) or any(env.get(key) not in (None, "0") for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV))
 
 
 def mixed_interval_generation_version(ranks):
@@ -995,7 +1007,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             diagnostics.update(status=status, reason=reason, **details)
         return None
 
-    codec = next((codec for codec in AFFINE_COORDINATES if codec.worker_value == adapter), None)
+    codec = next((codec for codec in AFFINE_NATIVE_COORDINATES if codec.worker_value == adapter), None)
     if codec is None:
         return reject("AFFINE_ADAPTER_UNSUPPORTED")
     if (options or explicit_frontier_environment(env)
@@ -1004,12 +1016,13 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             or env.get("MGBFS_DENSE_ADJACENT_RANK") == "1"
             or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
         return reject("EXPLICIT_CONFIGURATION")
-    expected_kind = "matrix" if adapter == "matrix" else "permutation"
+    structural = codec is MATRIX_STRUCTURAL_COORDINATES
+    expected_kind = "matrix" if adapter in ("matrix", "matrix-structural") else "permutation"
     if graph.action["kind"] != expected_kind or not 1 <= graph.state_elements <= 256:
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
     if not all(capabilities.get(feature) is True for feature in (
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
-        "permutation_bitmap_position_orbits_v1", BITMAP_AFFINE_ABI,
+        "permutation_bitmap_position_orbits_v1", BITMAP_AFFINE_ABI, codec.capability,
     )):
         return reject("AFFINE_NATIVE_ABI_UNAVAILABLE")
     from .affine_coordinates import (
@@ -1017,9 +1030,19 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         compile_permutation_coordinates,
     )
 
+    bridge = None
     try:
         limits = dict(maximum_dimension=256, maximum_work=2_000_000, deadline=deadline)
-        if adapter == "matrix":
+        if structural:
+            from .matrix_native_bridge import compile_matrix_structural_bridge
+
+            bridge = compile_matrix_structural_bridge(graph, capabilities, deadline=deadline)
+            if bridge is not None:
+                if bridge.graph_digest != graph.digest():
+                    raise ValueError("MATRIX_STRUCTURAL_GRAPH_BINDING")
+                bridge.native_environment(env)
+            coordinates = None if bridge is None else bridge.coordinates
+        elif adapter == "matrix":
             # Native currently lowers the full physical RREF. Host-only SCC /
             # dependent-column compression can choose a different basis at equal
             # domain size and must not be silently substituted for this ABI.
@@ -1030,6 +1053,10 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             coordinates = compile_permutation_coordinates(graph, **limits)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
+    except ValueError as error:
+        if not structural:
+            raise
+        return reject("MATRIX_STRUCTURAL_CERTIFICATE_REFUSED", detail=str(error))
     if (coordinates is None or not 1 < coordinates.domain < 1 << 64
             or not 1 <= len(coordinates.basis) <= 63):
         return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
@@ -1049,7 +1076,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         and capabilities.get("bitmap_dense_mixed_rank_v1") is True
         and capabilities.get(BITMAP_MIXED_WIDE_ABI) is True
         and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
-        and _affine_transition_words(coordinates) is not None
+        and (bridge.transition_program_bytes is not None if bridge is not None else
+             _affine_transition_words(coordinates) is not None)
     )
     if local and (not direct or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
         return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
@@ -1063,17 +1091,34 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         "domain": coordinates.domain, "adapter": coordinates.adapter_kind,
         "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
     }
+    compilation = None
+    if bridge is not None:
+        certificate = bridge.certificate()
+        compilation = dict(
+            physical_codec="sparse-exact-affine-v1", metadata_floor_bytes=bridge.metadata_floor_bytes,
+            transition_program_bytes=bridge.transition_program_bytes,
+            graph_digest=bridge.graph_digest, canonical_native_mode=bridge.canonical_native_mode,
+            canonical_candidate=next(item.candidate for item in AFFINE_COORDINATES if item.worker_value == "matrix"),
+            canonical_certificate=bridge.canonical_certificate(),
+            canonical_analysis_exclusion=bridge.canonical_exclusion,
+            canonical_from_structural=bridge.canonical_from_structural,
+            structural_from_canonical=bridge.structural_from_canonical,
+            selection_evidence=bridge.selection_evidence, measured_speed_status="UNVERIFIED",
+        )
     if diagnostics is not None:
         diagnostics.update(reachability=("FULL_TRANSLATION_ORBIT_CERTIFICATE" if coordinates.full_orbit else
                                         "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"),
                            native_coordinate_certificate=certificate)
+        if compilation is not None:
+            diagnostics["physical_coordinate_compilation"] = compilation
     canonical = _coordinate_dense_catalog(
         graph, preset, codec, coordinates, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics,
         storage_refusal="AFFINE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
+        metadata_bytes=0 if bridge is None else bridge.metadata_floor_bytes, compilation=compilation,
     )
-    if canonical is None:
-        return None
+    if canonical is None or structural:
+        return canonical
     layout_status = {}
     layout = _automatic_affine_layout(
         graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
@@ -1187,7 +1232,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-    for codec in AFFINE_COORDINATES:
+    for codec in AFFINE_NATIVE_COORDINATES:
         status = {}
         arm = automatic_affine_coordinates(
             graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
@@ -1204,7 +1249,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
 def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,
                               direct, save_all_states, diagnostics=None,
                               storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM", certificate=None,
-                              request=None, proposal=None, metadata_bytes=0):
+                              request=None, proposal=None, metadata_bytes=0, compilation=None):
     """Compose already certified/negotiated coordinates with executable native operators.
 
     This is not a recognizer: its caller must establish the exact coordinate
@@ -1236,7 +1281,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         local_direct_rank="1" if local else None,
     )
     memory = TraversalMemory("permutation_bitmap", "atomic", codec.selection_reason, options, workers)
-    templates = {key: replace(template, certificate=certificate, request=request, proposal=proposal)
+    templates = {key: replace(template, certificate=certificate, request=request, proposal=proposal,
+                              compilation=compilation)
                  for key, template in coordinate_dense_recipes(codec).items()}
     recipe = replace(templates[codec.candidate],
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
@@ -2144,7 +2190,7 @@ class WorkerPlan:
     adjacent_rank: Literal["0", "1"] | None = None
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
-    affine_coordinates: Literal["matrix", "cyclic", "permutation"] | None = None
+    affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
     affine_layout: str | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None
@@ -2890,6 +2936,11 @@ def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inv
                              default_backend="segmented24"):
     """Select storage and pass the same representation options to native admission."""
     options = dict(options)
+    binary = env.get(DENSE_AFFINE_BINARY_ENV)
+    if binary not in (None, "0", "1"):
+        raise ValueError("BITMAP_AFFINE_BINARY_OPTION")
+    if binary == "1" and capabilities.get(BITMAP_AFFINE_BINARY_ABI) is not True:
+        raise RuntimeError("BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING")
     layout_request = env.get(DENSE_AFFINE_LAYOUT_ENV)
     if layout_request not in (None, "0") and (
             not isinstance(layout_request, str) or len(layout_request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES):

@@ -21,6 +21,25 @@ def test_shared_traversal_strategy_precedence(env, options, expected):
     assert "segment_strategy" not in memory.launch_options
 
 
+@pytest.mark.parametrize("value,capability,error", [
+    ("0", False, None), ("1", True, None),
+    ("1", False, "BITMAP_AFFINE_BINARY_NATIVE_ABI_MISSING"),
+    ("unsupported", True, "BITMAP_AFFINE_BINARY_OPTION"),
+])
+def test_explicit_affine_binary_request_never_silently_uses_old_runtime(value, capability, error):
+    from multigpubfs import memory_admission as policy
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    features = {policy.BITMAP_AFFINE_BINARY_ABI: capability}
+    env = {policy.DENSE_AFFINE_BINARY_ENV: value}
+    if error is not None:
+        with pytest.raises((ValueError, RuntimeError), match=error):
+            resolve_traversal_memory(graph, "balanced", features, env, {}, lambda: [])
+    else:
+        assert resolve_traversal_memory(graph, "balanced", features, env, {}, lambda: []).backend == "segmented24"
+    assert policy.explicit_frontier_environment(env) is (value != "0")
+
+
 def test_dense_traversal_validates_resolved_strategy():
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     env = {"MGBFS_SEGMENT_STRATEGY": "warp"}
@@ -1018,6 +1037,63 @@ def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monke
     monkeypatch.setattr(policy, "AFFINE_LAYOUT_REQUEST_BYTES", 1)
     assert catalog() is not None
     assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT"
+
+
+def test_structural_matrix_catalog_uses_native_bridge_not_full_ambient_coordinates(monkeypatch):
+    from multigpubfs import affine_coordinates, matrix_native_bridge, memory_admission as policy
+    from multigpubfs.execution_selection import admission_only_execution_eligible
+
+    graph = GraphDefinition.matrix(3, 3, [([1, 1, 0, 0, 1, 0, 0, 0, 1], 2),
+                                        ([1, 0, 0, 0, 1, 1, 0, 0, 1], 2)],
+                                   [1, 0, 0, 0, 1, 0, 0, 0, 1])
+    codec = policy.MATRIX_STRUCTURAL_COORDINATES
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_AFFINE_ABI, codec.capability, policy.BITMAP_MIXED_WIDE_ABI,
+        "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        policy.DENSE_COLOR_ABI,
+    ), True)
+    bridge = matrix_native_bridge.compile_matrix_structural_bridge(graph, features)
+    diagnostics = {}
+
+    def catalog(*, capabilities=features, env=None, free=1 << 20):
+        diagnostics.clear()
+        return policy.automatic_affine_coordinates(
+            graph, "balanced", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * 2,
+            adapter="matrix-structural", compact_allowed=True, diagnostics=diagnostics,
+        )
+
+    arm = catalog()
+    plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
+    assert len(plans) == 4 and arm.rank_domain == bridge.coordinates.domain == 8
+    for plan in plans.values():
+        proof = plan.recipe.evidence()
+        assert proof["coordinate_certificate"] == bridge.certificate()
+        assert proof["coordinate_compilation"]["canonical_certificate"] == bridge.canonical_certificate()
+        assert proof["coordinate_compilation"]["metadata_floor_bytes"] == bridge.metadata_floor_bytes
+        assert proof["coordinate_compilation"]["measured_speed_status"] == "UNVERIFIED"
+        assert plan.memory.compile_launch({})[1][policy.DENSE_AFFINE_ENV] == "matrix-structural"
+    assert plans[f"{codec.candidate}_materialized"].memory.workers.direct_rank == "0"
+    assert admission_only_execution_eligible(codec.candidate)
+    assert catalog(capabilities=dict(features, **{codec.capability: False})) is None
+    assert diagnostics["reason"] == "AFFINE_NATIVE_ABI_UNAVAILABLE"
+    assert catalog(env={policy.DENSE_AFFINE_ENV: "matrix"}) is None
+    assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
+    assert catalog(free=bridge.metadata_floor_bytes + 23) is None
+    assert diagnostics["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [
+        bridge.metadata_floor_bytes + 24] * 2
+    assert catalog(free=bridge.metadata_floor_bytes + 24) is not None
+
+    def work_limit(*_args, **_options):
+        raise affine_coordinates.AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")
+
+    monkeypatch.setattr(matrix_native_bridge, "compile_matrix_coordinates", work_limit)
+    arm = catalog()
+    assert arm is not None  # Canonical analysis failure is no memory/compatibility proof.
+    compilation = arm.recipe.evidence()["coordinate_compilation"]
+    assert compilation["canonical_certificate"] is None
+    assert compilation["canonical_analysis_exclusion"] == "AFFINE_COMPILE_WORK_LIMIT"
+    assert diagnostics["native_admission_required"] is True
 
 
 def test_affine_catalog_discovers_cyclic_and_symbol_adapters_without_graph_names():
@@ -2104,6 +2180,7 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     ("BITMAP_CYCLIC_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_PRIME_PHASE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_AFFINE_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
+    ("BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_AFFINE_LAYOUT_REQUEST_LIMIT", None, False, "NATIVE_PLAN_INCOMPATIBLE"),
     ("BITMAP_AFFINE_LAYOUT_WORK_LIMIT", None, None, "ADMISSION_UNVERIFIED"),
