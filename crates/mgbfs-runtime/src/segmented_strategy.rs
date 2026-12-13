@@ -1,5 +1,120 @@
 //! Strategy selection and wave-level retry decisions shared by CPU tests
 //! and the native segmented execution path.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) const DENSE_ARCHIVE_MODE: &str = "ranked-materialize-v1";
+
+// Shared by live admission and the one bounded GPU export allocation. This
+// layout is independent of the two-bit or three-plane frontier representation.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+#[derive(Debug)]
+pub(crate) struct DenseArchiveLayout {
+    pub(crate) rows: u32,
+    pub(crate) bytes: usize,
+}
+
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+impl DenseArchiveLayout {
+    pub(crate) fn new(elements: u32, owner_len: u64) -> mgbfs_core::Result<Self> {
+        let row_bytes = (elements as usize)
+            .checked_mul(std::mem::size_of::<i64>())
+            .filter(|&bytes| bytes != 0)
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        let chunk_rows = (crate::state_archive::CHUNK_BYTES / row_bytes).max(1);
+        let rows = u32::try_from(owner_len.min(chunk_rows as u64))
+            .map_err(|_| "DENSE_BITMAP_SAMPLE_SIZE")?;
+        let bytes = (rows as usize)
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<u32>()))
+            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
+        Ok(Self { rows, bytes })
+    }
+}
+
+/// Preserve the compact packet convention `local * world + owner` while
+/// assigning contiguous ordinal ranges to logical owners.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn balanced_interval_owner_id(rank: u64, world: u32, total: u64) -> mgbfs_core::Result<u64> {
+    if world == 0 || rank >= total {
+        return Err("BITMAP_OWNER_INTERVAL_RANK_RANGE".into());
+    }
+    let world = u64::from(world);
+    let rows = total / world;
+    let extra = total % world;
+    let wide = rows * extra + extra;
+    let (owner, local) = if rank < wide {
+        (rank / (rows + 1), rank % (rows + 1))
+    } else {
+        (extra + (rank - wide) / rows, (rank - wide) % rows)
+    };
+    local
+        .checked_mul(world)
+        .and_then(|offset| offset.checked_add(owner))
+        .filter(|&id| id < total)
+        .ok_or_else(|| "BITMAP_OWNER_INTERVAL_ID_RANGE".into())
+}
+
+#[cfg(test)]
+mod dense_archive_tests {
+    use super::{balanced_interval_owner_id, DenseArchiveLayout};
+
+    #[test]
+    fn dense_archive_layout_bounds_actual_export_without_frontier_sized_storage() {
+        let short = DenseArchiveLayout::new(3, 5).unwrap();
+        assert_eq!((short.rows, short.bytes), (5, 5 * 3 * 8 + 4));
+        let large = DenseArchiveLayout::new(3, u64::MAX).unwrap();
+        assert_eq!(large.rows, (128 * 1024 / (3 * 8)) as u32);
+        assert_eq!(large.bytes, large.rows as usize * 3 * 8 + 4);
+        assert!(large.bytes <= 128 * 1024 + 4);
+        // An original state wider than the target chunk still needs one exact
+        // row; an empty owner never allocates this layout in live admission.
+        let wide = DenseArchiveLayout::new(20_000, u64::MAX).unwrap();
+        assert_eq!((wide.rows, wide.bytes), (1, 20_000 * 8 + 4));
+        assert_eq!(
+            DenseArchiveLayout::new(0, 1).unwrap_err(),
+            "DENSE_BITMAP_SAMPLE_SIZE"
+        );
+    }
+
+    #[test]
+    fn dense_archive_interval_mapping_preserves_each_original_rank() {
+        // These are the production mapper's interval endpoints, including
+        // unequal owners, empty owners and a domain beyond 32-bit IDs. The
+        // exporter restores begin+local before decoding the original state.
+        for (total, world) in [
+            (27u64, 1u32),
+            (27, 2),
+            (27, 8),
+            (3, 8),
+            ((1u64 << 32) + 17, 128),
+        ] {
+            let mut begin = 0;
+            for owner in 0..world {
+                let rows = total / u64::from(world)
+                    + u64::from(u64::from(owner) < total % u64::from(world));
+                if rows != 0 {
+                    for local in [0, rows / 2, rows - 1] {
+                        let ordinal = begin + local;
+                        let packet = balanced_interval_owner_id(ordinal, world, total).unwrap();
+                        assert_eq!(packet % u64::from(world), u64::from(owner));
+                        assert_eq!(packet / u64::from(world), local);
+                        assert_eq!(begin + packet / u64::from(world), ordinal);
+                    }
+                }
+                begin += rows;
+            }
+            assert_eq!(begin, total);
+            assert!(balanced_interval_owner_id(total, world, total).is_err());
+        }
+        assert!(balanced_interval_owner_id(0, 0, 1).is_err());
+    }
+
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    #[test]
+    fn dense_archive_capability_never_claims_an_unavailable_native_consumer() {
+        assert!(!super::bitmap_dense_ranked_colors_archive_abi_ready());
+    }
+}
+
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) fn same_node_distinct_devices<'a>(
     devices: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -981,6 +1096,14 @@ pub fn bitmap_dense_ranked_colors_abi_ready() -> bool {
     }
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     false
+}
+
+/// The Rust archive consumer, not just CUDA color kernels, supports exact
+/// committed-layer export. Older CLIs intentionally do not advertise this key.
+pub fn bitmap_dense_ranked_colors_archive_abi_ready() -> bool {
+    // DenseColorFns loads prefix, select, materialize and retire together.
+    // The existing bounded archive reader uses the selected color bank.
+    bitmap_dense_ranked_colors_abi_ready()
 }
 
 pub fn bitmap_dense_grouped_colors_abi_ready() -> bool {

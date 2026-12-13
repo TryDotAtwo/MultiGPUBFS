@@ -12,7 +12,9 @@ use crate::{
         HashLookupDirectorySeries, SegmentLayout, LOCAL_ROWS,
     },
     segmented_strategy::{
-        owner_decision, FrontierRange as Range, OwnerDecision, RawTileCursor, SegmentStrategy,
+        balanced_interval_owner_id, bitmap_dense_ranked_colors_archive_abi_ready, owner_decision,
+        DenseArchiveLayout, FrontierRange as Range, OwnerDecision, RawTileCursor, SegmentStrategy,
+        DENSE_ARCHIVE_MODE,
     },
 };
 use mgbfs_core::{csr::CsrShard, graph_definition::GraphDefinitionV2, Result};
@@ -42,9 +44,9 @@ use crate::segmented_strategy::WeightedDenseAction;
 use cold_history::{ColdHistory, ColdHistorySpec};
 pub(crate) use dense::weighted_adjacent_domain;
 use dense::{
-    adjacent_transpositions, balanced_interval_owner_id, interval_owner_id, ordinal_permutation,
-    relative_order_id, DenseBitmap, DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT,
-    RELATIVE_ORDER_LAYOUT, WEIGHTED_RANK_INTERVAL_LAYOUT,
+    adjacent_transpositions, interval_owner_id, ordinal_permutation, relative_order_id, DenseBitmap,
+    DenseFns, MIXED_RANK_INTERVAL_LAYOUT, RANK_INTERVAL_LAYOUT, RELATIVE_ORDER_LAYOUT,
+    WEIGHTED_RANK_INTERVAL_LAYOUT,
 };
 use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
 use nearest::{state_hash, NearestFns, NearestState, ParentLink, PathOwnership};
@@ -3076,7 +3078,9 @@ impl SegmentedDistributedBfs {
                         || !(2..=128).contains(&p.world)
                         || local_rank
                         || route_provenance
-                        || save_all_states
+                        || (save_all_states
+                            && (action_option("MGBFS_DENSE_COLOR_BITS").as_deref() != Ok("2")
+                                || !bitmap_dense_ranked_colors_archive_abi_ready()))
                         || relative_order
                         || owner_suffix.is_some()
                         || page_code != 0
@@ -3676,7 +3680,6 @@ impl SegmentedDistributedBfs {
                     }
                     if dense_fns.is_none()
                         || route_provenance
-                        || save_all_states
                         || cold.is_some()
                         || p.shards != 1
                         || strategy_code != SegmentStrategy::Atomic.code()
@@ -3690,6 +3693,12 @@ impl SegmentedDistributedBfs {
                         || std::env::var_os("MGBFS_SEGMENT_MAX_RANK_STATES").is_some()
                     {
                         return Err("DENSE_COLOR_REQUIRES_DIRECT_RANK_PUSH".into());
+                    }
+                    // Archive readers finish this committed color bank before
+                    // advance may retire it. Negotiate the Rust consumer in
+                    // addition to the pre-existing CUDA materializer ABI.
+                    if save_all_states && !bitmap_dense_ranked_colors_archive_abi_ready() {
+                        return Err("DENSE_COLOR_ARCHIVE_NATIVE_ABI_MISSING".into());
                     }
                     let fns = match std::env::var("MGBFS_BITMAP_DENSE_PREFIX").as_deref() {
                         Ok("grouped") => dense::DenseColorFns::load(true)
@@ -3805,6 +3814,9 @@ impl SegmentedDistributedBfs {
                 .is_some()
                 .then(|| color_fns.is_none() && dense::active_index_requested()));
             descriptor["dense_color_bits"] = serde_json::json!(color_fns.is_some().then_some(2));
+            descriptor["dense_archive_mode"] = serde_json::json!(
+                (save_all_states && dense_fns.is_some()).then_some(DENSE_ARCHIVE_MODE)
+            );
             descriptor["packet_rank_id_bytes"] =
                 serde_json::json!(packet_config.and_then(PacketConfig::rank_id_bytes));
             descriptor["packet_rank_prefilter"] =
@@ -4648,7 +4660,7 @@ impl SegmentedDistributedBfs {
                 let bytes = bytes.max(8);
                 let bank_bytes = usize::try_from(bytes).map_err(|_| "BITMAP_SIZE_OVERFLOW")?;
                 let archive_layout = (save_all_states && dense_fns.is_some() && owner_len > 0)
-                    .then(|| dense::DenseArchiveLayout::new(p.elements, owner_len))
+                    .then(|| DenseArchiveLayout::new(p.elements, owner_len))
                     .transpose()?;
                 let archive_bytes = archive_layout.as_ref().map_or(0, |layout| layout.bytes);
                 let affine_metadata_bytes = if affine_bitmap.is_some() {
@@ -6300,6 +6312,9 @@ impl SegmentedDistributedBfs {
                 (banks + self.bitmap.as_ref().map_or(0, |bitmap| bitmap.bits.bytes)).into();
             out["frontier_workspace_bytes"] = workspace.into();
             out["frontier_tile_index"] = dense.index_stats();
+            if let Some(archive) = dense.archive_stats(self.plan.elements) {
+                out["dense_archive"] = archive;
+            }
         } else if self.bitmap.is_some() {
             out["bitmap_frontier"] = "queue".into();
         }

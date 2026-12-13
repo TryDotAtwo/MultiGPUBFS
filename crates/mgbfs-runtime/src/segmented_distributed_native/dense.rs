@@ -7,7 +7,8 @@ use super::{
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
 use crate::segmented_strategy::{
-    BitmapOwnerCopy, DenseOwnerGenerationRates, DenseOwnerPipelineTimes,
+    balanced_interval_owner_id, BitmapOwnerCopy, DenseArchiveLayout, DenseOwnerGenerationRates,
+    DenseOwnerPipelineTimes, DENSE_ARCHIVE_MODE,
 };
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize};
@@ -286,28 +287,6 @@ pub(super) fn interval_owner_id(state: &[i64], suffix: u32, world: u32, total: u
         .collect();
     let rank = domain.rank(&ordered).map_err(str::to_owned)?;
     balanced_interval_owner_id(rank, world, total)
-}
-
-/// Preserve the compact packet convention `local * world + owner` while
-/// assigning contiguous ordinal ranges to logical owners.
-pub(super) fn balanced_interval_owner_id(rank: u64, world: u32, total: u64) -> Result<u64> {
-    if world == 0 || rank >= total {
-        return Err("BITMAP_OWNER_INTERVAL_RANK_RANGE".into());
-    }
-    let world = u64::from(world);
-    let rows = total / world;
-    let extra = total % world;
-    let wide = rows * extra + extra;
-    let (owner, local) = if rank < wide {
-        (rank / (rows + 1), rank % (rows + 1))
-    } else {
-        (extra + (rank - wide) / rows, (rank - wide) % rows)
-    };
-    local
-        .checked_mul(world)
-        .and_then(|offset| offset.checked_add(owner))
-        .filter(|&id| id < total)
-        .ok_or_else(|| "BITMAP_OWNER_INTERVAL_ID_RANGE".into())
 }
 
 pub(super) const RELATIVE_ORDER_LAYOUT: u32 = 1 << 31;
@@ -929,28 +908,6 @@ impl DenseActive {
     }
 }
 
-pub(super) struct DenseArchiveLayout {
-    rows: u32,
-    pub(super) bytes: usize,
-}
-
-impl DenseArchiveLayout {
-    pub(super) fn new(elements: u32, owner_len: u64) -> Result<Self> {
-        let row_bytes = (elements as usize)
-            .checked_mul(size_of::<i64>())
-            .filter(|&bytes| bytes != 0)
-            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
-        let chunk_rows = (crate::state_archive::CHUNK_BYTES / row_bytes).max(1);
-        let rows = u32::try_from(owner_len.min(chunk_rows as u64))
-            .map_err(|_| "DENSE_BITMAP_SAMPLE_SIZE")?;
-        let bytes = (rows as usize)
-            .checked_mul(row_bytes)
-            .and_then(|bytes| bytes.checked_add(size_of::<u32>()))
-            .ok_or("DENSE_BITMAP_SAMPLE_SIZE")?;
-        Ok(Self { rows, bytes })
-    }
-}
-
 struct DenseArchiveScratch {
     arena: RawBuffer,
     rows: u32,
@@ -1184,6 +1141,17 @@ impl DenseBitmap {
                     .map_or(0, |active| 2 * active.layout.header + active.arena.bytes)
                 + self.parents.as_ref().map_or(0, |buffer| buffer.bytes),
         )
+    }
+
+    pub(super) fn archive_stats(&self, elements: u32) -> Option<serde_json::Value> {
+        self.archive_scratch.as_ref().map(|scratch| {
+            serde_json::json!({
+                "mode": DENSE_ARCHIVE_MODE,
+                "scratch_bytes": scratch.arena.bytes,
+                "chunk_rows": scratch.rows,
+                "state_elements": elements,
+            })
+        })
     }
 
     pub(super) fn bank(&self, bank: u32) -> *mut u64 {
