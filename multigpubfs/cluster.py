@@ -832,9 +832,10 @@ class Cluster:
                     coordinate_arms, distributed_rotation = preliminary.coordinate_arms, preliminary.rotation_arm
                     excluded.update(preliminary.excluded)
                     host_history = cold_budget is not None or tmpfs_budget is not None
-                    local_portfolio = (world == 1 and (candidate is not None or bool(coordinate_arms))
-                                       and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
-                    portfolio = ((world > 1 or local_portfolio) and job["tune"] == "auto"
+                    # The common compiler owns legal single-rank HASH as well
+                    # as direct Dense recipes; coordinate availability is not
+                    # a prerequisite for native admission of the portfolio.
+                    portfolio = (job["tune"] == "auto"
                                  and (enough_time or candidate is not None or coordinate_arms
                                       or distributed_rotation is not None or bool(orbit_devices) or host_history)
                                  and (cold_inventory is not None or candidate is not None or coordinate_arms

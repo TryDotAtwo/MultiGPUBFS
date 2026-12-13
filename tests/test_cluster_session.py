@@ -184,19 +184,24 @@ def test_cluster_session_does_not_allocate_a_second_local_pool(monkeypatch):
         assert generic_session._active is None
 
 
-@pytest.mark.parametrize("prime_span", [False, True])
-def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch, prime_span):
+@pytest.mark.parametrize("mode", ["direct", "prime", "hash", "hash-refused"])
+def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypatch, mode):
     import hashlib
     from types import SimpleNamespace
 
-    from multigpubfs import distributed_launch, generic_session, launch, memory_admission, native_distribution
+    from multigpubfs import autotune, distributed_launch, generic_session, launch, memory_admission, native_distribution
     from multigpubfs.cluster import _cluster_scope
     from multigpubfs.memory_admission import (
         BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI, DENSE_PRIME_PHASE_ARM, DENSE_PRIME_PHASE_ENV,
-        LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
+        HASH_DEDUP_ALTERNATE, LOCAL_DIRECT_RANK_ABI, LOCAL_DIRECT_RANK_ARM, LOCAL_DIRECT_RANK_ENV,
     )
+    from multigpubfs.process_control import NativeGraphAdmissionError
 
-    selected = DENSE_PRIME_PHASE_ARM if prime_span else LOCAL_DIRECT_RANK_ARM
+    prime_span = mode == "prime"
+    hashed = mode.startswith("hash")
+    refused = mode == "hash-refused"
+    selected = (HASH_DEDUP_ALTERNATE if refused else "balanced_default") if hashed else (
+        DENSE_PRIME_PHASE_ARM if prime_span else LOCAL_DIRECT_RANK_ARM)
     certificate = dict(prime=3, rank=2, component_indices=[0, 1], pivot_columns=[0, 1],
                        basis=[[1, 0], [0, 1]], move_deltas=[[1, 0], [0, 1]],
                        domain=9, full_reachable_orbit_certified=True)
@@ -212,12 +217,22 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
         "bitmap_dense_mixed_rank_v1", LOCAL_DIRECT_RANK_ABI,
         *((BITMAP_CYCLIC_PHASE_ABI, BITMAP_PRIME_PHASE_ABI) if prime_span else ()),
     ), True)
+    if hashed:
+        # No Dense/local-direct ABI: this is a genuine exact HASH portfolio,
+        # not a coordinate arm used to unlock the singleton dispatch wrapper.
+        capabilities = dict.fromkeys((
+            "segmented_network_agreement_v1", "segmented_exact_exchange_v1", "segmented_hash_series_v1",
+        ), True)
+        capabilities["segmented_strategies_v1"] = {"batch": True, "atomic": True}
     direct_queries = []
+    hash_queries = []
     requests = []
     prepare = memory_admission.preliminary_traversal_candidates
 
     def preliminary(request, load_inventory):
         prepared = prepare(request, load_inventory)
+        if hashed:
+            assert prepared.dense is None and not prepared.coordinate_arms
         requests.append(prepared.request)
         return prepared
 
@@ -234,9 +249,16 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
             inventory = json.loads(Path(command[3]).read_text(encoding="utf-8"))
             assert [row["device"] for row in inventory] == [3]
         else:
-            assert command[1] == "graph-info" and command[3:] == ["3", "1", "auto", "8"]
-            assert direct
-        if direct:
+            assert command[1] == "graph-info" and command[3:5] == ["3", "1"]
+            if not hashed:
+                assert command[3:] == ["3", "1", "auto", "8"] and direct
+        if hashed:
+            assert not direct
+            strategy = env["MGBFS_SEGMENT_STRATEGY"]
+            hash_queries.append((command[1], strategy, env["MGBFS_MEMORY_PRESET"]))
+            if refused and command[1] == "graph-plan" and strategy == "batch":
+                raise NativeGraphAdmissionError("baseline capacity refused", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+        elif direct:
             assert_local_direct(env)
             direct_queries.append((command[1], command[4:]))
         plan = dict(world=1, capacity=64, shards=1, batch=8, compact_transport=False, dense_local_direct_rank=direct)
@@ -249,6 +271,14 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
         assert requests[-1].deadline == _deadline
         assert requests[-1].world == 1 and requests[-1].inventory[0]["device"] == 3
         assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
+        if hashed:
+            assert not refused  # Sole admitted alternative does not need a pilot.
+            assert selected == _fallback == "balanced_default"
+            assert {selected, HASH_DEDUP_ALTERNATE} <= set(candidates) and not dense_domains
+            assert environments[HASH_DEDUP_ALTERNATE]["MGBFS_SEGMENT_STRATEGY"] == "atomic"
+            return {"selected": selected, "evidence": {
+                "status": "INCONCLUSIVE", "speed_status": "UNVERIFIED", "selected": selected,
+            }}
         assert selected in candidates and "balanced_default" in candidates
         assert dense_domains[selected] == 9
         assert_local_direct(environments[selected])
@@ -269,22 +299,31 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     def launch_rank(command, env, _log, devices, *, _selection):
         assert command[1] == "graph-rank" and devices == [3]
         assert (env["RANK"], env["WORLD_SIZE"], env["LOCAL_RANK"]) == ("0", "1", "3")
-        assert_local_direct(env)
         config = json.loads(Path(command[3]).read_text(encoding="utf-8"))
-        assert config["plan"]["dense_local_direct_rank"] and config["owner_cuts"] is None
+        if hashed:
+            assert not config["plan"]["dense_local_direct_rank"]
+            assert env["MGBFS_SEGMENT_STRATEGY"] == ("atomic" if refused else "batch")
+            assert LOCAL_DIRECT_RANK_ENV not in env
+        else:
+            assert_local_direct(env)
+            assert config["plan"]["dense_local_direct_rank"] and config["owner_cuts"] is None
         assert "packet_job_token" not in config
         output = Path(command[6])
         output.mkdir()
         raw = json.dumps(snapshots).encode()
         (output / "states.json").write_bytes(raw)
         receipt = dict(graph_digest=graph.digest(), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
-                       backend="EXPERIMENTAL_PERMUTATION_BITMAP", rank=0, world=1, device=3, plan=config["plan"],
+                       backend="EXPERIMENTAL_SEGMENTED24" if hashed else "EXPERIMENTAL_PERMUTATION_BITMAP",
+                       rank=0, world=1, device=3, plan=config["plan"],
                        layer_sizes=layers, layer_seconds=[0.1] * len(layers), bfs_seconds=0.5, setup_seconds=0.01,
                        states_sha256=hashlib.sha256(raw).hexdigest(),
                        segment_memory=dict(dense_local_direct_rank=True, dense_local_direct_action="mixed",
                                            resident_codec="dense-ranked-v1", bitmap_frontier="dense",
                                            bitmap_owner_page=0, bitmap_logical_owner=0, bitmap_domain=9,
                                            bitmap_owner_rows=9, remote_records_sent=0))
+        if hashed:
+            receipt["segment_memory"] = dict(segment_strategy=env["MGBFS_SEGMENT_STRATEGY"],
+                                              resident_codec="hash-exact-v1", remote_records_sent=0)
         if prime_span:
             assert env[DENSE_PRIME_PHASE_ENV] == "1"
             receipt["segment_memory"].update(
@@ -307,6 +346,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     monkeypatch.setattr(launch, "native_runtime", runtime)
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: capabilities)
     monkeypatch.setattr(launch, "native_query", native_query)
+    monkeypatch.setattr(autotune, "native_query", native_query)
     monkeypatch.setattr(distributed_launch, "native_query", native_query)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", preliminary)
@@ -317,6 +357,18 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     with _cluster_scope(placement, 5) as cluster, open_session(gpus=1) as session:
         report = cluster.traverse(session, graph, tmp_path / "bfs", "balanced", None)
 
+    if hashed:
+        assert not direct_queries and requests[-1].world == 1
+        assert {strategy for command, strategy, _ in hash_queries if command == "graph-plan"} == {"batch", "atomic"}
+        assert report["devices"] == [3] and report["layer_sizes"] == layers
+        execution = report["execution_selection"]
+        assert execution["selected"] == selected
+        assert execution["status"] == ("ADMISSION_ONLY_UNVERIFIED" if refused else "INCONCLUSIVE")
+        assert execution["speed_status"] == "UNVERIFIED"
+        assert execution["launch_segment_strategy"] == ("atomic" if refused else "batch")
+        if refused:
+            assert execution["excluded"]["balanced_default"]["status"] == "NATIVE_ADMISSION_REFUSED"
+        return
     assert direct_queries[-2:] == [("graph-plan", ["1", "auto", "8"]), ("graph-info", ["1", "auto", "8"])]
     if not prime_span:
         assert direct_queries == [("graph-plan", ["1", "auto"]), *direct_queries[-2:]]
