@@ -93,6 +93,26 @@ def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(arch
     assert prepared.request.deadline == 12345.0 and prepared.request.max_seconds == 300
     assert prepared.request.output is policy.TraversalOutput.requested(archive)
     assert prepared.excluded[policy.DENSE_PRIME_PHASE_ARM]["reason"] == "PRIME_PHASE_NATIVE_ABI_UNAVAILABLE"
+    from dataclasses import replace
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    context = {"native": "same-native-sha", "cuda": "same-cuda-sha"}
+    catalog = TraversalCatalog.freeze(
+        prepared.request, prepared.dense, prepared.dense_geometry, arms, prepared.excluded,
+        baseline=baseline, portfolio=True, resources={}, context=context,
+    )
+    peer_request = replace(prepared.request, deadline=54321.0)  # A peer's monotonic clock is not portable.
+    received = TraversalCatalog.receive(catalog.wire(), peer_request, context=context)
+    restored_baseline, restored_dense, geometry, restored, exclusions, enabled = received.plans({})
+    assert enabled and restored_baseline == baseline and restored_dense == prepared.dense
+    assert geometry == prepared.dense_geometry and restored == arms and exclusions == prepared.excluded
+    with pytest.raises(ValueError, match="TRAVERSAL_CATALOG_DIGEST"):
+        TraversalCatalog.receive(dict(catalog.wire(), payload=catalog.payload_json + " "), peer_request, context=context)
+    with pytest.raises(ValueError, match="TRAVERSAL_CATALOG_REQUEST_BINDING"):
+        TraversalCatalog.receive(catalog.wire(), replace(peer_request, output=policy.TraversalOutput.requested(not archive)),
+                                 context=context)
+    with pytest.raises(ValueError, match="TRAVERSAL_CATALOG_REQUEST_BINDING"):
+        TraversalCatalog.receive(catalog.wire(), peer_request, context=dict(context, cuda="other-cuda-sha"))
     unsupported = policy.TraversalRequest.build(
         graph, "balanced", "auto", request.output, {}, {}, {}, world=2, compact_allowed=True,
     )
@@ -3123,6 +3143,35 @@ def test_affine_grouped_pull_catalog_charges_exact_program_and_rejects_scalar_fa
     assert env["MGBFS_DENSE_XOR_PULL"] == "auto" and env["MGBFS_DENSE_XOR_PULL_GROUPED"] == "1"
     assert plans[scalar].memory.compile_launch({})[1]["MGBFS_DENSE_XOR_PULL_GROUPED"] == "0"
     assert plans[key].recipe.evidence()["xor_pull_grouped"] is True
+    import json
+    from dataclasses import replace
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    request = policy.TraversalRequest.build(graph, "balanced", "auto", policy.TraversalOutput.LAYER_COUNTS,
+                                           features, {}, {}, world=2, compact_allowed=True)
+    snapshot = TraversalCatalog.freeze(request, None, None, plans, {}, portfolio=True, resources={}, context={})
+    restored = TraversalCatalog.receive(snapshot.wire(), request, context={}).plans({})[3]
+    assert list(restored) == list(plans) and restored == plans
+    assert restored[key].recipe.operator is policy.AFFINE_BINARY_GENERATION
+    assert restored[key].recipe.evidence() == plans[key].recipe.evidence()
+    body = json.loads(snapshot.payload_json)
+    recipes = dict(body["arms"])
+    certificate_reference = recipes[key]["recipe"]["certificate"]
+    assert recipes[scalar]["recipe"]["certificate"] == certificate_reference
+    assert body["objects"][certificate_reference] == plan.recipe.certificate
+    # Stable registry IDs remain extensible; an incompatible peer must refuse
+    # before admission instead of reinterpreting a known ID's changed contract.
+    other = replace(policy.AFFINE_BINARY_GENERATION, receipt_field="unsupported-generation-receipt")
+    original_codecs = policy.DENSE_COORDINATE_CODECS
+    monkeypatch = pytest.MonkeyPatch()
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "DENSE_COORDINATE_CODECS", tuple(
+            replace(codec, generation_operators=tuple(other if op.key == other.key else op
+                                                      for op in codec.generation_operators))
+            for codec in original_codecs
+        ))
+        with pytest.raises(ValueError, match="TRAVERSAL_CATALOG_GENERATION_ABI"):
+            snapshot.plans({})
     assert key not in catalog(free=1127)  # 768B planes + 96B masks + 264B append.
     assert diagnostics["plans_excluded"][key]["minimum_storage_bytes_by_rank"] == [1128, 1128]
     assert key in catalog(free=1128)
@@ -3133,3 +3182,31 @@ def test_affine_grouped_pull_catalog_charges_exact_program_and_rejects_scalar_fa
                     move_deltas=[[0] * 12, [0] * 11 + [1]])
     # Distinct 2048-row source tiles have no shared source group.
     assert policy.affine_binary_pull_groups(separate, 1) is None
+
+
+def test_traversal_catalog_hydrates_only_agreed_local_history_resources():
+    from dataclasses import asdict, replace
+    from multigpubfs.host_memory import ColdHistoryBudget
+    from multigpubfs.memory_admission import TraversalArm, TraversalOutput, TraversalRequest, WorkerPlan
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    request = TraversalRequest.build(graph, "maxmemory", "auto", TraversalOutput.STATE_ARCHIVE,
+                                     {}, {}, {}, world=2, compact_allowed=True)
+    budgets = [ColdHistoryBudget(f"/rank-{rank}/history", 2 << 20, (rank + 1) << 28, (rank + 1) << 26)
+               for rank in range(2)]
+    context = dict(cold_history_budgets=[asdict(budget) for budget in budgets])
+    baseline = TraversalMemory("segmented24", "batch", "BASELINE", {})
+    cold = replace(baseline, workers=WorkerPlan(cold_history=budgets[0], reduce_generators="1"))
+    arms = {"history": TraversalArm(cold, "maxmemory")}
+    catalog = TraversalCatalog.freeze(request, None, None, arms, {}, baseline=baseline,
+                                      portfolio=True, resources={"cold": budgets[0]}, context=context)
+    peer = TraversalCatalog.receive(catalog.wire(), request, context=context)
+    restored = peer.plans({"cold": budgets[1]})[3]
+    assert restored["history"].memory.workers == replace(cold.workers, cold_history=budgets[1])
+    assert restored["history"].memory.compile_launch({})[1]["MGBFS_SEGMENT_HISTORY_DIRECTORY"] == budgets[1].directory
+    assert budgets[0].directory not in catalog.payload_json  # Only the slot, never the coordinator's path.
+    assert TraversalCatalog.freeze(request, None, None, restored, {}, baseline=baseline, portfolio=True,
+                                   resources={"cold": budgets[1]}, context=context).digest == catalog.digest
+    with pytest.raises(ValueError, match="TRAVERSAL_CATALOG_LOCAL_RESOURCE_UNAVAILABLE"):
+        peer.plans({})

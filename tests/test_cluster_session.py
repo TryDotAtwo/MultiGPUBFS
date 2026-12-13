@@ -345,6 +345,18 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "CERTIFIED_DENSE_LAYER", options)
     hash_memory = memory_admission.TraversalMemory("segmented24", "batch", "BOUNDED_HASH", {})
     ordinary_balanced = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
+    coordinator = current_thread()
+    catalog_compilations = []
+    preliminary = memory_admission.preliminary_traversal_candidates
+
+    def compile_catalog(request, load_inventory):
+        # A slower peer used to prune its catalog independently at its analysis
+        # deadline. It must consume the coordinator's exact executable snapshot.
+        assert current_thread() is coordinator
+        catalog_compilations.append(request)
+        return preliminary(request, load_inventory)
+
+    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", compile_catalog)
     classification_case = mode.startswith("default-")
     distinct_baselines = mode in {"distinct-baselines", "dense-refused"} or classification_case
     preflight_candidates = distributed_launch.preflight_execution_candidates
@@ -436,6 +448,10 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
         worker.join(5)
         assert not worker.is_alive()
         assert len(production) == 2 and all(preset == expected_preset for _, preset, _ in production)
+        assert len(catalog_compilations) == (0 if mode == "tune-off" else 1)
+        if catalog_compilations:
+            assert len(catalog_compilations[0].inventory) == 2
+            assert len(report["execution_selection"]["catalog_digest"]) == 64
         if mode in {"fits", "distinct-baselines"}:
             assert admitted == [1, 2]
             assert all(binding["plan"]["plan"] == {"shards": 2, "batch": 64} for _, _, binding in production)

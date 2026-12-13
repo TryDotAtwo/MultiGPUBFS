@@ -761,10 +761,39 @@ class Cluster:
         orbit_devices = tuple(preflight.get("orbit_devices", ()))
 
         if recipe is None:
-            baseline = memory = resolve(preset)
             dispatch_auto = (autotune and network and not manual and transport is None and packet_slots is None
                              and not policy_env["explicit_frontier_policy"])
-            if dispatch_auto:
+            if not dispatch_auto:
+                memory = resolve(preset)
+            else:
+                from .distributed_launch import _cold_profile_inventory
+                from .external_pilots import _EXECUTION_CONTROL_DRAIN_SECONDS
+                from .traversal_catalog import TraversalCatalog
+
+                # The remaining caller budget governs compilation and pilots. A
+                # single existing drain grace covers control delivery, not analysis.
+                catalog_control_deadline = (None if selection_deadline is None else time.perf_counter()
+                                            + max(0, selection_deadline - time.monotonic())
+                                            + _EXECUTION_CONTROL_DRAIN_SECONDS)
+
+                def catalog_wait():
+                    return ({} if catalog_control_deadline is None else
+                            dict(timeout=max(0, catalog_control_deadline - time.perf_counter()),
+                                 deadline=catalog_control_deadline))
+
+                def agree_catalog(catalog, label):
+                    self.store.put(label + f"/{rank}", catalog.digest, deadline=catalog_control_deadline)
+                    if rank == 0:
+                        votes = [self.store.get(label + f"/{peer}", **catalog_wait()) for peer in range(world)]
+                        if any(vote != catalog.digest for vote in votes):
+                            raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
+                        self.store.put(label, catalog.digest, deadline=catalog_control_deadline)
+                    if self.store.get(label, **catalog_wait()) != catalog.digest:
+                        raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
+
+                # Compilers may resolve memory lazily. Gather every row before
+                # peers wait for the coordinator, rather than rendezvous inside it.
+                load_inventory()
                 compact_allowed = world > 1 and packet_address is not None
                 request = TraversalRequest.build(
                     graph, preset, job["tune"], output_contract, capabilities, policy_env, manual,
@@ -772,47 +801,56 @@ class Cluster:
                     same_host=preflight.get("interval_generation_same_host", False), rank_nodes=rank_nodes,
                     max_seconds=job["max_seconds"], deadline=selection_deadline, inventory=inventory,
                 )
-                preliminary = preliminary_traversal_candidates(request, load_inventory)
-                candidate, geometry = preliminary.dense, preliminary.dense_geometry
-                coordinate_arms, distributed_rotation = preliminary.coordinate_arms, preliminary.rotation_arm
-                excluded.update(preliminary.excluded)
-                if geometry is not None and geometry[1]:
-                    memory = candidate
+                resources = dict(cold=cold_budget, tmpfs=tmpfs_budget)
+                catalog_context = dict(artifacts=artifacts, preflight=preflight)
                 enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
-                host_history = cold_budget is not None or tmpfs_budget is not None
-                local_portfolio = (world == 1 and (candidate is not None or bool(coordinate_arms))
-                                   and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
-                portfolio = (world > 1 or local_portfolio) and job["tune"] == "auto" and (
-                    enough_time or candidate is not None or coordinate_arms or distributed_rotation is not None
-                    or bool(orbit_devices) or host_history
-                )
+                cold_inventory = _cold_profile_inventory(inventory)
+                catalog_label = prefix + "execution-catalog"
+                if rank == 0:
+                    baseline = resolve(preset)
+                    preliminary = preliminary_traversal_candidates(request, load_inventory)
+                    candidate, geometry = preliminary.dense, preliminary.dense_geometry
+                    coordinate_arms, distributed_rotation = preliminary.coordinate_arms, preliminary.rotation_arm
+                    excluded.update(preliminary.excluded)
+                    host_history = cold_budget is not None or tmpfs_budget is not None
+                    local_portfolio = (world == 1 and (candidate is not None or bool(coordinate_arms))
+                                       and capabilities.get(LOCAL_DIRECT_RANK_ABI) is True)
+                    portfolio = ((world > 1 or local_portfolio) and job["tune"] == "auto"
+                                 and (enough_time or candidate is not None or coordinate_arms
+                                      or distributed_rotation is not None or bool(orbit_devices) or host_history)
+                                 and (cold_inventory is not None or candidate is not None or coordinate_arms
+                                      or distributed_rotation is not None or bool(orbit_devices) or host_history))
+                    configs = (preliminary.compile(
+                        baseline, resolve, balanced_key="balanced_default",
+                        host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
+                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, excluded=excluded,
+                    ) if portfolio else {})
+                    catalog = TraversalCatalog.freeze(
+                        request, candidate, geometry, configs, excluded, baseline=baseline,
+                        portfolio=portfolio, resources=resources, context=catalog_context,
+                    )
+                    self.store.put(catalog_label, catalog.wire(), deadline=catalog_control_deadline)
+                # Decode on the coordinator too, so no peer retains a different
+                # mutable object or independently deadline-pruned exact candidate.
+                catalog = TraversalCatalog.receive(self.store.get(catalog_label, **catalog_wait()), request,
+                                                   context=catalog_context)
+                baseline, candidate, geometry, configs, catalog_excluded, portfolio = catalog.plans(resources)
+                agree_catalog(catalog, catalog_label + "-agreement")
+                excluded.update(catalog_excluded)
+                memory = candidate if geometry is not None and geometry[1] else baseline
                 if portfolio:
                     from .distributed_launch import (
-                        _cold_profile_inventory, cache_external_execution_geometry, execution_cache_owner_pin_status,
+                        cache_external_execution_geometry, execution_cache_owner_pin_status,
                         profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
                     from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
                                                       prefer_admitted_orbit)
-
-                    cold_inventory = _cold_profile_inventory(load_inventory())
-                    portfolio = (cold_inventory is not None or candidate is not None or coordinate_arms
-                                 or distributed_rotation is not None or bool(orbit_devices) or host_history)
-                if portfolio:
                     from .memory_admission import (
                         TraversalArm, bind_traversal_recipe, choose_traversal_fallback, ranked_dense_owner_arms,
                     )
 
-                    # The preset arms use the same graph, ranks and full assignment.
-                    # Dense may also challenge the baseline on a bounded sampled prefix.
-                    deadline = min(bound for bound in (selection_deadline, time.monotonic() + automatic_selection_seconds(job["max_seconds"]))
-                                   if bound is not None)
+                    deadline = selection_deadline
                     certified = candidate if geometry is not None and geometry[1] else None
-                    configs = preliminary.compile(
-                        baseline, resolve, balanced_key="balanced_default",
-                        host_budget=lambda: preflight.get("mapped_hash_index_budget", 0),
-                        cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
-                        excluded=excluded,
-                    )
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     if DENSE_WEIGHTED_ROTATION_ARM in configs:
                         # Admission checks the default and then the orbit on a shared deadline.
@@ -842,7 +880,7 @@ class Cluster:
                                          for key, arm in owner_arms.items()},
                                 "evidence": owner_evidence,
                             })
-                        owner_choice = self.store.get(owner_label)
+                        owner_choice = self.store.get(owner_label, **catalog_wait())
                         owner_evidence = owner_choice["evidence"]
                         for key, arm in owner_choice["arms"].items():
                             workers = replace(candidate.workers, adjacent_rank=arm["adjacent_rank"])
@@ -876,10 +914,18 @@ class Cluster:
                                       if option in arm.memory.launch_options}
                                 for key, arm in challengers.items()
                             })
-                        for key, options in self.store.get(label).items():
+                        for key, options in self.store.get(label, **catalog_wait()).items():
                             memory_option = replace(base.memory, launch_options=dict(base.memory.launch_options, **options))
                             configs[key] = replace(base, memory=memory_option)
                             geometry_challengers.add(key)
+                    # Owner/layout/geometry proposals are also coordinator-built.
+                    # Confirm the complete executable snapshot before any native
+                    # candidate or cached/admission-only selection can consume it.
+                    final_catalog = TraversalCatalog.freeze(
+                        request, candidate, geometry, configs, excluded, baseline=baseline,
+                        portfolio=True, resources=resources, context=catalog_context,
+                    )
+                    agree_catalog(final_catalog, prefix + "execution-catalog-final-agreement")
                     geometry_by_arm = {
                         key: (options.get("shards"), options.get("_batch"))
                         for key, arm in configs.items()
@@ -1024,6 +1070,7 @@ class Cluster:
                         elif len(candidates) > 1 and cold_inventory is None:
                             choice["evidence"]["pilot_skip_reason"] = "COLD_INVENTORY_UNAVAILABLE"
                     execution = choice["evidence"]
+                    execution["catalog_digest"] = final_catalog.digest
                     if owner_evidence is not None:
                         execution["owner_layout_screening"] = owner_evidence
                     selected = prefer_admitted_orbit(preset, execution, orbit, world)
@@ -1162,7 +1209,7 @@ class Cluster:
             retry_launch = self.store.get(label, deadline=deadline)
             key, retry = admission_retry
             memory, launch_preset = retry.memory, retry.preset
-            execution = {name: execution[name] for name in ("cpu_prefix", "candidates", "excluded", "attempts")
+            execution = {name: execution[name] for name in ("cpu_prefix", "candidates", "excluded", "attempts", "catalog_digest")
                          if name in execution}
             execution.update(status="LIVE_ADMISSION_FALLBACK", selected=key, refused_candidate=selected,
                              admission=str(error), native_admission_code=error.native_code, speed_status="UNVERIFIED",
