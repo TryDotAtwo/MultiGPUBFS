@@ -1627,6 +1627,23 @@ pub fn bitmap_dense_affine_binary_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_affine_sparse_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        bitmap_dense_affine_coordinates_abi_ready()
+            && bitmap_dense_mixed_rank_abi_ready()
+            && !unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_dense_bitmap_affine_sparse_abi_v1\0".as_ptr().cast(),
+                )
+            }
+            .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn segmented_compact_csr_split_local_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

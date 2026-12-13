@@ -1674,6 +1674,7 @@ struct BitmapState {
     prime_phase_span: Option<serde_json::Value>,
     affine_coordinates: Option<serde_json::Value>,
     affine_binary_generation: Option<serde_json::Value>,
+    affine_sparse_generation: Option<serde_json::Value>,
     _symbols: Buffer,
     _counts: Buffer,
     bits: RawBuffer,
@@ -2591,6 +2592,13 @@ impl SegmentedDistributedBfs {
             let affine_adapter = AffineRank::requested()?;
             let affine_layout = AffineRank::requested_layout()?;
             let affine_binary = AffineRank::binary_requested()?;
+            let affine_sparse = AffineRank::sparse_requested()?;
+            if affine_sparse && affine_binary {
+                return Err("BITMAP_AFFINE_GENERATION_OPTIONS_CONFLICT".into());
+            }
+            if affine_sparse && affine_adapter.is_none() {
+                return Err("BITMAP_AFFINE_SPARSE_REQUIRES_AFFINE_CODEC".into());
+            }
             if affine_binary && affine_adapter.is_none() {
                 return Err("BITMAP_AFFINE_BINARY_REQUIRES_AFFINE_CODEC".into());
             }
@@ -2621,7 +2629,8 @@ impl SegmentedDistributedBfs {
                 | (affine_code << 24)
                 | (u64::from(affine_layout.is_some()) << 26)
                 | (u64::from(affine_adapter == Some("matrix-structural")) << 27)
-                | (u64::from(affine_binary) << 28);
+                | (u64::from(affine_binary) << 28)
+                | (u64::from(affine_sparse) << 29);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -2733,6 +2742,28 @@ impl SegmentedDistributedBfs {
                         .as_ref()
                         .ok_or("BITMAP_AFFINE_BINARY_REQUIRES_AFFINE_CODEC")?
                         .binary_program()?,
+                )
+            } else {
+                None
+            };
+            let affine_sparse_program = if affine_sparse {
+                if !crate::segmented_strategy::bitmap_dense_affine_sparse_abi_ready() {
+                    return Err("BITMAP_AFFINE_SPARSE_NATIVE_ABI_MISSING".into());
+                }
+                if std::env::var("MGBFS_DENSE_XOR_PULL_GROUPED").as_deref() == Ok("1") {
+                    return Err("BITMAP_AFFINE_SPARSE_GROUPED_PULL_UNSUPPORTED".into());
+                }
+                if matches!(
+                    action_option("MGBFS_DENSE_XOR_PULL").as_deref(),
+                    Ok("1" | "auto" | "mixed" | "mixed-density" | "mixed-auto")
+                ) {
+                    return Err("BITMAP_AFFINE_SPARSE_PULL_UNSUPPORTED".into());
+                }
+                Some(
+                    affine_bitmap
+                        .as_ref()
+                        .ok_or("BITMAP_AFFINE_SPARSE_REQUIRES_AFFINE_CODEC")?
+                        .sparse_program()?,
                 )
             } else {
                 None
@@ -3356,6 +3387,7 @@ impl SegmentedDistributedBfs {
             let mut dense_pull = None;
             let mut mixed_rank_action = false;
             let mut affine_binary_generation = None;
+            let mut affine_sparse_generation = None;
             let mut certified_xor_domain = None;
             let mut xor_span_layout = None;
             let span_available = std::env::var("MGBFS_DENSE_XOR_SPAN").as_deref() != Ok("0")
@@ -3382,7 +3414,12 @@ impl SegmentedDistributedBfs {
                         .as_ref()
                         .map(|binary| (binary.words.clone(), binary.mixed))
                         .or_else(|| {
-                            if affine_binary {
+                            affine_sparse_program
+                                .as_ref()
+                                .map(|sparse| (sparse.words.clone(), true))
+                        })
+                        .or_else(|| {
+                            if affine_binary || affine_sparse {
                                 None
                             } else {
                                 affine.transition_program().map(|program| (program, true))
@@ -3399,6 +3436,9 @@ impl SegmentedDistributedBfs {
                                 certified_xor_domain = Some(affine.size());
                             }
                             affine_binary_generation = affine_binary_program
+                                .as_ref()
+                                .map(|program| program.describe(affine));
+                            affine_sparse_generation = affine_sparse_program
                                 .as_ref()
                                 .map(|program| program.describe(affine));
                         }
@@ -3555,6 +3595,9 @@ impl SegmentedDistributedBfs {
             }
             if affine_binary && affine_binary_generation.is_none() {
                 return Err("BITMAP_AFFINE_BINARY_REQUIRES_DIRECT_RANK".into());
+            }
+            if affine_sparse && affine_sparse_generation.is_none() {
+                return Err("BITMAP_AFFINE_SPARSE_REQUIRES_DIRECT_RANK".into());
             }
             if product_requested == Some(true) && product_program.is_none() {
                 return Err(
@@ -3779,6 +3822,7 @@ impl SegmentedDistributedBfs {
             }
             descriptor["bitmap_affine_binary_generation"] =
                 serde_json::json!(affine_binary_generation);
+            descriptor["bitmap_affine_sparse_generation"] = serde_json::json!(affine_sparse_generation);
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull
@@ -3862,6 +3906,7 @@ impl SegmentedDistributedBfs {
                 rotation,
                 affine_bitmap,
                 affine_binary_generation,
+                affine_sparse_generation,
             ))
         })();
         let descriptor = config.as_ref().ok().map(|x| &x.12);
@@ -3899,6 +3944,7 @@ impl SegmentedDistributedBfs {
             rotation,
             affine_bitmap,
             affine_binary_generation,
+            affine_sparse_generation,
         ) = config?;
         let generation_topology_error = if interval_generation_v2 {
             Some("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS")
@@ -4771,6 +4817,7 @@ impl SegmentedDistributedBfs {
                     dense,
                     affine_coordinates: affine_bitmap.as_ref().map(AffineRank::describe),
                     affine_binary_generation,
+                    affine_sparse_generation,
                     prime_phase_span: bitmap_domain.as_ref().and_then(|domain| domain.prime_phase_span()).map(|span| {
                         serde_json::json!({"prime":span.prime,"rank":span.basis.len(),
                             "component_indices":span.component_indices,"pivot_columns":span.pivot_columns,
@@ -6138,6 +6185,13 @@ impl SegmentedDistributedBfs {
             .and_then(|bitmap| bitmap.affine_binary_generation.as_ref())
         {
             out["bitmap_affine_binary_generation"] = binary.clone();
+        }
+        if let Some(sparse) = self
+            .bitmap
+            .as_ref()
+            .and_then(|bitmap| bitmap.affine_sparse_generation.as_ref())
+        {
+            out["bitmap_affine_sparse_generation"] = sparse.clone();
         }
         if self.dense_pull_unseen_by_rank.is_some() && self.plan.shards == 1 {
             if let Some((bitmap, pull)) = self

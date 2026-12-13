@@ -205,7 +205,7 @@ jobs:
               if os.environ['FRESH_TARGET']:
                   required += ('bitmap_dense_cyclic_phase_v1', 'bitmap_dense_prime_phase_span_v1', 'bitmap_dense_affine_coordinates_v1',
                                'bitmap_dense_affine_layout_v1', 'bitmap_dense_matrix_structural_v1',
-                               'bitmap_dense_affine_binary_v1', 'bitmap_dense_xor_grouped_pull_v1',
+                               'bitmap_dense_affine_binary_v1', 'bitmap_dense_affine_sparse_v1', 'bitmap_dense_xor_grouped_pull_v1',
                                'segmented_compact_csr_split_local_v1')
               if os.environ['REBUILD_CLI'] != 'true' or os.environ.get('REUSE_MATCHING_CUDA') == '1':
                   required += ('bitmap_dense_ranked_colors_v1', 'bitmap_dense_xor_constant_orbits_v1')

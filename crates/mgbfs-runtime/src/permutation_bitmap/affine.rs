@@ -10,6 +10,8 @@ pub(crate) const PROGRAM_TAG: u64 = u64::MAX;
 mod binary;
 #[path = "affine_layout.rs"]
 mod layout;
+#[path = "affine_sparse.rs"]
+mod sparse;
 #[path = "matrix_structural.rs"]
 mod structural;
 // Ambient physical width is independent of the compressed scalar rank width.
@@ -674,7 +676,7 @@ mod tests {
         }
     }
     // Independent consumer for the tagged flat program used by the CUDA route.
-    fn step(program: &[u64], label: usize, mut rank: u64) -> u64 {
+    pub(super) fn step(program: &[u64], label: usize, mut rank: u64) -> u64 {
         assert_eq!(program[0], u64::MAX);
         let (p, r, g) = (program[1], program[2] as usize, program[3] as usize);
         assert!(label < g);
@@ -883,6 +885,11 @@ mod tests {
     }
     fn compare_plan(graph: &GraphDefinitionV2, plan: AffineRank, count: usize) -> AffineRank {
         let program = plan.transition_program().unwrap();
+        let sparse = plan.sparse_program().unwrap();
+        assert_eq!(
+            sparse.describe(&plan)["original_generators"],
+            graph.generator_names.len()
+        );
         let binary = (plan.prime == 2).then(|| plan.binary_program().unwrap());
         if let Some(binary) = &binary {
             assert_eq!(
@@ -927,6 +934,7 @@ mod tests {
                 assert_eq!(plan.rank(&state).unwrap(), code);
                 for label in 0..graph.generator_names.len() {
                     let target = step(&program, label, code);
+                    assert_eq!(sparse::step(&sparse, label, code), target);
                     if let Some(binary) = &binary {
                         assert_eq!(binary_step(binary, label, code), target);
                     }
@@ -999,6 +1007,126 @@ mod tests {
         assert_eq!(
             reset.binary_program().unwrap().describe(&reset)["mode"],
             "tagged-affine-v1"
+        );
+        assert_eq!(
+            reset.sparse_program().unwrap().describe(&reset)["mode"],
+            "tagged-affine-v1"
+        );
+    }
+    fn independent_phase_fixture(p: usize, blocks: usize, periodic: bool) -> GraphDefinitionV2 {
+        let n = p * if periodic { 2 } else { 1 };
+        let mut start = Vec::new();
+        for block in 0..blocks {
+            for i in 0..n {
+                start.push(if i % p == 0 {
+                    (1i64 << 40) + block as i64
+                } else {
+                    -40 - block as i64
+                });
+            }
+        }
+        let mut moves = Vec::new();
+        for block in 0..blocks {
+            for reflection in [false, true] {
+                let mut action: Vec<_> = (0..start.len() as u32).collect();
+                for i in 0..n {
+                    let target = if reflection {
+                        (n - i) % n
+                    } else {
+                        (i + 1) % n
+                    };
+                    action[block * n + i] = (block * n + target) as u32;
+                }
+                moves.push(action);
+            }
+        }
+        make_graph(
+            start,
+            GraphAction::Permutation {
+                degree: (blocks * n) as u32,
+                generators: moves,
+            },
+        )
+    }
+    #[test]
+    fn prime_sparse_rows_match_original_actions_layers_labels_and_layout() {
+        for p in [3usize, 5, 7] {
+            let mut graph = independent_phase_fixture(p, 3, true);
+            if let GraphAction::Permutation { generators, .. } = &mut graph.action {
+                generators.push(generators[0].clone());
+                generators.push((0..graph.start.len() as u32).collect());
+            }
+            graph.generator_names.push("duplicate-rotation".into());
+            graph.generator_names.push("identity".into());
+            assert_eq!(graph.successor(&graph.start, 1).unwrap(), graph.start);
+            let plan = compare_original(&graph, "cyclic", p.pow(3));
+            assert_eq!(plan.basis.len(), 3);
+            let program = plan.sparse_program().unwrap();
+            let receipt = program.describe(&plan);
+            assert_eq!(receipt["mode"], "prime-delta-rows-v1");
+            assert_eq!(receipt["program_words"], 49);
+            assert_eq!(
+                receipt["changed_rows"],
+                serde_json::json!([0, 1, 0, 1, 0, 1, 0, 0])
+            );
+            assert_eq!(receipt["nonzero_coefficients"], receipt["changed_rows"]);
+            assert_eq!(
+                receipt["nonzero_biases"],
+                serde_json::json!([1, 0, 1, 0, 1, 0, 1, 0])
+            );
+            // Both transformed rows read the old first digit. Sequential
+            // in-place updates would change the second row's source value.
+            let q = vec![vec![1, 1, 0], vec![1, 2, 0], vec![0, 0, 1]];
+            let inverse = vec![
+                vec![2, p as u32 - 1, 0],
+                vec![p as u32 - 1, 1, 0],
+                vec![0, 0, 1],
+            ];
+            let changed = plan
+                .clone()
+                .with_layout(&layout_request(&plan, &q, &inverse, &[]), 1)
+                .unwrap();
+            assert_eq!(
+                changed.sparse_program().unwrap().describe(&changed)["mode"],
+                "prime-delta-rows-v1"
+            );
+            compare_plan(&graph, changed, p.pow(3));
+        }
+    }
+    #[test]
+    fn prime_sparse_program_removes_full_matrix_word_limit_without_changing_domain() {
+        let graph = independent_phase_fixture(3, 18, false);
+        graph.validate().unwrap();
+        let plan = AffineRank::compile(&graph, "cyclic").unwrap();
+        assert_eq!(plan.size(), 3u64.pow(18));
+        assert_eq!(plan.basis.len(), 18);
+        assert!(plan.transition_program().is_none());
+        let program = plan.sparse_program().unwrap();
+        assert_eq!(program.describe(&plan)["mode"], "prime-delta-rows-v1");
+        assert_eq!(program.words.len(), 221);
+        // This is a compilation-boundary witness, not a second large BFS.
+        // Check real original actions at rank and owner-interval boundaries.
+        for code in [0, 1, 3u64.pow(17) - 1, 3u64.pow(17), plan.size() - 1] {
+            let state = plan.unrank(code).unwrap();
+            assert_eq!(plan.rank(&state).unwrap(), code);
+            for label in 0..graph.generator_names.len() {
+                let child = graph.successor(&state, label).unwrap();
+                let target = sparse::step(&program, label, code);
+                assert_eq!(plan.unrank(target).unwrap(), child);
+                assert_eq!(plan.rank(&child).unwrap(), target);
+            }
+        }
+        let mut malformed = plan.clone();
+        malformed.move_linear[0][0][0] = malformed.prime;
+        assert_eq!(
+            malformed.sparse_program().err(),
+            Some("BITMAP_AFFINE_SPARSE_PROGRAM_SHAPE")
+        );
+        let mut overflow = plan.clone();
+        overflow.basis.resize(41, vec![0; 18]);
+        assert_eq!(
+            overflow.sparse_program().err(),
+            Some("BITMAP_AFFINE_DOMAIN_OVERFLOW")
         );
     }
     fn phase_fixture(p: usize, periodic: bool) -> GraphDefinitionV2 {
