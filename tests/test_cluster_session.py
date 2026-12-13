@@ -1239,11 +1239,12 @@ def test_caught_dispatch_error_closes_generation(tmp_path, monkeypatch):
         peers[0].store.close()
 
 
-@pytest.mark.parametrize("rank_local_budgets", [True, False])
-def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypatch, rank_local_budgets):
+@pytest.mark.parametrize("rank_local_budgets,sparse_mismatch", [(True, False), (False, False), (True, True)])
+def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypatch, rank_local_budgets,
+                                                           sparse_mismatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from multigpubfs import distributed_launch, launch, native_distribution
+    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     coordinator = current_thread()
@@ -1254,11 +1255,15 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
         "segmented_network_agreement_v1": True,
         "segmented_exact_cold_history_v1": True,
         "segmented_exact_cold_history_rank_budget_v1": rank_local_budgets,
+        memory_admission.BITMAP_AFFINE_SPARSE_ABI: True,
     }
 
     def runtime(*_args, **_options):
         rank = int(current_thread() is not coordinator)
-        return "native", dict(zip(keys, (directories[rank], *limits[rank])))
+        env = dict(zip(keys, (directories[rank], *limits[rank])))
+        if sparse_mismatch:
+            env[memory_admission.DENSE_AFFINE_SPARSE_ENV] = str(rank)
+        return "native", env
 
     launched = {}
 
@@ -1280,7 +1285,7 @@ def test_cold_history_budget_agreement_preserves_old_workers(tmp_path, monkeypat
     try:
         with ThreadPoolExecutor(1) as pool:
             worker = pool.submit(peers[1].serve)
-            if rank_local_budgets:
+            if rank_local_budgets and not sparse_mismatch:
                 report = peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk",
                                            "maxmemory", None)
                 assert report["cluster_memory_backend"] == "segmented24"
