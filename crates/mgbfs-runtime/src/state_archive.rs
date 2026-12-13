@@ -1,4 +1,6 @@
 //! Stream exact rank-local distance layers to a seekable disk archive.
+mod payload;
+
 use mgbfs_core::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -75,6 +77,7 @@ pub(crate) struct StateArchive {
     stage_seconds: f64,
     visitor_seconds: f64,
     staged_layers: u64,
+    payload_timings: payload::Timings,
 }
 
 fn io(stage: &'static str) -> impl FnOnce(std::io::Error) -> String {
@@ -152,6 +155,7 @@ impl StateArchive {
             stage_seconds: 0.0,
             visitor_seconds: 0.0,
             staged_layers: 0,
+            payload_timings: payload::Timings::default(),
         })
     }
 
@@ -166,6 +170,17 @@ impl StateArchive {
         depth: u64,
         row_count: u64,
         alphabet: Option<&[i64]>,
+        visit: impl FnOnce(&mut dyn FnMut(&[Vec<i64>]) -> Result<()>) -> Result<()>,
+    ) -> Result<PendingLayer> {
+        self.stage_with_pipeline(depth, row_count, alphabet, None, visit)
+    }
+
+    fn stage_with_pipeline(
+        &mut self,
+        depth: u64,
+        row_count: u64,
+        alphabet: Option<&[i64]>,
+        pipelined: Option<bool>,
         visit: impl FnOnce(&mut dyn FnMut(&[Vec<i64>]) -> Result<()>) -> Result<()>,
     ) -> Result<PendingLayer> {
         let stage_started = std::time::Instant::now();
@@ -203,44 +218,25 @@ impl StateArchive {
                 return Err(format!("{DISK_BUDGET}: rank {} depth {depth}", self.rank));
             }
         }
-        let mut state_hash = self.state_hash.clone();
-        let mut layer_hash = Sha256::new();
-        let mut remaining = row_count;
-        let visit_started = std::time::Instant::now();
-        let mut callback_seconds = 0.0;
-        let visited = visit(&mut |batch| {
-            let callback_started = std::time::Instant::now();
-            remaining = remaining
-                .checked_sub(batch.len() as u64)
-                .ok_or("STATE_ARCHIVE_ROW_COUNT")?;
-            self.buffer.clear();
-            for row in batch {
-                if row.len() != self.width as usize {
-                    return Err("STATE_ARCHIVE_ROW_WIDTH".into());
-                }
-                for &value in row {
-                    let symbol = match alphabet {
-                        Some(alphabet) => *usize::try_from(value)
-                            .ok()
-                            .and_then(|index| alphabet.get(index))
-                            .ok_or("STATE_ARCHIVE_ALPHABET_INDEX")?,
-                        None => value,
-                    };
-                    self.buffer.extend_from_slice(&symbol.to_le_bytes());
-                }
-            }
-            self.states.write_all(&self.buffer).map_err(io("WRITE"))?;
-            layer_hash.update(&self.buffer);
-            state_hash.update(&self.buffer);
-            callback_seconds += callback_started.elapsed().as_secs_f64();
-            Ok(())
-        });
-        let visitor_seconds = (visit_started.elapsed().as_secs_f64() - callback_seconds).max(0.0);
-        visited?;
-        if remaining != 0 {
-            return Err("STATE_ARCHIVE_ROW_COUNT".into());
-        }
-        let digest = format!("{:x}", layer_hash.finalize());
+        // Keep small layers inline. For a multi-slab layer the GPU visitor
+        // fills the next bounded slab while the writer consumes the previous.
+        // Joining precedes the index, durability fence and collective vote.
+        let payload = payload::write_payloads(
+            &mut self.states,
+            &mut self.buffer,
+            payload::Plan {
+                width: self.width as usize,
+                rows: row_count,
+                alphabet,
+                pipelined: pipelined.unwrap_or_else(|| {
+                    payload::pipeline_admitted(self.width as usize, row_count, self.world)
+                }),
+            },
+            self.state_hash.clone(),
+            visit,
+        )?;
+        let state_hash = payload.state_hash;
+        let digest = format!("{:x}", payload.layer_hash.finalize());
         layer.sha256 = &digest;
         let mut record = serde_json::to_vec(&layer).map_err(|err| err.to_string())?;
         record.push(b'\n');
@@ -254,8 +250,9 @@ impl StateArchive {
         let mut index_hash = self.index_hash.clone();
         index_hash.update(&record);
         self.stage_seconds += stage_started.elapsed().as_secs_f64();
-        self.visitor_seconds += visitor_seconds;
+        self.visitor_seconds += payload.visitor_seconds;
         self.staged_layers += 1;
+        self.payload_timings.merge(payload.timings);
         Ok(PendingLayer {
             state_bytes,
             index_bytes,
@@ -272,7 +269,9 @@ impl StateArchive {
             "stage_seconds":self.stage_seconds,
             "visitor_seconds":self.visitor_seconds,
             "cpu_stage_seconds":(self.stage_seconds-self.visitor_seconds).max(0.0),
-            "cpu_stage_scope":"serialize/hash/write/index/sync; visitor excludes its CPU callback"
+            "cpu_stage_scope":"wall residual outside visitor; includes serialize/wait/drain/index/sync; concurrent writer may overlap visitor",
+            "payload_pipeline":self.payload_timings,
+            "payload_pipeline_scope":"successful stages; writer write/hash, producer serialize/wait and visitor intervals may overlap; payload buffers return after their last CPU read"
         })
     }
 
@@ -412,6 +411,38 @@ mod tests {
             assert_eq!(index[0]["byte_offset"], 0);
             assert_eq!(index[1]["rows"], 0);
             assert_eq!(index[1]["byte_offset"], 16);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_multi_slab_layer_is_joined_before_discard_and_next_stage() -> Result<()> {
+        with_archive_root(|root| {
+            let mut writer = StateArchive::create(root, "graph", 0, 1, 1, None)?;
+            let first = writer.stage(0, 1, None, |emit| emit(&[vec![3]]))?;
+            writer.accept(first);
+            let batch = vec![vec![i64::MIN]; CHUNK_BYTES / 8];
+            assert!(writer
+                .stage_with_pipeline(1, 3 * batch.len() as u64, None, Some(true), |emit| {
+                    emit(&batch)?;
+                    emit(&batch)?;
+                    emit(&batch)?;
+                    Err("injected visitor stop".into())
+                })
+                .is_err());
+            writer.discard()?;
+            let second = writer.stage(1, 1, None, |emit| emit(&[vec![4]]))?;
+            writer.accept(second);
+            writer.release_finalization_reserve()?;
+            let descriptor = writer.finish("INCOMPLETE")?;
+            let states = fs::read(root.join(DIRECTORY).join(STATES)).unwrap();
+            assert_eq!(states, [3i64.to_le_bytes(), 4i64.to_le_bytes()].concat());
+            assert_eq!(descriptor["completed_through_depth"], 1);
+            assert_eq!(descriptor["rows"], 2);
+            assert_eq!(
+                descriptor["states"]["sha256"],
+                format!("{:x}", Sha256::digest(&states))
+            );
             Ok(())
         })
     }
