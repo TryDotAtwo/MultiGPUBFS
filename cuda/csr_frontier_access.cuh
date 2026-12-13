@@ -41,4 +41,39 @@ __device__ __forceinline__ uint64_t scalar_destination(
     return destinations[first + (edge - prefix[owner])];
 }
 
+// Every lane of a full warp calls this helper with the same aligned row.
+// Even unused tail lanes participate in the shuffles. The caller validates
+// the whole window against prefix[parent_rows] before reading destinations.
+__device__ __forceinline__ uint64_t warp_destination(
+    CsrGatherView view, uint64_t aligned_row, uint32_t rows) {
+    constexpr uint32_t full = 0xffffffffu;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t valid = uint32_t(min(uint64_t(32), uint64_t(rows) - aligned_row));
+    const uint64_t edge = view.edge_begin + aligned_row;
+    uint32_t first = 0;
+    uint64_t first_end = 0;
+    if (lane == 0) {
+        first = edge_owner(view.prefix, edge, 0, view.parent_rows);
+        first_end = view.prefix[first + 1];
+    }
+    first = __shfl_sync(full, first, 0);
+    first_end = __shfl_sync(full, first_end, 0);
+    const uint64_t last_edge = edge + valid - 1;
+    if (last_edge < first_end) {
+        uint64_t csr_edge = 0;
+        if (lane == 0)
+            csr_edge = view.offsets[view.parents[first]] + edge - view.prefix[first];
+        csr_edge = __shfl_sync(full, csr_edge, 0);
+        return lane < valid ? view.destinations[csr_edge + lane] : UINT64_MAX;
+    }
+    uint32_t last = 0;
+    if (lane == 31) last = edge_owner(view.prefix, last_edge, first + 1, view.parent_rows);
+    last = __shfl_sync(full, last, 31);
+    if (lane >= valid) return UINT64_MAX;
+    const uint64_t lane_edge = edge + lane;
+    const uint32_t owner = lane_edge < first_end ? first
+        : edge_owner(view.prefix, lane_edge, first + 1, last);
+    return view.destinations[view.offsets[view.parents[owner]] + lane_edge - view.prefix[owner]];
+}
+
 }  // namespace mgbfs_csr

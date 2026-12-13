@@ -12,6 +12,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include "csr_frontier_access.cuh"
+#include "dense_bitmap_active.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -716,6 +717,47 @@ __global__ void csr_prepare_rank_routes(
     DenseAdjacentRankArgs args, CsrGatherView view, const uint64_t* owner_ends,
     uint32_t* keys, uint32_t* origins, uint64_t* identities) {
     dense_prepare_rank_routes<false>(args, view, owner_ends, keys, origins, identities, nullptr, 0);
+}
+
+__global__ void csr_prepare_split_rank_routes(
+    DenseAdjacentRankArgs args, CsrGatherView view, const uint64_t* owner_ends,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
+    const uint64_t end = owner_ends[args.owner];
+    const uint64_t total = view.prefix[view.parent_rows];
+    // Fail before authoritative claims if the whole source window is invalid.
+    if (end <= begin || end > args.domain || end - begin != args.owner_rows ||
+        owner_ends[args.world - 1] != args.domain || view.edge_begin > total ||
+        uint64_t(args.parents) > total - view.edge_begin) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) atomicOr(args.error, 8u);
+        return;
+    }
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint64_t aligned = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x - lane;
+         aligned < args.parents; aligned += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t id = mgbfs_csr::warp_destination(view, aligned, args.parents);
+        const uint64_t row = aligned + lane;
+        if (row < args.parents) {
+            uint32_t owner = args.world;
+            if (id >= args.domain) {
+                atomicOr(args.error, 8u);
+            } else if (id >= begin && id < end) {
+                // This is the same authoritative claim as the RX owner. Only
+                // source-local endpoints can take this path; remote IDs remain
+                // unclaimed until the destination consumes the packet.
+                mgbfs_dense_claim(visited, frontier, banks, id - begin, accepted);
+            } else {
+                owner = mgbfs_weighted_bitmap_owner(id, owner_ends, args.world);
+                if (owner >= args.world) atomicOr(args.error, 8u);
+            }
+            // Locals sort into the discard bucket. Existing filtered scatter
+            // compacts exactly the remote prefix; no temporary ID array.
+            keys[row] = owner;
+            origins[row] = uint32_t(row);
+            identities[row] = id;
+        }
+    }
 }
 
 __global__ void dense_stage_local_preexpanded_ranks(
@@ -1430,6 +1472,27 @@ extern "C" int mgbfs_segmented_compact_csr_fused_fill_v1(
             csr_prepare_rank_routes<<<blocks, 256, 0, route_stream>>>(
                 *input, *view, owner_ends, keys, origins, ids);
         });
+}
+
+extern "C" int mgbfs_segmented_compact_csr_split_local_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, const CsrGatherView* view,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    if (!input || !owner_ends || !view || input->degree || view->reserved ||
+        input->parents > input->queue_capacity ||
+        !view->parents || !view->offsets || !view->destinations || !view->prefix ||
+        !view->parent_rows || view->parent_rows > mgbfs_csr::max_parent_rows ||
+        input->parent_locals != view->parents || view->edge_begin > UINT64_MAX - input->parents ||
+        !visited || !frontier || !accepted || !mgbfs_dense_banks(banks))
+        return int(cudaErrorInvalidValue);
+    // The full bounded filtered workspace, output and queue capacity are
+    // validated by the launcher before it invokes a single claim.
+    return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
+        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+                    uint32_t* origins, uint64_t* ids) {
+            csr_prepare_split_rank_routes<<<blocks, 256, 0, route_stream>>>(
+                *input, *view, owner_ends, visited, frontier, banks, accepted, keys, origins, ids);
+        }, {0, nullptr, true});
 }
 
 // Reuse the stock route's scratch for at most 16 block counters. The two
