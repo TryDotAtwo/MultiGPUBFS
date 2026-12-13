@@ -7,7 +7,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from multigpubfs import GraphDefinition, open_session
-from multigpubfs import api, distributed_launch, execution_selection, gpu_memory, profile_selection, _topspin
+from multigpubfs import api, distributed_launch, execution_selection, gpu_memory, host_memory, profile_selection, _topspin
 from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV
 from multigpubfs.memory_admission import TraversalMemory
 from multigpubfs.traversal_receipt import write_state_archive
@@ -20,10 +20,18 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
     memory = TraversalMemory('segmented24', 'batch', 'DEFAULT_HASH', {})
     features = dict(graph_save_all_states_v1=True, graph_profile_state_archive_v1=True,
                     graph_state_archive_rank_budget_v1=True, segmented_warp_hash_safe_v1=True,
+                    segmented_exact_cold_history_v1=True, segmented_exact_exchange_v1=True,
                     segmented_hash_series_v1=True, segmented_strategies_v1={'batch': True, 'warp': True})
     inventory = [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30,
                       additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for device in range(2)]
-    pilots, launches, admissions = [], [], []
+    pilots, launches, admissions, cold_directories = [], [], [], []
+
+    def cold_inventory(directory):
+        # Actual82ed default-output failure: an admitted but unselected cold
+        # candidate followed each run-* parent, poisoning the request identity.
+        cold_directories.append(str(directory.resolve()))
+        return dict(node='node-a', directory=cold_directories[-1], ram_bytes=1 << 30,
+                    disk_bytes=(8 << 30) - len(launches) * (32 << 20))
 
     def plan():
         phase = len(launches)
@@ -44,6 +52,7 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
 
     def choose(_graph, candidates, *_args, **options):
         assert options['save_all_states'] is True and 'current' in candidates
+        assert 'hash_cold_history' in candidates
         pilots.append(tuple(candidates))
         geometry = [{key: row[key] for key in ('world', 'shards', 'batch', 'queue_capacity', 'capacity', 'state_bytes')}
                     for row in plan()['rank_plans']]
@@ -98,10 +107,13 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
     monkeypatch.setattr(execution_selection, 'choose_execution', choose)
     monkeypatch.setattr(gpu_memory, 'sample_local_peak', lambda *_a: nullcontext({}))
     monkeypatch.setattr(profile_selection, 'registry_source', lambda *_a: None)
+    monkeypatch.setattr(host_memory, 'cold_history_inventory', cold_inventory)
 
     with open_session(devices=(0, 1), output_root=tmp_path, tune='auto') as session:
         first = session.bfs(graph, save_all_states=True)
         second = session.bfs(graph, save_all_states=True)
+        assert str(first.output.parent) != str(second.output.parent)
+        assert cold_directories[0] != cold_directories[1]
         replay = second.report['execution_selection']
         assert replay['reused'] and replay['production_hash_recipe_confirmed']
         assert replay['production_archive_prefix_confirmed'] and replay['production_geometry_confirmed']

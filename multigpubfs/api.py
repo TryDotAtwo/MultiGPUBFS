@@ -105,7 +105,10 @@ def _execution_arm_identity(arm, *, options=True):
     if not options and workers.cold_history is not None:
         cold = workers.cold_history
         workers = replace(workers, cold_history=replace(
-            cold, ram_bytes=0, disk_bytes=0,
+            # An unselected automatic scratch destination follows output.parent.
+            # The selected arm still compares its complete directory and limits
+            # below (options=True), and explicit request paths remain in env.
+            cold, directory="", ram_bytes=0, disk_bytes=0,
             archive_disk_bytes=None if cold.archive_disk_bytes is None else 0,
             tmpfs_bytes=None if cold.tmpfs_bytes is None else 0,
         ))
