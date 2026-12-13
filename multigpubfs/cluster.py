@@ -287,6 +287,14 @@ class Cluster:
             return solve(graph, devices=(self._local_device(),), output=output, distributed=distributed,
                          _started=started, **job["options"])
 
+        from .execution_selection import initial_selection_deadline, selection_phase_deadline
+
+        # Absolute clocks are local to the coordinator. Peers receive a relative
+        # lease and later clamp it to the coordinator's remaining discovery time.
+        startup = job.get("selection_budget")
+        inherited = (None if startup is None else startup["coordinator_deadline"]
+                     if self.placement.rank == 0 else time.monotonic() + startup["seconds"])
+        selection_deadline = initial_selection_deadline(job["tune"], job["max_seconds"], deadline=inherited)
         self.close_path()
         from .api import _traversal_exchange_env
         from .autotune import _configuration_digest
@@ -397,7 +405,6 @@ class Cluster:
         strategies = capabilities.get("segmented_strategies_v1")
         artifacts = _native_artifact_hashes(native, env) if world > 1 else None
         from ._topspin import dihedral_request, dihedral_storage_candidates, rotation_execution_candidates
-        from .execution_selection import automatic_selection_seconds
 
         automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
                                and not policy_env["explicit_frontier_policy"])
@@ -409,8 +416,6 @@ class Cluster:
         orbit = dihedral_request(graph, job["max_seconds"]) if automatic_execution else None
         rotations = (rotation_execution_candidates(graph, job["max_seconds"], job["preset"], env)
                      if automatic_execution and not save_all_states else {})
-        selection_deadline = (time.monotonic() + automatic_selection_seconds(job["max_seconds"])
-                              if automatic_execution else None)
         orbit_identity = None
         two_way_interval_generation = (
             automatic_execution and not save_all_states and world == 2
@@ -559,7 +564,7 @@ class Cluster:
                     and "segmented_network_agreement_v1" in features):
                 from .profile_selection import load_activated_catalog
 
-                active_catalog, discovery_budget = load_activated_catalog(registry, env, graph)
+                active_catalog, discovery_budget = load_activated_catalog(registry, env, graph, startup_deadline=selection_deadline)
                 agreement["profile_discovery"] = {"matched": active_catalog is not None, "budget": discovery_budget}
             self.store.put(prefix + "preflight", agreement)
         preflight = self.store.get(prefix + "preflight")
@@ -686,7 +691,7 @@ class Cluster:
 
             # Inventory is required by either policy. Bound the optional phase separately.
             inventory = load_inventory()
-            deadline = time.monotonic() + (5 if discovery is None else discovery["budget"])
+            deadline = selection_phase_deadline(selection_deadline, 5 if discovery is None else discovery["budget"])
             try:
                 with profile_budget(deadline):
                     metadata = cluster_rank_hardware(env, socket.gethostname(), device=inventory[rank]["device"])
@@ -760,8 +765,22 @@ class Cluster:
             excluded["dihedral_dense"] = {"status": preflight["orbit_excluded"]}
         orbit_devices = tuple(preflight.get("orbit_devices", ()))
 
+        selection_available = True
+        if selection_deadline is not None:
+            # All ranks take the same discovery/fallback branch, even when a
+            # peer spent more time in mandatory preflight or inventory.
+            label = prefix + "selection-budget"
+            if rank == 0:
+                self.store.put(label, max(0, selection_deadline - time.monotonic()))
+            remaining = self.store.get(label)
+            if rank != 0:
+                selection_deadline = min(selection_deadline, time.monotonic() + remaining)
+            selection_available = remaining > 0
+            if not selection_available:
+                autotune = False
+
         if recipe is None:
-            dispatch_auto = (autotune and network and not manual and transport is None and packet_slots is None
+            dispatch_auto = (selection_available and autotune and network and not manual and transport is None and packet_slots is None
                              and not policy_env["explicit_frontier_policy"])
             if not dispatch_auto:
                 memory = resolve(preset)
@@ -1151,7 +1170,7 @@ class Cluster:
         prepared = {}
         if world > 1 and network:
             if rank == 0 and profile_deadline is None and discovery is not None and job["tune"] == "auto":
-                profile_deadline = time.monotonic() + discovery["budget"]
+                profile_deadline = selection_phase_deadline(selection_deadline, discovery["budget"])
             if inventory is not None:
                 prepared["_external_inventory"] = inventory
             if recipe is not None:
@@ -1169,7 +1188,7 @@ class Cluster:
         if save_all_states:
             settings["save_all_states"] = True
         if (output_contract.allows_layer_count_pilots and job["tune"] == "auto"
-                and recipe is None and execution is None
+                and recipe is None and execution is None and selection_available
                 and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
             settings.setdefault("bitmap_owner_layout", "auto")
         settings.update(prepared)
@@ -1259,6 +1278,8 @@ class Cluster:
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]
+        if recipe is None and execution is None and not selection_available:
+            report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "reason": "STARTUP_BUDGET_EXHAUSTED"}
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:
@@ -1490,11 +1511,17 @@ class Cluster:
         return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
-                 orbit_request=None):
+                 orbit_request=None, _selection_deadline=None):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
                "tune": "off" if native_options or orbit_request is not None else session._tune, "max_seconds": max_seconds,
                "preset": preset, "native_options": native_options}
+        from .execution_selection import initial_selection_deadline
+
+        deadline = initial_selection_deadline(job["tune"], max_seconds, deadline=_selection_deadline)
+        if deadline is not None:
+            job["selection_budget"] = {"coordinator_deadline": deadline,
+                                       "seconds": max(0, deadline - time.monotonic())}
         if orbit_request is not None:
             job["orbit_request"] = orbit_request
         if save_all_states:

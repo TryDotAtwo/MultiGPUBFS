@@ -1658,7 +1658,9 @@ def test_relation_layer_sizes_do_not_require_enumerating_the_reachable_domain(tm
         assert min(weight, 1 + width - weight) == result.completed_depth
 
 
-def test_analytic_sample_timeout_keeps_certified_counts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("max_seconds", [1, None])
+def test_analytic_sample_timeout_keeps_certified_counts(tmp_path, monkeypatch, max_seconds):
+    from multigpubfs import execution_selection
     from multigpubfs.permutation_coordinates import XorOrbit
 
     graph = GraphDefinition.permutation(
@@ -1670,19 +1672,27 @@ def test_analytic_sample_timeout_keeps_certified_counts(tmp_path, monkeypatch):
     def timed(self, depth):
         for index, row in enumerate(original(self, depth)):
             if depth == 1 and index == 1:
-                clock[0] = 2.0
+                # Once selected, analytic execution follows max_seconds, not
+                # the optional110s discovery lease.
+                clock[0] = 2.0 if max_seconds == 1 else 111.0
             yield row
 
     monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
     monkeypatch.setattr(XorOrbit, "iter_layer_states", timed)
     with open_session(gpus=2, output_root=tmp_path) as session:
-        result = session.traverse(graph, max_seconds=1)
+        result = session.traverse(graph, max_seconds=max_seconds)
     layers = graph.exact_layers(4)
     assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
-    assert result.report["terminal_sample_stop"] == "TIME_LIMIT"
     assert set(map(tuple, result.last_layer())) == set(map(tuple, layers[-1]))
     states = json.loads((result.output / "states.json").read_bytes())
-    assert states["previous_small"] == []
+    if max_seconds == 1:
+        assert result.report["terminal_sample_stop"] == "TIME_LIMIT"
+        assert states["previous_small"] == []
+    else:
+        assert result.report.get("terminal_sample_stop") != "TIME_LIMIT"
+        assert set(map(tuple, states["previous_small"])) == set(map(tuple, layers[-2]))
 
 
 @pytest.mark.parametrize(("interrupted_depth", "disk_limited"), [(None, False), (1, False), (2, False), (2, True)])
@@ -2192,3 +2202,60 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         selection = deepcopy(evidence)
         assert not execution_selection.confirms_execution(selection, changed)
         assert selection["production_cyclic_phase_rank_confirmed"] is False
+
+
+@pytest.mark.parametrize("analysis", ["xor-prepass", "cooperative"])
+def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, monkeypatch, analysis):
+    from contextlib import nullcontext
+
+    from multigpubfs import execution_selection, gpu_memory, memory_admission, profile_selection
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    baseline = memory_admission.TraversalMemory("segmented24", "batch", "EXACT_BASELINE", {})
+    clock = [100.0]
+
+    def exhausted(_graph):
+        if analysis == "xor-prepass":
+            clock[0] += 111.0
+        return None
+
+    def launch(actual, output, **options):
+        # Optional analysis may expire; required admission/production must still
+        # execute with the original user workload limit and no renewed pilot.
+        assert actual is graph and options["max_seconds"] is None
+        assert options["autotune"] is False
+        assert options["_profile_options"]["startup_deadline"] == 210.0
+        assert options["memory_backend"] == "segmented24"
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({
+            "current": sorted(layers[-1]), "previous_small": sorted(layers[-2]),
+        }))
+        return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": graph.digest()}
+
+    monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(GraphDefinition, "xor_orbit", exhausted)
+    if analysis == "cooperative":
+        from multigpubfs.workload_geometry import StarTranspositionLayers
+
+        def compile(_graph, *, check):
+            assert check is not None
+            clock[0] += 111.0
+            check()
+            pytest.fail("analysis ignored the shared deadline")
+
+        monkeypatch.setattr(StarTranspositionLayers, "compile", compile)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("native", {}))
+    monkeypatch.setattr(api.BfsSession, "_native_devices", lambda *_: (0,))
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (baseline, {}))
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: None)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_a, **_k: nullcontext({}))
+    monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates",
+                        lambda *_a, **_k: pytest.fail("discovery deadline was renewed"))
+    monkeypatch.setattr(api, "run_graph", launch)
+    with open_session(devices=(0,), output_root=tmp_path) as session:
+        result = session.traverse(graph)
+    assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
+    assert result.report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"

@@ -334,7 +334,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
     ("distinct-baselines", "balanced"), ("dense-refused", "maxmemory"),
     ("default-incompatible", "balanced"), ("default-unknown", "maxmemory"),
-    ("default-timeout", "maxmemory"),
+    ("default-timeout", "maxmemory"), ("expired-startup", "maxmemory"),
 ])
 def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(tmp_path, monkeypatch,
                                                                             mode, expected_preset):
@@ -399,6 +399,7 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     inventory_calls = [0, 0]
     admitted = []
     production = []
+    production_tuning = []
 
     def inventory(self, _native, _env, rank):
         inventory_calls[rank] += 1
@@ -429,6 +430,7 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
                 prepared["MGBFS_SEGMENT_PACKET_CONTROL_ADDR"] = "127.0.0.1:1234"
             return prepared
         production.append((device, memory_preset, options.get("_external_admission")))
+        production_tuning.append((options.get('autotune'), options.get('max_seconds')))
         return {"status": "COMPLETE", "layer_sizes": [1, 1]}
 
     monkeypatch.setattr(Cluster, "inventory", inventory)
@@ -443,12 +445,19 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     try:
         graph = GraphDefinition.permutation([[1, 0]], [0, 1])
         report = peers[0].traverse(open_session(gpus=2, tune="off" if mode == "tune-off" else "auto"),
-                                   graph, tmp_path / "bfs", "maxmemory", None)
+                                   graph, tmp_path / "bfs", "maxmemory", None,
+                                   _selection_deadline=0 if mode == "expired-startup" else None)
         peers[0].stop()
         worker.join(5)
         assert not worker.is_alive()
         assert len(production) == 2 and all(preset == expected_preset for _, preset, _ in production)
-        assert len(catalog_compilations) == (0 if mode == "tune-off" else 1)
+        assert len(catalog_compilations) == (0 if mode in {"tune-off", "expired-startup"} else 1)
+        if mode == "expired-startup":
+            assert not admitted
+            assert all(binding is None for _, _, binding in production)
+            assert production_tuning == [(False, None)] * 2
+            assert report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"
+            return
         if catalog_compilations:
             assert len(catalog_compilations[0].inventory) == 2
             assert len(report["execution_selection"]["catalog_digest"]) == 64

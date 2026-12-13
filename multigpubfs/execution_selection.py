@@ -237,6 +237,23 @@ def automatic_selection_seconds(max_seconds):
     return min(AUTO_SELECTION_SECONDS, max_seconds / 3)
 
 
+def initial_selection_deadline(tune, max_seconds, *, deadline=None):
+    """One caller-owned optional discovery budget, before any semantic prepass."""
+    if tune != "auto":
+        return None
+    return monotonic() + automatic_selection_seconds(max_seconds) if deadline is None else deadline
+
+
+def selection_phase_deadline(startup_deadline, seconds):
+    """Cap a subphase without renewing the shared selection deadline."""
+    end = monotonic() + seconds
+    return end if startup_deadline is None else min(end, startup_deadline)
+
+
+def selection_budget_expired(deadline):
+    return deadline is not None and monotonic() >= deadline
+
+
 def _cpu_prefix(graph, deadline):
     sizes = [1]
     edges = 0

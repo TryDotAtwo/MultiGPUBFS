@@ -897,3 +897,26 @@ def test_registry_replay_respects_unrecorded_worker_overrides(monkeypatch, regis
         assert status["evidence_sha256"] == case["evidence"]
     else:
         assert recipe is None and not probes
+
+
+@pytest.mark.parametrize("startup_deadline,expected_remaining", [(99.0, 0.0), (102.0, 2.0)])
+def test_activated_registry_discovery_shares_initial_deadline(monkeypatch, startup_deadline, expected_remaining):
+    from multigpubfs import execution_selection
+    from multigpubfs.process_control import profile_timeout
+
+    clock = [100.0]
+    calls = []
+    monkeypatch.setattr(profile_selection.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def load(*_):
+        calls.append(profile_timeout(5))
+        return None
+
+    monkeypatch.setattr(profile_selection, "_load_catalog", load)
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    catalog, remaining = profile_selection.load_activated_catalog(
+        {"source": None}, {}, graph, startup_deadline=startup_deadline,
+    )
+    assert catalog is None and remaining == expected_remaining
+    assert calls == ([] if expected_remaining == 0 else [expected_remaining])

@@ -453,14 +453,16 @@ def _load_catalog(spec, env):
     return json.loads(result.stdout)
 
 
-def load_activated_catalog(spec, env, graph):
+def load_activated_catalog(spec, env, graph, *, startup_deadline=None):
     """Read the saved default once, charging discovery to the optional phase."""
+    from .execution_selection import selection_phase_deadline
     from .profile_registry import _GEOMETRY_SCHEMA
 
-    deadline = time.monotonic() + 5
+    deadline = selection_phase_deadline(startup_deadline, 5)
     catalog = None
     try:
         with profile_budget(deadline):
+            profile_timeout(5)
             candidate = _load_catalog(spec, env)
             if candidate is not None and candidate.get("schema", 0) >= _GEOMETRY_SCHEMA:
                 digest = graph.digest()

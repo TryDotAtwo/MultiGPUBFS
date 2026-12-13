@@ -598,6 +598,11 @@ class BfsSession:
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
             output_contract = TraversalOutput.requested(save_all_states)
+            from .execution_selection import (
+                initial_selection_deadline, selection_budget_expired, selection_phase_deadline,
+            )
+
+            selection_deadline = initial_selection_deadline(self._tune, max_seconds)
             allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "bitmap_frontier", "shards",
                        "capacity", "batch", "segment_rows", "bitmap_owner_page", "bitmap_owner_layout",
                        "queue_capacity", "owner_lanes", "resident_alphabet8", "transport", "packet_slots",
@@ -653,10 +658,20 @@ class BfsSession:
                 from .process_control import ProfileBudgetExpired
 
                 def check_analysis():
-                    if deadline is not None and time.perf_counter() >= deadline:
+                    if (selection_budget_expired(selection_deadline)
+                            or deadline is not None and time.perf_counter() >= deadline):
                         raise ProfileBudgetExpired("ANALYTIC_TRAVERSAL_DEADLINE")
 
-                orbit = graph.xor_orbit()
+                def analysis_available():
+                    return (not selection_budget_expired(selection_deadline)
+                            and (deadline is None or time.perf_counter() < deadline))
+
+                try:
+                    check_analysis()
+                    orbit = graph.xor_orbit()
+                    check_analysis()
+                except ProfileBudgetExpired:
+                    orbit = None
                 archive_offsets_fit = (
                     not save_all_states or orbit is None or orbit.domain * graph.state_elements * 8 < 1 << 64
                 )
@@ -670,47 +685,52 @@ class BfsSession:
                         relations = XorRelationLayers.compile(orbit, check_analysis)
                     except ProfileBudgetExpired:
                         relations = None
-                    if relations is not None:
+                    if relations is not None and analysis_available():
                         return _analytic_traversal(
                             graph, relations, output, preset, started, deadline,
                             save_all_states=save_all_states, backend=relations.backend,
                         )
                 # A known XOR rank can lack a bounded certificate for distances.
                 # Independent components may still certify every layer.
-                if archive_offsets_fit and (deadline is None or time.perf_counter() < deadline):
+                if archive_offsets_fit and analysis_available():
                     from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
                                                     MatrixBlockProductLayers, MatrixTranslationProductLayers,
                                                     StarTranspositionLayers, TranspositionPathLayers)
 
-                    paths = TranspositionPathLayers.compile(graph)
+                    try:
+                        check_analysis()
+                        paths = TranspositionPathLayers.compile(graph)
+                        check_analysis()
+                    except ProfileBudgetExpired:
+                        paths = None
                     backend = "analytic_transposition_paths"
-                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                    if paths is None and analysis_available():
                         try:
                             paths = StarTranspositionLayers.compile(
-                                graph, check=check_analysis if deadline is not None else None,
+                                graph, check=check_analysis,
                             )
                         except ProfileBudgetExpired:
                             paths = None
                         if paths is not None:
                             backend = paths.backend
-                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                    if paths is None and analysis_available():
                         try:
                             paths = IndependentPermutationLayers.compile(
-                                graph, check=check_analysis if deadline is not None else None,
+                                graph, check=check_analysis,
                             )
                         except ProfileBudgetExpired:
                             paths = None
                         backend = "analytic_independent_permutation"
-                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                    if paths is None and analysis_available():
                         try:
                             paths = CyclicTranslationLayers.compile(
-                                graph, check=check_analysis if deadline is not None else None,
+                                graph, check=check_analysis,
                             )
                         except ProfileBudgetExpired:
                             paths = None
                         if paths is not None:
                             backend = paths.backend
-                    if paths is None and (deadline is None or time.perf_counter() < deadline):
+                    if paths is None and analysis_available():
                         from .permutation_coordinates import XorOrbit
                         from .workload_geometry import XorRelationLayers
 
@@ -727,7 +747,7 @@ class BfsSession:
                                 backend = getattr(paths, "backend", "analytic_xor")
                         except ProfileBudgetExpired:
                             paths = None
-                    if paths is not None and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):
+                    if paths is not None and analysis_available() and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):
                         return _analytic_traversal(
                             graph, paths, output, preset, started, deadline,
                             save_all_states=save_all_states, backend=backend,
@@ -736,6 +756,7 @@ class BfsSession:
                 settings = {"native_options": manual} if manual else {}
                 if save_all_states:
                     settings["save_all_states"] = True
+                settings["_selection_deadline"] = selection_deadline
                 report = cluster.traverse(self, graph, output, preset, max_seconds, **settings)
                 policy = {"preset": preset, "memory_backend": report["cluster_memory_backend"], "placement": "external_ranks"}
                 if "cluster_memory_selection_reason" in report:
@@ -765,7 +786,7 @@ class BfsSession:
                 registry = None
             catalog = discovery_budget = None
             if registry is not None and registry["source"] is None:
-                catalog, discovery_budget = load_activated_catalog(registry, env, graph)
+                catalog, discovery_budget = load_activated_catalog(registry, env, graph, startup_deadline=selection_deadline)
                 if catalog is None:
                     registry = None
             deadline = None
@@ -775,7 +796,7 @@ class BfsSession:
                 capabilities = _require_memory_backend(native, env, "segmented24")
                 # The worker inventory is required for native memory admission.
                 inventory = self._live_inventory(native, devices, env)
-                deadline = time.monotonic() + (5 if discovery_budget is None else discovery_budget)
+                deadline = selection_phase_deadline(selection_deadline, 5 if discovery_budget is None else discovery_budget)
 
                 def hardware():
                     identity = local_profile_hardware(devices, env)
@@ -793,7 +814,7 @@ class BfsSession:
             startup_budget = automatic_selection_seconds(max_seconds) if self._tune == "auto" else None
             if startup_budget is not None:
                 tuning.update(pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
-                deadline = time.monotonic() + startup_budget
+                deadline = selection_deadline
                 tuning["startup_deadline"] = deadline
 
             execution_selection = None
@@ -850,11 +871,13 @@ class BfsSession:
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
                             and not manual and recipe is None and not probing
-                            and not pilot_attempted and not prepare_execution)
+                            and not pilot_attempted and not prepare_execution
+                            and not selection_budget_expired(selection_deadline))
                 launch_env = env if recipe is None else dict(env, **recipe.settings)
                 options, launch_env = memory.compile_launch(launch_env)
                 if (output_contract.allows_layer_count_pilots and self._tune == "auto" and recipe is None
                         and not probing and not pilot_attempted
+                        and not selection_budget_expired(selection_deadline)
                         and options.get("bitmap_frontier", launch_env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
                     options.setdefault("bitmap_owner_layout", "auto")
                 kwargs = {} if not probing else {"_profile_layers": probe_depth,
@@ -921,7 +944,7 @@ class BfsSession:
                 memory = baseline
                 execution_preset = preset
                 admission_retry = None
-                if self._tune != "off" and not manual:
+                if self._tune != "off" and not manual and not selection_budget_expired(selection_deadline):
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
                                            dihedral_request, dihedral_storage_candidates,
                                            traverse as orbit_traverse)
@@ -1363,6 +1386,9 @@ class BfsSession:
                         frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
                 from .process_control import NativeGraphAdmissionError
 
+                if (selection_budget_expired(selection_deadline) and not manual
+                        and not explicit_frontier_environment(env) and execution_selection is None):
+                    frontier_selection = {"status": "GENERIC_FALLBACK", "reason": "STARTUP_BUDGET_EXHAUSTED"}
                 started = time.perf_counter()
                 try:
                     report = launch(memory, capabilities, preset_override=execution_preset)
