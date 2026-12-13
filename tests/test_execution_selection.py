@@ -4086,3 +4086,104 @@ def test_affine_layout_production_binds_all_rank_certificate_request_and_generat
     assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_request_digest=None)) is None
     assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, coordinate_control="unrelated")) is None
     assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="direct")) is None
+
+
+@pytest.mark.parametrize("mode", ["xor", "sparse", "tagged"])
+def test_coordinate_binary_recipe_binds_actual_generation_on_every_rank(mode):
+    from copy import deepcopy
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs import memory_admission as policy
+
+    width = 1 if mode == "tagged" else 3
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    if mode == "sparse":
+        matrix[0][1] = 1
+    elif mode == "tagged":
+        matrix[0][0] = 0
+    domain = 1 << width
+    certificate = dict(prime=2, basis=[[int(i == j) for j in range(width)] for i in range(width)],
+                       move_linear=[matrix], move_deltas=[[1] + [0] * (width - 1)], domain=domain)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    recipe = replace(policy.coordinate_dense_recipes(codec)[f"{codec.candidate}_binary"],
+                     certificate=certificate, operator_certificate=policy.affine_binary_program(certificate),
+                     logical_owners=(0, 1)).evidence()
+    ranks = _mixed_pull_ranks(domain, moves=1)
+    for rank in ranks:
+        rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                    bitmap_affine_binary_generation=recipe["generation_operator"]["certificate"],
+                    bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24)
+        rank["packet_transport"]["mixed_rank_action"] = mode != "xor"
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    observed = selection._coordinate_recipe_evidence(report, domain, recipe)
+    assert observed is not None
+    assert observed["generation"] == ("compact-xor" if mode == "xor" else "compact-mixed")
+    assert observed["generation_operator"]["certificate"]["mode"] == {
+        "xor": "xor-masks-v1", "sparse": "binary-delta-rows-v1", "tagged": "tagged-affine-v1"}[mode]
+    for issue in ("different-mode", "boolean-schema", "wrong-action", "wrong-label-count"):
+        changed = deepcopy(report)
+        last = changed["segment_memory_by_rank"][-1]
+        if issue == "different-mode":
+            last["bitmap_affine_binary_generation"]["mode"] = "not-the-executed-program"
+        elif issue == "boolean-schema":
+            last["bitmap_affine_binary_generation"]["schema"] = True
+        elif issue == "wrong-action":
+            last["packet_transport"]["mixed_rank_action"] = mode == "xor"
+        else:
+            last["product_route_generators"] = 2
+        assert selection._coordinate_recipe_evidence(changed, domain, recipe) is None, issue
+    assert selection._coordinate_recipe_evidence(report, domain, dict(recipe, generation="materialized")) is None
+    altered = deepcopy(recipe)
+    altered["generation_operator"]["certificate"]["schema"] = True
+    assert selection._coordinate_recipe_evidence(report, domain, altered) is None
+
+
+@pytest.mark.parametrize("preset,fault", [("balanced", None), ("maxmemory", None),
+                                           ("balanced", "no-pull"), ("balanced", "different-batch")])
+def test_compiled_coordinate_binary_pull_requires_executed_policy_and_its_push_control(preset, fault):
+    from dataclasses import replace
+    from multigpubfs import memory_admission as policy
+
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    push, pull = f"{codec.candidate}_binary", f"{codec.candidate}_binary_pull"
+    domain, width = 1 << 22, 22
+    matrix = [[int(i == j) for j in range(width)] for i in range(width)]
+    certificate = dict(prime=2, basis=matrix, move_linear=[matrix, matrix],
+                       move_deltas=[[int(j == i) for j in range(width)] for i in range(2)], domain=domain)
+    program = policy.affine_binary_program(certificate)
+    recipes = {key: replace(template, certificate=certificate, operator_certificate=program,
+                            logical_owners=(0, 1)).evidence()
+               for key, template in policy.coordinate_dense_recipes(codec).items() if key in (push, pull)}
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=8)
+
+    def launch(candidate, _target, depth, _deadline):
+        is_pull = candidate == pull
+        seconds = 2.5 if candidate == "current" else (2.0 if preset == "maxmemory" else 0.5) if is_pull else 1.0
+        report = _prefix_report(depth, seconds, [(2 if is_pull else 4) << 30] * 2)
+        if candidate == "current":
+            return report
+        ranks = _mixed_pull_ranks(domain, batch=256 if is_pull and fault == "different-batch" else 512)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                        bitmap_affine_binary_generation=program, bitmap_storage_bits_per_state=3,
+                        bitmap_storage_bytes=24 * ((domain // 2 + 63) // 64))
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if is_pull and fault != "no-pull":
+                rank.update(dense_first_pull_depth=1, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                            dense_pull_action="xor", dense_pull_peer_planes_per_rank=1,
+                            dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+        return dict(report, world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", push, pull), preset, monotonic() + 3, launch,
+        dense_domains={push: domain, pull: domain}, dense_recipes=recipes,
+    )
+    assert selected == (push if fault else pull)
+    if fault:
+        assert not isinstance(evidence.get("coordinate_pull_comparisons", {}).get(pull), dict)
+    else:
+        assert evidence["coordinate_pull_comparisons"][pull]["control"] == push
+        production = launch(pull, None, evidence["matched_depth"] + 1, None)
+        assert confirms_execution(evidence, production)
+        production["segment_memory_by_rank"][-1]["bitmap_affine_binary_generation"] = dict(program, mode="tagged-affine-v1")
+        assert not confirms_execution(evidence, production)

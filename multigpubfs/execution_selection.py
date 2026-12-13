@@ -20,6 +20,9 @@ from .memory_admission import (
     DENSE_COORDINATE_CODECS,
     DENSE_COORDINATE_RECIPES,
     DENSE_LAYOUT_CONTROLS,
+    DENSE_COORDINATE_PULL_CONTROLS,
+    AFFINE_BINARY_GENERATION,
+    affine_binary_program,
     DENSE_CYCLIC_PHASE_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
@@ -87,6 +90,7 @@ _RANK_PREFILTER_CONTROLS = {
 _MATCHED_CONTROLS = (
     *DENSE_COLOR_CONTROLS.items(),
     *DENSE_LAYOUT_CONTROLS.items(),
+    *DENSE_COORDINATE_PULL_CONTROLS.items(),
     (DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL),
     (DENSE_OWNER_ARM, DENSE_OWNER_CONTROL),
     (DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL),
@@ -97,7 +101,7 @@ _MATCHED_CONTROLS = (
 )
 _ADAPTATION_REQUIRES_CONTROL = DENSE_GENERATION_ARMS | set(_DENSE_PULL_CONTROLS) | {
     DENSE_OWNER_ARM, DENSE_DIRECT_OWNER_ARM, *WIDE_SENDER_FILTER_CONTROLS, COMPACT_CAROUSEL_ARM, _HASH_GENERATION_ARM,
-    *DENSE_LAYOUT_CONTROLS,
+    *DENSE_LAYOUT_CONTROLS, *DENSE_COORDINATE_PULL_CONTROLS,
 }
 _SEGMENTED_EXCHANGE_ARMS = {
     **HASH_RECIPE_EXCHANGES,
@@ -610,6 +614,15 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         evidence.setdefault("coordinate_layout_comparisons", {})[candidate["candidate"]] = comparison
         if not isinstance(comparison, dict):
             comparable.remove(candidate)
+    for candidate in tuple(comparable):
+        control_key = DENSE_COORDINATE_PULL_CONTROLS.get(candidate["candidate"])
+        if control_key is None:
+            continue
+        control = next((row for row in comparable if row["candidate"] == control_key), None)
+        comparison = _coordinate_pull_comparison(candidate, control, timing, evidence, preset)
+        evidence.setdefault("coordinate_pull_comparisons", {})[candidate["candidate"]] = comparison
+        if not isinstance(comparison, dict):
+            comparable.remove(candidate)
     if base not in comparable:
         return base["candidate"], evidence
     carousel = next((row for row in comparable if row["candidate"] == COMPACT_CAROUSEL_ARM), None)
@@ -937,6 +950,7 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
             or candidate["admitted_batches"] != control.get("admitted_batches")
             or recipe.get("generation") not in ("direct", "materialized")
             or recipe.get("generation") != reference.get("generation")
+            or recipe.get("expansion_policy", "push") != reference.get("expansion_policy", "push")
             or recipe.get("frontier_bits") != reference.get("frontier_bits")
             or recipe.get("logical_owners") != reference.get("logical_owners")
             or changed.get("generation") != canonical.get("generation")
@@ -963,8 +977,25 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
                 layout_seconds=changed_seconds, canonical_seconds=canonical_seconds,
                 layout_native_seconds=changed_total, canonical_native_seconds=canonical_total,
                 model_status="MODEL_PROPOSAL_ONLY", model_target="XOR_PULL_SOURCE_GROUPS",
-                actual_generation=("MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else
-                                   "MATERIALIZED_AFFINE_PUSH"))
+                actual_generation=(recipe.get("coordinate_proposal") or {}).get("actual_generation", (
+                    "MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else "MATERIALIZED_AFFINE_PUSH")))
+
+
+def _coordinate_pull_comparison(candidate, control, timing, evidence, preset):
+    phase, reference = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
+    without_pull = {key: value for key, value in phase.items() if key != "pull"}
+    if (not _matched_rank_geometry(candidate, control) or candidate.get("admitted_batches") is None
+            or candidate["admitted_batches"] != control.get("admitted_batches")
+            or without_pull != reference or "pull" not in phase):
+        return "MATCHED_BINARY_PUSH_UNAVAILABLE"
+    first, last = evidence.get("heavy_window_checkpoints", (0, candidate["last_depth"]
+                                                          + int(candidate["scope"] == "FULL_BFS")))
+    if not first <= candidate.get("dense_first_pull_depth", -1) < last:
+        return "PULL_NOT_EXERCISED_IN_MATCHED_WORK"
+    if preset == "balanced" and candidate[timing] >= control[timing]:
+        return "MATCHED_BINARY_PUSH_FASTER_OR_EQUAL"
+    return dict(control=control["candidate"], timing_basis=timing, pull=phase["pull"],
+                generation_operator=phase["generation_operator"])
 
 
 def _matched_rank_geometry(arm, control):
@@ -1787,7 +1818,8 @@ def _local_direct_rank_evidence(report, domain):
     return route
 
 
-def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phase-product-v1"):
+def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phase-product-v1",
+                               action="mixed-radix", allow_pull=False):
     """Bind the exact coordinate codec independently of its generation path."""
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
@@ -1804,12 +1836,44 @@ def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phas
     if generators is None:
         return None
     if world == 1:
-        if _local_direct_rank_evidence(report, domain) != "mixed":
+        expected = "product" if action == "xor" else "mixed"
+        if _local_direct_rank_evidence(report, domain) != expected:
             return None
-        return {"domain": domain, "generation": "local-mixed", "generators": generators[0]}
-    shape = _mixed_push_shape(report, domain)
-    return None if shape is None else {"domain": domain, "generation": "compact-mixed", "shape": shape}
+        return {"domain": domain, "generation": "local-xor" if action == "xor" else "local-mixed",
+                "generators": generators[0]}
+    if action == "xor":
+        shape = _dense_generation_shape(report, domain, allow_pull=allow_pull)
+        if (not shape or shape[0]["action"] != "xor" or any(
+                rank["packet_transport"].get("destination_rank_logical_owner") != row["owner"]
+                for rank, row in zip(ranks, shape))):
+            return None
+    else:
+        shape = _mixed_push_shape(report, domain, allow_pull=allow_pull)
+    return None if shape is None else {"domain": domain,
+                                      "generation": "compact-xor" if action == "xor" else "compact-mixed",
+                                      "shape": shape}
 
+
+def _coordinate_xor_pull_evidence(report):
+    ranks = report.get("segment_memory_by_rank", ())
+    counts = _dense_pull_layers_by_rank(report)
+    end = len(report.get("layer_sizes", ())) - int(report.get("status") != "COMPLETE")
+    if not counts or any(rank.get("bitmap_storage_bits_per_state") != 3 for rank in ranks):
+        return None
+    first = ranks[0].get("dense_first_pull_depth")
+    if (type(first) is not int or not 0 <= first < end or counts[0] > end - first
+            or any(rank.get("dense_pull_action") != "xor" or rank.get("dense_first_pull_depth") != first
+                   for rank in ranks)):
+        return None
+    if len(ranks) == 1:
+        rank = ranks[0]
+        if (rank.get("dense_pull_exchange") != "local" or any(rank.get(key) != 0 for key in (
+                "dense_pull_peer_planes_per_rank", "dense_pull_peer_payload_received_bytes",
+                "dense_pull_exchange_workspace_bytes_per_rank"))):
+            return None
+        return {"action": "xor", "exchange": "local"}
+    exchange = _xor_pull_exchange(ranks)
+    return None if exchange is None else dict(action="xor", **exchange)
 
 
 def _coordinate_recipe_evidence(report, domain, recipe):
@@ -1817,7 +1881,8 @@ def _coordinate_recipe_evidence(report, domain, recipe):
     codec = next((codec for codec in DENSE_COORDINATE_CODECS
                   if codec.receipt_codec == recipe.get("coordinate_codec")), None)
     if (codec is None or recipe.get("generation") not in (None, "direct", "materialized")
-            or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)):
+            or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)
+            or recipe.get("expansion_policy", "push") not in ("push", "xor-pull-auto")):
         return None
     if codec.canonical_candidate is not None:
         digest = recipe.get("coordinate_request_digest")
@@ -1826,9 +1891,43 @@ def _coordinate_recipe_evidence(report, domain, recipe):
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(character not in "0123456789abcdef" for character in digest)):
             return None
-    phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec)
+    operator = recipe.get("generation_operator")
+    action, pull = "mixed-radix", recipe.get("expansion_policy", "push") == "xor-pull-auto"
+    if operator is not None:
+        ranks = report.get("segment_memory_by_rank")
+        if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
+            return None
+        expected_program = affine_binary_program(recipe.get("coordinate_certificate"))
+        if (AFFINE_BINARY_GENERATION not in codec.generation_operators
+                or recipe.get("generation") != "direct" or not isinstance(operator, dict)
+                or operator.get("key") != AFFINE_BINARY_GENERATION.key
+                or operator.get("receipt_field") != AFFINE_BINARY_GENERATION.receipt_field
+                or expected_program is None):
+            return None
+        serialized = json.dumps(expected_program, sort_keys=True, separators=(",", ":"))
+        if json.dumps(operator.get("certificate"), sort_keys=True, separators=(",", ":")) != serialized:
+            return None
+        if any(json.dumps(rank.get(AFFINE_BINARY_GENERATION.receipt_field), sort_keys=True,
+                          separators=(",", ":")) != serialized
+               for rank in report.get("segment_memory_by_rank", ())):
+            return None
+        action = "mixed-radix" if expected_program["mixed_rank_action"] else "xor"
+    if pull and (operator is None or action != "xor" or recipe["frontier_bits"] != 3):
+        return None
+    phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec,
+                                       action=action, allow_pull=pull)
     if phase is None:
         return None
+    if operator is not None:
+        if any(rank.get("product_route_generators") != expected_program["original_generators"]
+               for rank in report["segment_memory_by_rank"]):
+            return None
+        phase["generation_operator"] = operator
+    if pull:
+        observed_pull = _coordinate_xor_pull_evidence(report)
+        if observed_pull is None:
+            return None
+        phase["pull"] = observed_pull
     certificate_field = codec.certificate_field
     if certificate_field is not None and recipe.get("coordinate_certificate_field") != certificate_field:
         return None
@@ -2168,6 +2267,10 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
+    if selected in DENSE_COORDINATE_PULL_CONTROLS:
+        comparison = selection.get("coordinate_pull_comparisons", {}).get(selected)
+        if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
+            return False
     if selected in DENSE_LAYOUT_CONTROLS:
         comparison = selection.get("coordinate_layout_comparisons", {}).get(selected)
         if not isinstance(comparison, dict) or comparison.get("control") != DENSE_LAYOUT_CONTROLS[selected]:
@@ -2619,6 +2722,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             key = "xor_pull_comparison" if selected == _XOR_PULL_ARM else "mixed_pull_comparison"
             if not isinstance(result.get(key), dict):
                 control = _dense_pull_control(selected, candidates)
+                selected = result["selected"] = control if control in candidates else base
+        if selected in DENSE_COORDINATE_PULL_CONTROLS:
+            comparison = result.get("coordinate_pull_comparisons", {}).get(selected)
+            if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
+                control = DENSE_COORDINATE_PULL_CONTROLS[selected]
                 selected = result["selected"] = control if control in candidates else base
         if selected in DENSE_LAYOUT_CONTROLS:
             comparison = result.get("coordinate_layout_comparisons", {}).get(selected)
