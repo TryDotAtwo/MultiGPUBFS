@@ -1,5 +1,5 @@
 //! Proved physical matrix compression, before the common exact affine hull.
-use super::{addmul, is_prime, AffineRank, Budget, Physical, MAX_WIDTH};
+use super::{addmul, is_prime, AffineCoordinates, Budget, Physical, MAX_WIDTH};
 use mgbfs_core::graph_definition::{GraphAction, GraphDefinitionV2};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -293,7 +293,7 @@ fn variable_mask(
 pub(super) fn compile(
     graph: &GraphDefinitionV2,
     budget: &mut Budget,
-) -> Result<AffineRank, &'static str> {
+) -> Result<AffineCoordinates, &'static str> {
     let GraphAction::Matrix {
         rows,
         cols,
@@ -521,7 +521,7 @@ pub(super) fn compile(
     if physical.metadata().len() > MAX_DESCRIPTOR_WORDS {
         return Err("BITMAP_MATRIX_STRUCTURAL_METADATA_LIMIT");
     }
-    AffineRank::lower(
+    AffineCoordinates::lower(
         p,
         origin,
         maps,

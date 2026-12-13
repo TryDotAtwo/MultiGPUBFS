@@ -195,18 +195,20 @@ impl AffineRank {
         self.basis = (0..r)
             .map(|i| transformed.iter().map(|row| row[i]).collect())
             .collect();
-        for (matrix, delta) in self.move_linear.iter_mut().zip(&mut self.move_deltas) {
+        let prime = self.prime;
+        let coordinates = &mut self.coordinates;
+        for (matrix, delta) in coordinates.move_linear.iter_mut().zip(&mut coordinates.move_deltas) {
             // Conjugating identity cannot change it; pure translations need
             // no cubic work per original generator just to rediscover I.
             if !identity(matrix) {
                 *matrix = product(
-                    &product(&request.transform, matrix, self.prime, &mut budget)?,
+                    &product(&request.transform, matrix, prime, &mut budget)?,
                     &request.inverse_transform,
-                    self.prime,
+                    prime,
                     &mut budget,
                 )?;
             }
-            *delta = super::matvec(&request.transform, delta, self.prime, &mut budget)?;
+            *delta = super::matvec(&request.transform, delta, prime, &mut budget)?;
         }
         self.layout = Some(Layout {
             transform: request.transform,
