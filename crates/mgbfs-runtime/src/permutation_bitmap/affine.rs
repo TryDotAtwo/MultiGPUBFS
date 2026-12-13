@@ -114,11 +114,7 @@ fn binary_pack(x: &[u32], budget: &mut Budget) -> Result<Vec<u64>, &'static str>
     }
     Ok(packed)
 }
-fn binary_unpack(
-    x: &[u64],
-    width: usize,
-    budget: &mut Budget,
-) -> Result<Vec<u32>, &'static str> {
+fn binary_unpack(x: &[u64], width: usize, budget: &mut Budget) -> Result<Vec<u32>, &'static str> {
     budget.charge(width)?;
     Ok((0..width)
         .map(|column| ((x[column / 64] >> (column % 64)) & 1) as u32)

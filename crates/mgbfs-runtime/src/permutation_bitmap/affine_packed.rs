@@ -391,9 +391,7 @@ mod tests {
                     "original:row-transposition01".into(),
                 ],
                 expected_max_unique_states: None,
-                start: (0..n * n)
-                    .map(|at| i64::from(at / n == at % n))
-                    .collect(),
+                start: (0..n * n).map(|at| i64::from(at / n == at % n)).collect(),
                 action: GraphAction::Matrix {
                     rows: n as u32,
                     cols: n as u32,
@@ -424,12 +422,7 @@ mod tests {
                 .flat_map(|row| (0..n - 1).map(move |column| row * n + column))
                 .collect::<Vec<_>>();
             assert_eq!(codec.coordinates.pivot_columns, expected_pivots);
-            for (basis, &pivot) in codec
-                .coordinates
-                .basis
-                .iter()
-                .zip(&expected_pivots)
-            {
+            for (basis, &pivot) in codec.coordinates.basis.iter().zip(&expected_pivots) {
                 let (row, column) = (pivot / n, pivot % n);
                 let mut expected = vec![0; n * n];
                 for at in [pivot, row * n + n - 1, (n - 1) * n + column, n * n - 1] {
