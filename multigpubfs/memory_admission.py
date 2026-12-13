@@ -280,12 +280,14 @@ class DenseTraversalRecipe:
     execution_control: str | None = None
     grouped_pull: bool = False
     pull_grouping: tuple[int, int, int] | None = None
+    route_geometry: Literal["requested", "balanced"] = "requested"
 
     def evidence(self):
         evidence = {
             "coordinate_codec": self.coordinates.receipt_codec,
             "generation": self.generation, "frontier_bits": self.frontier_bits,
             "logical_owners": list(self.logical_owners),
+            "route_geometry": self.route_geometry,
         }
         if self.coordinates.certificate_field is not None:
             evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
@@ -375,6 +377,17 @@ def coordinate_environment_keys():
 # Newly compiled plans always bind one concrete generation before any pilot.
 
 
+def _normal_geometry_recipe(recipe):
+    """Keep the exact program/control cohort while varying only route sizing."""
+    suffix = "_normal_geometry"
+    return replace(
+        recipe, candidate=recipe.candidate + suffix, route_geometry="balanced",
+        control=None if recipe.control is None else recipe.control + suffix,
+        execution_control=None if recipe.execution_control is None else recipe.execution_control + suffix,
+        coordinate_control=None if recipe.coordinate_control is None else recipe.coordinate_control + suffix,
+    )
+
+
 def coordinate_dense_recipes(codec):
     """Finite executable generation/frontier products for a negotiated exact codec."""
     templates = (
@@ -403,6 +416,10 @@ def coordinate_dense_recipes(codec):
             recipe, control=None,
             coordinate_control=codec.canonical_candidate + recipe.candidate[len(codec.candidate):],
         ) for recipe in templates)
+    # Register both geometries before constructing the proof/control maps. The
+    # automatic maxmemory catalog alone offers the normal-routing alternatives;
+    # balanced and explicit requests retain their existing candidate portfolio.
+    templates += tuple(_normal_geometry_recipe(recipe) for recipe in templates)
     return {recipe.candidate: recipe for recipe in templates}
 
 
@@ -1650,7 +1667,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     memory = TraversalMemory("permutation_bitmap", "atomic", codec.selection_reason, options, workers)
     templates = {key: replace(template, certificate=certificate, request=request, proposal=proposal,
                               compilation=compilation)
-                 for key, template in coordinate_dense_recipes(codec).items()}
+                 for key, template in coordinate_dense_recipes(codec).items()
+                 if template.route_geometry == "requested"}
     recipe = replace(templates[codec.candidate],
                      generation="direct" if direct else "materialized", logical_owners=tuple(owners))
     # Explicit binary/direct requests cannot be materialized or silently run the
@@ -1729,6 +1747,13 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             "status": "EXCLUDED", "reason": ("LOCAL_MATERIALIZED_COORDINATES_UNSUPPORTED" if local else
                                                 "EXPLICIT_DIRECT_RANK" if direct else "DUPLICATE_PRIMARY_RECIPE"),
         }
+    if preset == "maxmemory":
+        # A storage preset must not force every exact coordinate program onto
+        # the small-capacity route queue. Reuse its certified semantic program
+        # and let live native admission compare both complete working sets.
+        raw += [(_normal_geometry_recipe(plan), candidate) for plan, candidate in raw]
+        unavailable.update((key + "_normal_geometry", dict(reason))
+                           for key, reason in tuple(unavailable.items()))
     plans, refused = [], unavailable
     for plan, candidate in raw:
         # The binary program can fit when the full tagged program cannot. Its
@@ -1764,7 +1789,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                 "logical_owners": owners,
             }
         else:
-            plans.append(TraversalArm(candidate, preset, coordinates.domain, recipe=plan))
+            route_preset = "balanced" if plan.route_geometry == "balanced" else preset
+            plans.append(TraversalArm(candidate, route_preset, coordinates.domain, recipe=plan))
     if diagnostics is not None:
         diagnostics.update(plans_excluded=refused)
     if not plans:
@@ -3426,7 +3452,12 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
     def incompatible(key):
         return excluded.get(key, {}).get("status") == "NATIVE_PLAN_INCOMPATIBLE"
 
-    fallback = default
+    # Without a comparable completed pilot there is no evidence that the tiny
+    # capacity queue buys memory or acceptable speed. Keep the admitted normal
+    # route as the exact, explicitly unverified fallback; capacity-only recovery
+    # remains available when the normal route cannot fit.
+    fallback = ("current" if default == "capacity_default"
+                and admitted.get(default) is True and admitted.get("current") is True else default)
     if certified_dense:
         for key in ("ranked_dense", "ranked_dense_product", LOCAL_DIRECT_RANK_ARM):
             if key in arms and admitted.get(key):

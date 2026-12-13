@@ -814,7 +814,8 @@ def test_cyclic_phase_composes_generation_and_frontier_without_ambient_dense():
     plans = catalog()
     phase_plans = {key: arm for key, arm in plans.items() if arm.recipe is not None}
     assert set(phase_plans) == {key for key, recipe in DENSE_COORDINATE_RECIPES.items()
-                                if recipe.coordinates.candidate == DENSE_CYCLIC_PHASE_ARM}
+                                if recipe.coordinates.candidate == DENSE_CYCLIC_PHASE_ARM
+                                and recipe.route_geometry == "requested"}
     assert len(phase_plans) == 4
     assert phase_plans[DENSE_CYCLIC_PHASE_ARM].recipe.generation == "direct"
     materialized = f"{DENSE_CYCLIC_PHASE_ARM}_materialized"

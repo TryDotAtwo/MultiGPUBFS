@@ -3648,6 +3648,16 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL,
         )
         colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
+        # Give storage comparisons with ordinary route throughput a bounded
+        # pilot before their capacity-queue variants. Each color keeps its own
+        # same-geometry control, and native admission still gates every arm.
+        def normal_coordinate_route(key):
+            recipe = DENSE_COORDINATE_RECIPES.get(key)
+            return recipe is not None and recipe.route_geometry == "balanced"
+
+        colors.sort(key=lambda key: not normal_coordinate_route(key))
+        normal_coordinates = [key for key in priority if normal_coordinate_route(key)]
+        priority = [*normal_coordinates, *priority]
         priority = [*colors, *(key for key in priority if key not in generation_arms)]
         priority.extend(("capacity_default", "segmented_exchange_exact", HASH_DEDUP_ALTERNATE,
                          f"{HASH_DEDUP_ALTERNATE}_exact",

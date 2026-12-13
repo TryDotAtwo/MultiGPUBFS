@@ -3602,6 +3602,54 @@ def test_maxmemory_prioritizes_storage_before_generation_delegation():
     assert order_execution_candidates(with_composite, {}, preset="maxmemory")[-len(tail):] == list(tail)
 
 
+def test_maxmemory_screens_normal_coordinate_color_cohort_before_capacity_routes():
+    from multigpubfs.execution_selection import order_execution_candidates
+    from multigpubfs.memory_admission import AFFINE_COORDINATES, DENSE_COLOR_CONTROLS
+
+    codec = next(codec for codec in AFFINE_COORDINATES if codec.worker_value == "matrix")
+    color = f"{codec.candidate}_sparse_colors"
+    normal = color + "_normal_geometry"
+    control, normal_control = DENSE_COLOR_CONTROLS[color], DENSE_COLOR_CONTROLS[normal]
+    candidates = ("current", control, color, normal_control, normal, "capacity_default")
+    ordered = order_execution_candidates(candidates, {}, preset="maxmemory")
+    assert ordered[:3] == ["current", normal_control, normal]
+    assert ordered.index(control) < ordered.index(color)
+    assert set(ordered) == set(candidates)
+    # Balanced's existing available candidates retain their previous ordering.
+    assert order_execution_candidates(candidates[:3], {}, preset="balanced") == list(candidates[:3])
+
+
+@pytest.mark.parametrize("current_admitted,capacity_admitted,expected,safe", [
+    (True, True, "current", False),
+    (False, True, "capacity_default", False),
+    (None, True, "capacity_default", False),
+    (True, False, "current", True),
+])
+def test_inconclusive_maxmemory_retains_normal_admitted_route_without_inventing_gain(
+    current_admitted, capacity_admitted, expected, safe,
+):
+    from multigpubfs.memory_admission import choose_traversal_fallback
+
+    admitted = {"current": current_admitted, "capacity_default": capacity_admitted}
+    arms = dict.fromkeys(admitted)
+    candidates = [key for key, value in admitted.items() if value is True]
+    fallback, capacity_recovery = choose_traversal_fallback(
+        arms, admitted, candidates, {}, default="capacity_default", certified_dense=False,
+    )
+    assert (fallback, capacity_recovery) == (expected, safe)
+
+    def launch(*args):
+        raise ProfileBudgetExpired("pilot deadline")
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("current", "capacity_default"), "maxmemory", monotonic() + 2,
+        launch, fallback=fallback,
+    )
+    assert selected == expected
+    assert evidence["status"] == "INCONCLUSIVE"
+    assert not evidence.get("physical_peak_verified", False)
+
+
 def test_external_trial_bound_includes_finalist_controls_only_on_external_ranks():
     from multigpubfs.execution_selection import execution_trial_bound
 
