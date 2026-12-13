@@ -1030,11 +1030,7 @@ mod tests {
             for reflection in [false, true] {
                 let mut action: Vec<_> = (0..start.len() as u32).collect();
                 for i in 0..n {
-                    let target = if reflection {
-                        (n - i) % n
-                    } else {
-                        (i + 1) % n
-                    };
+                    let target = if reflection { (n - i) % n } else { (i + 1) % n };
                     action[block * n + i] = (block * n + target) as u32;
                 }
                 moves.push(action);

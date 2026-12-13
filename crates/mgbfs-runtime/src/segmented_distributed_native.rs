@@ -3822,7 +3822,8 @@ impl SegmentedDistributedBfs {
             }
             descriptor["bitmap_affine_binary_generation"] =
                 serde_json::json!(affine_binary_generation);
-            descriptor["bitmap_affine_sparse_generation"] = serde_json::json!(affine_sparse_generation);
+            descriptor["bitmap_affine_sparse_generation"] =
+                serde_json::json!(affine_sparse_generation);
             descriptor["dense_xor_pull"] =
                 serde_json::json!(std::env::var("MGBFS_DENSE_XOR_PULL").ok());
             descriptor["dense_pull_exchange"] = serde_json::json!(dense_pull

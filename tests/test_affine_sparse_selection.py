@@ -70,7 +70,7 @@ def test_auto_retains_sparse_direct_when_tagged_program_exceeds_limit(world):
     plans = catalog(features)
     sparse = [arm for arm in plans if arm.recipe.operator == policy.AFFINE_SPARSE_GENERATION]
     assert sparse
-    assert all(arm.domain == 3 ** 18 for arm in sparse)
+    assert all(arm.rank_domain == 3 ** 18 for arm in sparse)
     assert all(arm.recipe.operator_certificate["program_words"] == 221 for arm in sparse)
     assert all(arm.recipe.operator_certificate["original_generators"] == 36 for arm in sparse)
     assert all(arm.recipe.expansion == "push" for arm in sparse)

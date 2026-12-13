@@ -490,12 +490,15 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         def put(self, key, value, **_):
             messages[key].set_result(json.loads(json.dumps(value)))
 
-        def get(self, key, *, deadline=None):
+        def get(self, key, timeout=None, *, deadline=None):
             if "profile-hardware/" in key:
                 assert deadline is not None
                 if metadata_timeout:
                     raise TimeoutError("RANK_METADATA_NOT_READY")
-            return messages[key].result(timeout=3)
+            wait = 3 if timeout is None else min(3, timeout)
+            if deadline is not None:
+                wait = min(wait, max(0, deadline - time.perf_counter()))
+            return messages[key].result(timeout=wait)
 
     peers = [
         Cluster(Placement(rank, device, 2, "127.0.0.1", 1, 2, 3, "profile-test"), Store(), tmp_path)
