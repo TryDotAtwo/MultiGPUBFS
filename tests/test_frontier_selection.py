@@ -2297,7 +2297,7 @@ def test_weighted_dense_is_considered_when_equal_owners_do_not_fit(monkeypatch, 
     assert excluded[DENSE_COLOR_ARM]["status"] == "NATIVE_ADMISSION_REFUSED"
     assert choose_traversal_fallback(
         configurations, admitted, [name for name, ok in admitted.items() if ok], {},
-        default="current", certified_dense=False,
+        default="current", balanced_key="current", certified_dense=False,
     ) == (DENSE_WEIGHTED_INTERVAL_ARM, True)
 
     capabilities[BITMAP_WEIGHTED_INTERVAL_ABI] = False
@@ -2372,7 +2372,8 @@ def test_admission_fallback_does_not_turn_incompatibility_into_cold_capacity_evi
     assert _dense_color_control_capacity_refused("current", excluded) == (default_status == "NATIVE_ADMISSION_REFUSED")
     candidates = [key for key, accepted in admitted.items() if accepted is True]
     assert choose_traversal_fallback(
-        arms, admitted, candidates, {}, default="current", certified_dense=False, excluded=excluded,
+        arms, admitted, candidates, {}, default="current", balanced_key="current", certified_dense=False,
+        excluded=excluded,
     ) == expected
 
 

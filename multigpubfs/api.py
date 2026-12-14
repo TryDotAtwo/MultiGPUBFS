@@ -1353,8 +1353,8 @@ class BfsSession:
                         admitted.update({key: True for key in orbit_requests if key not in rotations})
                         candidates.extend(orbit_requests)
                         fallback, safe_fallback = choose_traversal_fallback(
-                            configurations, admitted, candidates, rotations, default=default, certified_dense=certified,
-                            excluded=excluded,
+                            configurations, admitted, candidates, rotations, default=default, balanced_key="current",
+                            certified_dense=certified, excluded=excluded,
                         )
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback

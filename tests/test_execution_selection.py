@@ -3625,16 +3625,18 @@ def test_maxmemory_screens_normal_coordinate_color_cohort_before_capacity_routes
     (None, True, "capacity_default", False),
     (True, False, "current", True),
 ])
+@pytest.mark.parametrize("balanced_key", ["current", "balanced_default"])
 def test_inconclusive_maxmemory_retains_normal_admitted_route_without_inventing_gain(
-    current_admitted, capacity_admitted, expected, safe,
+    current_admitted, capacity_admitted, expected, safe, balanced_key,
 ):
     from multigpubfs.memory_admission import choose_traversal_fallback
 
-    admitted = {"current": current_admitted, "capacity_default": capacity_admitted}
+    expected = balanced_key if expected == "current" else expected
+    admitted = {balanced_key: current_admitted, "capacity_default": capacity_admitted}
     arms = dict.fromkeys(admitted)
     candidates = [key for key, value in admitted.items() if value is True]
     fallback, capacity_recovery = choose_traversal_fallback(
-        arms, admitted, candidates, {}, default="capacity_default", certified_dense=False,
+        arms, admitted, candidates, {}, default="capacity_default", balanced_key=balanced_key, certified_dense=False,
     )
     assert (fallback, capacity_recovery) == (expected, safe)
 
@@ -3642,7 +3644,7 @@ def test_inconclusive_maxmemory_retains_normal_admitted_route_without_inventing_
         raise ProfileBudgetExpired("pilot deadline")
 
     selected, evidence = choose_execution(
-        _binary_graph(), ("current", "capacity_default"), "maxmemory", monotonic() + 2,
+        _binary_graph(), (balanced_key, "capacity_default"), "maxmemory", monotonic() + 2,
         launch, fallback=fallback,
     )
     assert selected == expected

@@ -3487,7 +3487,8 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
     return arms
 
 
-def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, certified_dense, excluded=None):
+def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default, balanced_key: str,
+                              certified_dense, excluded=None):
     """Choose an exact production fallback from the shared admission outcomes."""
     from .execution_selection import admission_only_execution_eligible
 
@@ -3500,8 +3501,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
     # capacity queue buys memory or acceptable speed. Keep the admitted normal
     # route as the exact, explicitly unverified fallback; capacity-only recovery
     # remains available when the normal route cannot fit.
-    fallback = ("current" if default == "capacity_default"
-                and admitted.get(default) is True and admitted.get("current") is True else default)
+    fallback = (balanced_key if default == "capacity_default"
+                and admitted.get(default) is True and admitted.get(balanced_key) is True else default)
     if certified_dense:
         for key in ("ranked_dense", "ranked_dense_product", LOCAL_DIRECT_RANK_ARM):
             if key in arms and admitted.get(key):

@@ -973,8 +973,8 @@ class Cluster:
                     dense_default = "ranked_dense_product" if (certified is not None
                                                                and certified.workers.direct_rank == "1") else "ranked_dense"
                     fallback, safe_fallback = choose_traversal_fallback(
-                        configs, admitted, candidates, rotations, default=default, certified_dense=certified is not None,
-                        excluded=excluded,
+                        configs, admitted, candidates, rotations, default=default, balanced_key="balanced_default",
+                        certified_dense=certified is not None, excluded=excluded,
                     )
                     candidates = order_execution_candidates(candidates, rotations, preset=preset)
                     if orbit_requests:

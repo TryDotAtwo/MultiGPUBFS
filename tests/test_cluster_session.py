@@ -392,7 +392,8 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
 @pytest.mark.parametrize("mode,expected_preset", [
     ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
-    ("distinct-baselines", "balanced"), ("dense-refused", "maxmemory"),
+    ("distinct-baselines", "balanced"), ("dense-refused", "balanced"),
+    ("hash-no-pilot", "balanced"), ("hash-capacity-only", "maxmemory"),
     ("default-incompatible", "balanced"), ("default-unknown", "maxmemory"),
     ("default-timeout", "maxmemory"), ("expired-startup", "maxmemory"),
 ])
@@ -418,7 +419,8 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
 
     monkeypatch.setattr(memory_admission, "preliminary_traversal_candidates", compile_catalog)
     classification_case = mode.startswith("default-")
-    distinct_baselines = mode in {"distinct-baselines", "dense-refused"} or classification_case
+    hash_only = mode.startswith("hash-")
+    distinct_baselines = mode in {"distinct-baselines", "dense-refused"} or classification_case or hash_only
     preflight_candidates = distributed_launch.preflight_execution_candidates
 
     def resolve(_graph, preset, *_args, **_kwargs):
@@ -432,9 +434,12 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
         admitted = dict.fromkeys(candidates, True)
         if mode == "dense-refused":
             admitted["ranked_dense"] = False
+        if mode == "hash-capacity-only":
+            admitted["balanced_default"] = False
         return admitted, {}
 
     def profile(_graph, _native, envs, _preset, fallback, *_args, dense_domains, candidates, **_kwargs):
+        assert not hash_only, "missing physical inventory must skip the pilot, not skip normal admission"
         if distinct_baselines:
             assert candidates[0] == "balanced_default"
             assert envs["balanced_default"]["MGBFS_SEGMENT_STRATEGY"] == "warp"
@@ -452,7 +457,7 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", resolve)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k:
-                        (None, None) if mode == "different-codec" else (dense, (1000, not classification_case)))
+                        (None, None) if mode == "different-codec" or hash_only else (dense, (1000, not classification_case)))
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(shard_policy, "choose_segmented_shards", lambda *_a, **_k: {"target_shards": 2})
@@ -464,8 +469,11 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     def inventory(self, _native, _env, rank):
         inventory_calls[rank] += 1
         live_free = 4 << 30 if mode == "weak-rank" and rank == 1 else 8 << 30
-        return {"device": rank, "free_bytes": live_free if inventory_calls[rank] > 1 else 10 << 30,
-                "physical_free_bytes": 9 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
+        row = {"device": rank, "free_bytes": live_free if inventory_calls[rank] > 1 else 10 << 30,
+               "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
+        if not hash_only:
+            row["physical_free_bytes"] = 9 << 30
+        return row
 
     def plan(_native, env, _definition, _folder, rows, shards, **_kwargs):
         if classification_case:
@@ -532,8 +540,18 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             if mode == "weak-rank":
                 assert report["execution_selection"]["fallback_reason"] == "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
             if mode == "dense-refused":
-                assert report["execution_selection"]["selected"] == "capacity_default"
+                assert report["execution_selection"]["selected"] == "balanced_default"
                 assert report["cluster_memory_backend"] == "segmented24"
+            if hash_only:
+                selection = report["execution_selection"]
+                assert selection["selected"] == ("capacity_default" if mode == "hash-capacity-only" else "balanced_default")
+                assert selection["status"] == "INCONCLUSIVE"
+                assert selection["attempts"] == []
+                if mode == "hash-no-pilot":
+                    assert selection["candidates"] == ["balanced_default", "capacity_default"]
+                    assert selection["pilot_skip_reason"] == "COLD_INVENTORY_UNAVAILABLE"
+                assert selection["launch_memory_backend"] == "segmented24"
+                assert selection["launch_segment_strategy"] == ("batch" if mode == "hash-capacity-only" else "warp")
             if classification_case:
                 selection = report["execution_selection"]
                 compatible = mode == "default-incompatible"
