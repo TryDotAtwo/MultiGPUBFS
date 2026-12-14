@@ -214,7 +214,14 @@ class AssetManager:
   kernels=set()
   for target,name in index['production'].items():
    build=components[name].get('build',{})
-   if build.get('runtime')!='Shared' or (target!='universal' and build.get('architectures')!=[int(target)]):raise AssetError('NATIVE_ASSET_NATIVE_TARGET_MISMATCH')
+   if build.get('runtime')!='Shared':raise AssetError('NATIVE_ASSET_NATIVE_TARGET_MISMATCH')
+   if target!='universal':
+    architectures=build.get('architectures')
+    # A named SM may share the pinned universal pair only with native
+    # coverage. A plausible PTX fallback does not satisfy an SM pin.
+    alias=name==index['production'].get('universal') and name in self.profiles
+    if architectures!=[int(target)] and not (alias and isinstance(architectures,list) and int(target) in architectures):
+     raise AssetError('NATIVE_ASSET_NATIVE_TARGET_MISMATCH')
   for name in [*index['production'].values(),*index['diagnostics'].values()]:
    build=components[name].get('build',{});fingerprint=build.get('cuda_kernel_source_sha256')
    if not checksum(fingerprint) or 'libmgbfs_cuda.so' not in components[name]['files']:raise AssetError('NATIVE_ASSET_BUILD_PROVENANCE')

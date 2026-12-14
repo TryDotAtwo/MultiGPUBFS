@@ -108,6 +108,17 @@ class RuntimePairProducer(unittest.TestCase):
         external = manager.select(hardware(86), universal=True)
         self.assertEqual(local, single["production"]["86"])
         self.assertNotEqual(manager._executable(local), manager._executable(external))
+        for sm in producer.NATIVE_ARCHITECTURES:
+            if sm != 86:
+                self.assertEqual(manager.select(hardware(sm)), external)
+        planned = manager.prefetch([70, 75, 103], dry_run=True)
+        self.assertEqual([row["component"] for row in planned["components"]],
+                         [single["common"], manager._executable(external), external])
+        missing = copy.deepcopy(index)
+        missing["components"][external]["build"]["architectures"].remove(103)
+        from multigpubfs.native_assets import AssetError
+        with self.assertRaisesRegex(AssetError, "NATIVE_TARGET_MISMATCH"):
+            producer.AssetManager(missing, self.root / "cache")
         files, _, metadata = manager._layout(external)
         self.assertEqual(files["bin/mgbfs"]["sha256"], hashlib.sha256(self.files["bin/mgbfs"]).hexdigest())
         self.assertEqual(metadata["architectures"], producer.NATIVE_ARCHITECTURES)

@@ -237,6 +237,14 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
         index["production"][str(target)] = cuda_id
         profiles = index.setdefault("runtime_profiles", {})
         old_selected = base["production"].get(str(target))
+        if universal:
+            # Cover old standalone libraries that still share the legacy CLI.
+            # Leave separately versioned SM pairs alone. Named prefetch and
+            # live selection must resolve to exactly the same component.
+            for sm in architectures:
+                previous = base["production"].get(str(sm))
+                if previous == old_selected or previous not in profiles:
+                    index["production"][str(sm)] = cuda_id
         if old_selected not in index["production"].values():
             profiles.pop(old_selected, None)
         profiles[cuda_id] = {"executable": cli_id,
