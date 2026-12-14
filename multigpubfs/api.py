@@ -255,26 +255,10 @@ def _archive_filesystem_identity(directory):
 
 
 def _completed_archive_disk_bytes(graph, output, report):
-    """Use a complete, checked archive footprint, never a pilot-prefix forecast."""
-    from .host_memory import archive_finalization_reserve
-    from .traversal_receipt import _rank_location, validate_state_archive_prefix
+    from .traversal_receipt import completed_archive_rank_bytes
 
-    archive = report.get("state_archive")
-    if (report.get("status") != "COMPLETE" or not isinstance(archive, dict)
-            or archive.get("archive_status") != "COMPLETE"
-            or archive.get("state_width") != graph.state_elements
-            or archive.get("layer_sizes") != report.get("layer_sizes")):
-        return None
-    try:
-        ranks = [dict(row, path=str(_rank_location(output, row["path"]).resolve()))
-                 for row in archive["ranks"]]
-        if (validate_state_archive_prefix(report, ranks) != archive["layer_sizes"]
-                or any(row["state_width"] != graph.state_elements for row in ranks)):
-            return None
-        return sum(row["states"]["bytes"] + row["layers"]["bytes"]
-                   + archive_finalization_reserve(graph.state_elements) for row in ranks)
-    except (KeyError, TypeError, ValueError, RuntimeError):
-        return None
+    required = completed_archive_rank_bytes(graph, output, report)
+    return sum(required) if required else None
 
 
 @dataclass(frozen=True)

@@ -733,7 +733,18 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         follower.join(5)
 
 
-@pytest.mark.parametrize("live_accepts", [True, False, "repartition", "capacity"])
+def test_cluster_archive_replay_uses_rank_limits_and_shared_free_space():
+    from multigpubfs.cluster import _archive_replay_fits
+
+    ranks = [dict(identity=["dev", n], free=120, limit=limit) for n, limit in enumerate((40, 60))]
+    history = [dict(disk_bytes=10, archive_disk_bytes=limit) for limit in (40, 60)]
+    assert _archive_replay_fits([40, 60], ranks, history)
+    assert not _archive_replay_fits([40, 60], [ranks[0], dict(ranks[1], free=119)], history)
+    assert not _archive_replay_fits([40, 60], [dict(ranks[0], limit=39), ranks[1]])
+    assert not _archive_replay_fits([40, 60], ranks, [history[0], dict(history[1], archive_disk_bytes=59)])
+
+
+@pytest.mark.parametrize("live_accepts", [True, False, "repartition", "capacity", "archive"])
 def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
     from dataclasses import replace
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
@@ -742,6 +753,9 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     coordinator = current_thread()
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
     repartition = live_accepts == "repartition"
+    archive = live_accepts == "archive"
+    if archive:
+        monkeypatch.setenv("MGBFS_ARTIFACT_ROOT", str(tmp_path))
     hash_replay = live_accepts in ("repartition", "capacity")
     baseline = memory_admission.TraversalMemory("segmented24", "warp", "DEFAULT_HASH", {})
     variants = {f"geometry_{shards}": (shards, batch)
@@ -820,6 +834,22 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         ))
         if hash_replay:
             assert options['segment_strategy'] == 'warp'
+        if options.get("save_all_states"):
+            from multigpubfs.traversal_receipt import write_state_archive
+
+            output.mkdir(parents=True, exist_ok=True)
+            result = dict(status="COMPLETE", layer_sizes=[1, 2, 3], graph_digest=graph.digest(), world=2,
+                          rank_plans=live_plan["rank_plans"])
+            write_state_archive(output, result, [
+                dict(schema=1, rank=i, world=2, graph_digest=graph.digest(), state_width=2,
+                     state_encoding="signed_int64_le_vectors", archive_status="COMPLETE",
+                     completed_through_depth=2, rows=count,
+                     states=dict(file="states.bin", bytes=count * 16, sha256="a" * 64),
+                     layers=dict(file="layers.jsonl", bytes=384, sha256="b" * 64),
+                     path=str(output / f"rank-{i}/states-all/manifest.json"),
+                     manifest="states-all/manifest.json", manifest_sha256="c" * 64)
+                for i, count in enumerate((2, 4))])
+            return result
         return {"status": "COMPLETE", "layer_sizes": [1, 2, 3],
                 "rank_plans": live_plan['rank_plans'] if options.get("_external_admission") else None,
                 **({'owner_cuts': live_plan['owner_cuts'], 'segment_memory_by_rank': [
@@ -830,6 +860,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
         "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+        "graph_save_all_states_v1": archive, "graph_profile_state_archive_v1": archive,
+        "graph_state_archive_rank_budget_v1": archive,
     })
     monkeypatch.setattr(launch, "run_graph", run_graph)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
@@ -855,7 +887,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     worker.start()
     try:
         session = open_session(gpus=2)
-        report = peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None)
+        report = peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None,
+                                   save_all_states=archive)
         assert len(observed["derive"]) == 1 and observed["derive"] == observed["preflight"]
         assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
         assert dict(observed["pilot"])[0] == observed["derive"][0]
@@ -897,14 +930,29 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
             # allocation and current plan still fit on both ranks.
             physical_free = 6 << 30
             observed["production"].clear()
-            repeated = peers[0].traverse(session, graph, tmp_path / "repeated", "balanced", None)
+            repeated = peers[0].traverse(session, graph, tmp_path / "repeated", "balanced", None,
+                                         save_all_states=archive)
             assert repeated["execution_selection"]["reused"] is True
             assert repeated["execution_selection"]["production_prefix_confirmed"] is True
             assert len(observed["pilot"]) == 2
             assert observed["live"] == [[9 << 30] * 2, [6 << 30] * 2]
             assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
 
-            changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
+            if archive:
+                assert repeated["execution_selection"]["production_archive_prefix_confirmed"]
+                assert repeated["execution_selection"]["cache_decision"]["status"] == "HIT"
+                from multigpubfs import cluster
+                original_volume = cluster._archive_volume
+
+                def pressure(directory, env):
+                    return dict(original_volume(directory, env), free=1)
+
+                monkeypatch.setattr(cluster, "_archive_volume", pressure)
+                changed = peers[0].traverse(session, graph, tmp_path / "tight", "balanced", None,
+                                            save_all_states=True)
+                assert changed["execution_selection"]["cache_decision"]["reason"] == "ARCHIVE_DISK_RESERVE_REFUSED"
+            else:
+                changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
             assert "reused" not in changed["execution_selection"]
             assert len(observed["pilot"]) == 4
         else:

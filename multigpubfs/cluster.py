@@ -32,11 +32,58 @@ def _local_cuda_device(local_rank, env):
 
 
 def _execution_hardware_key(inventory):
-    fields = ("hostname", "device", "total_bytes", "compute_major", "compute_minor",
+    fields = ("hostname", "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor",
               "sm_count", "l2_bytes", "cold_additional_reserve_bytes")
     # Compare allocatable VRAM, including the resident arena's reusable bytes.
     # Readmission still sees the exact live bytes and reserve for each rank.
     return [(tuple(row.get(field) for field in fields), row["free_bytes"] // (128 << 20)) for row in inventory]
+
+
+def _archive_volume(directory, env):
+    """Observe this rank's output mount, without treating a job name as its identity."""
+    from shutil import disk_usage
+    from .api import _archive_filesystem_identity
+    from .host_memory import STATE_ARCHIVE_DISK_ENV, parse_archive_disk_budget
+
+    limit = None
+    if STATE_ARCHIVE_DISK_ENV in env:
+        limit = parse_archive_disk_budget(env[STATE_ARCHIVE_DISK_ENV])
+        if limit is None:
+            return None
+    try:
+        directory = directory.resolve()
+        while not directory.exists() and directory != directory.parent:
+            directory = directory.parent
+        identity = _archive_filesystem_identity(directory)
+        if not identity or not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
+            return None
+        return dict(identity=list(identity), free=disk_usage(directory).free, limit=limit)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _archive_replay_fits(required, volumes, history=None):
+    """Recheck exact geometry exports. Different mount IDs can share one disk."""
+    if (not required or len(required) != len(volumes)
+            or any(type(n) is not int or n <= 0 for n in required)
+            or history is not None and len(history) != len(required)):
+        return False
+    total = sum(required)
+    for rank, (need, volume) in enumerate(zip(required, volumes)):
+        if not volume or not volume.get("identity") or type(volume.get("free")) is not int:
+            return False
+        limit = volume["limit"]
+        if history is not None:
+            row = history[rank]
+            disk, cap = row.get("disk_bytes"), row.get("archive_disk_bytes")
+            if type(disk) is not int or disk < 0 or type(cap) is not int or cap < need:
+                return False
+            total += disk
+        if limit is not None and (type(limit) is not int or limit < need):
+            return False
+    # A shared filesystem may be mounted by every worker, even across nodes.
+    # Free space is an observation, never a reservation or a promise of completion.
+    return all(volume["free"] >= total for volume in volumes)
 
 
 def _same_dense_storage(balanced, capacity):
@@ -297,6 +344,7 @@ class Cluster:
         selection_deadline = initial_selection_deadline(job["tune"], job["max_seconds"], deadline=inherited)
         self.close_path()
         from .api import _traversal_exchange_env
+        from .traversal_receipt import completed_archive_rank_bytes
         from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import (
@@ -454,8 +502,9 @@ class Cluster:
             if isinstance(strategies, dict) else [],
             "env": policy_env,
             "artifacts": artifacts,
-            "execution_environment": (_configuration_digest(env) if automatic_execution and world > 1
-                                      and not save_all_states else None),
+            "execution_environment": _configuration_digest(env) if automatic_execution and world > 1 else None,
+            "archive_volume": (_archive_volume(output.parent, env)
+                               if save_all_states and automatic_execution and world > 1 else None),
             "orbit_identity": orbit_identity,
             "owner_node": owner_node,
             "host_memory": host_memory,
@@ -491,6 +540,7 @@ class Cluster:
                 "features": features,
                 "env_agrees": cold_limits_agree and all(peer["env"] == policy_env for peer in peers),
                 "execution_environments": [peer["execution_environment"] for peer in peers],
+                "archive_volumes": [peer.get("archive_volume") for peer in peers],
             }
             modes = 0
             if peers:
@@ -1001,29 +1051,57 @@ class Cluster:
                     can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time
                                    and cold_inventory is not None)
                     reused = None
-                    if can_profile and world > 1 and not save_all_states and not orbit_requests:
+                    volumes = preflight.get("archive_volumes") if save_all_states else None
+                    archive_ready = not save_all_states or (volumes and len(volumes) == world and all(volumes))
+                    cache_decision = None
+                    if can_profile and world > 1 and archive_ready and not orbit_requests:
                         label = prefix + "execution-reuse"
                         if rank == 0:
                             recipes = []
                             for key in candidates:
                                 arm = configs[key]
+                                arm_env = arm_envs[key]
+                                if save_all_states and arm.memory.workers.cold_history is not None:
+                                    # The auto SSD directory can contain the job nonce.
+                                    # Do not invalidate an in-memory plan when an unselected
+                                    # disk competitor gets a different temporary quota.
+                                    arm_env = {k: v for k, v in arm_env.items()
+                                               if k not in _COLD_HISTORY_ENV and k != STATE_ARCHIVE_DISK_ENV}
                                 recipes.append((
                                     key, arm.memory.backend, arm.memory.strategy, arm.preset, arm.rank_domain,
-                                    arm.memory.launch_options, _configuration_digest(arm_envs[key]),
+                                    arm.memory.launch_options, _configuration_digest(arm_env),
                                     arm.recipe.evidence() if arm.recipe else None,
                                 ))
                             hardware = _execution_hardware_key(inventory)
+                            history = preflight.get("cold_history_budgets")
+                            if volumes and history:
+                                history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
                             execution_cache_key = json.dumps([
                                 graph.digest(), preset, job["max_seconds"], fallback, artifacts, recipes,
+                                output_contract.value, [row["identity"] for row in volumes] if volumes else None,
                                 sorted(preflight["features"]), sorted(preflight["strategies"]),
                                 preflight["execution_environments"], rank_nodes,
-                                preflight.get("mapped_hash_index_budget"), preflight.get("cold_history_budgets"),
+                                preflight.get("mapped_hash_index_budget"), bool(history) if volumes else history,
                                 preflight.get("tmpfs_history_budgets"),
                                 preflight.get("tmpfs_history_groups"),
                                 hardware,
                             ], sort_keys=True)
-                            self.store.put(label, self._execution_profiles.get(execution_cache_key))
-                        saved = self.store.get(label)
+                            saved = self._execution_profiles.get(execution_cache_key)
+                            refusal = None
+                            if saved is not None and volumes:
+                                cold = configs[saved["selected"]].memory.workers.cold_history is not None
+                                if cold and saved.get("history") != history:
+                                    refusal = "HISTORY_BUDGET_CHANGED"
+                                    saved = None
+                                elif not _archive_replay_fits(saved.get("archive_rank_bytes"), volumes,
+                                                              (history or []) if cold else None):
+                                    refusal = "ARCHIVE_DISK_RESERVE_REFUSED"
+                                    saved = None
+                            self.store.put(label, {"saved": saved, "refusal": refusal})
+                        lookup = self.store.get(label)
+                        saved = lookup["saved"]
+                        if save_all_states:
+                            cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
                         if saved is not None:
                             live = load_inventory(refresh=True, receipt="reuse-inventory")
                             if rank == 0:
@@ -1047,6 +1125,10 @@ class Cluster:
                                     execution_cache_key = None
                                 self.store.put(label + "-admission", plan)
                             reused = self.store.get(label + "-admission")
+                            if save_all_states:
+                                cache_decision = (dict(status="HIT", reason="ARCHIVE_AND_GEOMETRY_READMITTED")
+                                                  if reused is not None else
+                                                  dict(status="MISS", reason="LIVE_GEOMETRY_REFUSED"))
                             if reused is None:
                                 cold_inventory = _cold_profile_inventory(live)
                                 can_profile = cold_inventory is not None
@@ -1076,6 +1158,8 @@ class Cluster:
                         elif len(candidates) > 1 and cold_inventory is None:
                             choice["evidence"]["pilot_skip_reason"] = "COLD_INVENTORY_UNAVAILABLE"
                     execution = choice["evidence"]
+                    if cache_decision is not None:
+                        execution["cache_decision"] = cache_decision
                     execution["catalog_digest"] = final_catalog.digest
                     if owner_evidence is not None:
                         execution["owner_layout_screening"] = owner_evidence
@@ -1256,8 +1340,11 @@ class Cluster:
             report["execution_selection"] = execution
             if execution_cache_key is not None:
                 self._execution_profiles.pop(execution_cache_key, None)
+                archive_rank_bytes = completed_archive_rank_bytes(graph, output, report) if save_all_states else None
                 if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
+                        and (not save_all_states or (archive_rank_bytes and len(archive_rank_bytes) == world
+                                                    and execution.get("production_archive_prefix_confirmed") is True))
                         and execution.get("production_geometry_confirmed") is True
                         and (not live_admission or (live_admission.get("status") == "HASH_RECIPE_READMITTED"
                                                    and live_admission.get("recipe_preserved") is True
@@ -1266,13 +1353,15 @@ class Cluster:
                         and choice["selected"] == execution["selected"] and geometry is not None
                         and geometry.get("admission") is not None):
                     evidence = {key: value for key, value in execution.items()
-                                if not key.startswith("production_") and key != "reused"}
+                                if not key.startswith("production_") and key not in ("reused", "cache_decision")}
                     cached_geometry = cache_external_execution_geometry(
                         geometry, execution_admission, report, execution, arm_envs[execution["selected"]],
                         owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
                     )
                     self._execution_profiles[execution_cache_key] = deepcopy({
                         "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
+                        "archive_rank_bytes": archive_rank_bytes,
+                        "history": history if save_all_states and memory.workers.cold_history is not None else None,
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]

@@ -294,6 +294,30 @@ def validate_state_archive_prefix(aggregate_report, rank_archives):
     return sizes
 
 
+def completed_archive_rank_bytes(graph, output, report):
+    """Footprint of each checked, complete rank export, including writer reserve."""
+    from .host_memory import archive_finalization_reserve
+
+    archive = report.get("state_archive")
+    if (report.get("status") != "COMPLETE" or not isinstance(archive, dict)
+            or archive.get("archive_status") != "COMPLETE"
+            or archive.get("state_width") != graph.state_elements
+            or archive.get("layer_sizes") != report.get("layer_sizes")):
+        return None
+    try:
+        # Workers already checked their manifests. Absolute remote paths
+        # must never be opened or resolved against the coordinator's mounts.
+        ranks = [dict(row, path=str(_rank_location(output, row["path"]).absolute()))
+                 for row in archive["ranks"]]
+        if (validate_state_archive_prefix(report, ranks) != archive["layer_sizes"]
+                or any(row["state_width"] != graph.state_elements for row in ranks)):
+            return None
+        return [row["states"]["bytes"] + row["layers"]["bytes"]
+                + archive_finalization_reserve(graph.state_elements) for row in ranks]
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+        return None
+
+
 def write_state_archive(output, aggregate_report, rank_archives):
     """Publish a compact global locator for already verified rank manifests."""
     output = Path(output).resolve()
