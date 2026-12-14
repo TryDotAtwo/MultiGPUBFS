@@ -424,16 +424,34 @@ def test_auto_capacity_tier_requires_compatible_observed_peak(issue):
         assert autotune._bounded_segmented_profile([anchor, candidate], 4.0)[2] == 0
 
 
-def test_auto_capacity_without_physical_peak_keeps_four_times_unverified():
+def test_auto_capacity_without_physical_peak_retains_balanced_unverified():
     anchor, candidate = _physical_capacity_pilots()
     candidate['bfs_seconds'] = 39.0
     for row in (anchor, candidate):
         for key in autotune._PHYSICAL_FIELDS:
             row.pop(key, None)
     _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
-    assert winner == 1 and evidence['limit'] == 4
+    assert winner == 0 and evidence['limit'] == 4
+    assert evidence['selection_reason'] == 'PHYSICAL_PEAK_UNAVAILABLE'
     assert evidence['status'] == evidence['physical_peak_status'] == 'UNVERIFIED'
     assert evidence['timing_status'] == 'MEASURED_FULL_BFS_BOUND'
+
+
+@pytest.mark.parametrize("capacity_peak,expected", [(1024, "balanced"), (1100, "balanced"),
+                                                    (900, "max_capacity")])
+def test_auto_uses_observed_peak_before_estimated_segment_rows(tmp_path, capacity_peak, expected):
+    def physical(env):
+        capacity = env['MGBFS_MEMORY_PRESET'] == 'max_capacity'
+        return [(capacity_peak if capacity else 1024) << 20] * 2
+
+    result, calls, env = measure(tmp_path, bounded=True, capacity_loss=True, slowdown_limit='auto',
+                                 speed_by_call=lambda i: 0.5 if i == 1 else 1.0,
+                                 physical_memory=physical)
+    assert len(calls) >= 2
+    assert result['segment_runtime_preset'] == expected
+    assert autotune._profile_environment(env, result)['MGBFS_MEMORY_PRESET'] == expected
+    assert result['capacity_slowdown']['selection_reason'] == (
+        'LOWER_PHYSICAL_PEAK' if expected == 'max_capacity' else 'NO_ADMISSIBLE_MEMORY_GAIN')
 
 
 def test_capacity_consumer_carries_nvml_evidence_and_policy_cache_identity(tmp_path):

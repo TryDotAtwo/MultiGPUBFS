@@ -7,7 +7,7 @@ from .launch import _PACKET_ENV
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query as native_query
 from .profile_cache import read_mapping as _read_profile_cache, write_mapping as _write_profile_cache
 
-_CAPACITY_POLICY = 'physical-half-peak-v2'
+_CAPACITY_POLICY = 'physical-gain-v3'
 _PHYSICAL_FIELDS = ('physical_peak_bytes_by_rank','physical_baseline_bytes_by_rank',
  'physical_peak_scope','physical_devices_by_rank','physical_work_identity')
 
@@ -266,12 +266,22 @@ def _bounded_segmented_profile(pilots,limit):
  limits=[comparison[2] if comparison is not None else 4.0 for comparison in physical] if automatic else [limit]*len(pilots)
  eligible=[i for i,(b,t,_,_) in enumerate(timings) if t<=limits[i]*b]
  priorities=_segmented_capacity_priorities(pilots)
- winner=min(eligible,key=lambda i:(-priorities[i][0],-priorities[i][1],timings[i][1]/timings[i][0]))
+ if automatic:
+  # Estimated rows ignore shard skew and fragmentation. They cannot justify a
+  # slower plan when the balanced control ran on this same completed work.
+  anchor=full_bases[max(full_bases)] if full_bases else prefix_base
+  comparable=[i for i,p in enumerate(pilots) if p['segment_runtime_preset']!='balanced'
+              and timings[i][3]==anchor and physical[i] is not None]
+  gains=[i for i in comparable if i in eligible
+         and physical[i][0]<max(pilots[anchor]['physical_peak_bytes_by_rank'])]
+  winner=min(gains,key=lambda i:(physical[i][0],timings[i][1]),default=anchor)
+ else:
+  winner=min(eligible,key=lambda i:(-priorities[i][0],-priorities[i][1],timings[i][1]/timings[i][0]))
  baseline_time,selected_time,full,base=timings[winner]
  base_depth=len(pilots[base]['layer_seconds'])
  timing_status='MEASURED_FULL_BFS_BOUND' if full else 'MEASURED_MATCHED_PREFIX_BOUND'
  evidence={
-  'status':timing_status if not automatic or physical[winner] is not None else 'UNVERIFIED',
+  'status':timing_status if not automatic or comparable else 'UNVERIFIED',
   'timing_status':timing_status,
   'scope':('measured balanced anchor on the same backend, devices and entire completed BFS'
            if full else 'measured balanced anchor on the same backend, devices and completed graph layers; first layer excluded'),
@@ -287,11 +297,13 @@ def _bounded_segmented_profile(pilots,limit):
  }
  if automatic:
   evidence.update(policy=_CAPACITY_POLICY,requested_limit='auto',
-   physical_peak_status='MEASURED_COMPATIBLE' if physical[winner] is not None else 'UNVERIFIED',
+   selection_reason=('LOWER_PHYSICAL_PEAK' if gains else
+                     'NO_ADMISSIBLE_MEMORY_GAIN' if comparable else 'PHYSICAL_PEAK_UNAVAILABLE'),
+   physical_peak_status='MEASURED_COMPATIBLE' if comparable else 'UNVERIFIED',
    candidate_limits={p['candidate']:limits[i] for i,p in enumerate(pilots)},
    candidate_physical_peak_status={p['candidate']:'MEASURED_COMPATIBLE' if physical[i] is not None else 'UNVERIFIED'
                                    for i,p in enumerate(pilots)})
-  if physical[winner] is not None:
+  if comparable:
    evidence.update(baseline_physical_peak_bytes=max(pilots[base]['physical_peak_bytes_by_rank']),
     selected_adjusted_physical_peak_bytes=physical[winner][0],
     physical_work_identity=pilots[winner]['physical_work_identity'])
