@@ -325,7 +325,9 @@ def _traversal_result(graph, output, report, policy):
     _record_graph(output, graph)
     report["session_policy"] = policy
     temporary = output / "report.json.session-tmp"
-    temporary.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    # Nested plan certificates can contain hundreds of thousands of scalar
+    # entries. Keep every field without expanding each scalar onto a new line.
+    temporary.write_text(json.dumps(report, separators=(",", ":")) + "\n", encoding="utf-8")
     temporary.replace(output / "report.json")
     return TraversalResult(output, graph, report, layers, samples)
 
