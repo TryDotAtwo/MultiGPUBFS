@@ -110,7 +110,15 @@ jobs:
           target = os.environ['TARGET']
           assert row['target'] == ('universal' if target == 'universal' else int(target[2:]))
           print(f'Matched {target} native components copied unchanged from one checked Actions wheel.')
-          print('Other architecture cohorts and the shared runtime remain unchanged.')
+          if target == 'universal':
+              index = json.loads(Path('dist-runtime-pair/native-assets.json').read_text())
+              production = index['production']
+              targets = sorted(int(sm) for sm, name in production.items()
+                               if sm != 'universal' and name == production['universal'])
+              print('This pair serves external ranks and these local SM targets', targets)
+              print('Dedicated runtime pairs and the shared CUDA/NCCL runtime remain unchanged.')
+          else:
+              print('Other architecture cohorts and the shared runtime remain unchanged.')
           print('Package/native/CUDA source:', row['package_source_commit'],
                 row['native_binary_source_commit'], row['cuda_library_source_commit'])
           print('GPU acceptance is separate from this artifact publication.')

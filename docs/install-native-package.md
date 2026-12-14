@@ -55,10 +55,12 @@ built without Pack4 is not a replacement for the complete production bundle.
 ## Published native component identity
 
 An ordinary source installation resolves the installed component index for the
-allocated GPUs. Each target can pin its own matching CLI/CUDA pair; shared
-CUDA/NCCL runtime files are reused only when their checksums match. Updating one
-target does not update the binaries for other architectures or the universal
-cluster component. The installed package metadata and resolved native manifest
+allocated GPUs. Each target can pin its own matching CLI/CUDA pair. The package
+reuses shared CUDA/NCCL runtime files only when their checksums match.
+The universal build serves external ranks and can also supply local targets
+that have a native image in that build and lack a dedicated pair. An update
+to the universal build preserves separately pinned target pairs.
+The installed package metadata and resolved native manifest
 record the Python package, native CLI and CUDA source revisions separately.
 
 `python -m multigpubfs prefetch --sm 86` prepares the components selected by that
