@@ -23,6 +23,11 @@ on:
       release_tag:
         description: New lowercase index ID and candidate Release tag
         required: true
+      target:
+        description: Required production CUDA inventory of the pinned wheel
+        type: choice
+        options: [sm86, sm70, universal]
+        default: sm86
       publish_candidate:
         description: Publish the checked components directly from GitHub as a new prerelease
         type: boolean
@@ -58,12 +63,13 @@ jobs:
           NATIVE_SOURCE: ${{ inputs.native_source }}
           CUDA_SOURCE: ${{ inputs.cuda_source }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: ${{ inputs.target || 'sm86' }}
         run: |
           python3 scripts/package_runtime_pair.py \
             --package-run "$PACKAGE_RUN" --artifact-id "$ARTIFACT_ID" \
             --package-source "$PACKAGE_SOURCE" --native-source "$NATIVE_SOURCE" \
             --cuda-source "$CUDA_SOURCE" --release-tag "$RELEASE_TAG" \
-            --output dist-runtime-pair
+            --target "$TARGET" --output dist-runtime-pair
       - name: Preserve the candidate index and two small components
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -86,8 +92,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_SOURCE: ${{ inputs.package_source }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: ${{ inputs.target || 'sm86' }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^native-runtime-sm86-[0-9]{8}$ ]]
+          [[ "$TARGET" =~ ^(sm86|sm70|universal)$ ]]
+          [[ "$RELEASE_TAG" =~ ^native-runtime-${TARGET}-[0-9]{8}$ ]]
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name native-runtime-pair --dir dist-runtime-pair
           (cd dist-runtime-pair && sha256sum --check SHA256SUMS)
@@ -99,13 +107,15 @@ jobs:
           assert row['package_source_commit'] == os.environ['PACKAGE_SOURCE']
           assert row['index_id'] == os.environ['RELEASE_TAG']
           assert row['status'] == 'CHECKED_RUNTIME_PAIR_NEEDS_GPU_ACCEPTANCE'
-          print('Matched SM86 native components copied unchanged from one checked Actions wheel.')
+          target = os.environ['TARGET']
+          assert row['target'] == ('universal' if target == 'universal' else int(target[2:]))
+          print(f'Matched {target} native components copied unchanged from one checked Actions wheel.')
           print('Other architecture cohorts and the shared runtime remain unchanged.')
           print('Package/native/CUDA source:', row['package_source_commit'],
                 row['native_binary_source_commit'], row['cuda_library_source_commit'])
           print('GPU acceptance is separate from this artifact publication.')
           PY
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --target "$PACKAGE_SOURCE" --title "Matched SM86 runtime candidate" \
+            --target "$PACKAGE_SOURCE" --title "Matched $TARGET runtime candidate" \
             --notes-file "$RUNNER_TEMP/runtime-pair-notes.md" --prerelease
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist-runtime-pair/*

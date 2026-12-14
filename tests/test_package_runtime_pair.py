@@ -60,12 +60,12 @@ class RuntimePairProducer(unittest.TestCase):
                             {"schema": 1, "wheel": path.name, "sha256": producer.digest_file(path),
                              "size": path.stat().st_size, "manifest": manifest})
 
-    def assemble(self, name="output"):
+    def assemble(self, name="output", *, target=86):
         self.wheel()
         with patch.object(producer, "cuda_source_identity", return_value=IDENTITY):
             result = producer.assemble_pair(self.artifact, self.root / name, self.base_path, self.binding,
                                             package_source=PACKAGE, native_source=NATIVE, cuda_source=CUDA,
-                                            release_tag="runtime-pair-fixture")
+                                            release_tag=f"runtime-pair-{target}", target=target)
         return result, json.loads((self.root / name / "native-assets.json").read_text())
 
     def test_exact_target_pair_preserves_common_and_other_cohorts(self):
@@ -88,6 +88,33 @@ class RuntimePairProducer(unittest.TestCase):
         self.assertEqual(manager._layout(selected)[2]["native_binary_source_commit"], NATIVE)
         repeated, _ = self.assemble("second-output")
         self.assertEqual(result["files"], repeated["files"])
+
+    def test_universal_uses_its_own_cli_and_requires_every_module(self):
+        _, single = self.assemble()
+        self.base_path.write_text(json.dumps(single))
+        self.files["bin/mgbfs"] = b"linked against universal CUDA"
+        self.files["lib/libmgbfs_cuda.so"] = b"universal CUDA"
+        self.manifest.update(architectures=producer.NATIVE_ARCHITECTURES,
+                             ptx_architectures=producer.PTX_ARCHITECTURES)
+        self.manifest["fatbinary_inventory"] = {
+            "modules": ["rank", "route"],
+            "native_module_counts": {str(sm): 2 for sm in producer.NATIVE_ARCHITECTURES},
+            "ptx_module_counts": {str(sm): 2 for sm in producer.PTX_ARCHITECTURES},
+        }
+        _, index = self.assemble("cluster", target="universal")
+        manager = producer.AssetManager(index, self.root / "cache")
+        from test_native_assets_diagnostics import hardware
+        local = manager.select(hardware(86))
+        external = manager.select(hardware(86), universal=True)
+        self.assertEqual(local, single["production"]["86"])
+        self.assertNotEqual(manager._executable(local), manager._executable(external))
+        files, _, metadata = manager._layout(external)
+        self.assertEqual(files["bin/mgbfs"]["sha256"], hashlib.sha256(self.files["bin/mgbfs"]).hexdigest())
+        self.assertEqual(metadata["architectures"], producer.NATIVE_ARCHITECTURES)
+        self.assertEqual(metadata["ptx_architectures"], producer.PTX_ARCHITECTURES)
+        self.manifest["fatbinary_inventory"]["native_module_counts"]["70"] = 1
+        with self.assertRaisesRegex(ValueError, "UNIVERSAL_INVENTORY"):
+            self.assemble("missing", target="universal")
 
     def test_changed_shared_bytes_or_provenance_cannot_be_relabelled(self):
         original_files, original_manifest = copy.deepcopy(self.files), copy.deepcopy(self.manifest)

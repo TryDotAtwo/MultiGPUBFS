@@ -21,6 +21,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
 from multigpubfs.native_assets import AssetManager
 from scripts.package_diagnostic_variants import cuda_source_identity
 
@@ -123,7 +124,11 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
     for source in (package_source, native_source, cuda_source):
         require(SOURCE.fullmatch(source), "RUNTIME_PAIR_SOURCE_COMMIT")
     require(re.fullmatch(r"[a-z0-9_-]+", release_tag), "RUNTIME_PAIR_RELEASE_TAG")
-    require(target == 86, "RUNTIME_PAIR_SUPPORTED_TARGET")
+    require(target == "universal" or type(target) is int and target in NATIVE_ARCHITECTURES,
+            "RUNTIME_PAIR_SUPPORTED_TARGET")
+    universal = target == "universal"
+    architectures = list(NATIVE_ARCHITECTURES) if universal else [target]
+    ptx = list(PTX_ARCHITECTURES) if universal else []
     require(binding.get("repository") == REPOSITORY and binding.get("workflow") == WORKFLOW
             and binding.get("package_source_commit") == package_source
             and type(binding.get("run_id")) is int and binding["run_id"] > 0
@@ -138,7 +143,7 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
             "RUNTIME_PAIR_WHEEL_CHECKSUM")
     base = json.loads(base_index_path.read_text(encoding="utf-8"))
     AssetManager(base, output.parent / "unused-schema-cache")
-    require(base["id"] != release_tag and str(target) in base["production"], "RUNTIME_PAIR_INDEX_ID")
+    require(base["id"] != release_tag, "RUNTIME_PAIR_INDEX_ID")
     shared = base["components"][base["common"]]["files"]
     common_files = {name: row for name, row in shared.items() if name != "bin/mgbfs"}
     require(all(name.startswith(("lib/", "licenses/")) for name in common_files), "RUNTIME_PAIR_COMMON_LAYOUT")
@@ -167,8 +172,15 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
                 and manifest.get("cuda_library_source_commit", manifest.get("source_commit")) == cuda_source,
                 "RUNTIME_PAIR_NATIVE_SOURCE")
         require(manifest.get("platform", "linux_x86_64") == "linux_x86_64"
-                and manifest.get("architectures") == [target] and manifest.get("ptx_architectures") == []
+                and manifest.get("architectures") == architectures and manifest.get("ptx_architectures") == ptx
                 and manifest.get("cuda_runtime_linkage") == "Shared", "RUNTIME_PAIR_NATIVE_TARGET")
+        if universal:
+            inventory = manifest.get("fatbinary_inventory") or {}
+            modules = inventory.get("modules", [])
+            require(bool(modules) and len(set(modules)) == len(modules)
+                    and inventory.get("native_module_counts") == {str(sm): len(modules) for sm in architectures}
+                    and inventory.get("ptx_module_counts") == {str(sm): len(modules) for sm in ptx},
+                    "RUNTIME_PAIR_UNIVERSAL_INVENTORY")
         require(manifest.get("cuda_toolkit") == base["native_metadata"]["cuda_toolkit"], "RUNTIME_PAIR_TOOLKIT")
         require(manifest.get("bundled_runtime") == base["native_metadata"].get("bundled_runtime"),
                 "RUNTIME_PAIR_BUNDLED_RUNTIME")
@@ -199,8 +211,11 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
         identity = cuda_source_identity(ROOT, cuda_source)
         for field, value in identity.items():
             require(field not in manifest or manifest[field] == value, "RUNTIME_PAIR_CUDA_SOURCE_IDENTITY " + field)
-        cuda_id = "cuda-sm" + str(target) + "-" + cuda_source[:12] + "-" + native_source[:12]
-        cli_id = "native-executable-" + native_source[:12]
+        # Two wheels from one checkout can link different executables. Keep
+        # both byte identities when adding the second target to the index.
+        variant = "universal" if universal else f"sm{target}"
+        cuda_id = f"cuda-{variant}-{cuda_source[:12]}-{native_source[:12]}"
+        cli_id = f"native-executable-{variant}-{native_source[:12]}"
         require(cuda_id not in base["components"] and cli_id not in base["components"], "RUNTIME_PAIR_COMPONENT_ID_EXISTS")
         require(not output.exists() or not any(output.iterdir()), "RUNTIME_PAIR_OUTPUT_NOT_EMPTY")
         output.mkdir(parents=True, exist_ok=True)
@@ -211,7 +226,7 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
         cli_build = dict(common_build, source_commit=native_source,
                          packaged_sha256=hashes["bin/mgbfs"])
         cuda_build = dict(common_build, **identity, source_commit=cuda_source, runtime="Shared",
-                          architectures=[target], ptx_architectures=[],
+                          architectures=architectures, ptx_architectures=ptx,
                           packaged_sha256=hashes["lib/libmgbfs_cuda.so"])
         index = copy.deepcopy(base)
         index["id"] = release_tag
@@ -221,7 +236,7 @@ def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_sou
                                                       payloads["lib/libmgbfs_cuda.so"], 0o644, cuda_build, release_tag)
         index["production"][str(target)] = cuda_id
         profiles = index.setdefault("runtime_profiles", {})
-        old_selected = base["production"][str(target)]
+        old_selected = base["production"].get(str(target))
         if old_selected not in index["production"].values():
             profiles.pop(old_selected, None)
         profiles[cuda_id] = {"executable": cli_id,
@@ -253,6 +268,7 @@ def main():
     parser.add_argument("--native-source", required=True)
     parser.add_argument("--cuda-source", required=True)
     parser.add_argument("--release-tag", required=True)
+    parser.add_argument("--target", default="sm86", choices=["universal", *(f"sm{sm}" for sm in NATIVE_ARCHITECTURES)])
     parser.add_argument("--base-index", type=Path, default=ROOT / "multigpubfs/native_assets.json")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -269,7 +285,8 @@ def main():
                             "fetch", "--no-tags", "--depth=1", "origin", args.cuda_source], check=True, timeout=180)
         result = assemble_pair(folder, args.output, args.base_index, binding,
                                package_source=args.package_source, native_source=args.native_source,
-                               cuda_source=args.cuda_source, release_tag=args.release_tag)
+                               cuda_source=args.cuda_source, release_tag=args.release_tag,
+                               target="universal" if args.target == "universal" else int(args.target[2:]))
         print(json.dumps(result, sort_keys=True), flush=True)
 
 
