@@ -390,7 +390,7 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("mode,expected_preset", [
-    ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "maxmemory"),
+    ("fits", "balanced"), ("weak-rank", "maxmemory"), ("different-codec", "balanced"),
     ("different-transport", "maxmemory"), ("tune-off", "maxmemory"),
     ("distinct-baselines", "balanced"), ("dense-refused", "balanced"),
     ("hash-no-pilot", "balanced"), ("hash-capacity-only", "maxmemory"),
@@ -542,6 +542,11 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
             if mode == "dense-refused":
                 assert report["execution_selection"]["selected"] == "balanced_default"
                 assert report["cluster_memory_backend"] == "segmented24"
+            if mode == "different-codec":
+                selection = report["execution_selection"]
+                assert selection["selected"] == "balanced_default" and selection["status"] == "INCONCLUSIVE"
+                assert "fallback_reason" not in selection
+                assert report["cluster_memory_backend"] == "permutation_bitmap"
             if hash_only:
                 selection = report["execution_selection"]
                 assert selection["selected"] == ("capacity_default" if mode == "hash-capacity-only" else "balanced_default")
