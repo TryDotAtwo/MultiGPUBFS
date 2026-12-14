@@ -744,9 +744,14 @@ fn admit(
     let wide_path = path_mode && ((bidirectional && !byte_targets) || g.start.len() <= 24);
     let resident_alphabet =
         packed.is_none() && !path_mode && segmented_byte_dictionary(g).is_some();
+    // Affine Dense's exact decoder consumes i64 coordinates even when a
+    // permutation's original alphabet could use the ordinary byte codec.
+    // Admit its actual scratch/transport width before workers enforce the ABI.
+    let affine_dense = std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
+        && crate::permutation_bitmap::AffineRank::requested()?.is_some();
     let state_bytes = if packed.is_some() {
         1
-    } else if wide_path {
+    } else if wide_path || affine_dense {
         8
     } else if resident_alphabet {
         1
