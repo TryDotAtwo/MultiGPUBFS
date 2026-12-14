@@ -5,15 +5,21 @@ The adapter is implemented in [cayleypy_backend.py](../multigpubfs/cayleypy_back
 With an installed Linux CUDA native package ([installation](install-native-package.md)):
 
 ```python
-import multigpubfs, cayleypy
-multigpubfs.enable_native()
-graph = cayleypy.CayleyGraph(cayleypy.PermutationGroups.lrx(5), device="cpu")
-result = graph.bfs()
+from cayleypy import CayleyGraph, CayleyGraphDef
+from multigpubfs import enable_native
+
+moves = [[1, 2, 3, 4, 5, 6, 0], [1, 0, 2, 3, 4, 5, 6]]
+definition = CayleyGraphDef.create(moves, central_state=list(range(7)))
+graph = CayleyGraph(definition, device="cpu", bit_encoding_width=None)
+enable_native()
+result = graph.bfs(gpus=2, preset="balanced", save_all_states=True)
+assert result.bfs_completed and result.num_vertices() == 5040
+print(result.layer_sizes, result.output)
 ```
 
 `enable_native()` explicitly installs a process-wide wrapper on `cayleypy.CayleyGraph.bfs`. Importing the package alone does not modify CayleyPy. The wrapper keeps the original method and sends default calls through `from_cayleypy()` and `run_graph()` to the native GPU runtime. `graph.bfs(backend="torch")` calls the original implementation; `disable_native()` restores it. Another integration replacing the method is detected rather than silently overwritten.
 
-`device="cpu"` keeps CayleyPy's generator/start description on CPU. It does not enumerate the graph and does not select the native BFS computation device. Native GPU selection is controlled by `NativeOptions(devices=(0, 1))`; the default delegates device selection to the native launcher.
+`device="cpu"` keeps the CayleyPy generator and start description on the CPU. The native session runs BFS on the requested GPU count. Use `gpus=1` for one GPU, or `native_options=NativeOptions(devices=(0, 1))` to specify device order. The session chooses a compatible plan automatically. Set `save_all_states=False` to skip the full archive. With the archive enabled, `result.iter_states(depth)` streams original states from a committed layer.
 
 `NativeBfsResult` exposes exact `layer_sizes`, completion status, a report and output path. Compact state samples are separate from full retained layers. It is not a drop-in implementation of every CayleyPy `BfsResult` operation: full edges, all hashes and path reconstruction are unsupported. `backend="auto"` can use the original method for unsupported options, but a failed native run is not silently restarted on CPU.
 

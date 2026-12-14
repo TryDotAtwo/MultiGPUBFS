@@ -1,9 +1,38 @@
 # Install MultiGPUBFS on Linux
 
-## Build and run the current checkout
+## Run the current checkout with prebuilt GPU components
 
-The session and native route APIs require matching Python, Rust and CUDA
-sources. Build all three from this checkout. Use Linux x86_64 with a compatible
+On Linux x86_64 with a compatible NVIDIA driver, run this from the repository
+root using Python 3.10 or newer. Start the example outside the checkout so
+Python imports the installed package.
+
+```bash
+python -m pip install --upgrade ".[cayleypy]"
+```
+
+The first native call fetches the matching executable, CUDA kernels and
+runtime dependencies into the cache. For offline compute nodes, follow the
+[prefetch instructions](#prefetch-on-a-login-host-without-a-gpu) first.
+
+```python
+from multigpubfs import GraphDefinition, open_session
+
+graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
+with open_session(gpus=2) as session:
+    result = session.bfs(graph, preset="balanced", save_all_states=True)
+print(result.bfs_completed, result.layer_sizes, result.output)
+assert result.bfs_completed and list(result.layer_sizes) == [1, 2, 2, 1]
+```
+
+Use `gpus=1` on a single GPU. Choose `preset="maxmemory"` to look for
+lower memory use. With `save_all_states=True`, read any committed layer
+with `result.iter_states(depth)` even after the session closes. For a CayleyPy
+graph, use [the adapter](cayleypy-native-integration.md).
+
+## Build the native runtime from source
+
+When modifying the native code, build the matching Python, Rust and CUDA
+sources from this checkout. Use Linux x86_64 with a compatible
 NVIDIA driver, CUDA toolkit, CMake 3.22+, a C++17 compiler and Rust 1.75.
 Set `MGBFS_NCCL` to an NCCL installation with `include/nccl.h` and
 `lib/libnccl.so.2`. Set `MGBFS_CUTLASS` to a CUTLASS checkout at
@@ -28,17 +57,7 @@ python -m pip install .
 
 Set the architecture to `75` for T4 or `86` for RTX 3060. Use a quoted
 semicolon-separated list for a common build across different GPU models.
-Run the following smoke check on a host with two visible GPUs, or set `gpus=1`
-for one GPU.
-
-```python
-from multigpubfs import GraphDefinition, open_session
-
-graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
-with open_session(gpus=2, tune="off") as session:
-    result = session.bfs(graph)
-    assert result.bfs_completed and result.layer_sizes == [1, 2, 2, 1]
-```
+Run the example above in the shell where you exported the executable path.
 
 Install `pyarrow>=14` to run the native route examples in the
 [session guide](bfs-session.md). The packaged Linux wheel build is defined in
