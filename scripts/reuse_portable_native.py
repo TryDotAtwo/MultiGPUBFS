@@ -71,6 +71,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         } or path.as_posix() in {
             "README.md",
             "scripts/benchmark_segmented_presets.py",
+            "scripts/package_runtime_pair.py",
             "scripts/reuse_portable_native.py",
         }:
             continue
@@ -83,6 +84,11 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             if old is None or new is None or previous[:old.start(1)] + new[1] + previous[old.end(1):] != current:
                 raise ValueError("Only a package version change is supported in pyproject.toml during repack")
             version = old[1].decode(), new[1].decode()
+            continue
+        # The default download index is package data. Repack its exact Git
+        # bytes alongside the Python modules, even for a bundled CLI rebuild.
+        if status == b"M" and path.as_posix() == "multigpubfs/native_assets.json":
+            modules.append((status, path))
             continue
         if (
             status in (b"A", b"M")

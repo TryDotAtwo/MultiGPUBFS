@@ -1,11 +1,18 @@
 """The real repack classifier must distinguish validation from native inputs."""
 
 import unittest
+from pathlib import PurePosixPath
 
 from scripts.reuse_portable_native import changed_package
 
 
 class RepackInputs(unittest.TestCase):
+    def test_runtime_index_is_replaced_in_the_wheel(self):
+        path = PurePosixPath("multigpubfs/native_assets.json")
+        changes = b"A\0scripts/package_runtime_pair.py\0M\0" + bytes(path) + b"\0"
+        self.assertEqual(changed_package(lambda *args: changes, "old", "new", rebuild_cli=True),
+                         ([(b"M", path)], None))
+
     def test_delivery_paths_and_native_boundaries(self):
         cases = (
             (".github/workflows/check-native-runtime-pairs.yml", False, True),
