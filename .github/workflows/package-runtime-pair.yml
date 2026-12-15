@@ -95,7 +95,8 @@ jobs:
           TARGET: ${{ inputs.target || 'sm86' }}
         run: |
           [[ "$TARGET" =~ ^(sm86|sm70|universal)$ ]]
-          [[ "$RELEASE_TAG" =~ ^native-runtime-${TARGET}-[0-9]{8}$ ]]
+          # Keep previous immutable components available on same-day rebuilds.
+          [[ "$RELEASE_TAG" =~ ^native-runtime-${TARGET}-[0-9]{8}(-r[1-9][0-9]*)?$ ]]
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name native-runtime-pair --dir dist-runtime-pair
           (cd dist-runtime-pair && sha256sum --check SHA256SUMS)
