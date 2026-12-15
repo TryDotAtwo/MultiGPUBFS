@@ -3835,13 +3835,46 @@ def _comparison_group(arm, controls):
     return tuple(reversed(group))
 
 
-def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None):
+def _balanced_coordinate_probe(candidates, domains, recipes):
+    """Reserve one ordinary Push before trying multiple storage geometries."""
+    eligible = []
+    for key in candidates:
+        plan = DENSE_COORDINATE_RECIPES.get(key)
+        if (plan is None or plan.route_geometry != "balanced" or plan.expansion != "push"
+                or plan.coordinate_control or plan.color_control or plan.frontier_bits != 3):
+            continue
+        if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
+            eligible.append(key)
+    # The domain estimates scan cost. Break ties in favor of a compiled
+    # transition program, then use the admitted order. Only timing ranks plans.
+    return min(eligible, key=lambda key: (domains.get(key, float("inf")),
+                                          DENSE_COORDINATE_RECIPES[key].operator is None), default=None)
+
+
+def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None, speed_probe=None):
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
     if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
         # This arm only exists when the compiler's structural owner forecast
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
+    if speed_probe is not None:
+        # Color controls disable the active index. They cannot stand in for
+        # the ordinary direct program even with the same route queue.
+        direct = DENSE_COORDINATE_RECIPES[speed_probe]
+        colors = [key for key in candidates if key in DENSE_COLOR_CONTROLS
+                  and (plan := DENSE_COORDINATE_RECIPES.get(key)) is not None
+                  and plan.route_geometry == direct.route_geometry and plan.operator == direct.operator
+                  and plan.coordinates == direct.coordinates]
+        order = (speed_probe, *colors, *candidates)
+        # In a single round, reserve a cold tier unless its slot alone
+        # would break a complete, admitted comparison group.
+        if placement is not None:
+            for key in colors:
+                group = {candidates[0], speed_probe, *_comparison_group(key, controls)}
+                if group.issubset(candidates) and len(group) <= slots < len(group | {placement}):
+                    placement = None
+                    break
     reserved = () if placement is None else (placement,)
     chosen = [candidates[0]]
     for arm in order:
@@ -3959,6 +3992,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     screen_end = started + (deadline - started) * 0.45
     screen_slots = _cold_pilot_slots(screen_end - started)
     bounded_screen = len(candidates) >= _WIDE_PORTFOLIO_MIN and screen_slots < len(candidates)
+    speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {})
+                   if bounded_screen and preset == "maxmemory" else None)
     if bounded_screen and screen_slots < _FINAL_PILOT_COUNT:
         # Put the full available time behind one cohort if splitting the
         # deadline cannot accommodate the reference and a comparison pair.
@@ -3970,7 +4005,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             eligible = _prioritize_cold_placement(candidates, candidates[:1], (), (), ())
             if eligible:
                 placement = eligible[0]
-        cohort = _screening_cohort(candidates, slots, preset, placement=placement, excluded=excluded)
+        cohort = _screening_cohort(candidates, slots, preset, placement=placement, excluded=excluded,
+                                   speed_probe=speed_probe)
         selected, evidence = _compare_execution(graph, cohort, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         evidence.update(candidates=list(candidates), screening_deferred_candidates=[
@@ -3984,7 +4020,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
     screen_candidates = (
-        _screening_cohort(candidates, screen_slots, preset, excluded=excluded) if bounded_screen else candidates
+        _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe)
+        if bounded_screen else candidates
     )
     if bounded_screen:
         options["completed_pilots"] = {}
@@ -4102,6 +4139,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         reusable = {key for key, report in options["completed_pilots"].items()
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
         anchors = [*final_order[:1], screening["balanced_reference"], memory_choice] if ranked else final_order[:2]
+        # A cold-start timeout is not a measurement of the direct reference.
+        # Use a spare finalist slot before trying a new storage tier. Keep the
+        # same collective launch bound and never retry a capacity refusal.
+        if (speed_probe in final_order and speed_probe not in anchors
+                and len(set(anchors) - reusable) < _FINAL_PILOT_COUNT
+                and any(row["candidate"] == speed_probe and row["reason"] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}
+                        and not row.get("capacity_stop") and not row.get("admission")
+                        and not row.get("comparison_excluded") for row in screening["attempts"])):
+            anchors.append(speed_probe)
+            final_order.remove(speed_probe)
+            final_order.insert(1, speed_probe)
         challengers = _prioritize_cold_placement(
             final_order, anchors, screening["attempts"], screening["screening_deferred_candidates"], reusable,
         )

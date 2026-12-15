@@ -3619,6 +3619,78 @@ def test_maxmemory_screens_normal_coordinate_color_cohort_before_capacity_routes
     assert order_execution_candidates(candidates[:3], {}, preset="balanced") == list(candidates[:3])
 
 
+def test_short_maxmemory_screens_the_ordinary_direct_program_and_its_storage_pair(monkeypatch):
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_COORDINATES, COLD_HISTORY_ARM, DENSE_COLOR_CONTROLS
+
+    codec = next(codec for codec in AFFINE_COORDINATES if codec.worker_value == "cyclic")
+    direct = f"{codec.candidate}_sparse_normal_geometry"
+    other = f"{codec.candidate}_normal_geometry"
+    candidates = ["balanced_default", "capacity_default", COLD_HISTORY_ARM, other, direct]
+    for suffix in ("", "_sparse"):
+        for route in ("", "_normal_geometry"):
+            color = f"{codec.candidate}{suffix}_colors{route}"
+            candidates.extend((DENSE_COLOR_CONTROLS[color], color))
+    ordered = selection.order_execution_candidates(candidates, {}, preset="maxmemory")
+    clock, calls = [0.0], []
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+
+    def launch(key, _target, _depth, cutoff):
+        calls.append(key)
+        clock[0] += 5.15
+        assert clock[0] < cutoff
+        raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+
+    choose_execution(_binary_graph(), ordered, "maxmemory", 25.0, launch,
+                     dense_domains={direct: 15625, other: 15625}, dense_recipes={other: {"generation": "direct"}})
+    color = f"{codec.candidate}_sparse_colors_normal_geometry"
+    assert calls == ["balanced_default", direct, DENSE_COLOR_CONTROLS[color], color]
+
+
+def test_maxmemory_retries_timed_out_direct_control_before_cold_history(monkeypatch):
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import COLD_HISTORY_ARM, DENSE_COORDINATE_RECIPES, DENSE_CYCLIC_PHASE_ARM
+
+    direct = DENSE_CYCLIC_PHASE_ARM + "_normal_geometry"
+    candidates = ("current", "resident", *(f"other_{i}" for i in range(8)), COLD_HISTORY_ARM, direct)
+    recipe = dict(DENSE_COORDINATE_RECIPES[direct].evidence(), generation="direct")
+    domain = 1 << 24
+    clock, calls = [0.0], []
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+
+    def launch(key, _target, _depth, cutoff):
+        calls.append(key)
+        clock[0] += 5.15
+        assert clock[0] < cutoff
+        if key == direct and calls.count(key) == 1:
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+        seconds, peak = {"current": (0.3, 1000), direct: (0.05, 800)}.get(key, (0.6, 600))
+        report = dict(_prefix_report(19, seconds, [peak << 20] * 2), world=2,
+                      status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        if key == direct:
+            ranks = _mixed_pull_ranks(domain)
+            for rank in ranks:
+                rank["bitmap_coordinate_codec"] = recipe["coordinate_codec"]
+            report["segment_memory_by_rank"] = ranks
+        if key == COLD_HISTORY_ARM:
+            report["segment_memory_by_rank"] = [dict(
+                banks=3, segment_strategy="batch", exact_exchange=True, packet_transport=None,
+                exact_cold_history=dict(rows=1024, disk_bytes=8192, peak_disk_bytes_upper_bound=16384,
+                                        ram_budget_bytes=1 << 20, disk_budget_bytes=4 << 20),
+            )] * 2
+        return _bind_physical_work(report)
+
+    selected, evidence = choose_execution(
+        _binary_graph(19), candidates, "maxmemory", 42.0, launch,
+        dense_domains={direct: domain}, dense_recipes={direct: recipe},
+    )
+    assert calls[:3] == ["current", direct, "resident"]
+    assert calls.count("current") == calls.count("resident") == 1
+    assert calls[3] == direct
+    assert calls.count(direct) == 2 and calls.count(COLD_HISTORY_ARM) == 1
+    assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == selected == direct
+
+
 @pytest.mark.parametrize("current_admitted,capacity_admitted,expected,safe", [
     (True, True, "current", False),
     (False, True, "capacity_default", False),
