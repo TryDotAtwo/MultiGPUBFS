@@ -965,7 +965,7 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
         pilots.append(selected)
         return selected, dict(
             selected=selected, status="MEASURED", scope="MATCHED_PREFIX" if pressure else "FULL_BFS",
-            excluded=options["excluded"],
+            excluded=options["excluded"], seconds=7.5,
             matched_layer_sizes=sizes[:2] if pressure else sizes,
             attempts=([{"candidate": "capacity_default", "capacity_stop": "STATE_ARCHIVE_DISK_BUDGET"}]
                       if pressure else []),
@@ -1030,6 +1030,10 @@ def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
         assert required == sum(sizes) * 16 + len(sizes) * 256 + archive_finalization_reserve(2)
         second = session.bfs(graph, preset="maxmemory", output=tmp_path / "run-1", save_all_states=True)
         assert second.report["execution_selection"]["reused"] is True
+        assert first.report["execution_selection"]["pilot_selection_seconds_this_call"] == 7.5
+        assert second.report["execution_selection"]["seconds"] == 7.5
+        assert second.report["execution_selection"]["pilot_selection_seconds_this_call"] == 0
+        assert second.report["execution_selection"]["archive_performance_status"] == "UNVERIFIED"
         assert second.report["execution_selection"]["live_admission"] == dict(
             status="EXACT_SELECTED_PLAN_READMITTED", pressure_changed=True, comparison_scope="ORIGINAL_PILOT_ONLY",
         )

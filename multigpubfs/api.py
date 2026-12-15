@@ -85,18 +85,33 @@ def _record_capacity_policy(policy, report):
     slowdown = report.get("autotune", {}).get("capacity_slowdown", {})
     if slowdown:
         policy["same_backend_pilot_slowdown_status"] = slowdown.get("status", "UNVERIFIED")
+
+
+def _record_execution_scope(policy, report):
+    """Separate the original comparison from work done by this API call."""
     execution = report.get("execution_selection", {})
-    if execution.get("scope"):
+    if not execution:
+        return
+    # Keep seconds and attempts together as evidence for the chosen profile.
+    # A cache hit still pays for admission and launch, but runs no new pilots.
+    reused = execution.get("reused") is True
+    execution["pilot_selection_seconds_this_call"] = 0.0 if reused else execution.get("seconds")
+    live = execution.get("live_admission") or {}
+    changed = (live.get("pressure_changed") or live.get("geometry_changed")
+               or execution.get("cache_pressure_change") == "COMMUNICATOR_WARMED")
+    if reused or changed:
+        policy["execution_comparison_scope"] = "ORIGINAL_PILOT_ONLY"
+    elif execution.get("scope"):
         policy["execution_comparison_scope"] = execution["scope"]
-    if (execution.get("live_admission", {}).get("pressure_changed")
-            or execution.get("live_admission", {}).get("geometry_changed")):
+    if changed:
         # A reusable exact launch is not a new physical comparison under the
         # changed pressure. Its original pilot remains historical evidence.
         for field in ("capacity_slowdown_status", "cross_backend_slowdown_status",
                       "same_backend_pilot_slowdown_status"):
             if field in policy:
                 policy[field] = "UNVERIFIED"
-        policy["execution_comparison_scope"] = "ORIGINAL_PILOT_ONLY"
+        if "archive_performance_status" in execution:
+            execution["archive_performance_status"] = "UNVERIFIED"
 
 
 def _execution_arm_identity(arm, *, options=True):
@@ -323,6 +338,7 @@ def _traversal_result(graph, output, report, policy):
             if len(rows) == sizes[depth]:
                 layers[depth] = rows
     _record_graph(output, graph)
+    _record_execution_scope(policy, report)
     report["session_policy"] = policy
     temporary = output / "report.json.session-tmp"
     # Nested plan certificates can contain hundreds of thousands of scalar

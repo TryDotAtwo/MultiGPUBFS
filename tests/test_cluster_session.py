@@ -744,6 +744,19 @@ def test_cluster_archive_replay_uses_rank_limits_and_shared_free_space():
     assert not _archive_replay_fits([40, 60], ranks, [history[0], dict(history[1], archive_disk_bytes=59)])
 
 
+def test_warmed_communicator_keeps_original_pilot_scope_for_balanced():
+    from multigpubfs.api import _record_execution_scope
+
+    policy = {"preset": "balanced"}
+    evidence = dict(reused=True, scope="FULL_BFS", seconds=23.15, cache_pressure_change="COMMUNICATOR_WARMED",
+                    production_archive_prefix_confirmed=True, archive_performance_status="FULL_BFS")
+    _record_execution_scope(policy, {"execution_selection": evidence})
+    assert policy["execution_comparison_scope"] == "ORIGINAL_PILOT_ONLY"
+    assert evidence["pilot_selection_seconds_this_call"] == 0
+    assert evidence["archive_performance_status"] == "UNVERIFIED"
+    assert evidence["production_archive_prefix_confirmed"] is True
+
+
 def test_external_cache_pressure_requires_live_headroom_on_every_rank():
     from multigpubfs.cluster import _cache_pressure_policy
 
