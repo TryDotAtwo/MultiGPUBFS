@@ -4670,6 +4670,100 @@ def test_composed_layout_pull_preserves_both_controls_and_transitive_dependencie
     assert selection.execution_trial_bound(pool, "balanced", set(plans)) >= 2 * len(plans)
 
 
+@pytest.mark.parametrize("fastest", ["canonical", "layout", "grouped", "wrong-policy"])
+def test_wide_binary_pull_completes_a_basis_comparison_when_push_times_out(monkeypatch, fastest):
+    from dataclasses import replace
+    from math import comb
+    from multigpubfs import execution_selection as selection, memory_admission as policy
+
+    # Independent involutions. The high tag makes each original (peer,tile)
+    # distinct. Undoing that invertible shear creates shared source tiles.
+    bits = 16
+    domain = 1 << bits
+    tags = [0, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14]
+    masks = [(1 << i) ^ (tags[i - 1] << 12 if 1 <= i < 12 else 0) for i in range(bits)]
+    graph = GraphDefinition.permutation(
+        [[i ^ ((mask >> (i // 2)) & 1) for i in range(2 * bits)] for mask in masks], [0, 1] * bits,
+    )
+    sizes = [comb(bits, i) for i in range(bits + 1)]
+    identity = [[int(i == j) for j in range(bits)] for i in range(bits)]
+    moves = [[(mask >> i) & 1 for i in range(bits)] for mask in masks]
+    certificate = dict(prime=2, basis=identity, move_linear=[identity] * bits, move_deltas=moves,
+                       domain=domain, full_reachable_orbit_certified=True)
+    changed = dict(certificate, basis=moves, move_deltas=identity, layout={"canonical": certificate})
+    assert policy.affine_binary_pull_groups(certificate, 2) is None
+    grouping = policy.affine_binary_pull_groups(changed, 2)
+    assert grouping[0] < grouping[1]
+    codec = next(c for c in policy.AFFINE_LAYOUT_COORDINATES if c.worker_value == "cyclic")
+    push, push_q = codec.canonical_candidate + "_binary", codec.candidate + "_binary"
+    scalar, scalar_q, grouped = push + "_pull", push_q + "_pull", push_q + "_pull_grouped"
+    recipes = {}
+    for key in (push, scalar, push_q, scalar_q, grouped):
+        proof = changed if key in (push_q, scalar_q, grouped) else certificate
+        program = policy.affine_binary_program(proof)
+        recipes[key] = replace(policy.DENSE_COORDINATE_RECIPES[key], certificate=proof, request="bound",
+                               operator_certificate=program, logical_owners=(0, 1),
+                               pull_grouping=grouping if key == grouped else None).evidence()
+
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=domain, state_bytes=8)
+    clock, calls = [0.0], []
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+    seconds = {scalar: 10., scalar_q: 11. if fastest == "canonical" else 9.,
+               grouped: 8. if fastest in ("grouped", "wrong-policy") else 12.}
+
+    def report(key):
+        ranks = _mixed_pull_ranks(domain, moves=bits)
+        recipe = recipes[key]
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=recipe["coordinate_codec"],
+                        bitmap_affine_coordinates=recipe["coordinate_certificate"],
+                        bitmap_affine_binary_generation=recipe["generation_operator"]["certificate"],
+                        bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24 * (domain // 128),
+                        actual_queue_capacity=4096, dense_first_pull_depth=5, dense_pull_layers=3,
+                        dense_pull_exchange="all_gather", dense_pull_action="xor",
+                        dense_pull_peer_planes_per_rank=1, dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+            rank["packet_transport"]["mixed_rank_action"] = False
+            if key == grouped:
+                rank.update(dense_xor_pull_grouped_active=True, dense_xor_pull_grouping=list(grouping))
+                if fastest == "wrong-policy":
+                    rank["dense_pull_layers"] = 2
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                    bfs_seconds=seconds[key], world=2, rank_plans=[geometry] * 2, segment_memory_by_rank=ranks,
+                    layer_committed_seconds=[i * seconds[key] / bits for i in range(bits + 1)])
+
+    def launch(key, _target, _depth, end):
+        calls.append(key)
+        assert end <= 110
+        if key not in seconds or clock[0] + seconds[key] + 2.5 > end:
+            clock[0] = end
+            raise ProfileBudgetExpired("pilot deadline")
+        clock[0] += seconds[key] + 2.5
+        return report(key)
+
+    candidates = ("current", *(f"other{i}" for i in range(9)), *recipes)
+    winner, evidence = choose_execution(graph, candidates, "balanced", 110, launch, dense_recipes=recipes,
+                                        dense_domains=dict.fromkeys(recipes, domain))
+    assert winner == {"canonical": scalar, "layout": scalar_q, "grouped": grouped, "wrong-policy": scalar_q}[fastest]
+    assert calls[:6] == evidence["binary_pull_schedule"]["candidates"]
+    assert set(calls[:6]) == {"current", *recipes} and len(set(calls)) == len(calls)
+    assert evidence["comparison_reference_scope"] == "COMPLETED_PULL_ONLY"
+    assert evidence["unmeasured_baseline"]["candidate"] == "current"
+    assert set(evidence["unmeasured_push_controls"]) == {scalar, scalar_q}
+    if winner == grouped:
+        assert evidence["status"] == "MEASURED"
+        assert evidence["coordinate_layout_comparisons"][grouped]["control"] == scalar
+        assert evidence["coordinate_pull_comparisons"][grouped]["control"] == scalar_q
+    else:
+        assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        assert evidence["speed_status"] == "UNVERIFIED"
+    assert confirms_execution(evidence, report(winner))
+    assert evidence["production_pull_layers_by_rank"] == [3, 3]
+    other_policy = report(winner)
+    for rank in other_policy["segment_memory_by_rank"]:
+        rank["dense_pull_layers"] = 2
+    assert not confirms_execution(evidence, other_policy)
+
+
 @pytest.mark.parametrize("fault", [None, "inactive", "wrong-program", "no-scalar-control", "contradictory-native"])
 def test_compiled_grouped_binary_pull_needs_actual_grouped_kernel_and_scalar_control(fault):
     from dataclasses import replace

@@ -391,7 +391,7 @@ def _wide_sender_counts_between(row, first, last):
     return None
 
 
-def _choose_measured(preset, reports, evidence, stamps=None):
+def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes=None):
     base, *alternatives = reports
     balanced_reference_work = None
     if preset == "maxmemory" and base["scope"] == "MATCHED_PREFIX" and stamps:
@@ -600,6 +600,11 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         if control_key is None:
             continue
         control = measured_coordinates.get(control_key)
+        if control is None and candidate["candidate"] in (timed_out_pushes or {}):
+            # A completed scalar Pull can be a reference for another
+            # basis or for grouping. No inference about Push is possible.
+            evidence.setdefault("coordinate_pull_comparisons", {})[candidate["candidate"]] = "PUSH_CONTROL_TIMED_OUT"
+            continue
         comparison = _coordinate_pull_comparison(candidate, control, timing, evidence, preset)
         evidence.setdefault("coordinate_pull_comparisons", {})[candidate["candidate"]] = comparison
         if not isinstance(comparison, dict):
@@ -1180,7 +1185,8 @@ def _bind_selected_pilot(evidence, attempt):
                   "dense_joint_shape", "dense_joint_policy",
                   "dense_color_layout", "dense_mixed_interval_shape", "dense_weighted_interval_geometry",
                   "dense_weighted_interval_workspace", "compact_carousel_shape", "compact_hash_pin_shape",
-                  "boundary_filter_shape", "generator_counts", "cyclic_phase_rank", "affine_packed"):
+                  "boundary_filter_shape", "generator_counts", "cyclic_phase_rank", "affine_packed",
+                  "dense_first_pull_depth", "dense_pull_layers_by_rank"):
         key = f"selected_{field}"
         if field in attempt:
             evidence[key] = attempt[field]
@@ -2442,7 +2448,7 @@ def _uncompared_coordinate_pull(selection, selected):
     return (selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED"
             and selection.get("speed_status") == "UNVERIFIED"
             and selected == selection.get("completed_candidate")
-            and selected in DENSE_COORDINATE_PULL_CONTROLS and selected not in DENSE_LAYOUT_CONTROLS
+            and selected in DENSE_COORDINATE_PULL_CONTROLS
             and not DENSE_COORDINATE_RECIPES[selected].grouped_pull
             and control.get("candidate") == DENSE_COORDINATE_PULL_CONTROLS[selected]
             and control.get("reason") in _PILOT_TIMEOUTS)
@@ -2645,6 +2651,16 @@ def confirms_execution(selection, report):
             selection["production_direct_rank_confirmed"] = confirmed
         if not confirmed:
             return False
+        if selected in DENSE_COORDINATE_PULL_CONTROLS:
+            counts = _dense_pull_layers_by_rank(report)
+            selection["production_pull_layers_by_rank"] = counts
+            first_pull = selection.get("selected_dense_first_pull_depth")
+            if (not counts or first_pull is not None and any(
+                    rank.get("dense_first_pull_depth") != first_pull for rank in report["segment_memory_by_rank"])
+                    or (completion_pull or selection.get("scope") == "FULL_BFS")
+                    and selection.get("selected_dense_pull_layers_by_rank", counts) != counts):
+                selection["production_performance_status"] = "UNVERIFIED_PULL_POLICY"
+                return False
     expected = tuple(selection.get("matched_layer_sizes", ()))
     dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
     if completion_pull:
@@ -2656,7 +2672,6 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
             return False
-        selection["production_pull_layers_by_rank"] = _dense_pull_layers_by_rank(report)
     elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
@@ -2903,7 +2918,7 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     completed_pilots=None, save_all_states=False, dense_recipes=None):
+                     completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3034,6 +3049,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     requested_depth = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
     depth = evidence["pilot_depth"] = min(len(known), requested_depth) if cpu_full else requested_depth
     order = candidates if first_probe not in candidates else (first_probe, *(c for c in candidates if c != first_probe))
+    if pull_cohort:
+        priority = pull_cohort["candidates"]
+        order = tuple(dict.fromkeys((*priority, *order)))
+        evidence["binary_pull_schedule"] = pull_cohort
     dense_domains = dense_domains or {}
     product_domains = {
         candidate: dense_domains[candidate]
@@ -3076,10 +3095,24 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["reused_full_pilot"] = True
             else:
                 remaining = [key for key in order[index:] if key not in reusable]
+                if pull_cohort:
+                    # Every member, including the ordinary fallback, gets a
+                    # full share. Return unused time to the remaining plans.
+                    if candidate in priority:
+                        remaining = [key for key in remaining if key in priority]
+                    else:
+                        slots = _cold_pilot_slots(deadline - now)
+                        if not slots:
+                            attempt["reason"] = "STARTUP_BUDGET"
+                            evidence["screening_deferred_candidates"] = remaining
+                            break
+                        remaining = remaining[:slots]
                 # Reserve an extra share for a wide portfolio's timed reference.
-                reference_reserve = int(timed_count >= 5 and base in remaining)
+                reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
                 weight = 1 + (reference_reserve if candidate == base else 0)
                 phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                if pull_cohort:
+                    attempt["budget_seconds"] = max(0.0, phase_end - now)
                 if phase_end - now < 0.35:
                     attempt["reason"] = "STARTUP_BUDGET"
                     if not reusable:
@@ -3487,24 +3520,42 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 or not attempt["archive_pilot_output_verified"]):
             attempt["comparison_excluded"] = "REDUCED_GENERATOR_ARCHIVE_COMPARISON_UNVERIFIED"
             del reports[candidate]
-    # A timed-out Push cannot establish the relative speed of its Pull.
-    # When the only usable alternative actually exhausted the exact domain,
-    # keep it as a completion fallback. Never substitute missing, rejected,
-    # dormant or merely prefix-only controls for a performance comparison.
-    if preset == "balanced" and not save_all_states and len(reports.keys() - {base}) == 1:
-        candidate, = reports.keys() - {base}
-        row = reports[candidate]
-        control = DENSE_COORDINATE_PULL_CONTROLS.get(candidate)
+    # Slow Push probes can time out even when several exact Pull programs
+    # finish. Compare those programs on the full graph, retaining every
+    # same-basis scalar and canonical control. Timeouts prove no speedup.
+    if preset == "balanced" and not save_all_states:
         timeouts = {attempt["candidate"]: attempt["reason"] for attempt in evidence["attempts"]
                     if attempt["reason"] in _PILOT_TIMEOUTS and not attempt.get("comparison_excluded")}
-        if (base in timeouts and control in timeouts and candidate not in DENSE_LAYOUT_CONTROLS
-                and not DENSE_COORDINATE_RECIPES[candidate].grouped_pull
-                and row["cyclic_phase_rank"].get("pull")
-                and row["scope"] == "FULL_BFS" and row["states"] == dense_domains.get(candidate)
-                and row.get("rank_geometry") and row.get("admitted_batches")
-                and row.get("admitted_queue_capacities")):
-            return finish_completed(row, dict(candidate=base, reason=timeouts[base]),
-                                    unmeasured_pull_control=dict(candidate=control, reason=timeouts[control]))
+        completed = [row for row in reports.values() if row["scope"] == "FULL_BFS"]
+        if base in timeouts and completed and all(
+            row["candidate"] in DENSE_COORDINATE_PULL_CONTROLS for row in completed
+        ):
+            pulls = [row for row in completed if row["states"] == dense_domains.get(row["candidate"])
+                     and row["cyclic_phase_rank"].get("pull") and row.get("rank_geometry")
+                     and row.get("admitted_batches") and row.get("admitted_queue_capacities")]
+            missed = {}
+            for row in pulls:
+                key = row["candidate"]
+                control = DENSE_COORDINATE_PULL_CONTROLS[key]
+                if not DENSE_COORDINATE_RECIPES[key].grouped_pull and control in timeouts:
+                    missed[key] = dict(candidate=control, reason=timeouts[control])
+            anchor = next((row for row in pulls if row["candidate"] in missed
+                           and row["candidate"] not in DENSE_LAYOUT_CONTROLS), None)
+            if anchor is not None:
+                baseline = dict(candidate=base, reason=timeouts[base])
+                selected = anchor["candidate"]
+                if len(pulls) > 1:
+                    pulls.remove(anchor)
+                    evidence.update(unmeasured_baseline=baseline, unmeasured_push_controls=missed,
+                                    comparison_reference_scope="COMPLETED_PULL_ONLY")
+                    selected, decision = _choose_measured(
+                        preset, [anchor, *pulls], evidence, stamps, timed_out_pushes=missed,
+                    )
+                    if selected not in missed and decision["status"] == "MEASURED":
+                        # Grouped won both against its actual scalar kernel
+                        # and (for a changed basis) against canonical Pull.
+                        return finish(selected, decision)
+                return finish_completed(reports[selected], baseline, unmeasured_pull_control=missed[selected])
     if base not in reports:
         baseline_stop = next((
             attempt for attempt in evidence["attempts"]
@@ -3896,6 +3947,39 @@ def _balanced_coordinate_probe(candidates, domains, recipes):
                                           DENSE_COORDINATE_RECIPES[key].operator is None), default=None)
 
 
+def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
+    """Schedule a whole executable basis comparison before unrelated cold probes."""
+    controls = _comparison_controls(candidates, excluded=excluded)
+    choices = []
+    for key in candidates:
+        plan = DENSE_COORDINATE_RECIPES.get(key)
+        if plan is None or not plan.grouped_pull:
+            continue
+        recipe = recipes.get(key) or {}
+        grouping = recipe.get("xor_pull_grouping")
+        domain = domains.get(key)
+        if (not isinstance(grouping, (list, tuple)) or len(grouping) != 3
+                or any(type(x) is not int or x < 1 for x in grouping)
+                or grouping[0] >= grouping[1] or type(domain) is not int or domain < _MIN_WORK):
+            continue
+        dependencies = _comparison_group(key, controls)
+        if any(arm not in candidates or domains.get(arm) != domain for arm in dependencies):
+            continue
+        cohort = list(dict.fromkeys((candidates[0], *dependencies)))
+        if len(cohort) * _COLD_PILOT_SLOT_SECONDS + 0.5 > seconds:
+            continue
+        # Source groups predict loads per output tile. The model decides
+        # which basis to try first, never which one to execute in production.
+        proposal = recipe.get("coordinate_proposal") or {}
+        cost = _seconds(proposal.get("proposed_model_cost")) or float("inf")
+        choices.append(((domain * grouping[0], cost), dict(
+            reason="KEEP_GROUPED_PULL_AND_MATCHED_CONTROLS_TOGETHER",
+            candidates=cohort, proposal=key, domain=domain, source_groups=grouping[0],
+            original_generators=grouping[1], model_status="SCHEDULING_ONLY",
+        )))
+    return min(choices, key=lambda pair: pair[0])[1] if choices else None
+
+
 def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None, speed_probe=None):
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
@@ -4117,6 +4201,16 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     screen_end = started + (deadline - started) * 0.45
     screen_slots = _cold_pilot_slots(screen_end - started)
     bounded_screen = len(candidates) >= _WIDE_PORTFOLIO_MIN and screen_slots < len(candidates)
+    if (bounded_screen and preset == "balanced" and not save_all_states
+            and first_probe not in candidates and not has_certified_extension):
+        cohort = _binary_pull_cohort(candidates, dense_domains or {}, dense_recipes or {},
+                                     deadline - started, excluded)
+        if cohort:
+            # Two short rounds can leave every Pull unfinished, after which
+            # the default finalist slots cannot hold the complete control DAG.
+            # Keep the original deadline and visit each program at most once.
+            return _compare_execution(graph, candidates, preset, deadline, launch,
+                                      pilot_depth=pilot_depth, pull_cohort=cohort, **options)
     speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {})
                    if bounded_screen and preset == "maxmemory" else None)
     if bounded_screen and screen_slots < _FINAL_PILOT_COUNT:
