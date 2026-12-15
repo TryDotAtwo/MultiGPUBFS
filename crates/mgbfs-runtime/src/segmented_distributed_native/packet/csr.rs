@@ -635,7 +635,8 @@ impl Producer {
                     {
                         reason
                     } else if let Ok(split) = SplitMode::RemoteOnly.resolve() {
-                        let reason = adjacency.configure_locality(self.shard.spec(), device, reserve)?;
+                        let reason =
+                            adjacency.configure_locality(self.shard.spec(), device, reserve)?;
                         if reason == "device_certified" {
                             // Only discard the ordinary route after all admission checks.
                             adjacency.split_local = Some((SplitMode::RemoteOnly, split));
