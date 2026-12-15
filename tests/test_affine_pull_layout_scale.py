@@ -24,14 +24,30 @@ def test_cyclic_rank29_auto_compiles_native_layout_across_the_last_warp_lane_bit
         policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
         policy.BITMAP_AFFINE_LAYOUT_ABI, "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1",
         "bitmap_dense_mixed_rank_v1", "bitmap_dense_xor_pull_v1", "bitmap_dense_xor_grouped_pull_v1",
+        "bitmap_dense_xor_sparse_pull_v1",
     ), True)
+    diagnostics = {}
     arm = policy.automatic_affine_coordinates(
         graph, "balanced", features, {}, {}, lambda: [{"free_bytes": 2 << 30}] * 2,
-        adapter="cyclic", compact_allowed=True,
+        adapter="cyclic", compact_allowed=True, diagnostics=diagnostics,
     )
-    assert arm.rank_domain == 1 << 29
+    assert arm is not None and arm.rank_domain == 1 << 29, diagnostics.get("reason")
+    # A single remote peer fits the 32 MiB workspace exactly. Without that
+    # exchange ABI, the 64 MiB all-gather must still be rejected.
+    assert not policy._binary_coordinate_pull_available(
+        arm.recipe.certificate, arm.rank_domain, 2,
+        {**features, "bitmap_dense_xor_sparse_pull_v1": False}, {}, False,
+    )
     assert policy.affine_binary_pull_groups(arm.recipe.certificate, 2) is None
-    grouped, = (plan for plan in arm.alternatives if plan.recipe.grouped_pull)
+    grouped_plans = [plan for plan in arm.alternatives if plan.recipe.grouped_pull]
+    layout = diagnostics.get("layout_proposal", {})
+    assert len(grouped_plans) == 1, {
+        "candidates": [plan.recipe.candidate for plan in arm.alternatives],
+        "excluded": diagnostics.get("plans_excluded"),
+        "layout_reason": layout.get("reason"),
+        "search_stop": layout.get("search_stop_reason"),
+    }
+    grouped = grouped_plans[0]
     request = json.loads(grouped.memory.compile_launch({})[1][policy.DENSE_AFFINE_LAYOUT_ENV])
     assert request["r"] == 29 and request["owner_axes"] == [0]
     transform = [sum(bit << i for i, bit in enumerate(row)) for row in request["transform"]]
