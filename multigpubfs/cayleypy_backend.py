@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 from .artifact_paths import artifact_path
-from .graph_definition import _flatten, _normalize_graph
+from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import run_graph, _normalize_segment_strategy
 
 
@@ -52,6 +52,9 @@ class NativeBfsResult:
     layer_samples: dict = field(default_factory=dict)
     backend: str = field(default="native", init=False)
     _traversal: object = field(default=None, repr=False, compare=False)
+    # Keep .graph compatible with CayleyPy. Only the executed definition
+    # includes a caller's start_states override of the original centre.
+    graph_definition: GraphDefinition | None = field(default=None, repr=False, compare=False)
 
     def num_vertices(self):
         return sum(self.layer_sizes)
@@ -122,7 +125,7 @@ def _native_result(graph, definition, output, report, layer_samples, traversal=N
             layers[depth] = tensor
     return NativeBfsResult(report["status"] == "COMPLETE", sizes,
                            getattr(graph, "definition", graph), report, output, layers, samples,
-                           _traversal=traversal)
+                           _traversal=traversal, graph_definition=definition)
 
 
 def _search_session(graph, definition, options, output, session_options):
@@ -197,6 +200,8 @@ def _search(original, graph, backend, options, output, kwargs):
                            memory_backend=options.memory_backend,
                            segment_rows=options.segment_rows, memory_preset=options.memory_preset,
                            segment_strategy=options.segment_strategy, bitmap_owner_page=options.bitmap_owner_page)
+    from .api import _record_graph
+    _record_graph(output, definition)
     snapshot = json.loads((output / "states.json").read_text())
     depth = len(report["layer_sizes"]) - 1
     samples = {depth: snapshot.get("current", []), depth - 1: snapshot.get("previous_small", [])}

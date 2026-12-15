@@ -180,12 +180,19 @@ class _Hub:
 
 
 def _definition(result, output):
-    graph = getattr(result, "graph", None)
-    if graph is None and (output / "graph.json").is_file():
-        from .graph_definition import GraphDefinition
+    from .graph_definition import GraphDefinition, from_cayleypy
 
-        graph = GraphDefinition.from_dict(json.loads((output / "graph.json").read_bytes()))
-    return graph
+    executed = getattr(result, "graph_definition", None)
+    if isinstance(executed, GraphDefinition):
+        return executed
+    graph = getattr(result, "graph", None)
+    if isinstance(graph, GraphDefinition):
+        return graph
+    # Older CayleyPy wrappers retain the initial centre even when another
+    # start was requested. Prefer the recorded run and verify its digest below.
+    if (output / "graph.json").is_file():
+        return GraphDefinition.from_dict(json.loads((output / "graph.json").read_bytes()))
+    return from_cayleypy(graph) if graph is not None else None
 
 
 def _historical_parameters(family, start, n, r, graph_digest):

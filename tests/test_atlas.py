@@ -217,6 +217,61 @@ def test_publish_traversal_preserves_existing_schema_and_recovers_conflict(tmp_p
     assert len(hub.commits) == 2
 
 
+def test_cayleypy_result_and_directory_stage_the_executed_start(tmp_path, monkeypatch):
+    cayley = pytest.importorskip("cayleypy")
+    from multigpubfs import cayleypy_backend
+    from multigpubfs.graph_definition import from_cayleypy
+
+    graph = cayley.CayleyGraph(cayley.PermutationGroups.all_transpositions(2), device="cpu")
+    centre = from_cayleypy(graph)
+    start = centre.start[::-1]
+    assert start != centre.start
+
+    def native(definition, output, **kwargs):
+        assert definition.start == start
+        output.mkdir()
+        states = encoded(dict(schema=2, state_encoding="signed_int64_vectors",
+                              current=[centre.start], previous_small=[start]))
+        report = dict(status="COMPLETE", layer_sizes=[1, 1], states_sha256=sha(states),
+                      graph_digest=definition.digest())
+        (output / "states.json").write_bytes(states)
+        (output / "report.json").write_bytes(encoded(report))
+        return report
+
+    monkeypatch.setattr(cayleypy_backend, "run_graph", native)
+    result = cayleypy_backend.bfs(graph, output=tmp_path / "run", start_states=[start],
+                                 native_options=cayleypy_backend.NativeOptions(autotune=False))
+    assert from_cayleypy(result.graph).digest() == centre.digest()
+    expected = dict(centre.to_dict(), start=start)
+    assert result.graph_definition.to_dict() == expected
+    assert json.loads((result.output / "graph.json").read_bytes()) == expected
+    hub = LocalHub(tmp_path / "cache")
+    options = dict(token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
+    publication = publish(result, **options)
+    files = hub.snapshots[publication.revision]
+    staged, = [json.loads(raw) for name, raw in files.items() if name.endswith("/graph.json")]
+    assert staged == expected
+    assert from_bytes(files["atlas.parquet"]).to_pylist()[-1]["start_state"] == start
+    assert publish(result.output, **options) == publication
+    assert len(hub.commits) == 2
+
+
+def test_legacy_cayleypy_result_checks_digest_before_staging(tmp_path):
+    definition = GraphDefinition.permutation([[1, 0]], [0, 1], name="legacy")
+    result = traversal(tmp_path / "run", definition)
+    result.graph = SimpleNamespace(generators_type=SimpleNamespace(name="PERMUTATION"),
+                                   central_state=[1, 0], generators_permutations=[[1, 0]],
+                                   name="legacy", generator_names=["0"])
+    (result.output / "graph.json").unlink()
+    hub = LocalHub(tmp_path / "cache")
+    options = dict(token=ATLAS_TEST_TOKEN, author="Ivan", api=hub)
+    with pytest.raises(ValueError, match="recorded graph digest differs"):
+        publish(result, **options)
+    assert not hub.commits
+    result.graph.central_state = definition.start
+    assert publish(result, **options).case_id.endswith(definition.digest())
+
+
 def test_canonical_family_ids_require_matching_generators_and_start(tmp_path):
     hub = LocalHub(tmp_path / "cache")
     rapaport_m2 = [[1, 0, 2, 3], [1, 0, 3, 2], [0, 2, 1, 3]]
