@@ -11,7 +11,7 @@ from hashlib import sha256
 import json
 from math import isfinite
 
-from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _vector
+from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _binary_pack, _identity, _vector
 from .matrix_coordinates import _inverse, _product
 
 
@@ -72,6 +72,34 @@ class AffineBasisCoordinates:
         return self.source.rank(self.step_digits(self.source.digits(rank), generator))
 
 
+def _binary_translation_deltas(source, transform, basis, budget):
+    """Prove every physical action on the transformed hull, including its origin.
+
+    Pack each row of [B' | o] into one integer. Since Q I Q^-1 = I,
+    L_g [B' | o] + [0 | t_g] must equal [B' | o + B' (Q c_g)].
+    The ambient L_g can be nonidentity even for a pure translation on the hull.
+    """
+    rank, ambient = len(transform), len(source.origin)
+    words = (rank + 1 + 63) // 64
+    rows = tuple(_binary_pack(row, budget) | (value << rank)
+                 for row, value in zip(basis, _vector(source.origin, ambient, 2), strict=True))
+    deltas = []
+    for linear, translation, delta in zip(source.linear_maps, source.translations, source.c, strict=True):
+        # Scalar validation and Q c, then at most one packed XOR per coefficient.
+        budget.charge(rank * rank + ambient * ambient * (1 + words) + ambient * words)
+        changed = _apply(transform, _vector(delta, rank, 2), 2)
+        mask = _binary_pack(changed, budget)
+        for row, offset, target in zip(linear, _vector(translation, ambient, 2), rows, strict=True):
+            image = offset << rank
+            for index, coefficient in enumerate(_vector(row, ambient, 2)):
+                if coefficient:
+                    image ^= rows[index]
+            if image != target ^ (((target & mask).bit_count() & 1) << rank):
+                raise ValueError("AFFINE_BASIS_ACTION_PROOF")
+        deltas.append(changed)
+    return tuple(deltas)
+
+
 def certify_affine_basis(source, transform, *, maximum_work=2_000_000, deadline=None, check=None, _budget=None):
     """Verify Q inverse and transformed PB/Bc/BM against the original model."""
     budget = _budget or _Budget(maximum_work, deadline, check)
@@ -82,11 +110,20 @@ def certify_affine_basis(source, transform, *, maximum_work=2_000_000, deadline=
     inverse = _inverse(transform, prime, budget)
     basis = _product(source.B, inverse, prime, budget)
     projection = _product(transform, source.P, prime, budget)
+    identity = _identity(width)
+    if _product(projection, basis, prime, budget) != identity:
+        raise ValueError("AFFINE_BASIS_LEFT_INVERSE_PROOF")
+    if not source.labels or any(len(values) != len(source.labels) for values in (
+            source.M, source.c, source.linear_maps, source.translations)):
+        raise ValueError("AFFINE_GENERATOR_SHAPE")
+    if prime == 2 and all(matrix == identity for matrix in source.M):
+        budget.charge(len(source.labels) * width * width)
+        deltas = _binary_translation_deltas(source, transform, basis, budget)
+        budget.charge()
+        return AffineBasisCoordinates(source, transform, inverse, basis, projection, source.M, deltas)
     maps = tuple(_product(_product(transform, matrix, prime, budget), inverse, prime, budget)
                  for matrix in source.M)
     deltas = tuple(_apply(transform, delta, prime) for delta in source.c)
-    if _product(projection, basis, prime, budget) != _identity(width):
-        raise ValueError("AFFINE_BASIS_LEFT_INVERSE_PROOF")
     for linear, translation, matrix, delta in zip(source.linear_maps, source.translations, maps, deltas):
         image = _apply(linear, source.origin, prime)
         displacement = tuple((value + offset - origin) % prime
@@ -110,7 +147,9 @@ class AffineLayoutHardware:
 
     owner_axes: tuple = ()
     word_bits: int = 6
-    lane_bits: int = 3
+    # A grouped Pull warp reads 32 words. The independent active index uses
+    # eight-word tiles and has no bearing on the source grouping here.
+    lane_bits: int = 5
     tile_load_cost: float = 1.0
     word_load_cost: float = 0.1
     bit_shuffle_cost: float = 0.01
@@ -358,7 +397,8 @@ def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_c
     no native execution or performance certificate is produced.
     """
     width = len(source.basis)
-    if source.prime != 2 or any(matrix != _identity(width) for matrix in source.M):
+    identity = _identity(width)
+    if source.prime != 2 or any(matrix != identity for matrix in source.M):
         raise ValueError("AFFINE_LAYOUT_BINARY_TRANSLATIONS_REQUIRED")
     if not isinstance(hardware, AffineLayoutHardware):
         raise ValueError("AFFINE_LAYOUT_HARDWARE")
@@ -406,7 +446,7 @@ def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_c
             beam = sorted([*beam, *candidates], key=lambda row: row[:3])[:beam_width]
     except AffineBudgetExceeded as error:
         reason = str(error)
-    selected, selected_cost, inverse = source, best[3], _identity(width)
+    selected, selected_cost, inverse = source, best[3], identity
     transform = tuple(tuple((row >> bit) & 1 for bit in range(width)) for row in best[2])
     if best[2] != canonical:
         try:

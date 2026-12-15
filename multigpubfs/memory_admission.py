@@ -1459,11 +1459,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
 def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics,
                              deadline=None, topology=None):
-    """Propose one proved Q; only the matched native pilot may establish benefit.
-
-    Host search targets XOR Pull source groups. This ABI actually executes
-    tagged MIXED_AFFINE_PUSH, so the model is only a bounded proposal source.
-    """
+    """Propose one proved Q. The operator-specific native pilot establishes benefit."""
     def reject(reason, *, status="EXCLUDED", **details):
         diagnostics.update(status=status, reason=reason, **details)
         return None
@@ -1484,6 +1480,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
 
     hardware_description = {
         "topology": topology, "world": world, "owner_axes": list(range(owner_count)),
+        "word_bits": AffineLayoutHardware.word_bits, "lane_bits": AffineLayoutHardware.lane_bits,
         "ranks": [{key: row.get(key) for key in ("device", "compute_major", "compute_minor", "sm_count")}
                   for row in ranks],
     }
