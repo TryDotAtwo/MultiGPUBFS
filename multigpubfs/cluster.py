@@ -34,9 +34,28 @@ def _local_cuda_device(local_rank, env):
 def _execution_hardware_key(inventory):
     fields = ("hostname", "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor",
               "sm_count", "l2_bytes", "cold_additional_reserve_bytes")
-    # Compare allocatable VRAM, including the resident arena's reusable bytes.
-    # Readmission still sees the exact live bytes and reserve for each rank.
-    return [(tuple(row.get(field) for field in fields), row["free_bytes"] // (128 << 20)) for row in inventory]
+    return [tuple(row.get(field) for field in fields) for row in inventory]
+
+
+def _execution_pressure(inventory):
+    # Free already includes the arena and pool reusable by this session.
+    return [(row["free_bytes"], row.get("additional_reserve_bytes", 0),
+             row.get("nccl_warmed") is True) for row in inventory]
+
+
+def _cache_pressure_policy(previous, current, preset):
+    """Permit a balanced profile to survive bringing up the communicator."""
+    if not previous or len(previous) != len(current):
+        return "REFUSE"
+    warmed = False
+    for (before, reserve, was_warm), (now, floor, is_warm) in zip(previous, current):
+        if before // (128 << 20) == now // (128 << 20) and reserve == floor and was_warm == is_warm:
+            continue
+        if (preset != "balanced" or was_warm or not is_warm or floor >= reserve
+                or now - floor < before - reserve):
+            return "REFUSE"
+        warmed = True
+    return "COMMUNICATOR_WARMED" if warmed else "SAME_PRESSURE_CLASS"
 
 
 def _archive_volume(directory, env):
@@ -1073,6 +1092,7 @@ class Cluster:
                                     arm.recipe.evidence() if arm.recipe else None,
                                 ))
                             hardware = _execution_hardware_key(inventory)
+                            pressure = _execution_pressure(inventory)
                             history = preflight.get("cold_history_budgets")
                             if volumes and history:
                                 history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
@@ -1088,6 +1108,10 @@ class Cluster:
                             ], sort_keys=True)
                             saved = self._execution_profiles.get(execution_cache_key)
                             refusal = None
+                            if saved is not None and _cache_pressure_policy(
+                                    saved.get("pressure"), pressure, preset) == "REFUSE":
+                                refusal = "MEMORY_PRESSURE_CHANGED"
+                                saved = None
                             if saved is not None and volumes:
                                 cold = configs[saved["selected"]].memory.workers.cold_history is not None
                                 if cold and saved.get("history") != history:
@@ -1104,11 +1128,14 @@ class Cluster:
                             cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
                         if saved is not None:
                             live = load_inventory(refresh=True, receipt="reuse-inventory")
+                            pressure_change = _cache_pressure_policy(
+                                saved["pressure"], _execution_pressure(live), preset)
                             if rank == 0:
                                 from .process_control import ProfileBudgetExpired, profile_budget
 
                                 plan = None
-                                compatible_hardware = hardware == _execution_hardware_key(live)
+                                compatible_hardware = (hardware == _execution_hardware_key(live)
+                                                       and pressure_change != "REFUSE")
                                 if compatible_hardware:
                                     try:
                                         with profile_budget(deadline):
@@ -1135,6 +1162,9 @@ class Cluster:
                     if reused is not None:
                         choice = deepcopy(saved)
                         choice["evidence"].update(reused=True, excluded=excluded)
+                        if pressure_change == "COMMUNICATOR_WARMED":
+                            choice["evidence"].update(speed_status="UNVERIFIED",
+                                                      cache_pressure_change=pressure_change)
                         execution_admission = reused
                     elif can_profile:
                         choice = profile_external_execution(
@@ -1360,6 +1390,7 @@ class Cluster:
                     )
                     self._execution_profiles[execution_cache_key] = deepcopy({
                         "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
+                        "pressure": pressure,
                         "archive_rank_bytes": archive_rank_bytes,
                         "history": history if save_all_states and memory.workers.cold_history is not None else None,
                     })

@@ -744,6 +744,17 @@ def test_cluster_archive_replay_uses_rank_limits_and_shared_free_space():
     assert not _archive_replay_fits([40, 60], ranks, [history[0], dict(history[1], archive_disk_bytes=59)])
 
 
+def test_external_cache_pressure_requires_live_headroom_on_every_rank():
+    from multigpubfs.cluster import _cache_pressure_policy
+
+    cold = (12286033920, 2 << 30, False)
+    warm = (12193759232, 256 << 20, True)
+    assert _cache_pressure_policy([cold] * 2, [warm] * 2, "balanced") == "COMMUNICATOR_WARMED"
+    assert _cache_pressure_policy([cold] * 2, [warm] * 2, "maxmemory") == "REFUSE"
+    assert _cache_pressure_policy([cold] * 2, [warm, (9 << 30, 256 << 20, True)], "balanced") == "REFUSE"
+    assert _cache_pressure_policy([warm], [cold], "balanced") == "REFUSE"
+
+
 @pytest.mark.parametrize("live_accepts", [True, False, "repartition", "capacity", "archive"])
 def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_path, monkeypatch, live_accepts):
     from dataclasses import replace
