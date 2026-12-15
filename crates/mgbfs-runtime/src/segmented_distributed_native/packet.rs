@@ -2733,11 +2733,20 @@ impl PacketRuntime {
         local_claim_supported: bool,
     ) -> Result<()> {
         let peer_route = !self.config.is_local_rank();
-        let single_peer = matches!(self.config.codec, Some(PacketCodec::RankGlobal { world: 2, .. }));
+        let single_peer = matches!(
+            self.config.codec,
+            Some(PacketCodec::RankGlobal { world: 2, .. })
+        );
         self.csr
             .as_mut()
             .ok_or("CSR_PACKET_PRODUCER_MISSING")?
-            .configure_adjacency(device, reserve, peer_route, single_peer, local_claim_supported)
+            .configure_adjacency(
+                device,
+                reserve,
+                peer_route,
+                single_peer,
+                local_claim_supported,
+            )
     }
 
     pub(super) fn csr_resident_receipt(&self) -> Option<serde_json::Value> {

@@ -546,12 +546,13 @@ impl Producer {
             Ok("fused") => true,
             _ => return Err("CSR_PACKET_FILL_OPTION".into()),
         };
-        let (local_claim_requested, auto_split) = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => (false, false),
-            Ok("1" | "mixed" | "mixed_compact") => (true, false),
-            Ok("auto") => (false, true),
-            _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
-        };
+        let (local_claim_requested, auto_split) =
+            match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => (false, false),
+                Ok("1" | "mixed" | "mixed_compact") => (true, false),
+                Ok("auto") => (false, true),
+                _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
+            };
         let bytes = tile_rows as usize * size_of::<u64>();
         Ok(Self {
             shard,
@@ -629,10 +630,9 @@ impl Producer {
                         || adjacency.gather_fallback.is_some()
                     {
                         "route_configuration"
-                    } else if let Some(reason) = auto_split_refusal(
-                        self.shard.spec().edge_count,
-                        self.shard.local_edges(),
-                    ) {
+                    } else if let Some(reason) =
+                        auto_split_refusal(self.shard.spec().edge_count, self.shard.local_edges())
+                    {
                         reason
                     } else if let Ok(split) = SplitMode::RemoteOnly.resolve() {
                         let reason = adjacency.configure_locality(self.shard.spec(), device, reserve)?;

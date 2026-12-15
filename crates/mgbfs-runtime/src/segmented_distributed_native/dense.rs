@@ -1390,9 +1390,10 @@ impl DenseBitmap {
             // The two summaries are populated together on the device.
             // A saturated list must never be used as a complete source.
             let clustered = count < active.layout.capacity
-                && active.layout.pages.is_some_and(|p| {
-                    prefer_pages(total_tiles, count, page_count, p.capacity)
-                });
+                && active
+                    .layout
+                    .pages
+                    .is_some_and(|p| prefer_pages(total_tiles, count, page_count, p.capacity));
             if count < active.layout.capacity && !clustered {
                 crate::generic_native::checked!(mgbfs_dense_bitmap_active_prefix_v2, unsafe {
                     (active.layout.fns.prefix)(
