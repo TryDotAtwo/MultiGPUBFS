@@ -1340,6 +1340,36 @@ class Cluster:
             settings.update(max_seconds=retry_launch["seconds"], _external_inventory=live,
                             _external_attempt_token=retry_launch["token"])
             report = run_graph(graph, output, **settings)
+        # Only the automatic count-only portfolio can restart. A distributed
+        # state archive owns immutable rank-local paths under its original ID.
+        if (preset == "maxmemory" and automatic_execution and execution is not None
+                and not save_all_states and world > 1):
+            from .capacity_recovery import capacity_stop
+
+            if capacity_stop(report):
+                def admit_retry(key, live, end):
+                    prepared = {key: prepare_arm(configs[key])}
+                    result = _preflight_execution_candidates(
+                        graph, native, env, prepared, live, None, (), self.scratch, end,
+                        memory_preset=preset, **geometry_options,
+                    )
+                    return result["generic"].get(key) is True
+
+                def run_retry(key, path, live, token, seconds):
+                    arm = configs[key]
+                    options = launch_settings(arm.memory, arm.preset, False, env)
+                    options.update(max_seconds=seconds, _external_inventory=live, _external_attempt_token=token,
+                                   _external_recover_preseed=True)
+                    return run_graph(graph, path, **options)
+
+                if execution_cache_key is not None:
+                    self._execution_profiles.pop(execution_cache_key, None)
+                    execution_cache_key = None
+                report, execution = self._recover_capacity(
+                    output, prefix, report, execution, configs, admitted, started, job["max_seconds"],
+                    load_inventory, admit_retry, run_retry,
+                )
+                memory = configs[execution["selected"]].memory
         if execution is None and excluded:
             report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "excluded": excluded}
         if execution is not None:
@@ -1400,6 +1430,100 @@ class Cluster:
         if profile_status is not None:
             report["cluster_profile_registry"] = registry_run_receipt(profile_status, expected, report)
         return report
+
+    def _recover_capacity(self, output, prefix, report, execution, configs, admitted, started, seconds,
+                          load_inventory, admit, launch):
+        """Restart a drained, capacity-stopped external traversal on a fresh plan."""
+        from hashlib import sha256
+        import shutil
+        from .capacity_recovery import (
+            annotate_recovery, attempt_record, capacity_stop, check_overlap, recovery_candidates, recovery_selection,
+        )
+        from .execution_selection import EXECUTION_MEMORY_REFUSALS
+        from .process_control import NativeGraphAdmissionError
+
+        rank, world = self.placement.rank, self.placement.world
+        output = Path(output)
+        selected = execution["selected"]
+        attempts = [attempt_record(selected, report)]
+        pending = []
+        if rank == 0:
+            pending = [key for key in recovery_candidates(selected, configs, admitted, execution)
+                       if key != execution.get("refused_candidate")]
+        end = None if not seconds else started + seconds
+
+        def remaining():
+            return None if end is None else int(end - time.perf_counter())
+
+        def agree(label, key, result, *, refusal=None):
+            # run_external returns a merged receipt after closing its store.
+            # No rank can publish or reuse a worker before every peer has
+            # validated that same result and retired the old native command.
+            vote = [key, refusal, result["status"], result.get("reason"), capacity_stop(result),
+                    result.get("states_sha256"), sha256(json.dumps(result["layer_sizes"]).encode()).hexdigest()]
+            deadline = time.perf_counter() + 30
+            self.store.put(label + f"/{rank}", vote, deadline=deadline)
+            if rank == 0:
+                if any(self.store.get(label + f"/{peer}", deadline=deadline) != vote for peer in range(world)):
+                    raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
+                retry = bool(pending and (refusal or capacity_stop(result)) and (end is None or remaining() > 0))
+                self.store.put(label, retry, deadline=deadline)
+            return self.store.get(label, deadline=deadline)
+
+        base = prefix + "capacity-recovery/"
+        retry = agree(base + "initial", selected, report)
+        while retry:
+            label = base + str(len(attempts))
+            self._release_traversal_memory()
+            live = load_inventory(refresh=True, receipt=f"capacity-inventory-{len(attempts)}",
+                                  deadline=time.perf_counter() + 30)
+            if rank == 0:
+                proposal = None
+                budget = 30 if end is None else min(30, remaining())
+                admission_end = time.monotonic() + budget
+                while pending and time.monotonic() < admission_end and (end is None or remaining() > 0):
+                    key = pending.pop(0)
+                    if not admit(key, live, admission_end):
+                        continue
+                    left = remaining()
+                    if left is None or left > 0:
+                        proposal = dict(key=key, token=secrets.token_hex(16), seconds=left)
+                    break
+                self.store.put(label + "/launch", proposal)
+            proposal = self.store.get(label + "/launch")
+            if proposal is None:
+                break
+            key = proposal["key"]
+            # Stay on the output filesystem. Keep both directories on errors,
+            # including a failed rollback, for recovery and rank diagnostics.
+            staging = Path(tempfile.mkdtemp(prefix="mgbfs-capacity-", dir=output.parent))
+            target = staging / "result"
+            try:
+                trial = launch(key, target, live, proposal["token"], proposal["seconds"])
+            except NativeGraphAdmissionError as error:
+                # A race with live pressure is recoverable only when the native
+                # store agreed on the same pre-seed refusal and drained every rank.
+                if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
+                    raise
+                attempts.append(dict(candidate=key, status="REFUSED", reason=error.native_code))
+                retry = agree(label + "/committed", key, report, refusal=error.native_code)
+                continue
+            check_overlap(report, trial)
+            attempts.append(attempt_record(key, trial))
+            retry = agree(label + "/committed", key, trial)
+            if trial["status"] == "COMPLETE" or len(trial["layer_sizes"]) > len(report["layer_sizes"]):
+                previous = staging / "previous"
+                output.rename(previous)
+                try:
+                    target.rename(output)
+                except BaseException:
+                    previous.rename(output)
+                    raise
+                report = trial
+                execution = recovery_selection(execution, key, configs[key])
+            shutil.rmtree(staging)
+        annotate_recovery(report, attempts)["selected"] = execution["selected"]
+        return report, execution
 
     def _release_traversal_memory(self):
         if self.worker is not None:

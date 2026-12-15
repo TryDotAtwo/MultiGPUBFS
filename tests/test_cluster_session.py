@@ -733,6 +733,133 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         follower.join(5)
 
 
+@pytest.mark.parametrize("case", ["complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree"])
+def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
+    from concurrent.futures import ThreadPoolExecutor
+    from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+
+    graph = GraphDefinition.permutation([[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
+    layers = [1, 3, 5, 6, 5, 3, 1]
+    preset = "balanced" if case == "balanced" else "maxmemory"
+    first = "balanced_default" if preset == "balanced" else "capacity_default"
+    dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
+    hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+        "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+    })
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: hashed)
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (24, False)))
+    launches = [[], []]
+    admissions = []
+
+    def preflight(_graph, _native, candidates, inventory, *_args, **_kwargs):
+        admissions.append([row["free_bytes"] for row in inventory])
+        if len(admissions) == 1:
+            assert {first, "ranked_dense"} <= candidates.keys()
+            return {k: k in (first, "ranked_dense") for k in candidates}, {}
+        assert list(candidates) == ["ranked_dense"]
+        return {"ranked_dense": case != "refused"}, {}
+
+    def profile(*_args, candidates, **_kwargs):
+        assert set(candidates) == {first, "ranked_dense"}
+        return {"selected": first, "evidence": {"status": "MEASURED", "selected": first, "candidates": candidates,
+                                               "cpu_prefix": {"layer_sizes": layers[:2]}}}
+
+    def inventory(_cluster, _native, _env, rank, *, timeout=60):
+        return {"device": rank, "free_bytes": (6 if launches[rank] else 8) << 30, "physical_free_bytes": 8 << 30,
+                "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
+
+    def run(_graph, output, *, device, memory_backend, **options):
+        if output is None:
+            return {"MGBFS_MEMORY_PRESET": options["memory_preset"], "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
+        output.mkdir()
+        (output / "states.json").write_text(memory_backend, encoding="utf-8")
+        launches[device].append(options)
+        if len(launches[device]) == 1:
+            assert memory_backend == hashed.backend
+            detail = dict(reason="hash_lookup_series_limit", completed_depth=2, series=65, limit=64)
+            return dict(status="INCOMPLETE", reason="TIME_LIMIT" if case == "timeout" else "RESOURCE_10",
+                        layer_sizes=layers[:3], segment_memory_by_rank=[{"resource_detail": detail}, {}])
+        assert memory_backend == dense.backend
+        if case == "native-refusal":
+            from multigpubfs.process_control import NativeGraphAdmissionError
+
+            assert options["_external_recover_preseed"] is True
+            error = NativeGraphAdmissionError("live admission", "DENSE_BITMAP_NO_VRAM")
+            error.drained_rank_output = output.absolute()
+            raise error
+        if case == "shallower":
+            return dict(status="INCOMPLETE", reason="TIME_LIMIT", layer_sizes=layers[:2])
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=layers,
+                    states_sha256=str(device) if case == "disagree" else "shared")
+
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
+    monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
+    monkeypatch.setattr(Cluster, "inventory", inventory)
+    monkeypatch.setattr(launch, "run_graph", run)
+    port = _port()
+    stores = [ControlStore("127.0.0.1", port, rank, "capacity-retry", 5) for rank in range(2)]
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
+                     stores[rank], tmp_path) for rank in range(2)]
+    target = tmp_path / "bfs"
+
+    def serve():
+        try:
+            peers[1].serve()
+        except BaseException as error:
+            peers[1]._fail(error)
+            raise
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(serve)
+            try:
+                report = peers[0].traverse(open_session(gpus=2, tune="auto"), graph, target, preset, 60)
+                peers[0].stop()
+                worker.result(timeout=5)
+            except RuntimeError as error:
+                if case != "disagree":
+                    raise
+                assert "CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH" in str(error)
+                assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
+                return
+        assert case != "disagree"
+        assert not peers[0]._execution_profiles
+        done = case == "complete"
+        backend = dense.backend if done else hashed.backend
+        assert report["layer_sizes"] == (layers if done else layers[:3])
+        assert report["cluster_memory_backend"] == (target / "states.json").read_text(encoding="utf-8") == backend
+        assert report["execution_selection"]["selected"] == ("ranked_dense" if done else first)
+        if case in ("timeout", "balanced"):
+            assert "capacity_recovery" not in report and len(admissions) == 1
+            assert all(len(group) == 1 for group in launches)
+            return
+        assert admissions == [[8 << 30] * 2, [6 << 30] * 2]
+        receipt = report["capacity_recovery"]
+        assert receipt["selected"] == report["execution_selection"]["selected"]
+        assert receipt["completed_depth"] == len(report["layer_sizes"]) - 1
+        assert receipt["attempts"][0]["capacity_stop"] == "HASH_SERIES_LIMIT"
+        if case == "refused":
+            assert all(len(group) == 1 for group in launches)
+            return
+        assert [row["candidate"] for row in receipt["attempts"]] == [first, "ranked_dense"]
+        if case == "native-refusal":
+            assert receipt["attempts"][-1]["status"] == "REFUSED"
+        assert all(len(group) == 2 for group in launches)
+        retries = [group[1] for group in launches]
+        assert retries[0]["_external_attempt_token"] == retries[1]["_external_attempt_token"]
+        assert 0 < retries[0]["max_seconds"] == retries[1]["max_seconds"] < 60
+        assert all([gpu["free_bytes"] for gpu in row["_external_inventory"]] == [6 << 30] * 2 for row in retries)
+        if done:
+            assert report["execution_selection"]["speed_status"] == "UNVERIFIED"
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_cluster_archive_replay_uses_rank_limits_and_shared_free_space():
     from multigpubfs.cluster import _archive_replay_fits
 
