@@ -100,3 +100,82 @@ def _capacity_comparison(row, reference, timing):
         value + abs(idle - ref_idle) for value, idle, ref_idle in zip(peaks, baseline, reference_baseline)
     )
     return peak, row[timing] / reference[timing], maxmemory_slowdown_limit(max(reference_peaks), peak)
+
+
+def _production_observation(result, preset):
+    """Use the actual execution and its own samples, never a pilot or an allocation estimate."""
+    from math import isfinite
+    from .gpu_memory import physical_work_identity
+
+    report = getattr(result, "report", result)
+    if not isinstance(report, dict):
+        return None
+    policy = report.get("session_policy")
+    choice = report.get("execution_selection")
+    peak = report.get("production_gpu_memory")
+    identity = report.get("runtime_identity")
+    world = report.get("world")
+    seconds = report.get("bfs_seconds")
+    if (not all(isinstance(row, dict) and row for row in (policy, choice, peak, identity))
+            or policy.get("preset") != preset or not choice.get("selected")
+            or choice.get("production_prefix_confirmed") is not True
+            or choice.get("production_geometry_confirmed") is not True
+            or type(world) is not int or world < 1
+            or report.get("status") != "COMPLETE" or report.get("reason") not in _FULL_REASONS
+            or type(seconds) not in (int, float) or seconds <= 0 or not isfinite(seconds)
+            or any(not identity.get(k) for k in ("native_sha256", "python_runtime_sha256", "cuda_library_sha256"))):
+        return None
+    archive = report.get("state_archive")
+    contract = "STATE_ARCHIVE" if archive is not None else "LAYER_COUNTS"
+    if choice.get("requested_result_contract") != contract:
+        return None
+    if archive is not None and (
+            not isinstance(archive, dict) or choice.get("production_archive_prefix_confirmed") is not True
+            or archive.get("graph_digest") != report.get("graph_digest")
+            or archive.get("layer_sizes") != report.get("layer_sizes")):
+        return None
+    work = physical_work_identity(report.get("graph_digest"), report, save_all_states=archive is not None)
+    if not work or peak.get("error"):
+        return None
+    if "peak_bytes_by_rank" in peak:
+        if type(peak.get("samples")) is not int or peak["samples"] < 3:
+            return None
+        fields = dict(physical_devices_by_rank=peak.get("pci_bus_ids_by_rank"),
+                      physical_peak_scope=peak.get("scope"),
+                      physical_peak_bytes_by_rank=peak["peak_bytes_by_rank"],
+                      physical_baseline_bytes_by_rank=peak.get("baseline_bytes_by_rank"))
+    else:
+        fields = {k: v for k, v in peak.items() if k.startswith("physical_")}
+    fields["physical_work_identity"] = work
+    observed = _observed_memory(dict(report, **fields))
+    if not observed or not _compatible_memory(observed, observed):
+        return None
+    return dict(observed, seconds=seconds, runtime=identity, selected=choice["selected"])
+
+
+def compare_preset_runs(balanced, maxmemory):
+    """Compare two actual complete native traversals on the same ordered devices.
+
+    Pass session results or their reports. Pair runs on the same physical host
+    and keep the resource limits fixed. A comparable pair measures performance
+    only for this workload. Independent correctness checks remain separate.
+    """
+    unknown = {"status": "UNVERIFIED"}
+    reference = _production_observation(balanced, "balanced")
+    candidate = _production_observation(maxmemory, "maxmemory")
+    if not reference or not candidate or reference["runtime"] != candidate["runtime"]:
+        return unknown
+    comparison = _capacity_comparison(candidate, reference, "seconds")
+    if comparison is None:
+        return unknown
+    guarded, slowdown, limit = comparison
+    reference_peak = max(reference["physical_peak_bytes_by_rank"])
+    saved = reference_peak - guarded
+    status = ("NO_MEMORY_GAIN" if saved <= 0 else
+              "SLOWDOWN_EXCEEDED" if slowdown > limit else "MEASURED_MEMORY_GAIN")
+    return dict(status=status, scope="FULL_BFS", work=reference["physical_work_identity"],
+                selected=[reference["selected"], candidate["selected"]],
+                balanced_peak_bytes_by_rank=reference["physical_peak_bytes_by_rank"],
+                maxmemory_peak_bytes_by_rank=candidate["physical_peak_bytes_by_rank"],
+                guarded_maxmemory_peak_bytes=guarded, guarded_bytes_saved=saved,
+                native_slowdown=slowdown, slowdown_limit=limit)

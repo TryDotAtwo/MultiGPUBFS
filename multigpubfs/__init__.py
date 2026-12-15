@@ -7,6 +7,7 @@ from .cayleypy_backend import NativeOptions, NativeBfsResult, bfs, enable_native
 from .api import BfsSession, TraversalResult, open_session
 from .csr import CsrDataset, CsrShard, CsrTraversalResult
 from .atlas import publish
+from .preset_policy import compare_preset_runs
 
 def __getattr__(name):
     # Keep the public function without importing the CLI before python -m runs it.
@@ -17,4 +18,4 @@ def __getattr__(name):
 
 __all__=["GraphDefinition","from_cayleypy","from_catalog","run_graph",
          "NativeOptions","NativeBfsResult","bfs","enable_native","disable_native","prefetch_native","persistent_graph_workers",
-         "BfsSession","TraversalResult","open_session","publish","CsrDataset","CsrShard","CsrTraversalResult"]
+         "BfsSession","TraversalResult","open_session","compare_preset_runs","publish","CsrDataset","CsrShard","CsrTraversalResult"]

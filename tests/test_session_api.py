@@ -2796,3 +2796,69 @@ def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, mon
     assert entered == [analysis]
     if xor:
         assert "_xor_orbit" not in graph.__dict__  # Interrupted discovery is not a negative certificate.
+
+
+def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_output(tmp_path):
+    from dataclasses import replace
+    from multigpubfs.capacity_recovery import capacity_stop, local_recovery, check_overlap
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+
+    base = TraversalMemory("segmented24", "batch", "default", {})
+    hybrid = replace(base, workers=WorkerPlan(hash_index_host_bytes="1000000"))
+    arms = dict(current=TraversalArm(base, "balanced"),
+                filter_only=TraversalArm(replace(base, reason="filter"), "balanced"),
+                hash_index_hybrid=TraversalArm(hybrid, "maxmemory"),
+                hash_index_mapped=TraversalArm(replace(hybrid, workers=replace(
+                    hybrid.workers, hash_index_vram_bytes="0")), "maxmemory"))
+    evidence = {"selected": "current", "status": "MEASURED", "speed_status": "VERIFIED"}
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "states.json").write_text("original")
+    stop = dict(status="INCOMPLETE", reason="RESOURCE_10", graph_digest="g", layer_sizes=[1, 8, 17],
+                segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=2, reason="segment_budget"))])
+    assert capacity_stop(stop) == "SEGMENT_MEMORY_BUDGET"
+    for reason in ("TIME_LIMIT", "CANCELLED", "STATE_ARCHIVE_LAYER", "STATE_ARCHIVE_DISK_BUDGET"):
+        assert capacity_stop(dict(stop, reason=reason)) is None
+    calls = []
+
+    def launch(arm, target, seconds):
+        calls.append(arm)
+        assert (output / "states.json").read_text() == "original"
+        target.mkdir()
+        (target / "states.json").write_text(str(len(calls)))
+        if arm == arms["hash_index_hybrid"]:
+            return dict(stop, layer_sizes=[1], segment_memory_by_rank=[
+                dict(resource_detail=dict(completed_depth=0, reason="hash_lookup_series_limit"))])
+        return dict(stop, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 8, 17, 5])
+
+    result, plan = local_recovery(output, stop, evidence, arms, dict.fromkeys(arms, True), launch,
+                                  deadline=None, save_all_states=False)
+    assert calls == [arms["hash_index_hybrid"], arms["hash_index_mapped"]]
+    assert plan["selected"] == "hash_index_mapped" and plan["speed_status"] == "UNVERIFIED"
+    assert result["capacity_recovery"]["status"] == "COMPLETE"
+    assert (output / "states.json").read_text() == "2"
+    with pytest.raises(RuntimeError, match="PREFIX_MISMATCH"):
+        check_overlap(stop, dict(stop, layer_sizes=[1, 9, 17]))
+
+
+def test_public_memory_evidence_cannot_replace_capacity_receipt():
+    from multigpubfs import compare_preset_runs
+
+    def receipt(preset, seconds, peak):
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", graph_digest="g", layer_sizes=[1, 6, 8],
+                    world=2, bfs_seconds=seconds, session_policy=dict(preset=preset),
+                    runtime_identity=dict(native_sha256="a", python_runtime_sha256="b", cuda_library_sha256="c"),
+                    execution_selection=dict(selected="current", requested_result_contract="LAYER_COUNTS",
+                                             production_prefix_confirmed=True, production_geometry_confirmed=True),
+                    production_gpu_memory=dict(physical_peak_scope="NVML", physical_devices_by_rank=["A", "B"],
+                                               physical_baseline_bytes_by_rank=[10, 10],
+                                               physical_peak_bytes_by_rank=[peak, peak]))
+
+    b = receipt("balanced", 1, 100)
+    assert compare_preset_runs(b, receipt("maxmemory", 10, 50))["status"] == "MEASURED_MEMORY_GAIN"
+    assert compare_preset_runs(b, receipt("maxmemory", 10, 51))["status"] == "SLOWDOWN_EXCEEDED"
+    assert compare_preset_runs(b, receipt("maxmemory", 1, 100))["status"] == "NO_MEMORY_GAIN"
+    m = receipt("maxmemory", 2, 50)
+    assert compare_preset_runs(dict(b, graph_digest="other"), m)["status"] == "UNVERIFIED"
+    m["production_gpu_memory"]["physical_peak_bytes_by_rank"].pop()
+    assert compare_preset_runs(b, m)["status"] == "UNVERIFIED"

@@ -77,6 +77,10 @@ def _record_graph(output, graph):
 
 
 def _record_capacity_policy(policy, report):
+    if report.get("capacity_recovery"):
+        policy.update(capacity_recovery=report["capacity_recovery"]["status"],
+                      capacity_slowdown_status="UNVERIFIED")
+        return
     registry = policy.get("profile_registry", {})
     bound = registry.get("capacity_slowdown_status", "UNVERIFIED")
     policy["capacity_slowdown_status"] = bound
@@ -1774,6 +1778,31 @@ class BfsSession:
                     if retry_key in DENSE_COLOR_ARMS:
                         execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain
                     report = launch(memory, capabilities, preset_override=retry_arm.preset, work_seconds=retry_seconds)
+            if (preset == "maxmemory" and self._tune == "auto" and not manual
+                    and recipe is None and execution_selection is not None
+                    and not explicit_frontier_environment(env)):
+                from .capacity_recovery import capacity_stop, local_recovery
+
+                if capacity_stop(report):
+                    # The initial traversal and all recovery work share one clock.
+                    # No new pilot portfolio, pinned geometry or second time budget.
+                    production_end = None if not max_seconds else started + max_seconds
+                    execution_archive_budget = execution_replay_geometry = None
+                    pilot_attempted = True
+                    if execution_cache_key is not None:
+                        self._execution_profiles.pop(execution_cache_key, None)
+                    execution_cache_key = None
+
+                    def retry_storage(arm, target, remaining):
+                        self._pool.release_memory()
+                        return launch(arm.memory, capabilities, target=target,
+                                      preset_override=arm.preset, work_seconds=remaining)
+
+                    report, execution_selection = local_recovery(
+                        output, report, execution_selection, configurations, admitted, retry_storage,
+                        deadline=production_end, save_all_states=save_all_states,
+                    )
+                    memory = configurations[execution_selection["selected"]].memory
             if execution_selection is not None:
                 record_execution(report)
             if frontier_selection is not None:
