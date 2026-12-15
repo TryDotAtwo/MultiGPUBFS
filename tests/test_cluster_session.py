@@ -733,10 +733,48 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         follower.join(5)
 
 
-@pytest.mark.parametrize("case", ["complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree"])
+def _external_rank_archive(root, graph, rank, report):
+    """A real native-format rank archive for the four-symbol adjacent-swap test."""
+    from hashlib import sha256
+    from itertools import permutations
+    import struct
+
+    folder = root / f"rank-{rank}" / "states-all"
+    folder.mkdir(parents=True)
+    sizes = report["layer_sizes"][:report.get("state_archive_failed_depth")]
+    binary = bytearray()
+    index = bytearray()
+    for depth, size in enumerate(sizes):
+        layer = [p for p in permutations(range(4)) if sum(a > b for i, a in enumerate(p) for b in p[i+1:]) == depth]
+        assert len(layer) == size
+        rows = layer[rank::2]
+        payload = b"".join(struct.pack("<4q", *row) for row in rows)
+        entry = dict(depth=depth, rows=len(rows), bytes=len(payload), byte_offset=len(binary),
+                     sha256=sha256(payload).hexdigest())
+        index.extend((json.dumps(entry) + "\n").encode())
+        binary.extend(payload)
+    item = dict(schema=1, world=2, rank=rank, state_width=4, state_encoding="signed_int64_le_vectors",
+                graph_digest=graph.digest(), archive_status=report["status"], completed_through_depth=len(sizes)-1,
+                rows=len(binary)//32)
+    for field, name, data in (("states", "states.bin", binary), ("layers", "layers.jsonl", index)):
+        (folder / name).write_bytes(data)
+        item[field] = dict(file=name, bytes=len(data), sha256=sha256(data).hexdigest())
+    path = folder / "manifest.json"
+    raw = json.dumps(item).encode()
+    path.write_bytes(raw)
+    return dict(item, path=str(path.resolve()), manifest="states-all/manifest.json", manifest_sha256=sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("case", [
+    "complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree",
+    "archive-complete", "archive-quota", "archive-disk-stop", "archive-rollback", "archive-stale-ack",
+])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve
+    from multigpubfs.traversal_receipt import iter_archived_states, write_state_archive
 
     graph = GraphDefinition.permutation([[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
     layers = [1, 3, 5, 6, 5, 3, 1]
@@ -744,10 +782,18 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     first = "balanced_default" if preset == "balanced" else "capacity_default"
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    archive = case.startswith("archive-")
+    disk_cap = archive_finalization_reserve(4) + (720 if case == "archive-quota" else 16384)
+    environment = {}
+    if archive:
+        monkeypatch.setenv("MGBFS_ARTIFACT_ROOT", str(tmp_path))
+        environment[STATE_ARCHIVE_DISK_ENV] = str(disk_cap)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", environment.copy()))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
         "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
+        "graph_save_all_states_v1": archive, "graph_profile_state_archive_v1": archive,
+        "graph_state_archive_rank_budget_v1": archive,
     })
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: hashed)
@@ -775,7 +821,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     def run(_graph, output, *, device, memory_backend, **options):
         if output is None:
             return {"MGBFS_MEMORY_PRESET": options["memory_preset"], "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
-        output.mkdir()
+        output.mkdir(parents=True)
         (output / "states.json").write_text(memory_backend, encoding="utf-8")
         launches[device].append(options)
         if len(launches[device]) == 1:
@@ -793,18 +839,59 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             raise error
         if case == "shallower":
             return dict(status="INCOMPLETE", reason="TIME_LIMIT", layer_sizes=layers[:2])
+        if case == "archive-disk-stop":
+            return dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers[:4],
+                        state_archive_failed_depth=3)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=layers,
                     states_sha256=str(device) if case == "disagree" else "shared")
+
+    sync = Barrier(2, timeout=5)
+    manifests, locators, quotas = {}, {}, {}
+
+    def export(_graph, output, *, device, **options):
+        result = run(_graph, output, device=device, **options)
+        if output is None:
+            return result
+        assert options.get("save_all_states") is True
+        attempt = len(launches[device])
+        quotas[attempt, device] = int(options["_native_env"][STATE_ARCHIVE_DISK_ENV])
+        manifests[attempt, device] = _external_rank_archive(output, graph, device, result)
+        sync.wait()
+        result.update(world=2, graph_digest=graph.digest())
+        result.setdefault("segment_memory_by_rank", [{}, {}])
+        for i, row in enumerate(result["segment_memory_by_rank"]):
+            row["state_archive_disk_budget_bytes"] = quotas[attempt, i]
+        if device == 0:
+            locators[attempt] = write_state_archive(output, result, [manifests[attempt, i] for i in range(2)])
+        sync.wait()
+        result["state_archive"] = locators[attempt]
+        return result
 
     monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", preflight)
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(Cluster, "inventory", inventory)
-    monkeypatch.setattr(launch, "run_graph", run)
+    monkeypatch.setattr(launch, "run_graph", export if archive else run)
     port = _port()
     stores = [ControlStore("127.0.0.1", port, rank, "capacity-retry", 5) for rank in range(2)]
     peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
                      stores[rank], tmp_path) for rank in range(2)]
     target = tmp_path / "bfs"
+    if case == "archive-stale-ack":
+        put = stores[1].put
+
+        def stale_ack(label, value, **kwargs):
+            return put(label, "previous" if label.endswith("/published/ack/1") else value, **kwargs)
+
+        monkeypatch.setattr(stores[1], "put", stale_ack)
+    if case == "archive-rollback":
+        rename = Path.rename
+
+        def fail_publish(path, destination):
+            if path.name == "result" and destination == target:
+                raise OSError("injected archive publication failure")
+            return rename(path, destination)
+
+        monkeypatch.setattr(Path, "rename", fail_publish)
 
     def serve():
         try:
@@ -817,18 +904,27 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         with ThreadPoolExecutor(max_workers=1) as pool:
             worker = pool.submit(serve)
             try:
-                report = peers[0].traverse(open_session(gpus=2, tune="auto"), graph, target, preset, 60)
+                report = peers[0].traverse(open_session(gpus=2, tune="auto"), graph, target, preset, 60,
+                                           save_all_states=archive)
                 peers[0].stop()
                 worker.result(timeout=5)
+            except OSError as error:
+                assert case == "archive-rollback" and "injected archive publication failure" in str(error)
+                assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
+                return
             except RuntimeError as error:
+                if case == "archive-stale-ack":
+                    assert "CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH" in str(error)
+                    assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
+                    return
                 if case != "disagree":
                     raise
                 assert "CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH" in str(error)
                 assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
                 return
-        assert case != "disagree"
+        assert case not in ("disagree", "archive-rollback", "archive-stale-ack")
         assert not peers[0]._execution_profiles
-        done = case == "complete"
+        done = case in ("complete", "archive-complete")
         backend = dense.backend if done else hashed.backend
         assert report["layer_sizes"] == (layers if done else layers[:3])
         assert report["cluster_memory_backend"] == (target / "states.json").read_text(encoding="utf-8") == backend
@@ -837,8 +933,23 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert "capacity_recovery" not in report and len(admissions) == 1
             assert all(len(group) == 1 for group in launches)
             return
-        assert admissions == [[8 << 30] * 2, [6 << 30] * 2]
         receipt = report["capacity_recovery"]
+        if archive:
+            locator = report["state_archive"]
+            assert locator == locators[2 if done else 1]
+            for d, n in enumerate(report["layer_sizes"]):
+                assert len(set(iter_archived_states(target, locator, d))) == n
+            if case == "archive-quota":
+                assert receipt["blocked"] == "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                assert all(len(group) == 1 for group in launches)
+                return
+            for i in range(2):
+                held = sum(manifests[1, i][kind]["bytes"] for kind in ("states", "layers"))
+                assert quotas[2, i] == disk_cap - held
+            if done:
+                assert launches[1][1]["_external_attempt_token"] in locator["ranks"][1]["path"]
+                assert not Path(manifests[1, 1]["path"]).exists()
+        assert admissions == [[8 << 30] * 2, [6 << 30] * 2]
         assert receipt["selected"] == report["execution_selection"]["selected"]
         assert receipt["completed_depth"] == len(report["layer_sizes"]) - 1
         assert receipt["attempts"][0]["capacity_stop"] == "HASH_SERIES_LIMIT"

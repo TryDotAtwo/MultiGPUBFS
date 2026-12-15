@@ -1340,24 +1340,32 @@ class Cluster:
             settings.update(max_seconds=retry_launch["seconds"], _external_inventory=live,
                             _external_attempt_token=retry_launch["token"])
             report = run_graph(graph, output, **settings)
-        # Only the automatic count-only portfolio can restart. A distributed
-        # state archive owns immutable rank-local paths under its original ID.
-        if (preset == "maxmemory" and automatic_execution and execution is not None
-                and not save_all_states and world > 1):
-            from .capacity_recovery import capacity_stop
+        if preset == "maxmemory" and automatic_execution and execution is not None and world > 1:
+            from .capacity_recovery import ExternalArchiveRecovery, capacity_stop
 
             if capacity_stop(report):
-                def admit_retry(key, live, end):
+                archive = None
+                if save_all_states:
+                    archive = ExternalArchiveRecovery(
+                        output, rank, graph.state_elements, preflight, lambda: _archive_volume(output.parent, env),
+                    )
+
+                def admit_retry(key, live, end, quotas):
                     prepared = {key: prepare_arm(configs[key])}
+                    if quotas is not None:
+                        prepared[key] = dict(prepared[key], **{STATE_ARCHIVE_DISK_ENV: str(quotas[rank])})
                     result = _preflight_execution_candidates(
                         graph, native, env, prepared, live, None, (), self.scratch, end,
                         memory_preset=preset, **geometry_options,
                     )
                     return result["generic"].get(key) is True
 
-                def run_retry(key, path, live, token, seconds):
+                def run_retry(key, path, live, token, seconds, quota):
                     arm = configs[key]
                     options = launch_settings(arm.memory, arm.preset, False, env)
+                    if save_all_states:
+                        options["save_all_states"] = True
+                        options["_native_env"] = dict(options["_native_env"], **{STATE_ARCHIVE_DISK_ENV: str(quota)})
                     options.update(max_seconds=seconds, _external_inventory=live, _external_attempt_token=token,
                                    _external_recover_preseed=True)
                     return run_graph(graph, path, **options)
@@ -1367,7 +1375,8 @@ class Cluster:
                     execution_cache_key = None
                 report, execution = self._recover_capacity(
                     output, prefix, report, execution, configs, admitted, started, job["max_seconds"],
-                    load_inventory, admit_retry, run_retry,
+                    load_inventory, admit_retry, run_retry, archive=archive,
+                    archive_capable=capabilities.get("graph_state_archive_rank_budget_v1") is True,
                 )
                 memory = configs[execution["selected"]].memory
         if execution is None and excluded:
@@ -1432,7 +1441,7 @@ class Cluster:
         return report
 
     def _recover_capacity(self, output, prefix, report, execution, configs, admitted, started, seconds,
-                          load_inventory, admit, launch):
+                          load_inventory, admit, launch, *, archive=None, archive_capable=False):
         """Restart a drained, capacity-stopped external traversal on a fresh plan."""
         from hashlib import sha256
         import shutil
@@ -1446,21 +1455,24 @@ class Cluster:
         output = Path(output)
         selected = execution["selected"]
         attempts = [attempt_record(selected, report)]
+        if archive is not None and not archive_capable:
+            annotate_recovery(report, attempts).update(selected=selected, blocked="ARCHIVE_RANK_BUDGET_UNAVAILABLE")
+            return report, execution
         pending = []
         if rank == 0:
             pending = [key for key in recovery_candidates(selected, configs, admitted, execution,
-                                                           stop=capacity_stop(report))
+                                                           stop=capacity_stop(report), save_all_states=archive is not None)
                        if key != execution.get("refused_candidate")]
         end = None if not seconds else started + seconds
 
         def remaining():
             return None if end is None else int(end - time.perf_counter())
 
-        def agree(label, key, result, *, refusal=None):
+        def agree(label, key, result, *, refusal=None, locator=None):
             # run_external returns a merged receipt after closing its store.
             # No rank can publish or reuse a worker before every peer has
             # validated that same result and retired the old native command.
-            vote = [key, refusal, result["status"], result.get("reason"), capacity_stop(result),
+            vote = [key, refusal, locator, result["status"], result.get("reason"), capacity_stop(result),
                     result.get("states_sha256"), sha256(json.dumps(result["layer_sizes"]).encode()).hexdigest()]
             deadline = time.perf_counter() + 30
             self.store.put(label + f"/{rank}", vote, deadline=deadline)
@@ -1472,47 +1484,74 @@ class Cluster:
             return self.store.get(label, deadline=deadline)
 
         base = prefix + "capacity-recovery/"
-        retry = agree(base + "initial", selected, report)
+        locator = archive.verify(output, report) if archive is not None else None
+        retry = agree(base + "initial", selected, report, locator=locator)
+        blocked = None
         while retry:
             label = base + str(len(attempts))
             self._release_traversal_memory()
             live = load_inventory(refresh=True, receipt=f"capacity-inventory-{len(attempts)}",
                                   deadline=time.perf_counter() + 30)
+            if archive is not None:
+                self.store.put(label + f"/volume/{rank}", archive.volume())
             if rank == 0:
+                if archive is not None:
+                    volumes = [self.store.get(label + f"/volume/{i}") for i in range(world)]
                 proposal = None
                 budget = 30 if end is None else min(30, remaining())
                 admission_end = time.monotonic() + budget
                 while pending and time.monotonic() < admission_end and (end is None or remaining() > 0):
                     key = pending.pop(0)
-                    if not admit(key, live, admission_end):
+                    quotas = None
+                    if archive is not None:
+                        quotas = archive.budgets(report, volumes, configs[key])
+                        if quotas is None:
+                            blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                            continue
+                    if not admit(key, live, admission_end, quotas):
                         continue
                     left = remaining()
                     if left is None or left > 0:
-                        proposal = dict(key=key, token=secrets.token_hex(16), seconds=left)
+                        proposal = dict(key=key, token=secrets.token_hex(16), seconds=left, quotas=quotas)
                     break
-                self.store.put(label + "/launch", proposal)
+                self.store.put(label + "/launch", proposal or {"blocked": blocked})
             proposal = self.store.get(label + "/launch")
-            if proposal is None:
+            blocked = proposal.get("blocked")
+            if "key" not in proposal:
                 break
             key = proposal["key"]
+            quota = proposal["quotas"][rank] if archive is not None else None
             # Stay on the output filesystem. Keep both directories on errors,
             # including a failed rollback, for recovery and rank diagnostics.
-            staging = Path(tempfile.mkdtemp(prefix="mgbfs-capacity-", dir=output.parent))
+            staging = Path(tempfile.mkdtemp(prefix=f"mgbfs-capacity-{proposal['token']}-r{rank}-", dir=output.parent))
             target = staging / "result"
             try:
-                trial = launch(key, target, live, proposal["token"], proposal["seconds"])
+                trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
             except NativeGraphAdmissionError as error:
                 # A race with live pressure is recoverable only when the native
                 # store agreed on the same pre-seed refusal and drained every rank.
                 if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
                     raise
                 attempts.append(dict(candidate=key, status="REFUSED", reason=error.native_code))
-                retry = agree(label + "/committed", key, report, refusal=error.native_code)
+                retry = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
+                if archive is not None:
+                    shutil.rmtree(staging)
                 continue
             check_overlap(report, trial)
             attempts.append(attempt_record(key, trial))
-            retry = agree(label + "/committed", key, trial)
+            candidate = archive.verify(target, trial, quota) if archive is not None else None
+            retry = agree(label + "/committed", key, trial, locator=candidate)
+            if archive is not None and trial["state_archive"]["layer_sizes"] != trial["layer_sizes"]:
+                # Archive disk/cancel failures can leave the counts one layer
+                # ahead of the sealed archive. Never publish a partial export.
+                shutil.rmtree(staging)
+                break
             if trial["status"] == "COMPLETE" or len(trial["layer_sizes"]) > len(report["layer_sizes"]):
+                if archive is not None:
+                    archive.publish(staging, proposal["token"], self.store, label + "/published")
+                    report, locator = trial, candidate
+                    execution = recovery_selection(execution, key, configs[key])
+                    continue
                 previous = staging / "previous"
                 output.rename(previous)
                 try:
@@ -1523,7 +1562,10 @@ class Cluster:
                 report = trial
                 execution = recovery_selection(execution, key, configs[key])
             shutil.rmtree(staging)
-        annotate_recovery(report, attempts)["selected"] = execution["selected"]
+        receipt = annotate_recovery(report, attempts)
+        receipt["selected"] = execution["selected"]
+        if blocked:
+            receipt["blocked"] = blocked
         return report, execution
 
     def _release_traversal_memory(self):

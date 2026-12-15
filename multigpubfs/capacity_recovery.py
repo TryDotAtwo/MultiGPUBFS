@@ -145,6 +145,127 @@ def annotate_recovery(report, attempts):
     return receipt
 
 
+class ExternalArchiveRecovery:
+    """Retain a full distributed generation until its successor is published."""
+
+    def __init__(self, output, rank, width, preflight, volume):
+        self.output = Path(output)
+        self.retained = self.output
+        self.rank = rank
+        self.width = width
+        self.initial = preflight["archive_volumes"]
+        self.history = preflight.get("cold_history_budgets")
+        self.volume = volume
+
+    def verify(self, directory, report, quota=None):
+        """Bind every vote to one global locator and this rank's own immutable files."""
+        from hashlib import sha256
+        from .host_memory import archive_finalization_reserve
+        from .traversal_receipt import (
+            _ARCHIVE, _JSON_ENCODER, _RANK_MANIFEST, _rank_location, _verify_rank_manifest,
+            validate_state_archive_prefix,
+        )
+
+        directory = Path(directory).resolve()
+        archive = report.get("state_archive")
+        if (not isinstance(archive, dict) or archive.get("manifest") != _ARCHIVE
+                or archive.get("world") != len(self.initial) or archive.get("graph_digest") != report["graph_digest"]
+                or archive.get("state_width") != self.width or archive.get("archive_status") != report["status"]):
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_SCOPE")
+        # Absolute paths belonging to other hosts are metadata only. The
+        # coordinator's own locator is relative, so its directory can move.
+        ranks = [dict(item, path=str(_rank_location(directory, item["path"]))) for item in archive["ranks"]]
+        sizes = validate_state_archive_prefix(report, ranks)
+        local = ranks[self.rank]
+        path = directory / f"rank-{self.rank}" / _RANK_MANIFEST
+        if (archive["ranks"][0]["path"] != f"rank-0/{_RANK_MANIFEST}"
+                or Path(local["path"]) != path or local["state_width"] != self.width
+                or archive.get("layer_sizes") != sizes or archive.get("rows") != sum(sizes)
+                or archive.get("completed_through_depth") != local["completed_through_depth"]):
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_LOCATION")
+        _verify_rank_manifest(path, local)
+        for key in ("states", "layers"):
+            if (path.parent / local[key]["file"]).stat().st_size != local[key]["bytes"]:
+                raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PAYLOAD")
+        if quota is not None:
+            observed = report["segment_memory_by_rank"][self.rank].get("state_archive_disk_budget_bytes")
+            if (observed != quota or local["states"]["bytes"] + local["layers"]["bytes"]
+                    + archive_finalization_reserve(self.width) > quota):
+                raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_QUOTA")
+        manifest = {k: v for k, v in archive.items() if k not in ("manifest", "manifest_sha256")}
+        digest = sha256(_JSON_ENCODER.encode(manifest).encode()).hexdigest()
+        if (digest != archive.get("manifest_sha256")
+                or self.rank == 0 and sha256((directory / _ARCHIVE).read_bytes()).hexdigest() != digest):
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_DIGEST")
+        return digest
+
+    def budgets(self, report, volumes, arm):
+        """Charge retained payload to logical caps. Live free space already excludes it."""
+        from .host_memory import archive_finalization_reserve
+
+        history = self.history if arm.memory.workers.cold_history is not None else None
+        world = len(self.initial)
+        if (not all(volumes) or not all(self.initial)
+                or any(old["identity"] != new["identity"] or old["limit"] != new["limit"]
+                       for old, new in zip(self.initial, volumes))
+                or arm.memory.workers.cold_history is not None and (not history or len(history) != world)):
+            return None
+        # Workers can share a filesystem even across hosts. Count the smallest
+        # live observation once, including any competing cold-history scratch.
+        share = (min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())) // world
+        reserve = archive_finalization_reserve(self.width)
+        limits = []
+        for rank, row in enumerate(report["state_archive"]["ranks"]):
+            held = row["states"]["bytes"] + row["layers"]["bytes"]
+            limit = volumes[rank]["limit"]
+            cap = share if limit is None else min(share, limit - held)
+            if history:
+                cap = min(cap, history[rank]["archive_disk_bytes"] - held)
+            if cap < reserve + 8 * self.width + 256:
+                return None
+            limits.append(cap)
+        # A new owner map may redistribute states. Only the aggregate lower
+        # bound is known until the new writer actually commits its layers.
+        if sum(limits) - world * reserve < sum(report["layer_sizes"]) * self.width * 8:
+            return None
+        return limits
+
+    def publish(self, staging, token, store, label):
+        """Keep worker paths stable. Retire old files only after rank zero commits."""
+        import shutil
+
+        if self.rank == 0:
+            previous = staging / "previous"
+            self.output.rename(previous)
+            try:
+                (staging / "result").rename(self.output)
+            except BaseException:
+                previous.rename(self.output)
+                raise
+            try:
+                store.put(label, token)
+                for rank in range(1, len(self.initial)):
+                    if store.get(label + f"/ack/{rank}") != token:
+                        raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH")
+            except BaseException:
+                # No worker can have deleted its old files before /retire.
+                self.output.rename(staging / "result")
+                previous.rename(self.output)
+                raise
+            # An ambiguous transport error here leaves the new generation
+            # published and the old files intact on any unacknowledged host.
+            store.put(label + "/retire", token)
+            shutil.rmtree(staging)
+        else:
+            if store.get(label) != token:
+                raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PUBLISH_MISMATCH")
+            store.put(label + f"/ack/{self.rank}", token)
+            if store.get(label + "/retire") != token:
+                raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_RETIRE_MISMATCH")
+            previous, self.retained = self.retained, staging
+            shutil.rmtree(previous)
+
+
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS

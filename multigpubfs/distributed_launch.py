@@ -1243,7 +1243,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
  cluster=current_cluster()
  segmented=native_env.get('MGBFS_SEGMENT_EXTERNAL_LINK')=='1'
  resident_admission=cluster is not None and (segmented or path_targets is not None)
- if recover_preseed and (not segmented or path_targets is not None or path_window is not None or save_all_states):
+ # Only a separate, token-bound restart can retire an archive attempt on
+ # pre-seed refusal. The original published archive stays in its own folder.
+ if recover_preseed and (not segmented or path_targets is not None or path_window is not None
+                         or (save_all_states and attempt_token is None)):
   raise ValueError('EXTERNAL_PRESEED_RECOVERY_REQUIRES_SEGMENTED_COUNTS')
  if owner_auto:
   if (not resident_admission or not segmented or path_targets is not None or admitted_plan is not None
