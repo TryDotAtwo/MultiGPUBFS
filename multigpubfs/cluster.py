@@ -16,6 +16,10 @@ import sys
 import tempfile
 import time
 
+from .execution_cache import (
+    archive_pilot_failed, cache_pressure_policy as _cache_pressure_policy, execution_pressure,
+    record_pressure_replay,
+)
 from .network_control import ControlStore
 
 
@@ -35,27 +39,6 @@ def _execution_hardware_key(inventory):
     fields = ("hostname", "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor",
               "sm_count", "l2_bytes", "cold_additional_reserve_bytes")
     return [tuple(row.get(field) for field in fields) for row in inventory]
-
-
-def _execution_pressure(inventory):
-    # Free already includes the arena and pool reusable by this session.
-    return [(row["free_bytes"], row.get("additional_reserve_bytes", 0),
-             row.get("nccl_warmed") is True) for row in inventory]
-
-
-def _cache_pressure_policy(previous, current, preset):
-    """Permit a balanced profile to survive bringing up the communicator."""
-    if not previous or len(previous) != len(current):
-        return "REFUSE"
-    warmed = False
-    for (before, reserve, was_warm), (now, floor, is_warm) in zip(previous, current):
-        if before // (128 << 20) == now // (128 << 20) and reserve == floor and was_warm == is_warm:
-            continue
-        if (preset != "balanced" or was_warm or not is_warm or floor >= reserve
-                or now - floor < before - reserve):
-            return "REFUSE"
-        warmed = True
-    return "COMMUNICATOR_WARMED" if warmed else "SAME_PRESSURE_CLASS"
 
 
 def _archive_volume(directory, env):
@@ -1096,7 +1079,7 @@ class Cluster:
                                     arm.recipe.evidence() if arm.recipe else None,
                                 ))
                             hardware = _execution_hardware_key(inventory)
-                            pressure = _execution_pressure(inventory)
+                            pressure = execution_pressure(inventory)
                             history = preflight.get("cold_history_budgets")
                             if volumes and history:
                                 history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
@@ -1133,11 +1116,12 @@ class Cluster:
                         if saved is not None:
                             live = load_inventory(refresh=True, receipt="reuse-inventory")
                             pressure_change = _cache_pressure_policy(
-                                saved["pressure"], _execution_pressure(live), preset)
+                                saved["pressure"], execution_pressure(live), preset)
                             if rank == 0:
                                 from .process_control import ProfileBudgetExpired, profile_budget
 
                                 plan = None
+                                pressure = execution_pressure(live)
                                 compatible_hardware = (hardware == _execution_hardware_key(live)
                                                        and pressure_change != "REFUSE")
                                 if compatible_hardware:
@@ -1166,9 +1150,7 @@ class Cluster:
                     if reused is not None:
                         choice = deepcopy(saved)
                         choice["evidence"].update(reused=True, excluded=excluded)
-                        if pressure_change == "COMMUNICATOR_WARMED":
-                            choice["evidence"].update(speed_status="UNVERIFIED",
-                                                      cache_pressure_change=pressure_change)
+                        record_pressure_replay(choice["evidence"], pressure_change)
                         execution_admission = reused
                     elif can_profile:
                         # Standalone trials cannot borrow the resident workers'
@@ -1384,7 +1366,9 @@ class Cluster:
             if execution_cache_key is not None:
                 self._execution_profiles.pop(execution_cache_key, None)
                 archive_rank_bytes = completed_archive_rank_bytes(graph, output, report) if save_all_states else None
-                if (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+                if save_all_states and archive_pilot_failed(execution):
+                    execution["cache_store"] = {"status": "NOT_STORED", "reason": "ARCHIVE_PILOT_FAILED"}
+                elif (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and (not save_all_states or (archive_rank_bytes and len(archive_rank_bytes) == world
                                                     and execution.get("production_archive_prefix_confirmed") is True))

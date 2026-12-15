@@ -766,6 +766,9 @@ def test_external_cache_pressure_requires_live_headroom_on_every_rank():
     assert _cache_pressure_policy([cold] * 2, [warm] * 2, "maxmemory") == "REFUSE"
     assert _cache_pressure_policy([cold] * 2, [warm, (9 << 30, 256 << 20, True)], "balanced") == "REFUSE"
     assert _cache_pressure_policy([warm], [cold], "balanced") == "REFUSE"
+    assert _cache_pressure_policy([cold, warm], [warm, (9 << 30, 256 << 20, True)], "balanced") == "REFUSE"
+    assert _cache_pressure_policy([list(warm)], (warm,), "maxmemory") == "SAME_PRESSURE_CLASS"
+    assert _cache_pressure_policy([warm], [(9 << 30, 256 << 20, True)], "maxmemory") == "READMIT_ONLY"
 
 
 @pytest.mark.parametrize("live_accepts", [True, False, "repartition", "capacity", "archive"])
@@ -830,6 +833,10 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         observed["pilot"].append((cluster.placement.rank, deadline))
         evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
                     "selected_rank_geometry": [rank_plan] * 2, "matched_layer_sizes": [1, 2, 3]}
+        if archive and len(observed["pilot"]) > 2:
+            # The winner exported every layer, but the competing plan hit its
+            # disk limit before the selector could attach a capacity_stop.
+            evidence["attempts"] = [dict(candidate="balanced_default", reason="STATE_ARCHIVE_DISK_BUDGET")]
         if hash_replay:
             evidence['selected_admitted_hash_owner_cuts'] = admitted_plan['owner_cuts']
             evidence['public_balanced_slowdown_status'] = 'MEASURED'
@@ -977,6 +984,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                                          save_all_states=archive)
             assert repeated["execution_selection"]["reused"] is True
             assert repeated["execution_selection"]["production_prefix_confirmed"] is True
+            assert repeated["execution_selection"]["production_performance_status"] == "UNVERIFIED_PRESSURE"
+            assert repeated["execution_selection"]["speed_status"] == "UNVERIFIED"
             assert len(observed["pilot"]) == 2
             assert observed["live"] == [[9 << 30] * 2, [6 << 30] * 2]
             assert observed["production"] == dict.fromkeys(range(2), (16, 128, 4, binding, False, 4096))
@@ -996,6 +1005,9 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                                             save_all_states=True, _release_idle_traversal=True)
                 assert sorted(releases) == [0, 1] and not idle
                 assert changed["execution_selection"]["cache_decision"]["reason"] == "ARCHIVE_DISK_RESERVE_REFUSED"
+                assert changed["execution_selection"]["production_archive_prefix_confirmed"] is True
+                assert changed["execution_selection"]["cache_store"]["reason"] == "ARCHIVE_PILOT_FAILED"
+                assert not peers[0]._execution_profiles
             else:
                 changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
             assert "reused" not in changed["execution_selection"]

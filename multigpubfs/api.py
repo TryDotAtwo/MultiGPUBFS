@@ -19,6 +19,9 @@ from .csr import (
     CsrDataset, CsrTraversalResult, _CSR_BATCH, _adaptive_packet_environment,
     _adaptive_packet_receipt, collect_csr_result,
 )
+from .execution_cache import (
+    archive_pilot_failed, cache_pressure_policy, execution_pressure, record_pressure_replay,
+)
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
     _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
@@ -98,7 +101,7 @@ def _record_execution_scope(policy, report):
     execution["pilot_selection_seconds_this_call"] = 0.0 if reused else execution.get("seconds")
     live = execution.get("live_admission") or {}
     changed = (live.get("pressure_changed") or live.get("geometry_changed")
-               or execution.get("cache_pressure_change") == "COMMUNICATOR_WARMED")
+               or execution.get("cache_pressure_change"))
     if reused or changed:
         policy["execution_comparison_scope"] = "ORIGINAL_PILOT_ONLY"
     elif execution.get("scope"):
@@ -132,15 +135,10 @@ def _execution_arm_identity(arm, *, options=True):
             json.dumps(arm.recipe.evidence(), sort_keys=True) if arm.recipe else None)
 
 
-def _execution_pressure(inventory):
-    return tuple(tuple(row.get(field) for field in (
-        "free_bytes", "physical_free_bytes", "additional_reserve_bytes", "cold_additional_reserve_bytes",
-    )) for row in inventory)
-
-
 def _execution_hardware(inventory):
     return tuple(tuple(row.get(field) for field in (
         "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor", "sm_count", "l2_bytes",
+        "cold_additional_reserve_bytes",
     )) for row in inventory)
 
 
@@ -1063,16 +1061,15 @@ class BfsSession:
                                                           "reason": "PRODUCTION_PREFIX_OR_RECIPE_UNVERIFIED"}
                     self._execution_profiles.pop(execution_cache_key, None)
                     return
-                if save_all_states and any(
-                    attempt.get("capacity_stop") in {"STATE_ARCHIVE_WRITE_FAILED", "STATE_ARCHIVE_DISK_BUDGET"}
-                    for attempt in execution_selection.get("attempts", ())
-                ):
+                if save_all_states and archive_pilot_failed(execution_selection):
                     # A missing arm here reflects current output capacity, and
                     # its ranking can change when space becomes available.
                     self._execution_profiles.pop(execution_cache_key, None)
+                    execution_selection["cache_store"] = {"status": "NOT_STORED", "reason": "ARCHIVE_PILOT_FAILED"}
                     return
                 if confirmed and execution_selection["status"] != DORMANT_MIXED_PULL_STATUS:
-                    cached = deepcopy(execution_selection)
+                    cached = deepcopy({key: value for key, value in execution_selection.items()
+                                       if not key.startswith("production_") and key not in ("reused", "cache_decision")})
                     selected = execution_selection["selected"]
                     arm = configurations.get(selected)
                     geometry = (_cached_launch_geometry(report, arm, execution_selection)
@@ -1545,9 +1542,10 @@ class BfsSession:
 
                             cached_geometry_restored = False
                             cached_native_plan = None
+                            pressure_change = None
 
                             def cached_execution(key):
-                                nonlocal live, inventory, cached_geometry_restored, cached_native_plan
+                                nonlocal live, inventory, cached_geometry_restored, cached_native_plan, pressure_change
                                 if key is None:
                                     execution_cache_decision.update(status="MISS", reason="ARCHIVE_FILESYSTEM_IDENTITY_UNAVAILABLE")
                                     return None
@@ -1567,6 +1565,12 @@ class BfsSession:
                                 if saved is not None:
                                     live = self._live_inventory(native, devices, env)
                                     inventory = live
+                                    pressure_change = cache_pressure_policy(
+                                        saved.get("_execution_cache_pressure"), execution_pressure(live), preset)
+                                    if pressure_change == "REFUSE":
+                                        self._execution_profiles.pop(key, None)
+                                        execution_cache_decision.update(status="MISS", reason="MEMORY_PRESSURE_CHANGED")
+                                        return None
                                     selected = saved["selected"]
                                     arm = configurations.get(selected)
                                     restored = False
@@ -1612,7 +1616,7 @@ class BfsSession:
 
                             execution_cache_key = (None if save_all_states and archive_filesystem is None else identity)
                             saved = cached_execution(execution_cache_key)
-                            execution_cache_pressure = _execution_pressure(live)
+                            execution_cache_pressure = execution_pressure(live)
                             if saved is None and not handoff:
                                 self._pool.release_memory()
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
@@ -1629,8 +1633,6 @@ class BfsSession:
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
-                                pressure_changed = (saved.get("_execution_cache_pressure")
-                                                    != execution_cache_pressure)
                                 execution_selection["selected_rank_geometry"] = saved[
                                     "_execution_cache_geometry"]["rank_geometry"]
                                 if execution_selection["selected"] == execution_selection.get("completed_candidate"):
@@ -1638,7 +1640,8 @@ class BfsSession:
                                         "selected_rank_geometry"]
                                 previous_admission = execution_selection.get("live_admission", {})
                                 execution_selection["live_admission"] = {
-                                    "status": "EXACT_SELECTED_PLAN_READMITTED", "pressure_changed": pressure_changed,
+                                    "status": "EXACT_SELECTED_PLAN_READMITTED",
+                                    "pressure_changed": pressure_change != "SAME_PRESSURE_CLASS",
                                     "comparison_scope": "ORIGINAL_PILOT_ONLY",
                                 }
                                 if previous_admission.get("status") == "HASH_RECIPE_READMITTED":
@@ -1660,11 +1663,7 @@ class BfsSession:
                                         admitted_shards=restored["shards"], admitted_batch=restored["batch"],
                                         admitted_owner=deepcopy(restored["admission"][0]),
                                     )
-                                if pressure_changed:
-                                    execution_selection.update(
-                                        speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
-                                    )
-                                    execution_selection.setdefault("production_performance_status", "UNVERIFIED_PRESSURE")
+                                record_pressure_replay(execution_selection, pressure_change)
                                 for field in tuple(execution_selection):
                                     if field.startswith("_execution_cache_"):
                                         execution_selection.pop(field)
