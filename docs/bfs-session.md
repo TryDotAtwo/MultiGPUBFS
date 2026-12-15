@@ -130,6 +130,35 @@ For measured Compact HASH profiles, the measured and production runs must agree 
 
 For `save_all_states=True`, the same external session can reuse a measured plan after a complete export confirms its layers and geometry. Each call writes a new archive. The selector checks the output filesystem and quota on every rank, accounts for possible shared storage, and repeats native memory admission. See `execution_selection.cache_decision` and `execution_selection.reused`. A disk check measures available space at launch. Other writers can still consume it during the run.
 
+### Finishing a traversal under memory pressure
+
+Use `balanced` for time to solution. A native storage stop after launch
+returns the last committed prefix. With `maxmemory` and automatic selection,
+a confirmed storage stop can trigger another admitted storage plan on the
+same devices. The goal is to complete a graph that exceeded the first
+plan's capacity. Saving bytes on two complete runs measures a separate effect.
+
+Each retry starts at the original seed and shares the remaining production
+time. The engine keeps the deepest verified output until a replacement
+agrees on every shared layer size. See `result.report["capacity_recovery"]`
+for the storage stops, depths and native seconds of the attempts. The
+reported `bfs_seconds` belongs to the retained traversal. Measure the API
+call for total elapsed time including discarded work. A successful retry
+does not establish a speed ratio against an incomplete traversal.
+
+This recovery applies to automatic native portfolios with supported
+placements. Explicit configurations, user cancellation, exhausted time,
+loss of a rank and archive I/O errors do not request another BFS. Distributed
+state archives keep their original rank-local paths and committed prefix.
+If no alternative finishes, inspect `result.completed_depth` and the attempt
+records. A series limit is an index constraint, distinct from exhausted VRAM.
+
+Use `compare_preset_runs(balanced, maxmemory)` for paired complete results on
+the same host, GPU order, graph, start, limits and output contract. It
+requires compatible measured peaks and work. It never sums asynchronous
+per-device maxima into a simultaneous peak. `UNVERIFIED` means the pair
+cannot support that performance comparison.
+
 When comparing complete traversal plans, `maxmemory` allows up to 10× the balanced time if the measured peak device-wide VRAM is at most half on the same workload, hardware and pressure. The ordinary comparison limit is 4×. For comparable segmented pilots the automatic policy retains the balanced control unless another eligible plan lowers the observed peak. Estimated segment rows alone cannot establish a memory gain. Bounded hash uses device memory for its index by default. A measured `maxmemory` plan can use a bounded pinned host pool for the index. The receipt reports the configured cap and the observed allocation separately.
 
 When a session reuses a plan, `execution_selection.seconds` and `attempts` describe the original selection. The session reports `execution_comparison_scope=ORIGINAL_PILOT_ONLY` and `execution_selection.pilot_selection_seconds_this_call=0`. The API still spends time on live admission and execution. A change in memory pressure invalidates the earlier archive timing even when the new archive is complete.

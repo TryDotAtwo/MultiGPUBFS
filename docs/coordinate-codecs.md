@@ -53,7 +53,7 @@ and physical reconstruction work. They do not further reduce the dimension
 of an already minimal affine hull. Their native storage or packet savings
 require a compatible physical codec, not merely a smaller host model.
 
-The explicit native `matrix-structural` adapter now recompiles those proofs
+The native `matrix-structural` adapter recompiles those proofs
 from the original `GX` graph: dependent columns, bounded common unitriangular
 change of basis, right normalization and the closed variable-position mask.
 It lowers exact sparse maps `x = E X`, `X = h + D x` into adapter3 of the
@@ -63,9 +63,11 @@ physical reconstruction; terminal extraction and state archives decode to the
 original matrix shape and values. Direct generation and compact rank packets
 reuse the common exact `M z + c` program, retaining all original labels.
 
-Use `MGBFS_DENSE_AFFINE_COORDINATES=matrix-structural` only with the explicit
-Dense matrix configuration and the live `bitmap_dense_matrix_structural_v1`
-capability. It is not automatically promoted over the canonical matrix codec.
+Automatic selection can propose structural coordinates when every rank has
+`bitmap_dense_matrix_structural_v1` and the proof and live memory admission
+succeed. The canonical matrix codec remains an independent candidate.
+Manual Dense configurations can request the same adapter through
+`MGBFS_DENSE_AFFINE_COORDINATES=matrix-structural`.
 The receipt identifies `matrix-structural-affine-v1` and includes the full
 factorization, variable/constant mask, sparse physical maps and actual metadata
 word count. Ambient dimension can shrink while hull rank and Dense plane bytes
