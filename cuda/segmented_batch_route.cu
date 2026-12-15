@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 #include "csr_frontier_access.cuh"
 #include "dense_bitmap_active.cuh"
+#include "segmented_warp_route.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -720,10 +721,20 @@ __global__ void csr_prepare_rank_routes(
     dense_prepare_rank_routes<false>(args, view, owner_ends, keys, origins, identities, nullptr, 0);
 }
 
+// At most one record per input edge, regardless of destination skew. This
+// scratch is needed only when the source can have more than one remote peer.
+struct CsrRemoteRow {
+    uint64_t id;
+    uint32_t owner, position;
+};
+static_assert(sizeof(CsrRemoteRow) == 16 && alignof(CsrRemoteRow) == 8);
+enum class CsrSplit { Radix, SinglePeer, MultiplePeers };
+
+template<CsrSplit Split>
 __global__ void csr_prepare_split_rank_routes(
     DenseAdjacentRankArgs args, CsrGatherView view, const uint64_t* owner_ends,
     uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
-    uint32_t* keys, uint32_t* origins, uint64_t* identities) {
+    uint32_t* keys, uint32_t* origins, uint64_t* identities, CsrRemoteRow* remote) {
     const uint64_t begin = args.owner ? owner_ends[args.owner - 1] : 0;
     const uint64_t end = owner_ends[args.owner];
     const uint64_t total = view.prefix[view.parent_rows];
@@ -739,8 +750,8 @@ __global__ void csr_prepare_split_rank_routes(
          aligned < args.parents; aligned += uint64_t(gridDim.x) * blockDim.x) {
         const uint64_t id = mgbfs_csr::warp_destination(view, aligned, args.parents);
         const uint64_t row = aligned + lane;
+        uint32_t owner = args.world;
         if (row < args.parents) {
-            uint32_t owner = args.world;
             if (id >= args.domain) {
                 atomicOr(args.error, 8u);
             } else if (id >= begin && id < end) {
@@ -748,16 +759,79 @@ __global__ void csr_prepare_split_rank_routes(
                 // source-local endpoints can take this path; remote IDs remain
                 // unclaimed until the destination consumes the packet.
                 mgbfs_dense_claim(visited, frontier, banks, id - begin, accepted);
+            } else if constexpr (Split == CsrSplit::SinglePeer) {
+                owner = args.owner ^ 1u;
             } else {
                 owner = mgbfs_weighted_bitmap_owner(id, owner_ends, args.world);
-                if (owner >= args.world) atomicOr(args.error, 8u);
+                if (owner >= args.world || owner == args.owner) {
+                    atomicOr(args.error, 8u);
+                    owner = args.world;
+                }
             }
-            // Locals sort into the discard bucket. Existing filtered scatter
-            // compacts exactly the remote prefix; no temporary ID array.
-            keys[row] = owner;
-            origins[row] = uint32_t(row);
-            identities[row] = id;
+            if constexpr (Split == CsrSplit::Radix) {
+                keys[row] = owner;
+                origins[row] = uint32_t(row);
+                identities[row] = id;
+            }
         }
+        if constexpr (Split != CsrSplit::Radix) {
+            // All lanes, including the tail, ballot once. Only one atomic
+            // reservation per nonempty warp. A remote ID is never claimed
+            // here, and duplicate remote occurrences are all preserved.
+            const unsigned mask = __ballot_sync(0xffffffffu, owner < args.world);
+            if (owner < args.world) {
+                // On multi-peer waves counts[self] temporarily holds the
+                // list length. The scatter clears it before metadata D2H.
+                const uint32_t queue = Split == CsrSplit::SinglePeer ? owner : args.owner;
+                const int leader = __ffs(int(mask)) - 1;
+                uint32_t base = 0;
+                if (int(lane) == leader) base = atomicAdd(args.counts + queue, uint32_t(__popc(mask)));
+                base = __shfl_sync(mask, base, leader);
+                const uint32_t position = base + __popc(mask & ((1u << lane) - 1u));
+                if (position >= args.parents) {
+                    atomicOr(args.error, 8u);
+                } else if constexpr (Split == CsrSplit::SinglePeer) {
+                    args.output[position] = GenericRouteRecord{id, 0, 0, 0, 0, 0};
+                } else {
+                    const uint32_t offset = mgbfs_warp_route_reserve(args.counts, owner);
+                    remote[position] = {id, owner, offset};
+                }
+            }
+        }
+    }
+}
+
+// One CTA scans the bounded peer directory and visits only compact remote
+// rows. The stream orders this after all source warps and before the normal
+// counts/status readback. No host decisions or global barriers within a tile.
+constexpr uint32_t kCsrPeerLimit = 128;
+__global__ void csr_scatter_remote_only(DenseAdjacentRankArgs args, const CsrRemoteRow* remote) {
+    using Scan = cub::BlockScan<uint32_t, kCsrPeerLimit>;
+    __shared__ Scan::TempStorage temp;
+    __shared__ uint32_t starts[kCsrPeerLimit], length;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t count = lane < args.world ? args.counts[lane] : 0;
+    if (lane == args.owner) {
+        length = count;
+        args.counts[lane] = 0;
+    }
+    uint32_t offset, total;
+    Scan(temp).ExclusiveSum(lane == args.owner ? 0u : count, offset, total);
+    starts[lane] = offset;
+    __syncthreads();
+    if (length != total || length > args.parents) {
+        if (!lane) atomicOr(args.error, 8u);
+        return;
+    }
+    for (uint32_t i = lane; i < length; i += kCsrPeerLimit) {
+        const auto record = remote[i];
+        if (record.owner >= args.world || record.owner == args.owner ||
+            record.position >= args.counts[record.owner]) {
+            atomicOr(args.error, 8u);
+            continue;
+        }
+        args.output[starts[record.owner] + record.position] =
+            GenericRouteRecord{record.id, 0, 0, 0, 0, 0};
     }
 }
 
@@ -1475,7 +1549,8 @@ extern "C" int mgbfs_segmented_compact_csr_fused_fill_v1(
         });
 }
 
-extern "C" int mgbfs_segmented_compact_csr_split_local_v1(
+template<bool Compact>
+static int launch_csr_split_local(
     const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, const CsrGatherView* view,
     uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
     void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
@@ -1486,14 +1561,61 @@ extern "C" int mgbfs_segmented_compact_csr_split_local_v1(
         input->parent_locals != view->parents || view->edge_begin > UINT64_MAX - input->parents ||
         !visited || !frontier || !accepted || !mgbfs_dense_banks(banks))
         return int(cudaErrorInvalidValue);
-    // The full bounded filtered workspace, output and queue capacity are
-    // validated by the launcher before it invokes a single claim.
+    if constexpr (Compact) {
+        const auto& args = *input;
+        // No replay after a local claim. Admit a full window of remote
+        // records, even if every edge hits one peer, before touching visited.
+        if (args.world < 2 || args.world > kCsrPeerLimit || args.owner >= args.world ||
+            args.shards != 1 || args.rank_layout != mgbfs_bitmap_weighted_rank_interval ||
+            !args.owner_rows || args.owner_rows >= args.domain || args.owner_map ||
+            !args.parents || args.parents > max_output_rows || args.parents > kCsrPartitionTileRows ||
+            !args.counts || !args.error || !args.output)
+            return int(cudaErrorInvalidValue);
+        if (args.world > 2 && (!scratch || uintptr_t(scratch) % alignof(CsrRemoteRow) ||
+                               scratch_bytes < size_t(args.parents) * sizeof(CsrRemoteRow)))
+            return int(cudaErrorInvalidValue);
+        const auto route_stream = static_cast<cudaStream_t>(stream);
+        auto status = cudaMemsetAsync(args.counts, 0, args.world * sizeof(uint32_t), route_stream);
+        if (status != cudaSuccess) return int(status);
+        const uint32_t blocks = (args.parents + 255) / 256;
+        if (args.world == 2) {
+            csr_prepare_split_rank_routes<CsrSplit::SinglePeer><<<blocks, 256, 0, route_stream>>>(
+                args, *view, owner_ends, visited, frontier, banks, accepted,
+                nullptr, nullptr, nullptr, nullptr);
+        } else {
+            auto* remote = static_cast<CsrRemoteRow*>(scratch);
+            csr_prepare_split_rank_routes<CsrSplit::MultiplePeers><<<blocks, 256, 0, route_stream>>>(
+                args, *view, owner_ends, visited, frontier, banks, accepted,
+                nullptr, nullptr, nullptr, remote);
+            status = cudaGetLastError();
+            if (status != cudaSuccess) return int(status);
+            csr_scatter_remote_only<<<1, kCsrPeerLimit, 0, route_stream>>>(args, remote);
+        }
+        return int(cudaGetLastError());
+    }
+    // Retain the original radix contract for explicit mixed and older CLIs.
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
         stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            csr_prepare_split_rank_routes<<<blocks, 256, 0, route_stream>>>(
-                *input, *view, owner_ends, visited, frontier, banks, accepted, keys, origins, ids);
+            csr_prepare_split_rank_routes<CsrSplit::Radix><<<blocks, 256, 0, route_stream>>>(
+                *input, *view, owner_ends, visited, frontier, banks, accepted, keys, origins, ids, nullptr);
         }, {0, nullptr, true});
+}
+
+extern "C" int mgbfs_segmented_compact_csr_split_local_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, const CsrGatherView* view,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    return launch_csr_split_local<false>(input, owner_ends, view, visited, frontier, banks,
+                                         accepted, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" int mgbfs_segmented_compact_csr_remote_only_v1(
+    const DenseAdjacentRankArgs* input, const uint64_t* owner_ends, const CsrGatherView* view,
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
+    return launch_csr_split_local<true>(input, owner_ends, view, visited, frontier, banks,
+                                        accepted, scratch, scratch_bytes, max_output_rows, stream);
 }
 
 // Reuse the stock route's scratch for at most 16 block counters. The two

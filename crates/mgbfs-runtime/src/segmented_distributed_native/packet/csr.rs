@@ -124,9 +124,44 @@ const BINARY_PARTITION_SYMBOL: &[u8] = b"mgbfs_segmented_compact_csr_binary_part
 const FILTERED_PARTITION_SYMBOL: &str = "mgbfs_segmented_compact_csr_filtered_partition_v1";
 const FUSED_FILL_SYMBOL: &str = "mgbfs_segmented_compact_csr_fused_fill_v1";
 const SPLIT_LOCAL_SYMBOL: &str = "mgbfs_segmented_compact_csr_split_local_v1";
+const REMOTE_ONLY_SYMBOL: &str = "mgbfs_segmented_compact_csr_remote_only_v1";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitMode {
+    Radix,
+    RemoteOnly,
+}
+
+impl SplitMode {
+    fn requested() -> Option<Self> {
+        match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() {
+            Ok("mixed") => Some(Self::Radix),
+            Ok("mixed_compact") => Some(Self::RemoteOnly),
+            _ => None,
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Radix => SPLIT_LOCAL_SYMBOL,
+            Self::RemoteOnly => REMOTE_ONLY_SYMBOL,
+        }
+    }
+
+    fn resolve(self) -> Result<SplitLocalFn> {
+        let function = match self {
+            Self::Radix => load(b"mgbfs_segmented_compact_csr_split_local_v1\0"),
+            Self::RemoteOnly => load(b"mgbfs_segmented_compact_csr_remote_only_v1\0"),
+        };
+        if function.is_null() {
+            return Err(format!("CSR_MIXED_LOCAL_NATIVE_ABI:{}", self.symbol()));
+        }
+        Ok(unsafe { std::mem::transmute::<*mut c_void, SplitLocalFn>(function) })
+    }
+}
 
 pub(super) fn mixed_local_claim_requested() -> bool {
-    std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() == Ok("mixed")
+    SplitMode::requested().is_some()
 }
 
 type PrefixFn = unsafe extern "C" fn(
@@ -310,7 +345,7 @@ struct DeviceAdjacency {
     gather_symbol: &'static str,
     gather_fallback: Option<&'static str>,
     fused_fill: Option<FusedFillFn>,
-    split_local: Option<SplitLocalFn>,
+    split_local: Option<(SplitMode, SplitLocalFn)>,
     locality: Option<Rc<CsrLocality>>,
     shard_reused: bool,
     locality_reused: bool,
@@ -465,7 +500,7 @@ pub(super) struct Producer {
     fused_fill_requested: bool,
     fused_fill_fallback: Option<&'static str>,
     local_claim_requested: bool,
-    mixed_local_claim_requested: bool,
+    split_mode: Option<SplitMode>,
     local_claim_reason: &'static str,
     committed_local_chunks: u64,
     committed_local_edges: u64,
@@ -495,7 +530,7 @@ impl Producer {
         let local_claim_requested = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref()
         {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") | Ok("mixed") => true,
+            Ok("1" | "mixed" | "mixed_compact") => true,
             _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
         };
         let bytes = tile_rows as usize * size_of::<u64>();
@@ -523,7 +558,7 @@ impl Producer {
             fused_fill_requested,
             fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
             local_claim_requested,
-            mixed_local_claim_requested: mixed_local_claim_requested(),
+            split_mode: SplitMode::requested(),
             local_claim_reason: if local_claim_requested {
                 "host_adjacency"
             } else {
@@ -548,7 +583,7 @@ impl Producer {
         }
         let strict = match std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("auto") => false,
-            Ok("host") if self.mixed_local_claim_requested => {
+            Ok("host") if self.split_mode.is_some() => {
                 return Err("CSR_MIXED_LOCAL_REQUIRES_DEVICE_ADJACENCY".into())
             }
             Ok("host") => return Ok(()),
@@ -562,7 +597,7 @@ impl Producer {
         };
         match selected {
             Ok(mut adjacency) => {
-                if self.mixed_local_claim_requested {
+                if let Some(mode) = self.split_mode {
                     if !peer_route
                         || !local_claim_supported
                         || self.sender_filter != CsrSenderFilter::Off
@@ -571,12 +606,7 @@ impl Producer {
                     {
                         return Err("CSR_MIXED_LOCAL_OWNER_OR_ROUTE_CONFIGURATION".into());
                     }
-                    let split = load(b"mgbfs_segmented_compact_csr_split_local_v1\0");
-                    if split.is_null() {
-                        return Err("CSR_MIXED_LOCAL_NATIVE_ABI".into());
-                    }
-                    adjacency.split_local =
-                        Some(unsafe { std::mem::transmute::<*mut c_void, SplitLocalFn>(split) });
+                    adjacency.split_local = Some((mode, mode.resolve()?));
                     self.device_ids = None;
                 }
                 if self.fused_fill_requested {
@@ -615,7 +645,7 @@ impl Producer {
                     adjacency.locality = None;
                     adjacency.locality_reused = false;
                 }
-                if self.mixed_local_claim_requested && adjacency.locality.is_none() {
+                if self.split_mode.is_some() && adjacency.locality.is_none() {
                     return Err(format!(
                         "CSR_MIXED_LOCAL_LOCALITY_{}",
                         self.local_claim_reason
@@ -624,7 +654,7 @@ impl Producer {
                 self.adjacency = Some(adjacency);
                 self.adjacency_reason = "device_admitted";
             }
-            Err(reason) if strict || self.mixed_local_claim_requested => {
+            Err(reason) if strict || self.split_mode.is_some() => {
                 return Err(format!("CSR_DEVICE_ADJACENCY_{reason}"))
             }
             Err(reason) => self.adjacency_reason = reason,
@@ -641,10 +671,11 @@ impl Producer {
             .adjacency
             .as_ref()
             .and_then(|device| device.locality.as_ref());
-        let split_local = self
+        let split_mode = self
             .adjacency
             .as_ref()
-            .is_some_and(|v| v.split_local.is_some());
+            .and_then(|v| v.split_local.map(|(mode, _)| mode));
+        let split_local = split_mode.is_some();
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -652,8 +683,8 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
-            "device_fill": if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
-            "device_fill_symbol": if split_local { Some(SPLIT_LOCAL_SYMBOL) } else { fused.then_some(FUSED_FILL_SYMBOL) },
+            "device_fill": if split_mode == Some(SplitMode::RemoteOnly) { "fused_remote_only" } else if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
+            "device_fill_symbol": split_mode.map(SplitMode::symbol).or_else(|| fused.then_some(FUSED_FILL_SYMBOL)),
             "device_fill_fallback": self.fused_fill_fallback,
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
@@ -2073,7 +2104,7 @@ impl SegmentedDistributedBfs {
             error,
             output: output.records.ptr.cast(),
         };
-        if let Some(split) = split_local {
+        if let Some((mode, split)) = split_local {
             let scratch = scratch.ok_or("CSR_MIXED_LOCAL_ROUTE_SCRATCH")?;
             let view = view.ok_or("CSR_MIXED_LOCAL_GATHER_VIEW")?;
             let dense = bitmap.dense.as_ref().ok_or("CSR_MIXED_LOCAL_DENSE")?;
@@ -2082,7 +2113,7 @@ impl SegmentedDistributedBfs {
                 .ok_or("CSR_MIXED_LOCAL_COUNTER")?
                 .counts
                 .at(future as usize * size_of::<u64>());
-            crate::native_fault::begin(SPLIT_LOCAL_SYMBOL, file!(), line!());
+            crate::native_fault::begin(mode.symbol(), file!(), line!());
             let status = unsafe {
                 split(
                     &args,

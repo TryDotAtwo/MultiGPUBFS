@@ -1803,6 +1803,23 @@ pub fn segmented_compact_csr_split_local_abi_ready() -> bool {
     false
 }
 
+pub fn segmented_compact_csr_remote_only_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        !unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_compact_csr_remote_only_v1\0"
+                    .as_ptr()
+                    .cast(),
+            )
+        }
+        .is_null()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_matrix_structural_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
