@@ -2862,6 +2862,28 @@ def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index(
     assert recovery_candidates(*args, stop="HASH_SERIES_LIMIT") == [
         "hash_dedup_alternate", "hash_index_mapped"]
     assert recovery_candidates(*args, stop="SEGMENT_MEMORY_BUDGET")[0] == "hash_index_mapped"
+    args[-1]["attempts"] = [dict(candidate="hash_index_mapped", external_trial=2,
+                                 last_depth=15, capacity_stop="SEGMENT_MEMORY_BUDGET")]
+    assert recovery_candidates(*args, stop="SEGMENT_MEMORY_BUDGET")[0] == "hash_index_mapped"
+
+
+def test_external_retry_charges_retained_files_once():
+    from types import SimpleNamespace
+    from multigpubfs.capacity_recovery import ExternalArchiveRecovery
+
+    volumes = [dict(identity=["shared"], free=29_900_000_000, limit=None) for _ in range(2)]
+    history = [dict(disk_bytes=5_555_787_663, archive_disk_bytes=2_732_157_041) for _ in volumes]
+    plan = dict(archive_volumes=volumes, cold_history_budgets=history)
+    arm = SimpleNamespace(memory=SimpleNamespace(workers=SimpleNamespace(cold_history=True)))
+    retry = ExternalArchiveRecovery(".", 0, 56, plan, None)
+    report = dict(layer_sizes=[1, 7_127_165], state_archive=dict(ranks=[
+        dict(states=dict(bytes=data), layers=dict(bytes=5056)) for data in (1595991934, 1596978434)]))
+    assert retry.budgets(report, volumes, arm) == [2_732_157_041] * 2
+    # A lower live disk reading and a user-specified aggregate limit both bind.
+    assert retry.budgets(report, [dict(v, free=13_000_000_000) for v in volumes], arm) is None
+    for volume in volumes:
+        volume["limit"] = 2_732_157_041
+    assert retry.budgets(report, volumes, arm) is None
 
 
 def test_public_memory_evidence_cannot_replace_capacity_receipt():

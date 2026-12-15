@@ -67,8 +67,9 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
     measured = {}
     for row in (execution or {}).get("attempts", ()):
         key = row.get("candidate")
-        if key in configs and row.get("capacity_stop"):
-            seen.add(_storage(key, configs[key]))
+        # A pilot can run with a reduced arena and a different result contract.
+        # It cannot rule out a viable production restart. Only actual production
+        # attempts consume a storage alternative, once per recovery.
         if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded"):
             measured[key] = row.get("native_seconds") or float("inf")
 
@@ -200,7 +201,7 @@ class ExternalArchiveRecovery:
         return digest
 
     def budgets(self, report, volumes, arm):
-        """Charge retained payload to logical caps. Live free space already excludes it."""
+        """Charge retained files to user limits. Live free space already excludes them."""
         from .host_memory import archive_finalization_reserve
 
         history = self.history if arm.memory.workers.cold_history is not None else None
@@ -220,7 +221,10 @@ class ExternalArchiveRecovery:
             limit = volumes[rank]["limit"]
             cap = share if limit is None else min(share, limit - held)
             if history:
-                cap = min(cap, history[rank]["archive_disk_bytes"] - held)
+                # This is the new writer's allowance, partitioned from scratch
+                # at preflight. The retained generation was already charged to
+                # live free space and (if configured) the user limit above.
+                cap = min(cap, history[rank]["archive_disk_bytes"])
             if cap < reserve + 8 * self.width + 256:
                 return None
             limits.append(cap)
