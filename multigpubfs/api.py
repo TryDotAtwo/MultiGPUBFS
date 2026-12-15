@@ -1835,7 +1835,9 @@ class BfsSession:
                         self._execution_profiles.pop(execution_cache_key, None)
                     execution_cache_key = None
 
-                    def retry_storage(arm, target, remaining):
+                    def retry_storage(arm, target, remaining, *, archive_budget=None):
+                        nonlocal execution_archive_budget
+                        execution_archive_budget = archive_budget
                         self._pool.release_memory()
                         return launch(arm.memory, capabilities, target=target,
                                       preset_override=arm.preset, work_seconds=remaining)
@@ -1843,6 +1845,7 @@ class BfsSession:
                     report, execution_selection = local_recovery(
                         output, report, execution_selection, configurations, admitted, retry_storage,
                         deadline=production_end, save_all_states=save_all_states,
+                        archive_env=env if capabilities.get("graph_state_archive_rank_budget_v1") is True else None,
                     )
                     memory = configurations[execution_selection["selected"]].memory
             if execution_selection is not None:

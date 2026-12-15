@@ -2867,6 +2867,40 @@ def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index(
     assert recovery_candidates(*args, stop="SEGMENT_MEMORY_BUDGET")[0] == "hash_index_mapped"
 
 
+def test_local_archive_retry_reserves_existing_bytes_and_never_replaces_a_sealed_prefix_with_counts(tmp_path):
+    from dataclasses import replace
+    from multigpubfs.capacity_recovery import local_recovery
+    from multigpubfs.host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+
+    output = tmp_path / "original"
+    output.mkdir()
+    (output / "states.bin").write_bytes(b"sealed")
+    base = TraversalMemory("segmented24", "batch", "base", {})
+    mapped = replace(base, workers=WorkerPlan(hash_index_host_bytes="10000", hash_index_vram_bytes="0"))
+    arms = dict(current=TraversalArm(base, "balanced"), hash_index_mapped=TraversalArm(mapped, "maxmemory"))
+    held = [dict(states=dict(bytes=32), layers=dict(bytes=101)), dict(states=dict(bytes=64), layers=dict(bytes=102))]
+    original = dict(status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=[1, 2], world=2,
+                    state_archive=dict(layer_sizes=[1, 2], state_width=4, rows=3, ranks=held),
+                    segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=1, reason="segment_budget"))])
+    reserve = archive_finalization_reserve(4)
+    calls = []
+
+    def interrupted(arm, trial, remaining, *, archive_budget):
+        calls.append(archive_budget)
+        trial.mkdir()
+        return dict(original, reason="STATE_ARCHIVE_LAYER", layer_sizes=[1, 2, 1])
+
+    for extra, reason in [(300, "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"), (3000, "ARCHIVE_RESTART_UNSEALED")]:
+        result, _ = local_recovery(output, dict(original), {"selected": "current"}, arms,
+                                   dict.fromkeys(arms, True), interrupted, deadline=None, save_all_states=True,
+                                   archive_env={STATE_ARCHIVE_DISK_ENV: str(reserve + extra)})
+        assert result["capacity_recovery"]["blocked"] == reason
+        assert result["layer_sizes"] == [1, 2]
+        assert (output / "states.bin").read_bytes() == b"sealed"
+    assert calls == [reserve + 3000 - 166]
+
+
 def test_external_retry_charges_retained_files_once():
     from types import SimpleNamespace
     from multigpubfs.capacity_recovery import ExternalArchiveRecovery

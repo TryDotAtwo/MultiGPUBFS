@@ -146,6 +146,36 @@ def annotate_recovery(report, attempts):
     return receipt
 
 
+def _archive_restart_limits(width, report, volumes, history):
+    """Keep the retained generation within any user cap and share live free space once."""
+    from .host_memory import archive_finalization_reserve
+
+    world = len(volumes)
+    if not world or len(report["state_archive"]["ranks"]) != world:
+        return None
+    # Workers can share a filesystem even across hosts. Count the smallest
+    # live observation once, including any competing cold-history scratch.
+    share = (min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())) // world
+    reserve = archive_finalization_reserve(width)
+    limits = []
+    for rank, row in enumerate(report["state_archive"]["ranks"]):
+        held = row["states"]["bytes"] + row["layers"]["bytes"]
+        limit = volumes[rank]["limit"]
+        cap = share if limit is None else min(share, limit - held)
+        if history:
+            # This is the new writer's allowance, partitioned from scratch
+            # at preflight. The retained generation was already charged to
+            # live free space and (if configured) the user limit above.
+            cap = min(cap, history[rank]["archive_disk_bytes"])
+        if cap < reserve + 8 * width + 256:
+            return None
+        limits.append(cap)
+    # A new owner map may redistribute states. Only the aggregate lower
+    # bound is known until the new writer actually commits its layers.
+    if sum(limits) - world * reserve < sum(report["layer_sizes"]) * width * 8:
+        return None
+    return limits
+
 class ExternalArchiveRecovery:
     """Retain a full distributed generation until its successor is published."""
 
@@ -202,8 +232,6 @@ class ExternalArchiveRecovery:
 
     def budgets(self, report, volumes, arm):
         """Charge retained files to user limits. Live free space already excludes them."""
-        from .host_memory import archive_finalization_reserve
-
         history = self.history if arm.memory.workers.cold_history is not None else None
         world = len(self.initial)
         if (not all(volumes) or not all(self.initial)
@@ -211,28 +239,7 @@ class ExternalArchiveRecovery:
                        for old, new in zip(self.initial, volumes))
                 or arm.memory.workers.cold_history is not None and (not history or len(history) != world)):
             return None
-        # Workers can share a filesystem even across hosts. Count the smallest
-        # live observation once, including any competing cold-history scratch.
-        share = (min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())) // world
-        reserve = archive_finalization_reserve(self.width)
-        limits = []
-        for rank, row in enumerate(report["state_archive"]["ranks"]):
-            held = row["states"]["bytes"] + row["layers"]["bytes"]
-            limit = volumes[rank]["limit"]
-            cap = share if limit is None else min(share, limit - held)
-            if history:
-                # This is the new writer's allowance, partitioned from scratch
-                # at preflight. The retained generation was already charged to
-                # live free space and (if configured) the user limit above.
-                cap = min(cap, history[rank]["archive_disk_bytes"])
-            if cap < reserve + 8 * self.width + 256:
-                return None
-            limits.append(cap)
-        # A new owner map may redistribute states. Only the aggregate lower
-        # bound is known until the new writer actually commits its layers.
-        if sum(limits) - world * reserve < sum(report["layer_sizes"]) * self.width * 8:
-            return None
-        return limits
+        return _archive_restart_limits(self.width, report, volumes, history)
 
     def publish(self, staging, token, store, label):
         """Keep worker paths stable. Retire old files only after rank zero commits."""
@@ -270,7 +277,32 @@ class ExternalArchiveRecovery:
             shutil.rmtree(previous)
 
 
-def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states):
+def _local_archive_limit(output, report, arm, env):
+    from shutil import disk_usage
+    from .host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, parse_archive_disk_budget
+
+    archive = report.get("state_archive")
+    if not archive or archive.get("layer_sizes") != report["layer_sizes"]:
+        return None
+    cap = parse_archive_disk_budget(env.get(STATE_ARCHIVE_DISK_ENV))
+    if STATE_ARCHIVE_DISK_ENV in env and cap is None:
+        return None
+    world, width = report["world"], archive["state_width"]
+    try:
+        free = disk_usage(output).free
+    except OSError:
+        return None
+    cold = arm.memory.workers.cold_history
+    history = [vars(cold)] * world if cold is not None else None
+    limits = _archive_restart_limits(width, report, [dict(free=free, limit=cap)] * world, history)
+    # A local launch sets a single environment budget for every rank.
+    if limits and world * (min(limits) - archive_finalization_reserve(width)) >= archive["rows"] * width * 8:
+        return min(limits)
+    return None
+
+
+def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
+                   archive_env=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
     from .process_control import NativeGraphAdmissionError
@@ -279,16 +311,28 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     attempts = [attempt_record(key, report)]
     plan = execution
     output = Path(output)
+    blocked = None
     for candidate in recovery_candidates(first, configs, admitted, execution,
                                          save_all_states=save_all_states, stop=capacity_stop(report)):
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
             break
         arm = configs[candidate]
+        launch_options = {}
+        if save_all_states:
+            if archive_env is None:
+                blocked = "ARCHIVE_RANK_BUDGET_UNAVAILABLE"
+                break
+            quota = _local_archive_limit(output, report, arm, archive_env)
+            if quota is None:
+                blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                continue
+            launch_options["archive_budget"] = quota
+        blocked = None
         with tempfile.TemporaryDirectory(prefix=".mgbfs-recovery-", dir=output.parent) as directory:
             trial = Path(directory) / "trial"
             try:
-                result = launch(arm, trial, remaining)
+                result = launch(arm, trial, remaining, **launch_options)
             except NativeGraphAdmissionError as exc:
                 if exc.native_code not in EXECUTION_MEMORY_REFUSALS:
                     raise
@@ -299,9 +343,15 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 continue
             check_overlap(report, result)
             attempts.append(attempt_record(candidate, result))
-            if len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
-                if save_all_states and not result.get("state_archive"):
+            if save_all_states:
+                archive = result.get("state_archive")
+                if not archive:
                     raise RuntimeError("CAPACITY_RECOVERY_MISSING_ARCHIVE")
+                if archive["layer_sizes"] != result["layer_sizes"]:
+                    # Counts can lead the writer on an interrupted layer.
+                    blocked = "ARCHIVE_RESTART_UNSEALED"
+                    break
+            if len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 old = output.with_name(trial.parent.name + "-previous")
                 output.rename(old)
                 try:
@@ -314,5 +364,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 plan = recovery_selection(execution, key, arm)
             if not capacity_stop(result):
                 break
-    annotate_recovery(report, attempts)["selected"] = key
+    receipt = annotate_recovery(report, attempts)
+    receipt["selected"] = key
+    if blocked:
+        receipt["blocked"] = blocked
     return report, plan
