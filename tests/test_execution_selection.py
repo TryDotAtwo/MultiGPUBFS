@@ -2854,6 +2854,45 @@ def test_balanced_full_bfs_finalists_use_both_samples(changed_context):
         assert evidence["timing_basis"] == "two_round_mean_native_seconds"
 
 
+@pytest.mark.parametrize("fault", [None, "drift", "no-time", "stable"])
+def test_full_portfolio_rechecks_only_sensitive_pair_in_reverse_order(monkeypatch, fault):
+    from multigpubfs import execution_selection as selection
+
+    clock, trials = [0.0], []
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+    pool = ("current", "early", "later", *(f"extra-{i}" for i in range(19)))
+
+    def launch(candidate, target, depth, phase_end):
+        second = candidate in trials
+        trials.append(candidate)
+        clock[0] += 1.0
+        duration = {"early": 0.45 if second else 0.368, "later": 0.369}.get(candidate, 0.6)
+        commit = {"early": 0.338, "later": 0.356 if fault == "stable" else 0.336}.get(candidate, 0.55)
+        if fault == "stable":
+            commit = duration - 0.03
+        if second and fault == "no-time":
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=_layers(14),
+                    bfs_seconds=duration, layer_committed_seconds=[commit*i/14 for i in range(15)],
+                    external_trial=len(trials) - 1,
+                    pilot_communicator_reused_by_rank=[second and fault == "drift"] * 2)
+
+    selected, result = choose_execution(_binary_graph(14), pool, "balanced", 110.0, launch)
+    assert len(trials) <= selection.execution_trial_bound(pool, "balanced", pool)
+    if fault == "stable":
+        assert len(set(trials)) == len(trials)
+        assert "finalist_confirmation" not in result
+    else:
+        assert trials[-2:] == ["later", "early"]
+        assert len(set(trials)) == len(trials) - 2
+        assert result["finalist_confirmation"]["status"] == (
+            "PAIRED_FULL_BFS" if fault is None else "UNVERIFIED_REPROBE")
+    assert selected == ("later" if fault is None else "early")
+    if fault is None:
+        assert result["selected_external_trial"] == len(trials) - 2
+        assert result["compared_seconds"] == pytest.approx({"early": 0.409, "later": 0.369})
+
+
 @pytest.mark.parametrize("extra", ["slow", "ranked_dense_adaptive"])
 def test_balanced_does_not_replay_full_portfolio_with_clear_leader(extra):
     calls = []

@@ -4067,6 +4067,77 @@ def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_s
     return [arm for arm in order if arm in chosen] or order[:1], challengers
 
 
+def _same_trial_context(earlier, later):
+    fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
+              "rank_geometry", "admitted_batches", "admitted_queue_capacities", "admitted_hash_owner_cuts",
+              "dense_generation_shape", "dense_mixed_interval_shape",
+              "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
+              "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
+              "dense_joint_shape", "dense_joint_policy",
+              "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy",
+              "xor_push_shape", "xor_pull_exchange", "dense_first_pull_depth", "dense_pull_layers_by_rank",
+              "physical_devices_by_rank", "physical_work_identity", "physical_peak_scope")
+    if later.get("reused_full_pilot") or any(earlier.get(k) != later.get(k) for k in fields):
+        return False
+    before, after = (row.get("physical_baseline_bytes_by_rank") for row in (earlier, later))
+    return (before == after or bool(before and after and len(before) == len(after)
+                                    and all(abs(x - y) <= _PHYSICAL_BASELINE_TOLERANCE
+                                            for x, y in zip(before, after))))
+
+
+def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, options):
+    """Reprobe exactly two once when end-of-run overhead can reverse the order."""
+    if (final.get("status") != "MEASURED" or final.get("scope") != "FULL_BFS"
+            or final.get("timing_basis") != "native_seconds"):
+        return None
+    times = final["compared_seconds"]
+    if len(times) < 2:
+        return None
+    keys = sorted(times, key=times.get)[:2]
+    launches = [row for row in (*screening["attempts"], *final["attempts"])
+                if not row.get("reused_full_pilot")]
+    first = {row["candidate"]: row for row in launches}
+    # The existing external launch bound reserves three extra launches.
+    # Never schedule a third observation or spend a control's retry slot.
+    if len(launches) != len(first) or any(key not in first for key in keys):
+        return None
+    commits = [first[key].get("commit_seconds") for key in keys]
+    if any(c is None or c > times[key] for key, c in zip(keys, commits)):
+        return None
+    a, b = keys
+    gap = times[b] - times[a]
+    spread = abs((times[a] - commits[0]) - (times[b] - commits[1]))
+    if gap > spread or final["selected"] not in keys:
+        return None
+    note = dict(candidates=keys, native_gap_seconds=gap, tail_spread_seconds=spread)
+    cached = options["completed_pilots"]
+    ordered = [key for key in first if key in keys]
+    remaining = deadline - monotonic()
+    if (any(key not in cached for key in final["candidates"])
+            or _cold_pilot_slots(remaining) < 2
+            or 2 * max(first[key]["wall_seconds"] for key in keys) + 0.5 > remaining):
+        return dict(note, status="NO_MATCHED_REPROBE_BUDGET")
+    # Replay the complete cohort for control checks, changing only these
+    # two observations. Reverse physical order, including deferred launches.
+    saved = {key: report for key, report in cached.items() if key not in keys}
+    _, repeat = _compare_execution(
+        graph, final["candidates"], "balanced", deadline, launch, pilot_depth=depth,
+        **dict(options, first_probe=ordered[-1], completed_pilots=saved, fallback=final["selected"]),
+    )
+    fresh = {row["candidate"]: row for row in repeat["attempts"] if not row.get("reused_full_pilot")}
+    note.update(attempts=list(fresh.values()), status="UNVERIFIED_REPROBE")
+    if (repeat.get("scope") != "FULL_BFS" or repeat.get("status") != "MEASURED"
+            or repeat.get("timing_basis") != "native_seconds"
+            or list(fresh) != ordered[::-1]
+            or any(key not in repeat["compared_seconds"] or not _same_trial_context(first[key], fresh[key])
+                   for key in keys)):
+        return note
+    _check_prefix(tuple(repeat["matched_layer_sizes"]), True, tuple(final["matched_layer_sizes"]), True)
+    means = {key: (times[key] + repeat["compared_seconds"][key]) / 2 for key in keys}
+    return dict(note, status="PAIRED_FULL_BFS", means=means,
+                selected=min(means, key=means.get), repeat=repeat)
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None):
@@ -4415,19 +4486,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             final_times = final["compared_seconds"]
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
-            # Resident trials can warm the communicator between rounds even
-            # when both runs cover the same graph with identical rank plans.
-            fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
-                      "rank_geometry", "admitted_batches", "admitted_queue_capacities",
-                      "dense_generation_shape", "dense_mixed_interval_shape",
-                      "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
-                      "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
-                      "dense_joint_shape", "dense_joint_policy",
-                      "compact_carousel_shape", "compact_hash_pin_shape", "mixed_push_shape", "dense_mixed_tail_policy",
-                      "xor_push_shape", "xor_pull_exchange", "dense_first_pull_depth", "dense_pull_layers_by_rank")
             if len(final_times) > 1 and all(
-                key in earlier and not later[key].get("reused_full_pilot")
-                and all(earlier[key].get(field) == later[key].get(field) for field in fields)
+                key in earlier and _same_trial_context(earlier[key], later[key])
                 for key in final_times
             ):
                 mean_times = {key: (initial_times[key] + seconds) / 2 for key, seconds in final_times.items()}
@@ -4435,8 +4495,21 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                 evidence.update(selected=selected, balanced_reference=selected,
                                 timing_basis="two_round_mean_native_seconds", compared_seconds=mean_times)
                 _bind_selected_pilot(evidence, later[selected])
+    extra = []
+    if (bounded_screen and preset == "balanced" and not retain_screening
+            and evidence.get("timing_basis") == "native_seconds"):
+        check = _confirm_close_finalists(graph, final, screening, final_depth, deadline, launch, options)
+        if check:
+            extra = check.get("attempts", [])
+            if check["status"] == "PAIRED_FULL_BFS":
+                selected = check["selected"]
+                evidence = dict(check.pop("repeat"), selected=selected, balanced_reference=selected,
+                                timing_basis="two_round_mean_native_seconds",
+                                compared_candidates=check["candidates"], compared_seconds=check["means"])
+                _bind_selected_pilot(evidence, next(row for row in extra if row["candidate"] == selected))
+            evidence["finalist_confirmation"] = check
     evidence.update(candidates=list(candidates), screening=screening, final_round=final,
-                    attempts=[*screening["attempts"], *final["attempts"]], seconds=monotonic() - started)
+                    attempts=[*screening["attempts"], *final["attempts"], *extra], seconds=monotonic() - started)
     fresh = any(attempt["candidate"] == _MIXED_PULL_ARM for attempt in final["attempts"])
     chosen_round = final if fresh else screening
     return _keep_dormant_mixed_pull(preset, selected, evidence, chosen_round["attempts"])
