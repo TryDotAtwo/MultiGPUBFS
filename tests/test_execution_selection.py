@@ -1787,8 +1787,8 @@ def test_sparse_prefix_does_not_discard_measured_dense_winner():
         if candidate == "dense":
             report["rank_plans"] = [geometry, geometry]
             report["segment_memory_by_rank"] = [
-                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 64},
-                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 32},
+                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 64, "actual_queue_capacity": 96},
+                {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 32, "actual_queue_capacity": 80},
             ]
         return report
 
@@ -1803,6 +1803,12 @@ def test_sparse_prefix_does_not_discard_measured_dense_winner():
     production = launch("dense", None, 23, None)
     assert confirms_execution(evidence, production)
     assert evidence["production_geometry_confirmed"] is True
+    assert evidence["selected_admitted_queue_capacities"] == [96, 80]
+    production["segment_memory_by_rank"][1]["actual_queue_capacity"] = 64
+    assert not confirms_execution(evidence, production)
+    assert evidence["production_admitted_queue_capacities"] == [96, 64]
+    assert evidence["production_geometry_confirmed"] is False
+    production["segment_memory_by_rank"][1]["actual_queue_capacity"] = 80
     production["segment_memory_by_rank"][1]["admitted_batch"] = 48
     assert not confirms_execution(evidence, production)
     assert evidence["production_geometry_confirmed"] is False

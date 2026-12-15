@@ -1099,11 +1099,12 @@ def _coordinate_pull_comparison(candidate, control, timing, evidence, preset):
 
 def _matched_rank_geometry(arm, control):
     return (control is not None and arm.get("rank_geometry") is not None
-            and arm["rank_geometry"] == control.get("rank_geometry"))
+            and arm["rank_geometry"] == control.get("rank_geometry")
+            and arm.get("admitted_queue_capacities") == control.get("admitted_queue_capacities"))
 
 
 def _matched_compact_hash_geometry(arm, control, *, wide_filter=False):
-    if control is None:
+    if control is None or arm.get("admitted_queue_capacities") != control.get("admitted_queue_capacities"):
         return False
     field = "compact_hash_pin_shape"
     if field not in arm and field not in control:
@@ -1130,6 +1131,16 @@ def _rank_geometry(report):
                             for plan in plans):
         return None
     return [{key: plan[key] for key in fields} for plan in plans]
+
+
+def _admitted_queue_capacities(report):
+    # rank_plans describe the requested shape. Segmented admission can
+    # shrink the queues independently, including at an unchanged batch.
+    ranks = report.get("segment_memory_by_rank") or ()
+    if not ranks or not all(isinstance(row, dict) and type(row.get("actual_queue_capacity")) is int
+                            and row["actual_queue_capacity"] > 0 for row in ranks):
+        return None
+    return [row["actual_queue_capacity"] for row in ranks]
 
 
 def _admitted_batches(report):
@@ -1199,7 +1210,7 @@ def _dense_owner_swap_pairs(ranks, depths):
 
 
 def _bind_selected_pilot(evidence, attempt):
-    for field in ("rank_geometry", "admitted_batches", "admitted_hash_owner_cuts",
+    for field in ("rank_geometry", "admitted_batches", "admitted_queue_capacities", "admitted_hash_owner_cuts",
                   "external_trial", "dense_prefix_index_by_rank",
                   "dense_owner_migration_depths", "dense_owner_migration_pairs", "cold_history_by_rank",
                   "dense_generation_shape",
@@ -1232,6 +1243,7 @@ def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
             or not layers or control.get("layer_sizes") != layers or evidence["matched_layer_sizes"][:len(layers)] != layers
             or not _matched_rank_geometry(hybrid, control) or not _matched_mixed_pull_shape(hybrid, control)
             or hybrid["rank_geometry"] != evidence.get("selected_rank_geometry")
+            or hybrid.get("admitted_queue_capacities") != evidence.get("selected_admitted_queue_capacities")
             or batches != evidence.get("selected_admitted_batches")
             or control_seconds is None or hybrid_seconds is None or hybrid_seconds > 1.1 * control_seconds):
         return None
@@ -2706,8 +2718,12 @@ def confirms_execution(selection, report):
     geometry = selection.get("selected_rank_geometry")
     if geometry is not None:
         batches = selection.get("selected_admitted_batches")
+        queues = selection.get("selected_admitted_queue_capacities")
+        if queues is not None:
+            selection["production_admitted_queue_capacities"] = _admitted_queue_capacities(report)
         matches = (_compact_hash_rank_geometry(_rank_geometry(report), pilot_pin)
                    == _compact_hash_rank_geometry(geometry, pilot_pin)
+                   and (queues is None or selection["production_admitted_queue_capacities"] == queues)
                    and (batches is None or _admitted_batches(report) == batches))
         selection["production_geometry_confirmed"] = matches
         if not matches:
@@ -3371,6 +3387,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             geometry = _rank_geometry(report)
             if geometry is not None:
                 attempt["rank_geometry"] = geometry
+                queues = _admitted_queue_capacities(report)
+                if queues is not None and len(queues) == len(geometry):
+                    attempt["admitted_queue_capacities"] = queues
                 batches = _admitted_batches(report)
                 if batches is not None and len(batches) == len(geometry):
                     attempt["admitted_batches"] = batches
@@ -4255,6 +4274,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             and row.get("dense_owner_migration_pairs") == []
             and row.get("rank_geometry") == screening.get("selected_rank_geometry")
             and row.get("admitted_batches") == screening.get("selected_admitted_batches")
+            and row.get("admitted_queue_capacities") == screening.get("selected_admitted_queue_capacities")
             and row["last_depth"] + int(row.get("scope") == "FULL_BFS") > migration_depths[0]
             for row in final["attempts"]
         ):
@@ -4328,7 +4348,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             # Resident trials can warm the communicator between rounds even
             # when both runs cover the same graph with identical rank plans.
             fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
-                      "rank_geometry", "admitted_batches", "dense_generation_shape", "dense_mixed_interval_shape",
+                      "rank_geometry", "admitted_batches", "admitted_queue_capacities",
+                      "dense_generation_shape", "dense_mixed_interval_shape",
                       "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
                       "dense_owner_migration_depths", "dense_owner_migration_pairs", "dense_direct_owner_pairs",
                       "dense_joint_shape", "dense_joint_policy",

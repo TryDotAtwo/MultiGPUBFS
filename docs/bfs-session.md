@@ -112,6 +112,8 @@ MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is foll
 
 ## Memory, tuning and repeated work
 
+In `execution_selection`, `selected_rank_geometry` describes the requested plan. Runtimes that report actual queue sizes also expose `selected_admitted_queue_capacities` and `production_admitted_queue_capacities` in rank order. A change in these capacities invalidates the geometry comparison even when the admitted batches match.
+
 When an automatic session switches between `balanced` and `maxmemory` after a segmented or bitmap traversal, workers release idle traversal storage before checking available memory. The communicator and workers stay warm. The session records the previous preset in `session_policy.released_idle_storage_from_preset`. Repeating the same preset can reuse its arena on a profile hit.
 
 For automatically sized balanced queues on certified cyclic coordinates, each source needs at most one layer of labelled transitions. The queue cap uses the largest owner’s domain times the original generator count. A smaller native memory limit still applies. Explicit settings and the separate `maxmemory` capacity limit keep their existing semantics.
