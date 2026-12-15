@@ -2238,6 +2238,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_only_auto_requires_mixed_local_heavy_shards() {
+        assert_eq!(auto_split_refusal(0, 0), Some("small_shard"));
+        assert_eq!(auto_split_refusal(4095, 4094), Some("small_shard"));
+        assert_eq!(auto_split_refusal(4096, 4096), Some("all_local_shard"));
+        assert_eq!(auto_split_refusal(4097, 3072), Some("remote_heavy_shard"));
+        assert_eq!(auto_split_refusal(4096, 3072), None);
+        // No multiplication of edge counts, even on very large domains.
+        assert_eq!(auto_split_refusal(u64::MAX, u64::MAX - 1), None);
+    }
+
+    #[test]
     fn validates_the_whole_slab_before_converting_exact_wide_sources() {
         let begin = 1 << 40;
         let spec = CsrShardSpec {

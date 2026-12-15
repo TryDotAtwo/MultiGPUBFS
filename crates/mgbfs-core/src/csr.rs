@@ -583,6 +583,7 @@ mod tests {
         };
         let (file, digest) = shard_file(spec, &[0, 0, 5, 5, 6, 6, 8], &[11, 3, 0, 0, 8, 5, 9, 1]);
         let mut shard = CsrShard::open(&file.0, spec, digest).unwrap();
+        assert_eq!(shard.local_edges(), 2); // IDs 3 and 5, exclusive upper bound 8.
         let mut tile = [CsrEdge::default(); 2];
         assert_eq!(
             shard.read_tile(shard.cursor(&[1]), &mut tile).unwrap_err(),
