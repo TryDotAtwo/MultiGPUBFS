@@ -161,7 +161,24 @@ impl SplitMode {
 }
 
 pub(super) fn mixed_local_claim_requested() -> bool {
+    // Auto only considers the single-peer kernel. It needs no extra scratch,
+    // so retain stock route admission and workspace for an exact fallback.
     SplitMode::requested().is_some()
+}
+
+fn auto_split_refusal(edges: u64, local: u64) -> Option<&'static str> {
+    // The measured win was on mixed, predominantly local shards. Require at
+    // least one route tile and three local endpoints per remote endpoint.
+    // This is a cost heuristic only. The kernel classifies every actual ID.
+    if edges < u64::from(TILE_ROWS) {
+        Some("small_shard")
+    } else if local == edges {
+        Some("all_local_shard")
+    } else if local < edges - edges / 4 {
+        Some("remote_heavy_shard")
+    } else {
+        None
+    }
 }
 
 type PrefixFn = unsafe extern "C" fn(
@@ -500,9 +517,11 @@ pub(super) struct Producer {
     fused_fill_requested: bool,
     fused_fill_fallback: Option<&'static str>,
     local_claim_requested: bool,
+    auto_split: bool,
     split_mode: Option<SplitMode>,
     local_claim_reason: &'static str,
     committed_local_chunks: u64,
+    committed_split_windows: u64,
     committed_local_edges: u64,
     committed_removed_remote_rows: u64,
     first_committed_removal_depth: Option<u64>,
@@ -527,10 +546,10 @@ impl Producer {
             Ok("fused") => true,
             _ => return Err("CSR_PACKET_FILL_OPTION".into()),
         };
-        let local_claim_requested = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref()
-        {
-            Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1" | "mixed" | "mixed_compact") => true,
+        let (local_claim_requested, auto_split) = match std::env::var("MGBFS_SEGMENT_CSR_LOCAL_CLAIM").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => (false, false),
+            Ok("1" | "mixed" | "mixed_compact") => (true, false),
+            Ok("auto") => (false, true),
             _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
         };
         let bytes = tile_rows as usize * size_of::<u64>();
@@ -558,13 +577,15 @@ impl Producer {
             fused_fill_requested,
             fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
             local_claim_requested,
+            auto_split,
             split_mode: SplitMode::requested(),
-            local_claim_reason: if local_claim_requested {
+            local_claim_reason: if local_claim_requested || auto_split {
                 "host_adjacency"
             } else {
                 "off"
             },
             committed_local_chunks: 0,
+            committed_split_windows: 0,
             committed_local_edges: 0,
             committed_removed_remote_rows: 0,
             first_committed_removal_depth: None,
@@ -576,6 +597,7 @@ impl Producer {
         device: i32,
         reserve: u64,
         peer_route: bool,
+        single_peer: bool,
         local_claim_supported: bool,
     ) -> Result<()> {
         if self.sender_filter == CsrSenderFilter::DeviceLayer {
@@ -597,6 +619,33 @@ impl Producer {
         };
         match selected {
             Ok(mut adjacency) => {
+                if self.auto_split {
+                    self.local_claim_reason = if !single_peer
+                        || !local_claim_supported
+                        || self.sender_filter != CsrSenderFilter::Off
+                        || !matches!(self.partition, CsrPartition::Stock)
+                        || self.fused_fill_requested
+                        || adjacency.gather_symbol != "mgbfs_csr_gather_v1"
+                        || adjacency.gather_fallback.is_some()
+                    {
+                        "route_configuration"
+                    } else if let Some(reason) = auto_split_refusal(
+                        self.shard.spec().edge_count,
+                        self.shard.local_edges(),
+                    ) {
+                        reason
+                    } else if let Ok(split) = SplitMode::RemoteOnly.resolve() {
+                        let reason = adjacency.configure_locality(self.shard.spec(), device, reserve)?;
+                        if reason == "device_certified" {
+                            // Only discard the ordinary route after all admission checks.
+                            adjacency.split_local = Some((SplitMode::RemoteOnly, split));
+                            self.device_ids = None;
+                        }
+                        reason
+                    } else {
+                        "native_abi"
+                    };
+                }
                 if let Some(mode) = self.split_mode {
                     if !peer_route
                         || !local_claim_supported
@@ -641,7 +690,7 @@ impl Producer {
                             adjacency.configure_locality(self.shard.spec(), device, reserve)?
                         };
                 }
-                if !self.local_claim_requested || self.local_claim_reason != "device_certified" {
+                if self.local_claim_reason != "device_certified" {
                     adjacency.locality = None;
                     adjacency.locality_reused = false;
                 }
@@ -657,7 +706,12 @@ impl Producer {
             Err(reason) if strict || self.split_mode.is_some() => {
                 return Err(format!("CSR_DEVICE_ADJACENCY_{reason}"))
             }
-            Err(reason) => self.adjacency_reason = reason,
+            Err(reason) => {
+                self.adjacency_reason = reason;
+                if self.auto_split {
+                    self.local_claim_reason = reason;
+                }
+            }
         }
         Ok(())
     }
@@ -689,10 +743,14 @@ impl Producer {
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "csr_local_claim": locality.is_some(),
+            "csr_auto_remote_only": self.auto_split,
+            "csr_shard_local_edges": self.shard.local_edges(),
+            "csr_shard_edges": self.shard.spec().edge_count,
             "csr_local_claim_scope": if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
             "csr_local_claim_reason": self.local_claim_reason,
             "csr_locality_bytes": locality.map_or(0, |v| v.remote_rows.bytes),
             "csr_local_direct_chunks": self.committed_local_chunks,
+            "csr_mixed_route_windows": self.committed_split_windows,
             "csr_local_direct_edges": self.committed_local_edges,
             "partition_strategy": match self.partition {
                 CsrPartition::Binary(_) => "binary",
@@ -746,7 +804,8 @@ impl Producer {
         self.packet_batch.commit(source_depth, layer);
     }
 
-    pub(super) fn commit_local_claim(&mut self, chunks: u64, edges: u64) {
+    pub(super) fn commit_local_claim(&mut self, chunks: u64, edges: u64, split_windows: u64) {
+        self.committed_split_windows += split_windows;
         self.committed_local_chunks += chunks;
         self.committed_local_edges += edges;
     }
@@ -1680,6 +1739,7 @@ impl SegmentedDistributedBfs {
                         if counts[rank as usize] != 0 {
                             return Err("CSR_MIXED_LOCAL_ROUTED_LOCAL_ROWS".into());
                         }
+                        stats.rank_prefilter.csr_split_windows += 1;
                         if removed != 0 {
                             // No sender dedup is enabled in this mode. Every
                             // omitted route record was an authoritative local

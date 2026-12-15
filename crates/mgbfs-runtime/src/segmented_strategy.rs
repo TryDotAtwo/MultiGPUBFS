@@ -1820,6 +1820,27 @@ pub fn segmented_compact_csr_remote_only_abi_ready() -> bool {
     false
 }
 
+/// The optional route needs the full device CSR and locality ABI. Older
+/// runtimes only expose a strict remote-only switch which cannot fall back.
+pub fn segmented_compact_csr_remote_only_auto_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let required: &[&[u8]] = &[
+            b"mgbfs_csr_frontier_prefix_v1\0",
+            b"mgbfs_csr_gather_v1\0",
+            b"mgbfs_csr_mark_remote_rows_v1\0",
+            b"mgbfs_csr_frontier_locality_v1\0",
+            b"mgbfs_csr_claim_local_v1\0",
+        ];
+        segmented_compact_csr_remote_only_abi_ready()
+            && required.iter().all(|symbol| unsafe {
+                !libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr().cast()).is_null()
+            })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn bitmap_dense_matrix_structural_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

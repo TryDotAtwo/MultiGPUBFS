@@ -9,7 +9,10 @@ import subprocess
 import tempfile
 import time
 
-from .csr import CsrDataset, CsrShard, _CSR_BATCH, _uint, collect_csr_result
+from .csr import (
+    CsrDataset, CsrShard, _CSR_BATCH, _csr_route_environment, _csr_route_policy,
+    _record_csr_route, _uint, collect_csr_result,
+)
 from .launch import (
     _PACKET_ADDR, _PACKET_RING, _PACKET_RX, _job_phase, _native_key_info, _rank_environment,
     _rank_stage_expired, _stop_rank_jobs,
@@ -27,7 +30,7 @@ _CLI_STARTUP_PHASES = {"cli-main-enter", "cli-eager-reexec", "cli-policy-ready"}
 _TOKEN = re.compile(r"[0-9a-fA-F]{32}")
 
 
-def external_csr_command(dataset, root, max_seconds, world, executable, *, archive_output=None):
+def external_csr_command(dataset, root, max_seconds, world, executable, *, archive_output=None, tune="off"):
     dataset._root_owner(root)
     if not 2 <= world == len(dataset.shards):
         raise ValueError(f"CSR_CLUSTER_SHARD_COUNT: expected one shard per rank, allocated {world}")
@@ -37,7 +40,7 @@ def external_csr_command(dataset, root, max_seconds, world, executable, *, archi
         "mode": "csr", "root": root, "max_seconds": max_seconds, "vertex_count": dataset.vertex_count,
         "dataset_identity": dataset.identity, "executable": None if executable is None else str(executable),
         "archive_output": None if archive_output is None else str(archive_output),
-        "agreement_protocol": 2,
+        "agreement_protocol": 2, "tune": tune,
         "shards": [
             {"path": str(shard.path), "source_begin": shard.source_begin, "source_end": shard.source_end,
              "edge_count": shard.edge_count, "sha256": shard.sha256}
@@ -129,7 +132,9 @@ def run_external_csr_job(cluster, job, output):
     free, total = inventory.get("physical_free_bytes"), inventory.get("total_bytes")
     if inventory.get("device") != device or not _uint(free) or not _uint(total) or free > total or total == 0:
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_INVALID rank={rank}")
-    local = {"inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR]}
+    route_policy = _csr_route_policy(env, world, job.get("tune", "off"), capabilities)
+    local = {"inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR],
+             "csr_route_policy": route_policy}
     store.put(prefix + f"preflight/{rank}", local, deadline=setup_deadline)
     if rank == 0:
         peers = [store.get(prefix + f"preflight/{peer}", deadline=setup_deadline) for peer in range(world)]
@@ -145,10 +150,15 @@ def run_external_csr_job(cluster, job, output):
         )
         if archive is None:
             output.mkdir(parents=True, exist_ok=False)
-        store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories}, deadline=setup_deadline)
+        if any(peer.get("csr_route_policy") != route_policy for peer in peers):
+            route_policy = "RANK_POLICY_MISMATCH"
+        store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories,
+                                      "csr_route_policy": route_policy}, deadline=setup_deadline)
     agreed = store.get(prefix + "agreed", deadline=setup_deadline)
     if agreed["inventory"][rank] != inventory:
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_MISMATCH rank={rank}")
+    route_policy = agreed.get("csr_route_policy", "TUNING_DISABLED")
+    env = _csr_route_environment(env, route_policy)
 
     # Each native process receives identical manifest data at a private local path.
     manifest = agreed["manifest"]
@@ -184,6 +194,7 @@ def run_external_csr_job(cluster, job, output):
                                 devices=manifest["devices"])
     result.report.update(launch_wall_seconds=time.perf_counter() - started,
                          rank_inventory=agreed["inventory"], native_artifacts=artifacts)
+    _record_csr_route(result, route_policy)
     result._write_report()
     return result
 

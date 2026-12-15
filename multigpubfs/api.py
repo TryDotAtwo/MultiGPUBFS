@@ -16,8 +16,8 @@ import time
 from . import generic_session
 from .artifact_paths import artifact_path
 from .csr import (
-    CsrDataset, CsrTraversalResult, _CSR_BATCH, _adaptive_packet_environment,
-    _adaptive_packet_receipt, collect_csr_result,
+    CsrDataset, CsrTraversalResult, _CSR_BATCH, _csr_route_environment,
+    _csr_route_policy, _record_csr_route, collect_csr_result,
 )
 from .execution_cache import (
     archive_pilot_failed, cache_pressure_policy, execution_pressure, record_pressure_replay,
@@ -699,8 +699,8 @@ class BfsSession:
                      save_all_states=False) -> CsrTraversalResult:
         """Traverse a directed CSR dataset prepared with one shard per GPU rank.
 
-        Auto tuning can request adaptive packet batching for local two-GPU runs
-        with the device-layer sender filter and the standard compact transport.
+        On two ranks auto tuning can route only remote endpoints on local-heavy
+        shards, or request adaptive packet batching with a device sender filter.
         """
         from .cluster import current_cluster
 
@@ -730,7 +730,7 @@ class BfsSession:
                 raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
             resident = (capabilities.get("segmented_explicit_csr_resident_v1") is True
                         and env.get("MGBFS_CSR_RESIDENT", "1") != "0")
-            packet_env = _adaptive_packet_environment(env, len(devices)) if self._tune == "auto" else None
+            route_policy = _csr_route_policy(env, len(devices), self._tune, capabilities)
 
             destination = self._output(output)
             self._release_path_memory()
@@ -747,7 +747,7 @@ class BfsSession:
                     for rank, (shard, rank_path) in enumerate(zip(dataset.shards, rank_paths, strict=True))
                 ]
                 launch = launch_csr_workers(
-                    executable=native, executable_env=env if packet_env is None else packet_env,
+                    executable=native, executable_env=_csr_route_environment(env, route_policy),
                     commands=commands, devices=devices,
                     output=destination, max_seconds=seconds,
                     resident=resident,
@@ -764,8 +764,7 @@ class BfsSession:
                 raise
             self._csr_resident_active = resident
             result.report.update(launch)
-            if packet_env is not None:
-                result.report["csr_packet_batching_selection"] = _adaptive_packet_receipt(result.rank_reports)
+            _record_csr_route(result, route_policy)
             result._write_report()
             return result
 

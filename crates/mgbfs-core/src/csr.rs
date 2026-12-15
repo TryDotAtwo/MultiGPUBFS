@@ -130,6 +130,7 @@ pub struct CsrEdge {
 pub struct CsrShard {
     reader: BufReader<File>,
     spec: CsrShardSpec,
+    local_edges: u64,
     digest: [u8; 32],
     edges_at: u64,
     payload_bytes: u64,
@@ -201,8 +202,13 @@ impl CsrShard {
         if previous != Some(spec.edge_count) {
             return Err("CSR_SHARD_OFFSET".into());
         }
+        // Reuse the mandatory validation pass. Count every edge, including
+        // loops and duplicates, because each would enter the route producer.
+        let mut local_edges = 0u64;
         scan_words(&mut reader, &mut sha, spec.edge_count, |destination| {
-            check_destination(spec.vertex_count, destination)
+            check_destination(spec.vertex_count, destination)?;
+            local_edges += u64::from((spec.source_begin..spec.source_end).contains(&destination));
+            Ok(())
         })?;
         let digest: [u8; 32] = sha.finalize().into();
         if digest != expected_digest {
@@ -211,6 +217,7 @@ impl CsrShard {
         Ok(Self {
             reader,
             spec,
+            local_edges,
             digest,
             edges_at,
             payload_bytes: file_bytes - HEADER_BYTES,
@@ -219,6 +226,11 @@ impl CsrShard {
 
     pub fn spec(&self) -> CsrShardSpec {
         self.spec
+    }
+
+    /// Exact count in the verified shard, independent of BFS reachability.
+    pub fn local_edges(&self) -> u64 {
+        self.local_edges
     }
 
     /// Byte size of the offsets followed by the destinations.

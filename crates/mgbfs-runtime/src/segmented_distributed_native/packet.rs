@@ -2733,10 +2733,11 @@ impl PacketRuntime {
         local_claim_supported: bool,
     ) -> Result<()> {
         let peer_route = !self.config.is_local_rank();
+        let single_peer = matches!(self.config.codec, Some(PacketCodec::RankGlobal { world: 2, .. }));
         self.csr
             .as_mut()
             .ok_or("CSR_PACKET_PRODUCER_MISSING")?
-            .configure_adjacency(device, reserve, peer_route, local_claim_supported)
+            .configure_adjacency(device, reserve, peer_route, single_peer, local_claim_supported)
     }
 
     pub(super) fn csr_resident_receipt(&self) -> Option<serde_json::Value> {
@@ -3507,7 +3508,11 @@ impl PacketRuntime {
         if let Some(csr) = &mut self.csr {
             csr.commit_sender_filter(source_depth, layer.csr_removed_remote_rows);
             csr.commit_packet_batch(source_depth, layer.csr_packet);
-            csr.commit_local_claim(layer.csr_local_chunks, layer.csr_local_edges);
+            csr.commit_local_claim(
+                layer.csr_local_chunks,
+                layer.csr_local_edges,
+                layer.csr_split_windows,
+            );
         }
         if let Some(auto) = &mut self.auto_prefilter {
             let wide = self.config.wide_sender_filter_enabled();
@@ -3571,6 +3576,7 @@ pub(super) struct RankPrefilterLayerStats {
     csr_removed_remote_rows: u64,
     csr_packet: csr::PacketBatchLayer,
     csr_local_chunks: u64,
+    csr_split_windows: u64,
     csr_local_edges: u64,
     raw_remote_rows: u64,
     filtered_waves: u64,

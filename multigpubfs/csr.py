@@ -28,6 +28,9 @@ _ARCHIVE_FORMAT = "csr-frontier-u64le-v1"
 _CHUNK_BYTES = 1 << 20
 _CSR_BATCH = 4096
 _PACKET_BATCH_ENV = "MGBFS_SEGMENT_CSR_PACKET_BATCH"
+_LOCAL_CLAIM_ENV = "MGBFS_SEGMENT_CSR_LOCAL_CLAIM"
+_REMOTE_ONLY_ABI = "segmented_compact_csr_remote_only_v1"
+_REMOTE_ONLY_AUTO_ABI = "segmented_compact_csr_remote_only_auto_v1"
 
 
 def _uint(value, maximum=_U64_MAX):
@@ -48,6 +51,66 @@ def _adaptive_packet_environment(env, world):
     ):
         return None
     return {**env, _PACKET_BATCH_ENV: "auto"}
+
+
+def _csr_route_policy(env, world, tune, capabilities):
+    """Agree the policy before launch. Each rank admits its own adjacency."""
+    if tune != "auto":
+        return "TUNING_DISABLED"
+    if world != 2:
+        return "UNMEASURED_GEOMETRY"
+    if _LOCAL_CLAIM_ENV in env:
+        return "EXPLICIT_LOCAL_CLAIM"
+    if _adaptive_packet_environment(env, world) is not None:
+        return "AUTO_PACKET_BATCH"
+    compatible = {
+        "CSR_SENDER_FILTER": "0", "CSR_GATHER": "scalar", "CSR_FILL": "staged",
+        "CSR_PARTITION": "stock", "CSR_HEADERLESS": "0", "CSR_PACKET_BATCH": "0",
+        "PACKET_RING_SLOTS": "3", "PACKET_RX_SLOTS": "3",
+    }
+    if (env.get("MGBFS_SEGMENT_CSR_ADJACENCY", "auto") not in ("auto", "device")
+            or any(env.get("MGBFS_SEGMENT_" + key, value) != value for key, value in compatible.items())):
+        return "INCOMPATIBLE_ROUTE_OPTIONS"
+    # The first ABI alone is strict on a failed device upload. Do not enable
+    # it for an ordinary call, even if a static capacity estimate looks good.
+    if any(capabilities.get(key) is not True for key in (_REMOTE_ONLY_ABI, _REMOTE_ONLY_AUTO_ABI)):
+        return "REMOTE_ONLY_AUTO_ABI_UNAVAILABLE"
+    return "AUTO_REMOTE_ONLY"
+
+
+def _csr_route_environment(env, policy):
+    if policy == "AUTO_REMOTE_ONLY":
+        return {**env, _LOCAL_CLAIM_ENV: "auto"}
+    if policy == "AUTO_PACKET_BATCH":
+        return {**env, _PACKET_BATCH_ENV: "auto"}
+    return env
+
+
+def _record_csr_route(result, policy):
+    if policy == "AUTO_PACKET_BATCH":
+        result.report["csr_packet_batching_selection"] = _adaptive_packet_receipt(result.rank_reports)
+    ranks = []
+    for rank, report in enumerate(result.rank_reports):
+        packet = report.get("segment_memory", {}).get("packet_transport") or {}
+        adjacency = packet.get("csr_adjacency") or {}
+        eligible = adjacency.get("csr_auto_remote_only") is True
+        selected = (adjacency.get("device_fill") == "fused_remote_only"
+                    and adjacency.get("device_fill_symbol") == "mgbfs_" + _REMOTE_ONLY_ABI
+                    and adjacency.get("csr_local_claim") is True)
+        windows = adjacency.get("csr_mixed_route_windows")
+        auto = policy == "AUTO_REMOTE_ONLY" and eligible and selected
+        ranks.append({
+            "rank": rank, "placement": adjacency.get("placement"), "fill": adjacency.get("device_fill"),
+            "reason": adjacency.get("csr_local_claim_reason"), "shard_edges": adjacency.get("csr_shard_edges"),
+            "shard_local_edges": adjacency.get("csr_shard_local_edges"),
+            "direct_local_edges": adjacency.get("csr_local_direct_edges"),
+            "mixed_route_windows": windows,
+            "auto_remote_only_selected": auto,
+            "auto_remote_only_exercised": auto and _uint(windows) and windows > 0,
+        })
+    result.report["csr_endpoint_selection"] = {
+        "policy": policy, "speed_status": "UNVERIFIED", "ranks": ranks,
+    }
 
 
 def _adaptive_packet_receipt(rank_reports):
