@@ -4,6 +4,7 @@ use super::{
     BitmapDeviceDomain, BitmapPacketOwnerFn, BitmapState, PinnedStatus, Range, RawBuffer,
     SegmentLayout, SegmentedDistributedBfs, SEGMENT_COUNTER_BYTES,
 };
+use crate::dense_index::{prefer_pages, ACTIVE_PAGE_TILES};
 use crate::generic_native::Buffer;
 use crate::permutation_bitmap::{mixed_predecessor_peers, BitmapPartition, PositionOrbitDomain};
 use crate::segmented_strategy::{
@@ -792,9 +793,6 @@ impl DenseFns {
     }
 }
 
-// The CUDA grouped prefix uses 128 adjacent 512-bit tiles per group.
-const ACTIVE_PAGE_TILES: u64 = 128;
-
 #[derive(Clone, Copy)]
 struct ActivePageWorkspace {
     fns: DenseActivePageFns,
@@ -960,6 +958,7 @@ pub(super) struct DenseBitmap {
     index: Cell<Option<(u32, DenseIndex)>>,
     sparse_layers_indexed: Cell<u64>,
     page_layers_indexed: Cell<u64>,
+    clustered_page_layers: Cell<u64>,
     sequential_layers_indexed: Cell<u64>,
     scanned_tiles: Cell<u64>,
     migration_rebuilt_banks: Cell<u32>,
@@ -1068,6 +1067,7 @@ impl DenseBitmap {
             index: Cell::new(None),
             sparse_layers_indexed: Cell::new(0),
             page_layers_indexed: Cell::new(0),
+            clustered_page_layers: Cell::new(0),
             sequential_layers_indexed: Cell::new(0),
             scanned_tiles: Cell::new(0),
             migration_rebuilt_banks: Cell::new(0),
@@ -1199,6 +1199,7 @@ impl DenseBitmap {
             "scan_workspace_bytes": self.scan_scratch.bytes,
             "sparse_layers": self.sparse_layers_indexed.get(),
             "page_layers": self.page_layers_indexed.get(),
+            "clustered_page_layers": self.clustered_page_layers.get(),
             "sequential_layers": self.sequential_layers_indexed.get(),
             "scanned_tiles": self.scanned_tiles.get(),
             "migration_rebuilt_banks": self.migration_rebuilt_banks.get(),
@@ -1386,7 +1387,13 @@ impl DenseBitmap {
             if count == 0 || u64::from(count) > range.end - range.begin {
                 return Err("DENSE_BITMAP_ACTIVE_TILE_COUNT".into());
             }
-            if count < active.layout.capacity {
+            // The two summaries are populated together on the device.
+            // A saturated list must never be used as a complete source.
+            let clustered = count < active.layout.capacity
+                && active.layout.pages.is_some_and(|p| {
+                    prefer_pages(total_tiles, count, page_count, p.capacity)
+                });
+            if count < active.layout.capacity && !clustered {
                 crate::generic_native::checked!(mgbfs_dense_bitmap_active_prefix_v2, unsafe {
                     (active.layout.fns.prefix)(
                         self.bank(range.bank),
@@ -1418,6 +1425,10 @@ impl DenseBitmap {
                         }
                     )?;
                     indexed = DenseIndex::Pages;
+                    if staged && clustered {
+                        self.clustered_page_layers
+                            .set(self.clustered_page_layers.get().saturating_add(1));
+                    }
                     scanned = (u64::from(page_count) * ACTIVE_PAGE_TILES).min(total_tiles);
                 }
             }
@@ -2937,6 +2948,9 @@ impl SegmentedDistributedBfs {
             dense
                 .page_layers_indexed
                 .set(previous.page_layers_indexed.get());
+            dense
+                .clustered_page_layers
+                .set(previous.clustered_page_layers.get());
             dense
                 .sequential_layers_indexed
                 .set(previous.sequential_layers_indexed.get());
