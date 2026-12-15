@@ -56,6 +56,37 @@ def test_distributed_archive_disk_stop_preserves_both_prefixes(tmp_path):
         production()
 
 
+def test_external_dense_pilot_keeps_verified_rank_exports_for_selection(tmp_path):
+    from multigpubfs.distributed_launch import _attach_pilot_archive
+    from multigpubfs.execution_selection import _dense_color_archive
+    from multigpubfs.memory_admission import dense_archive_layout
+
+    digest = "a" * 64
+    layouts = dense_archive_layout(40, [7813, 7812])
+    result = dict(world=2, status="COMPLETE", layer_sizes=[1, 3], segment_memory_by_rank=[
+        dict(bitmap_owner_rows=rows, dense_archive=layout)
+        for rows, layout in zip((7813, 7812), layouts)
+    ])
+    reports = []
+    for rank, rows in enumerate((3, 1)):
+        locator = dict(
+            schema=1, rank=rank, world=2, graph_digest=digest, state_width=40,
+            state_encoding="signed_int64_le_vectors", archive_status="COMPLETE",
+            completed_through_depth=1, rows=rows, manifest="states-all/manifest.json",
+            manifest_sha256="b" * 64, path=str(tmp_path / f"remote-{rank}" / "states-all/manifest.json"),
+            states=dict(file="states.bin", bytes=rows * 320, sha256="c" * 64),
+            layers=dict(file="layers.jsonl", bytes=128, sha256="d" * 64),
+        )
+        reports.append(dict(_execution_archive=locator, archive_layer_committed_seconds=[0.1, rank + 1.0]))
+
+    _attach_pilot_archive(tmp_path, digest, result, reports)
+    assert _dense_color_archive(result) == layouts
+    assert result["layer_committed_seconds"] == [0.1, 2.0]
+    reports[1]["_execution_archive"]["graph_digest"] = "f" * 64
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_RANK_CONSENSUS"):
+        _attach_pilot_archive(tmp_path, digest, result, reports)
+
+
 @pytest.mark.parametrize("stall", [True, False], ids=["reap-expired-pilot", "use-faster-batch"])
 def test_cluster_reaps_pilots_and_admits_the_selected_batch(tmp_path, stall):
     native = tmp_path / "native_fixture.py"

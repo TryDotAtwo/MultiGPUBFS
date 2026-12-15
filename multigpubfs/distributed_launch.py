@@ -114,6 +114,17 @@ def _execution_prefix(admission, reports):
     return result
 
 
+def _attach_pilot_archive(directory, digest, result, reports):
+    """Keep the validated export contract through selection, in pilot scratch only."""
+    from .traversal_receipt import archive_commit_timestamps, write_state_archive
+
+    # Each worker verified its own files before releasing the trial directory.
+    # Aggregate only their metadata, never reopen a remote path on rank zero.
+    result['graph_digest'] = digest
+    write_state_archive(directory, result, [report['_execution_archive'] for report in reports])
+    result['layer_committed_seconds'] = archive_commit_timestamps(reports, len(result['layer_sizes']))
+
+
 def _rank_peak(sample):
     if sample.get('samples', 0) < 3 or sample.get('error'):
         return None
@@ -497,16 +508,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                             or result["status"] == "COMPLETE" and len(sizes) != len(certified_layers)):
                         raise RuntimeError("EXTERNAL_EXECUTION_CERTIFIED_LAYER_MISMATCH")
                 if save_all_states:
-                    from .traversal_receipt import archive_commit_timestamps, validate_state_archive_prefix
-
-                    archived_sizes = validate_state_archive_prefix(
-                        dict(result, world=world, graph_digest=digest),
-                        [report["_execution_archive"] for report in reports],
-                    )
-                    result['state_archive'] = {'layer_sizes': archived_sizes}
-                    result['layer_committed_seconds'] = archive_commit_timestamps(
-                        reports, len(result['layer_sizes']),
-                    )
+                    _attach_pilot_archive(directory, digest, result, reports)
                 if result.get('physical_peak_bytes_by_rank'):
                     from .gpu_memory import physical_work_identity
 
