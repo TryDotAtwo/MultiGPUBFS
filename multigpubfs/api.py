@@ -20,7 +20,7 @@ from .csr import (
     _csr_route_policy, _record_csr_route, collect_csr_result,
 )
 from .execution_cache import (
-    archive_pilot_failed, cache_pressure_policy, execution_pressure, record_pressure_replay,
+    archive_pilot_failed, bind_dense_xor_reserve, cache_pressure_policy, execution_pressure, record_pressure_replay,
 )
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
@@ -1688,6 +1688,8 @@ class BfsSession:
                                         admitted_owner=deepcopy(restored["admission"][0]),
                                     )
                                 record_pressure_replay(execution_selection, pressure_change)
+                                if stored.get("dense_xor_pilot_geometry"):
+                                    bind_dense_xor_reserve(execution_selection, live)
                                 for field in tuple(execution_selection):
                                     if field.startswith("_execution_cache_"):
                                         execution_selection.pop(field)

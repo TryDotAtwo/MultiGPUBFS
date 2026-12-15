@@ -45,6 +45,24 @@ def record_pressure_replay(evidence, change):
         evidence.setdefault("production_performance_status", "UNVERIFIED_PRESSURE")
 
 
+def bind_dense_xor_reserve(evidence, inventory):
+    """Bind the admission allowance of a warm NCCL session to this launch only."""
+    pilot = evidence.get("selected_dense_xor_allocation")
+    if (not pilot or not inventory or len(inventory) != len(pilot)
+            or evidence.get("reused") is not True
+            or (evidence.get("live_admission") or {}).get("status") != "EXACT_SELECTED_PLAN_READMITTED"):
+        return
+    reserves = []
+    for row, measured in zip(inventory, pilot):
+        cold = row.get("cold_additional_reserve_bytes")
+        warm = row.get("additional_reserve_bytes")
+        if (row.get("nccl_warmed") is not True or type(cold) is not int or type(warm) is not int
+                or not 0 < warm < cold or measured.get("reserve_bytes") != cold):
+            return
+        reserves.append(warm)
+    evidence["production_warm_reserve_bytes_by_rank"] = reserves
+
+
 def archive_pilot_failed(evidence):
     # Some candidates return before the selector classifies a capacity stop.
     # Their missing output can also change the ranking once disk space returns.

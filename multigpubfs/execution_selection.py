@@ -2301,12 +2301,24 @@ def confirms_execution(selection, report):
                    == _compact_hash_rank_geometry(geometry, pilot_pin))
         allocation = selection.get("selected_dense_xor_allocation")
         if allocation and coordinate_phase is not None and selection["status"] == "MEASURED":
+            # NCCL allocations already reduce free memory in a warm session.
+            # Only the allowance changes. Compare every allocated byte as before.
+            reserves = selection.get("production_warm_reserve_bytes_by_rank")
+            if reserves is not None:
+                if (selection.get("reused") is not True or len(reserves) != len(allocation)
+                        or (selection.get("cache_decision") or {}).get("status") != "HIT"):
+                    return False
+                allocation = [dict(row, reserve_bytes=value) for row, value in zip(allocation, reserves)]
             bound = (same_admission and bool(queues and batches)
                      and requested_contract in (None, "LAYER_COUNTS")
                      and _same_dense_launch_shape(geometry, live)
                      and allocation == _dense_xor_allocation(report, coordinate_phase))
             selection["production_dense_allocation_confirmed"] = bound
             matches = bound
+            if bound and reserves is not None:
+                selection.update(production_performance_status="UNVERIFIED_PRESSURE", speed_status="UNVERIFIED",
+                                 public_balanced_slowdown_status="UNVERIFIED")
+                selection["live_admission"].update(reserve_changed=True, comparison_scope="ORIGINAL_PILOT_ONLY")
             if bound and live != geometry:
                 selection["production_legacy_capacity_by_rank"] = [row["capacity"] for row in live]
                 selection.setdefault("production_performance_status", "UNVERIFIED_AUTO_CAPACITY")

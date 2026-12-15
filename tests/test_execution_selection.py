@@ -4785,6 +4785,25 @@ def test_wide_binary_pull_completes_a_basis_comparison_when_push_times_out(monke
         arm = SimpleNamespace(memory=SimpleNamespace(backend="permutation_bitmap"))
         cached = api._cached_launch_geometry(production, arm, replay)
         assert cached["dense_xor_pilot_geometry"] == [geometry, geometry]
+        from multigpubfs.execution_cache import bind_dense_xor_reserve
+
+        warm = deepcopy(production)
+        inventory = [dict(nccl_warmed=True, additional_reserve_bytes=256 << 20,
+                          cold_additional_reserve_bytes=2 << 30) for _ in range(2)]
+        for row in warm["segment_memory_by_rank"]:
+            row["reserve_bytes"] = 256 << 20
+        hit = dict(deepcopy(evidence), reused=True, cache_decision={"status": "HIT"},
+                   live_admission={"status": "EXACT_SELECTED_PLAN_READMITTED"})
+        assert not confirms_execution(deepcopy(hit), warm)
+        bind_dense_xor_reserve(hit, inventory)
+        assert confirms_execution(hit, warm)
+        assert hit["live_admission"]["reserve_changed"] and hit["production_dense_allocation_confirmed"]
+        assert hit["speed_status"] == hit["public_balanced_slowdown_status"] == "UNVERIFIED"
+        assert hit["selected_dense_xor_allocation"][0]["reserve_bytes"] == 2 << 30
+        for change in (dict(reserve_bytes=1), dict(transport_allocated_bytes=1)):
+            mismatch = deepcopy(warm)
+            mismatch["segment_memory_by_rank"][1].update(change)
+            assert not confirms_execution(deepcopy(hit), mismatch)
         for change in (dict(capacity_limit_per_rank=1024), dict(legacy_plan_capacity_is_not_the_segment_limit=False),
                        dict(bitmap_storage_bytes=1), dict(transport_device_peak_bytes=1), dict(owner_lanes=2),
                        dict(admitted_batch=511), dict(actual_queue_capacity=4095), dict(reserve_bytes=0),
