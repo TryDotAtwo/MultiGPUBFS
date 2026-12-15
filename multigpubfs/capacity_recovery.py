@@ -5,6 +5,13 @@ import tempfile
 import time
 
 
+_ALLOCATION_STOPS = {
+    "cuda_allocation": "SEGMENT_CUDA_ALLOCATION",
+    "descriptor_budget": "DESCRIPTOR_MEMORY_BUDGET",
+    "descriptor_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+}
+
+
 def capacity_stop(report):
     """An ordinary failure, cancellation or an uncommitted layer is never retry evidence."""
     if not isinstance(report, dict) or report.get("status") != "INCOMPLETE":
@@ -26,6 +33,8 @@ def capacity_stop(report):
             continue
         if detail.get("reason") in _HASH_CAPACITY_STOPS:
             return _HASH_CAPACITY_STOPS[detail["reason"]]
+        if detail.get("reason") in _ALLOCATION_STOPS:
+            return _ALLOCATION_STOPS[detail["reason"]]
         if detail.get("detail") in _COLD_STORAGE_LIMITS.values():
             return detail["detail"]
     return None
@@ -71,7 +80,7 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
         if kind == "bitmap":
             return (1, (arm.rank_domain or 2**64) * int(arm.memory.workers.dense_color_bits or 3))
         if kind == "cold":
-            return (5, 0)
+            return (5, int(_storage(key, arm)[1] == "disk"))
         if arm.memory.workers.affine_packed or arm.memory.workers.hash_index_host_bytes not in (None, "0"):
             return (2, 0)
         return (4, int(arm.preset != "maxmemory"))
@@ -150,7 +159,10 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             try:
                 result = launch(arm, trial, remaining)
             except NativeGraphAdmissionError as exc:
-                if exc.native_code not in EXECUTION_MEMORY_REFUSALS or exc.drained_rank_output != trial:
+                if exc.native_code not in EXECUTION_MEMORY_REFUSALS:
+                    raise
+                if trial.exists() and (exc.drained_rank_output != trial.absolute()
+                                       or (trial / "report.json").exists()):
                     raise
                 attempts.append(dict(candidate=candidate, status="REFUSED", reason=exc.native_code))
                 continue

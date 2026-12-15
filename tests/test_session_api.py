@@ -2817,6 +2817,12 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
     stop = dict(status="INCOMPLETE", reason="RESOURCE_10", graph_digest="g", layer_sizes=[1, 8, 17],
                 segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=2, reason="segment_budget"))])
     assert capacity_stop(stop) == "SEGMENT_MEMORY_BUDGET"
+    for native_reason in ("descriptor_budget", "descriptor_cuda_allocation", "cuda_allocation"):
+        detail = dict(reason=native_reason, completed_depth=2)
+        limited = dict(stop, segment_memory_by_rank=[dict(resource_detail=detail)])
+        assert capacity_stop(limited)
+        assert capacity_stop(dict(limited, layer_sizes=[1, 8])) is None
+        assert capacity_stop(dict(limited, reason="CANCELLED")) is None
     for reason in ("TIME_LIMIT", "CANCELLED", "STATE_ARCHIVE_LAYER", "STATE_ARCHIVE_DISK_BUDGET"):
         assert capacity_stop(dict(stop, reason=reason)) is None
     calls = []
