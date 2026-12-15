@@ -4578,6 +4578,76 @@ def test_compiled_coordinate_binary_pull_requires_executed_policy_and_its_push_c
         assert not confirms_execution(evidence, production)
 
 
+@pytest.mark.parametrize("fault", [None, "timed-prefix", "partial", "missing-push", "wrong-program"])
+def test_completed_coordinate_pull_can_recover_timeout_without_a_speed_claim(fault):
+    from dataclasses import replace
+    from math import comb
+    from multigpubfs import memory_admission as policy
+
+    width = 16
+    domain = 1 << width
+    graph = GraphDefinition.permutation(
+        [[i ^ int(i // 2 == bit) for i in range(2 * width)] for bit in range(width)], [0, 1] * width,
+    )
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "cyclic")
+    push, pull = f"{codec.candidate}_binary", f"{codec.candidate}_binary_pull"
+    identity = [[int(i == j) for j in range(width)] for i in range(width)]
+    certificate = dict(prime=2, basis=identity, move_linear=[identity] * width,
+                       move_deltas=identity, domain=domain, full_reachable_orbit_certified=True)
+    program = policy.affine_binary_program(certificate)
+    recipes = {key: replace(template, certificate=certificate, operator_certificate=program,
+                            logical_owners=(0, 1)).evidence()
+               for key, template in policy.coordinate_dense_recipes(codec).items() if key in (push, pull)}
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=domain, state_bytes=8)
+    sizes = [comb(width, depth) for depth in range(width + 1)]
+
+    def launch(key, _target, depth, _deadline):
+        if key == "current" and fault == "timed-prefix":
+            return dict(status="INCOMPLETE", reason="DEADLINE", layer_sizes=sizes[:8],
+                        layer_committed_seconds=list(range(8)))
+        if key != pull:
+            raise ProfileBudgetExpired("pilot deadline")
+        ranks = _mixed_pull_ranks(domain, moves=width)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=certificate,
+                        bitmap_affine_binary_generation=program, bitmap_storage_bits_per_state=3,
+                        bitmap_storage_bytes=24 * (domain // 128), actual_queue_capacity=4096,
+                        dense_first_pull_depth=4, dense_pull_layers=2, dense_pull_exchange="all_gather",
+                        dense_pull_action="xor", dense_pull_peer_planes_per_rank=1,
+                        dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
+            rank["packet_transport"]["mixed_rank_action"] = False
+        if fault == "wrong-program":
+            ranks[-1].pop("bitmap_affine_binary_generation")
+        partial = fault == "partial"
+        return dict(status="INCOMPLETE" if partial else "COMPLETE",
+                    reason="PROFILE_LAYER_LIMIT" if partial else "FRONTIER_EXHAUSTED",
+                    layer_sizes=sizes[:depth + 1], bfs_seconds=1.0, world=2,
+                    rank_plans=[geometry] * 2, segment_memory_by_rank=ranks)
+
+    candidates = ("current", pull) if fault == "missing-push" else ("current", push, pull)
+    winner, evidence = choose_execution(
+        graph, candidates, "balanced", monotonic() + 3, launch,
+        dense_domains={push: domain, pull: domain}, dense_recipes=recipes,
+        pilot_depth=10 if fault == "partial" else width + 1,
+    )
+    if fault not in (None, "timed-prefix"):
+        assert winner == "current"
+        return
+    assert winner == pull and evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+    assert evidence["speed_status"] == "UNVERIFIED" and "compared_seconds" not in evidence
+    assert evidence["unmeasured_pull_control"] == dict(candidate=push, reason="ProfileBudgetExpired")
+    assert evidence["completed_candidate_layer_sizes"] == sizes
+    production = launch(pull, None, width + 1, None)
+    assert confirms_execution(evidence, production)
+    assert evidence["production_direct_rank_confirmed"] and evidence["production_geometry_confirmed"]
+    assert evidence["production_performance_status"] == "UNVERIFIED"
+    production["segment_memory_by_rank"][-1]["actual_queue_capacity"] //= 2
+    assert not confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][-1]["actual_queue_capacity"] *= 2
+    production["segment_memory_by_rank"][-1].pop("bitmap_affine_binary_generation")
+    assert not confirms_execution(evidence, production)
+
+
 @pytest.mark.parametrize("canonical_grouped", [False, True])
 def test_composed_layout_pull_preserves_both_controls_and_transitive_dependencies(canonical_grouped):
     from multigpubfs import execution_selection as selection

@@ -1056,9 +1056,9 @@ class BfsSession:
                 execution_selection["production_prefix_confirmed"] = confirmed
                 if execution_cache_key is None:
                     return
-                if not confirmed:
-                    execution_selection["cache_store"] = {"status": "NOT_STORED",
-                                                          "reason": "PRODUCTION_PREFIX_OR_RECIPE_UNVERIFIED"}
+                if not confirmed or execution_selection["status"] == "COMPLETION_FALLBACK_UNVERIFIED":
+                    reason = "UNVERIFIED_SPEED" if confirmed else "PRODUCTION_PREFIX_OR_RECIPE_UNVERIFIED"
+                    execution_selection["cache_store"] = {"status": "NOT_STORED", "reason": reason}
                     self._execution_profiles.pop(execution_cache_key, None)
                     return
                 if save_all_states and archive_pilot_failed(execution_selection):

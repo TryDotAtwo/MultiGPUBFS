@@ -2436,12 +2436,25 @@ def _loop_route_checkpoints(report, totals):
     return None
 
 
+def _uncompared_coordinate_pull(selection, selected):
+    """A complete, verified scalar Pull can prove coverage without proving speed."""
+    control = selection.get("unmeasured_pull_control", {})
+    return (selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED"
+            and selection.get("speed_status") == "UNVERIFIED"
+            and selected == selection.get("completed_candidate")
+            and selected in DENSE_COORDINATE_PULL_CONTROLS and selected not in DENSE_LAYOUT_CONTROLS
+            and not DENSE_COORDINATE_RECIPES[selected].grouped_pull
+            and control.get("candidate") == DENSE_COORDINATE_PULL_CONTROLS[selected]
+            and control.get("reason") in _PILOT_TIMEOUTS)
+
+
 def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
-    if selected in DENSE_COORDINATE_PULL_CONTROLS:
+    completion_pull = _uncompared_coordinate_pull(selection, selected)
+    if selected in DENSE_COORDINATE_PULL_CONTROLS and not completion_pull:
         comparison = selection.get("coordinate_pull_comparisons", {}).get(selected)
         if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
             return False
@@ -2634,7 +2647,17 @@ def confirms_execution(selection, report):
             return False
     expected = tuple(selection.get("matched_layer_sizes", ()))
     dormant_pull = selection["status"] == DORMANT_MIXED_PULL_STATUS
-    if selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
+    if completion_pull:
+        expected = completed_sizes
+        selection["production_performance_status"] = "UNVERIFIED"
+        if (not expected or not coordinate_phase.get("pull") or report.get("reason") not in _FULL_REASONS
+                or not selection.get("selected_rank_geometry")
+                or not selection.get("selected_admitted_batches")
+                or not selection.get("selected_admitted_queue_capacities")
+                or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
+            return False
+        selection["production_pull_layers_by_rank"] = _dense_pull_layers_by_rank(report)
+    elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
     if selected in DENSE_COORDINATE_RECIPES:
@@ -2661,7 +2684,7 @@ def confirms_execution(selection, report):
         selection["production_direct_rank_confirmed"] = confirmed
         if not confirmed:
             return False
-    pilot_complete = selection["scope"] == "FULL_BFS"
+    pilot_complete = completion_pull or selection["scope"] == "FULL_BFS"
     _check_prefix(actual, complete, expected, pilot_complete)
     if pilot_contract == "STATE_ARCHIVE":
         archive = report.get("state_archive")
@@ -2972,7 +2995,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if not isinstance(result.get(key), dict):
                 control = _dense_pull_control(selected, candidates)
                 selected = result["selected"] = control if control in candidates else base
-        if selected in DENSE_COORDINATE_PULL_CONTROLS:
+        if selected in DENSE_COORDINATE_PULL_CONTROLS and not _uncompared_coordinate_pull(result, selected):
             comparison = result.get("coordinate_pull_comparisons", {}).get(selected)
             if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
                 control = DENSE_COORDINATE_PULL_CONTROLS[selected]
@@ -3464,6 +3487,24 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 or not attempt["archive_pilot_output_verified"]):
             attempt["comparison_excluded"] = "REDUCED_GENERATOR_ARCHIVE_COMPARISON_UNVERIFIED"
             del reports[candidate]
+    # A timed-out Push cannot establish the relative speed of its Pull.
+    # When the only usable alternative actually exhausted the exact domain,
+    # keep it as a completion fallback. Never substitute missing, rejected,
+    # dormant or merely prefix-only controls for a performance comparison.
+    if preset == "balanced" and not save_all_states and len(reports.keys() - {base}) == 1:
+        candidate, = reports.keys() - {base}
+        row = reports[candidate]
+        control = DENSE_COORDINATE_PULL_CONTROLS.get(candidate)
+        timeouts = {attempt["candidate"]: attempt["reason"] for attempt in evidence["attempts"]
+                    if attempt["reason"] in _PILOT_TIMEOUTS and not attempt.get("comparison_excluded")}
+        if (base in timeouts and control in timeouts and candidate not in DENSE_LAYOUT_CONTROLS
+                and not DENSE_COORDINATE_RECIPES[candidate].grouped_pull
+                and row["cyclic_phase_rank"].get("pull")
+                and row["scope"] == "FULL_BFS" and row["states"] == dense_domains.get(candidate)
+                and row.get("rank_geometry") and row.get("admitted_batches")
+                and row.get("admitted_queue_capacities")):
+            return finish_completed(row, dict(candidate=base, reason=timeouts[base]),
+                                    unmeasured_pull_control=dict(candidate=control, reason=timeouts[control]))
     if base not in reports:
         baseline_stop = next((
             attempt for attempt in evidence["attempts"]
