@@ -530,6 +530,7 @@ class BfsSession:
         self._path_ran = False
         self._csr_resident_active = False
         self._execution_profiles = {}
+        self._resident_bfs_preset = None
 
     def __enter__(self):
         global _active_session
@@ -556,6 +557,7 @@ class BfsSession:
             self._packet_address = None
             self._csr_resident_active = False
             self._execution_profiles.clear()
+            self._resident_bfs_preset = None
             try:
                 return scope.__exit__(*exc)
             finally:
@@ -941,8 +943,24 @@ class BfsSession:
                             graph, paths, output, preset, started, deadline,
                             save_all_states=save_all_states, backend=backend,
                         )
+            # A segmented traversal trims the previous request's inactive
+            # pool at entry. Across presets, do that before *any* inventory,
+            # isolated pilot or NVML window. Same-preset hits keep their arena.
+            handoff = (self._tune == "auto" and not manual
+                       and self._resident_bfs_preset not in (None, preset))
+
+            def finish(report, policy):
+                if handoff:
+                    policy["released_idle_storage_from_preset"] = self._resident_bfs_preset
+                self._resident_bfs_preset = (
+                    preset if policy["memory_backend"] in ("segmented24", "permutation_bitmap") else None
+                )
+                return _traversal_result(graph, output, report, policy)
+
             if cluster is not None:
                 settings = {"native_options": manual} if manual else {}
+                if handoff:
+                    settings["_release_idle_traversal"] = True
                 if save_all_states:
                     settings["save_all_states"] = True
                 settings["_selection_deadline"] = selection_deadline
@@ -954,11 +972,13 @@ class BfsSession:
                     policy["profile_registry"] = report["cluster_profile_registry"]
                 if preset == "maxmemory":
                     _record_capacity_policy(policy, report)
-                return _traversal_result(graph, output, report, policy)
+                return finish(report, policy)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
             self._release_path_memory()
             self._pool.release_nearest_memory()
+            if handoff:
+                self._pool.release_traversal_memory()
             native, env = self._native_runtime()
             if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
                 env = dict(env)
@@ -1593,7 +1613,7 @@ class BfsSession:
                             execution_cache_key = (None if save_all_states and archive_filesystem is None else identity)
                             saved = cached_execution(execution_cache_key)
                             execution_cache_pressure = _execution_pressure(live)
-                            if saved is None:
+                            if saved is None and not handoff:
                                 self._pool.release_memory()
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                        for row in live):
@@ -1764,7 +1784,7 @@ class BfsSession:
                 policy["profile_registry"] = registry_run_receipt(profile_status, expected, report)
             if preset == "maxmemory":
                 _record_capacity_policy(policy, report)
-            return _traversal_result(graph, output, report, policy)
+            return finish(report, policy)
 
     bfs = traverse
 

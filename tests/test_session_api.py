@@ -1787,6 +1787,46 @@ def test_session_hash_strategy_respects_preset_and_capabilities(
         assert policy["capacity_slowdown_status"] == "UNVERIFIED"
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_preset_switch_trims_only_on_handoff_before_native_work(tmp_path, monkeypatch, external):
+    from types import SimpleNamespace
+    from multigpubfs import cluster, execution_selection, generic_session
+
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 4093), ([1, 0, 1, 1], 4093)], [1, 0])
+    events = []
+    monkeypatch.setattr(execution_selection, "selection_budget_expired", lambda *_: True)
+
+    def launch(_graph, output, **_options):
+        output.mkdir()
+        (output / "states.json").write_text(json.dumps({"current": [[1, 0]]}))
+        return {"status": "INCOMPLETE", "layer_sizes": [1], "cluster_memory_backend": "segmented24"}
+
+    def remote(_session, graph, output, _preset, _seconds, **options):
+        if options.get("_release_idle_traversal"):
+            events.append("release")
+        events.append("prepare")
+        return launch(graph, output)
+
+    def native(*_args, **_options):
+        events.append("prepare")
+        return "native", {}
+
+    if external:
+        peer = SimpleNamespace(traverse=remote, _validate_session=lambda _: None)
+        monkeypatch.setattr(cluster, "current_cluster", lambda: peer)
+    else:
+        monkeypatch.setattr(api, "native_runtime", native)
+        monkeypatch.setattr(api, "_require_memory_backend", lambda *_: {"segmented_warp_hash_safe_v1": True})
+        monkeypatch.setattr(api, "run_graph", launch)
+        monkeypatch.setattr(generic_session.Pool, "release_traversal_memory", lambda _: events.append("release"))
+    with open_session(devices=[0, 1], output_root=tmp_path) as session:
+        for preset, old in (("balanced", None), ("balanced", None),
+                            ("maxmemory", "balanced"), ("balanced", "maxmemory")):
+            result = session.bfs(graph, preset=preset)
+            assert result.report["session_policy"].get("released_idle_storage_from_preset") == old
+    assert events == ["prepare", "prepare", "release", "prepare", "release", "prepare"]
+
+
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
 def test_session_nearest_uses_certified_xor_word_without_cuda(tmp_path, monkeypatch, direction):
     from multigpubfs.api import BfsSession

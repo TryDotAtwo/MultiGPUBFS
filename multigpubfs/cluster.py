@@ -362,6 +362,10 @@ class Cluster:
                      if self.placement.rank == 0 else time.monotonic() + startup["seconds"])
         selection_deadline = initial_selection_deadline(job["tune"], job["max_seconds"], deadline=inherited)
         self.close_path()
+        if job.get("release_idle_traversal"):
+            # The coordinator made the same handoff request for every rank.
+            # The regular inventory collective follows all release ACKs.
+            self._release_traversal_memory()
         from .api import _traversal_exchange_env
         from .traversal_receipt import completed_archive_rank_bytes
         from .autotune import _configuration_digest
@@ -1167,6 +1171,15 @@ class Cluster:
                                                       cache_pressure_change=pressure_change)
                         execution_admission = reused
                     elif can_profile:
+                        # Standalone trials cannot borrow the resident workers'
+                        # cached buffers. Match local miss handling. The shared
+                        # inventory makes this a single all-rank decision.
+                        if not job.get("release_idle_traversal") and any(
+                                row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
+                                for row in inventory):
+                            self._release_traversal_memory()
+                            load_inventory(refresh=True, receipt="pre-pilot-released-inventory",
+                                           deadline=catalog_control_deadline)
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
@@ -1629,11 +1642,13 @@ class Cluster:
         return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
-                 orbit_request=None, _selection_deadline=None):
+                 orbit_request=None, _selection_deadline=None, _release_idle_traversal=False):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
                "tune": "off" if native_options or orbit_request is not None else session._tune, "max_seconds": max_seconds,
                "preset": preset, "native_options": native_options}
+        if _release_idle_traversal:
+            job["release_idle_traversal"] = True
         from .execution_selection import initial_selection_deadline
 
         deadline = initial_selection_deadline(job["tune"], max_seconds, deadline=_selection_deadline)

@@ -825,6 +825,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     def profile(_graph, _native, envs, _preset, fallback, _inventory, cluster, deadline,
                 *, candidates, geometry_by_arm, **_):
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
+        assert not any(row.get("pool_reusable_bytes") for row in _inventory)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         observed["pilot"].append((cluster.placement.rank, deadline))
         evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
@@ -897,10 +898,24 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *_args: live_plan)
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: baseline)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
-    monkeypatch.setattr(Cluster, "inventory", lambda _s, _n, _e, device: {
-        "device": device, "free_bytes": 10 << 30, "physical_free_bytes": physical_free,
-        "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
-    })
+    # Idle storage on just one rank must trigger a collective release and
+    # refreshed physical inventory on a miss. A hit keeps the arena.
+    idle = {1} if archive else set()
+    releases = []
+
+    def release(peer):
+        releases.append(peer.placement.rank)
+        idle.discard(peer.placement.rank)
+
+    def inventory(peer, _native, _env, device, **_):
+        return {
+            "device": device, "free_bytes": 10 << 30, "physical_free_bytes": physical_free,
+            "pool_reusable_bytes": (1 << 29) if peer.placement.rank in idle else 0,
+            "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0,
+        }
+
+    monkeypatch.setattr(Cluster, "_release_traversal_memory", release)
+    monkeypatch.setattr(Cluster, "inventory", inventory)
 
     port = _port()
     session_id = "geometry-challenger"
@@ -913,6 +928,10 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         session = open_session(gpus=2)
         report = peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None,
                                    save_all_states=archive)
+        assert sorted(releases) == ([0, 1] if archive else [])
+        releases.clear()
+        if archive:
+            idle.add(1)
         assert len(observed["derive"]) == 1 and observed["derive"] == observed["preflight"]
         assert sorted(rank for rank, _ in observed["pilot"]) == [0, 1]
         assert dict(observed["pilot"])[0] == observed["derive"][0]
@@ -965,6 +984,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
             if archive:
                 assert repeated["execution_selection"]["production_archive_prefix_confirmed"]
                 assert repeated["execution_selection"]["cache_decision"]["status"] == "HIT"
+                assert not releases and idle == {1}
                 from multigpubfs import cluster
                 original_volume = cluster._archive_volume
 
@@ -973,7 +993,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
                 monkeypatch.setattr(cluster, "_archive_volume", pressure)
                 changed = peers[0].traverse(session, graph, tmp_path / "tight", "balanced", None,
-                                            save_all_states=True)
+                                            save_all_states=True, _release_idle_traversal=True)
+                assert sorted(releases) == [0, 1] and not idle
                 assert changed["execution_selection"]["cache_decision"]["reason"] == "ARCHIVE_DISK_RESERVE_REFUSED"
             else:
                 changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
