@@ -169,6 +169,28 @@ def test_maxmemory_coordinate_routes_share_proof_but_keep_distinct_collective_id
     assert not catalog("balanced", env={"MGBFS_SEGMENT_QUEUE_CAP": "32"})
     assert not catalog("maxmemory", env={policy.DENSE_AFFINE_SPARSE_ENV: "1"})
 
+    # A valid certificate for one backend also bounds the number of parents
+    # expanded by a different storage backend. A hash may put all 81 on one
+    # rank. The implicit capacity route and explicit queues keep precedence.
+    def portfolio(memory, *, env=None, include_proof=True):
+        return policy.compile_traversal_arms(
+            graph, "maxmemory", memory, lambda _: memory, features, env or {},
+            balanced_key="balanced_default", automatic=True, compact_allowed=True,
+            save_all_states=True, world=2,
+            coordinate_arms=(plans[key], plans[normal]) if include_proof else (),
+        )
+
+    for backend in ("segmented24", "permutation_bitmap"):
+        default = policy.TraversalMemory(backend, "atomic", "DEFAULT", {})
+        auto = portfolio(default)
+        assert auto["balanced_default"].memory.launch_options == {"queue_capacity": 81 * graph.generator_count}
+        assert auto[normal].memory.launch_options["queue_capacity"] == ceiling
+        assert auto["capacity_default"].memory == default
+        assert portfolio(default, include_proof=False)["balanced_default"].memory == default
+        assert portfolio(default, env={"MGBFS_SEGMENT_QUEUE_CAP": "96"})["balanced_default"].memory == default
+        explicit = replace(default, launch_options={"queue_capacity": 128})
+        assert portfolio(explicit)["balanced_default"].memory == explicit
+
     request = policy.TraversalRequest.build(
         graph, "maxmemory", "auto", policy.TraversalOutput.LAYER_COUNTS,
         features, {}, {}, world=2, compact_allowed=True,

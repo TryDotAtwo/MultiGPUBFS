@@ -3345,6 +3345,35 @@ def _cold_history_arm(graph, preset, budget, capabilities):
     return TraversalArm(memory, preset)
 
 
+def _bound_ordinary_queues(arms, graph, dense_geometry):
+    """Share a certified reachability bound with ordinary full-BFS producers.
+
+    The same start and labelled action underlie all arms. Every reachable
+    state has an injective coordinate in *each* certified domain, even if
+    some positions in that domain are unreachable. A hash owner can get
+    every parent, so its safe bound does not divide by ranks or shards.
+    """
+    domains = [arm.rank_domain for arm in arms.values()
+               if isinstance(arm.recipe, DenseTraversalRecipe)]
+    if dense_geometry is not None:
+        domains.append(dense_geometry[0])
+    rows = min((d for d in domains if type(d) is int and d > 0), default=None)
+    if rows is None:
+        return
+    edges = rows * graph.generator_count
+    if not 0 < edges < (1 << 20):
+        return
+    for key, arm in arms.items():
+        memory = arm.memory
+        options = memory.launch_options
+        # Leave Dense and its later owner/layout controls together. Certified
+        # cyclic Dense already has a tighter bound from its local rank space.
+        if (arm.preset != "balanced" or memory.backend not in ("segmented24", "permutation_bitmap")
+                or options.get("bitmap_frontier") == "dense" or "queue_capacity" in options):
+            continue
+        arms[key] = replace(arm, memory=replace(memory, launch_options=dict(options, queue_capacity=edges)))
+
+
 def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, *,
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
@@ -3501,6 +3530,8 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             if cold_reduction:
                 workers = replace(cold.memory.workers, reduce_generators="1")
                 arms[COLD_HISTORY_REDUCED_ARMS[key]] = replace(cold, memory=replace(cold.memory, workers=workers))
+    if automatic and not explicit_frontier_environment(env):
+        _bound_ordinary_queues(arms, graph, dense_geometry)
     return arms
 
 
