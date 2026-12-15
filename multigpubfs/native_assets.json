@@ -487,6 +487,48 @@
       "size": 16839018,
       "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-pip-20261121-v41/cuda-sm86.tar.gz"
     },
+    "cuda-sm86-bc5be5e03b6e-10eae62a75ca": {
+      "build": {
+        "actions_wheel": {
+          "artifact_digest": "sha256:6d7f986ba27191ad2951fbfba52a4ce39cd8821e87917b4e013b25575c1e5477",
+          "artifact_id": 16882240236,
+          "artifact_name": "native-pip-wheel",
+          "artifact_size_in_bytes": 336903269,
+          "download_sha256": "6d7f986ba27191ad2951fbfba52a4ce39cd8821e87917b4e013b25575c1e5477",
+          "download_size": 336903269,
+          "package_source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb",
+          "repository": "TryDotAtwo/MultiGPUBFS",
+          "run_id": 49543274191,
+          "wheel": "multigpubfs-0.2.0.dev45-py3-none-linux_x86_64.whl",
+          "wheel_sha256": "61a082e1afc5d79831b53d308c8198b58b810a655701fae222a7eb05239c9088",
+          "wheel_size": 336898737,
+          "workflow": ".github/workflows/package-native.yml"
+        },
+        "architectures": [
+          86
+        ],
+        "cuda_cmake_blob": "96b7d974802366e49942db643147dbbd7cca0e95",
+        "cuda_kernel_source_sha256": "6df06ea112b1c9265c7d6284c7d05f780534e9e35e716af59abd2e8caa13c0fb",
+        "cuda_source_tree": "b981a6ce559fa709fb228f919c0d11b1f4ed0c72",
+        "cuda_toolkit": "12.9.86",
+        "package_source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb",
+        "packaged_sha256": "1c4b30759e632a1d8e7d379f026aad25489b33a7d0b291760ff89be7f45c8a82",
+        "ptx_architectures": [],
+        "runtime": "Shared",
+        "scope": "Unmodified checked Actions-wheel bytes; GPU execution acceptance is separate",
+        "source_commit": "bc5be5e03b6e59d58fcf698601ebd660bbf3c5ba"
+      },
+      "files": {
+        "libmgbfs_cuda.so": {
+          "mode": 420,
+          "sha256": "1c4b30759e632a1d8e7d379f026aad25489b33a7d0b291760ff89be7f45c8a82",
+          "size": 64717272
+        }
+      },
+      "sha256": "8aa5985f0c0264d4635c53518127365186d5771744ca67779c10e6630cf0f7e3",
+      "size": 30197954,
+      "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261215-r2/cuda-sm86-bc5be5e03b6e-10eae62a75ca.tar.gz"
+    },
     "cuda-sm86-dfa46ca1e26d-7fd457fa2ff7": {
       "build": {
         "actions_wheel": {
@@ -976,6 +1018,40 @@
       "size": 2696573,
       "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261214/native-executable-d4e2d0e4a6e2.tar.gz"
     },
+    "native-executable-sm86-10eae62a75ca": {
+      "build": {
+        "actions_wheel": {
+          "artifact_digest": "sha256:6d7f986ba27191ad2951fbfba52a4ce39cd8821e87917b4e013b25575c1e5477",
+          "artifact_id": 16882240236,
+          "artifact_name": "native-pip-wheel",
+          "artifact_size_in_bytes": 336903269,
+          "download_sha256": "6d7f986ba27191ad2951fbfba52a4ce39cd8821e87917b4e013b25575c1e5477",
+          "download_size": 336903269,
+          "package_source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb",
+          "repository": "TryDotAtwo/MultiGPUBFS",
+          "run_id": 49543274191,
+          "wheel": "multigpubfs-0.2.0.dev45-py3-none-linux_x86_64.whl",
+          "wheel_sha256": "61a082e1afc5d79831b53d308c8198b58b810a655701fae222a7eb05239c9088",
+          "wheel_size": 336898737,
+          "workflow": ".github/workflows/package-native.yml"
+        },
+        "cuda_toolkit": "12.9.86",
+        "package_source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb",
+        "packaged_sha256": "6e627c51415f982ab61c775fd5fa1c4127475cc004e274fd33669c156f3e727d",
+        "scope": "Unmodified checked Actions-wheel bytes; GPU execution acceptance is separate",
+        "source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb"
+      },
+      "files": {
+        "bin/mgbfs": {
+          "mode": 493,
+          "sha256": "6e627c51415f982ab61c775fd5fa1c4127475cc004e274fd33669c156f3e727d",
+          "size": 7797256
+        }
+      },
+      "sha256": "19303fa3432e01191ffa71c55222e93e3ab1ff73f45933c224bef81892a7c858",
+      "size": 2696959,
+      "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261215-r2/native-executable-sm86-10eae62a75ca.tar.gz"
+    },
     "native-executable-universal-7fd457fa2ff7": {
       "build": {
         "actions_wheel": {
@@ -1014,7 +1090,7 @@
   "diagnostics": {},
   "driver_minimum": 12000,
   "executable": "native-executable",
-  "id": "native-runtime-universal-20261215",
+  "id": "native-runtime-sm86-20261215-r2",
   "native_metadata": {
     "bundled_runtime": [
       {
@@ -1058,7 +1134,7 @@
     "70": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7",
     "75": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7",
     "80": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7",
-    "86": "cuda-sm86-dfa46ca1e26d-7fd457fa2ff7",
+    "86": "cuda-sm86-bc5be5e03b6e-10eae62a75ca",
     "89": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7",
     "90": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7",
     "universal": "cuda-universal-7fd457fa2ff7-7fd457fa2ff7"
@@ -1084,11 +1160,11 @@
     }
   ],
   "runtime_profiles": {
-    "cuda-sm86-dfa46ca1e26d-7fd457fa2ff7": {
+    "cuda-sm86-bc5be5e03b6e-10eae62a75ca": {
       "diagnostics": {},
-      "executable": "native-executable-7fd457fa2ff7",
+      "executable": "native-executable-sm86-10eae62a75ca",
       "native_metadata": {
-        "native_binary_source_commit": "7fd457fa2ff70ccafcc30955c71252d9d666de0f"
+        "native_binary_source_commit": "10eae62a75ca3e75dab71e6b06149d254a19cfcb"
       }
     },
     "cuda-universal-7fd457fa2ff7-7fd457fa2ff7": {
