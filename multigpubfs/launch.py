@@ -1310,6 +1310,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   spawned_unix=[];soft_ms_by_rank=[]
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   history_root=None
+  if _path_targets is not None:
+   from contextlib import ExitStack
+   from .gpu_memory import sample_local_peak
+   path_sampling=ExitStack()
   try:
    if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise pilot_timeout_error()
    from .generic_session import launch_group_selection
@@ -1319,6 +1323,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     # Preserve the shared mount in admission and recipe identity. Only the
     # submitted jobs use this private directory, including detached pilots.
     history_root=tempfile.mkdtemp(prefix='mgbfs-history-',dir=native_env[_COLD_HISTORY_ENV[0]])
+   if _path_targets is not None:
+    path_sample=path_sampling.enter_context(sample_local_peak(devices,native_env))
    for rank in range(len(devices)):
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
     env=_rank_environment(native_env,devices,rank,output/f'rank-{rank}.phase.json')
@@ -1354,6 +1360,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    _capture_rank_failure(jobs,output,error,when='before_cleanup')
    raise
   finally:
+   if _path_targets is not None:path_sampling.close()
    portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
    preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
                    and (_profile_layers is None or portfolio_pilot) and _path_targets is None)
@@ -1419,7 +1426,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      from .nccl_preflight import bind_communication_group
      bind_communication_group(_active)
     from .generic_session import path_workspace
-    return dict(result, native_workspace={'ranks':[path_workspace(job) for job in jobs]})
+    from .distributed_launch import _with_local_path_peak
+    result=dict(result, native_workspace={'ranks':[path_workspace(job) for job in jobs]})
+    return _with_local_path_peak(result,path_sample,len(devices))
    parts=[_receipt(output/f'rank-{rank}',digest) for rank in range(len(devices))]
    from .traversal_receipt import (merge_rank_traversal, merge_terminal_evidence,
                                   read_terminal_evidence, write_terminal_evidence)

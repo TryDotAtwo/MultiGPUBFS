@@ -2262,11 +2262,40 @@ def test_cpu_fallback_is_unavailable(tmp_path, monkeypatch):
     assert not (tmp_path / "report.json").exists()
 
 
+def test_native_path_local_and_external_peak_require_all_physical_ranks():
+    from multigpubfs.distributed_launch import _physical_peak_fields, _rank_peak, _with_local_path_peak
+
+    sample = dict(scope="NVML", samples=3, pci_bus_ids_by_rank=["gpu1", "gpu0"],
+                  baseline_bytes_by_rank=[101, 202], peak_bytes_by_rank=[901, 802])
+    peaks = [_rank_peak(sample, i) for i in range(2)]
+    external = _physical_peak_fields(peaks)
+    assert external["physical_peak_bytes_by_rank"] == [901, 802]
+    assert _with_local_path_peak({}, sample, 2) == {"production_gpu_memory": external}
+    assert not _physical_peak_fields([peaks[0], None])
+    assert not _physical_peak_fields([peaks[0], peaks[0]])
+    assert not _with_local_path_peak({}, dict(sample, samples=2), 2)
+    assert not _with_local_path_peak({}, dict(sample, error="NVML unavailable"), 2)
+
+
 def test_native_protocol_handoff_uses_the_public_parquet_contract(tmp_path, monkeypatch):
+    from multigpubfs import gpu_memory
+
     graph = GraphDefinition.permutation([[1, 2, 3, 0]], [0, 1, 2, 3])
     targets = [[3, 0, 1, 2], [2, 3, 0, 1], [3, 0, 1, 2]]
+    events = []
+
+    @contextmanager
+    def sample(devices, env):
+        assert devices == (1,)
+        events.append("start")
+        data = {}
+        yield data
+        events.append("stop")
+        data.update(scope="NVML", samples=3, pci_bus_ids_by_rank=["gpu1"],
+                    baseline_bytes_by_rank=[100], peak_bytes_by_rank=[900])
 
     def call(command, **_):
+        events.append("nearest")
         native, operation, query = command
         assert native == "mgbfs" and operation == "graph-path-nearest"
         request = json.loads(Path(query).read_text())
@@ -2276,12 +2305,17 @@ def test_native_protocol_handoff_uses_the_public_parquet_contract(tmp_path, monk
         receipt = dict(status="COMPLETE", stop_reason=None, d_min=2, target_index=1, generator_ids=[0, 0])
         return SimpleNamespace(returncode=0, stdout=json.dumps(receipt), stderr="")
 
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", sample)
     monkeypatch.setattr(path_search.subprocess, "run", call)
     result = path_search.solve(
         graph, targets=targets, output=tmp_path, native=("mgbfs", {}, 1),
         max_lineage_bytes=0,
     )
     assert result.report["backend"] == "native_cuda"
+    assert events == ["start", "nearest", "stop"]
+    assert result.report["production_gpu_memory"] == dict(
+        physical_peak_scope="NVML", physical_devices_by_rank=[f"{socket.gethostname()}:gpu1"],
+        physical_baseline_bytes_by_rank=[100], physical_peak_bytes_by_rank=[900])
     assert result.report["lineage_storage"] == "native_predecessor_scan"
     assert result.report["lineage_peak_bytes"] == 0
     assert result.report["completed_through_length"] == 2
@@ -2781,13 +2815,16 @@ def test_native_forward_window_streams_csr_and_tracks_partial_length(tmp_path, m
     graph = GraphDefinition.permutation([[1, 0], [1, 0]], [0, 1])
     targets = [(1, 0)]
     calls = []
+    nearest_peak = dict(physical_peak_scope="NVML", physical_devices_by_rank=["node:gpu0"],
+                        physical_baseline_bytes_by_rank=[100], physical_peak_bytes_by_rank=[900])
+    window_peak = dict(nearest_peak, physical_baseline_bytes_by_rank=[200], physical_peak_bytes_by_rank=[700])
 
     def fake_launch(graph, output, **config):
         calls.append(config["_path_window"])
         assert config["_path_targets"] == targets
         if config["_path_window"] is None:
             return dict(status="COMPLETE", stop_reason=None, d_min=1,
-                        target_index=0, generator_ids=[0])
+                        target_index=0, generator_ids=[0], production_gpu_memory=nearest_peak)
         assert config["_path_window"] == {"max_length": 1, "disk_budget": 4096}
         rank = output / "rank-0"
         csr = rank / "1.csr"
@@ -2795,19 +2832,25 @@ def test_native_forward_window_streams_csr_and_tracks_partial_length(tmp_path, m
         (csr / "offsets").write_bytes(pack("<QQ", 0, 2))
         (csr / "edges").write_bytes(pack("<QIIQII", 0, 0, 0, 0, 0, 1))
         (rank / "1.targets").write_bytes(pack("<QQ", 0, 0))
-        return path_search._agree_window_receipts([
+        receipt = path_search._agree_window_receipts([
             dict(status="COMPLETE", stop_reason=None, graph_completed_through_depth=1,
                  layer_rows=[1, 1], lineage_peak_bytes=64, lineage_bytes=64, lineage_csr_bytes=48)
         ])
+        if len(calls) == 2:
+            receipt["production_gpu_memory"] = window_peak
+        return receipt
 
     monkeypatch.setattr(launch, "run_graph", fake_launch)
     options = dict(targets=targets, goal_mode="window", native=("mgbfs", {}, (0,), True),
                    max_lineage_bytes=4096, lineage_cache_bytes=0)
     full = path_search.solve(graph, output=tmp_path / "full", **options)
     assert full.report["completed_through_length"] == 1
+    assert full.report["production_gpu_memory_by_phase"] == {"nearest": nearest_peak, "window": window_peak}
+    assert "production_gpu_memory" not in full.report
     assert _records(full) == {(0, (0,)): 1, (0, (1,)): 1}
     partial = path_search.solve(graph, output=tmp_path / "partial", max_paths=1, **options)
     assert partial.report["completed_through_length"] is None
+    assert partial.report["production_gpu_memory_by_phase"] == {"nearest": nearest_peak}
     assert partial.report["stop_reason"] == "PATH_LIMIT"
     assert _records(partial) == {(0, (0,)): 1}
     assert len(calls) == 4

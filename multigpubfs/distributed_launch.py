@@ -125,14 +125,14 @@ def _attach_pilot_archive(directory, digest, result, reports):
     result['layer_committed_seconds'] = archive_commit_timestamps(reports, len(result['layer_sizes']))
 
 
-def _rank_peak(sample):
+def _rank_peak(sample, index=0):
     if sample.get('samples', 0) < 3 or sample.get('error'):
         return None
     return {
         'scope': sample['scope'],
-        'device': f"{socket.gethostname()}:{sample['pci_bus_ids_by_rank'][0]}",
-        'peak': sample['peak_bytes_by_rank'][0],
-        'baseline': sample['baseline_bytes_by_rank'][0],
+        'device': f"{socket.gethostname()}:{sample['pci_bus_ids_by_rank'][index]}",
+        'peak': sample['peak_bytes_by_rank'][index],
+        'baseline': sample['baseline_bytes_by_rank'][index],
     }
 
 
@@ -146,6 +146,17 @@ def _physical_peak_fields(memory):
     return dict(physical_devices_by_rank=devices, physical_peak_scope=scopes.pop(),
                 physical_peak_bytes_by_rank=[sample['peak'] for sample in memory],
                 physical_baseline_bytes_by_rank=[sample['baseline'] for sample in memory])
+
+
+def _with_local_path_peak(receipt, sample, world):
+    """One local NVML poll group, ordered like its native path workers."""
+    if not isinstance(receipt, dict) or sample.get('error'):
+        return receipt
+    if any(len(sample.get(key, ())) != world for key in
+           ('pci_bus_ids_by_rank', 'peak_bytes_by_rank', 'baseline_bytes_by_rank')):
+        return receipt
+    peak = _physical_peak_fields([_rank_peak(sample, index) for index in range(world)])
+    return dict(receipt, production_gpu_memory=peak) if peak else receipt
 
 
 def _execution_graph_plan(native, env, graph_path, directory, inventory, shards, batch=None, *, raise_refusal=False):
@@ -1395,7 +1406,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      command=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(folder/f'rank-{rank}'),str(wire(seconds))]
      job_env=dict(phase_env,RANK=str(rank),WORLD_SIZE=str(world),LOCAL_RANK=str(device),MGBFS_JOB_PHASE_PATH=str(folder/f'rank-{rank}.phase.json'))
      if resident_admission:job_env['MGBFS_GENERIC_VRAM_RESERVE_BYTES']=str(config['additional_reserve_bytes'])
-     if path_targets is None:sample=sampling.enter_context(sample_local_peak((device,),job_env))
+     sample=sampling.enter_context(sample_local_peak((device,),job_env))
      job_env,history_root=private_tmpfs_history(job_env)
      job=cluster.launch_rank(command,job_env,log) if cluster is not None else subprocess.Popen(command,env=job_env,stdout=log,stderr=subprocess.STDOUT)
      if rank==0 and not segmented:
@@ -1452,7 +1463,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      from .generic_session import path_workspace
      workspace=path_workspace(job)
      if workspace is not None:workspace['hostname']=socket.gethostname()
-     store.put(label+f'/receipt/{rank}',{'path':local,'workspace':workspace})
+     store.put(label+f'/receipt/{rank}',{'path':local,'workspace':workspace,'production_peak':_rank_peak(sample)})
      if rank==0:
       replies=[store.get(label+f'/receipt/{i}') for i in range(world)]
       workspaces={'ranks':[reply['workspace'] for reply in replies]}
@@ -1463,6 +1474,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       else:
        if any(reply['path']!=local for reply in replies):raise RuntimeError('NATIVE_DISTRIBUTED_PATH_CONSENSUS_MISMATCH')
        result=local
+      # Rank-local NVML samples must not enter the witness/coverage consensus.
+      peak=_physical_peak_fields([reply['production_peak'] for reply in replies])
+      if peak:result=dict(result,production_gpu_memory=peak)
       store.put(label+'/result',dict(result,native_workspace=workspaces))
      result=store.get(label+'/result')
      store.put(label+f'/consumed/{rank}',True)

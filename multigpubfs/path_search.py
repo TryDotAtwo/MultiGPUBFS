@@ -468,6 +468,9 @@ def _run(gpu, graph, targets, direction, goal_mode, extra, add, report, store):
 
 
 def _run_native_nearest(native, graph, targets, output, deadline, check, add, report, *, bidirectional):
+    from .distributed_launch import _with_local_path_peak
+    from .gpu_memory import sample_local_peak
+
     executable, environment, device, *options = native
     native_targets = [state for _, state in targets]
     check()
@@ -497,24 +500,28 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
         elif options and options[0]:
             from .generic_session import resident_nearest
 
-            result = resident_nearest(executable, environment, device, query, deadline)
+            with sample_local_peak((device,), environment) as sample:
+                result = resident_nearest(executable, environment, device, query, deadline)
+            if result is not None:
+                result = _with_local_path_peak(result, sample, 1)
         if result is not None:
             from .generic_session import nearest_receipt_generation
 
             with nearest_receipt_generation(distributed=isinstance(device, tuple)):
                 _record_native_nearest(result, graph, targets, check, add, report)
             return
-        child = subprocess.run(
-            [executable, "graph-path-nearest", str(query)], env=environment,
-            capture_output=True, text=True,
-        )
+        with sample_local_peak((device,), environment) as sample:
+            child = subprocess.run(
+                [executable, "graph-path-nearest", str(query)], env=environment,
+                capture_output=True, text=True,
+            )
         if child.returncode:
             raise RuntimeError("NATIVE_PATH_SEARCH_FAILED: " + child.stderr[-4000:])
         try:
             result = json.loads(child.stdout)
         except ValueError as error:
             raise RuntimeError("NATIVE_PATH_RESULT_INVALID") from error
-    _record_native_nearest(result, graph, targets, check, add, report)
+    _record_native_nearest(_with_local_path_peak(result, sample, 1), graph, targets, check, add, report)
 
 
 class _NativeNearestReceiptError(RuntimeError):
@@ -554,6 +561,12 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     status, distance, reason, target, labels, checked_depth = _validate_native_nearest_receipt(
         result, len(targets), graph.generator_count)
     report.update(status=status, stop_reason=reason, d_min=distance, max_length=distance)
+    if result.get("production_gpu_memory"):
+        if report["goal_mode"] == "window":
+            # Nearest and lineage are separate jobs. Their peaks need not overlap.
+            report.setdefault("production_gpu_memory_by_phase", {})["nearest"] = result["production_gpu_memory"]
+        else:
+            report["production_gpu_memory"] = result["production_gpu_memory"]
     if "search_confirmed_through_depth" in result:
         report["search_confirmed_through_depth"] = checked_depth
     workspace = result.get("native_workspace", result.get("workspace"))
@@ -743,6 +756,8 @@ def _read_native_window(root, receipt, distance, limit, target_ids, check, add, 
               else _read_native_forward_window)
     if "native_workspace" in receipt:
         report["native_window_workspace"] = receipt["native_workspace"]
+    if receipt.get("production_gpu_memory"):
+        report.setdefault("production_gpu_memory_by_phase", {})["window"] = receipt["production_gpu_memory"]
     for key in ("native_storage", "native_exchange", "native_state_bytes"):
         if key in receipt:
             report[key.replace("native_", "native_window_", 1)] = receipt[key]
