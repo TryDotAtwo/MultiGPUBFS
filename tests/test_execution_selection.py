@@ -1779,7 +1779,8 @@ def test_maxmemory_prefers_completed_arm_after_capacity_refusal_without_nvml():
     assert evidence["completed_candidate_geometry"] == [geometry, geometry]
 
 
-def test_sparse_prefix_does_not_discard_measured_dense_winner():
+@pytest.mark.parametrize("missing", [None, "admitted_batch", "actual_queue_capacity"])
+def test_sparse_prefix_does_not_discard_measured_dense_winner(missing):
     geometry = dict(world=2, shards=4, batch=64, queue_capacity=128, capacity=1024, state_bytes=4)
 
     def launch(candidate, target, depth, phase_end):
@@ -1790,10 +1791,16 @@ def test_sparse_prefix_does_not_discard_measured_dense_winner():
                 {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 64, "actual_queue_capacity": 96},
                 {"bitmap_domain": 1 << 40, "bitmap_bytes": 1 << 36, "admitted_batch": 32, "actual_queue_capacity": 80},
             ]
+            if missing:
+                report["segment_memory_by_rank"][1].pop(missing)
         return report
 
     selected, evidence = choose_execution(_binary_graph(), ("generic", "dense"), "balanced",
                                           monotonic() + 2, launch, pilot_depth=23, dense_domains={"dense": 1 << 40})
+    if missing:
+        assert selected == "generic"
+        assert evidence["attempts"][1]["comparison_excluded"] == "PARTIAL_RANK_ADMISSION"
+        return
     assert selected == "dense"
     measured = evidence["attempts"][1]
     assert measured["density_estimate"] == "SPARSE_PREFIX"
@@ -1924,7 +1931,8 @@ def test_execution_selection_rejects_wrong_layers_beyond_cpu_prefix():
 
 @pytest.mark.parametrize("missing", [None, "physical_peak_bytes_by_rank", "physical_peak_scope",
                                     "physical_devices_by_rank", "physical_baseline_bytes_by_rank",
-                                    "physical_work_identity", "work-contract", "work-boundary", "unfinished-work"])
+                                    "physical_work_identity", "work-contract", "work-boundary", "unfinished-work",
+                                    "truncated-ranks"])
 def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halved(missing):
     settings = {
         "generic": (1.0, [1200, 1100]),
@@ -1935,7 +1943,9 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
     def launch(candidate, target, depth, phase_end):
         seconds, peaks = settings[candidate]
         report = _prefix_report(depth, seconds, peaks)
-        if missing == "work-contract":
+        if missing == "truncated-ranks":
+            report["world"] = 3
+        elif missing == "work-contract":
             report["physical_work_identity"]["result_contract"] = "STATE_ARCHIVE" if candidate == "half_peak" else "LAYER_COUNTS"
         elif missing == "work-boundary":
             report["physical_work_identity"]["layer_sizes"] = report["layer_sizes"][:-1]

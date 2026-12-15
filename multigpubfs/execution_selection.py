@@ -339,6 +339,9 @@ def _observed_memory(report):
     if (not isinstance(peaks, (list, tuple)) or not peaks or
             not all(type(peak) is int and peak > 0 for peak in peaks)):
         return {}
+    # Two equally truncated samples must not certify a memory saving.
+    if not _covers_declared_ranks(report, len(peaks)):
+        return {}
     if devices is not None and (not isinstance(devices, (list, tuple)) or len(devices) != len(peaks)):
         return {}
     if baseline is not None and (
@@ -1122,6 +1125,27 @@ def _matched_compact_hash_geometry(arm, control, *, wide_filter=False):
                                          if key != "wide_sender_filter_policy"} for rank in shape["ranks"]])
                        for shape in (left, right)]
     return left == right
+
+
+def _covers_declared_ranks(report, count):
+    world = report.get("world", count)
+    plans = report.get("rank_plans")
+    return (type(world) is int and world == count and count > 0
+            and (plans is None or (isinstance(plans, (tuple, list)) and len(plans) == count
+                                   and all(isinstance(plan, dict) and plan.get("world", count) == count
+                                           for plan in plans))))
+
+
+def _partial_admission(report):
+    """Legacy plans may omit a metric entirely, never on a subset of ranks."""
+    ranks = report.get("segment_memory_by_rank")
+    if not ranks:
+        return False
+    return (not isinstance(ranks, (list, tuple)) or not _covers_declared_ranks(report, len(ranks))
+            or not all(isinstance(row, dict) for row in ranks)
+            or any(any(key in row for row in ranks) and read(report) is None
+                   for key, read in (("actual_queue_capacity", _admitted_queue_capacities),
+                                     ("admitted_batch", _admitted_batches))))
 
 
 def _rank_geometry(report):
@@ -2721,7 +2745,8 @@ def confirms_execution(selection, report):
         queues = selection.get("selected_admitted_queue_capacities")
         if queues is not None:
             selection["production_admitted_queue_capacities"] = _admitted_queue_capacities(report)
-        matches = (_compact_hash_rank_geometry(_rank_geometry(report), pilot_pin)
+        matches = (not _partial_admission(report)
+                   and _compact_hash_rank_geometry(_rank_geometry(report), pilot_pin)
                    == _compact_hash_rank_geometry(geometry, pilot_pin)
                    and (queues is None or selection["production_admitted_queue_capacities"] == queues)
                    and (batches is None or _admitted_batches(report) == batches))
@@ -3348,6 +3373,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "SENDER_PREFILTER_NOT_EXERCISED"
                     continue
                 attempt["rank_prefilter_first_removal_depth"], attempt["rank_prefilter_committed_removed_by_rank"] = prefilter
+            if _partial_admission(report):
+                attempt["comparison_excluded"] = "PARTIAL_RANK_ADMISSION"
+                continue
             if (complete and completed_pilots is not None and not attempt.get("reused_full_pilot")
                     and (preset == "balanced" or report.get("physical_peak_bytes_by_rank"))):
                 completed_pilots[candidate] = report
