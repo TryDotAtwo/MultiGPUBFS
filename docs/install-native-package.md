@@ -10,6 +10,17 @@ Python imports the installed package.
 python -m pip install --upgrade ".[cayleypy]"
 ```
 
+On a host where CayleyPy runs on the CPU and MultiGPUBFS owns the CUDA
+runtime, you can install a compatible CPU build of PyTorch first. This
+avoids downloading a second CUDA toolkit for PyTorch. For example, on a
+supported Linux x86_64 Python installation, use the following in a fresh
+environment to include the optional Atlas dependencies.
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
+python -m pip install ".[cayleypy,atlas]"
+```
+
 The first native call fetches the matching executable, CUDA kernels and
 runtime dependencies into the cache. For offline compute nodes, follow the
 [prefetch instructions](#prefetch-on-a-login-host-without-a-gpu) first.

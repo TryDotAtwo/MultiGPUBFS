@@ -4,6 +4,12 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
+Select `preset="balanced"` for a fast traversal. On a storage limit it returns
+the completed layers. With automatic selection, `preset="maxmemory"` can
+restart with another exact storage plan to finish a graph that did not fit.
+Each attempt shares the request's time limit. See [capacity recovery and
+its limits](docs/bfs-session.md#finishing-a-traversal-under-memory-pressure).
+
 - [Install the Linux CUDA runtime](docs/install-native-package.md)
 - [Reuse a session for traversal and exact route searches](docs/bfs-session.md)
 - [Launch a graph locally or with allocated ranks](docs/unified-launch.md)

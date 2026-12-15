@@ -152,10 +152,15 @@ loss of a rank and archive I/O errors do not request another BFS. Distributed
 state archives keep their original rank-local paths and committed prefix.
 If no alternative finishes, inspect `result.completed_depth` and the attempt
 records. A series limit is an index constraint, distinct from exhausted VRAM.
+After a series limit, recovery prioritizes a different exact lookup strategy
+over relocating the same index. A segment or descriptor allocation failure
+can also trigger recovery. A change in storage never relaxes key equality.
 
-Use `compare_preset_runs(balanced, maxmemory)` for paired complete results on
+Use `compare_preset_runs(balanced, maxmemory)` for paired results on
 the same host, GPU order, graph, start, limits and output contract. It
-requires compatible measured peaks and work. It never sums asynchronous
+can confirm a completed capacity retry against an interrupted control with a
+matching committed prefix. Only two complete traversals with compatible
+measurements can establish a full-run slowdown. It never sums asynchronous
 per-device maxima into a simultaneous peak. `UNVERIFIED` means the pair
 cannot support that performance comparison.
 
