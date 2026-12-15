@@ -99,6 +99,92 @@ def test_registry_cannot_export_archive_timings_as_counts(tmp_path):
                         tmp_path / "catalog.json", tmp_path / "evidence")
 
 
+def test_registry_archive_export_and_live_replay_isolated_from_counts(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from multigpubfs.traversal_receipt import (
+        completed_archive_rank_bytes, write_analytic_state_archive, write_state_archive,
+    )
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
+    layers = graph.exact_layers(6)
+    runtime = dict(RUNTIME, python_runtime_sha256="c" * 64)
+    inventory = dict(devices=[4], driver_versions=["535.14"], inventory=[INVENTORY["inventory"][1]])
+    layout = local_profile_topology(TOPOLOGY_TEXT, [4], {})
+    catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
+
+    def case(name, seconds, peak, *, archive):
+        path = _case(tmp_path / name, graph, layers, seconds=seconds, devices=[4])
+        report = json.loads((path / "report.json").read_bytes())
+        report.update(world=1, runtime_identity=runtime, profile_peak_vram_bytes_by_rank=[peak],
+                      profile_admission_by_rank=[dict(free_bytes_at_admission=2 << 30)],
+                      rank_plans=[report["plan"]])
+        if archive:
+            rank, *_ = write_analytic_state_archive(
+                path, graph, SimpleNamespace(iter_layer_states=layers.__getitem__),
+                report["layer_sizes"], None, count_complete=True, sample_limit=10,
+            )
+            write_state_archive(path, report, [rank])
+        _write(path / "report.json", report)
+        return path, report
+
+    count, _ = case("counts", 0.01, 1, archive=False)
+    old = export_profiles(graph.to_dict(), inventory, layout, count, count, catalog, evidence)
+    fast, report = case("fast", 1.0, 24, archive=True)
+    small, _ = case("small", 2.0, 15, archive=True)
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_ARCHIVE_INCOMPLETE"):
+        export_profiles(graph.to_dict(), inventory, layout, count, small, catalog, evidence, save_all_states=True)
+    entry = export_profiles(graph.to_dict(), inventory, layout, fast, small, catalog, evidence, save_all_states=True)
+    profiles = read_profile_registry(catalog)
+    verify_publication(catalog, evidence)
+    assert profiles["schema"] == 4
+    assert matching_profile(profiles, graph.digest(), entry["hardware"], runtime) == old
+    assert matching_profile(profiles, graph.digest(), entry["hardware"], runtime, save_all_states=True) == entry
+    assert not matching_profile(profiles, graph.digest(), entry["hardware"], RUNTIME, save_all_states=True)
+    assert not matching_profile(profiles, "0" * 64, entry["hardware"], runtime, save_all_states=True)
+    required = completed_archive_rank_bytes(graph, fast, report)
+    assert entry["archive"]["rank_bytes"]["balanced"] == required
+    witness = json.loads((evidence / (entry["evidence_sha256"] + ".json")).read_bytes())
+    witness["cases"]["balanced"]["archive"]["layer_sha256"][1] = "0" * 64
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_ARCHIVE_LAYER"):
+        verify_evidence(json.dumps(witness))
+
+    devices = [dict(inventory["inventory"][0], free_bytes=8 << 30, additional_reserve_bytes=0)]
+    volume = dict(identity=["fs"], free=required[0], limit=required[0])
+    monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *_: runtime)
+    monkeypatch.setattr("multigpubfs.profile_selection.query", lambda command, **kwargs: subprocess.CompletedProcess(
+        command, 0, stdout=json.dumps(dict(plan=report["plan"], rank_plans=report["rank_plans"], inventory=devices)),
+    ))
+
+    def select(preset):
+        return select_registry_recipe(
+            {"source": str(catalog), "sha256": None}, graph, preset, "native",
+            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"},
+            dict(segmented24_v1=True, segmented_exact_exchange_v1=True, graph_save_all_states_v1=True,
+                 graph_state_archive_rank_budget_v1=True),
+            time.monotonic() + 5, hardware=lambda: (devices, [4], layout, "535.14"),
+            inventory=lambda: devices, packet_address=None, catalog=profiles, save_all_states=True,
+            archive_volumes=lambda: [volume],
+        )
+
+    recipe, status = select("balanced")
+    assert recipe.evidence == entry["profiles"]["balanced"]
+    assert registry_run_receipt(status, recipe.evidence, report, graph=graph, output=fast)["runtime_geometry"] == "MATCHED"
+    assert registry_run_receipt(status, recipe.evidence, dict(report, state_archive=None),
+                                graph=graph, output=fast)["runtime_geometry"] == "UNVERIFIED"
+    small_recipe, small_status = select("maxmemory")
+    assert small_recipe.evidence == entry["profiles"]["max_capacity"]
+    assert small_status["capacity_comparison"]["baseline_bfs_seconds"] == 1.0
+    for field in ("limit", "free"):
+        volume[field] -= 1
+        assert select("balanced")[1]["reason"] == "ARCHIVE_DISK_ADMISSION"
+        volume[field] += 1
+    devices[0]["free_bytes"] = (2 << 30) - 1
+    assert select("balanced")[1]["status"] == "RECIPE_VRAM_PRESSURE"
+    (fast / "states-all" / "states.bin").write_bytes(b"")
+    with pytest.raises(ValueError, match="PROFILE_EVIDENCE_ARCHIVE_READ"):
+        export_profiles(graph.to_dict(), inventory, layout, fast, small, catalog, evidence, save_all_states=True)
+
+
 def test_pair_export_pin_cache_and_exact_matching(tmp_path, monkeypatch):
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
     layers = [[[0, 1, 2]], [[0, 2, 1], [1, 0, 2]], [[1, 2, 0], [2, 0, 1]], [[2, 1, 0]]]

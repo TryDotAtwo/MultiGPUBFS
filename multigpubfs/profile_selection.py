@@ -26,10 +26,23 @@ class RegistryRecipe:
     evidence: dict
     preset: str
     admission: dict
+    archive: bool = False
 
 
 class RegistryAdmissionRefused(RuntimeError):
     pass
+
+
+def registry_recovery_selection(recipe, configs, execution):
+    """Identify the stopped production plan without inheriting another plan's pilot or timing."""
+    from .memory_admission import TraversalArm
+
+    key = "registry_archive"
+    configs[key] = TraversalArm(recipe.memory, recipe.preset)
+    return dict(status="REGISTRY_CAPACITY_STOP", selected=key, speed_status="UNVERIFIED",
+                candidates=[key, *execution.get("candidates", ())], attempts=[],
+                excluded=execution.get("excluded", {}), launch_memory_preset=recipe.preset,
+                launch_memory_backend=recipe.memory.backend, launch_segment_strategy=recipe.memory.strategy)
 
 
 def registry_source(source, sha256, env):
@@ -301,7 +314,7 @@ def _registry_pressure(inventory, profile):
     )
 
 
-def _validate_live_recipe(admission, profile, *, freeze_owner_cuts, full_history=False):
+def _validate_live_recipe(admission, profile, *, freeze_owner_cuts, full_history=False, archive=False):
     plan = admission["plan"]
     defaults = {"compact_transport": False, "compact_route_lookahead": False,
                 "compact_packet_slots": 1, "compact_receive_slots": 1}
@@ -311,13 +324,15 @@ def _validate_live_recipe(admission, profile, *, freeze_owner_cuts, full_history
         return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
     ranks = profile["rank_geometry"]
     live = admission.get("rank_plans", [])
-    if full_history:
+    if full_history or archive:
         if (not isinstance(live, list) or len(live) != len(ranks)
                 or any(not isinstance(current, dict)
+                       or archive and (type(current.get("capacity")) is not int or current["capacity"] <= 0)
                        or any(current.get(key, defaults.get(key)) != profile[key] for key in geometry)
                        or current.get("queue_capacity", 0) < profile["queue_capacity"]
                        for current in live)):
             return None, "RECIPE_LIVE_GEOMETRY_CHANGED"
+    if full_history:
         if any(rank["capacity_limit_per_rank"] is not None for rank in ranks):
             return None, "EXPLICIT_CAPACITY_RECIPE"
         if any(current.get("capacity", 0) < peak or rank["capacity"] < peak
@@ -349,6 +364,7 @@ def registry_launch_admission(admission, recipe):
     accepted, refusal = _validate_live_recipe(
         admission, recipe.evidence, freeze_owner_cuts=True,
         full_history=recipe.settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1",
+        archive=recipe.archive,
     )
     if refusal is not None:
         raise RegistryAdmissionRefused(refusal)
@@ -381,7 +397,8 @@ def _live_admission_environment(preset, env, capabilities, inventory, memory, se
     return planning, None
 
 
-def _live_admit(graph, native, planning, inventory, profile, *, freeze_owner_cuts=True, full_history=False):
+def _live_admit(graph, native, planning, inventory, profile, *, freeze_owner_cuts=True,
+                full_history=False, archive=False):
     with tempfile.TemporaryDirectory(prefix="mgbfs-registry-admission-") as folder:
         graph_path, inventory_path = Path(folder) / "graph.json", Path(folder) / "inventory.json"
         graph_path.write_text(graph.to_json(), encoding="utf-8")
@@ -393,23 +410,35 @@ def _live_admit(graph, native, planning, inventory, profile, *, freeze_owner_cut
         return None, "RECIPE_REJECTED_BY_LIVE_ADMISSION"
     return _validate_live_recipe(
         json.loads(result.stdout), profile, freeze_owner_cuts=freeze_owner_cuts,
-        full_history=full_history,
+        full_history=full_history, archive=archive,
     )
 
 
-def registry_run_receipt(status, expected, report):
-    from .profile_registry import SCHEMA, _COMMON, _PLAN, _case_profile, _confirmed_hash_full_history
+def registry_run_receipt(status, expected, report, *, graph=None, output=None):
+    from .profile_registry import (SCHEMA, _ARCHIVE_SCHEMA, _COMMON, _PLAN, _case_profile,
+                                   _confirmed_hash_full_history, _canonical, _sha256)
 
     if expected is None:
         return status
     receipt = dict(status)
     historical_network = receipt.pop("historical_network_by_rank", None)
+    archive = receipt.get("result_contract") == "STATE_ARCHIVE"
+    if archive:
+        from .traversal_receipt import completed_archive_rank_bytes
+
+        if (graph is None or output is None or report.get("reason") != "FRONTIER_EXHAUSTED"
+                or report.get("graph_digest") != graph.digest()
+                or report.get("capacity_recovery") is not None
+                or not receipt.get("archive_rank_bytes")
+                or completed_archive_rank_bytes(graph, output, report) != receipt["archive_rank_bytes"]
+                or _sha256(_canonical(report.get("layer_sizes"))) != receipt.get("archive_layers_sha256")):
+            return dict(receipt, runtime_geometry="UNVERIFIED")
     if status.get("hash_history_retention") == "full" and (
             report.get("state_archive") is not None
             or not _confirmed_hash_full_history(report, report.get("segment_memory_by_rank", []))):
         return dict(receipt, runtime_geometry="UNVERIFIED")
     try:
-        actual = _case_profile(report, report["devices"], SCHEMA)
+        actual = _case_profile(report, report["devices"], _ARCHIVE_SCHEMA if archive else SCHEMA)
     except (ValueError, TypeError, KeyError, IndexError):
         return dict(receipt, runtime_geometry="UNVERIFIED")
     fields = (*_COMMON, *_PLAN, "memory_backend", "owner_cuts")
@@ -453,7 +482,7 @@ def _load_catalog(spec, env):
     return json.loads(result.stdout)
 
 
-def load_activated_catalog(spec, env, graph, *, startup_deadline=None):
+def load_activated_catalog(spec, env, graph, *, startup_deadline=None, save_all_states=False):
     """Read the saved default once, charging discovery to the optional phase."""
     from .execution_selection import selection_phase_deadline
     from .profile_registry import _GEOMETRY_SCHEMA
@@ -466,7 +495,8 @@ def load_activated_catalog(spec, env, graph, *, startup_deadline=None):
             candidate = _load_catalog(spec, env)
             if candidate is not None and candidate.get("schema", 0) >= _GEOMETRY_SCHEMA:
                 digest = graph.digest()
-                if any(entry["graph_digest"] == digest for entry in candidate["entries"]):
+                if any(entry["graph_digest"] == digest and ("archive" in entry) == save_all_states
+                       for entry in candidate["entries"]):
                     profile_timeout(5)
                     catalog = candidate
     except (ProfileBudgetExpired, OSError, ValueError):
@@ -474,24 +504,25 @@ def load_activated_catalog(spec, env, graph, *, startup_deadline=None):
     return catalog, max(0.0, deadline - time.monotonic())
 
 
-def registry_output_refusal(save_all_states):
-    if save_all_states:
+def registry_output_refusal(save_all_states, catalog=None):
+    from .profile_registry import _ARCHIVE_SCHEMA
+
+    if save_all_states and (not catalog or catalog.get("schema") != _ARCHIVE_SCHEMA
+                            or not any("archive" in entry for entry in catalog.get("entries", ()))):
         return {"status": "RECIPE_UNAVAILABLE", "reason": "STATE_ARCHIVE_NOT_IN_PROFILE_SCHEMA"}
     return None
 
 
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
-                           hardware, inventory, packet_address, catalog=None, save_all_states=False):
+                           hardware, inventory, packet_address, catalog=None, save_all_states=False,
+                           archive_volumes=None):
     from .native_distribution import runtime_identity
-    from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _hash_full_history_graph, _hash_full_history_shape,
-                                   hardware_key, matching_profiles)
+    from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _hash_full_history_graph,
+                                   _hash_full_history_shape, _sha256, hardware_key, matching_profiles)
 
     status = {"status": "NO_COMPATIBLE_PROFILE"}
     if spec is None:
         return None, None
-    refusal = registry_output_refusal(save_all_states)
-    if refusal is not None:
-        return None, refusal
     try:
         with profile_budget(deadline):
             if catalog is None:
@@ -501,6 +532,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 return None, None
             if "error" in catalog:
                 return None, {"status": "REGISTRY_UNAVAILABLE", "reason": catalog["error"]}
+            refusal = registry_output_refusal(save_all_states, catalog)
+            if refusal is not None:
+                return None, refusal
             if not catalog["entries"] or catalog["schema"] < _GEOMETRY_SCHEMA:
                 return None, status
             supported = hardware()
@@ -517,11 +551,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 return None, status
             graph_digest = graph.digest()
             verify_nccl = local_multigpu and any(
-                entry["graph_digest"] == graph_digest and _NCCL_RUNTIME in entry["runtime"]
+                entry["graph_digest"] == graph_digest and ("archive" in entry) == save_all_states
+                and _NCCL_RUNTIME in entry["runtime"]
                 for entry in catalog["entries"]
             )
             identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
-            matches = matching_profiles(catalog, graph_digest, key, identity)
+            matches = matching_profiles(catalog, graph_digest, key, identity, save_all_states=save_all_states)
             historical_network = None
             if matches and local_layout:
                 historical_network = [topology["network"]] * len(devices)
@@ -529,10 +564,10 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 historical_network = [rank["network"] for rank in rank_metadata]
             elif matches and rank_metadata is None and nccl_profile_network(env):
                 return None, status
-            if not matches and not multigpu and local_layout and not topology["network"]:
+            if not matches and not save_all_states and not multigpu and local_layout and not topology["network"]:
                 matches = matching_profiles(catalog, graph_digest, hardware_key(
                     rank_inventory, devices, topology["local_topology"], driver_versions=drivers), identity)
-            if not matches and not multigpu and rank_metadata is not None:
+            if not matches and not save_all_states and not multigpu and rank_metadata is not None:
                 # A singleton's legacy key has no peer topology to misidentify.
                 legacy_key = hardware_key(rank_inventory, devices, topology, driver_versions=drivers,
                                           legacy_cluster=True)
@@ -559,14 +594,33 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
 
             def admit(item):
                 nonlocal remaining_probes, status, certified_full_history
-                _, arm, profile = item
+                entry, arm, profile = item
                 profile_timeout(5)
+                if save_all_states:
+                    from .cluster import _archive_replay_fits
+
+                    contract = entry["archive"]
+                    volumes = archive_volumes() if callable(archive_volumes) else archive_volumes
+                    if (capabilities.get("graph_save_all_states_v1") is not True
+                            or contract["state_width"] != graph.state_elements
+                            or (len(devices) > 1 and profile["memory_backend"] == "segmented24"
+                                and profile["owner_cuts"] is None)):
+                        status = {"status": "RECIPE_UNAVAILABLE", "reason": "ARCHIVE_GEOMETRY_UNSUPPORTED"}
+                        return None
+                    if (not volumes or not _archive_replay_fits(contract["rank_bytes"][arm], volumes)
+                            or (any(volume["limit"] is not None for volume in volumes)
+                                and capabilities.get("graph_state_archive_rank_budget_v1") is not True)):
+                        status = {"status": "RECIPE_UNAVAILABLE", "reason": "ARCHIVE_DISK_ADMISSION"}
+                        return None
                 recipe_preset = "maxmemory" if arm == "max_capacity" else "balanced"
                 full_history = False
                 if _hash_full_history_shape(profile):
                     if certified_full_history is None:
                         certified_full_history = _hash_full_history_graph(graph)
                     full_history = certified_full_history
+                    if save_all_states and full_history:
+                        status = {"status": "RECIPE_UNAVAILABLE", "reason": "ARCHIVE_RETENTION_UNSUPPORTED"}
+                        return None
                 candidate = _compatible_recipe(profile, env, capabilities, packet_address,
                                                graph=graph, full_history=full_history)
                 if candidate is None:
@@ -583,12 +637,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 remaining_probes -= 1
                 admission, refusal = _live_admit(
                     graph, native, planning, live_inventory, profile,
-                    freeze_owner_cuts=rank_metadata is None, full_history=full_history,
+                    freeze_owner_cuts=rank_metadata is None, full_history=full_history, archive=save_all_states,
                 )
                 if refusal is not None:
                     status = {"status": refusal}
                     return None
-                return RegistryRecipe(memory, settings, profile, recipe_preset, admission)
+                return RegistryRecipe(memory, settings, profile, recipe_preset, admission, archive=save_all_states)
 
             # This is also the recipe a balanced request would launch for the
             # same matching context. Rejected arms cannot anchor the slowdown bound.
@@ -643,6 +697,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 "historical_ratio": entry["profiles"]["max_capacity"]["bfs_seconds"] / fastest,
                 "scope": "FULL_BFS_HISTORICAL_PROFILE",
             }
+            if save_all_states:
+                status.update(result_contract="STATE_ARCHIVE", archive_rank_bytes=entry["archive"]["rank_bytes"][item[1]],
+                              archive_layers_sha256=_sha256(_canonical(entry["archive"]["layer_sizes"])))
             if recipe.settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1":
                 status["hash_history_retention"] = "full"
             if preset == "maxmemory":

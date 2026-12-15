@@ -768,6 +768,7 @@ def _external_rank_archive(root, graph, rank, report):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-rollback", "archive-stale-ack",
+    "archive-registry",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -783,6 +784,19 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
     archive = case.startswith("archive-")
+    if case == "archive-registry":
+        from multigpubfs import profile_selection
+
+        monkeypatch.setenv("MGBFS_PROFILE_REGISTRY", "test-only")
+        monkeypatch.setattr(profile_selection, "cluster_rank_hardware", lambda *a, **k: {})
+
+        def registry(*args, save_all_states, archive_volumes, **kwargs):
+            assert save_all_states and len(archive_volumes) == 2 and all(archive_volumes)
+            return (profile_selection.RegistryRecipe(hashed, {"MGBFS_SEGMENT_QUEUE_CAP": "777"}, {},
+                                                      "maxmemory", {}),
+                    {"status": "LIVE_ADMITTED_REGISTRY_PROFILE", "result_contract": "STATE_ARCHIVE"})
+
+        monkeypatch.setattr(profile_selection, "select_registry_recipe", registry)
     disk_cap = archive_finalization_reserve(4) + (720 if case == "archive-quota" else 16384)
     environment = {}
     if archive:
@@ -810,6 +824,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         return {"ranked_dense": case != "refused"}, {}
 
     def profile(*_args, candidates, **_kwargs):
+        assert case != "archive-registry"
         assert set(candidates) == {first, "ranked_dense"}
         return {"selected": first, "evidence": {"status": "MEASURED", "selected": first, "candidates": candidates,
                                                "cpu_prefix": {"layer_sizes": layers[:2]}}}
@@ -924,7 +939,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 return
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack")
         assert not peers[0]._execution_profiles
-        done = case in ("complete", "archive-complete")
+        done = case in ("complete", "archive-complete", "archive-registry")
         backend = dense.backend if done else hashed.backend
         assert report["layer_sizes"] == (layers if done else layers[:3])
         assert report["cluster_memory_backend"] == (target / "states.json").read_text(encoding="utf-8") == backend
@@ -956,6 +971,12 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         if case == "refused":
             assert all(len(group) == 1 for group in launches)
             return
+        if case == "archive-registry":
+            first = "registry_archive"
+            assert report["cluster_profile_registry"]["runtime_geometry"] == "UNVERIFIED"
+            for group in launches:
+                assert group[0]["_native_env"]["MGBFS_SEGMENT_QUEUE_CAP"] == "777"
+                assert group[1]["_native_env"].get("MGBFS_SEGMENT_QUEUE_CAP") != "777"
         assert [row["candidate"] for row in receipt["attempts"]] == [first, "ranked_dense"]
         if case == "native-refusal":
             assert receipt["attempts"][-1]["status"] == "REFUSED"

@@ -987,16 +987,18 @@ class BfsSession:
                 env.pop(_PATH_SEGMENTED_WINDOW, None)
             devices = self._native_devices(native, env)
             from .profile_selection import (RegistryAdmissionRefused, load_activated_catalog, local_profile_hardware,
-                                            registry_output_refusal, registry_run_receipt, registry_source,
+                                            registry_recovery_selection, registry_run_receipt, registry_source,
                                             select_registry_recipe)
 
             registry = registry_source(self._profile_registry, self._profile_registry_sha256, env) if not manual else None
-            profile_status = registry_output_refusal(save_all_states) if registry is not None else None
-            if profile_status is not None:
+            profile_status = None
+            if save_all_states and (self._tune != "auto" or explicit_frontier_environment(env)):
                 registry = None
             catalog = discovery_budget = None
             if registry is not None and registry["source"] is None:
-                catalog, discovery_budget = load_activated_catalog(registry, env, graph, startup_deadline=selection_deadline)
+                catalog, discovery_budget = load_activated_catalog(
+                    registry, env, graph, startup_deadline=selection_deadline, save_all_states=save_all_states,
+                )
                 if catalog is None:
                     registry = None
             deadline = None
@@ -1012,10 +1014,14 @@ class BfsSession:
                     identity = local_profile_hardware(devices, env)
                     return (inventory, devices, *identity) if identity is not None else None
 
+                def archive_volumes():
+                    from .cluster import _archive_volume
+                    return [_archive_volume(Path(output).parent, env)] * len(devices)
+
                 recipe, profile_status = select_registry_recipe(
                     registry, graph, preset, native, env, capabilities, deadline,
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
-                    catalog=catalog, save_all_states=save_all_states,
+                    catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
                 )
 
             from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
@@ -1183,7 +1189,8 @@ class BfsSession:
                     }
                 return report
 
-            if recipe is not None:
+            prepare_registry_recovery = recipe is not None and save_all_states and preset == "maxmemory"
+            if recipe is not None and not prepare_registry_recovery:
                 try:
                     memory = recipe.memory
                     report = launch(memory, capabilities, recipe)
@@ -1191,7 +1198,7 @@ class BfsSession:
                 except RegistryAdmissionRefused as error:
                     profile_status = {"status": str(error)}
                     recipe = inventory = None
-            if recipe is None:
+            if recipe is None or prepare_registry_recovery:
                 def load_inventory():
                     nonlocal inventory
                     if inventory is None:
@@ -1290,7 +1297,8 @@ class BfsSession:
                     default = "current" if preset == "balanced" else "capacity_default"
                     pilot_refusal = output_contract.pilot_refusal(capabilities)
                     time_for_probe = (
-                        automatic and pilot_refusal is None and (max_seconds in (None, 0) or max_seconds >= 6)
+                        automatic and not prepare_registry_recovery and pilot_refusal is None
+                        and (max_seconds in (None, 0) or max_seconds >= 6)
                     )
                     geometry_arms = {}
                     probe_inventory = None
@@ -1305,7 +1313,7 @@ class BfsSession:
                             geometry_arms = execution_geometry_arms(
                                 graph, native, base, base_env, probe_inventory, phase_limit,
                             )
-                    if (candidate is not None or orbit is not None or rotations
+                    if (prepare_registry_recovery or candidate is not None or orbit is not None or rotations
                             or automatic and (len(configurations) > 1 or geometry_arms)
                             or "hash_index_mapped" in configurations):
                         if probe_inventory is None:
@@ -1744,12 +1752,26 @@ class BfsSession:
                     frontier_selection = {"status": "GENERIC_FALLBACK", "reason": "STARTUP_BUDGET_EXHAUSTED"}
                 started = time.perf_counter()
                 try:
-                    report = launch(memory, capabilities, preset_override=execution_preset)
+                    if prepare_registry_recovery:
+                        # Keep the ordinary live-admitted alternatives, but do not
+                        # time them or apply a fallback's worker settings to replay.
+                        if execution_selection is None:
+                            profile_status = {"status": "REGISTRY_STARTUP_DEADLINE"}
+                            recipe = None
+                        else:
+                            try:
+                                report = launch(recipe.memory, capabilities, recipe)
+                                memory, expected = recipe.memory, recipe.evidence
+                            except RegistryAdmissionRefused as error:
+                                profile_status = {"status": str(error)}
+                                recipe = None
+                    if recipe is None:
+                        report = launch(memory, capabilities, preset_override=execution_preset)
                 except NativeGraphAdmissionError as error:
                     from .failure_evidence import prepare_admission_retry
 
                     execution_archive_budget = None
-                    if admission_retry is None:
+                    if recipe is not None or admission_retry is None:
                         raise
                     production_end = None if max_seconds in (None, 0) else started + max_seconds
                     if production_end is not None and production_end - time.perf_counter() < 1:
@@ -1777,6 +1799,14 @@ class BfsSession:
                     if retry_key in DENSE_COLOR_ARMS:
                         execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain
                     report = launch(memory, capabilities, preset_override=retry_arm.preset, work_seconds=retry_seconds)
+            if prepare_registry_recovery and recipe is not None:
+                from .capacity_recovery import capacity_stop
+
+                if capacity_stop(report):
+                    execution_selection = registry_recovery_selection(recipe, configurations, execution_selection)
+                    recipe = None
+                else:
+                    execution_selection = None
             if (preset == "maxmemory" and self._tune == "auto" and not manual
                     and recipe is None and execution_selection is not None
                     and not explicit_frontier_environment(env)):
@@ -1808,7 +1838,9 @@ class BfsSession:
                 report["frontier_selection"] = frontier_selection
             policy = {"preset": preset, "memory_backend": memory.backend, "selection_reason": memory.reason}
             if profile_status is not None:
-                policy["profile_registry"] = registry_run_receipt(profile_status, expected, report)
+                policy["profile_registry"] = registry_run_receipt(
+                    profile_status, expected, report, graph=graph, output=output,
+                )
             if preset == "maxmemory":
                 _record_capacity_policy(policy, report)
             return finish(report, policy)

@@ -522,10 +522,10 @@ class Cluster:
             BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE: weighted_rotation_max_degree(capabilities, multiset=True),
         })
         registry = job.get("profile_registry")
-        from .profile_selection import registry_output_refusal, registry_run_receipt
+        from .profile_selection import registry_recovery_selection, registry_run_receipt
 
-        profile_status = registry_output_refusal(save_all_states) if registry is not None else None
-        if profile_status is not None:
+        profile_status = None
+        if save_all_states and (not automatic_execution or world < 2):
             registry = None
         active_catalog = None
         if rank == 0:
@@ -611,7 +611,9 @@ class Cluster:
                     and "segmented_network_agreement_v1" in features):
                 from .profile_selection import load_activated_catalog
 
-                active_catalog, discovery_budget = load_activated_catalog(registry, env, graph, startup_deadline=selection_deadline)
+                active_catalog, discovery_budget = load_activated_catalog(
+                    registry, env, graph, startup_deadline=selection_deadline, save_all_states=save_all_states,
+                )
                 agreement["profile_discovery"] = {"matched": active_catalog is not None, "budget": discovery_budget}
             self.store.put(prefix + "preflight", agreement)
         preflight = self.store.get(prefix + "preflight")
@@ -762,6 +764,7 @@ class Cluster:
                     hardware=hardware, inventory=load_inventory,
                     packet_address=self._packet_address if self.placement.packet_port is not None else None,
                     catalog=active_catalog, save_all_states=save_all_states,
+                    archive_volumes=preflight.get("archive_volumes"),
                 )
                 resolved = None
                 if recipe is not None:
@@ -781,7 +784,8 @@ class Cluster:
                     memory = dict(payload["memory"])
                     workers = WorkerPlan(**memory.pop("workers", {}))
                     recipe = RegistryRecipe(TraversalMemory(**memory, workers=workers), payload["settings"],
-                                            payload["geometry"], payload["preset"], payload["admission"])
+                                            payload["geometry"], payload["preset"], payload["admission"],
+                                            archive=save_all_states)
         launch_preset = preset
         execution = execution_admission = None
         execution_cache_key = None
@@ -826,7 +830,8 @@ class Cluster:
             if not selection_available:
                 autotune = False
 
-        if recipe is None:
+        prepare_registry_recovery = recipe is not None and save_all_states and preset == "maxmemory"
+        if recipe is None or prepare_registry_recovery:
             dispatch_auto = (selection_available and autotune and network and not manual and transport is None and packet_slots is None
                              and not policy_env["explicit_frontier_policy"])
             if not dispatch_auto:
@@ -869,7 +874,8 @@ class Cluster:
                 )
                 resources = dict(cold=cold_budget, tmpfs=tmpfs_budget)
                 catalog_context = dict(artifacts=artifacts, preflight=preflight)
-                enough_time = job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10
+                enough_time = (not prepare_registry_recovery
+                               and (job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10))
                 cold_inventory = _cold_profile_inventory(inventory)
                 catalog_label = prefix + "execution-catalog"
                 if rank == 0:
@@ -1259,9 +1265,11 @@ class Cluster:
                                          or replace(retry.memory, reason=memory.reason) != memory)):
                                 admission_retry = key, retry
                                 break
-        else:
+        if prepare_registry_recovery and execution is None:
+            profile_status = {"status": "REGISTRY_STARTUP_DEADLINE"}
+            recipe = None
+        if recipe is not None:
             memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
-            env = dict(env, **recipe.settings)
             autotune = False
         autotune = autotune and output_contract.allows_layer_count_pilots
         prepared = {}
@@ -1281,7 +1289,9 @@ class Cluster:
                 prepared["_external_profile_deadline"] = selection_deadline or profile_deadline
         elif world == 1 and execution_admission is not None:
             prepared.update(shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
-        settings = launch_settings(memory, launch_preset, autotune, env)
+        # Do not leak a registry arm's fixed geometry into a fresh capacity attempt.
+        launch_env = env if recipe is None else dict(env, **recipe.settings)
+        settings = launch_settings(memory, launch_preset, autotune, launch_env)
         if save_all_states:
             settings["save_all_states"] = True
         if (output_contract.allows_layer_count_pilots and job["tune"] == "auto"
@@ -1340,6 +1350,13 @@ class Cluster:
             settings.update(max_seconds=retry_launch["seconds"], _external_inventory=live,
                             _external_attempt_token=retry_launch["token"])
             report = run_graph(graph, output, **settings)
+        if prepare_registry_recovery and recipe is not None:
+            from .capacity_recovery import capacity_stop
+
+            if capacity_stop(report):
+                execution = registry_recovery_selection(recipe, configs, execution)
+            else:
+                execution = None
         if preset == "maxmemory" and automatic_execution and execution is not None and world > 1:
             from .capacity_recovery import ExternalArchiveRecovery, capacity_stop
 
@@ -1437,7 +1454,9 @@ class Cluster:
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:
-            report["cluster_profile_registry"] = registry_run_receipt(profile_status, expected, report)
+            report["cluster_profile_registry"] = registry_run_receipt(
+                profile_status, expected, report, graph=graph, output=output,
+            )
         return report
 
     def _recover_capacity(self, output, prefix, report, execution, configs, admitted, started, seconds,

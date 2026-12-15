@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationL
                                 _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, coxeter_frontier_bound)
 
 SCHEMA = 3
+_ARCHIVE_SCHEMA = 4
 _GEOMETRY_SCHEMA = 2
 _RANK_SLOTS_VERSION = 1
 MAX_BYTES = 4 << 20
@@ -34,6 +36,7 @@ _BACKENDS = {
 _PRESETS = ("balanced", "max_capacity")
 _RUNTIME = ("native_sha256", "cuda_library_sha256")
 _NCCL_RUNTIME = "nccl_library_sha256"
+_PYTHON_RUNTIME = "python_runtime_sha256"
 _INVENTORY = ("device", "compute_major", "compute_minor", "sm_count", "total_bytes")
 _VERIFICATION = "INDEPENDENT_LAYER_COUNTS_AND_EXACT_TERMINAL_SETS"
 _COMMON = ("strategy", "owner_lanes", "queue_capacity", "banks", "exact_exchange",
@@ -347,7 +350,7 @@ def _validate_profile(value, nranks, schema):
         fields += (" " + " ".join(sorted(set(_COMMON + _PLAN) - set(fields.split()))) +
                    " rank_geometry owner_cuts peak_vram_bytes_by_rank pressure_namespace")
     dense = None
-    if schema == SCHEMA and isinstance(value, dict) and value.get("resident_codec") == "dense-ranked-v1":
+    if schema >= SCHEMA and isinstance(value, dict) and value.get("resident_codec") == "dense-ranked-v1":
         dense = "dense_product" if "dense_product" in value else "dense_interval"
         fields += " " + dense
     if not _mapping(value, fields):
@@ -424,16 +427,38 @@ def _capacity_verification(profiles):
     return "LOWER_PHYSICAL_PEAK" if balanced is not None and capacity < balanced else "UNVERIFIED"
 
 
-def _runtime_projection(runtime):
+def _runtime_projection(runtime, *, archive=False):
     if not isinstance(runtime, dict):
         return None
     keys = (*_RUNTIME, _NCCL_RUNTIME) if _NCCL_RUNTIME in runtime else _RUNTIME
+    if archive:
+        keys += (_PYTHON_RUNTIME,)
     return {key: runtime.get(key) for key in keys}
+
+
+def _validate_archive_contract(contract, nranks):
+    from .host_memory import archive_finalization_reserve
+
+    if (not _mapping(contract, "result_contract state_encoding state_width layer_sizes rank_bytes")
+            or contract["result_contract"] != "STATE_ARCHIVE"
+            or contract["state_encoding"] != "signed_int64_le_vectors"
+            or not _int(contract["state_width"], 1, (1 << 32) - 1)
+            or not _mapping(contract["rank_bytes"], " ".join(_PRESETS))):
+        raise ValueError("PROFILE_REGISTRY_ARCHIVE")
+    sizes, width = contract["layer_sizes"], contract["state_width"]
+    if (not isinstance(sizes, list) or not sizes or sizes[0] != 1
+            or not all(_int(x) for x in sizes)):
+        raise ValueError("PROFILE_REGISTRY_ARCHIVE")
+    minimum = sum(sizes) * width * 8 + nranks * archive_finalization_reserve(width)
+    for required in contract["rank_bytes"].values():
+        if (not _rank_values(required, nranks, low=archive_finalization_reserve(width) + len(sizes))
+                or not minimum < sum(required) <= minimum + nranks * len(sizes) * 1024):
+            raise ValueError("PROFILE_REGISTRY_ARCHIVE")
 
 
 def validate_registry(value):
     if (not _mapping(value, "schema entries") or type(value["schema"]) is not int
-            or value["schema"] not in (1, _GEOMETRY_SCHEMA, SCHEMA)):
+            or value["schema"] not in (1, _GEOMETRY_SCHEMA, SCHEMA, _ARCHIVE_SCHEMA)):
         raise ValueError("PROFILE_REGISTRY_SCHEMA")
     schema = value["schema"]
     if not isinstance(value["entries"], list) or len(value["entries"]) > 2048:
@@ -443,7 +468,8 @@ def validate_registry(value):
         fields += " capacity_verification"
     seen = set()
     for entry in value["entries"]:
-        if not _mapping(entry, fields):
+        archive = schema == _ARCHIVE_SCHEMA and isinstance(entry, dict) and "archive" in entry
+        if not _mapping(entry, fields + (" archive" if archive else "")):
             raise ValueError("PROFILE_REGISTRY_ENTRY")
         if (not _digest(entry["graph_digest"]) or not _digest(entry["evidence_sha256"])
                 or entry["evidence_sha256"] in seen or entry["verification"] != _VERIFICATION):
@@ -462,6 +488,9 @@ def validate_registry(value):
                 raise ValueError("PROFILE_REGISTRY_HARDWARE")
         runtime = entry["runtime"]
         keys = " ".join(_RUNTIME)
+        if archive:
+            _validate_archive_contract(entry["archive"], len(hardware["ranks"]))
+            keys += " " + _PYTHON_RUNTIME
         if (not (_mapping(runtime, keys) or schema >= _GEOMETRY_SCHEMA and _mapping(runtime, keys + " " + _NCCL_RUNTIME))
                 or not all(_digest(x) for x in runtime.values())):
             raise ValueError("PROFILE_REGISTRY_RUNTIME")
@@ -651,24 +680,28 @@ def read_profile_registry(source, *, sha256=None, timeout=5, cache_dir=None, off
     return result
 
 
-def matching_profiles(registry, graph_digest, hardware_key, runtime):
+def matching_profiles(registry, graph_digest, hardware_key, runtime, *, save_all_states=False):
     """Return paired recipes for the same runtime and ordered hardware."""
     if registry["schema"] < _GEOMETRY_SCHEMA or hardware_key is None:
         return []
-    identity = _runtime_projection(runtime)
+    if save_all_states and registry["schema"] != _ARCHIVE_SCHEMA:
+        return []
+    identity = _runtime_projection(runtime, archive=save_all_states)
     if identity is None:
         return []
-    legacy_identity = {key: identity[key] for key in _RUNTIME}
+    legacy_identity = identity if save_all_states else {key: identity[key] for key in _RUNTIME}
     return sorted((entry for entry in registry["entries"]
-                   if entry["graph_digest"] == graph_digest and entry["hardware"] == hardware_key
+                   if ("archive" in entry) == save_all_states
+                   and entry["graph_digest"] == graph_digest and entry["hardware"] == hardware_key
                    and entry["runtime"] in (identity, legacy_identity)),
                   key=lambda entry: (entry["profiles"]["balanced"]["bfs_seconds"],
                                      entry["profiles"]["max_capacity"]["bfs_seconds"],
                                      entry["evidence_sha256"]))
 
 
-def matching_profile(registry, graph_digest, hardware_key, runtime):
-    return next(iter(matching_profiles(registry, graph_digest, hardware_key, runtime)), None)
+def matching_profile(registry, graph_digest, hardware_key, runtime, *, save_all_states=False):
+    return next(iter(matching_profiles(registry, graph_digest, hardware_key, runtime,
+                                       save_all_states=save_all_states)), None)
 
 
 def _oracle(graph):
@@ -858,11 +891,16 @@ def _dense_plan(ranks):
     return "dense_interval", dict(workspace, suffix=suffix, adjacent_rank=adjacent)
 
 
-def _require_replayable_worker_plan(report, ranks, *, graph=None):
-    # This evidence schema has no output mode. Disk-writing timings cannot
-    # certify the counts-only recipe that the registry can replay.
-    if report.get("state_archive") is not None:
+def _require_replayable_worker_plan(report, ranks, *, graph=None, archive=False):
+    if not archive and (report.get("state_archive") is not None or report.get("save_all_states")
+                        or (report.get("plan") or {}).get("save_all_states")
+                        or any(isinstance(p, dict) and p.get("save_all_states")
+                               for p in report.get("rank_plans") or ())):
         raise ValueError("PROFILE_EVIDENCE_STATE_ARCHIVE_UNSUPPORTED")
+    if archive and (report.get("capacity_recovery") is not None or _selected_hash_full_history(report)
+                    or any(row.get("resident_state") is not None for row in report.get("rank_plans", ()))):
+        # Neither a sequence of attempts nor a packed decoder is a static recipe.
+        raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
     # The registry cannot pin these worker switches. Keeping their timings or
     # VRAM measurements while projecting out the mode would certify another run.
     selection = report.get("execution_selection")
@@ -915,7 +953,8 @@ def _case_profile(report, devices, schema, *, graph=None):
             or any(not isinstance(r, dict) or r.get("rank") != i or r.get("device") != devices[i]
                    for i, r in enumerate(ranks))):
         raise ValueError("PROFILE_EVIDENCE_RANKS")
-    dense_kind, dense = _require_replayable_worker_plan(report, ranks, graph=graph)
+    dense_kind, dense = _require_replayable_worker_plan(report, ranks, graph=graph,
+                                                        archive=schema == _ARCHIVE_SCHEMA)
     if (schema < _GEOMETRY_SCHEMA and _selected_hash_full_history(report)
             or schema < SCHEMA and dense is not None):
         raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
@@ -981,13 +1020,64 @@ def _case_profile(report, devices, schema, *, graph=None):
     return profile
 
 
+def _archive_layer_digest(graph, rows, count):
+    # Match across owner order and rank count. Keep only one layer of original
+    # fixed-width records, including multiplicities, not Python lists or JSON.
+    record = struct.Struct(f"<{graph.state_elements}q")
+    packed = sorted(record.pack(*row) for row in rows)
+    if len(packed) != count:
+        raise ValueError("PROFILE_EVIDENCE_ARCHIVE_LAYER")
+    digest = hashlib.sha256()
+    for row in packed:
+        digest.update(row)
+    return digest.hexdigest()
+
+
+def _archive_witness(directory, graph, report):
+    """Read the complete original output while it is still available, never publish host paths."""
+    from .traversal_receipt import completed_archive_rank_bytes, iter_archived_states
+
+    archive = report.get("state_archive")
+    required = completed_archive_rank_bytes(graph, directory, report)
+    if (not required or archive.get("graph_digest") != graph.digest()
+            or archive.get("state_encoding") != "signed_int64_le_vectors"
+            or archive.get("world") != len(required) or len(required) != len(report["devices"])
+            or archive.get("rows") != sum(report["layer_sizes"])
+            or archive.get("completed_through_depth") != len(report["layer_sizes"]) - 1):
+        raise ValueError("PROFILE_EVIDENCE_ARCHIVE_INCOMPLETE")
+    digests = []
+    try:
+        for depth, size in enumerate(report["layer_sizes"]):
+            digests.append(_archive_layer_digest(graph, iter_archived_states(directory, archive, depth), size))
+    except (OSError, RuntimeError, KeyError, TypeError) as error:
+        raise ValueError("PROFILE_EVIDENCE_ARCHIVE_READ") from error
+    return dict(layer_sha256=digests, rank_bytes=required)
+
+
+def _verified_archive_contract(graph, sizes, states_at, cases):
+    # The Coxeter shortcut only enumerates the last two layers. Use the same
+    # bounded exact fallback as _oracle when its full state proof is unavailable.
+    if coxeter_frontier_bound(graph) is not None:
+        states_at = graph.exact_layers(32768).__getitem__
+    expected = [_archive_layer_digest(graph, states_at(d), size) for d, size in enumerate(sizes)]
+    required = {}
+    for preset, case in cases.items():
+        witness = case["archive"]
+        if (not _mapping(witness, "layer_sha256 rank_bytes")
+                or witness["layer_sha256"] != expected):
+            raise ValueError("PROFILE_EVIDENCE_ARCHIVE_LAYER")
+        required[preset] = witness["rank_bytes"]
+    return dict(result_contract="STATE_ARCHIVE", state_encoding="signed_int64_le_vectors",
+                state_width=graph.state_elements, layer_sizes=sizes, rank_bytes=required)
+
+
 def verify_evidence(data):
     if len(data) > MAX_BYTES:
         raise ValueError("PROFILE_REGISTRY_OBJECT_TOO_LARGE")
     evidence = json.loads(data)
     schema = evidence.get("schema") if isinstance(evidence, dict) else None
     fields = "schema graph inventory devices topology cases"
-    if type(schema) is not int or schema not in (1, _GEOMETRY_SCHEMA, SCHEMA):
+    if type(schema) is not int or schema not in (1, _GEOMETRY_SCHEMA, SCHEMA, _ARCHIVE_SCHEMA):
         raise ValueError("PROFILE_EVIDENCE_SCHEMA")
     if schema >= _GEOMETRY_SCHEMA:
         fields += " driver_versions"
@@ -1022,6 +1112,8 @@ def verify_evidence(data):
         expected = "report states terminal_states" if isinstance(case, dict) and "terminal_states" in case else "report states"
         if cluster:
             expected += " inventory"
+        if schema == _ARCHIVE_SCHEMA:
+            expected += " archive"
         if not _mapping(case, expected) or not isinstance(case["report"], dict):
             raise ValueError("PROFILE_EVIDENCE_CASE")
         report = case["report"]
@@ -1034,7 +1126,7 @@ def verify_evidence(data):
                 or report.get("graph_digest") != graph.digest() or report.get("backend") not in tuple(_BACKENDS)):
             raise ValueError("PROFILE_EVIDENCE_GRAPH_OR_COMPLETION")
         _verify_terminal(case, report, graph, sizes, states_at)
-        identity = _runtime_projection(report.get("runtime_identity"))
+        identity = _runtime_projection(report.get("runtime_identity"), archive=schema == _ARCHIVE_SCHEMA)
         if identity is None or not all(_digest(x) for x in identity.values()):
             raise ValueError("PROFILE_EVIDENCE_RUNTIME")
         if runtime is not None and identity != runtime:
@@ -1045,6 +1137,8 @@ def verify_evidence(data):
              "profiles": profiles, "evidence_sha256": _sha256(data), "verification": _VERIFICATION}
     if schema >= _GEOMETRY_SCHEMA:
         entry["capacity_verification"] = _capacity_verification(profiles)
+    if schema == _ARCHIVE_SCHEMA:
+        entry["archive"] = _verified_archive_contract(graph, sizes, states_at, evidence["cases"])
     validate_registry({"schema": schema, "entries": [entry]})
     return entry
 
@@ -1053,20 +1147,20 @@ def _project_inventory(inventory):
     return [{key: rank[key] for key in _INVENTORY} for rank in inventory]
 
 
-def _case(directory, *, cluster=False, graph=None):
+def _case(directory, *, cluster=False, graph=None, archive=False):
     directory = Path(directory)
     report = json.loads(_read(directory / "report.json"))
     ranks = report.get("segment_memory_by_rank")
     if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
         raise ValueError("PROFILE_EVIDENCE_RANKS")
-    dense_kind, dense = _require_replayable_worker_plan(report, ranks, graph=graph)
+    dense_kind, dense = _require_replayable_worker_plan(report, ranks, graph=graph, archive=archive)
     fields = ("status", "reason", "graph_digest", "layer_sizes", "backend", "devices", "bfs_seconds",
               "states_sha256", "terminal_states_sha256", "owner_cuts", "size_profile_count",
               "profile_peak_vram_bytes_by_rank", "profile_pressure_namespace")
     projected = {key: report[key] for key in fields if key in report}
     if _selected_hash_full_history(report):
         projected["execution_selection"] = {"selected": "hash_full_history"}
-    projected["runtime_identity"] = _runtime_projection(report.get("runtime_identity"))
+    projected["runtime_identity"] = _runtime_projection(report.get("runtime_identity"), archive=archive)
     plan_fields = _PLAN + ("capacity", "queue_capacity")
     admission_fields = ("free_bytes_at_admission", "additional_reserve_bytes",
                         "observed_free_bytes_at_admission", "observed_peak_increment_bytes")
@@ -1113,6 +1207,8 @@ def _case(directory, *, cluster=False, graph=None):
                                           for key in ("prefix_layout", "capacity_tiles")
                                           if key in rank["frontier_tile_index"]}
     value = {"report": projected, "states": _read(directory / "states.json").decode("utf-8")}
+    if archive:
+        value["archive"] = _archive_witness(directory, graph, report)
     if cluster:
         launch = json.loads(_read(directory / "launch.json"))
         if launch.get("graph_digest") != report.get("graph_digest") or launch.get("devices") != report.get("devices"):
@@ -1143,7 +1239,7 @@ def _write_evidence(path, data):
         _write_bytes(path, data)
 
 
-def export_profiles(graph, inventory, topology, baseline, capacity, registry, evidence_dir):
+def export_profiles(graph, inventory, topology, baseline, capacity, registry, evidence_dir, *, save_all_states=False):
     """Add one independently checked pair of full traversals to a local catalog."""
     cluster = isinstance(topology, dict) and "rank_metadata" in topology
     devices = inventory["devices"]
@@ -1153,10 +1249,12 @@ def export_profiles(graph, inventory, topology, baseline, capacity, registry, ev
                                          require_rank_slots=True) is None:
         raise ValueError("PROFILE_EVIDENCE_RANK_PLACEMENT")
     definition = GraphDefinition.from_dict(graph)
-    cases = {"balanced": _case(baseline, cluster=cluster, graph=definition),
-             "max_capacity": _case(capacity, cluster=cluster, graph=definition)}
+    cases = {"balanced": _case(baseline, cluster=cluster, graph=definition, archive=save_all_states),
+             "max_capacity": _case(capacity, cluster=cluster, graph=definition, archive=save_all_states)}
     schema = SCHEMA if any(row.get("resident_codec") == "dense-ranked-v1" for case in cases.values()
                            for row in case["report"]["segment_memory_by_rank"]) else _GEOMETRY_SCHEMA
+    if save_all_states:
+        schema = _ARCHIVE_SCHEMA
     evidence_payload = {"schema": schema, "graph": graph, "devices": devices, "inventory": rank_inventory,
                         "driver_versions": drivers, "topology": topology, "cases": cases}
     if cluster and len(devices) > 1:
@@ -1262,6 +1360,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export")
+    export.add_argument("--save-all-states", action="store_true",
+                        help="verify every original archive layer and export archive-only recipes")
     for field in ("graph", "inventory", "baseline", "capacity", "registry", "evidence-dir"):
         export.add_argument("--" + field, required=True)
     export.add_argument("--topology", required=True,
@@ -1295,7 +1395,7 @@ def main(argv=None):
             topology = json.loads(topology)
         export_profiles(json.loads(_read(args.graph)), json.loads(_read(args.inventory)),
                         topology, args.baseline, args.capacity,
-                        args.registry, args.evidence_dir)
+                        args.registry, args.evidence_dir, save_all_states=args.save_all_states)
     elif args.command == "import":
         cache_dir = Path(args.cache_dir) if args.cache_dir is not None else registry_cache_dir()
         if args.source is None and not args.stdout:
