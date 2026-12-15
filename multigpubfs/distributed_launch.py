@@ -730,6 +730,34 @@ def _live_hash_recipe_matches(geometry, plan):
             and batch_profile_geometry(plan)[1] == ranks)
 
 
+def _cached_hash_pin_matches(geometry, plan):
+    """A cache pin fixes routing, not the headroom-derived hash extent size."""
+    from .launch import _pin_segmented_owner_weights
+    from .segmented_profile import batch_profile_geometry
+
+    weights = geometry.get("owner_weights")
+    ranks = plan.get("rank_plans") or ()
+    if (geometry.get("cache_owner_pin") is not True
+            or geometry.get("live_hash_owner_map") is not True
+            or not isinstance(weights, list) or len(weights) != len(ranks)
+            or "hash_archive_recipe" in geometry or plan.get("state_archive") is not None
+            or not _live_hash_owner_plan(dict(plan, segmented_owner_weights=None))
+            or any(row.get("compact_transport") is not True for row in ranks)
+            or any(type(w) is not int or not 0 < w < 1 << 64 for w in weights)
+            or batch_profile_geometry(plan) != geometry.get("admission")
+            or _pin_segmented_owner_weights(plan, weights)["owner_cuts"] != plan["owner_cuts"]):
+        return False
+    if "segment_memory_by_rank" not in plan and "status" not in plan:
+        return plan.get("segmented_owner_weights") == weights
+    memory = plan.get("segment_memory_by_rank")
+    return (plan.get("status") == "COMPLETE" and plan.get("world") == len(ranks)
+            and isinstance(memory, list) and len(memory) == len(weights)
+            and all(isinstance(row, dict) and row.get("owner_weights_pinned") is True
+                    and row.get("admitted_owner_cuts") == plan["owner_cuts"]
+                    and row.get("admitted_owner_weight_rows") == weight
+                    for row, weight in zip(memory, weights)))
+
+
 def hash_recipe_readmission(geometry, plan):
     """An exact unpinned recipe may receive fresh auto capacity and cuts.
 
@@ -742,7 +770,7 @@ def hash_recipe_readmission(geometry, plan):
     ranks = _rank_geometry(plan) if isinstance(plan, dict) else None
     return (isinstance(geometry, dict) and ranks is not None
             and all(min(row.values()) > 0 for row in ranks)
-            and _live_hash_recipe_matches(geometry, plan))
+            and (_live_hash_recipe_matches(geometry, plan) or _cached_hash_pin_matches(geometry, plan)))
 
 
 def hash_recipe_storage(report):

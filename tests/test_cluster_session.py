@@ -1083,6 +1083,26 @@ def test_external_execution_cache_pins_consensus_live_hash_owner_weights(tmp_pat
     admitted = distributed_launch.readmit_external_execution(graph, "mgbfs", env, [{}] * 2, cluster, cached)
     assert admitted["segmented_owner_weights"] == [300, 100] and admitted["owner_cuts"] == realized
 
+    # Live pressure can change the automatic extent capacity even with the
+    # same compact owner map. The pin and speed proof are separate contracts.
+    pinned = dict(cached, live_hash_owner_map=True)
+    replay = deepcopy(evidence)
+    fresh = deepcopy(admitted)
+    fresh["rank_plans"][0]["capacity"] += 128
+    assert distributed_launch.bind_hash_recipe_replay(replay, pinned, fresh)
+    actual = production(realized, owner_weights_pinned=True)
+    actual["rank_plans"] = fresh["rank_plans"]
+    assert distributed_launch.bind_hash_recipe_replay(replay, pinned, actual)
+    assert confirms_execution(replay, actual)
+    assert replay["speed_status"] == "UNVERIFIED"
+    for changes in ({"owner_weights_pinned": False}, {"admitted_owner_weight_rows": 99},
+                    {"admitted_owner_cuts": planned}):
+        changed = deepcopy(actual)
+        changed["segment_memory_by_rank"][1].update(changes)
+        assert not distributed_launch.bind_hash_recipe_replay(replay, pinned, changed)
+    actual["rank_plans"][0]["queue_capacity"] //= 2
+    assert not distributed_launch.bind_hash_recipe_replay(replay, pinned, actual)
+
     for cuts, accepted, status in (
         (realized, True, "PIN_ACCEPTED"),
         (realized, False, "LIVE_FALLBACK_MATCHED_CUTS"),
