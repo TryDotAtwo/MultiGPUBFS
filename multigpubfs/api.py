@@ -191,6 +191,12 @@ def _cached_launch_geometry(report, arm, selection):
     plan = dict(report, owner_cuts=None if bitmap else cuts)
     geometry = dict(shards=ranks[0]["shards"], batch=ranks[0]["batch"], bitmap=bitmap,
                     admission=batch_profile_geometry(plan), rank_geometry=ranks)
+    # Only an already executed, fully bound bitmap plan is eligible for
+    # readmission with a different legacy hash estimate. Keep the original
+    # pilot and the most recent admission distinct through successive hits.
+    if (bitmap and selection.get("production_dense_allocation_confirmed") is True
+            and selection.get("production_geometry_confirmed") is True):
+        geometry["dense_xor_pilot_geometry"] = selection["selected_rank_geometry"]
     archive = hash_archive_recipe(report) if report.get("state_archive") is not None else None
     if (not bitmap and _live_hash_owner_plan(report, archive=archive is not None)
             and (report.get("state_archive") is None or archive is not None)):
@@ -207,7 +213,7 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
     """Fresh native admission, retaining exact plans or explicit HASH recipes."""
     from .distributed_launch import (_execution_geometry_matches, _execution_graph_plan,
                                     hash_recipe_readmission, readmit_hash_archive)
-    from .execution_selection import _rank_geometry
+    from .execution_selection import _rank_geometry, _same_dense_launch_shape
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
     from .segmented_profile import batch_profile_geometry
 
@@ -235,10 +241,16 @@ def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geome
             return None
         if geometry["bitmap"]:
             plan = dict(plan, owner_cuts=None)
-        if (_rank_geometry(plan) == geometry["rank_geometry"]
-                and batch_profile_geometry(plan) == geometry["admission"]):
-            decision.update(status="HIT", reason="EXACT_NATIVE_GEOMETRY_READMITTED")
-            return plan
+        if batch_profile_geometry(plan) == geometry["admission"]:
+            ranks = _rank_geometry(plan)
+            if ranks == geometry["rank_geometry"]:
+                decision.update(status="HIT", reason="EXACT_NATIVE_GEOMETRY_READMITTED")
+                return plan
+            if (geometry["bitmap"] and archive_context is None
+                    and _same_dense_launch_shape(geometry.get("dense_xor_pilot_geometry"), ranks)):
+                decision.update(status="HIT", reason="DENSE_XOR_SHAPE_READMITTED",
+                                live_legacy_capacity_by_rank=[row["capacity"] for row in ranks])
+                return plan
         if "hash_archive_recipe" in geometry:
             context = dict(archive_context or {}, environment=prepared)
             proof = readmit_hash_archive(geometry, plan, context)
@@ -1644,8 +1656,9 @@ class BfsSession:
                                 )
                             else:
                                 execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
-                                execution_selection["selected_rank_geometry"] = saved[
-                                    "_execution_cache_geometry"]["rank_geometry"]
+                                stored = saved["_execution_cache_geometry"]
+                                execution_selection["selected_rank_geometry"] = stored.get(
+                                    "dense_xor_pilot_geometry", stored["rank_geometry"])
                                 if execution_selection["selected"] == execution_selection.get("completed_candidate"):
                                     execution_selection["completed_candidate_geometry"] = execution_selection[
                                         "selected_rank_geometry"]

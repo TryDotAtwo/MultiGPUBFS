@@ -4719,6 +4719,15 @@ def test_wide_binary_pull_completes_a_basis_comparison_when_push_times_out(monke
                         bitmap_affine_coordinates=recipe["coordinate_certificate"],
                         bitmap_affine_binary_generation=recipe["generation_operator"]["certificate"],
                         bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24 * (domain // 128),
+                        legacy_plan_capacity_is_not_the_segment_limit=True, capacity_limit_is_hard=True,
+                        capacity_limit_per_rank=None, segment_strategy="atomic", batch_recoveries=0,
+                        device_total_bytes=12 << 30, reserve_bytes=2 << 30, storage_budget_bytes=8 << 30,
+                        rows_per_bank=domain // 2, bitmap_bytes=domain // 16, frontier_bitmap_bytes=domain // 8,
+                        frontier_workspace_bytes=16384, queues_allocated_bytes=1 << 20,
+                        transport_allocated_bytes=2 << 20, transport_device_peak_bytes=(2 << 20) + 24,
+                        segment_counter_allocated_bytes=24, storage_allocated_bytes=24, owner_lanes=1,
+                        owner_spill_allocated_bytes=65536, owner_control_allocated_bytes=16,
+                        batch_route_scratch_bytes=131072,
                         actual_queue_capacity=4096, dense_first_pull_depth=5, dense_pull_layers=3,
                         dense_pull_exchange="all_gather", dense_pull_action="xor",
                         dense_pull_peer_planes_per_rank=1, dense_pull_exchange_workspace_bytes_per_rank=domain // 8)
@@ -4758,10 +4767,66 @@ def test_wide_binary_pull_completes_a_basis_comparison_when_push_times_out(monke
         assert evidence["speed_status"] == "UNVERIFIED"
     assert confirms_execution(evidence, report(winner))
     assert evidence["production_pull_layers_by_rank"] == [3, 3]
+    if winner == grouped:
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from multigpubfs import api
+
+        # A warm context changes the planner's hash row estimate only on rank 1.
+        production = report(winner)
+        production["rank_plans"] = [geometry, dict(geometry, capacity=domain + 11782)]
+        replay = deepcopy(evidence)
+        assert confirms_execution(replay, production)
+        assert replay["selected_rank_geometry"] == [geometry, geometry]
+        assert replay["production_dense_allocation_confirmed"] and replay["production_geometry_confirmed"]
+        assert replay["production_legacy_capacity_by_rank"] == [domain, domain + 11782]
+        assert replay["live_admission"]["comparison_scope"] == "ORIGINAL_PILOT_ONLY"
+        assert replay["speed_status"] == "UNVERIFIED"
+        arm = SimpleNamespace(memory=SimpleNamespace(backend="permutation_bitmap"))
+        cached = api._cached_launch_geometry(production, arm, replay)
+        assert cached["dense_xor_pilot_geometry"] == [geometry, geometry]
+        for change in (dict(capacity_limit_per_rank=1024), dict(legacy_plan_capacity_is_not_the_segment_limit=False),
+                       dict(bitmap_storage_bytes=1), dict(transport_device_peak_bytes=1), dict(owner_lanes=2),
+                       dict(admitted_batch=511), dict(actual_queue_capacity=4095), dict(reserve_bytes=0),
+                       dict(bitmap_coordinate_codec="different"), dict(rows_per_bank=1)):
+            changed = deepcopy(production)
+            changed["segment_memory_by_rank"][1].update(change)
+            assert not confirms_execution(deepcopy(evidence), changed)
+        legacy = deepcopy(evidence)
+        del legacy["selected_dense_xor_allocation"]
+        assert not confirms_execution(legacy, production)
+        production["rank_plans"][1]["queue_capacity"] += 1
+        assert not confirms_execution(deepcopy(evidence), production)
     other_policy = report(winner)
     for rank in other_policy["segment_memory_by_rank"]:
         rank["dense_pull_layers"] = 2
     assert not confirms_execution(evidence, other_policy)
+
+
+def test_dense_xor_live_readmission_requires_bound_storage_and_same_launch(monkeypatch):
+    from multigpubfs import api, distributed_launch
+    from multigpubfs.segmented_profile import batch_profile_geometry
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    rank = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=65536, state_bytes=8)
+    profile = dict(shards=1, batch=512, bitmap=True, rank_geometry=[rank, rank],
+                   admission=batch_profile_geometry(dict(rank_plans=[rank, rank], owner_cuts=None)))
+    inventory = [dict(free_bytes=8 << 30, additional_reserve_bytes=0)] * 2
+    live = dict(rank_plans=[rank, dict(rank, capacity=60000)])
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *a, **kw: live)
+
+    def readmit():
+        decision = {}
+        result = api._readmit_cached_execution(graph, "mock", dict, inventory, monotonic() + 10, profile, decision)
+        return result, decision
+
+    assert readmit()[0] is None
+    profile["dense_xor_pilot_geometry"] = [rank, rank]
+    result, decision = readmit()
+    assert result is not None and decision["reason"] == "DENSE_XOR_SHAPE_READMITTED"
+    for change in (dict(capacity=511), dict(shards=2), dict(queue_capacity=4095), dict(state_bytes=4)):
+        live["rank_plans"][1] = dict(rank, **change)
+        assert readmit()[0] is None
 
 
 @pytest.mark.parametrize("fault", [None, "inactive", "wrong-program", "no-scalar-control", "contradictory-native"])

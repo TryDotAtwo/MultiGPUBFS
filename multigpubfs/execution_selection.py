@@ -1100,6 +1100,59 @@ def _rank_geometry(report):
     return [{key: plan[key] for key in fields} for plan in plans]
 
 
+def _same_dense_launch_shape(measured, live):
+    """Only the legacy table estimate may move after fresh native admission."""
+    if not measured or not live or len(measured) != len(live):
+        return False
+    for before, after in zip(measured, live):
+        for plan in (before, after):
+            if (not isinstance(plan, dict) or any(type(plan.get(k)) is not int or plan[k] <= 0
+                    for k in ("world", "shards", "batch", "queue_capacity", "capacity", "state_bytes"))
+                    or plan["world"] != len(live) or plan["shards"] != 1 or plan["capacity"] < plan["batch"]):
+                return False
+        if dict(before, capacity=after["capacity"]) != after:
+            return False
+    return True
+
+
+def _dense_xor_allocation(report, phase):
+    """Bind realized storage, separately from the generic planner's hash row estimate.
+
+    Only the segmented Dense counter layout uses owner_len instead of plan.capacity
+    here. The full coordinate and packet certificate is checked separately.
+    """
+    if (not phase or phase.get("generation") != "compact-xor" or not phase.get("generation_operator")
+            or report.get("status") != "COMPLETE" or report.get("reason") not in _FULL_REASONS
+            or report.get("state_archive") is not None):
+        return None
+    ranks = report["segment_memory_by_rank"]
+    plans = _rank_geometry(report)
+    if not plans or len(plans) != len(ranks) or not _same_dense_launch_shape(plans, plans):
+        return None
+    fields = ("device_total_bytes", "reserve_bytes", "bitmap_storage_bytes", "frontier_workspace_bytes",
+              "queues_allocated_bytes", "transport_allocated_bytes", "transport_device_peak_bytes",
+              "storage_allocated_bytes", "owner_spill_allocated_bytes", "owner_control_allocated_bytes",
+              "batch_route_scratch_bytes", "segment_counter_allocated_bytes", "owner_lanes")
+    result = []
+    for i, (rank, shape) in enumerate(zip(ranks, phase["shape"])):
+        rows = shape["rows"]
+        plane = 8 * max(1, (rows + 63) // 64)
+        budget = rank.get("storage_budget_bytes")
+        if (rank.get("rank", i) != i or rank.get("segment_strategy") != "atomic"
+                or rank.get("legacy_plan_capacity_is_not_the_segment_limit") is not True
+                or rank.get("capacity_limit_is_hard") is not True or rank.get("capacity_limit_per_rank", 0) is not None
+                or rank.get("dense_archive") is not None or rank.get("batch_recoveries") != 0
+                or rank.get("rows_per_bank") != rows or rank.get("bitmap_storage_bits_per_state") != 3
+                or rank.get("bitmap_bytes") != plane or rank.get("frontier_bitmap_bytes") != 2 * plane
+                or rank.get("bitmap_storage_bytes") != 3 * plane
+                or any(type(rank.get(k)) is not int or rank[k] < 0 for k in fields)
+                or type(budget) is not int or budget < rank["storage_allocated_bytes"]
+                or rank["reserve_bytes"] + rank["bitmap_storage_bytes"] > rank["device_total_bytes"]):
+            return None
+        result.append({key: rank[key] for key in fields})
+    return result
+
+
 def _admitted_queue_capacities(report):
     # rank_plans describe the requested shape. Segmented admission can
     # shrink the queues independently, including at an unchanged batch.
@@ -1178,7 +1231,7 @@ def _dense_owner_swap_pairs(ranks, depths):
 
 def _bind_selected_pilot(evidence, attempt):
     for field in ("rank_geometry", "admitted_batches", "admitted_queue_capacities", "admitted_hash_owner_cuts",
-                  "external_trial", "dense_prefix_index_by_rank",
+                  "external_trial", "dense_prefix_index_by_rank", "dense_xor_allocation",
                   "dense_owner_migration_depths", "dense_owner_migration_pairs", "cold_history_by_rank",
                   "dense_generation_shape",
                   "dense_local_direct_action", "dense_direct_owner_codec", "dense_direct_owner_pairs",
@@ -2722,11 +2775,26 @@ def confirms_execution(selection, report):
         queues = selection.get("selected_admitted_queue_capacities")
         if queues is not None:
             selection["production_admitted_queue_capacities"] = _admitted_queue_capacities(report)
-        matches = (not _partial_admission(report)
-                   and _compact_hash_rank_geometry(_rank_geometry(report), pilot_pin)
-                   == _compact_hash_rank_geometry(geometry, pilot_pin)
-                   and (queues is None or selection["production_admitted_queue_capacities"] == queues)
-                   and (batches is None or _admitted_batches(report) == batches))
+        live = _rank_geometry(report)
+        same_admission = (not _partial_admission(report)
+                          and (queues is None or selection["production_admitted_queue_capacities"] == queues)
+                          and (batches is None or _admitted_batches(report) == batches))
+        matches = (same_admission and _compact_hash_rank_geometry(live, pilot_pin)
+                   == _compact_hash_rank_geometry(geometry, pilot_pin))
+        allocation = selection.get("selected_dense_xor_allocation")
+        if allocation and coordinate_phase is not None and selection["status"] == "MEASURED":
+            bound = (same_admission and bool(queues and batches)
+                     and requested_contract in (None, "LAYER_COUNTS")
+                     and _same_dense_launch_shape(geometry, live)
+                     and allocation == _dense_xor_allocation(report, coordinate_phase))
+            selection["production_dense_allocation_confirmed"] = bound
+            matches = bound
+            if bound and live != geometry:
+                selection["production_legacy_capacity_by_rank"] = [row["capacity"] for row in live]
+                selection.setdefault("production_performance_status", "UNVERIFIED_AUTO_CAPACITY")
+                selection.update(speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED")
+                selection.setdefault("live_admission", {}).update(
+                    geometry_changed=True, legacy_capacity_changed=True, comparison_scope="ORIGINAL_PILOT_ONLY")
         selection["production_geometry_confirmed"] = matches
         if not matches:
             selection["production_performance_status"] = "UNVERIFIED_GEOMETRY"
@@ -3284,6 +3352,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "CYCLIC_PHASE_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["cyclic_phase_rank"] = phase
+                if preset == "balanced" and not save_all_states:
+                    allocation = _dense_xor_allocation(report, phase)
+                    if allocation:
+                        attempt["dense_xor_allocation"] = allocation
             elif product_domain is not None and not weighted_arm:
                 generators = _product_rank_evidence(report, product_domain)
                 if generators is None:
