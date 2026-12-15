@@ -125,6 +125,8 @@ def test_shared_semantic_request_pins_nested_inputs_and_physical_rank_order(arch
 
 @pytest.mark.parametrize("expiry", ["never", "before", "during"])
 def test_shared_phase_catalog_uses_absolute_deadline_before_compilers_and_inventory(expiry, monkeypatch):
+    from dataclasses import replace
+
     from multigpubfs import memory_admission as policy, workload_geometry
     from multigpubfs.permutation_coordinates import PermutationCoordinates, PrimePhaseCoordinates
 
@@ -168,7 +170,10 @@ def test_shared_phase_catalog_uses_absolute_deadline_before_compilers_and_invent
     assert prepared.dense is None
     baseline = TraversalMemory("segmented24", "batch", "BASELINE", {})
     plans = prepared.compile(baseline, lambda _: baseline, balanced_key="current")
-    assert plans["current"].memory == baseline
+    # Only a completed certificate bounds the fallback. One labelled
+    # generator acts on the 29 possible phases, with arbitrary rank skew.
+    expected = {"queue_capacity": 29} if expiry == "never" else {}
+    assert plans["current"].memory == replace(baseline, launch_options=expected)
     assert prepared.request.deadline == request.deadline
     phase_keys = (policy.DENSE_CYCLIC_PHASE_ARM, policy.DENSE_PRIME_PHASE_ARM)
     if expiry != "never":
