@@ -85,6 +85,16 @@ with TemporaryDirectory() as directory:
 
 With the device adjacency ABI, each rank tries to keep its offsets and destination IDs in VRAM after allocating the BFS working set and preserving the native memory reserve. Otherwise that rank reads its shard in bounded host tiles. Both placements preserve the same owner intervals and exact results. The native rank report records the selected placement in `segment_memory.packet_transport.csr_adjacency`. Set `MGBFS_SEGMENT_CSR_ADJACENCY=host` or `device` for a controlled comparison. `device` requires admission on every rank. An explicit host sender filter requires the host placement.
 
+With two GPUs and the default packet settings, automatic tuning considers
+direct GPU claims on mixed shards with at least 4,096 edges and at least
+75% local endpoints. Each GPU checks its own adjacency and scratch budget.
+The `fused_remote_only` path classifies each actual destination, merges local
+claims into the owner's bitmaps and compacts only remote IDs for delivery.
+Small, fully local or remote-heavy shards retain the standard path. The same
+fallback applies to older bundles and unsuccessful automatic device admission.
+Inspect the per-rank `csr_adjacency` record for the actual fill mode and
+selection reason. Setting `tune="off"` disables automatic route selection.
+
 The experimental `MGBFS_SEGMENT_CSR_LOCAL_CLAIM=mixed` mode requires resident
 device adjacency, multiple ranks, the stock partition, no sender filter, and
 ordinary Dense visited/frontiers without a per-rank capacity cutoff. It resolves
@@ -92,7 +102,7 @@ bounded CSR edge windows cooperatively on the GPU. Local endpoints claim the
 same visited/frontier/counter as received packets; only remote endpoint records
 are scattered for delivery. Local discard keys still participate in the bounded
 radix step. No endpoint payload returns to the CPU. `LOCAL_CLAIM=1` retains the
-earlier whole-local-slab path, and the default is unchanged. An incompatible
+earlier whole-local-slab path. An incompatible
 explicit `mixed` request fails before claims rather than silently using another
 mode. Receipts identify `fused_split_local`, all local edge attempts (including
 duplicates), and separately removed remote duplicates. On the pinned `646f291`
@@ -149,7 +159,13 @@ does not establish a speed ratio against an incomplete traversal.
 This recovery applies to automatic native portfolios with supported
 placements. Explicit configurations, user cancellation, exhausted time,
 loss of a rank and archive I/O errors do not request another BFS. Distributed
-state archives keep their original rank-local paths and committed prefix.
+state archives keep a verified generation on each rank during a retry.
+A second generation needs space for both the retained prefix and new output,
+plus any concurrent history files. Each rank checks its live free space.
+An explicit archive cap includes both generations. The coordinator publishes
+the replacement only after the ranks agree on it. Read the returned manifest
+for the final worker paths. A storage stop in a reduced pilot alone cannot
+exclude an admitted full-sized retry.
 If no alternative finishes, inspect `result.completed_depth` and the attempt
 records. A series limit is an index constraint, distinct from exhausted VRAM.
 After a series limit, recovery prioritizes a different exact lookup strategy
@@ -238,6 +254,14 @@ Use `multigpubfs profiles export --help` to add an independently verified pair o
 For an export from a local multi-GPU run, pass `--topology` a JSON object containing `local_topology` (the `nvidia-smi topo -m` matrix), `topology_devices` (the physical GPU indices in rank order), and `network` (the NCCL overrides hashed by `nccl_profile_network`). A singleton export also accepts raw topology text.
 
 For a cluster export, pass the coordinator's `launch.json` as `--inventory` and give `--topology` a JSON file with a `rank_metadata` array in global rank order. On each rank, `multigpubfs.profile_selection.cluster_rank_hardware(os.environ, socket.gethostname(), device=device)` captures the host, GPU topology, driver, NCCL overrides, and the physical `GPU<n>` index in `topology_device`. Each rank submits its physical index even when it equals the local CUDA ordinal. Capture both arms with the same rank placement and memory pressure. Export checks the original hostnames and devices against both reports and the ordered hardware against both launch files. The catalog key distinguishes ranks on the same host from ranks on multiple nodes.
+
+To export a pair that saved all states, use `multigpubfs profiles export
+--save-all-states`. The exporter needs read access to all rank archives and
+memory for the packed records of one layer. It checks the original states
+against an independent oracle. Archive entries in schema 4 are separate from
+counts-only recipes. Older entries remain eligible for counts only. A hit
+still requires live memory and archive admission. An automatic `maxmemory`
+request retains its recovery options even after a Registry hit.
 
 From the source checkout, add `--registry-evidence` to the existing preset benchmark to generate a catalog from the same two runs.
 

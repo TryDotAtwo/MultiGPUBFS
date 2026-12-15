@@ -146,7 +146,7 @@ def test_registry_archive_export_and_live_replay_isolated_from_counts(tmp_path, 
     witness = json.loads((evidence / (entry["evidence_sha256"] + ".json")).read_bytes())
     witness["cases"]["balanced"]["archive"]["layer_sha256"][1] = "0" * 64
     with pytest.raises(ValueError, match="PROFILE_EVIDENCE_ARCHIVE_LAYER"):
-        verify_evidence(json.dumps(witness))
+        verify_evidence(json.dumps(witness).encode())
 
     devices = [dict(inventory["inventory"][0], free_bytes=8 << 30, additional_reserve_bytes=0)]
     volume = dict(identity=["fs"], free=required[0], limit=required[0])
