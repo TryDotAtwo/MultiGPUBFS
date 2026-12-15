@@ -57,7 +57,7 @@ def _storage(key, arm):
             worker.hash_index_vram_bytes, worker.hash_full_history)
 
 
-def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False):
+def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False, stop=None):
     """Try one exact, supported plan per distinct storage arrangement."""
     from .execution_selection import admission_only_execution_eligible
 
@@ -74,15 +74,20 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
 
     def priority(key):
         arm = configs[key]
-        kind = _storage(key, arm)[0]
+        storage = _storage(key, arm)
+        kind = storage[0]
         if key in measured:
             return (0, measured[key])
         if kind == "bitmap":
             return (1, (arm.rank_domain or 2**64) * int(arm.memory.workers.dense_color_bits or 3))
         if kind == "cold":
-            return (5, int(_storage(key, arm)[1] == "disk"))
+            return (6, int(storage[1] == "disk"))
+        if stop == "HASH_SERIES_LIMIT" and arm.memory.strategy != configs[selected].memory.strategy:
+            # Moving an index to host memory does not change its series bound.
+            # First try a genuinely different lookup with full key comparison.
+            return (2, int(arm.preset != "maxmemory"))
         if arm.memory.workers.affine_packed or arm.memory.workers.hash_index_host_bytes not in (None, "0"):
-            return (2, 0)
+            return (3, 0)
         return (4, int(arm.preset != "maxmemory"))
 
     usable = [k for k, arm in configs.items() if k != selected and admitted.get(k) is True
@@ -149,7 +154,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     attempts = [attempt_record(key, report)]
     plan = execution
     output = Path(output)
-    for candidate in recovery_candidates(first, configs, admitted, execution, save_all_states=save_all_states):
+    for candidate in recovery_candidates(first, configs, admitted, execution,
+                                         save_all_states=save_all_states, stop=capacity_stop(report)):
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
             break
@@ -183,5 +189,5 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 plan = recovery_selection(execution, key, arm)
             if not capacity_stop(result):
                 break
-    annotate_recovery(report, attempts)
+    annotate_recovery(report, attempts)["selected"] = key
     return report, plan

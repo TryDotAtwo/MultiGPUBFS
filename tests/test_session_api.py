@@ -2842,9 +2842,26 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
     assert calls == [arms["hash_index_hybrid"], arms["hash_index_mapped"]]
     assert plan["selected"] == "hash_index_mapped" and plan["speed_status"] == "UNVERIFIED"
     assert result["capacity_recovery"]["status"] == "COMPLETE"
+    assert result["capacity_recovery"]["selected"] == "hash_index_mapped"
     assert (output / "states.json").read_text() == "2"
     with pytest.raises(RuntimeError, match="PREFIX_MISMATCH"):
         check_overlap(stop, dict(stop, layer_sizes=[1, 9, 17]))
+
+
+def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index():
+    from dataclasses import replace
+    from multigpubfs.capacity_recovery import recovery_candidates
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+
+    base = TraversalMemory("segmented24", "batch", "default", {})
+    mapped = replace(base, workers=WorkerPlan(hash_index_host_bytes="1000000"))
+    arms = dict(capacity_default=TraversalArm(base, "maxmemory"),
+                hash_index_mapped=TraversalArm(mapped, "maxmemory"),
+                hash_dedup_alternate=TraversalArm(replace(base, strategy="warp"), "maxmemory"))
+    args = "capacity_default", arms, dict.fromkeys(arms, True), {}
+    assert recovery_candidates(*args, stop="HASH_SERIES_LIMIT") == [
+        "hash_dedup_alternate", "hash_index_mapped"]
+    assert recovery_candidates(*args, stop="SEGMENT_MEMORY_BUDGET")[0] == "hash_index_mapped"
 
 
 def test_public_memory_evidence_cannot_replace_capacity_receipt():

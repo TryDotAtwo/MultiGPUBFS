@@ -1448,7 +1448,8 @@ class Cluster:
         attempts = [attempt_record(selected, report)]
         pending = []
         if rank == 0:
-            pending = [key for key in recovery_candidates(selected, configs, admitted, execution)
+            pending = [key for key in recovery_candidates(selected, configs, admitted, execution,
+                                                           stop=capacity_stop(report))
                        if key != execution.get("refused_candidate")]
         end = None if not seconds else started + seconds
 
