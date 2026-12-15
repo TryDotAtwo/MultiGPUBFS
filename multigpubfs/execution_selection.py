@@ -653,11 +653,14 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     if base[timing] is None:
         return base["candidate"], evidence
     comparable = [row for row in comparable if row[timing] is not None]
+    # A scalar control can itself lose to canonical Push. Its measured
+    # execution is still essential to isolate grouping in the new basis.
+    measured_coordinates = {row["candidate"]: row for row in comparable}
     for candidate in tuple(comparable):
-        control_key = DENSE_LAYOUT_CONTROLS.get(candidate["candidate"])
+        control_key = _layout_control(candidate["candidate"], evidence["candidates"])
         if control_key is None:
             continue
-        control = next((row for row in comparable if row["candidate"] == control_key), None)
+        control = measured_coordinates.get(control_key)
         comparison = _coordinate_layout_comparison(candidate, control, evidence, stamps)
         evidence.setdefault("coordinate_layout_comparisons", {})[candidate["candidate"]] = comparison
         if not isinstance(comparison, dict):
@@ -666,7 +669,7 @@ def _choose_measured(preset, reports, evidence, stamps=None):
         control_key = DENSE_COORDINATE_PULL_CONTROLS.get(candidate["candidate"])
         if control_key is None:
             continue
-        control = next((row for row in comparable if row["candidate"] == control_key), None)
+        control = measured_coordinates.get(control_key)
         comparison = _coordinate_pull_comparison(candidate, control, timing, evidence, preset)
         evidence.setdefault("coordinate_pull_comparisons", {})[candidate["candidate"]] = comparison
         if not isinstance(comparison, dict):
@@ -1027,14 +1030,26 @@ def _choose_measured(preset, reports, evidence, stamps=None):
     return min(admissible)[2], dict(evidence, status="MEASURED")
 
 
+def _layout_control(key, candidates):
+    canonical = DENSE_LAYOUT_CONTROLS.get(key)
+    if canonical is not None and canonical not in candidates and DENSE_COORDINATE_RECIPES[key].grouped_pull:
+        # Q can create reuse where the original basis has no grouped kernel.
+        # Compare the whole composition to canonical scalar Pull, plus a
+        # separate same-Q scalar trial for the contribution of grouping.
+        return DENSE_COORDINATE_PULL_CONTROLS[canonical]
+    return canonical
+
+
 def _coordinate_layout_comparison(candidate, control, evidence, stamps):
-    """Use actual same-generation Push work; host XOR Pull costs are not timing."""
+    """Require actual matched generation and native timing for both layouts."""
     key = candidate["candidate"]
     recipes = evidence.get("dense_plan_recipes", {})
-    recipe, reference = recipes.get(key, {}), recipes.get(DENSE_LAYOUT_CONTROLS[key], {})
+    reference_key = _layout_control(key, evidence["candidates"])
+    recipe, reference = recipes.get(key, {}), recipes.get(reference_key, {})
     changed, canonical = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
     certificate = changed.get("certificate", {})
-    if (not _matched_rank_geometry(candidate, control) or candidate.get("admitted_batches") is None
+    if (not _matched_rank_geometry(candidate, control) or control["candidate"] != reference_key
+            or candidate.get("admitted_batches") is None
             or candidate["admitted_batches"] != control.get("admitted_batches")
             or recipe.get("generation") not in ("direct", "materialized")
             or recipe.get("generation") != reference.get("generation")
@@ -1061,6 +1076,8 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     if changed_seconds >= canonical_seconds or changed_total >= canonical_total:
         return "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING"
     return dict(control=control["candidate"], generation=recipe["generation"],
+                comparison_scope=("LAYOUT_AND_GROUPING" if reference_key != DENSE_LAYOUT_CONTROLS[key]
+                                  else "LAYOUT_ONLY"),
                 timing_basis="post_start_commit_seconds", expansion_checkpoints=[first, last],
                 layout_seconds=changed_seconds, canonical_seconds=canonical_seconds,
                 layout_native_seconds=changed_total, canonical_native_seconds=canonical_total,
@@ -2509,7 +2526,8 @@ def confirms_execution(selection, report):
             return False
     if selected in DENSE_LAYOUT_CONTROLS:
         comparison = selection.get("coordinate_layout_comparisons", {}).get(selected)
-        if not isinstance(comparison, dict) or comparison.get("control") != DENSE_LAYOUT_CONTROLS[selected]:
+        if (not isinstance(comparison, dict)
+                or comparison.get("control") != _layout_control(selected, selection.get("candidates", ()))):
             return False
     if selected in DENSE_COORDINATE_RECIPES:
         # Coordinate decoding can be materialized; it is not proof of rank->rank.
@@ -3040,8 +3058,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 selected = result["selected"] = control if control in candidates else base
         if selected in DENSE_LAYOUT_CONTROLS:
             comparison = result.get("coordinate_layout_comparisons", {}).get(selected)
-            if not isinstance(comparison, dict) or comparison.get("control") != DENSE_LAYOUT_CONTROLS[selected]:
-                control = DENSE_LAYOUT_CONTROLS[selected]
+            control = _layout_control(selected, candidates)
+            if not isinstance(comparison, dict) or comparison.get("control") != control:
                 selected = result["selected"] = control if control in candidates else base
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
@@ -3866,20 +3884,38 @@ def _cold_pilot_slots(seconds):
 
 
 def _comparison_controls(candidates, *, excluded=None):
-    controls = dict(_matched_controls(candidates))
-    controls.update((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS
-                    if arm in candidates)
-    for arm, control in DENSE_COLOR_CONTROLS.items():
-        if control not in candidates and _dense_color_control_capacity_refused(control, excluded):
-            controls.pop(arm, None)
+    controls = {}
+    edges = (*_matched_controls(candidates),
+             *((arm, _dense_pull_control(arm, candidates)) for arm in _DENSE_PULL_CONTROLS if arm in candidates))
+    for arm, control in edges:
+        if arm not in candidates:
+            continue
+        if control == DENSE_LAYOUT_CONTROLS.get(arm):
+            control = _layout_control(arm, candidates)
+        if (arm in DENSE_COLOR_CONTROLS and control == DENSE_COLOR_CONTROLS[arm]
+                and control not in candidates and _dense_color_control_capacity_refused(control, excluded)):
+            continue
+        if control not in controls.setdefault(arm, []):
+            controls[arm].append(control)
     return controls
 
 
 def _comparison_group(arm, controls):
-    group = [arm]
-    while group[-1] in controls:
-        group.append(controls[group[-1]])
-    return tuple(reversed(group))
+    group, visiting = [], set()
+
+    def visit(key):
+        if key in group:
+            return
+        if key in visiting:
+            raise ValueError("EXECUTION_CONTROL_CYCLE")
+        visiting.add(key)
+        for control in controls.get(key, ()):
+            visit(control)
+        visiting.remove(key)
+        group.append(key)
+
+    visit(arm)
+    return tuple(group)
 
 
 def _balanced_coordinate_probe(candidates, domains, recipes):
@@ -3905,6 +3941,15 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         # This arm only exists when the compiler's structural owner forecast
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
+    if preset == "balanced":
+        # A new layout may be the only one able to reuse source words.
+        # Reserve one coherent comparison, only if the entire group fits.
+        for key in candidates:
+            if key in DENSE_LAYOUT_CONTROLS and DENSE_COORDINATE_RECIPES[key].grouped_pull:
+                group = {candidates[0], *_comparison_group(key, controls)}
+                if len(group) <= slots and group.issubset(candidates):
+                    order = (key, *order)
+                    break
     if speed_probe is not None:
         # Color controls disable the active index. They cannot stand in for
         # the ordinary direct program even with the same route queue.
@@ -4238,14 +4283,11 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # When the hybrid advances, reserve its matched one-shard control.
     # If the product arm already uses one shard, the compiler omits the
     # duplicate push recipe and the product arm itself is the control.
-    for candidate in _DENSE_PULL_CONTROLS:
-        if candidate in finalists:
-            push = _dense_pull_control(candidate, candidates)
-            if push in final_order and push not in finalists:
-                finalists.append(push)
-    for alternate, control in _matched_controls(candidates):
-        if alternate in finalists and control in final_order and control not in finalists:
-            finalists.append(control)
+    controls = _comparison_controls(candidates, excluded=excluded)
+    for alternate in tuple(finalists):
+        for control in _comparison_group(alternate, controls):
+            if control in final_order and control not in finalists:
+                finalists.append(control)
     if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
             and screening.get("scope") == "MATCHED_PREFIX"):
         final_depth = _certified_final_depth(

@@ -4539,6 +4539,28 @@ def test_compiled_coordinate_binary_pull_requires_executed_policy_and_its_push_c
         assert not confirms_execution(evidence, production)
 
 
+@pytest.mark.parametrize("canonical_grouped", [False, True])
+def test_composed_layout_pull_preserves_both_controls_and_transitive_dependencies(canonical_grouped):
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import AFFINE_LAYOUT_COORDINATES
+
+    layout = AFFINE_LAYOUT_COORDINATES[0]
+    original, changed = layout.canonical_candidate + "_binary", layout.candidate + "_binary"
+    scalar, scalar_q = original + "_pull", changed + "_pull"
+    grouped, grouped_q = scalar + "_grouped", scalar_q + "_grouped"
+    plans = [original, scalar, changed, scalar_q, grouped_q]
+    if canonical_grouped:
+        plans.append(grouped)
+    pool = ("current", *(f"filler{i}" for i in range(8)), *plans)
+    deps = selection._comparison_controls(pool)
+    assert set(deps[grouped_q]) == {scalar_q, grouped if canonical_grouped else scalar}
+    assert set(selection._comparison_group(grouped_q, deps)) == set(plans)
+    cohort = selection._screening_cohort(pool, len(plans) + 1, "balanced")
+    assert set(cohort) == {"current", *plans}
+    assert cohort[-1] == grouped_q
+    assert selection.execution_trial_bound(pool, "balanced", set(plans)) >= 2 * len(plans)
+
+
 @pytest.mark.parametrize("fault", [None, "inactive", "wrong-program", "no-scalar-control", "contradictory-native"])
 def test_compiled_grouped_binary_pull_needs_actual_grouped_kernel_and_scalar_control(fault):
     from dataclasses import replace
