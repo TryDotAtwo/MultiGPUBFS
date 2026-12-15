@@ -75,6 +75,7 @@ def test_auto_retains_sparse_direct_when_tagged_program_exceeds_limit(world):
     assert all(arm.recipe.operator_certificate["original_generators"] == 36 for arm in sparse)
     assert all(arm.recipe.expansion == "push" for arm in sparse)
     assert {arm.recipe.frontier_bits for arm in sparse} == {2, 3}
+    assert all("queue_capacity" not in arm.memory.launch_options for arm in plans)
     for arm in sparse:
         _, env = arm.memory.compile_launch({})
         assert env[policy.DENSE_AFFINE_SPARSE_ENV] == "1"
@@ -131,7 +132,22 @@ def test_maxmemory_coordinate_routes_share_proof_but_keep_distinct_collective_id
     normal = key + "_normal_geometry"
     capacity, ordinary = plans[key], plans[normal]
     assert capacity.preset == "maxmemory" and ordinary.preset == "balanced"
-    assert capacity.memory == ordinary.memory
+    # Uneven cyclic ownership gives 41 and 40 positions. All eight original
+    # edges of every source parent may hit the same destination shard.
+    assert ordinary.rank_domain == 81
+    ceiling = 41 * graph.generator_count
+    assert ordinary.memory == replace(capacity.memory, launch_options=dict(
+        capacity.memory.launch_options, queue_capacity=ceiling,
+    ))
+    balanced = catalog("balanced")
+    assert ordinary.memory == balanced[key].memory
+    for arm in (*plans.values(), *balanced.values()):
+        options, env = arm.memory.compile_launch({})
+        assert "_batch" not in options and "MGBFS_SEGMENT_QUEUE_CAP" not in env
+        if arm.preset == "balanced":
+            assert options["queue_capacity"] == ceiling
+        else:
+            assert "queue_capacity" not in options
     assert capacity.recipe.certificate is ordinary.recipe.certificate
     assert capacity.recipe.operator_certificate is ordinary.recipe.operator_certificate
     assert capacity.recipe.logical_owners == ordinary.recipe.logical_owners
@@ -148,8 +164,9 @@ def test_maxmemory_coordinate_routes_share_proof_but_keep_distinct_collective_id
             if control is not None:
                 assert policy.DENSE_COORDINATE_RECIPES[control].route_geometry == "balanced"
 
-    assert not any(arm.recipe.route_geometry == "balanced" for arm in catalog("balanced").values())
+    assert not any(arm.recipe.route_geometry == "balanced" for arm in balanced.values())
     assert not catalog("maxmemory", options={"queue_capacity": 4096})
+    assert not catalog("balanced", env={"MGBFS_SEGMENT_QUEUE_CAP": "32"})
     assert not catalog("maxmemory", env={policy.DENSE_AFFINE_SPARSE_ENV: "1"})
 
     request = policy.TraversalRequest.build(

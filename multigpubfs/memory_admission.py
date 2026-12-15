@@ -1658,6 +1658,14 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     whole, extra = divmod(coordinates.domain, world)
     owner_rows = [whole + (owner < extra) for owner in owners]
     planes = [24 * max(1, (rows + 63) // 64) for rows in owner_rows]
+    # One cyclic owner expands at most its own rows per layer. A single
+    # destination shard can receive *all* of that source's labeled edges.
+    # Splitting this bound by world would force replay on skewed layers.
+    source_edges = max(owner_rows) * graph.generator_count
+    # Native auto plans target at most 2^20 edges per source, then divide
+    # compact queue rows across ranks (with a one-parent minimum). Avoid
+    # even emitting an override when that initial bound is already tighter.
+    queue_ceiling = max(graph.generator_count, ((1 << 20) + world - 1) // world)
     options = {
         "bitmap_frontier": "dense", "bitmap_pack4": False,
         "bitmap_owner_layout": "cyclic", "bitmap_owner_page": 0, "shards": 1,
@@ -1795,6 +1803,15 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             }
         else:
             route_preset = "balanced" if plan.route_geometry == "balanced" else preset
+            if (route_preset == "balanced" and 0 < source_edges < queue_ceiling
+                    and "MGBFS_SEGMENT_QUEUE_CAP" not in env):
+                # The resident runtime takes min(native queue, queue_capacity)
+                # and sizes the producer accordingly. A fixed _batch could
+                # instead grow a smaller native admission. Leave maxmemory's
+                # implicit queue and its marker intact.
+                candidate = replace(candidate, launch_options=dict(
+                    candidate.launch_options, queue_capacity=source_edges,
+                ))
             plans.append(TraversalArm(candidate, route_preset, coordinates.domain, recipe=plan))
     if diagnostics is not None:
         diagnostics.update(plans_excluded=refused)
