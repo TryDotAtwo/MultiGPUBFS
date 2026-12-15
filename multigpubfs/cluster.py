@@ -1789,7 +1789,7 @@ class Cluster:
             raise ValueError("CSR_CLUSTER_ARCHIVE_REQUIRES_SHARED_OUTPUT: pass output on a shared mount")
         destination = session._output(output)
         job = external_csr_command(dataset, root, max_seconds, self.placement.world, session._executable,
-                                   archive_output=destination if save_all_states else None)
+                                   archive_output=destination if save_all_states else None, tune=session._tune)
         return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
