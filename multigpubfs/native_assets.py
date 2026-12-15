@@ -280,7 +280,7 @@ class AssetManager:
   if universal:
    raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNAVAILABLE: the package has no pinned universal component')
   raise AssetError('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: no compatible published cubin/PTX component')
- def _component(self,name,deadline):
+ def _component(self,name,deadline,*,events=None):
   c=self.index['components'][name];folder=self.cache/'components'/c['sha256']
   with self._lock('component-'+c['sha256'],deadline):
    if folder.is_symlink():raise AssetError('NATIVE_ASSET_CACHE_SYMLINK')
@@ -310,7 +310,7 @@ class AssetManager:
         if out.tell()+len(chunk)>c['size']:raise AssetError('NATIVE_ASSET_SIZE '+name)
         out.write(chunk);transferred+=len(chunk)
        out.flush();os.fsync(out.fileno())
-      self.events.append({'component':name,'downloaded_bytes':transferred,'resumed_from_bytes':offset,'sha256':c['sha256']})
+      (self.events if events is None else events).append({'component':name,'downloaded_bytes':transferred,'resumed_from_bytes':offset,'sha256':c['sha256']})
     except AssetError:raise
     except (OSError,urllib.error.URLError) as error:raise AssetError('NATIVE_ASSET_DOWNLOAD '+name+': '+str(error)) from error
    if part.stat().st_size!=c['size']:raise AssetError('NATIVE_ASSET_SIZE '+name)
@@ -334,6 +334,34 @@ class AssetManager:
    finally:
     if stage.exists():shutil.rmtree(stage)
   return folder
+ def _components(self,names,deadline,*,transfers=None):
+  """Overlap independent cold downloads. Each component keeps its own lock and hash."""
+  ready={};cold=[];events={name:[] for name in names}
+  for name in dict.fromkeys(names):
+   component=self.index['components'][name]
+   folder=self.cache/'components'/component['sha256']
+   if folder.is_symlink():raise AssetError('NATIVE_ASSET_CACHE_SYMLINK')
+   if folder.exists() or os.environ.get('MGBFS_NATIVE_OFFLINE')=='1':
+    ready[name]=self._component(name,deadline,events=events[name])
+   else:cold.append(name)
+  def fetch(name):
+   self._remaining(deadline)
+   return self._component(name,deadline,events=events[name])
+  try:
+   if len(cold)>1:
+    from concurrent.futures import ThreadPoolExecutor
+    # No nested component locks. Another rank may win a download between
+    # the existence check and the locked check in _component.
+    with ThreadPoolExecutor(max_workers=min(3,len(cold))) as workers:
+     ready.update(zip(cold,workers.map(fetch,cold)))
+   elif cold:ready[cold[0]]=fetch(cold[0])
+  finally:
+   # Join before publishing. Keep the requested order in the receipt, and
+   # never bill another concurrent prefetch on this manager to this call.
+   completed=[item for batch in events.values() for item in batch]
+   self.events.extend(completed)
+   if transfers is not None:transfers.extend(completed)
+  return ready
  def prefetch(self,sm=None,*,all_architectures=False,dry_run=False):
   """Verify/cache production components without discovery or invented hardware."""
   if type(all_architectures) is not bool or type(dry_run) is not bool:raise AssetError('NATIVE_PREFETCH_OPTIONS: flags must be boolean')
@@ -355,10 +383,9 @@ class AssetManager:
    if cached:
     for p,f in c['files'].items():checked_file(folder,p,f)
    rows.append({'component':name,'archive_bytes':c['size'],'sha256':c['sha256'],'cached_before':cached})
-  begin=len(self.events)
+  transfers=[]
   if not dry_run:
-   for name in names:self._component(name,deadline)
-  transfers=list(self.events[begin:])
+   self._components(names,deadline,transfers=transfers)
   return {'schema':1,'status':'PLAN_ONLY' if dry_run else 'PREFETCHED','targets':targets,'cache':str(self.cache),'index_id':self.index['id'],'index_sha256':self.identity,'components':rows,'total_component_bytes':sum(r['archive_bytes'] for r in rows),'maximum_additional_download_bytes':sum(r['archive_bytes'] for r in rows if not r['cached_before']),'downloaded_bytes':sum(e['downloaded_bytes'] for e in transfers),'transfers':transfers,'gpu_accessed':False,'environment':{'MGBFS_NATIVE_CACHE':str(self.cache),'MGBFS_NATIVE_OFFLINE':'1'},'scope':'Files and hashes only; no GPU discovery, library loading, compilation or BFS acceptance. All means production SM components plus universal; optional diagnostic controls are separate.'}
 
  def _layout(self,selected):
@@ -397,7 +424,10 @@ class AssetManager:
   with self._lock('bundle-'+root.name,deadline):
    if root.exists():return self._verify(root,selected)
    executable=self._executable(selected)
-   common=self._component(self.index['common'],deadline);cli=self._component(executable,deadline) if executable else None;cuda=self._component(selected,deadline)
+   names=[self.index['common'],selected]
+   if executable:names.append(executable)
+   parts=self._components(names,deadline)
+   common=parts[self.index['common']];cli=parts.get(executable);cuda=parts[selected]
    root.parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix='assemble-',dir=root.parent))
    try:
     files,metadata,manifest=self._layout(selected)

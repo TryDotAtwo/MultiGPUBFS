@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -34,7 +35,13 @@ class RuntimeProfiles(unittest.TestCase):
         return index
 
     def test_normal_resolution_loads_the_exact_current_pair_and_provenance(self):
-        manager = self.manager(self.paired_index())
+        # A serialized loader deadlocks the first request until this barrier
+        # times out. The fixture checks files and provenance after the join.
+        entered = threading.Barrier(3, timeout=5)
+        def open_together(request, timeout):
+            entered.wait()
+            return self.opener(request, timeout=timeout)
+        manager = self.manager(self.paired_index(), opener=open_together)
         root = manager.prepare(fixture.hardware(86))
         self.assertEqual((root / 'bin/mgbfs').read_bytes(), b'current executable')
         self.assertEqual((root / 'lib/libmgbfs_cuda.so').read_bytes(), b'current cuda 86')
@@ -54,8 +61,9 @@ class RuntimeProfiles(unittest.TestCase):
         before = len(self.calls)
         index = self.paired_index()
         report = self.manager(index).prefetch([86])
-        self.assertEqual([name for name, _ in self.calls[before:]],
+        self.assertCountEqual([name for name, _ in self.calls[before:]],
                          ['new-cli.tar.gz', 'new-sm86.tar.gz'])
+        self.assertEqual([event['component'] for event in report['transfers']], ['new-cli', 'new-sm86'])
         self.assertEqual(report['downloaded_bytes'], sum(index['components'][name]['size']
             for name in ('new-cli', 'new-sm86')))
         with patch.dict(os.environ, {'MGBFS_NATIVE_OFFLINE': '1'}):

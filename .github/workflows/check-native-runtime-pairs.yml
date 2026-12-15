@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ['candidate/native-runtime-pairs-*']
-    paths: ['multigpubfs/native_assets.py', 'multigpubfs/native_assets.json', 'tests/test_native_runtime_profiles.py', '.github/workflows/check-native-runtime-pairs.yml']
+    paths: ['multigpubfs/native_assets.py', 'multigpubfs/native_assets.json', 'multigpubfs/prefetch.py', 'tests/test_native_runtime_profiles.py', 'tests/test_native_prefetch_diagnostics.py', '.github/workflows/check-native-runtime-pairs.yml']
 permissions:
   contents: read
 jobs:
@@ -18,3 +18,5 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_native_runtime_profiles.py
           python3 -m unittest discover -s tests -p test_native_assets_diagnostics.py
+          python3 -m unittest discover -s tests -p test_native_prefetch_diagnostics.py
+          python3 -Werror::RuntimeWarning -m multigpubfs.prefetch --sm universal --dry-run --json
