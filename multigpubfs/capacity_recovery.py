@@ -109,6 +109,28 @@ def smaller_hash_geometry(report, arm, generators, env):
                       "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE"}
 
 
+def _queue_savings(report, geometry):
+    """Estimate only the rectangular Queue::new allocation, not a VRAM peak."""
+    world = report["world"]
+    banks = 2 if world == 1 else 3  # two send buffers and the distributed receive buffer
+    old_boxes = banks * world * geometry["minimum_observed"]["shards"]
+    new_boxes = banks * world * geometry["shards"]
+    released = []
+    for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"]):
+        index = row.get("segment_index_allocated_bytes")
+        if (plan.get("compact_transport") or row.get("packet_transport") is not None
+                or type(index) is not int or index <= 0):
+            return None
+        # Each box has one u32 counter and q rows of a 32-byte record + payload.
+        total = row["queues_allocated_bytes"]
+        stride, remainder = divmod(total - 4 * old_boxes, old_boxes * row["actual_queue_capacity"])
+        if remainder or stride < 32:
+            return None
+        saving = total - new_boxes * (4 + geometry["queue_capacity"] * stride)
+        released.append(dict(estimated_queue_savings=saving, observed_segment_index_bytes=index))
+    return released
+
+
 def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False, stop=None):
     """Try one exact, supported plan per distinct storage arrangement."""
     from .execution_selection import admission_only_execution_eligible
@@ -186,10 +208,23 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
     else:
         configs[key] = arm
     if key not in choices:
-        # Keep mapped RAM indexes and compressed storage ahead of a queue
-        # reduction, but try a narrower resident workspace before disk I/O.
-        index = next((i for i, k in enumerate(choices)
-                      if configs[k].memory.workers.cold_history is not None), len(choices))
+        # Prefer a resident queue reduction to moving the index off the GPU
+        # only if it saves more than the entire observed index on every rank.
+        estimates = _queue_savings(report, geometry)
+        prefer_queue = bool(estimates) and all(
+            row["estimated_queue_savings"] > row["observed_segment_index_bytes"] for row in estimates)
+        if estimates:
+            geometry.update(estimates_by_rank=estimates, prefer_before_mapped_index=prefer_queue)
+        proved = {row.get("candidate") for row in execution.get("attempts", ())
+                  if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded")}
+        index = len(choices)
+        for i, name in enumerate(choices):
+            candidate = configs[name].memory
+            if candidate.workers.cold_history is not None or (
+                    prefer_queue and name not in proved and candidate.backend == "segmented24"
+                    and not candidate.workers.affine_packed):
+                index = i
+                break
         choices.insert(index, key)
     return choices, dict(geometry, candidate=key)
 
@@ -233,9 +268,15 @@ def recovery_selection(previous, key, arm):
 
 def attempt_record(key, report):
     sizes = report.get("layer_sizes") or ()
-    return dict(candidate=key, status=report.get("status"), reason=report.get("reason"),
-                capacity_stop=capacity_stop(report), completed_depth=len(sizes)-1,
-                states=sum(sizes), native_seconds=report.get("bfs_seconds"))
+    attempt = dict(candidate=key, status=report.get("status"), reason=report.get("reason"),
+                   capacity_stop=capacity_stop(report), completed_depth=len(sizes)-1,
+                   states=sum(sizes), native_seconds=report.get("bfs_seconds"))
+    fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
+              "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations")
+    rows = report.get("segment_memory_by_rank") or ()
+    if rows and all(isinstance(row, dict) and "queues_allocated_bytes" in row for row in rows):
+        attempt["workspace_by_rank"] = [{k: row[k] for k in fields if k in row} for row in rows]
+    return attempt
 
 
 def annotate_recovery(report, attempts):
