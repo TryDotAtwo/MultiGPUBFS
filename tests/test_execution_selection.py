@@ -464,7 +464,8 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
         report = _prefix_report(depth - 1, 1.0)
         report["reason"] = "RESOURCE_10" if memory_stop else "TIME_LIMIT"
         if memory_stop:
-            report["segment_memory_by_rank"] = [{"resource_detail": {"reason": "segment_budget"}}]
+            report["segment_memory_by_rank"] = [
+                {"resource_detail": {"reason": "segment_budget", "completed_depth": depth - 1}}]
         return report
 
     selected, evidence = choose_execution(
@@ -510,6 +511,8 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
     ("hash_lookup_series_limit", "SAME_DEPTH", True, False, False),
     ("hash_lookup_series_limit", "RESOURCE_10", True, False, False),
     ("hash_lookup_series_limit", "PROFILE_LAYER_LIMIT", False, False, False),
+    ("stale_depth", "TIME_LIMIT", True, False, False),
+    ("missing_depth", "TIME_LIMIT", True, False, False),
     (None, "TIME_LIMIT", True, False, False),
 ])
 def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop, placement, screening, recover):
@@ -528,10 +531,14 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
             report = _prefix_report(failed_depth, 1.0)
             if capacity is None:
                 return dict(report, reason="TIME_LIMIT")
-            return dict(report, reason="RESOURCE_10", segment_memory_by_rank=[
-                {"resource_detail": {"reason": capacity}},
-            ])
+            detail = {"reason": capacity, "completed_depth": failed_depth}
+            if capacity in {"stale_depth", "missing_depth"}:
+                detail = {"reason": "segment_budget"}
+                if capacity == "stale_depth":
+                    detail["completed_depth"] = failed_depth - 1
+            return dict(report, reason="RESOURCE_10", segment_memory_by_rank=[{"resource_detail": detail}])
         report = _prefix_report(target_depth, 3.0)
+        # The contender's unbound stop cannot establish a deeper checkpoint.
         receipt = dict(rank, resource_detail={"reason": "segment_budget"}) if stop == "RESOURCE_10" else rank
         return dict(report, reason="TIME_LIMIT" if stop == "SAME_DEPTH" else stop,
                     rank_plans=[geometry], segment_memory_by_rank=[receipt])
@@ -542,6 +549,11 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
         launch, pilot_depth=42 if screening else cap,
     )
     assert selected == (mapped if recover else "resident")
+    reference = next(row for row in evidence["attempts"] if row["candidate"] == "resident" and "last_depth" in row)
+    if capacity in {"stale_depth", "missing_depth"}:
+        assert "capacity_stop" not in reference
+    elif capacity:
+        assert reference["capacity_stop_depth"] == failed_depth
     if not recover:
         assert "capacity_recovery" not in evidence
         return
@@ -2709,7 +2721,7 @@ def test_final_capacity_refusal_requires_deeper_exact_recovery(preset, capacity_
             return _prefix_report(depth, seconds, [peak << 20])
         if candidate == "packed" and capacity_stop:
             return dict(_prefix_report(40, 1.0), reason="RESOURCE_10", segment_memory_by_rank=[
-                {"resource_detail": {"reason": "segment_budget"}},
+                {"resource_detail": {"reason": "segment_budget", "completed_depth": 40}},
             ])
         if candidate == "reference":
             return dict(_prefix_report(contender_depth, 2.0), reason="TIME_LIMIT",
@@ -2772,7 +2784,8 @@ def test_completed_alternatives_remain_comparable_when_baseline_stops(stop, time
             if stop == "HASH_SERIES_LIMIT":
                 return dict(_prefix_report(depth - 1, 1.0), reason="RESOURCE_10",
                             segment_memory_by_rank=[
-                                {"resource_detail": {"reason": "hash_lookup_series_limit"}},
+                                {"resource_detail": {"reason": "hash_lookup_series_limit",
+                                                     "completed_depth": depth - 1}},
                             ])
             if timed_out == "subprocess":
                 from subprocess import TimeoutExpired
@@ -2790,6 +2803,9 @@ def test_completed_alternatives_remain_comparable_when_baseline_stops(stop, time
     assert evidence["scope"] == "FULL_BFS"
     assert evidence["compared_candidates"] == ["dense", "compressed"]
     assert evidence["unmeasured_baseline"] == {"candidate": "baseline", "reason": stop}
+    if stop.startswith("STATE_ARCHIVE_"):
+        failed = next(row for row in evidence["attempts"] if row["candidate"] == "baseline")
+        assert failed["archive_stop"] == stop and "capacity_stop" not in failed
 
 def test_screening_keeps_a_completed_late_candidate_without_comparable_baseline():
     candidates = ("baseline", "capacity", "dense", "xor")

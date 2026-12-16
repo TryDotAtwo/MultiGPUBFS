@@ -47,6 +47,7 @@ def require_native_selection(selection, admitted):
         last = own[-1]
         failure = (last.get("admission") or last.get("external_trial_failure", {}).get("reason")
                    or last.get("comparison_excluded")
+                   or last.get("archive_stop")
                    or last.get("capacity_stop"))
         if failure:
             raise NativeSelectionError(selection, failure)
@@ -106,7 +107,7 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
         require_native_selection(selection, admitted)
     except NativeSelectionError as denied:
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
-        from .capacity_recovery import recovery_candidates, recovery_selection
+        from .capacity_recovery import pilot_capacity_stop, recovery_candidates, recovery_selection
 
         key = selection.get("selected")
         if preset != "maxmemory" or key not in configs or selection.get("reused"):
@@ -114,9 +115,9 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
         latest = {row["candidate"]: row for row in selection.get("attempts", ())}
         last = latest.get(key, {})
         refusal = last.get("admission")
-        stopped = last.get("capacity_stop")
+        stopped = pilot_capacity_stop(last)
         if not ((refusal in EXECUTION_MEMORY_REFUSALS and denied.reason == refusal)
-                or (stopped and denied.reason == stopped and last.get("last_depth", -1) >= 0)):
+                or (stopped and denied.reason == stopped)):
             raise
 
         # Never retry a failed dispatch, carry over a winner's timings, or
@@ -124,7 +125,8 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
         eligible = dict(admitted)
         for name, trial in latest.items():
             if (trial.get("admission") or trial.get("comparison_excluded")
-                    or not (trial.get("scope") or trial.get("capacity_stop")
+                    or trial.get("external_trial_failure") or trial.get("archive_stop")
+                    or not (trial.get("scope") or pilot_capacity_stop(trial)
                             or trial.get("checkpoint_layer_sizes"))):
                 eligible[name] = False
         choices = recovery_candidates(key, configs, eligible, selection, save_all_states=save_all_states,

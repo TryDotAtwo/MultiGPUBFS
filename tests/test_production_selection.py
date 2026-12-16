@@ -41,16 +41,21 @@ def test_small_selection_moves_one_complete_output_and_cannot_replay_old_states(
     assert json.loads((output / "states.json").read_text()) == {"current": [[2, 1]]}
 
 
-def test_only_maxmemory_can_replan_a_measured_memory_refusal():
+def _capacity_plans():
     from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
-    from multigpubfs.production_selection import select_native_plan
 
-    plans = {
+    return {
         "current": TraversalArm(TraversalMemory("segmented24", "batch", "resident", {}), "balanced"),
         "hash_index_mapped": TraversalArm(TraversalMemory(
             "segmented24", "batch", "mapped", {},
             WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes="0")), "maxmemory"),
     }
+
+
+def test_only_maxmemory_can_replan_a_measured_memory_refusal():
+    from multigpubfs.production_selection import select_native_plan
+
+    plans = _capacity_plans()
     live = dict.fromkeys(plans, True)
     trial = dict(candidate="current", admission="SEGMENTED_BATCH_ROUTE_ADMISSION",
                  reason="NativeGraphAdmissionError")
@@ -64,3 +69,52 @@ def test_only_maxmemory_can_replan_a_measured_memory_refusal():
     assert decision["attempts"] == [trial]
     assert decision["pilot_capacity_replan"]["reason"] == trial["admission"]
     assert decision["speed_status"] == "UNVERIFIED" and "selected_rank_geometry" not in decision
+
+
+@pytest.mark.parametrize("trial", [
+    dict(reason="STATE_ARCHIVE_LAYER", capacity_stop="STATE_ARCHIVE_WRITE_FAILED"),
+    dict(reason="RESOURCE_10", capacity_stop="SEGMENT_MEMORY_BUDGET", capacity_stop_depth=3),
+    dict(reason="RESOURCE_10", capacity_stop="UNKNOWN", capacity_stop_depth=4),
+])
+def test_maxmemory_never_replans_from_an_unconfirmed_pilot_stop(trial):
+    from multigpubfs.production_selection import select_native_plan
+
+    plans = _capacity_plans()
+    decision = dict(selected="current", status="INCONCLUSIVE",
+                    attempts=[dict(trial, candidate="current", last_depth=4)])
+    with pytest.raises(NativeSelectionError):
+        select_native_plan(decision, dict.fromkeys(plans, True), plans, "maxmemory")
+    assert decision["selected"] == "current" and "pilot_capacity_replan" not in decision
+
+
+def test_maxmemory_keeps_pilot_then_production_stops_on_completed_restart(tmp_path):
+    from multigpubfs.capacity_recovery import local_recovery
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+    from multigpubfs.production_selection import select_native_plan
+
+    plans = _capacity_plans()
+    plans["hash_index_hybrid"] = TraversalArm(TraversalMemory(
+        "segmented24", "batch", "hybrid", {}, WorkerPlan(hash_index_host_bytes="1000000")), "maxmemory")
+    live = dict.fromkeys(plans, True)
+    pilot = dict(candidate="current", reason="RESOURCE_10", capacity_stop="SEGMENT_MEMORY_BUDGET",
+                 last_depth=4, capacity_stop_depth=4)
+    decision = dict(selected="current", status="INCONCLUSIVE", attempts=[pilot])
+    assert select_native_plan(decision, live, plans, "maxmemory") == "hash_index_mapped"
+    output = tmp_path / "output"
+    output.mkdir()
+    report = dict(status="INCOMPLETE", graph_digest="g", layer_sizes=[1] * 8, reason="RESOURCE_10",
+                  segment_memory_by_rank=[dict(resource_detail=dict(reason="segment_budget", completed_depth=7))])
+
+    def launch(arm, target, seconds):
+        assert arm == plans["hash_index_hybrid"]
+        target.mkdir()
+        return dict(status="COMPLETE", graph_digest="g", layer_sizes=[1] * 10, reason="FRONTIER_EXHAUSTED")
+
+    result, plan = local_recovery(output, report, decision, plans, live, launch,
+                                  deadline=None, save_all_states=False)
+    assert plan["attempts"] == [pilot]
+    assert plan["pilot_capacity_replan"] == dict(
+        candidate="current", last_depth=4, reason="SEGMENT_MEMORY_BUDGET", selected="hash_index_mapped")
+    assert plan["selected"] == "hash_index_hybrid"
+    assert [(a["candidate"], a["completed_depth"]) for a in result["capacity_recovery"]["attempts"]] == [
+        ("hash_index_mapped", 7), ("hash_index_hybrid", 9)]

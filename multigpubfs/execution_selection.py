@@ -9,6 +9,7 @@ from time import monotonic
 
 from ._topspin import FrontierUnavailable
 from .affine_packed import PACKED_AFFINE_ARMS, execution_evidence as packed_affine_execution_evidence
+from .capacity_recovery import _COLD_STORAGE_LIMITS, _HASH_CAPACITY_STOPS, capacity_stop, pilot_capacity_stop
 from .memory_admission import (
     BALANCED_COMPACT_CONTROL_ARM,
     COLD_HISTORY_MEDIA,
@@ -153,11 +154,6 @@ _REDUCED_GENERATOR_ARMS = frozenset({
 _PREFIX_REASONS = {"LAYER_CAPACITY_LIMIT", "PROFILE_LAYER_LIMIT"}
 _TIME_REASONS = {"TIME_LIMIT", "DEADLINE"}
 _PILOT_TIMEOUTS = _TIME_REASONS | {"PILOT_DEADLINE", "ProfileBudgetExpired", "TimeoutExpired"}
-_HASH_CAPACITY_STOPS = {
-    "hash_lookup_series_limit": "HASH_SERIES_LIMIT",
-    "segment_budget": "SEGMENT_MEMORY_BUDGET",
-}
-_COLD_STORAGE_LIMITS = {"disk": "EXACT_HISTORY_DISK_LIMIT", "tmpfs": "EXACT_HISTORY_TMPFS_LIMIT"}
 EXECUTION_MEMORY_REFUSALS = frozenset({
     "GENERIC_DISTRIBUTED_HEADROOM", "GENERIC_DISTRIBUTED_NO_CAPACITY",
     "GENERIC_DISTRIBUTED_EMPTY_BOUND", "GENERIC_VRAM_CAPACITY", "REQUESTED_CAPACITY_EXCEEDS_ADMISSION",
@@ -2985,30 +2981,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 
             states = sum(sizes)
             if (report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_LAYER"):
-                attempt["capacity_stop"] = "STATE_ARCHIVE_WRITE_FAILED"
+                attempt["archive_stop"] = "STATE_ARCHIVE_WRITE_FAILED"
             elif report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_DISK_BUDGET":
-                attempt["capacity_stop"] = reason
+                attempt["archive_stop"] = reason
             elif report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10":
-                details = [rank.get("resource_detail") or {} for rank in report.get("segment_memory_by_rank", ())]
-                stops = [("reason", detail, stop) for detail, stop in _HASH_CAPACITY_STOPS.items()]
+                stop = capacity_stop(report)
                 history_stop = _COLD_STORAGE_LIMITS.get(history_medium)
-                if history_stop is not None:
-                    stops.append(("detail", history_stop, history_stop))
-                for field, detail, stop in stops:
-                    stopped = [rank for rank in details if rank.get(field) == detail]
-                    if not stopped:
-                        continue
-                    attempt["capacity_stop"] = stop
+                if stop and (stop not in _COLD_STORAGE_LIMITS.values() or stop == history_stop):
+                    attempt.update(capacity_stop=stop, capacity_stop_depth=len(sizes) - 1)
                     exercised_placement = (
                         stop == history_stop
                         or candidate == "hash_index_hybrid" and any(attempt["mapped_hash_index_installations_by_rank"])
                     )
-                    if (not save_all_states and exercised_placement
-                            and any(rank.get("completed_depth") == len(sizes) - 1 for rank in stopped)):
+                    if not save_all_states and exercised_placement:
                         # A native resource stop publishes only the prefix committed before the failed layer.
                         # It is evidence of coverage, with no comparable timing or memory claim.
                         attempt["resource_checkpoint_layer_sizes"] = list(sizes)
-                    break
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
             capped = reason in _PREFIX_REASONS and len(sizes) == depth + 1
@@ -3185,12 +3173,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if attempt["candidate"] == base and (
                 attempt["reason"] in _PILOT_TIMEOUTS
                 or attempt.get("capacity_stop") is not None
+                or attempt.get("archive_stop") is not None
             )
         ), None)
         if baseline_stop is not None or baseline_refusal:
-            reason = baseline_refusal or baseline_stop.get("capacity_stop", "PILOT_DEADLINE")
+            reason = (baseline_refusal or baseline_stop.get("capacity_stop")
+                      or baseline_stop.get("archive_stop", "PILOT_DEADLINE"))
             unmeasured = {"candidate": base, "reason": reason}
-            hard_capacity = bool(baseline_refusal or baseline_stop.get("capacity_stop"))
+            hard_capacity = bool(baseline_refusal or pilot_capacity_stop(baseline_stop))
             finished = [reports[key] for key in candidates
                         if key in reports and reports[key]["scope"] == "FULL_BFS"
                         and (key not in COLD_HISTORY_MEDIA or hard_capacity)]
@@ -3443,7 +3433,7 @@ def _screening_reference(screening):
 
 
 def _recover_capacity(failed, alternatives, *, preferred):
-    refusal = failed.get("capacity_stop")
+    refusal = pilot_capacity_stop(failed)
     if refusal is None and failed.get("admission") in EXECUTION_MEMORY_REFUSALS:
         refusal = failed["admission"]
     if refusal is None:

@@ -6,6 +6,11 @@ import tempfile
 import time
 
 
+_HASH_CAPACITY_STOPS = {
+    "hash_lookup_series_limit": "HASH_SERIES_LIMIT",
+    "segment_budget": "SEGMENT_MEMORY_BUDGET",
+}
+_COLD_STORAGE_LIMITS = {"disk": "EXACT_HISTORY_DISK_LIMIT", "tmpfs": "EXACT_HISTORY_TMPFS_LIMIT"}
 _ALLOCATION_STOPS = {
     "cuda_allocation": "SEGMENT_CUDA_ALLOCATION",
     "descriptor_budget": "DESCRIPTOR_MEMORY_BUDGET",
@@ -26,18 +31,31 @@ def capacity_stop(report):
         return reason
     if reason != "RESOURCE_10":
         return None
-    from .execution_selection import _COLD_STORAGE_LIMITS, _HASH_CAPACITY_STOPS
-
     for row in report.get("segment_memory_by_rank") or ():
         detail = row.get("resource_detail") if isinstance(row, dict) else None
-        if not isinstance(detail, dict) or detail.get("completed_depth") != len(sizes) - 1:
+        if (not isinstance(detail, dict) or type(detail.get("completed_depth")) is not int
+                or detail["completed_depth"] != len(sizes) - 1):
             continue
         if detail.get("reason") in _HASH_CAPACITY_STOPS:
             return _HASH_CAPACITY_STOPS[detail["reason"]]
         if detail.get("reason") in _ALLOCATION_STOPS:
             return _ALLOCATION_STOPS[detail["reason"]]
-        if detail.get("detail") in _COLD_STORAGE_LIMITS.values():
+        if (detail.get("reason") == "exact_cold_history_retire"
+                and detail.get("detail") in _COLD_STORAGE_LIMITS.values()):
             return detail["detail"]
+    return None
+
+
+def pilot_capacity_stop(attempt):
+    """Only a native resource receipt tied to this exact pilot prefix permits a replan."""
+    depth = attempt.get("capacity_stop_depth")
+    if (attempt.get("reason") != "RESOURCE_10" or type(depth) is not int or depth < 0
+            or type(attempt.get("last_depth")) is not int or depth != attempt["last_depth"]
+            or attempt.get("comparison_excluded") or attempt.get("external_trial_failure")):
+        return None
+    stop = attempt.get("capacity_stop")
+    if stop in (*_HASH_CAPACITY_STOPS.values(), *_ALLOCATION_STOPS.values(), *_COLD_STORAGE_LIMITS.values()):
+        return stop
     return None
 
 
@@ -256,7 +274,8 @@ def check_overlap(previous, current):
 def recovery_selection(previous, key, arm):
     from .memory_admission import bind_traversal_recipe
 
-    fresh = {k: previous[k] for k in ("cpu_prefix", "candidates", "excluded", "attempts", "seconds")
+    fresh = {k: previous[k] for k in ("cpu_prefix", "candidates", "excluded", "attempts", "seconds",
+                                      "pilot_capacity_replan")
              if k in previous}
     fresh.update(status="CAPACITY_REPLANNED", selected=key,
                  speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
