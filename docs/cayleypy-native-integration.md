@@ -21,7 +21,7 @@ print(result.layer_sizes, result.output)
 
 `device="cpu"` keeps the CayleyPy generator and start description on the CPU. The native session runs BFS on the requested GPU count. Use `gpus=1` for one GPU, or `native_options=NativeOptions(devices=(0, 1))` to specify device order. The session chooses a compatible plan automatically. Set `save_all_states=False` to skip the full archive. With the archive enabled, `result.iter_states(depth)` streams original states from a committed layer.
 
-`NativeBfsResult` exposes exact `layer_sizes`, completion status, a report and output path. Compact state samples are separate from full retained layers. It is not a drop-in implementation of every CayleyPy `BfsResult` operation: full edges, all hashes and path reconstruction are unsupported. `backend="auto"` can use the original method for unsupported options, but a failed native run is not silently restarted on CPU.
+`NativeBfsResult` exposes exact `layer_sizes`, completion status, a report and output path. Compact state samples are separate from full retained layers. It is not a drop-in implementation of every CayleyPy `BfsResult` operation: full edges, all hashes and path reconstruction are unsupported. `backend="auto"` selects a native plan. Unsupported options and multiple starts raise `NotImplementedError` before launch. Only an explicit `backend="torch"` call delegates to the original CayleyPy method.
 
 For repeated-label graphs, the maximum BFS depth is the eccentricity of the supplied start; the `diameter()` compatibility method does not establish the global graph diameter. It rejects INCOMPLETE runs.
 

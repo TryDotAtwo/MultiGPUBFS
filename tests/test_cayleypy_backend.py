@@ -87,12 +87,15 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'GPU failed'):
                 api.bfs(self.graph, backend='auto', output=self.root/'failed')
 
-    def test_auto_falls_back_only_for_unsupported_options(self):
-        def original(graph, **kwargs): return kwargs
+    def test_auto_rejects_unsupported_calls_without_dispatching(self):
+        def original(graph, **kwargs):
+            self.fail("auto dispatched to the original CayleyPy backend")
         with patch.object(CayleyGraph, 'bfs', original):
             api.enable_native(default_backend='auto')
             with patch.object(api, 'run_graph') as run:
-                self.assertEqual(self.graph.bfs(return_all_edges=True), dict(return_all_edges=True))
+                for kwargs in (dict(return_all_edges=True), dict(start_states=[[0,1,2],[2,1,0]])):
+                    with self.subTest(kwargs=kwargs), self.assertRaises(NotImplementedError):
+                        self.graph.bfs(**kwargs)
                 run.assert_not_called()
             api.disable_native()
 

@@ -166,8 +166,6 @@ def _search(original, graph, backend, options, output, kwargs):
         return original(graph, **kwargs)
     unsupported = _unsupported(kwargs)
     if unsupported:
-        if backend == "auto" and output is None and not session_options:
-            return original(graph, **kwargs)
         raise NotImplementedError(f"Native BFS does not support {unsupported}; use backend='torch'")
     from .recovery_registry import bind_options
     options = bind_options(options)
@@ -175,8 +173,6 @@ def _search(original, graph, backend, options, output, kwargs):
     if kwargs.get("start_states") is not None:
         start = _flatten(kwargs["start_states"])
         if len(start) != len(definition.start):
-            if backend == "auto" and output is None and not session_options:
-                return original(graph, **kwargs)
             raise NotImplementedError("Native BFS supports a single decoded start state")
         definition = _normalize_graph(definition, start)
     if session_options:
