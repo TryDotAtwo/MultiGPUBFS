@@ -585,10 +585,6 @@ impl Producer {
         sender_filter: CsrSenderFilter,
         packet_carousels: [bool; 2],
     ) -> Result<Self> {
-        let tile_rows = route_rows(queue_capacity, producer_rows).min(TILE_ROWS);
-        if tile_rows == 0 {
-            return Err("CSR_PACKET_TILE_CAPACITY".into());
-        }
         let partition = CsrPartition::from_environment(sender_filter)?;
         let fused_fill_requested = match std::env::var("MGBFS_SEGMENT_CSR_FILL").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("staged") => false,
@@ -602,6 +598,14 @@ impl Producer {
                 Ok("auto") => (false, true),
                 _ => return Err("CSR_LOCAL_CLAIM_OPTION".into()),
             };
+        // On large shards the coordinator may admit a larger two-rank
+        // window. Even if every endpoint is remote, one recipient queue
+        // can hold the entire window. Runtime scratch can narrow it further.
+        let ceiling = if auto_split { 32_768 } else { TILE_ROWS };
+        let tile_rows = route_rows(queue_capacity, producer_rows).min(ceiling);
+        if tile_rows == 0 {
+            return Err("CSR_PACKET_TILE_CAPACITY".into());
+        }
         let bytes = tile_rows as usize * size_of::<u64>();
         Ok(Self {
             shard,
@@ -790,6 +794,7 @@ impl Producer {
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "csr_local_claim": locality.is_some(),
             "csr_auto_remote_only": self.auto_split,
+            "csr_allocated_window_edges": self.tile_rows,
             "csr_shard_local_edges": self.shard.local_edges(),
             "csr_shard_edges": self.shard.spec().edge_count,
             "csr_local_claim_scope": if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
