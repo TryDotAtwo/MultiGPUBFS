@@ -27,7 +27,7 @@ from .launch import (
     _COLD_HISTORY_ENV, _PACKET_ADDR, _PACKET_BIND, _PACKET_ENV, _PACKET_RING, _PACKET_RX, _PATH_COMPACT,
     _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
     _compact_path_capability, _native_key_info, _require_memory_backend, _require_segmented_path_capabilities,
-    _supports_segmented_path, launch_csr_workers, run_graph,
+    _require_segmented_nearest_world, _supports_segmented_path, launch_csr_workers, run_graph,
 )
 from .memory_admission import (
     DENSE_COLOR_ARMS, HASH_DEDUP_ARMS, LOCAL_DIRECT_RANK_ARM, LOCAL_PULL_ARMS, TraversalOutput,
@@ -647,7 +647,9 @@ class BfsSession:
         eligible = direction in ("forward", "bidirectional") and (devices is None or len(devices) > 1)
         setting = os.environ.get(_PATH_SEGMENTED_WINDOW if window else _PATH_SEGMENTED_NEAREST)
         segmented_window = window and setting == "1"
-        segmented_nearest = not window and eligible and setting == "1"
+        segmented_nearest = not window and setting == "1"
+        if segmented_nearest and devices is not None:
+            _require_segmented_nearest_world(len(devices))
         segmented = segmented_window or segmented_nearest
         if segmented_window:
             _validate_compact_path_request(None if devices is None else len(devices), distributed_enabled)
@@ -673,6 +675,8 @@ class BfsSession:
             if compact or segmented:
                 raise
             return None
+        if segmented_nearest:
+            _require_segmented_nearest_world(len(devices))
         if preferred and len(devices) > 1:
             segmented = True
             segmented_window = window
@@ -1717,9 +1721,11 @@ class BfsSession:
                         selected = (default if prepare_registry_recovery else
                                     prefer_admitted_orbit(preset, execution_selection, orbit, len(devices)))
                         if not prepare_registry_recovery:
-                            from .production_selection import require_native_selection
+                            from .production_selection import select_native_plan
 
-                            require_native_selection(execution_selection, admitted)
+                            selected = select_native_plan(
+                                execution_selection, admitted, configurations, preset, save_all_states=save_all_states,
+                            )
                         if selected in orbit_requests:
                             self._pool.release_memory()
                             report = local_pilot.publish(execution_selection)
@@ -1915,8 +1921,7 @@ class BfsSession:
                                and graph.generator_count < 0x7fff_ffff)
             compact = os.environ.get(_PATH_COMPACT) == "1"
             path_setting = os.environ.get(_PATH_SEGMENTED_WINDOW if goal_mode == "window" else _PATH_SEGMENTED_NEAREST)
-            segmented_nearest = (path_setting == "1" and goal_mode == "nearest"
-                                 and direction in ("forward", "bidirectional") and devices is not None and len(devices) > 1)
+            segmented_nearest = path_setting == "1" and goal_mode == "nearest"
             segmented_window = path_setting == "1" and goal_mode == "window"
             selection_started = time.perf_counter()
             # An explicit distributed request takes precedence when the local

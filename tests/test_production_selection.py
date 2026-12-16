@@ -39,3 +39,28 @@ def test_small_selection_moves_one_complete_output_and_cannot_replay_old_states(
         assert result.publish(evidence) is report
         assert result.publish(dict(evidence, reused=True)) is None
     assert json.loads((output / "states.json").read_text()) == {"current": [[2, 1]]}
+
+
+def test_only_maxmemory_can_replan_a_measured_memory_refusal():
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+    from multigpubfs.production_selection import select_native_plan
+
+    plans = {
+        "current": TraversalArm(TraversalMemory("segmented24", "batch", "resident", {}), "balanced"),
+        "hash_index_mapped": TraversalArm(TraversalMemory(
+            "segmented24", "batch", "mapped", {},
+            WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes="0")), "maxmemory"),
+    }
+    live = dict.fromkeys(plans, True)
+    trial = dict(candidate="current", admission="SEGMENTED_BATCH_ROUTE_ADMISSION",
+                 reason="NativeGraphAdmissionError")
+    decision = dict(selected="current", attempts=[trial], status="INCONCLUSIVE",
+                    selected_rank_geometry=[dict(batch=20)])
+    with pytest.raises(NativeSelectionError, match=trial["admission"]):
+        select_native_plan(decision, live, plans, "balanced")
+    with pytest.raises(NativeSelectionError):
+        select_native_plan(decision, dict(live, hash_index_mapped=False), plans, "maxmemory")
+    assert select_native_plan(decision, live, plans, "maxmemory") == "hash_index_mapped"
+    assert decision["attempts"] == [trial]
+    assert decision["pilot_capacity_replan"]["reason"] == trial["admission"]
+    assert decision["speed_status"] == "UNVERIFIED" and "selected_rank_geometry" not in decision

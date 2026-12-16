@@ -1789,7 +1789,7 @@ def test_preset_switch_trims_only_on_handoff_before_native_work(tmp_path, monkey
 
     def native(*_args, **_options):
         events.append("prepare")
-        return "native", {}
+        return "native", {"MGBFS_SEGMENT_HASH_SERIES": "0"}
 
     if external:
         peer = SimpleNamespace(traverse=remote, _validate_session=lambda _: None)
@@ -1799,9 +1799,9 @@ def test_preset_switch_trims_only_on_handoff_before_native_work(tmp_path, monkey
         monkeypatch.setattr(api, "_require_memory_backend", lambda *_: {"segmented_warp_hash_safe_v1": True})
         monkeypatch.setattr(api, "run_graph", launch)
         monkeypatch.setattr(generic_session.Pool, "release_traversal_memory", lambda _: events.append("release"))
-    # This is a memory handoff contract. An expired selection budget now
-    # refuses execution, so request the non-tuning mode directly.
-    with open_session(devices=[0, 1], output_root=tmp_path, tune="off") as session:
+    # Keep the automatic session handoff, pin the worker in the native
+    # fixture and avoid manufacturing a deadline failure to skip pilots.
+    with open_session(devices=[0, 1], output_root=tmp_path) as session:
         for preset, old in (("balanced", None), ("balanced", None),
                             ("maxmemory", "balanced"), ("balanced", "maxmemory")):
             result = session.bfs(graph, preset=preset)

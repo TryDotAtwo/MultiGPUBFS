@@ -1196,9 +1196,13 @@ class Cluster:
                         execution["owner_layout_screening"] = owner_evidence
                     selected = default if prepare_registry_recovery else prefer_admitted_orbit(preset, execution, orbit, world)
                     if not prepare_registry_recovery:
-                        from .production_selection import require_native_selection
+                        from .production_selection import select_native_plan
 
-                        require_native_selection(execution, admitted)
+                        selected = select_native_plan(
+                            execution, admitted, configs, preset, save_all_states=save_all_states,
+                        )
+                        if execution.get("pilot_capacity_replan"):
+                            inventory = load_inventory(refresh=True, receipt="capacity-pilot-inventory")
                     if selected in orbit_requests:
                         return self._dispatch_same_host_orbit(
                             graph, output, native, env, orbit_devices, orbit_requests[selected], prefix, execution,
@@ -1792,7 +1796,7 @@ class Cluster:
         from .api import _require_compact_path_capabilities, _validate_compact_path_request
         from .launch import (_PACKET_ADDR, _PATH_COMPACT, _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW,
                              _require_memory_backend, _require_segmented_path_capabilities,
-                             _supports_segmented_path)
+                             _require_segmented_nearest_world, _supports_segmented_path)
         from .native_distribution import native_runtime
         from .path_search import (
             _deadline, _empty_output_dir, _graph_and_targets, _path_options, _reserve_output,
@@ -1827,7 +1831,9 @@ class Cluster:
                 # Workers remain parked on the same command while the
                 # coordinator writes the normal path artifact.
                 return solve(graph, output=output, _started=selection_started, **analytic, **options)
-        segmented_nearest = mode == "nearest" and path_setting == "1" and self.placement.world > 1
+        segmented_nearest = mode == "nearest" and path_setting == "1"
+        if segmented_nearest:
+            _require_segmented_nearest_world(self.placement.world)
         segmented_window = mode == "window" and path_setting == "1"
         segmented = segmented_nearest or segmented_window
         compact = not segmented and os.environ.get(_PATH_COMPACT) == "1"

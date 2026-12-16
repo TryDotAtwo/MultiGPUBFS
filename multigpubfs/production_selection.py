@@ -98,3 +98,49 @@ class LocalPilotResult:
         self.retained = None
         selection["production_result_source"] = "COMPLETED_LOCAL_PILOT"
         return report
+
+
+def select_native_plan(selection, admitted, configs, preset, *, save_all_states=False):
+    """Respond to a certified pilot memory limit only in capacity mode."""
+    try:
+        require_native_selection(selection, admitted)
+    except NativeSelectionError as denied:
+        from .execution_selection import EXECUTION_MEMORY_REFUSALS
+        from .capacity_recovery import recovery_candidates, recovery_selection
+
+        key = selection.get("selected")
+        if preset != "maxmemory" or key not in configs or selection.get("reused"):
+            raise
+        latest = {row["candidate"]: row for row in selection.get("attempts", ())}
+        last = latest.get(key, {})
+        refusal = last.get("admission")
+        stopped = last.get("capacity_stop")
+        if not ((refusal in EXECUTION_MEMORY_REFUSALS and denied.reason == refusal)
+                or (stopped and denied.reason == stopped and last.get("last_depth", -1) >= 0)):
+            raise
+
+        # Never retry a failed dispatch, carry over a winner's timings, or
+        # reinstate stale rank geometry. The normal launch admits fresh arenas.
+        eligible = dict(admitted)
+        for name, trial in latest.items():
+            if (trial.get("admission") or trial.get("comparison_excluded")
+                    or not (trial.get("scope") or trial.get("capacity_stop")
+                            or trial.get("checkpoint_layer_sizes"))):
+                eligible[name] = False
+        choices = recovery_candidates(key, configs, eligible, selection, save_all_states=save_all_states,
+                                      stop=stopped or refusal)
+        if not choices:
+            raise
+        selected = choices[0]
+        revised = recovery_selection(selection, selected, configs[selected])
+        revised["pilot_capacity_replan"] = {
+            "candidate": key, "reason": denied.reason, "last_depth": last.get("last_depth"),
+            "selected": selected,
+        }
+        for field in ("catalog_digest", "cache_decision", "owner_layout_screening", "external_trials"):
+            if field in selection:
+                revised[field] = selection[field]
+        require_native_selection(revised, admitted)
+        selection.clear()
+        selection.update(revised)
+    return selection["selected"]
