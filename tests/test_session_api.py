@@ -1789,7 +1789,7 @@ def test_preset_switch_trims_only_on_handoff_before_native_work(tmp_path, monkey
 
     def native(*_args, **_options):
         events.append("prepare")
-        return "native", {"MGBFS_SEGMENT_HASH_SERIES": "0"}
+        return "native", {}
 
     if external:
         peer = SimpleNamespace(traverse=remote, _validate_session=lambda _: None)
@@ -1799,8 +1799,13 @@ def test_preset_switch_trims_only_on_handoff_before_native_work(tmp_path, monkey
         monkeypatch.setattr(api, "_require_memory_backend", lambda *_: {"segmented_warp_hash_safe_v1": True})
         monkeypatch.setattr(api, "run_graph", launch)
         monkeypatch.setattr(generic_session.Pool, "release_traversal_memory", lambda _: events.append("release"))
-    # Keep the automatic session handoff, pin the worker in the native
-    # fixture and avoid manufacturing a deadline failure to skip pilots.
+        from multigpubfs import distributed_launch
+        # The synthetic worker supports one admitted plan for each preset.
+        # Real inventory or pilot subprocesses must not run on this fixture.
+        monkeypatch.setattr(api.BfsSession, "_live_inventory", lambda *_: [{}, {}])
+        monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                            lambda *args, **opts: ({"current": preset == "balanced",
+                                                   "capacity_default": preset == "maxmemory"}, {}))
     with open_session(devices=[0, 1], output_root=tmp_path) as session:
         for preset, old in (("balanced", None), ("balanced", None),
                             ("maxmemory", "balanced"), ("balanced", "maxmemory")):
