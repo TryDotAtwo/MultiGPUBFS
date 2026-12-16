@@ -1883,7 +1883,7 @@ class BfsSession:
               extra_steps=0, preset="balanced", output=None, max_seconds=None,
               max_paths=None, max_output_bytes=None, lineage_dir=None,
               lineage_cache_bytes=None, max_lineage_bytes=None):
-        with self._lock, ExitStack() as pilot_scope:
+        with self._lock:
             self._release_csr_memory()
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
