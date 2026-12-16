@@ -20,7 +20,8 @@ from .csr import (
     _csr_route_policy, _record_csr_route, collect_csr_result,
 )
 from .execution_cache import (
-    archive_pilot_failed, bind_dense_xor_reserve, cache_pressure_policy, execution_pressure, record_pressure_replay,
+    archive_pilot_failed, cache_pressure_policy, execution_pressure, local_request_identity,
+    replay_local_selection, selected_only_eligible,
 )
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
@@ -165,6 +166,75 @@ def _execution_catalog_identity(configurations, candidates, geometry_arms):
             if recipe not in recipes:
                 recipes.append(recipe)
     return tuple(names), tuple(recipes)
+
+
+def _selected_launch_memory(arm, selected, selection, world):
+    """Bind the same native recipe and per-rank geometry on cold and warm calls."""
+    from .memory_admission import bind_traversal_recipe
+
+    bind_traversal_recipe(selection, selected, arm)
+    if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
+        selection["local_direct_rank_domain"] = arm.rank_domain
+    if selected in DENSE_COLOR_ARMS:
+        selection["dense_color_rank_domain"] = arm.rank_domain
+    memory = arm.memory
+    geometry = selection.get("selected_rank_geometry")
+    if selected == selection.get("completed_candidate"):
+        geometry = selection.get("completed_candidate_geometry")
+    if selected == selection["selected"] and geometry and len(geometry) == world:
+        shards = {plan["shards"] for plan in geometry}
+        batches = {plan["batch"] for plan in geometry}
+        if len(shards) == len(batches) == 1 and min(shards | batches) > 0:
+            options = dict(memory.launch_options)
+            options.setdefault("shards", shards.pop())
+            options.setdefault("_batch", batches.pop())
+            memory = replace(memory, launch_options=options)
+    return memory
+
+
+def _readmit_selected_local(profiles, identity, graph, native, load_inventory, deadline, prepare, decision):
+    """Recheck one previously executed plan before any portfolio preflight."""
+    from .production_selection import require_native_selection
+
+    key = next((key for key in reversed(profiles) if key[0] == identity
+                and "_execution_cache_selected_arm" in profiles[key]), None)
+    if key is None:
+        return None
+    started = time.monotonic()
+    saved = profiles[key]
+    selected = saved["selected"]
+    arm = deepcopy(saved["_execution_cache_selected_arm"])
+    live = load_inventory()
+    pressure = execution_pressure(live)
+    change = cache_pressure_policy(saved.get("_execution_cache_pressure"), pressure, "balanced")
+    geometry = saved["_execution_cache_geometry"]
+    # A miss here resumes normal selection. Do not retry the refused cache
+    # entry after catalog construction, or erase its native refusal reason.
+    check = decision["selected_only"] = {"selected": selected}
+    if (key[1] != _execution_hardware(live)
+            or saved.get("_execution_cache_arm") != _execution_arm_identity(arm)):
+        check.update(status="MISS", reason="SELECTED_RECIPE_OR_HARDWARE_CHANGED")
+    elif change == "REFUSE":
+        check.update(status="MISS", reason="MEMORY_PRESSURE_CHANGED")
+    else:
+        plan = _readmit_cached_execution(graph, native, lambda: prepare(arm), live, deadline, geometry, check)
+        if plan is not None and (plan.get("graph_digest") != graph.digest()
+                                 or plan.get("devices") != [rank.get("device") for rank in live]):
+            check.update(status="MISS", reason="NATIVE_GRAPH_IDENTITY_UNVERIFIED")
+        elif plan is not None and check.get("reason") == "EXACT_NATIVE_GEOMETRY_READMITTED":
+            evidence, replay, _ = replay_local_selection(saved, plan, live, change, excluded={})
+            if geometry["bitmap"] or replay:
+                require_native_selection(evidence, {selected: True})
+                check["seconds"] = time.monotonic() - started
+                decision.update(status="HIT", reason=check["reason"], catalog_rebuilt=False)
+                return key, pressure, evidence, replay, arm
+            check.update(status="MISS", reason="HASH_RECIPE_UNVERIFIED")
+        elif plan is not None:
+            check.update(status="MISS", reason="SELECTED_GEOMETRY_CHANGED")
+    profiles.pop(key, None)
+    check["seconds"] = time.monotonic() - started
+    decision["catalog_rebuilt"] = True
+    return None
 
 
 def _cached_launch_geometry(report, arm, selection):
@@ -659,22 +729,17 @@ class BfsSession:
             direction == "bidirectional" or window or maxmemory or devices is not None and len(devices) != 1
         ):
             return None
-        try:
-            native, env = self._native_runtime()
-            env = dict(env)
-            env.pop(_PATH_SEGMENTED_NEAREST, None)
-            env.pop(_PATH_SEGMENTED_WINDOW, None)
-            compact = env.get(_PATH_COMPACT) == "1"
-            capabilities = _require_memory_backend(native, env, "segmented24")
-            preferred = (not compact and setting is None and eligible and distributed_enabled
-                         and _supports_segmented_path(capabilities, direction == "bidirectional", window=window))
-            if not (compact or segmented or preferred) and capabilities.get("graph_path_nearest_v1") is not True:
-                return None
-            devices = self._native_devices(native, env)
-        except (OSError, RuntimeError):
-            if compact or segmented:
-                raise
+        native, env = self._native_runtime()
+        env = dict(env)
+        env.pop(_PATH_SEGMENTED_NEAREST, None)
+        env.pop(_PATH_SEGMENTED_WINDOW, None)
+        compact = env.get(_PATH_COMPACT) == "1"
+        capabilities = _require_memory_backend(native, env, "segmented24")
+        preferred = (not compact and setting is None and eligible and distributed_enabled
+                     and _supports_segmented_path(capabilities, direction == "bidirectional", window=window))
+        if not (compact or segmented or preferred) and capabilities.get("graph_path_nearest_v1") is not True:
             return None
+        devices = self._native_devices(native, env)
         if segmented_nearest:
             _require_segmented_nearest_world(len(devices))
         if preferred and len(devices) > 1:
@@ -1111,10 +1176,17 @@ class BfsSession:
                                                               "reason": "NATIVE_GEOMETRY_UNVERIFIED"}
                         return
                     cached["_execution_cache_arm"] = _execution_arm_identity(arm)
+                    if (allow_selected_only and report.get("status") == "COMPLETE"
+                            and report.get("graph_digest") == graph.digest()
+                            and selected_only_eligible(execution_selection, arm, geometry)):
+                        # Preserve the actual lowered plan, including any queue
+                        # bound proved while compiling other coordinates.
+                        cached["_execution_cache_selected_arm"] = deepcopy(arm)
                     if (selected in geometry_arms
                             or execution_selection.get("live_admission", {}).get("geometry_source") == "CACHED_EXACT_GEOMETRY"):
                         cached["_execution_cache_geometry_arm"] = deepcopy(arm)
-                    cached["_execution_cache_geometry"] = geometry
+                    # A user may inspect or mutate the returned report between calls.
+                    cached["_execution_cache_geometry"] = deepcopy(geometry)
                     cached["_execution_cache_pressure"] = execution_cache_pressure
                     if save_all_states:
                         required = _completed_archive_disk_bytes(graph, output, report)
@@ -1228,11 +1300,46 @@ class BfsSession:
                     graph, devices, native, env, preset, manual, load_inventory=load_inventory)
                 memory = baseline
                 execution_preset = preset
+                allow_selected_only = False
+                request = None
                 if self._tune != "off" and not manual and not selection_budget_expired(selection_deadline):
+                    from .autotune import _configuration_digest
+                    from .memory_admission import TraversalArm, TraversalRequest
+
+                    request = TraversalRequest.build(
+                        graph, preset, self._tune, output_contract, capabilities, env, manual,
+                        world=len(devices), compact_allowed=len(devices) > 1, same_host=True,
+                        max_seconds=max_seconds, deadline=deadline, inventory=inventory,
+                    )
+                    allow_selected_only = (
+                        request.automatic and preset == "balanced" and not save_all_states
+                        and registry is None and not explicit_frontier_environment(env)
+                    )
+                    request_identity = None
+                    if allow_selected_only:
+                        request_identity = (
+                            local_request_identity(request, self._pool.worker_identity(native, devices, env),
+                                                   _configuration_digest(env), startup_budget),
+                            _execution_arm_identity(TraversalArm(baseline, preset)),
+                        )
+                        hot = _readmit_selected_local(
+                            self._execution_profiles, request_identity, graph, native, load_inventory, deadline,
+                            lambda arm: launch(arm.memory, capabilities, target=None, prepare_execution=True,
+                                               preset_override=arm.preset),
+                            execution_cache_decision,
+                        )
+                        if hot is not None:
+                            (execution_cache_key, execution_cache_pressure, execution_selection,
+                             execution_replay_geometry, arm) = hot
+                            selected = execution_selection["selected"]
+                            configurations, geometry_arms, compact_geometry = {selected: arm}, {}, None
+                            pilot_attempted = True
+                            memory = _selected_launch_memory(arm, selected, execution_selection, len(devices))
+                            execution_selection["launch_segment_strategy"] = memory.strategy
+                if request is not None and execution_selection is None and not selection_budget_expired(selection_deadline):
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
                                            dihedral_request, dihedral_storage_candidates,
                                            traverse as orbit_traverse)
-                    from .autotune import _configuration_digest
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
                                                      compact_hash_group_geometry, execution_geometry_arms,
                                                      preflight_execution_candidates)
@@ -1240,20 +1347,15 @@ class BfsSession:
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
-                                                   TraversalRequest, preliminary_traversal_candidates,
+                                                   preliminary_traversal_candidates,
                                                    DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
-                                                   MIXED_INTERVAL_ENV, TraversalArm, bind_traversal_recipe, choose_traversal_fallback,
+                                                   MIXED_INTERVAL_ENV, choose_traversal_fallback,
                                                    compact_hash_pilot_group,
                                                    cold_history_available, cold_history_coordinate_bytes,
                                                    mapped_hash_index_budget,
                                                    ranked_dense_owner_arms)
                     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 
-                    request = TraversalRequest.build(
-                        graph, preset, self._tune, output_contract, capabilities, env, manual,
-                        world=len(devices), compact_allowed=len(devices) > 1, same_host=True,
-                        max_seconds=max_seconds, deadline=deadline, inventory=inventory,
-                    )
                     preliminary = preliminary_traversal_candidates(request, load_inventory)
                     candidate, geometry = preliminary.dense, preliminary.dense_geometry
                     orbit = (dihedral_request(graph, max_seconds) if self._tune == "auto"
@@ -1390,10 +1492,10 @@ class BfsSession:
                         if orbit is not None:
                             orbit_requests["dihedral_dense"] = orbit
                             if capabilities.get("dihedral_frontier_v2") is True:
-                                for request in dihedral_storage_candidates(
+                                for variant in dihedral_storage_candidates(
                                         graph, native, env, devices, orbit, load_inventory(),
                                         capabilities.get("dihedral_frontier_arena_modes", 0) or 0, phase_limit):
-                                    orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
+                                    orbit_requests[f'dihedral_dense_{variant["dihedral_bits"]}bit'] = variant
                         orbit_requests.update(rotations)
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.
@@ -1569,10 +1671,12 @@ class BfsSession:
                             live = load_inventory()
                             hardware = _execution_hardware(live)
                             # The deadline controls how many arms and layers a pilot can cover.
-                            identity = (graph.digest(), preset, save_all_states, startup_budget, catalog,
-                                        recipes, orbit_recipes, archive_filesystem,
-                                        self._pool.worker_identity(native, devices, env), _configuration_digest(env),
-                                        hardware)
+                            if request_identity is None:
+                                request_identity = local_request_identity(
+                                    request, self._pool.worker_identity(native, devices, env),
+                                    _configuration_digest(env), startup_budget,
+                                )
+                            identity = (request_identity, hardware, catalog, recipes, orbit_recipes, archive_filesystem)
 
                             cached_geometry_restored = False
                             cached_native_plan = None
@@ -1666,45 +1770,11 @@ class BfsSession:
                                     save_all_states=save_all_states,
                                 )
                             else:
-                                execution_selection = dict(deepcopy(saved), reused=True, excluded=excluded)
-                                stored = saved["_execution_cache_geometry"]
-                                execution_selection["selected_rank_geometry"] = stored.get(
-                                    "dense_xor_pilot_geometry", stored["rank_geometry"])
-                                if execution_selection["selected"] == execution_selection.get("completed_candidate"):
-                                    execution_selection["completed_candidate_geometry"] = execution_selection[
-                                        "selected_rank_geometry"]
-                                previous_admission = execution_selection.get("live_admission", {})
-                                execution_selection["live_admission"] = {
-                                    "status": "EXACT_SELECTED_PLAN_READMITTED",
-                                    "pressure_changed": pressure_change != "SAME_PRESSURE_CLASS",
-                                    "comparison_scope": "ORIGINAL_PILOT_ONLY",
-                                }
-                                if previous_admission.get("status") == "HASH_RECIPE_READMITTED":
-                                    for field in ("pilot_rank_geometry", "pilot_owner_cuts"):
-                                        if field in previous_admission:
-                                            execution_selection["live_admission"][field] = deepcopy(previous_admission[field])
-                                from .distributed_launch import bind_hash_recipe_replay
-
-                                replay_geometry = saved["_execution_cache_geometry"]
-                                if bind_hash_recipe_replay(execution_selection, replay_geometry, cached_native_plan):
-                                    execution_replay_geometry = replay_geometry
-                                    if "hash_archive_readmission" in cached_native_plan:
-                                        execution_archive_budget = cached_native_plan[
-                                            "hash_archive_readmission"]["quota_bytes_per_rank"][0]
-                                if cached_geometry_restored:
-                                    restored = saved["_execution_cache_geometry"]
-                                    execution_selection["live_admission"].update(
-                                        geometry_source="CACHED_EXACT_GEOMETRY",
-                                        admitted_shards=restored["shards"], admitted_batch=restored["batch"],
-                                        admitted_owner=deepcopy(restored["admission"][0]),
-                                    )
-                                record_pressure_replay(execution_selection, pressure_change)
-                                if stored.get("dense_xor_pilot_geometry"):
-                                    bind_dense_xor_reserve(execution_selection, live)
-                                for field in tuple(execution_selection):
-                                    if field.startswith("_execution_cache_"):
-                                        execution_selection.pop(field)
-                                execution_selection.pop("_archive_required_disk_bytes", None)
+                                (execution_selection, execution_replay_geometry,
+                                 execution_archive_budget) = replay_local_selection(
+                                    saved, cached_native_plan, live, pressure_change,
+                                    excluded=excluded, restored=cached_geometry_restored,
+                                )
                                 selected = execution_selection["selected"]
                         else:
                             execution_selection = {
@@ -1734,24 +1804,8 @@ class BfsSession:
                             record_execution(report)
                             return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
-                        bind_traversal_recipe(execution_selection, selected, arm)
-                        if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
-                            execution_selection["local_direct_rank_domain"] = arm.rank_domain
-                        if selected in DENSE_COLOR_ARMS:
-                            execution_selection["dense_color_rank_domain"] = arm.rank_domain
-                        memory, execution_preset = arm.memory, arm.preset
-                        geometry = execution_selection.get("selected_rank_geometry")
-                        if selected == execution_selection.get("completed_candidate"):
-                            geometry = execution_selection.get("completed_candidate_geometry")
-                        if (selected == execution_selection["selected"]
-                                and geometry and len(geometry) == len(devices)):
-                            shards = {plan["shards"] for plan in geometry}
-                            batches = {plan["batch"] for plan in geometry}
-                            if len(shards) == len(batches) == 1 and min(shards | batches) > 0:
-                                options = dict(memory.launch_options)
-                                options.setdefault("shards", shards.pop())
-                                options.setdefault("_batch", batches.pop())
-                                memory = replace(memory, launch_options=options)
+                        execution_preset = arm.preset
+                        memory = _selected_launch_memory(arm, selected, execution_selection, len(devices))
                         if (compact_geometry is not None and selected in compact_geometry['arms']
                                 and selected == execution_selection['selected']
                                 and execution_selection.get('selected_compact_hash_pin_shape') is not None):
@@ -1968,6 +2022,8 @@ class BfsSession:
                     raise RuntimeError("NATIVE_PATH_SEGMENTED_NEAREST_UNAVAILABLE_FOR_QUERY")
                 if compact and direction in ("forward", "bidirectional") and native_mode:
                     raise RuntimeError("NATIVE_PATH_COMPACT_UNAVAILABLE_FOR_QUERY")
+                if native_mode:
+                    raise RuntimeError("NATIVE_PATH_NO_COMPATIBLE_PLAN")
                 if not self._path_ran:
                     self._pool.release_memory()
                 self._path_ran = True

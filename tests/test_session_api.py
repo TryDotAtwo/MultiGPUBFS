@@ -1156,7 +1156,8 @@ def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
         calls.append((definition.start, options))
         return output
 
-    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: None)
+    native = ("mgbfs", {}, (0, 1), True)
+    monkeypatch.setattr(BfsSession, "_native_nearest", lambda *args, **kwargs: native)
     monkeypatch.setattr(path_search, "solve", solve)
     with open_session(gpus=2, output_root=tmp_path, tune="off") as session:
         result = session.solve(graph, start=[1, 0], targets=[[0, 1]], direction="bidirectional",
@@ -1164,8 +1165,25 @@ def test_session_passes_exact_public_path_query(tmp_path, monkeypatch):
     assert calls[0][0] == [1, 0]
     assert calls[0][1] == {"targets": [[0, 1]], "devices": (0, 1), "direction": "bidirectional",
                            "goal_mode": "window", "extra_steps": 3, "preset": "maxmemory", "max_seconds": None,
-                           "max_paths": 2, "max_output_bytes": None, "_started": None}
+                           "max_paths": 2, "max_output_bytes": None, "_started": None, "native": native}
     assert (result / "graph.json").is_file()
+
+
+def test_native_path_discovery_error_never_dispatches_to_torch(tmp_path, monkeypatch):
+    from multigpubfs import path_search
+
+    def fail_runtime(self):
+        raise OSError("native runtime unavailable")
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", fail_runtime)
+    monkeypatch.setattr(path_search, "solve", lambda *a, **kw: pytest.fail("unexpected path restart"))
+    with open_session(gpus=2, output_root=tmp_path, tune="off") as session:
+        with pytest.raises(OSError, match="native runtime unavailable"):
+            session.solve(graph, targets=[[1, 0]])
+        monkeypatch.setattr(api.BfsSession, "_native_nearest", lambda *a, **kw: None)
+        with pytest.raises(RuntimeError, match="NATIVE_PATH_NO_COMPATIBLE_PLAN"):
+            session.solve(graph, targets=[[1, 0]], goal_mode="window")
 
 
 @pytest.mark.parametrize(("bad_receipt", "error"), [
