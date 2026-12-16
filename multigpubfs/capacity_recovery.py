@@ -1,5 +1,6 @@
 """Bounded, exact production restarts after a committed memory stop."""
 
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import time
@@ -57,6 +58,57 @@ def _storage(key, arm):
             worker.hash_index_vram_bytes, worker.hash_full_history)
 
 
+def smaller_hash_geometry(report, arm, generators, env):
+    """Propose one smaller queue and producer tile from actual per-rank limits.
+
+    A smaller requested batch alone need not resize the packet windows. Cap
+    queue rows below every rank's allocated capacity as well. Both the compact
+    and rectangular queue layouts are monotone in these bounds and shards.
+    This does not certify the total VRAM peak or replace live plan admission.
+    """
+    from .memory_admission import explicit_frontier_environment
+
+    memory = arm.memory
+    if (memory.backend != "segmented24" or memory.workers.cold_history is not None
+            or capacity_stop(report) not in {"SEGMENT_MEMORY_BUDGET", "LAYER_CAPACITY_LIMIT",
+                                             *_ALLOCATION_STOPS.values()}):
+        return None, {"reason": "NOT_A_HASH_VRAM_LIMIT"}
+    if explicit_frontier_environment(env):
+        return None, {"reason": "EXPLICIT_WORKER_SETTINGS"}
+    world = report.get("world")
+    plans = report.get("rank_plans")
+    ranks = report.get("segment_memory_by_rank")
+    if (type(generators) is not int or generators < 1 or type(world) is not int or world < 1
+            or not isinstance(plans, list) or not isinstance(ranks, list)
+            or len(plans) != world or len(ranks) != world):
+        return None, {"reason": "MISSING_RANK_GEOMETRY"}
+    for i, (plan, row) in enumerate(zip(plans, ranks)):
+        if (not isinstance(plan, dict) or not isinstance(row, dict) or row.get("rank") != i
+                or any(type(n) is not int or n <= 0 for n in (
+                    plan.get("shards"), plan.get("batch"), row.get("admitted_batch"),
+                    row.get("actual_queue_capacity"), row.get("queues_allocated_bytes")))
+                or plan["shards"] != plans[0]["shards"] or plan["shards"] > 4096
+                or row["admitted_batch"] > plan["batch"]):
+            return None, {"reason": "INVALID_RANK_GEOMETRY", "rank": i}
+    before = dict(shards=plans[0]["shards"],
+                  batch=min(row["admitted_batch"] for row in ranks),
+                  queue_capacity=min(row["actual_queue_capacity"] for row in ranks))
+    # Keep a whole parent even with all children going to a single peer.
+    cap = max(generators, before["queue_capacity"] // 2)
+    if cap >= before["queue_capacity"]:
+        return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
+    lanes = memory.launch_options.get("owner_lanes") or 1
+    shards = before["shards"]
+    if shards % 2 == 0 and shards // 2 >= lanes:
+        shards //= 2
+    batch = max(1, min(before["batch"] // 2, cap // generators))
+    options = dict(memory.launch_options, shards=shards, _batch=batch, queue_capacity=cap)
+    proposed = replace(arm, memory=replace(memory, launch_options=options, reason="SMALLER_HASH_WORKSPACE"),
+                       alternatives=())
+    return proposed, {"minimum_observed": before, "shards": shards, "batch": batch,
+                      "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE"}
+
+
 def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False, stop=None):
     """Try one exact, supported plan per distinct storage arrangement."""
     from .execution_selection import admission_only_execution_eligible
@@ -108,6 +160,55 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
     return result
 
 
+def recovery_portfolio(report, execution, configs, admitted, *, save_all_states, generators=None, env=None):
+    """List distinct storage plans and one smaller geometry for live admission."""
+    first = execution["selected"]
+    stop = capacity_stop(report)
+    if not stop or first not in configs:
+        return [], None
+    choices = recovery_candidates(first, configs, admitted, execution, save_all_states=save_all_states, stop=stop)
+    if generators is None:
+        return choices, None
+    arm, geometry = smaller_hash_geometry(report, configs[first], generators, env or {})
+    if arm is None:
+        return choices, geometry
+    key = "hash_capacity_geometry"
+    # A Registry hit can pin the same geometry as a catalog entry. Never
+    # promote a timeout or a previous refusal to a positive admission.
+    for name, candidate in configs.items():
+        if (_storage(name, candidate) == _storage(key, arm) and all(
+                candidate.memory.launch_options.get(field) == arm.memory.launch_options[field]
+                for field in ("shards", "_batch", "queue_capacity"))):
+            if admitted.get(name) is not True:
+                return choices, dict(geometry, reason="GEOMETRY_NOT_ADMITTED")
+            key = name
+            break
+    else:
+        configs[key] = arm
+    if key not in choices:
+        # Keep mapped RAM indexes and compressed storage ahead of a queue
+        # reduction, but try a narrower resident workspace before disk I/O.
+        index = next((i for i, k in enumerate(choices)
+                      if configs[k].memory.workers.cold_history is not None), len(choices))
+        choices.insert(index, key)
+    return choices, dict(geometry, candidate=key)
+
+
+def recovery_geometry_options(key, arm):
+    options = arm.memory.launch_options
+    shape = options.get("shards"), options.get("_batch")
+    return {} if shape == (None, None) else {"geometry_by_arm": {key: shape}}
+
+
+def recovery_environment(env, registry, memory):
+    """Only the narrower version of a Registry plan retains its worker ABI."""
+    if registry is None or memory.reason != "SMALLER_HASH_WORKSPACE":
+        return env
+    settings = dict(registry.settings)
+    settings["MGBFS_SEGMENT_QUEUE_CAP"] = str(memory.launch_options["queue_capacity"])
+    return dict(env, **settings)
+
+
 def check_overlap(previous, current):
     a, b = previous["layer_sizes"], current["layer_sizes"]
     n = min(len(a), len(b))
@@ -122,7 +223,7 @@ def recovery_selection(previous, key, arm):
 
     fresh = {k: previous[k] for k in ("cpu_prefix", "candidates", "excluded", "attempts", "seconds")
              if k in previous}
-    fresh.update(status="CAPACITY_FALLBACK_UNVERIFIED", selected=key,
+    fresh.update(status="CAPACITY_REPLANNED", selected=key,
                  speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
                  launch_memory_preset=arm.preset, launch_memory_backend=arm.memory.backend,
                  launch_segment_strategy=arm.memory.strategy)
@@ -302,7 +403,7 @@ def _local_archive_limit(output, report, arm, env):
 
 
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
-                   archive_env=None):
+                   archive_env=None, readmit=None, generators=None, env=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
     from .process_control import NativeGraphAdmissionError
@@ -312,8 +413,11 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     plan = execution
     output = Path(output)
     blocked = None
-    for candidate in recovery_candidates(first, configs, admitted, execution,
-                                         save_all_states=save_all_states, stop=capacity_stop(report)):
+    pending, workspace = recovery_portfolio(
+        report, execution, configs, admitted, save_all_states=save_all_states,
+        generators=generators if readmit is not None else None, env=env,
+    )
+    for candidate in pending:
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
             break
@@ -329,6 +433,16 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 continue
             launch_options["archive_budget"] = quota
         blocked = None
+        if readmit is not None:
+            allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"))
+            if not allowed:
+                attempts.append(dict(candidate=candidate, status="NOT_ADMITTED", reason=reason))
+                continue
+            if deadline is not None:
+                remaining = int(deadline - time.perf_counter())
+                if remaining <= 0:
+                    blocked = "WORK_DEADLINE"
+                    break
         with tempfile.TemporaryDirectory(prefix=".mgbfs-recovery-", dir=output.parent) as directory:
             trial = Path(directory) / "trial"
             try:
@@ -340,7 +454,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                                        or (trial / "report.json").exists()):
                     raise
                 attempts.append(dict(candidate=candidate, status="REFUSED", reason=exc.native_code))
-                continue
+                break
             check_overlap(report, result)
             attempts.append(attempt_record(candidate, result))
             if save_all_states:
@@ -366,6 +480,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 break
     receipt = annotate_recovery(report, attempts)
     receipt["selected"] = key
+    if workspace:
+        receipt["workspace"] = workspace
     if blocked:
         receipt["blocked"] = blocked
     return report, plan

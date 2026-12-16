@@ -998,7 +998,7 @@ class BfsSession:
                 env.pop(_PATH_SEGMENTED_NEAREST, None)
                 env.pop(_PATH_SEGMENTED_WINDOW, None)
             devices = self._native_devices(native, env)
-            from .profile_selection import (RegistryAdmissionRefused, load_activated_catalog, local_profile_hardware,
+            from .profile_selection import (load_activated_catalog, local_profile_hardware,
                                             registry_recovery_selection, registry_run_receipt, registry_source,
                                             select_registry_recipe)
 
@@ -1119,8 +1119,7 @@ class BfsSession:
                         self._execution_profiles.pop(next(iter(self._execution_profiles)))
                     self._execution_profiles[execution_cache_key] = cached
                     execution_selection["cache_store"] = {"status": "STORED", "selected": selected}
-                elif (execution_selection["status"] == "LIVE_ADMISSION_FALLBACK"
-                      or execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
+                elif (execution_selection.get("production_performance_status") == "UNVERIFIED_COLD_HISTORY"
                       or execution_selection.get("production_archive_prefix_confirmed") is False
                       or execution_selection.get("production_geometry_confirmed") is False
                       or execution_selection.get("production_hash_owner_cuts_confirmed") is False
@@ -1139,7 +1138,7 @@ class BfsSession:
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
                        probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None,
-                       soft_profile_deadline=False, work_seconds=max_seconds):
+                       soft_profile_deadline=False, work_seconds=max_seconds, retry_env=None):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -1147,6 +1146,8 @@ class BfsSession:
                             and not pilot_attempted and not prepare_execution
                             and not selection_budget_expired(selection_deadline))
                 launch_env = env if recipe is None else dict(env, **recipe.settings)
+                if retry_env is not None:
+                    launch_env = retry_env
                 options, launch_env = memory.compile_launch(launch_env)
                 if execution_archive_budget is not None and not probing and not prepare_execution:
                     from .host_memory import STATE_ARCHIVE_DISK_ENV
@@ -1201,15 +1202,14 @@ class BfsSession:
                     }
                 return report
 
-            prepare_registry_recovery = recipe is not None and save_all_states and preset == "maxmemory"
+            prepare_registry_recovery = (
+                recipe is not None and preset == "maxmemory" and self._tune == "auto"
+                and not manual and not explicit_frontier_environment(env)
+            )
             if recipe is not None and not prepare_registry_recovery:
-                try:
-                    memory = recipe.memory
-                    report = launch(memory, capabilities, recipe)
-                    expected = recipe.evidence
-                except RegistryAdmissionRefused as error:
-                    profile_status = {"status": str(error)}
-                    recipe = inventory = None
+                memory = recipe.memory
+                report = launch(memory, capabilities, recipe)
+                expected = recipe.evidence
             if recipe is None or prepare_registry_recovery:
                 def load_inventory():
                     nonlocal inventory
@@ -1221,7 +1221,6 @@ class BfsSession:
                     graph, devices, native, env, preset, manual, load_inventory=load_inventory)
                 memory = baseline
                 execution_preset = preset
-                admission_retry = None
                 if self._tune != "off" and not manual and not selection_budget_expired(selection_deadline):
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
                                            dihedral_request, dihedral_storage_candidates,
@@ -1230,8 +1229,7 @@ class BfsSession:
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
                                                      compact_hash_group_geometry, execution_geometry_arms,
                                                      preflight_execution_candidates)
-                    from .execution_selection import (admission_only_execution_eligible,
-                                                      check_hash_dedup_receipt, choose_execution,
+                    from .execution_selection import (check_hash_dedup_receipt, choose_execution,
                                                       order_execution_candidates, prefer_admitted_orbit)
                     from .gpu_memory import sample_local_peak
                     from .memory_admission import (COLD_HISTORY_TMPFS_ABI,
@@ -1326,7 +1324,7 @@ class BfsSession:
                                 graph, native, base, base_env, probe_inventory, phase_limit,
                             )
                     if (prepare_registry_recovery or candidate is not None or orbit is not None or rotations
-                            or automatic and (len(configurations) > 1 or geometry_arms)
+                            or automatic and (preset == "maxmemory" or len(configurations) > 1 or geometry_arms)
                             or "hash_index_mapped" in configurations):
                         if probe_inventory is None:
                             probe_inventory = _cold_profile_inventory(load_inventory())
@@ -1707,18 +1705,17 @@ class BfsSession:
                                 execution_selection.update(pilot_skip_reason=pilot_refusal, speed_status="UNVERIFIED")
                         if owner_evidence is not None:
                             execution_selection["owner_layout_screening"] = owner_evidence
-                        selected = prefer_admitted_orbit(preset, execution_selection, orbit, len(devices))
+                        selected = (default if prepare_registry_recovery else
+                                    prefer_admitted_orbit(preset, execution_selection, orbit, len(devices)))
+                        if not prepare_registry_recovery:
+                            from .production_selection import require_native_selection
+
+                            require_native_selection(execution_selection, admitted)
                         if selected in orbit_requests:
-                            try:
-                                self._pool.release_memory()
-                                report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
-                            except FrontierUnavailable as error:
-                                selected = fallback if fallback in configurations else default
-                                execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=selected,
-                                                           admission=str(error))
-                            else:
-                                record_execution(report)
-                                return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
+                            self._pool.release_memory()
+                            report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
+                            record_execution(report)
+                            return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
                         bind_traversal_recipe(execution_selection, selected, arm)
                         if selected in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
@@ -1743,89 +1740,34 @@ class BfsSession:
                                 and execution_selection.get('selected_compact_hash_pin_shape') is not None):
                             memory = apply_compact_geometry(memory)
                         execution_selection["launch_segment_strategy"] = memory.strategy
-                        for key in dict.fromkeys((fallback, default, *candidates)):
-                            retry = configurations.get(key)
-                            if (key != selected and admitted.get(key) is True and retry is not None
-                                    and admission_only_execution_eligible(key)
-                                    and retry.memory.backend in {"segmented24", "permutation_bitmap"}
-                                    and (retry.preset != execution_preset
-                                         or replace(retry.memory, reason=memory.reason) != memory)):
-                                admission_retry = key, retry
-                                break
-                        if admission_retry is None:
-                            # Preserve the existing unpinned default retry as a last resort.
-                            retry = configurations[default]
-                            if (retry.preset != execution_preset
-                                    or replace(retry.memory, reason=memory.reason) != memory):
-                                admission_retry = default, retry
                     elif excluded:
-                        frontier_selection = {"status": "GENERIC_FALLBACK", "excluded": excluded}
-                from .process_control import NativeGraphAdmissionError
-
-                if (selection_budget_expired(selection_deadline) and not manual
+                        frontier_selection = {"status": "CANDIDATE_EXCLUSIONS", "excluded": excluded}
+                if (recipe is None and selection_budget_expired(selection_deadline) and not manual
                         and not explicit_frontier_environment(env) and execution_selection is None):
-                    frontier_selection = {"status": "GENERIC_FALLBACK", "reason": "STARTUP_BUDGET_EXHAUSTED"}
+                    raise TimeoutError("STARTUP_BUDGET_EXHAUSTED")
                 started = time.perf_counter()
-                try:
-                    if prepare_registry_recovery:
-                        # Keep the ordinary live-admitted alternatives, but do not
-                        # time them or apply a fallback's worker settings to replay.
-                        if execution_selection is None:
-                            profile_status = {"status": "REGISTRY_STARTUP_DEADLINE"}
-                            recipe = None
-                        else:
-                            try:
-                                report = launch(recipe.memory, capabilities, recipe)
-                                memory, expected = recipe.memory, recipe.evidence
-                            except RegistryAdmissionRefused as error:
-                                profile_status = {"status": str(error)}
-                                recipe = None
-                    if recipe is None:
-                        report = launch(memory, capabilities, preset_override=execution_preset)
-                except NativeGraphAdmissionError as error:
-                    from .failure_evidence import prepare_admission_retry
-
-                    execution_archive_budget = None
-                    if recipe is not None or admission_retry is None:
-                        raise
-                    production_end = None if max_seconds in (None, 0) else started + max_seconds
-                    if production_end is not None and production_end - time.perf_counter() < 1:
-                        raise
-                    if not prepare_admission_retry(output, error):
-                        raise
-                    retry_seconds = max_seconds if production_end is None else int(production_end - time.perf_counter())
-                    if production_end is not None and retry_seconds <= 0:
-                        raise
-                    retry_key, retry_arm = admission_retry
-                    memory = retry_arm.memory
-                    refused_candidate = execution_selection["selected"]
-                    execution_selection = {
-                        key: execution_selection[key] for key in ("cpu_prefix", "candidates", "excluded", "attempts")
-                        if key in execution_selection
-                    }
-                    execution_selection.update(status="LIVE_ADMISSION_FALLBACK", selected=retry_key,
-                                               refused_candidate=refused_candidate, admission=str(error),
-                                               native_admission_code=error.native_code, speed_status="UNVERIFIED",
-                                               launch_memory_preset=retry_arm.preset, launch_memory_backend=memory.backend,
-                                               launch_segment_strategy=memory.strategy)
-                    bind_traversal_recipe(execution_selection, retry_key, retry_arm)
-                    if retry_key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
-                        execution_selection["local_direct_rank_domain"] = retry_arm.rank_domain
-                    if retry_key in DENSE_COLOR_ARMS:
-                        execution_selection["dense_color_rank_domain"] = retry_arm.rank_domain
-                    report = launch(memory, capabilities, preset_override=retry_arm.preset, work_seconds=retry_seconds)
+                if prepare_registry_recovery:
+                    # The catalogue is only a source of candidates for a later
+                    # committed memory stop. Registry owns the first launch.
+                    memory, expected = recipe.memory, recipe.evidence
+                    report = launch(memory, capabilities, recipe)
+                else:
+                    report = launch(memory, capabilities, preset_override=execution_preset)
+            original_registry = recipe
             if prepare_registry_recovery and recipe is not None:
                 from .capacity_recovery import capacity_stop
 
-                if capacity_stop(report):
-                    execution_selection = registry_recovery_selection(recipe, configurations, execution_selection)
+                if capacity_stop(report) and execution_selection is not None:
+                    execution_selection = registry_recovery_selection(
+                        recipe, configurations, execution_selection, save_all_states=save_all_states,
+                    )
                     recipe = None
                 else:
                     execution_selection = None
             if (preset == "maxmemory" and self._tune == "auto" and not manual
                     and recipe is None and execution_selection is not None
                     and not explicit_frontier_environment(env)):
-                from .capacity_recovery import capacity_stop, local_recovery
+                from .capacity_recovery import capacity_stop, local_recovery, recovery_environment, recovery_geometry_options
 
                 if capacity_stop(report):
                     # The initial traversal and all recovery work share one clock.
@@ -1837,17 +1779,41 @@ class BfsSession:
                         self._execution_profiles.pop(execution_cache_key, None)
                     execution_cache_key = None
 
+                    def readmit(key, arm, quota):
+                        self._pool.release_memory()
+                        live = self._live_inventory(native, devices, env)
+                        budget = 30 if production_end is None else min(30, production_end - time.perf_counter())
+                        if budget <= 0:
+                            return False, "WORK_DEADLINE"
+
+                        def prepare_retry():
+                            prepared = launch(arm.memory, capabilities, target=None, prepare_execution=True,
+                                              preset_override=arm.preset,
+                                              retry_env=recovery_environment(env, original_registry, arm.memory))
+                            if quota is not None:
+                                from .host_memory import STATE_ARCHIVE_DISK_ENV
+
+                                prepared = dict(prepared, **{STATE_ARCHIVE_DISK_ENV: str(quota)})
+                            return prepared
+
+                        accepted, refused = preflight_execution_candidates(
+                            graph, native, {key: prepare_retry}, live, time.monotonic() + budget,
+                            **recovery_geometry_options(key, arm),
+                        )
+                        return accepted.get(key) is True, refused.get(key, {}).get("reason", "LIVE_ADMISSION_UNVERIFIED")
+
                     def retry_storage(arm, target, remaining, *, archive_budget=None):
                         nonlocal execution_archive_budget
                         execution_archive_budget = archive_budget
-                        self._pool.release_memory()
                         return launch(arm.memory, capabilities, target=target,
-                                      preset_override=arm.preset, work_seconds=remaining)
+                                      preset_override=arm.preset, work_seconds=remaining,
+                                      retry_env=recovery_environment(env, original_registry, arm.memory))
 
                     report, execution_selection = local_recovery(
                         output, report, execution_selection, configurations, admitted, retry_storage,
                         deadline=production_end, save_all_states=save_all_states,
                         archive_env=env if capabilities.get("graph_state_archive_rank_budget_v1") is True else None,
+                        readmit=readmit, generators=graph.generator_count, env=env,
                     )
                     memory = configurations[execution_selection["selected"]].memory
             if execution_selection is not None:

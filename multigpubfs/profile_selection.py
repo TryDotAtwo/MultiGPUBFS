@@ -33,11 +33,11 @@ class RegistryAdmissionRefused(RuntimeError):
     pass
 
 
-def registry_recovery_selection(recipe, configs, execution):
+def registry_recovery_selection(recipe, configs, execution, *, save_all_states=True):
     """Identify the stopped production plan without inheriting another plan's pilot or timing."""
     from .memory_admission import TraversalArm
 
-    key = "registry_archive"
+    key = "registry_archive" if save_all_states else "registry_counts"
     configs[key] = TraversalArm(recipe.memory, recipe.preset)
     return dict(status="REGISTRY_CAPACITY_STOP", selected=key, speed_status="UNVERIFIED",
                 candidates=[key, *execution.get("candidates", ())], attempts=[],
@@ -422,13 +422,16 @@ def registry_run_receipt(status, expected, report, *, graph=None, output=None):
         return status
     receipt = dict(status)
     historical_network = receipt.pop("historical_network_by_rank", None)
+    if report.get("capacity_recovery") is not None:
+        # A later attempt may have used a different map or queue, even when
+        # output sizes match the Registry profile. Do not inherit its timing.
+        return dict(receipt, runtime_geometry="UNVERIFIED")
     archive = receipt.get("result_contract") == "STATE_ARCHIVE"
     if archive:
         from .traversal_receipt import completed_archive_rank_bytes
 
         if (graph is None or output is None or report.get("reason") != "FRONTIER_EXHAUSTED"
                 or report.get("graph_digest") != graph.digest()
-                or report.get("capacity_recovery") is not None
                 or not receipt.get("archive_rank_bytes")
                 or completed_archive_rank_bytes(graph, output, report) != receipt["archive_rank_bytes"]
                 or _sha256(_canonical(report.get("layer_sizes"))) != receipt.get("archive_layers_sha256")):

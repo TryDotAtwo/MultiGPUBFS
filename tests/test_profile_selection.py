@@ -215,7 +215,7 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
 
 
 @pytest.mark.parametrize("catalog_schema", [2, 3])
-def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_paths(
+def test_public_session_registry_preserves_manual_options_and_refuses_unverified_replacements(
         tmp_path, monkeypatch, registry_case, catalog_schema):
     graph = GraphDefinition.permutation([[1, 2, 0, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
     layers = graph.exact_layers(24)
@@ -296,11 +296,16 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
         })
         assert (len(topology_calls), len(inventory_calls), len(plans)) == (2, 1, 1)
         live_runtime["native_sha256"] = "d" * 64
-        fallback = session.bfs(graph)
-        cached.write_bytes(b"{}")
-        invalid_cache = session.bfs(graph)
+        from multigpubfs.production_selection import NativeSelectionError
 
-    admitted, explicit, default, invalid = native_runs
+        for invalidate in (False, True):
+            if invalidate:
+                cached.write_bytes(b"{}")
+            with pytest.raises(NativeSelectionError) as failed:
+                session.bfs(graph)
+            assert failed.value.selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
+
+    admitted, explicit = native_runs
     assert selected.bfs_completed and selected.layer_sizes == list(map(len, layers))
     receipt = selected.report["session_policy"]["profile_registry"]
     assert (receipt["status"], receipt["evidence_sha256"]) == ("LIVE_ADMITTED_REGISTRY_PROFILE", case["evidence"])
@@ -319,22 +324,7 @@ def test_public_session_replays_activated_recipe_and_keeps_manual_and_fallback_p
     assert (explicit["segment_strategy"], explicit["shards"], explicit["_batch"], explicit["autotune"]) == (
         "atomic", 1, 1, False,
     )
-    assert fallback.report["session_policy"]["profile_registry"]["status"] == "NO_COMPATIBLE_PROFILE"
-    assert fallback.report["session_policy"]["selection_reason"] == "SEGMENTED_BOUNDED_HASH"
     assert len(preflights) == 2
-    for outcome in (fallback, invalid_cache):
-        assert outcome.bfs_completed and outcome.layer_sizes == list(map(len, layers))
-        selection = outcome.report["execution_selection"]
-        assert (selection["selected"], selection["status"], selection["attempts"]) == ("current", "INCONCLUSIVE", [])
-        assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
-    assert default["autotune"] and default["segment_strategy"] == "batch"
-    assert "shards" not in default and "_batch" not in default
-    assert "pilot_limit" not in default["_profile_options"]
-    assert default["_profile_options"]["capacity_slowdown_limit"] == "auto"
-    assert default["_profile_options"]["pilot_wall_seconds"] == 110
-    assert "startup_deadline" in default["_profile_options"]
-    assert "profile_registry" not in invalid_cache.report["session_policy"]
-    assert invalid["autotune"] and invalid["_profile_options"]["startup_deadline"] is not None
     assert activation.read_bytes() == activation_bytes
     assert (len(topology_calls), len(inventory_calls), len(plans)) == (4, 3, 1)
 
@@ -431,6 +421,10 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     monkeypatch.setattr(native_distribution, "runtime_identity", identity)
     monkeypatch.setattr(profile_selection, "local_profile_hardware", lambda *_: (topology, case["driver"]))
     monkeypatch.setattr(profile_selection, "query", graph_plan)
+    # The Registry winner is launched once, with unmeasured recovery plans
+    # kept separate until it actually reports a committed capacity stop.
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates",
+                        lambda graph, native, arms, *_args, **_kwargs: (dict.fromkeys(arms, True), {}))
     with open_session(devices=case["devices"], output_root=tmp_path, profile_registry=case["catalog"]) as session:
         fastest = session.bfs(case["graph"], preset="balanced")
         lowest = session.bfs(case["graph"], preset="maxmemory")

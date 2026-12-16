@@ -774,7 +774,7 @@ class Cluster:
                                 "admission": recipe.admission}
                 self.store.put(prefix + "profile-selection", {"recipe": resolved, "receipt": profile_status})
             else:
-                # Only the coordinator may choose a recipe or the fallback for this job.
+                # Only the coordinator may choose a recipe for this job.
                 profile = self.store.get(prefix + "profile-selection")
                 profile_status = profile["receipt"]
                 if profile["recipe"] is not None:
@@ -789,8 +789,6 @@ class Cluster:
         launch_preset = preset
         execution = execution_admission = None
         execution_cache_key = None
-        admission_retry = None
-
         def resolve(arm_preset):
             return resolve_traversal_memory(
                 graph, arm_preset, capabilities if network else {}, env, manual, load_inventory,
@@ -818,7 +816,7 @@ class Cluster:
 
         selection_available = True
         if selection_deadline is not None:
-            # All ranks take the same discovery/fallback branch, even when a
+            # All ranks share the same discovery deadline, even when a
             # peer spent more time in mandatory preflight or inventory.
             label = prefix + "selection-budget"
             if rank == 0:
@@ -830,7 +828,10 @@ class Cluster:
             if not selection_available:
                 autotune = False
 
-        prepare_registry_recovery = recipe is not None and save_all_states and preset == "maxmemory"
+        if recipe is None and automatic_execution and not selection_available:
+            raise TimeoutError("STARTUP_BUDGET_EXHAUSTED")
+        prepare_registry_recovery = (recipe is not None and preset == "maxmemory" and automatic_execution
+                                     and world > 1 and selection_available and network)
         if recipe is None or prepare_registry_recovery:
             dispatch_auto = (selection_available and autotune and network and not manual and transport is None and packet_slots is None
                              and not policy_env["explicit_frontier_policy"])
@@ -911,8 +912,7 @@ class Cluster:
                         bind_hash_recipe_replay, cache_external_execution_geometry, execution_cache_owner_pin_status,
                         profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
-                    from .execution_selection import (admission_only_execution_eligible, order_execution_candidates,
-                                                      prefer_admitted_orbit)
+                    from .execution_selection import order_execution_candidates, prefer_admitted_orbit
                     from .memory_admission import (
                         TraversalArm, bind_traversal_recipe, choose_traversal_fallback, ranked_dense_owner_arms,
                     )
@@ -1194,16 +1194,15 @@ class Cluster:
                     execution["catalog_digest"] = final_catalog.digest
                     if owner_evidence is not None:
                         execution["owner_layout_screening"] = owner_evidence
-                    selected = prefer_admitted_orbit(preset, execution, orbit, world)
+                    selected = default if prepare_registry_recovery else prefer_admitted_orbit(preset, execution, orbit, world)
+                    if not prepare_registry_recovery:
+                        from .production_selection import require_native_selection
+
+                        require_native_selection(execution, admitted)
                     if selected in orbit_requests:
-                        report = self._dispatch_same_host_orbit(
+                        return self._dispatch_same_host_orbit(
                             graph, output, native, env, orbit_devices, orbit_requests[selected], prefix, execution,
                         )
-                        if report is not None:
-                            return report
-                        selected = next((key for key in (fallback, default, *configs)
-                                         if admission_only_execution_eligible(key) and admitted.get(key)), default)
-                        execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
                     if geometry is None and selected in geometry_challengers:
                         shards, batch = geometry_by_arm[selected]
@@ -1233,13 +1232,7 @@ class Cluster:
                             else:
                                 execution["fallback_reason"] = "CERTIFIED_DENSE_BALANCED_ADMISSION_UNAVAILABLE"
                         elif execution_admission is None:
-                            if selected in geometry_challengers:
-                                selected = fallback if fallback not in geometry_challengers else default
-                            elif fallback in configs and (selected != fallback or admitted.get(default) is False):
-                                selected = fallback
-                            else:
-                                selected = default
-                            execution.update(status="LIVE_ADMISSION_FALLBACK", selected=selected)
+                            raise RuntimeError(f"EXECUTION_LIVE_ADMISSION_REFUSED: {selected}")
                     if geometry is not None and execution_admission is not None:
                         if not bind_hash_recipe_replay(execution, geometry, execution_admission):
                             record_external_readmission(execution, geometry, execution_admission)
@@ -1255,19 +1248,6 @@ class Cluster:
                     execution["launch_memory_preset"] = launch_preset
                     execution["launch_memory_backend"] = memory.backend
                     execution["launch_segment_strategy"] = memory.strategy
-                    if world > 1 and not save_all_states and memory.backend in {"segmented24", "permutation_bitmap"}:
-                        for key in dict.fromkeys((fallback, default, *candidates)):
-                            retry = configs.get(key)
-                            if (key != selected and admitted.get(key) is True and retry is not None
-                                    and admission_only_execution_eligible(key)
-                                    and retry.memory.backend in {"segmented24", "permutation_bitmap"}
-                                    and (retry.preset != launch_preset
-                                         or replace(retry.memory, reason=memory.reason) != memory)):
-                                admission_retry = key, retry
-                                break
-        if prepare_registry_recovery and execution is None:
-            profile_status = {"status": "REGISTRY_STARTUP_DEADLINE"}
-            recipe = None
         if recipe is not None:
             memory, expected, launch_preset = recipe.memory, recipe.evidence, recipe.preset
             autotune = False
@@ -1299,66 +1279,19 @@ class Cluster:
                 and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):
             settings.setdefault("bitmap_owner_layout", "auto")
         settings.update(prepared)
-        from .process_control import NativeGraphAdmissionError
-
-        if admission_retry is not None:
-            settings["_external_recover_preseed"] = True
         started = time.perf_counter()
-        try:
-            report = run_graph(graph, output, **settings)
-        except NativeGraphAdmissionError as error:
-            from .failure_evidence import (admission_retry_rank_evidence, prepare_admission_retry,
-                                           write_admission_retry_rank_evidence)
-
-            if admission_retry is None or error.drained_rank_output != Path(output).absolute():
-                raise
-            local_evidence = admission_retry_rank_evidence(output, rank, error.native_code)
-            if not prepare_admission_retry(output, error):
-                raise
-            seconds = job["max_seconds"]
-            production_end = None if seconds in (None, 0) else started + seconds
-            deadline = time.perf_counter() + 30
-            if production_end is not None:
-                deadline = min(deadline, production_end)
-            # Every inventory row is published after that rank closed the old
-            # native store and moved its failed output out of the launch path.
-            live = load_inventory(refresh=True, receipt="preseed-retry-inventory", deadline=deadline,
-                                  admission_evidence=local_evidence)
-            label = prefix + "preseed-retry-launch"
-            if rank == 0:
-                if error.retained_rank_output is not None:
-                    write_admission_retry_rank_evidence(error.retained_rank_output, refused_rank_evidence)
-                remaining = seconds if production_end is None else int(production_end - time.perf_counter())
-                if production_end is not None and remaining <= 0:
-                    raise
-                self.store.put(label, {"token": secrets.token_hex(16), "seconds": remaining}, deadline=deadline)
-            retry_launch = self.store.get(label, deadline=deadline)
-            key, retry = admission_retry
-            memory, launch_preset = retry.memory, retry.preset
-            execution = {name: execution[name] for name in ("cpu_prefix", "candidates", "excluded", "attempts", "catalog_digest")
-                         if name in execution}
-            execution.update(status="LIVE_ADMISSION_FALLBACK", selected=key, refused_candidate=selected,
-                             admission=str(error), native_admission_code=error.native_code, speed_status="UNVERIFIED",
-                             launch_memory_preset=launch_preset, launch_memory_backend=memory.backend,
-                             launch_segment_strategy=memory.strategy)
-            bind_traversal_recipe(execution, key, retry)
-            if key in {LOCAL_DIRECT_RANK_ARM, *LOCAL_PULL_ARMS}:
-                execution["local_direct_rank_domain"] = retry.rank_domain
-            if key in DENSE_COLOR_ARMS:
-                execution["dense_color_rank_domain"] = retry.rank_domain
-            settings = launch_settings(memory, launch_preset, False, env)
-            settings.update(max_seconds=retry_launch["seconds"], _external_inventory=live,
-                            _external_attempt_token=retry_launch["token"])
-            report = run_graph(graph, output, **settings)
+        report = run_graph(graph, output, **settings)
         if prepare_registry_recovery and recipe is not None:
             from .capacity_recovery import capacity_stop
 
-            if capacity_stop(report):
-                execution = registry_recovery_selection(recipe, configs, execution)
+            if capacity_stop(report) and execution is not None:
+                execution = registry_recovery_selection(recipe, configs, execution, save_all_states=save_all_states)
             else:
                 execution = None
         if preset == "maxmemory" and automatic_execution and execution is not None and world > 1:
-            from .capacity_recovery import ExternalArchiveRecovery, capacity_stop
+            from .capacity_recovery import (
+                ExternalArchiveRecovery, capacity_stop, recovery_environment, recovery_geometry_options,
+            )
 
             if capacity_stop(report):
                 archive = None
@@ -1368,18 +1301,25 @@ class Cluster:
                     )
 
                 def admit_retry(key, live, end, quotas):
-                    prepared = {key: prepare_arm(configs[key])}
+                    arm = configs[key]
+                    retry_env = recovery_environment(env, recipe, arm.memory)
+                    prepared = {key: run_graph(
+                        graph, None, _prepare_external_env=True,
+                        **launch_settings(arm.memory, arm.preset, False, retry_env),
+                    )}
                     if quotas is not None:
                         prepared[key] = dict(prepared[key], **{STATE_ARCHIVE_DISK_ENV: str(quotas[rank])})
                     result = _preflight_execution_candidates(
                         graph, native, env, prepared, live, None, (), self.scratch, end,
-                        memory_preset=preset, **geometry_options,
+                        memory_preset=configs[key].preset, **recovery_geometry_options(key, configs[key]),
                     )
-                    return result["generic"].get(key) is True
+                    reason = result["excluded"].get(key, {}).get("reason", "LIVE_ADMISSION_UNVERIFIED")
+                    return result["generic"].get(key) is True, reason
 
                 def run_retry(key, path, live, token, seconds, quota):
                     arm = configs[key]
-                    options = launch_settings(arm.memory, arm.preset, False, env)
+                    options = launch_settings(arm.memory, arm.preset, False,
+                                              recovery_environment(env, recipe, arm.memory))
                     if save_all_states:
                         options["save_all_states"] = True
                         options["_native_env"] = dict(options["_native_env"], **{STATE_ARCHIVE_DISK_ENV: str(quota)})
@@ -1394,10 +1334,11 @@ class Cluster:
                     output, prefix, report, execution, configs, admitted, started, job["max_seconds"],
                     load_inventory, admit_retry, run_retry, archive=archive,
                     archive_capable=capabilities.get("graph_state_archive_rank_budget_v1") is True,
+                    generators=graph.generator_count, env=env,
                 )
                 memory = configs[execution["selected"]].memory
-        if execution is None and excluded:
-            report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "excluded": excluded}
+        if recipe is None and execution is None and excluded:
+            report["frontier_selection"] = {"status": "CANDIDATE_EXCLUSIONS", "excluded": excluded}
         if execution is not None:
             from .execution_selection import confirms_execution
 
@@ -1449,8 +1390,6 @@ class Cluster:
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]
-        if recipe is None and execution is None and not selection_available:
-            report["frontier_selection"] = {"status": "GENERIC_FALLBACK", "reason": "STARTUP_BUDGET_EXHAUSTED"}
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:
@@ -1460,12 +1399,13 @@ class Cluster:
         return report
 
     def _recover_capacity(self, output, prefix, report, execution, configs, admitted, started, seconds,
-                          load_inventory, admit, launch, *, archive=None, archive_capable=False):
+                          load_inventory, admit, launch, *, archive=None, archive_capable=False,
+                          generators=None, env=None):
         """Restart a drained, capacity-stopped external traversal on a fresh plan."""
         from hashlib import sha256
         import shutil
         from .capacity_recovery import (
-            annotate_recovery, attempt_record, capacity_stop, check_overlap, recovery_candidates, recovery_selection,
+            annotate_recovery, attempt_record, capacity_stop, check_overlap, recovery_portfolio, recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
         from .process_control import NativeGraphAdmissionError
@@ -1477,11 +1417,10 @@ class Cluster:
         if archive is not None and not archive_capable:
             annotate_recovery(report, attempts).update(selected=selected, blocked="ARCHIVE_RANK_BUDGET_UNAVAILABLE")
             return report, execution
-        pending = []
-        if rank == 0:
-            pending = [key for key in recovery_candidates(selected, configs, admitted, execution,
-                                                           stop=capacity_stop(report), save_all_states=archive is not None)
-                       if key != execution.get("refused_candidate")]
+        pending, workspace = recovery_portfolio(
+            report, execution, configs, admitted, save_all_states=archive is not None,
+            generators=generators, env=env,
+        )
         end = None if not seconds else started + seconds
 
         def remaining():
@@ -1491,14 +1430,14 @@ class Cluster:
             # run_external returns a merged receipt after closing its store.
             # No rank can publish or reuse a worker before every peer has
             # validated that same result and retired the old native command.
-            vote = [key, refusal, locator, result["status"], result.get("reason"), capacity_stop(result),
+            vote = [key, refusal, locator, workspace, result["status"], result.get("reason"), capacity_stop(result),
                     result.get("states_sha256"), sha256(json.dumps(result["layer_sizes"]).encode()).hexdigest()]
             deadline = time.perf_counter() + 30
             self.store.put(label + f"/{rank}", vote, deadline=deadline)
             if rank == 0:
                 if any(self.store.get(label + f"/{peer}", deadline=deadline) != vote for peer in range(world)):
                     raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
-                retry = bool(pending and (refusal or capacity_stop(result)) and (end is None or remaining() > 0))
+                retry = bool(pending and not refusal and capacity_stop(result) and (end is None or remaining() > 0))
                 self.store.put(label, retry, deadline=deadline)
             return self.store.get(label, deadline=deadline)
 
@@ -1517,6 +1456,7 @@ class Cluster:
                 if archive is not None:
                     volumes = [self.store.get(label + f"/volume/{i}") for i in range(world)]
                 proposal = None
+                refusals = []
                 budget = 30 if end is None else min(30, remaining())
                 admission_end = time.monotonic() + budget
                 while pending and time.monotonic() < admission_end and (end is None or remaining() > 0):
@@ -1527,14 +1467,17 @@ class Cluster:
                         if quotas is None:
                             blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
                             continue
-                    if not admit(key, live, admission_end, quotas):
+                    accepted, reason = admit(key, live, admission_end, quotas)
+                    if not accepted:
+                        refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=reason))
                         continue
                     left = remaining()
                     if left is None or left > 0:
                         proposal = dict(key=key, token=secrets.token_hex(16), seconds=left, quotas=quotas)
                     break
-                self.store.put(label + "/launch", proposal or {"blocked": blocked})
+                self.store.put(label + "/launch", dict(proposal or {"blocked": blocked}, refusals=refusals))
             proposal = self.store.get(label + "/launch")
+            attempts.extend(proposal["refusals"])
             blocked = proposal.get("blocked")
             if "key" not in proposal:
                 break
@@ -1583,6 +1526,8 @@ class Cluster:
             shutil.rmtree(staging)
         receipt = annotate_recovery(report, attempts)
         receipt["selected"] = execution["selected"]
+        if workspace:
+            receipt["workspace"] = workspace
         if blocked:
             receipt["blocked"] = blocked
         return report, execution
@@ -1601,8 +1546,7 @@ class Cluster:
         def refused(reason):
             if execution is None:
                 return {"orbit_refusal": reason}
-            execution["admission"] = reason
-            return None
+            raise FrontierUnavailable(reason)
 
         rank, world = self.placement.rank, self.placement.world
         self._release_traversal_memory()

@@ -418,7 +418,15 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         monkeypatch.setattr(execution_selection, "choose_execution", choose_winner)
 
     with open_session(devices=(0,), output_root=tmp_path, tune="auto") as session:
-        if dense_start in {"unsafe_refusal", "third_arm_expired"}:
+        if dense_start in {"unknown_admission", "admission_timeout"}:
+            from multigpubfs.production_selection import NativeSelectionError
+
+            with pytest.raises(NativeSelectionError) as error:
+                session.bfs(graph, max_seconds=max_seconds)
+            assert error.value.selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
+            assert not launched
+            return
+        if dense_start in {"unsafe_refusal", "drained_refusal", "winner_refusal"} or third_arm:
             with pytest.raises(NativeGraphAdmissionError, match="dense allocation refused"):
                 session.bfs(graph, max_seconds=max_seconds)
             assert launched == ["permutation_bitmap"]
@@ -427,41 +435,14 @@ def test_unavailable_orbit_abi_keeps_ranked_dense_live(tmp_path, monkeypatch, de
         result = session.bfs(graph, max_seconds=max_seconds)
     assert result.bfs_completed
     expected_plans = ["permutation_bitmap", "segmented24", "segmented24"]
-    if dense_start == "winner_refusal" or third_arm:
-        expected_plans.insert(1, "permutation_bitmap")
     assert planned == expected_plans
     selection = result.report["execution_selection"]
-    if dense_start in {"drained_refusal", "winner_refusal"} or third_arm:
-        if third_arm:
-            assert launched == ["permutation_bitmap", "permutation_bitmap"]
-            assert attempted_geometry == [(None, "balanced"), (8, "maxmemory")]
-            assert attempted_seconds == [max_seconds, 6 if max_seconds else 0]
-            assert selection["refused_candidate"] == "ranked_dense"
-            assert selection["selected"] == "ranked_dense_grouped"
-        elif dense_start == "winner_refusal":
-            assert launched == ["permutation_bitmap", "permutation_bitmap"]
-            assert attempted_geometry == [(8, "maxmemory"), (None, "balanced")]
-            assert selection["selected"] == "ranked_dense"
-        else:
-            assert launched == ["permutation_bitmap", "segmented24"]
-            assert selection["selected"] == "current"
-        assert attempted_outputs == [result.output] * 2
-        assert selection["status"] == "LIVE_ADMISSION_FALLBACK"
-        assert selection["speed_status"] == "UNVERIFIED"
-        evidence = Path(selection["admission"].split("; evidence=", maxsplit=1)[1])
-        assert evidence != result.output / "failure-evidence"
-        assert (evidence / "summary.json").read_text() == '{"phase":"allocation"}'
-    elif dense_start in {"unknown_admission", "admission_timeout"}:
-        assert launched == ["segmented24"]
-        assert selection["selected"] == "current" and selection["status"] == "SMALL_EXACT_GRAPH"
-        assert selection["excluded"]["current"]["status"] == "ADMISSION_UNVERIFIED"
-    else:
-        assert selection["selected"] == "ranked_dense"
-        assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
-        if dense_start == "abi_incompatible":
-            assert launched == ["permutation_bitmap"]
-            assert selection["excluded"]["current"]["status"] == "NATIVE_PLAN_INCOMPATIBLE"
-            assert selection["excluded"]["current"]["native_code"] == "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING"
+    assert selection["selected"] == "ranked_dense"
+    assert selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection["speed_status"] == "UNVERIFIED"
+    if dense_start == "abi_incompatible":
+        assert launched == ["permutation_bitmap"]
+        assert selection["excluded"]["current"]["status"] == "NATIVE_PLAN_INCOMPATIBLE"
+        assert selection["excluded"]["current"]["native_code"] == "SEGMENT_STRATEGY_BATCH_NATIVE_ABI_MISSING"
     assert selection["excluded"]["dihedral_dense"]["reason"] == "DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE"
 
 
@@ -2720,7 +2701,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
 
 @pytest.mark.parametrize("analysis", ["xor-components", "xor-elimination", "path-scan", "path-histogram"])
 @pytest.mark.parametrize("consumer", ["public", "prefix"])
-def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, monkeypatch, analysis, consumer):
+def test_analytic_discovery_expiry_never_substitutes_a_native_plan(tmp_path, monkeypatch, analysis, consumer):
     from contextlib import nullcontext
 
     from multigpubfs import (execution_selection, gpu_memory, memory_admission, permutation_coordinates,
@@ -2731,7 +2712,6 @@ def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, mon
              if xor else GraphDefinition.permutation(
                  [[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [0, 1, 0, 2],
              ))
-    layers = graph.exact_layers(16)
     baseline = memory_admission.TraversalMemory("segmented24", "batch", "EXACT_BASELINE", {})
     clock = [100.0]
     target, name = {
@@ -2762,17 +2742,7 @@ def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, mon
     monkeypatch.setattr(target, name, staticmethod(timed) if isinstance(target, type) else timed)
 
     def launch(actual, output, **options):
-        # Optional analysis may expire; required admission/production must still
-        # execute with the original user workload limit and no renewed pilot.
-        assert actual is graph and options["max_seconds"] is None
-        assert options["autotune"] is False
-        assert options["_profile_options"]["startup_deadline"] == 210.0
-        assert options["memory_backend"] == "segmented24"
-        output.mkdir()
-        (output / "states.json").write_text(json.dumps({
-            "current": sorted(layers[-1]), "previous_small": sorted(layers[-2]),
-        }))
-        return {"status": "COMPLETE", "layer_sizes": list(map(len, layers)), "graph_digest": graph.digest()}
+        pytest.fail("discovery timeout must not launch a different backend")
 
     monkeypatch.setattr(api.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
@@ -2790,9 +2760,8 @@ def test_analytic_discovery_expiry_preserves_exact_native_fallback(tmp_path, mon
                             lambda *_a, **_k: pytest.fail("discovery deadline was renewed"))
         monkeypatch.setattr(api, "run_graph", launch)
         with open_session(devices=(0,), output_root=tmp_path) as session:
-            result = session.traverse(graph)
-        assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
-        assert result.report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"
+            with pytest.raises(TimeoutError, match="STARTUP_BUDGET_EXHAUSTED"):
+                session.traverse(graph)
     assert entered == [analysis]
     if xor:
         assert "_xor_orbit" not in graph.__dict__  # Interrupted discovery is not a negative certificate.
@@ -2846,6 +2815,110 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
     assert (output / "states.json").read_text() == "2"
     with pytest.raises(RuntimeError, match="PREFIX_MISMATCH"):
         check_overlap(stop, dict(stop, layer_sizes=[1, 9, 17]))
+
+
+@pytest.mark.parametrize("mode", ["complete", "readmission-refused", "registry-refused", "timeout"])
+def test_registry_counts_replans_only_after_committed_hash_pressure(tmp_path, monkeypatch, mode):
+    from multigpubfs import _topspin, distributed_launch, memory_admission, profile_selection
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [1, 2, 0]], [0, 1, 2])
+    memory = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    recipe = profile_selection.RegistryRecipe(memory, {"MGBFS_SEGMENT_QUEUE_CAP": "512"}, {}, "maxmemory", {})
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
+    monkeypatch.setattr(api, "_require_memory_backend", lambda *_: {})
+    monkeypatch.setattr(api.BfsSession, "_memory_policy", lambda *_a, **_k: (memory, {}))
+    monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(_topspin, "dihedral_request", lambda *_: None)
+    monkeypatch.setattr(profile_selection, "registry_source", lambda *_: {"source": "fixture"})
+    monkeypatch.setattr(profile_selection, "select_registry_recipe",
+                        lambda *_a, **_k: (recipe, dict(status="LIVE_ADMITTED_REGISTRY_PROFILE")))
+    launched, admissions = [], []
+
+    def inventory(*_):
+        return [dict(device=0, free_bytes=(6 if launched else 8) << 30, physical_free_bytes=8 << 30,
+                     cold_additional_reserve_bytes=0, additional_reserve_bytes=0)]
+
+    def admit(_graph, _native, arms, live, _end, **options):
+        admissions.append(live[0]["free_bytes"])
+        if not launched:
+            return {key: key == "capacity_default" for key in arms}, {}
+        key = "hash_capacity_geometry"
+        assert list(arms) == [key] and options["geometry_by_arm"] == {key: (2, 16)}
+        arms[key]()
+        return {key: mode != "readmission-refused"}, {key: {"reason": "NO_HEADROOM"}}
+
+    def run_graph(actual, output, **options):
+        if options.get("_prepare_execution_env"):
+            return options["_native_env"]
+        launched.append(options)
+        if mode == "registry-refused":
+            raise profile_selection.RegistryAdmissionRefused("RECIPE_VRAM_PRESSURE")
+        output.mkdir()
+        layers = actual.exact_layers(6)
+        initial = len(launched) == 1
+        if initial:
+            assert options["_registry_recipe"] is recipe
+            layers = layers[:2]
+        else:
+            assert options["_registry_recipe"] is None and options["autotune"] is False
+            assert (options["shards"], options["_batch"], options["queue_capacity"]) == (2, 16, 128)
+            assert 0 < options["max_seconds"] < 60
+        (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        return dict(graph_digest=actual.digest(), world=1, layer_sizes=list(map(len, layers)),
+                    status="INCOMPLETE" if initial else "COMPLETE",
+                    reason=("TIME_LIMIT" if mode == "timeout" else "RESOURCE_10") if initial else "FRONTIER_EXHAUSTED",
+                    rank_plans=[dict(shards=4 if initial else 2, batch=32 if initial else 16)],
+                    segment_memory_by_rank=[dict(rank=0, admitted_batch=32 if initial else 16,
+                        actual_queue_capacity=256 if initial else 128, queues_allocated_bytes=32768 if initial else 8192,
+                        resource_detail=dict(reason="segment_budget", completed_depth=1) if initial else None)])
+
+    monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
+    monkeypatch.setattr(api, "run_graph", run_graph)
+    monkeypatch.setattr(distributed_launch, "preflight_execution_candidates", admit)
+    with open_session(devices=(0,), output_root=tmp_path, profile_registry="fixture") as session:
+        if mode == "registry-refused":
+            with pytest.raises(profile_selection.RegistryAdmissionRefused, match="RECIPE_VRAM_PRESSURE"):
+                session.bfs(graph, preset="maxmemory", max_seconds=60)
+            assert len(launched) == 1
+            return
+        result = session.bfs(graph, preset="maxmemory", max_seconds=60)
+    if mode == "timeout":
+        assert len(launched) == 1 and "capacity_recovery" not in result.report
+        return
+    recovery = result.report["capacity_recovery"]
+    assert admissions == [8 << 30, 6 << 30]
+    assert [row["candidate"] for row in recovery["attempts"]] == ["registry_counts", "hash_capacity_geometry"]
+    assert result.report["session_policy"]["profile_registry"]["runtime_geometry"] == "UNVERIFIED"
+    if mode == "readmission-refused":
+        assert len(launched) == 1 and recovery["selected"] == "registry_counts"
+        assert recovery["attempts"][1]["reason"] == "NO_HEADROOM"
+    else:
+        assert result.bfs_completed and result.layer_sizes == list(map(len, graph.exact_layers(6)))
+        assert len(launched) == 2 and recovery["selected"] == "hash_capacity_geometry"
+
+
+def test_hash_workspace_proposal_requires_smaller_live_queues_on_every_rank():
+    from multigpubfs.capacity_recovery import smaller_hash_geometry
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory
+
+    arm = TraversalArm(TraversalMemory("segmented24", "batch", "HASH",
+                                      {"shards": 4, "_batch": 128, "queue_capacity": 2048}),
+                       "maxmemory")
+    rows = [dict(rank=i, queues_allocated_bytes=65536, admitted_batch=40 - 8 * i,
+                 actual_queue_capacity=512 - 256 * i) for i in range(2)]
+    report = dict(world=2, status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=[1, 4],
+                  rank_plans=[dict(shards=4, batch=128)] * 2, segment_memory_by_rank=rows)
+    rows[0]["resource_detail"] = dict(reason="segment_budget", completed_depth=1)
+    smaller, proof = smaller_hash_geometry(report, arm, 4, {})
+    assert proof["minimum_observed"] == dict(shards=4, batch=32, queue_capacity=256)
+    assert smaller.memory.launch_options == dict(shards=2, _batch=16, queue_capacity=128)
+    assert arm.memory.launch_options["queue_capacity"] == 2048
+    assert smaller_hash_geometry(report, arm, 4, {"MGBFS_SEGMENT_QUEUE_CAP": "256"})[0] is None
+    assert smaller_hash_geometry(report, arm, 256, {})[0] is None
+    assert smaller_hash_geometry(dict(report, rank_plans=[]), arm, 4, {})[0] is None
+    assert smaller_hash_geometry(dict(report, reason="TIME_LIMIT"), arm, 4, {})[0] is None
+    rows[0]["resource_detail"]["reason"] = "hash_lookup_series_limit"
+    assert smaller_hash_geometry(report, arm, 4, {})[0] is None
 
 
 def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index():

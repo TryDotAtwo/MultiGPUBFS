@@ -4,7 +4,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-from threading import Event, Thread, current_thread
+from threading import Barrier, Thread, current_thread
 from time import perf_counter
 
 import pytest
@@ -508,24 +508,36 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     stores = [ControlStore("127.0.0.1", port, i, "dense-fallback", 5) for i in range(2)]
     peers = [Cluster(Placement(i, i, 2, "127.0.0.1", port, port + 1, port + 2, "dense-fallback"),
                      stores[i], tmp_path) for i in range(2)]
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    if mode in {"expired-startup", "default-unknown", "default-timeout"}:
+        from concurrent.futures import ThreadPoolExecutor
+        from multigpubfs.production_selection import NativeSelectionError
+
+        expired = mode == "expired-startup"
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                peer = pool.submit(peers[1].serve)
+                with pytest.raises(TimeoutError if expired else NativeSelectionError):
+                    peers[0].traverse(open_session(gpus=2), graph, tmp_path / "bfs", "maxmemory", None,
+                                      _selection_deadline=0 if expired else None)
+                assert peer.exception(timeout=5) is not None
+            assert not production
+            if expired:
+                assert not admitted and not catalog_compilations
+        finally:
+            for store in stores:
+                store.close()
+        return
     worker = Thread(target=peers[1].serve, daemon=True)
     worker.start()
     try:
-        graph = GraphDefinition.permutation([[1, 0]], [0, 1])
         report = peers[0].traverse(open_session(gpus=2, tune="off" if mode == "tune-off" else "auto"),
-                                   graph, tmp_path / "bfs", "maxmemory", None,
-                                   _selection_deadline=0 if mode == "expired-startup" else None)
+                                   graph, tmp_path / "bfs", "maxmemory", None)
         peers[0].stop()
         worker.join(5)
         assert not worker.is_alive()
         assert len(production) == 2 and all(preset == expected_preset for _, preset, _ in production)
-        assert len(catalog_compilations) == (0 if mode in {"tune-off", "expired-startup"} else 1)
-        if mode == "expired-startup":
-            assert not admitted
-            assert all(binding is None for _, _, binding in production)
-            assert production_tuning == [(False, None)] * 2
-            assert report["frontier_selection"]["reason"] == "STARTUP_BUDGET_EXHAUSTED"
-            return
+        assert len(catalog_compilations) == (0 if mode == "tune-off" else 1)
         if catalog_compilations:
             assert len(catalog_compilations[0].inventory) == 2
             assert len(report["execution_selection"]["catalog_digest"]) == 64
@@ -577,17 +589,17 @@ def test_cluster_uses_balanced_for_inconclusive_dense_only_after_live_admission(
     ("balanced_default", False),
     ("balanced_default", True),
 ])
-def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
+def test_cluster_preseed_refusal_preserves_evidence_without_another_launch(
     tmp_path, monkeypatch, selected, adaptive_available,
 ):
     from multigpubfs import distributed_launch, launch, memory_admission, native_distribution
     from multigpubfs.process_control import NativeGraphAdmissionError
-    from multigpubfs.work_limits import normalize
+    from concurrent.futures import ThreadPoolExecutor
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
-    initial, alternate = ((dense, hashed) if selected == "ranked_dense" else (hashed, dense))
+    initial = dense if selected == "ranked_dense" else hashed
     fallback = "balanced_default" if selected == "ranked_dense" else "ranked_dense"
     if adaptive_available:
         fallback = memory_admission.DENSE_OWNER_CONTROL
@@ -628,16 +640,10 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
 
     launch_calls = [[], []]
-    retry_timeouts = [None, None]
-    rank_zero_retired = Event()
-    rank_one_started = Event()
-    release_rank_one = Event()
+    at_launch = Barrier(2)
 
     def inventory(_cluster, _native, _env, rank, *, timeout=60):
-        if launch_calls[rank]:
-            retry_timeouts[rank] = timeout
-            if rank == 0:
-                rank_zero_retired.set()
+        assert not launch_calls[rank]
         return {"device": rank, "free_bytes": ((6 if launch_calls[rank] else 8) << 30),
                 "physical_free_bytes": 8 << 30, "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
@@ -645,27 +651,15 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
         if output is None:
             return {"MGBFS_MEMORY_PRESET": options["memory_preset"], "MGBFS_SEGMENT_STRATEGY": options["segment_strategy"]}
         launch_calls[device].append(options)
-        if memory_backend == initial.backend:
-            assert options["_external_admission"]["plan"] == refused_plan
-            assert options["_external_recover_preseed"] is True
-            evidence = output / "failure-evidence" / "test.json"
-            evidence.parent.mkdir(parents=True)
-            evidence.write_text("refused", encoding="utf-8")
-            capture = {"rank": device, "device": device, "pid": 1000 + device,
-                       "sequence": 1, "exit_code": 1, "files": {}}
-            evidence.with_name("summary.json").write_text(
-                json.dumps({"captures": [{"ranks": [capture]}]}), encoding="utf-8")
-            if device == 1:
-                rank_one_started.set()
-                assert release_rank_one.wait(5)
-            failure = NativeGraphAdmissionError(code, code)
-            failure.drained_rank_output = output.absolute()
-            raise failure
-        assert memory_backend == alternate.backend and not output.exists()
-        if adaptive_available:
-            assert options["_native_env"]["MGBFS_SEGMENT_DENSE_OWNER_ADAPT"] == "0"
-        assert 0 < normalize(options["max_seconds"]) < 60
-        return {"status": "COMPLETE", "layer_sizes": [1, 1]}
+        assert memory_backend == initial.backend and options["_external_admission"]["plan"] == refused_plan
+        assert "_external_recover_preseed" not in options
+        evidence = output / "failure-evidence" / "test.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text("refused", encoding="utf-8")
+        at_launch.wait(timeout=5)
+        failure = NativeGraphAdmissionError(code, code)
+        failure.drained_rank_output = output.absolute()
+        raise failure
 
     monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(launch, "run_graph", launch_graph)
@@ -674,63 +668,19 @@ def test_cluster_preseed_fallback_waits_for_all_ranks_and_discards_admission(
     peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "preseed-retry",
                                packet_port=port + 3 if adaptive_available else None),
                      stores[rank], tmp_path) for rank in range(2)]
-    outcome = {}
-
-    def coordinator():
-        try:
-            outcome["report"] = peers[0].traverse(open_session(gpus=2, tune="auto"), graph, tmp_path / "bfs",
-                                                   "balanced", 60)
-            peers[0].stop()
-        except BaseException as error:
-            outcome["error"] = error
-
-    def serve():
-        try:
-            peers[1].serve()
-        except BaseException as error:
-            outcome["follower_error"] = error
-
-    follower = Thread(target=serve, daemon=True)
-    leader = Thread(target=coordinator, daemon=True)
-    follower.start()
-    leader.start()
     try:
-        assert rank_zero_retired.wait(5), outcome
-        assert rank_one_started.wait(5), outcome
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            follower = pool.submit(peers[1].serve)
+            with pytest.raises(NativeGraphAdmissionError, match=code):
+                peers[0].traverse(open_session(gpus=2), graph, tmp_path / "bfs", "balanced", 60)
+            assert isinstance(follower.exception(timeout=5), NativeGraphAdmissionError)
         assert [len(calls) for calls in launch_calls] == [1, 1]
-        release_rank_one.set()
-        leader.join(5)
-        follower.join(5)
-        assert not (leader.is_alive() or follower.is_alive())
-        assert "error" not in outcome and "follower_error" not in outcome, outcome
-        assert all(len(calls) == 2 for calls in launch_calls)
-        assert all(0 < timeout <= 30 for timeout in retry_timeouts)
-        retry = [calls[1] for calls in launch_calls]
-        assert retry[0]["_external_attempt_token"] == retry[1]["_external_attempt_token"]
-        assert retry[0]["max_seconds"] == retry[1]["max_seconds"] < 60
-        assert all("_external_admission" not in row and "_batch" not in row and "_external_recover_preseed" not in row
-                   for row in retry)
-        assert all([rank["free_bytes"] for rank in row["_external_inventory"]] == [6 << 30, 6 << 30] for row in retry)
-        assert all("admission_evidence" not in row for row in retry[0]["_external_inventory"])
-        report = outcome["report"]
-        evidence = report["execution_selection"]
-        assert report["cluster_memory_backend"] == alternate.backend
-        assert evidence["status"] == "LIVE_ADMISSION_FALLBACK" and evidence["speed_status"] == "UNVERIFIED"
-        assert evidence["refused_candidate"] == selected and evidence["selected"] == fallback
-        assert "selected_admitted_batches" not in evidence and not evidence["production_prefix_confirmed"]
         assert not peers[0]._execution_profiles
-        retained = list(tmp_path.glob("mgbfs-admission-*/attempt/failure-evidence/test.json"))
-        assert len(retained) == 1 and retained[0].read_text(encoding="utf-8") == "refused"
-        captured = json.loads(retained[0].with_name("cluster-ranks.json").read_text(encoding="utf-8"))
-        assert [(row["rank"], row["native_code"], row["process"]["pid"]) for row in captured["ranks"]] == [
-            (0, code, 1000), (1, code, 1001),
-        ]
+        evidence = tmp_path / "bfs" / "failure-evidence" / "test.json"
+        assert evidence.read_text(encoding="utf-8") == "refused"
     finally:
-        release_rank_one.set()
         for store in stores:
             store.close()
-        leader.join(5)
-        follower.join(5)
 
 
 def _external_rank_archive(root, graph, rank, report):
@@ -768,7 +718,7 @@ def _external_rank_archive(root, graph, rank, report):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-rollback", "archive-stale-ack",
-    "archive-registry",
+    "archive-registry", "counts-registry",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -784,17 +734,19 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
     archive = case.startswith("archive-")
-    if case == "archive-registry":
+    if case.endswith("-registry"):
         from multigpubfs import profile_selection
 
         monkeypatch.setenv("MGBFS_PROFILE_REGISTRY", "test-only")
         monkeypatch.setattr(profile_selection, "cluster_rank_hardware", lambda *a, **k: {})
 
         def registry(*args, save_all_states, archive_volumes, **kwargs):
-            assert save_all_states and len(archive_volumes) == 2 and all(archive_volumes)
+            assert save_all_states is archive
+            if archive:
+                assert len(archive_volumes) == 2 and all(archive_volumes)
             return (profile_selection.RegistryRecipe(hashed, {"MGBFS_SEGMENT_QUEUE_CAP": "777"}, {},
                                                       "maxmemory", {}),
-                    {"status": "LIVE_ADMITTED_REGISTRY_PROFILE", "result_contract": "STATE_ARCHIVE"})
+                    {"status": "LIVE_ADMITTED_REGISTRY_PROFILE", "result_contract": "STATE_ARCHIVE" if archive else "LAYER_COUNTS"})
 
         monkeypatch.setattr(profile_selection, "select_registry_recipe", registry)
     disk_cap = archive_finalization_reserve(4) + (720 if case == "archive-quota" else 16384)
@@ -824,7 +776,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         return {"ranked_dense": case != "refused"}, {}
 
     def profile(*_args, candidates, **_kwargs):
-        assert case != "archive-registry"
+        assert not case.endswith("-registry")
         assert set(candidates) == {first, "ranked_dense"}
         return {"selected": first, "evidence": {"status": "MEASURED", "selected": first, "candidates": candidates,
                                                "cpu_prefix": {"layer_sizes": layers[:2]}}}
@@ -939,7 +891,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 return
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack")
         assert not peers[0]._execution_profiles
-        done = case in ("complete", "archive-complete", "archive-registry")
+        done = case in ("complete", "archive-complete", "archive-registry", "counts-registry")
         backend = dense.backend if done else hashed.backend
         assert report["layer_sizes"] == (layers if done else layers[:3])
         assert report["cluster_memory_backend"] == (target / "states.json").read_text(encoding="utf-8") == backend
@@ -971,8 +923,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         if case == "refused":
             assert all(len(group) == 1 for group in launches)
             return
-        if case == "archive-registry":
-            first = "registry_archive"
+        if case.endswith("-registry"):
+            first = "registry_archive" if archive else "registry_counts"
             assert report["cluster_profile_registry"]["runtime_geometry"] == "UNVERIFIED"
             for group in launches:
                 assert group[0]["_native_env"]["MGBFS_SEGMENT_QUEUE_CAP"] == "777"
@@ -1188,6 +1140,20 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
     peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
                      stores[rank], tmp_path) for rank in range(2)]
+    if live_accepts is False:
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                follower = pool.submit(peers[1].serve)
+                with pytest.raises(RuntimeError, match="EXECUTION_LIVE_ADMISSION_REFUSED"):
+                    peers[0].traverse(open_session(gpus=2), graph, tmp_path / "walk", "balanced", None)
+                assert follower.exception(timeout=5) is not None
+            assert not observed["production"] and not peers[0]._execution_profiles
+        finally:
+            for store in stores:
+                store.close()
+        return
     worker = Thread(target=peers[1].serve, daemon=True)
     worker.start()
     try:
@@ -1271,11 +1237,6 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
             assert "reused" not in changed["execution_selection"]
             assert len(observed["pilot"]) == 4
-        else:
-            assert report["execution_selection"]["selected"] == "balanced_default"
-            assert report["execution_selection"]["status"] == "LIVE_ADMISSION_FALLBACK"
-            assert observed["production"] == dict.fromkeys(range(2), (None, None, None, None, False, None))
-            assert not peers[0]._execution_profiles
         peers[0].stop()
         worker.join(5)
         assert not worker.is_alive()
