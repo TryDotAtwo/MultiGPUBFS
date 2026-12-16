@@ -93,7 +93,7 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
 
     monkeypatch.setattr(distributed_launch, "time", clock)
     monkeypatch.setattr(external_pilots, "time", clock)
-    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_: admission)
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_, **kwargs: admission)
     monkeypatch.setattr(execution_selection, "choose_execution", choose)
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     monkeypatch.setattr(subprocess, "Popen", child)

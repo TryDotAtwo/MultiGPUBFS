@@ -1418,7 +1418,7 @@ def test_external_capacity_recovery_replays_the_winning_trial(tmp_path, monkeypa
         execution_selection._bind_selected_pilot(evidence, report)
         return control, evidence
 
-    def plan(_native, env, _graph_path, _directory, live, shards, batch):
+    def plan(_native, env, _graph_path, _directory, live, shards, batch, *, raise_refusal=False):
         assert env["MGBFS_SEGMENT_MAX_ROWS"] == "135"
         assert len(live) == 2 and (shards, batch) == (8, 128)
         return admission
