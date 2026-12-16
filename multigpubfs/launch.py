@@ -208,6 +208,11 @@ def _require_segmented_path_capabilities(info,bidirectional,*,window=False):
   raise RuntimeError(f'NATIVE_PATH_{mode}_UNAVAILABLE: rebuild the native executable and CUDA library')
 
 
+def _require_segmented_nearest_world(world):
+ if world is not None and world<2:
+  raise ValueError('NATIVE_PATH_SEGMENTED_NEAREST_REQUIRES_MULTIPLE_GPUS')
+
+
 def _window_shards(env):
  if env.get(_PATH_SEGMENTED_WINDOW) != '1':
   return 1
@@ -634,7 +639,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     if count.returncode:raise RuntimeError('NATIVE_GPU_DISCOVERY_FAILED: '+count.stderr[-4000:])
     devices=list(range(int(count.stdout.strip())))
    world=len(devices)
-  segmented_nearest=requested_nearest and world>1
+  if requested_nearest:_require_segmented_nearest_world(world)
+  segmented_nearest=requested_nearest
   if requested_window and world<2:raise ValueError('NATIVE_PATH_SEGMENTED_WINDOW_REQUIRES_MULTIPLE_GPUS')
   segmented_window=requested_window
  segmented_path=segmented_nearest or segmented_window
@@ -833,6 +839,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   # An inherited private experiment flag must not override an explicit API choice.
   native_env.pop('MGBFS_EXPERIMENTAL_SEGMENTED24',None);native_env.pop('MGBFS_EXPERIMENTAL_BITMAP',None);native_env.pop('MGBFS_SEGMENT_MAX_RANK_STATES',None)
  if segmented:
+  if native_env.get('MGBFS_GENERIC_GENERATOR','cuda')!='cuda':
+   raise ValueError('SEGMENTED_BACKEND_REQUIRES_CUDA_GENERATOR')
   if external:
    from .cluster import current_cluster
    if current_cluster() is None:raise ValueError('SEGMENTED_EXTERNAL_RANK_NOT_VERIFIED')
@@ -1237,10 +1245,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   admission_seconds=time.monotonic()-admission_started
   if profile is not None:profile['launch_admission_reused']=accepted is not None
   raw_admission=json.loads(probe.stdout)
+  if not segmented and _path_targets is None:
+   from .generation import require_generator_plan
+   require_generator_plan(raw_admission['plan'],native_env)
   if packed_affine:
    from .affine_packed import check_admission
    check_admission(raw_admission,packed_affine_digest)
   if (implicit_legacy and not segmented and _path_targets is None and _profile_layers is None
+      and strategy_source.get('MGBFS_GENERIC_GENERATOR')!='gemm'
       and _registry_recipe is None and peer_transport!='lsa' and transport in ('auto','full')
       and candidate_order in ('auto','none') and (max_seconds is None or max_seconds>0)
       and raw_admission['plan'].get('history_layers')==3

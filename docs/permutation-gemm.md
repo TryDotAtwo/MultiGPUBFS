@@ -2,7 +2,9 @@
 
 Permutation graphs with degree 1..64, 1..64 generators and labels 0..255 can use `MGBFS_GENERIC_GENERATOR=gemm`. The generator matrices are exact one-hot matrices. A large parent matrix is multiplied by the concatenated generator matrices, using unsigned-byte Tensor Core GEMM with exact int32 accumulation. Permutations retain their compact byte state storage. Existing modular-matrix GEMM eligibility is unchanged.
 
-The parent packing and result routing use preallocated device buffers. The same exact hash, packed exchange, history and dedup contracts are retained. A forced single-GPU GEMM request uses the generic distributed implementation rather than the legacy CUDA-only shortcut.
+The parent packing and result routing use preallocated device buffers. The same exact hash, packed exchange, history and dedup contracts are retained. A forced single-GPU GEMM request uses the generic distributed implementation.
+
+For generic legacy traversal, leave `MGBFS_GENERIC_GENERATOR` unset to compare eligible generators. Setting it to `cuda` or `gemm` pins that generator for local and external ranks, including short jobs. A conflicting profile or native admission fails before traversal. A GEMM pin retains the global batch choice and disables live size trials because that tuner also tries CUDA. A CUDA pin still allows batch tuning. Segmented traversal requires the CUDA generator.
 
 The autotuner now considers permutation GEMM before optional sorted-owner lane variants. Family caches accept eligible permutation GEMM profiles. Live candidate timing drains shared retirement/reseed work at a collective boundary before starting the first candidate timer. This boundary runs only when profiling a new frontier-size bucket; normal chunks do not gain a synchronization.
 

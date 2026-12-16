@@ -407,6 +407,7 @@ def choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_special
   except ProfileBudgetExpired:
    result={'status':'TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE','shards':fixed_shards,
     'measured':False,'seconds':time.monotonic()-started}
+   if 'MGBFS_GENERIC_GENERATOR' in env:result['generator_backend']=env['MGBFS_GENERIC_GENERATOR']
    if skip_balanced_anchor:
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
      'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':4.0 if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
@@ -419,8 +420,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
  if capacity_slowdown_limit not in (None,'auto') and (type(capacity_slowdown_limit) not in (int,float) or not 1<=capacity_slowdown_limit<float('inf')):raise ValueError('INVALID_CAPACITY_SLOWDOWN_LIMIT')
  if pilot_limit is not None and (type(pilot_limit) is not int or pilot_limit<1):raise ValueError('INVALID_PROFILE_PILOT_LIMIT')
  from .specialized import exact_specialized_supported
- allow_specialized=allow_specialized and exact_specialized_supported(graph)
- from .generation import gemm_supported
+ pinned_generator=env.get('MGBFS_GENERIC_GENERATOR')
+ allow_specialized=allow_specialized and pinned_generator is None and exact_specialized_supported(graph)
+ from .generation import gemm_supported,require_generator_plan
  if fixed_shards is not None and (env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')!='1' or type(fixed_shards) is not int or not 1<=fixed_shards<=4096):raise ValueError('INVALID_FIXED_SEGMENTED_SHARDS')
  if env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')=='1' and env.get('MGBFS_SEGMENT_EXACT_EXCHANGE','0') not in ('0','1'):raise ValueError('INVALID_SEGMENTED_EXCHANGE_MODE')
  if env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')=='1' and env.get('MGBFS_SEGMENT_EXACT_EXCHANGE')=='1' and env.get('_MGBFS_SEGMENT_EXCHANGE_CAPABLE')!='1':raise RuntimeError('NATIVE_SEGMENTED_EXCHANGE_UNAVAILABLE')
@@ -441,6 +443,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   capacity_preset=segmented and env.get('MGBFS_MEMORY_PRESET')=='max_capacity'
   bounded_capacity=capacity_preset and capacity_slowdown_limit is not None
   def fallback(result):
+   if pinned_generator is not None:result['generator_backend']=pinned_generator
    if bounded_capacity:
     alternatives=[p for p in result.get('pilots',[]) if p['segment_runtime_preset']=='max_capacity']
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
@@ -506,7 +509,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   # The same sequential startup owns these selected devices; pilot processes
   # release their allocations before the next admission. Production queries live VRAM again.
   if baseline.get('inventory'):env['_MGBFS_PROFILE_INVENTORY']=json.dumps(baseline['inventory'])
-  if forced_generator=='gemm' and plan.get('generator_backend')!='gemm':raise RuntimeError('NATIVE_GEMM_CAPABILITY_REQUIRED')
+  require_generator_plan(plan,env)
   from .hardware_profiles import small_permutation_workload
   if plan['capacity']<=4096 or max_seconds<10 or small_permutation_workload(graph,baseline.get('inventory',[])):
    return fallback({'shard_geometry':shard_geometry,'status':'SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','shards':baseline_shards,'batch_fraction':1.0,'transport':default_transport,'candidate_order':default_order,'measured':False,'seconds':time.monotonic()-started})
@@ -535,6 +538,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   if not skip_balanced_anchor and capacity_cache_safe and dependency is not None and hardware.returncode==0 and topology.returncode==0:
    saved,profile_cache_read_status=_read_profile_cache(cache)
    saved=saved or {}
+   if pinned_generator is not None and saved.get('generator_backend')!=pinned_generator:saved={}
    if bounded_capacity:
     stored=saved.get('capacity_slowdown')
     if (not isinstance(stored,dict) or stored.get('status') not in ('MEASURED_MATCHED_PREFIX_BOUND','MEASURED_FULL_BFS_BOUND')
@@ -556,6 +560,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   shared_identity=family_identity(graph,plan,identity)
   if not segmented and dependency is not None and hardware.returncode==0 and topology.returncode==0:
    borrowed=family_load(root,shared_identity)
+   if borrowed is not None and pinned_generator is not None and (
+       borrowed.get('generator_backend')!=pinned_generator or borrowed.get('backend')!='generic'):
+    borrowed=None
    if borrowed is not None:
     candidate_env=dict(env,MGBFS_GENERIC_TRANSPORT=borrowed.get('transport','full'),MGBFS_GENERIC_SORT=borrowed.get('candidate_order','none'),MGBFS_GENERIC_GENERATOR=borrowed.get('generator_backend','cuda'),MGBFS_GENERIC_HISTORY='sorted' if borrowed.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(borrowed.get('owner_lanes',1)))
     try:
@@ -780,7 +787,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    pilots.append(pilot)
   # Compare generator on the same graph, history, capacity and transport.
   # GEMM has its own explicit workspace admission and a bounded launch batch.
-  if pilots and env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')!='1' and gemm_supported(graph) and _gemm_hardware_available() and forced_generator=='cuda' and max_seconds-(time.monotonic()-started)>=limit+1 :
+  if pilots and pinned_generator is None and env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')!='1' and gemm_supported(graph) and _gemm_hardware_available() and max_seconds-(time.monotonic()-started)>=limit+1 :
    base=pilots[0];candidate_env=dict(env,MGBFS_GENERIC_GENERATOR='gemm',MGBFS_GENERIC_TRANSPORT=base['transport'],MGBFS_GENERIC_SORT=base['candidate_order'],MGBFS_GENERIC_HISTORY='sorted' if base.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(base.get('owner_lanes',1)))
    try:
     admission=_admit(graph,selected,common_capacity,base['shards'],native,candidate_env,temporary)
@@ -941,7 +948,13 @@ def _session_profile_key(pool,graph,devices,capacity,max_seconds,native,env,allo
 def _profile_environment(env,result):
  if result.get('segment_runtime_preset')=='balanced':
   env=_balanced_segment_environment(env)
- selected=dict(env,MGBFS_GENERIC_TRANSPORT=result.get('transport','full'),MGBFS_GENERIC_SORT=result.get('candidate_order','none'),MGBFS_GENERIC_GENERATOR=result.get('generator_backend','cuda'))
+ pinned=env.get('MGBFS_GENERIC_GENERATOR')
+ generator=result.get('generator_backend',pinned or 'cuda')
+ if pinned is not None and (generator!=pinned or any(
+     entry.get('generator_backend')!=pinned for entry in result.get('size_profiles',()))
+     or pinned=='gemm' and result.get('online_size_tuning')):
+  raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
+ selected=dict(env,MGBFS_GENERIC_TRANSPORT=result.get('transport','full'),MGBFS_GENERIC_SORT=result.get('candidate_order','none'),MGBFS_GENERIC_GENERATOR=generator)
  if result.get('history_algorithm')=='SORTED_RUNS':selected.update(MGBFS_GENERIC_HISTORY='sorted',MGBFS_GENERIC_OWNER_LANES=str(result['owner_lanes']))
  elif result.get('history_algorithm')=='HASH':selected['MGBFS_GENERIC_HISTORY']='hash'
  if result.get('segment_owner_lanes') is not None:selected['MGBFS_SEGMENT_OWNER_LANES']=str(result['segment_owner_lanes'])
@@ -1064,6 +1077,14 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
    plan=baseline['plan'];batch=plan['batch']
    return {'backend':'generic','status':'FAST_START_LIVE_SIZE_TUNING','shards':1,'batch':batch,'batch_fraction':1.,'transport':'full','candidate_order':'none','history_algorithm':'HASH','generator_backend':'cuda','measured':False,'online_size_tuning':True,'size_profiles':[{'minimum_frontier':0,'batch':batch,'generator_backend':'cuda','measured':False,'status':'CONSERVATIVE_LIVE_TUNING_SEED'}],'seconds':time.monotonic()-started,'scope':'cold prefix replay skipped; actual disjoint GPU chunks tune batch online; no global optimum claim'}
  global_profile=choose_profile(graph,devices,capacity,max_seconds,native,env,allow_specialized=allow_specialized)
+ pinned_generator=env.get('MGBFS_GENERIC_GENERATOR')
+ if pinned_generator is not None:
+  if global_profile.get('generator_backend',pinned_generator)!=pinned_generator:
+   raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
+  global_profile=dict(global_profile,generator_backend=pinned_generator)
+  # A GEMM workspace enables both generators in the native live tuner.
+  # Keep the measured global batch until a GEMM-only tuner is available.
+  if pinned_generator=='gemm':return dict(global_profile,online_size_tuning=False)
  if global_profile.get('backend','generic')!='generic' or max_seconds<10 or global_profile.get('status') in ('SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE') or time.monotonic()-started>=max_seconds:return global_profile
  shards=global_profile['shards']
  if global_profile.get('_admission_inventory'):env['_MGBFS_PROFILE_INVENTORY']=json.dumps(global_profile['_admission_inventory'])
@@ -1072,7 +1093,7 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
   first=_admit(graph,devices,capacity,shards,native,env,temporary);selected=first['devices']
   if first.get('size_profile_capability')!=1:return dict(global_profile,size_tuning_status='NATIVE_SIZE_PROFILE_CAPABILITY_UNAVAILABLE')
   default_generator=env.get('MGBFS_GENERIC_GENERATOR','cuda')
-  eligible=default_generator=='gemm' or (gemm_supported(graph) and _gemm_hardware_available())
+  eligible=default_generator=='gemm' or (pinned_generator is None and gemm_supported(graph) and _gemm_hardware_available())
   reserve_env=dict(env,MGBFS_GENERIC_GENERATOR='gemm' if eligible else 'cuda')
   size_generator_rejections=[]
   try:

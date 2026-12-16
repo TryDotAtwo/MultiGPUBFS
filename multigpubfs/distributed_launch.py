@@ -17,7 +17,7 @@ def _external_variants(graph,env,allow_gemm=False,hardware_shards=None):
  if forced not in ('cuda','gemm'):raise ValueError('INVALID_GENERIC_GENERATOR')
  if forced=='gemm' and not gemm_supported(graph):raise ValueError('GEMM_GRAPH_NOT_EXACTLY_SUPPORTED')
  base=[v+(forced,) for v in base]
- if allow_gemm and forced=='cuda' and gemm_supported(graph):base.append(base[0][:-1]+('gemm',))
+ if allow_gemm and 'MGBFS_GENERIC_GENERATOR' not in env and gemm_supported(graph):base.append(base[0][:-1]+('gemm',))
  return base
 
 def _phase_environment(env,transport=None,order=None,history=None,lanes=None,generator=None):
@@ -1339,6 +1339,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      raise RuntimeError('EXTERNAL_ADMISSION_SNAPSHOT_MISMATCH')
    identity={'graph':digest,'world':world,'capacity':capacity,'seconds':max_seconds,'shards':shards,'autotune':autotune,'transport':native_env.get('MGBFS_GENERIC_TRANSPORT'),'candidate_order':native_env.get('MGBFS_GENERIC_SORT'),'history_algorithm':native_env.get('MGBFS_GENERIC_HISTORY','hash'),'owner_lanes':native_env.get('MGBFS_GENERIC_OWNER_LANES','1'),'generator_backend':native_env.get('MGBFS_GENERIC_GENERATOR','cuda'),'gemm_variant':native_env.get('MGBFS_GEMM_VARIANT','auto'),**artifacts}
    identity['batch']=batch
+   # Unset and explicit CUDA produce different legal probe sets.
+   identity['generator_pinned']='MGBFS_GENERIC_GENERATOR' in native_env
    identity['owner_auto']=owner_auto
    identity['recover_preseed']=recover_preseed
    if fixed_owner_selection is not None:identity['owner_layout_plan_sha256']=fixed_owner_selection['plan_sha256']
@@ -1446,11 +1448,14 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       path_max_depth=path_max_depth,save_all_states=save_all_states and depth is None)
      config['max_seconds']=seconds
      if owner_selection is not None:config['owner_layout_selection']=owner_selection
-     if depth is None and profile and config.get('size_profile_capability')==1:
+     if depth is None and profile and profile['online_size_tuning'] and config.get('size_profile_capability')==1:
       config['online_size_tuning']=True
       config['size_profiles']=[{'minimum_frontier':0,'batch':config['plan']['batch'],'generator_backend':profile.get('generator_backend','cuda')}]
      store.put(label+'/config',_with_packet_job_token(config,phase_env))
     config=store.get(label+'/config')
+    if not segmented and path_targets is None:
+     from .generation import require_generator_plan
+     require_generator_plan(config['plan'],phase_env)
     if phase_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
      from .affine_packed import check_admission
      check_admission(config,phase_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
@@ -1747,8 +1752,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      profile={'status':'MEASURED_EQUAL_PREFIX_EXTERNAL_PROFILE' if depth>=4 and sum(sizes[2:])>=32768 else 'INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE','generator_backend':pilots[winner].get('generator_backend','cuda'),'shards':pilots[winner]['shards'],'batch_fraction':pilots[winner]['batch_fraction'],'transport':pilots[winner]['transport'],'candidate_order':pilots[winner]['candidate_order'],'history_algorithm':pilots[winner]['history_algorithm'],'owner_lanes':pilots[winner]['owner_lanes'],'pilots':pilots,'common_depth':depth,'scores_seconds':scores,'hardware_policy':hardware_policy,'pilot_capacity_per_rank':common,'scope':'bounded hardware-derived collective prefix, no global optimum claim'}
    if profile:
     from .generation import gemm_supported
-    profile['reserve_generator_backend']='gemm' if gemm_supported(graph) and all(store.get('profile-admission'+f'/gemm/{i}') and store.get('profile-admission'+f'/size-profile/{i}') for i in range(world)) else profile.get('generator_backend','cuda')
-    profile['online_size_tuning']=True
+    pinned=native_env.get('MGBFS_GENERIC_GENERATOR')
+    if pinned is not None and pinned!=profile['generator_backend']:
+     raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
+    profile['reserve_generator_backend']='gemm' if pinned is None and gemm_supported(graph) and all(store.get('profile-admission'+f'/gemm/{i}') and store.get('profile-admission'+f'/size-profile/{i}') for i in range(world)) else profile['generator_backend']
+    # Native live tuning may toggle GEMM off whenever its context exists.
+    profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)
    if profile:profile['online_size_tuning']=result.get('size_profile_count',0)>0;result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
