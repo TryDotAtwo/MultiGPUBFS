@@ -1,7 +1,7 @@
 """Verify single-host all-peer traffic before admitting large BFS allocations.
 
-Calibration runs in disposable processes, never restarts a BFS, and preserves
-all attempts. Transport alternatives are accepted only after exact readback.
+Calibration uses disposable processes for transport readback. A graph
+rehearsal can run on live workers. An error never changes the transport.
 """
 import ctypes as C
 import hashlib
@@ -24,8 +24,6 @@ _PREFIX_HEADROOM = 'GENERIC_DISTRIBUTED_HEADROOM'
 _PREFIX_BITMAP_MEMORY_REFUSALS = ('BITMAP_DOMAIN_NO_VRAM', 'DENSE_BITMAP_NO_VRAM')
 _PREFIX_CAPACITY = 20_000
 _PREFIX_LAYERS = 4
-POLICY_KEYS = ('NCCL_NET_GDR_LEVEL', 'NCCL_IB_DISABLE', 'NCCL_P2P_DISABLE',
-               'NCCL_SHM_DISABLE', 'NCCL_NET', 'NCCL_SOCKET_IFNAME')
 
 
 class ResidentPreflightCleanupError(Exception):
@@ -53,12 +51,8 @@ def reserve_bytes(ranks, explicit=None):
 
 
 def alternatives(env):
+    """Use the caller's effective NCCL settings for the entire launch."""
     yield 'inherited', {}
-    # Explicit operator transport choices are authoritative.
-    if any(k in env for k in POLICY_KEYS):
-        return
-    yield 'host-staged-ib', {'NCCL_NET_GDR_LEVEL': 'LOC'}
-    yield 'local-shm', {'NCCL_IB_DISABLE': '1', 'NCCL_NET_GDR_LEVEL': 'LOC'}
 
 
 def _write(path, data):
@@ -219,11 +213,8 @@ def _prefix_capacity_ranks(memory, devices, depth):
 
 
 def _stop_at_mandatory_reserve(root, env, reserve, failure, reports, *, cached=False):
-    floor = max(_COLD_RESERVE_FLOOR, int(env.get('MGBFS_GENERIC_VRAM_RESERVE_BYTES', '0')))
-    if reserve != floor:
-        return
-    # A fresh communicator would still require the cold floor. A cached
-    # rehearsal may have used a lower live reserve on its existing workers.
+    # A cached rehearsal can use a lower live reserve on existing workers.
+    # Preserve the typed refusal even when measured headroom exceeds the floor.
     reserve_field = 'cold_reserve_bytes' if cached else 'reserve_bytes'
     detail = dict(failure, stage='BFS_PREFIX_ADMISSION', transport_status='VERIFIED',
                   native_code=_PREFIX_HEADROOM, **{reserve_field: reserve})
@@ -238,13 +229,17 @@ def _cached_prefix(root, native, devices, env, patch, report, graph, memory_back
     # evidence that an unrelated graph prefix was run.
     attempt = root / 'cached-transport'
     attempt.mkdir()
+    return _rehearse_prefix(attempt, native, devices, env, patch, report['policy'], graph, memory_backend)
+
+
+def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend):
     candidate = dict(env, **patch)
     capacity = _rehearsal_capacity(candidate)
     candidate['MGBFS_EXECUTABLE'] = str(native)
     candidate['NCCL_DEBUG'] = 'INFO'
     candidate['NCCL_DEBUG_FILE'] = str(attempt / 'bfs-nccl-%h-%p.log')
     candidate['PYTHONPATH'] = str(Path(__file__).resolve().parent.parent)
-    _write(attempt / 'request.json', {'devices': devices, 'policy': report['policy'],
+    _write(attempt / 'request.json', {'devices': devices, 'policy': policy,
                                       'memory_backend': memory_backend})
     (attempt / 'graph.json').write_text(graph.to_json())
     # A healthy persistent pool can execute the same bounded graph rehearsal
@@ -260,7 +255,8 @@ def _cached_prefix(root, native, devices, env, patch, report, graph, memory_back
                                   capacity=capacity, max_seconds=20, shards=1,
                                   autotune=False, backend='generic',
                                   memory_backend=memory_backend, executable=str(native),
-                                  _native_env=dict(env, **patch), _profile_layers=_PREFIX_LAYERS)
+                                  _native_env=dict(env, **patch), _profile_layers=_PREFIX_LAYERS,
+                                  _profile_deadline=time.monotonic() + 120)
             evidence = _prefix_evidence(rehearsal, devices, capacity)
             _write(attempt / 'prefix-execution.json', {'mode': 'resident', 'status': 'VERIFIED'})
             return evidence
@@ -271,7 +267,7 @@ def _cached_prefix(root, native, devices, env, patch, report, graph, memory_back
                 raise
             # Only a bounded diagnostic prefix has run at this point. A bad
             # resident job may poison its CUDA context: discard the entire
-            # pool before the ordinary fallback tries a transport candidate.
+            # pool and report the failure without trying another transport.
             # No production BFS is restarted or resumed. Invalidate the
             # shared transport evidence too: it predates the failed prefix.
             try:
@@ -372,7 +368,7 @@ def prepare(native, devices, env, output, graph=None):
             if isinstance(error, NativeGraphAdmissionError) and error.native_code == _PREFIX_HEADROOM:
                 _stop_at_mandatory_reserve(root, env, old_report.get('reserve_bytes'), failure, reports,
                                            cached=memory_backend != 'legacy')
-    for name, policy in alternatives(env):
+    for name, policy in (() if reports else alternatives(env)):
         attempt = root / name
         attempt.mkdir()
         candidate = dict(env, **policy)
@@ -418,23 +414,7 @@ def prepare(native, devices, env, output, graph=None):
             if graph is not None:
                 # Exercise the graph kernels plus the same NCCL exchange sequence
                 # that reported CUDA999. A communication-only pass is insufficient.
-                (attempt / 'graph.json').write_text(graph.to_json())
-                rehearsal_env = dict(candidate, **patch)
-                rehearsal_env['NCCL_DEBUG_FILE'] = str(attempt / 'bfs-nccl-%h-%p.log')
-                log = (attempt / 'prefix.log').open('w')
-                logs.append(log)
-                process = subprocess.Popen([sys.executable, '-u', '-m',
-                    'multigpubfs.nccl_preflight', str(attempt), '--prefix'],
-                    env=rehearsal_env, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=own_groups)
-                processes.append(process)
-                try:
-                    code = process.wait(timeout=120)
-                except subprocess.TimeoutExpired as error:
-                    raise TimeoutError('NCCL_PREFLIGHT_PREFIX_STARTUP_TIMEOUT') from error
-                _check_prefix_exit(attempt, code)
-                rehearsal = _prefix_evidence(json.loads((attempt / 'prefix' / 'report.json').read_text()),
-                                             devices, capacity)
+                rehearsal = _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend)
             report = {'status': 'VERIFIED', 'selected': name, 'policy': policy,
                       'reserve_bytes': reserve, 'ranks': ranks,
                       'rehearsal_graph': graph.digest() if graph is not None else None,
@@ -504,8 +484,7 @@ def prepare(native, devices, env, output, graph=None):
         if failures:
             report['child_error'] = failures[0]
     _write(root / 'report.json', {'status': 'FAILED', 'attempts': reports})
-    # Keep trying policies since their allocations can differ. Preserve the
-    # graph-memory error only when every attempted prefix refused identically.
+    # A memory refusal is different from a failed communicator.
     native_code = reports[0].get('native_code') if reports else None
     if native_code in _PREFIX_BITMAP_MEMORY_REFUSALS and all(
             report.get('native_code') == native_code for report in reports):
