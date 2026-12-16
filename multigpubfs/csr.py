@@ -55,6 +55,18 @@ def _adaptive_packet_environment(env, world):
 
 def _csr_route_policy(env, world, tune, capabilities):
     """Agree the policy before launch. Each rank admits its own adjacency."""
+    # Older local workers silently turn the device sender filter off, and
+    # local rank transport has no TX carousel. Validate forced settings even
+    # with tuning disabled. The host tile filter has a usable local path.
+    if world == 1 and env.get("MGBFS_SEGMENT_CSR_SENDER_FILTER") == "device":
+        raise ValueError("CSR_DEVICE_SENDER_FILTER_REQUIRES_MULTIPLE_RANKS")
+    batch = env.get(_PACKET_BATCH_ENV, "0")
+    if batch not in ("0", "1", "auto"):
+        raise ValueError("CSR_PACKET_BATCH_OPTION")
+    if world == 1 and batch == "1":
+        raise ValueError("CSR_PACKET_BATCH_REQUIRES_MULTIPLE_RANKS")
+    if world != 2 and env.get("MGBFS_SEGMENT_CSR_PARTITION") == "binary":
+        raise ValueError("CSR_BINARY_PARTITION_REQUIRES_TWO_RANKS")
     if tune != "auto":
         return "TUNING_DISABLED"
     if world != 2:
