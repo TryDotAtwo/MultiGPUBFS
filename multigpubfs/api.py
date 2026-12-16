@@ -1,6 +1,6 @@
 """Small public interface for repeated exact BFS and path searches."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
@@ -797,7 +797,7 @@ class BfsSession:
         return result
 
     def _traverse(self, graph, start, preset, output, max_seconds, native_options, save_all_states):
-        with self._lock:
+        with self._lock, ExitStack() as pilot_scope:
             self._release_csr_memory()
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
@@ -1053,6 +1053,9 @@ class BfsSession:
             execution_replay_geometry = None
             execution_archive_budget = None
             pilot_attempted = False
+            from .production_selection import LocalPilotResult
+
+            local_pilot = LocalPilotResult(pilot_scope, output)
 
             def record_execution(report):
                 from .execution_selection import DORMANT_MIXED_PULL_STATUS, confirms_execution
@@ -1537,9 +1540,15 @@ class BfsSession:
                                     actual["physical_work_identity"] = physical_work_identity(
                                         graph.digest(), actual, save_all_states=save_all_states,
                                     )
+                                if preset == "balanced" and not save_all_states:
+                                    local_pilot.capture(key, target, actual)
                                 return actual
 
                             pilot_directory = None
+                            if preset == "balanced" and not save_all_states:
+                                # Keep promotion a rename, including when TEMP is on another volume.
+                                output.parent.mkdir(parents=True, exist_ok=True)
+                                pilot_directory = output.parent
                             archive_filesystem = None
                             if save_all_states:
                                 from shutil import disk_usage
@@ -1713,7 +1722,9 @@ class BfsSession:
                             require_native_selection(execution_selection, admitted)
                         if selected in orbit_requests:
                             self._pool.release_memory()
-                            report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
+                            report = local_pilot.publish(execution_selection)
+                            if report is None:
+                                report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
                             record_execution(report)
                             return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
                         arm = configurations[selected]
@@ -1752,7 +1763,9 @@ class BfsSession:
                     memory, expected = recipe.memory, recipe.evidence
                     report = launch(memory, capabilities, recipe)
                 else:
-                    report = launch(memory, capabilities, preset_override=execution_preset)
+                    report = local_pilot.publish(execution_selection)
+                    if report is None:
+                        report = launch(memory, capabilities, preset_override=execution_preset)
             original_registry = recipe
             if prepare_registry_recovery and recipe is not None:
                 from .capacity_recovery import capacity_stop
@@ -1870,7 +1883,7 @@ class BfsSession:
               extra_steps=0, preset="balanced", output=None, max_seconds=None,
               max_paths=None, max_output_bytes=None, lineage_dir=None,
               lineage_cache_bytes=None, max_lineage_bytes=None):
-        with self._lock:
+        with self._lock, ExitStack() as pilot_scope:
             self._release_csr_memory()
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)

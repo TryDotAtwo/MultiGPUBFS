@@ -45,10 +45,56 @@ def require_native_selection(selection, admitted):
         if not own:
             raise NativeSelectionError(selection, "NO_PILOT_FOR_SELECTED_PLAN")
         last = own[-1]
-        failure = (last.get("admission") or last.get("comparison_excluded")
+        failure = (last.get("admission") or last.get("external_trial_failure", {}).get("reason")
+                   or last.get("comparison_excluded")
                    or last.get("capacity_stop"))
         if failure:
             raise NativeSelectionError(selection, failure)
         if not (last.get("scope") or len(last.get("checkpoint_layer_sizes", ())) > 1):
             raise NativeSelectionError(selection, last.get("reason") or "NO_COMMITTED_PILOT_WORK")
         selection["speed_status"] = "UNVERIFIED"
+
+
+class LocalPilotResult:
+    """Retain only the first local counts pilot, inside the request's ExitStack."""
+
+    def __init__(self, stack, output):
+        self.stack = stack
+        self.output = output
+        self.started = False
+        self.retained = None
+
+    def capture(self, key, target, report):
+        if self.started:
+            return
+        self.started = True
+        if report.get("status") != "COMPLETE" or report.get("state_archive") is not None:
+            return
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        if not (target / "states.json").is_file():
+            return
+        parent = self.stack.enter_context(TemporaryDirectory(prefix=".bfs-first-", dir=self.output.parent))
+        held = Path(parent) / "result"
+        target.rename(held)
+        self.retained = (key, held, report)
+
+    def publish(self, selection):
+        if (selection is None or selection.get("status") != "SMALL_NATIVE_COMPLETE"
+                or selection.get("reused")):
+            return None
+        from copy import deepcopy
+        from .execution_selection import confirms_execution
+
+        if self.retained is None:
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
+        key, held, report = self.retained
+        if key != selection["selected"] or not confirms_execution(deepcopy(selection), report):
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
+        if self.output.exists():
+            raise FileExistsError(self.output)
+        held.rename(self.output)
+        self.retained = None
+        selection["production_result_source"] = "COMPLETED_LOCAL_PILOT"
+        return report

@@ -1365,7 +1365,7 @@ class Cluster:
                 archive_rank_bytes = completed_archive_rank_bytes(graph, output, report) if save_all_states else None
                 if save_all_states and archive_pilot_failed(execution):
                     execution["cache_store"] = {"status": "NOT_STORED", "reason": "ARCHIVE_PILOT_FAILED"}
-                elif (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+                elif (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "SMALL_NATIVE_COMPLETE"}
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and (not save_all_states or (archive_rank_bytes and len(archive_rank_bytes) == world
                                                     and execution.get("production_archive_prefix_confirmed") is True))
