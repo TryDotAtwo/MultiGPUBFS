@@ -33,6 +33,20 @@ def _match_resident_reserve(env, inventory):
  return dict(env,MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(values[0]))
 
 
+def _collective_path_plan(store, key, rank, plan):
+    """Share a rank-zero admission stop before any peer launches a job."""
+    if rank == 0:
+        try:
+            result = plan()
+        except NativeGraphAdmissionError as error:
+            from .path_search import _path_memory_refusal
+            if not _path_memory_refusal(error):
+                raise
+            result = {"path_capacity_refusal": error.native_code}
+        store.put(key, result)
+    return store.get(key)
+
+
 def _cold_profile_inventory(inventory):
     if not inventory or any(type(item.get('physical_free_bytes')) is not int or item['physical_free_bytes'] <= 0
                             or type(item.get('cold_additional_reserve_bytes')) is not int
@@ -1402,6 +1416,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if batch is not None:cmd.append(str(batch))
     options={} if resident else {'resident':False}
     p=native_query(cmd,env=admission_env,capture_output=True,text=True,**options)
+    if p.returncode and path_targets is not None and label=='production':
+     from .process_control import check_graph_admission
+     check_graph_admission(p)
     if p.returncode:return {'error':'EXTERNAL_GLOBAL_ADMISSION_FAILED '+p.stderr[-2000:]}
     value=json.loads(p.stdout)
     if admission_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
@@ -1427,9 +1444,14 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      initial=local_probe('initial',target);common=min(v['plan']['batch'] for v in initial)
      if batch is not None and common!=batch:raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
      parts=local_probe('matched',common);return _merge_local_sorted_plans(parts,digest,requested)
-    if rank==0:
-     store.put(label+'/admitted',graph_plan(label,inventory,count,requested,batch,admission_env))
-    result=store.get(label+'/admitted')
+    if path_targets is not None and label=='production':
+     result=_collective_path_plan(store,label+'/admitted',rank,
+               lambda:graph_plan(label,inventory,count,requested,batch,admission_env))
+     if 'path_capacity_refusal' in result:return result
+    else:
+     if rank==0:
+      store.put(label+'/admitted',graph_plan(label,inventory,count,requested,batch,admission_env))
+     result=store.get(label+'/admitted')
     if 'error' in result:raise RuntimeError(result['error'])
     return result['value']
    def phase(label,count,requested,batch_fraction,seconds,depth=None,transport=None,order=None,history=None,lanes=None,generator=None,prepared=None,owner_selection=None):
@@ -1440,6 +1462,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if config is None:
      inventory=inventories(label)
      config=admit(label,inventory,count,requested,batch if label=='production' else None,transport=transport,order=order,history=history,lanes=lanes,generator=generator)
+     if path_targets is not None and 'path_capacity_refusal' in config:
+      from .path_search import _path_preflight_stop
+      return _path_preflight_stop(config['path_capacity_refusal'],world,path_window)
      if batch_fraction!=1.0:config=admit(label+'-batch',inventory,count,requested,max(1,int(config['plan']['batch']*batch_fraction)),transport=transport,order=order,history=history,lanes=lanes,generator=generator)
     if rank==0:
      config=_rank_launch_config(

@@ -152,6 +152,46 @@ def _empty_native_path_receipt(stop_reason=None):
                 stop_reason=stop_reason, d_min=None, target_index=None, generator_ids=[])
 
 
+def _path_memory_refusal(error):
+    # Only structured graph-plan failures before launch. Empty bounds, invalid
+    # geometry, rank failures and teardown errors must remain errors.
+    return (error.native_code in (
+        "NATIVE_PATH_WORKSPACE_HEADROOM", "GENERIC_DISTRIBUTED_HEADROOM",
+        "GENERIC_DISTRIBUTED_NO_CAPACITY", "GENERIC_VRAM_HEADROOM", "GENERIC_VRAM_CAPACITY",
+    ) and error.retained_rank_output is None and error.drained_rank_output is None)
+
+
+def _path_preflight_stop(code, world, window):
+    """A refused phase has no committed layers, including the seed layer."""
+    if window is None:
+        receipt = _empty_native_path_receipt("CUDA_MEMORY")
+        receipt["search_confirmed_through_depth"] = None
+    else:
+        # Empty file lists for the owner service. No peer has created a CSR.
+        rank = dict(status="INCOMPLETE", stop_reason="CUDA_MEMORY", graph_completed_through_depth=None,
+                    lineage_peak_bytes=0, lineage_csr_bytes=0)
+        if "min_length" in window:
+            rank.update(side_layer_rows=[[], []], first_cut_length=window["min_length"], last_cut_length=None)
+        else:
+            rank["layer_rows"] = []
+        receipt = _agree_window_receipts([dict(rank) for _ in range(world)])
+    receipt["native_path_admission"] = dict(
+        phase="nearest" if window is None else "window", launched=False, native_code=code)
+    return receipt
+
+
+def _launch_native_path(graph, output, **options):
+    from .launch import run_graph
+    from .process_control import NativeGraphAdmissionError
+
+    try:
+        return run_graph(graph, output, **options)
+    except NativeGraphAdmissionError as error:
+        if not _path_memory_refusal(error):
+            raise
+        return _path_preflight_stop(error.native_code, len(options["devices"]), options.get("_path_window"))
+
+
 def _walks(history, rank, row, check, *, root_counts=None):
     """Walk predecessors iteratively, yielding root coordinates and edge labels."""
     stack = []
@@ -488,9 +528,8 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
         result = None
         if isinstance(device, tuple):
             from math import ceil
-            from .launch import run_graph
 
-            result = run_graph(
+            result = _launch_native_path(
                 graph, Path(directory) / "ranks", devices=device, executable=executable,
                 backend="generic", autotune=False, shards=1, _native_env=environment,
                 max_seconds=None if deadline is None else max(1, ceil(deadline - perf_counter())),
@@ -561,6 +600,8 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     status, distance, reason, target, labels, checked_depth = _validate_native_nearest_receipt(
         result, len(targets), graph.generator_count)
     report.update(status=status, stop_reason=reason, d_min=distance, max_length=distance)
+    if "native_path_admission" in result:
+        report["native_path_admission"] = result["native_path_admission"]
     if result.get("production_gpu_memory"):
         if report["goal_mode"] == "window":
             # Nearest and lineage are separate jobs. Their peaks need not overlap.
@@ -756,6 +797,8 @@ def _read_native_window(root, receipt, distance, limit, target_ids, check, add, 
               else _read_native_forward_window)
     if "native_workspace" in receipt:
         report["native_window_workspace"] = receipt["native_workspace"]
+    if "native_path_admission" in receipt:
+        report["native_path_admission"] = receipt["native_path_admission"]
     if receipt.get("production_gpu_memory"):
         report.setdefault("production_gpu_memory_by_phase", {})["window"] = receipt["production_gpu_memory"]
     for key in ("native_storage", "native_exchange", "native_state_bytes"):
@@ -783,7 +826,7 @@ def _read_native_window(root, receipt, distance, limit, target_ids, check, add, 
 def _run_native_window(native, graph, targets, directory, deadline, check, add, report, flush):
     from math import ceil
     from .generic_session import nearest_receipt_generation
-    from .launch import _window_shards, run_graph
+    from .launch import _window_shards
 
     executable, environment, devices, *_ = native
     bidirectional = report["direction"] == "bidirectional"
@@ -792,7 +835,7 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
 
     def launch(root, config=None):
         check()
-        return run_graph(
+        return _launch_native_path(
             graph, root, devices=devices, executable=executable, backend="generic",
             autotune=False, shards=_window_shards(environment), _native_env=environment, _path_targets=native_targets,
             _path_window=config, _path_bidirectional=bidirectional,

@@ -2888,6 +2888,108 @@ def test_native_window_cannot_report_complete_for_a_short_prefix(tmp_path, monke
     assert not (tmp_path / "report.json").exists()
 
 
+@pytest.mark.parametrize("mode", ["nearest", "window"])
+def test_native_maxmemory_preflight_stop_preserves_proof_only(tmp_path, monkeypatch, mode):
+    from multigpubfs import launch
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    graph = GraphDefinition.permutation([[1, 0], [1, 0]], [0, 1])
+    calls = []
+
+    def run_graph(graph, output, **options):
+        assert options["memory_preset"] == "maxmemory"
+        calls.append("window" if options.get("_path_window") else "nearest")
+        if calls[-1] == mode:
+            raise NativeGraphAdmissionError("insufficient headroom", "NATIVE_PATH_WORKSPACE_HEADROOM")
+        return dict(status="COMPLETE", stop_reason=None, d_min=1, target_index=0,
+                    generator_ids=[1], search_confirmed_through_depth=1)
+
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    result = path_search.solve(
+        graph, targets=[[1, 0]], output=tmp_path, preset="maxmemory", goal_mode=mode,
+        extra_steps=2 if mode == "window" else 0, native=("mgbfs", {}, (0, 1), True),
+    )
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert calls == (["nearest", "window"] if mode == "window" else ["nearest"])
+    assert report["status"] == "INCOMPLETE" and report["stop_reason"] == "CUDA_MEMORY"
+    assert report["native_path_admission"] == dict(
+        phase=mode, launched=False, native_code="NATIVE_PATH_WORKSPACE_HEADROOM")
+    assert report["completed_through_length"] is None
+    assert report["path_count"] == 0 and list(result.iter_paths()) == []
+    if mode == "window":
+        assert report["search_confirmed_through_depth"] == report["d_min"] == 1
+        assert report["max_length"] == 3
+        assert report["nearest_witness"] == {"target_index": 0, "generator_ids": [1]}
+        assert report["window_graph_completed_through_length"] is None
+        assert report["window_lineage_available_through_length"] is None
+    else:
+        assert report["search_confirmed_through_depth"] is report["d_min"] is None
+        assert "nearest_witness" not in report
+
+
+def test_native_maxmemory_preflight_does_not_guess_from_error_text(tmp_path, monkeypatch):
+    from multigpubfs import launch
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    def run_graph(*args, **options):
+        raise NativeGraphAdmissionError("GENERIC_DISTRIBUTED_NO_CAPACITY")
+
+    monkeypatch.setattr(launch, "run_graph", run_graph)
+    with pytest.raises(NativeGraphAdmissionError):
+        path_search.solve(_fixture(), targets=[[-1, -1, 0]], output=tmp_path,
+                          preset="maxmemory", native=("mgbfs", {}, (0, 1), True))
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypatch):
+    from multigpubfs import cluster, distributed_launch, host_memory
+    from multigpubfs.path_window_files import _committed_files
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    records, plans = {}, []
+
+    def get(key):
+        # The second rank has the same identity and hardware.
+        return records.get(key, records.get(key.removesuffix("/1") + "/0"))
+
+    def query(command, **options):
+        plans.append(command[1])
+        return subprocess.CompletedProcess(command, 1, "", json.dumps(
+            {"status": "ERROR", "error": "GENERIC_DISTRIBUTED_NO_CAPACITY"}))
+
+    store = SimpleNamespace(put=records.__setitem__, get=get, close=lambda: None)
+    resident = SimpleNamespace(inventory=lambda *args: {"device": 0, "additional_reserve_bytes": 0})
+    monkeypatch.setattr(cluster, "current_cluster", lambda: resident)
+    monkeypatch.setattr(distributed_launch, "ControlStore", lambda *args: store)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *args: {"cuda": "stub"})
+    monkeypatch.setattr(distributed_launch, "native_query", query)
+    monkeypatch.setattr(host_memory, "admit", lambda *args: {})
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "9000")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    replies = []
+    for rank in range(2):
+        monkeypatch.setenv("RANK", str(rank))
+        replies.append(distributed_launch.run_external(
+            graph, tmp_path / f"rank-{rank}", devices=(0,), native="mgbfs", autotune=False,
+            native_env={"MGBFS_GENERIC_PATH_MAXMEMORY": "1"}, shards=1, capacity=None, max_seconds=None,
+            path_targets=[(1, 0)], path_bidirectional=True,
+            path_window={"min_length": 1, "max_length": 3, "disk_budget": 1000},
+        ))
+    assert plans == ["graph-plan"] and replies[0] == replies[1]
+    assert not any(list(_committed_files(item)) for item in replies[0]["ranks"])
+    nearest = dict(status="COMPLETE", stop_reason=None, d_min=1, target_index=0, generator_ids=[0])
+    result = path_search.solve(
+        graph, targets=[[1, 0]], output=tmp_path / "result", preset="maxmemory",
+        goal_mode="window", direction="bidirectional", extra_steps=2, devices=("rank:0", "rank:1"),
+        _native_window_data=(nearest, replies[0], tmp_path, None),
+    )
+    assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "CUDA_MEMORY"
+    assert result.report["native_path_admission"]["native_code"] == "GENERIC_DISTRIBUTED_NO_CAPACITY"
+    assert result.report["d_min"] == 1 and result.report["completed_through_length"] is None
+    assert list(result.iter_paths()) == []
+
+
 def test_native_window_length_overflow_preserves_nearest(tmp_path, monkeypatch):
     from multigpubfs import launch
 
