@@ -351,6 +351,57 @@ impl DeviceSenderFilter {
     }
 }
 
+#[derive(Debug)]
+struct DeviceRoute {
+    gather_fn: *mut c_void,
+    gather_symbol: &'static str,
+    fused_fill: Option<*mut c_void>,
+}
+
+// Resolve the requested symbols before taking a resident snapshot or
+// uploading any adjacency. Only the default route may decline device storage.
+fn resolve_device_route(
+    gather: Option<&str>,
+    fused: bool,
+    peer_route: bool,
+    stock_route: bool,
+    lookup: impl Fn(&'static [u8]) -> *mut c_void,
+) -> Result<DeviceRoute> {
+    let (abi, gather_symbol) = match gather {
+        None | Some("scalar") => (b"mgbfs_csr_gather_v1\0", "mgbfs_csr_gather_v1"),
+        Some("warp") => (b"mgbfs_csr_gather_v2\0", "mgbfs_csr_gather_v2"),
+        Some("degree") => (b"mgbfs_csr_gather_v3\0", "mgbfs_csr_gather_v3"),
+        _ => return Err("CSR_DEVICE_GATHER_OPTION".into()),
+    };
+    let gather_fn = lookup(abi);
+    if gather_fn.is_null() && (gather.is_some() || fused) {
+        return Err(format!("CSR_DEVICE_GATHER_NATIVE_ABI:{gather_symbol}"));
+    }
+    let fused_fill = if fused {
+        if !peer_route {
+            return Err("CSR_FUSED_FILL_WORLD_SIZE".into());
+        }
+        if !stock_route {
+            return Err("CSR_FUSED_FILL_ROUTE_CONFIGURATION".into());
+        }
+        if gather_symbol != "mgbfs_csr_gather_v1" {
+            return Err("CSR_FUSED_FILL_GATHER_CONFIGURATION".into());
+        }
+        let fill = lookup(b"mgbfs_segmented_compact_csr_fused_fill_v1\0");
+        if fill.is_null() {
+            return Err(format!("CSR_FUSED_FILL_NATIVE_ABI:{FUSED_FILL_SYMBOL}"));
+        }
+        Some(fill)
+    } else {
+        None
+    };
+    Ok(DeviceRoute {
+        gather_fn,
+        gather_symbol,
+        fused_fill,
+    })
+}
+
 struct DeviceAdjacency {
     payload: Rc<RawBuffer>,
     parents: RawBuffer,
@@ -360,7 +411,6 @@ struct DeviceAdjacency {
     prefix_fn: PrefixFn,
     gather_fn: GatherFn,
     gather_symbol: &'static str,
-    gather_fallback: Option<&'static str>,
     fused_fill: Option<FusedFillFn>,
     split_local: Option<(SplitMode, SplitLocalFn)>,
     locality: Option<Rc<CsrLocality>>,
@@ -515,7 +565,6 @@ pub(super) struct Producer {
     adjacency: Option<DeviceAdjacency>,
     adjacency_reason: &'static str,
     fused_fill_requested: bool,
-    fused_fill_fallback: Option<&'static str>,
     local_claim_requested: bool,
     auto_split: bool,
     split_mode: Option<SplitMode>,
@@ -576,7 +625,6 @@ impl Producer {
             adjacency: None,
             adjacency_reason: "host_requested",
             fused_fill_requested,
-            fused_fill_fallback: fused_fill_requested.then_some("host_adjacency"),
             local_claim_requested,
             auto_split,
             split_mode: SplitMode::requested(),
@@ -604,19 +652,39 @@ impl Producer {
         if self.sender_filter == CsrSenderFilter::DeviceLayer {
             self.device_filter = Some(DeviceSenderFilter::new(device, reserve)?);
         }
+        let gather = match std::env::var("MGBFS_SEGMENT_CSR_GATHER") {
+            Ok(name) => Some(name),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("CSR_DEVICE_GATHER_OPTION".into()),
+        };
+        let explicit_device = gather.is_some() || self.fused_fill_requested;
         let strict = match std::env::var("MGBFS_SEGMENT_CSR_ADJACENCY").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("auto") => false,
+            Err(std::env::VarError::NotPresent) | Ok("auto") => explicit_device,
             Ok("host") if self.split_mode.is_some() => {
                 return Err("CSR_MIXED_LOCAL_REQUIRES_DEVICE_ADJACENCY".into())
+            }
+            Ok("host") if explicit_device => {
+                return Err("CSR_EXPLICIT_ROUTE_REQUIRES_DEVICE_ADJACENCY".into())
             }
             Ok("host") => return Ok(()),
             Ok("device") => true,
             _ => return Err("CSR_ADJACENCY_OPTION".into()),
         };
+        let route = resolve_device_route(
+            gather.as_deref(),
+            self.fused_fill_requested,
+            peer_route,
+            self.sender_filter == CsrSenderFilter::Off
+                && matches!(self.partition, CsrPartition::Stock),
+            load,
+        )?;
+        if self.split_mode.is_some() && route.gather_symbol != "mgbfs_csr_gather_v1" {
+            return Err("CSR_MIXED_LOCAL_GATHER_CONFIGURATION".into());
+        }
         let selected = if self.sender_filter == CsrSenderFilter::HostTile {
             Err("host_sender_filter")
         } else {
-            DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve)?
+            DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve, route)?
         };
         match selected {
             Ok(mut adjacency) => {
@@ -625,9 +693,7 @@ impl Producer {
                         || !local_claim_supported
                         || self.sender_filter != CsrSenderFilter::Off
                         || !matches!(self.partition, CsrPartition::Stock)
-                        || self.fused_fill_requested
-                        || adjacency.gather_symbol != "mgbfs_csr_gather_v1"
-                        || adjacency.gather_fallback.is_some()
+                        || explicit_device
                     {
                         "route_configuration"
                     } else if let Some(reason) =
@@ -659,29 +725,8 @@ impl Producer {
                     adjacency.split_local = Some((mode, mode.resolve()?));
                     self.device_ids = None;
                 }
-                if self.fused_fill_requested {
-                    if !peer_route {
-                        self.fused_fill_fallback = Some("world_size");
-                    } else if self.sender_filter != CsrSenderFilter::Off
-                        || !matches!(self.partition, CsrPartition::Stock)
-                    {
-                        self.fused_fill_fallback = Some("route_configuration");
-                    } else if adjacency.gather_symbol != "mgbfs_csr_gather_v1"
-                        || adjacency.gather_fallback.is_some()
-                    {
-                        self.fused_fill_fallback = Some("gather_configuration");
-                    } else {
-                        let fused_fill = load(b"mgbfs_segmented_compact_csr_fused_fill_v1\0");
-                        if fused_fill.is_null() {
-                            self.fused_fill_fallback = Some("native_abi");
-                        } else {
-                            adjacency.fused_fill = Some(unsafe {
-                                std::mem::transmute::<*mut c_void, FusedFillFn>(fused_fill)
-                            });
-                            self.device_ids = None;
-                            self.fused_fill_fallback = None;
-                        }
-                    }
+                if adjacency.fused_fill.is_some() {
+                    self.device_ids = None;
                 }
                 if self.local_claim_requested {
                     self.local_claim_reason =
@@ -737,10 +782,10 @@ impl Producer {
             "device_payload_bytes": self.adjacency.as_ref().map_or(0, |v| v.payload.bytes),
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
-            "device_gather_fallback": self.adjacency.as_ref().and_then(|v| v.gather_fallback),
+            "device_gather_fallback": null,
             "device_fill": if split_mode == Some(SplitMode::RemoteOnly) { "fused_remote_only" } else if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
             "device_fill_symbol": split_mode.map(SplitMode::symbol).or_else(|| fused.then_some(FUSED_FILL_SYMBOL)),
-            "device_fill_fallback": self.fused_fill_fallback,
+            "device_fill_fallback": null,
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
             "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
             "csr_local_claim": locality.is_some(),
@@ -849,36 +894,14 @@ impl DeviceAdjacency {
         tile_rows: u32,
         device: i32,
         reserve: u64,
+        route: DeviceRoute,
     ) -> Result<std::result::Result<Self, &'static str>> {
         let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
-        let (gather_abi, gather_name, fallback) =
-            match std::env::var("MGBFS_SEGMENT_CSR_GATHER").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("scalar") => {
-                    (b"mgbfs_csr_gather_v1\0", "mgbfs_csr_gather_v1", None)
-                }
-                Ok("warp") => (
-                    b"mgbfs_csr_gather_v2\0",
-                    "mgbfs_csr_gather_v2",
-                    Some("warp_abi_unavailable"),
-                ),
-                Ok("degree") => (
-                    b"mgbfs_csr_gather_v3\0",
-                    "mgbfs_csr_gather_v3",
-                    Some("degree_abi_unavailable"),
-                ),
-                _ => return Err("CSR_DEVICE_GATHER_OPTION".into()),
-            };
-        let requested_gather = load(gather_abi);
-        let (gather_fn, gather_symbol, gather_fallback) =
-            if requested_gather.is_null() && fallback.is_some() {
-                (
-                    load(b"mgbfs_csr_gather_v1\0"),
-                    "mgbfs_csr_gather_v1",
-                    fallback,
-                )
-            } else {
-                (requested_gather, gather_name, None)
-            };
+        let DeviceRoute {
+            gather_fn,
+            gather_symbol,
+            fused_fill,
+        } = route;
         if prefix_fn.is_null() || gather_fn.is_null() {
             return Ok(Err("native_abi"));
         }
@@ -952,8 +975,9 @@ impl DeviceAdjacency {
             prefix_fn: unsafe { std::mem::transmute::<*mut c_void, PrefixFn>(prefix_fn) },
             gather_fn: unsafe { std::mem::transmute::<*mut c_void, GatherFn>(gather_fn) },
             gather_symbol,
-            gather_fallback,
-            fused_fill: None,
+            fused_fill: fused_fill.map(|function| unsafe {
+                std::mem::transmute::<*mut c_void, FusedFillFn>(function)
+            }),
             split_local: None,
             locality,
             shard_reused,
@@ -2237,6 +2261,50 @@ impl SegmentedDistributedBfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_csr_route_requires_its_own_abi() {
+        // Resolve symbols only. The sentinel is never cast to a function or called.
+        let present = ptr::NonNull::<u8>::dangling().as_ptr().cast::<c_void>();
+        let scalar_only = |name: &'static [u8]| {
+            if name == b"mgbfs_csr_gather_v1\0" {
+                present
+            } else {
+                ptr::null_mut()
+            }
+        };
+        for (mode, symbol) in [
+            ("warp", "mgbfs_csr_gather_v2"),
+            ("degree", "mgbfs_csr_gather_v3"),
+        ] {
+            assert_eq!(
+                resolve_device_route(Some(mode), false, true, true, scalar_only).unwrap_err(),
+                format!("CSR_DEVICE_GATHER_NATIVE_ABI:{symbol}")
+            );
+            let route = resolve_device_route(Some(mode), false, true, true, |_| present).unwrap();
+            assert_eq!(route.gather_symbol, symbol);
+            assert_eq!(route.gather_fn, present);
+        }
+        assert_eq!(
+            resolve_device_route(None, true, true, true, scalar_only).unwrap_err(),
+            format!("CSR_FUSED_FILL_NATIVE_ABI:{FUSED_FILL_SYMBOL}")
+        );
+        for (peer, stock, gather, reason) in [
+            (false, true, None, "CSR_FUSED_FILL_WORLD_SIZE"),
+            (true, false, None, "CSR_FUSED_FILL_ROUTE_CONFIGURATION"),
+            (true, true, Some("warp"), "CSR_FUSED_FILL_GATHER_CONFIGURATION"),
+        ] {
+            assert_eq!(
+                resolve_device_route(gather, true, peer, stock, |_| present).unwrap_err(),
+                reason
+            );
+        }
+        let fused = resolve_device_route(None, true, true, true, |_| present).unwrap();
+        assert_eq!(fused.fused_fill, Some(present));
+        // With no override the upload path can decline a missing device ABI.
+        let auto = resolve_device_route(None, false, true, true, |_| ptr::null_mut()).unwrap();
+        assert!(auto.gather_fn.is_null() && auto.fused_fill.is_none());
+    }
 
     #[test]
     fn remote_only_auto_requires_mixed_local_heavy_shards() {
