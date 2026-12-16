@@ -76,8 +76,8 @@ def _segmented_environment_identity(env, *, save_all_states=False):
 
 
 def _execution_prefix(admission, reports):
-    from .external_pilots import PILOT_ADMISSION_REFUSAL
-    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
+    from .external_pilots import ExternalTrialUnavailable, PILOT_ADMISSION_REFUSAL
+    from .process_control import NativeGraphAdmissionError
     from .segmented_profile import _pilot_evidence
     from .traversal_receipt import _agreed_archive_failed_depth
 
@@ -88,7 +88,7 @@ def _execution_prefix(admission, reports):
         if len(reports) == admission['plan']['world'] and refusals[0] and all(
                 code == refusals[0] for code in refusals):
             raise NativeGraphAdmissionError(f'EXTERNAL_EXECUTION_ADMISSION_REFUSED: {refusals[0]}', refusals[0])
-        raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
+        raise ExternalTrialUnavailable('MIXED_ADMISSION')
 
     sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports)
     first = reports[0]
@@ -393,13 +393,41 @@ def _execution_pilot_bound(graph):
     return None, None, sizes
 
 
+def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded):
+    """Amortize cold multi-node startup over one reference and a certified Push.
+
+    Domain size and the compiled operator only affect order. All candidates
+    retain the same launch, receipt validation and measured comparison rules.
+    """
+    from .execution_selection import (_balanced_coordinate_probe, _comparison_controls,
+                                      admission_only_execution_eligible)
+
+    hosts = {row.get("hostname") for row in inventory if row.get("hostname")}
+    if len(hosts) < 2 or len(candidates) <= 2:
+        return None
+    reference = next((key for key in candidates if admission_only_execution_eligible(key)), None)
+    if reference is None:
+        return None
+    controls = _comparison_controls(candidates, excluded=excluded)
+    eligible = [key for key in candidates if key != reference and key not in controls
+                and type(dense_domains.get(key)) is int and dense_domains[key] > 0]
+    challenger = _balanced_coordinate_probe(eligible, dense_domains, dense_recipes, route_geometry="requested")
+    if challenger is None:
+        challenger = next((key for key in ("ranked_dense_product", "ranked_dense") if key in eligible), None)
+    if challenger is None:
+        return None
+    return {"evidence_key": "external_launch_schedule", "candidates": [reference, challenger],
+            "node_count": len(hosts), "reason": "COLD_MULTINODE_REFERENCE_AND_CERTIFIED_PUSH"}
+
+
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False):
     """Select one real external-rank launch recipe on an exact matched prefix."""
-    from .execution_selection import DORMANT_MIXED_PULL_STATUS, check_hash_dedup_receipt, choose_execution, execution_trial_bound
-    from .external_pilots import launch_trial, run_execution_trials
+    from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
+                                      choose_execution, execution_trial_bound)
+    from .external_pilots import ExternalTrialUnavailable, launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
                          _with_packet_job_token)
@@ -408,7 +436,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                    bitmap_owner_interval_kind, compact_hash_pilot_group,
                                    weighted_interval_action, weighted_rotation_admitted)
     from .owner_layout import certified_relative_owner_plan, check_multiset_interval_receipts, check_relative_owner_receipts
-    from .process_control import ProfileBudgetExpired, profile_budget
+    from .process_control import profile_budget
     from .shard_policy import choose_segmented_shards
 
     rank, world = cluster.placement.rank, cluster.placement.world
@@ -441,24 +469,23 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
             if pin is not None:
                 shards, batch = pin['shards'], pin['batch']
-            try:
-                with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
-                    if shards is None:
-                        single = _execution_graph_plan(native, env, definition, directory, cold, 1, batch)
-                        if single is None:
-                            return None
-                        shards = choose_segmented_shards(
-                            graph, single, bitmap=bitmap, env=env,
-                            target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']),
-                        )['target_shards']
-                        plan = single if shards == 1 else _execution_graph_plan(
-                            native, env, definition, directory, cold, shards, batch)
-                    else:
-                        plan = _execution_graph_plan(native, env, definition, directory, cold, shards, batch)
-                    if plan is not None and not _execution_geometry_matches(plan, (shards, batch), world):
+            def query(count):
+                return _execution_graph_plan(native, env, definition, directory, cold, count, batch, raise_refusal=True)
+
+            with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
+                if shards is None:
+                    single = query(1)
+                    if single is None:
                         return None
-            except ProfileBudgetExpired:
-                return None
+                    shards = choose_segmented_shards(
+                        graph, single, bitmap=bitmap, env=env,
+                        target_rows=int(env['MGBFS_SEGMENT_MAX_ROWS']),
+                    )['target_shards']
+                    plan = single if shards == 1 else query(shards)
+                else:
+                    plan = query(shards)
+                if plan is not None and not _execution_geometry_matches(plan, (shards, batch), world):
+                    return None
             if plan is None:
                 return None
             if key == DENSE_WEIGHTED_ROTATION_ARM and not weighted_rotation_admitted(plan, world, graph):
@@ -510,7 +537,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                and environments[key].get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
                 trial = probe((key, depth, cooperative), cutoff)
                 if trial is None:
-                    raise ProfileBudgetExpired('EXTERNAL_EXECUTION_ARM_UNAVAILABLE')
+                    raise ExternalTrialUnavailable('MISSING_RANK_REPORT')
                 plan, reports = trial
                 result = _execution_prefix(plan, reports)
                 if certified_layers:
@@ -549,13 +576,21 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 trial_plans.append(plan)
                 return result
 
-            selected, evidence = choose_execution(
+            schedule = None
+            if preset == 'balanced' and local_probe is None and certified_layers is None:
+                schedule = _external_launch_schedule(inventory, candidates, dense_domains or {}, dense_recipes or {},
+                                                     excluded)
+            # The cohort path returns unused budget to the rest of the catalog
+            # instead of splitting a cold startup into short screening rounds.
+            compare = _compare_execution if schedule else choose_execution
+            options = (dict(pull_cohort=schedule) if schedule else
+                       dict(pilot_layer_sizes=certified_layers if depth is not None else None))
+            selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
                 dense_domains=dense_domains, dense_recipes=dense_recipes, fallback=fallback,
-                pilot_depth=depth, excluded=excluded,
-                admitted_fallback=admitted_fallback, pilot_layer_sizes=certified_layers if depth is not None else None,
-                save_all_states=save_all_states,
+                pilot_depth=depth, excluded=excluded, admitted_fallback=admitted_fallback,
+                save_all_states=save_all_states, **options,
             )
             if depth is not None:
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
@@ -565,7 +600,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             selected_trial = evidence.get('selected_external_trial')
             selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
             if selected_plan is not None and (capacity_fallback or evidence['status'] in {
-                'MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN', 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
+                'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN',
+                'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
             }):
                 from .segmented_profile import batch_profile_geometry
 

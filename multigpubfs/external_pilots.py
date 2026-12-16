@@ -3,7 +3,9 @@
 import json
 import subprocess
 import time
+from time import time as unix_now
 
+from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 from .segmented_network import AgreementRelay
 from .segmented_profile import select_batch_pilot
 
@@ -16,11 +18,41 @@ _MIN_TRIAL_SECONDS = 0.25
 _PEER_WATCHDOG_GRACE_SECONDS = 1.5
 _SOFT_DEADLINE_ENV = "MGBFS_PROFILE_SOFT_DEADLINE_MS"
 PILOT_ADMISSION_REFUSAL = "_execution_admission_refusal"
+_OBSERVATION = "_execution_observation"
+_UNAVAILABLE = "_execution_unavailable"
+
+
+class ExternalTrialUnavailable(ProfileBudgetExpired):
+    """A failed probe without the timing evidence of a native timeout."""
+
+    def __init__(self, reason):
+        super().__init__(f"EXTERNAL_EXECUTION_ARM_UNAVAILABLE: {reason}")
+        self.trial_evidence = {"reason": reason}
+
+
+def _record_phase(row, proc, folder, rank, device, spawned):
+    """Use timestamps from this rank only. A phase file never certifies a layer."""
+    from .launch import _job_phase
+
+    try:
+        phase = _job_phase(proc, folder, rank)
+    except OSError:
+        return
+    if not phase or phase.get("rank") != rank or phase.get("device") != device:
+        return
+    row["phase"] = phase["phase"][:80]
+    depth = phase.get("last_completed_layer")
+    if type(depth) is int and 0 <= depth < 1 << 64:
+        row["last_reported_completed_depth"] = depth
+    observed = unix_now()
+    row["phase_entered_seconds"] = {
+        name[:80]: stamp - spawned for name, stamp in phase["entered"].items()
+        if type(stamp) in (int, float) and spawned <= stamp <= observed
+    }
 
 
 def _preseed_admission_refusal(proc, folder, rank):
     from .launch import _job_phase, _raise_native_rank_failure
-    from .process_control import NativeGraphAdmissionError
 
     try:
         phase = _job_phase(proc, folder, rank) or {}
@@ -42,12 +74,23 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
     from .host_memory import private_tmpfs_history, release_private_tmpfs_history
     from .launch import _job_phase, _receipt
 
+    started = time.perf_counter()
+    observation = {"rank": rank, "lease_seconds": max(0.0, deadline - started)}
+
+    def stopped(reason):
+        if not preserve_admission_refusal:
+            return None
+        observation["elapsed_seconds"] = time.perf_counter() - started
+        return {_UNAVAILABLE: reason, _OBSERVATION: observation}
+
     stop_key = f"{label}/stop"
+    if started >= deadline:
+        return stopped("LAUNCH_BUDGET_EXHAUSTED")
     try:
         if store.try_get(stop_key, deadline=deadline):
-            return None
+            return stopped("TRIAL_CANCELLED")
     except TimeoutError:
-        return None
+        return stopped("CONTROL_TIMEOUT")
     if native_seconds is None:
         native_seconds = max(1, int(deadline - time.perf_counter() - 2))
     folder = temporary / label.rsplit("/", 1)[-1]
@@ -68,7 +111,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
     with (folder / f"rank-{rank}.log").open("w") as log:
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
-            return None
+            return stopped("LAUNCH_BUDGET_EXHAUSTED")
         if soft_deadline and remaining >= _CLEANUP_SECONDS + _MIN_TRIAL_SECONDS:
             # Reserve time within the hard lease for startup, collective retirement,
             # receipt validation and the rank's reaped ACK.
@@ -80,25 +123,44 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
         try:
             try:
                 child_env, history_root = private_tmpfs_history(child_env)
+                spawned = unix_now()
+                observation["spawn_seconds"] = time.perf_counter() - started
+                if time.perf_counter() >= deadline:
+                    return stopped("LAUNCH_BUDGET_EXHAUSTED")
                 proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
-            except OSError:
-                return None
+            except OSError as error:
+                observation["errno"] = error.errno
+                return stopped("RANK_START_FAILED")
             while proc.poll() is None:
                 now = time.perf_counter()
                 if now >= deadline:
-                    return None
+                    return stopped("NATIVE_DEADLINE")
                 if now >= next_stop_poll:
                     if store.try_get(stop_key, deadline=deadline):
-                        return None
+                        return stopped("TRIAL_CANCELLED")
                     next_stop_poll = now + 0.05
                 phase = (_job_phase(proc, folder, rank) or {}).get("phase", "")
                 delivered = relay.bootstrap(bootstrap, phase, delivered, deadline=deadline)
                 time.sleep(max(0.0, min(0.01, deadline - time.perf_counter())))
-            if time.perf_counter() >= deadline:
-                return None
+            observation["exit_seconds"] = time.perf_counter() - started
+            observation["returncode"] = proc.returncode
             if proc.returncode:
-                return _preseed_admission_refusal(proc, folder, rank) if preserve_admission_refusal else None
-            report = _receipt(output, config["graph_digest"])
+                fault = _preseed_admission_refusal(proc, folder, rank) if preserve_admission_refusal else None
+                if fault:
+                    return {**fault, _OBSERVATION: observation}
+                return stopped("RANK_EXIT_FAILURE")
+            if time.perf_counter() >= deadline:
+                return stopped("RECEIPT_DEADLINE")
+            try:
+                report = _receipt(output, config["graph_digest"])
+            except FileNotFoundError:
+                if not preserve_admission_refusal or (output / "report.json").exists():
+                    raise
+                return stopped("MISSING_RANK_REPORT")
+            if preserve_admission_refusal:
+                observation.update({key: report[key] for key in ("setup_seconds", "bfs_seconds", "status", "reason")
+                                    if key in report})
+                report[_OBSERVATION] = observation
             if config.get("save_all_states"):
                 from .host_memory import STATE_ARCHIVE_DISK_ENV
                 from .traversal_receipt import read_rank_state_archive
@@ -108,7 +170,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 )
             return report
         except TimeoutError:
-            return None
+            return stopped("CONTROL_TIMEOUT")
         finally:
             if proc is not None and proc.poll() is None:
                 proc.terminate()
@@ -121,6 +183,10 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                     except subprocess.TimeoutExpired as error:
                         raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
             release_private_tmpfs_history(history_root)
+            if preserve_admission_refusal:
+                observation["elapsed_seconds"] = time.perf_counter() - started
+                if proc is not None:
+                    _record_phase(observation, proc, folder, rank, device, spawned)
 
 
 def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
@@ -139,7 +205,10 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
             if trial is None:
                 break
             local_end = min(watchdog, ready_at + trial["lease_seconds"])
-            report = launch(label, trial["config"], local_end) if time.perf_counter() < local_end else None
+            if time.perf_counter() < local_end:
+                report = launch(label, trial["config"], local_end)
+            else:
+                report = {_UNAVAILABLE: "LAUNCH_BUDGET_EXHAUSTED"} if selector_deadlines else None
             # Our conservative child cutoff can precede the coordinator's by
             # a round trip or more. Retry the immutable ACK while it can be read.
             store.put(f"{label}/reaped/{rank}", report, deadline=watchdog)
@@ -147,31 +216,71 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
 
     end = time.perf_counter() + remaining
     index = 0
+    observations = []
 
     def probe(variant, phase_deadline=None):
         nonlocal index
+        started = time.perf_counter()
         available_end = end if phase_deadline is None else min(end, phase_deadline)
         planning_end = min(end - _CLEANUP_SECONDS, available_end) - _MIN_TRIAL_SECONDS
-        if index >= max_trials or time.perf_counter() >= planning_end:
-            return None
+        trace = {}
+        if selector_deadlines:
+            trace = {"candidate": variant[0], "requested_depth": variant[1],
+                     "budget_seconds": max(0.0, available_end - started)}
+            observations.append(trace)
+
+        def failed(reason, error=None):
+            if not selector_deadlines:
+                return None
+            trace.update(reason=reason, elapsed_seconds=time.perf_counter() - started)
+            if error is None:
+                error = (ProfileBudgetExpired(reason) if reason == "NATIVE_DEADLINE"
+                         else ExternalTrialUnavailable(reason))
+            error.trial_evidence = {"reason": reason, "index": len(observations) - 1}
+            raise error
+
+        if index >= max_trials:
+            return failed("TRIAL_LIMIT")
+        if started >= planning_end:
+            return failed("LAUNCH_BUDGET_EXHAUSTED")
         label = f"{prefix}/trial-{index}"
         ready = f"{label}/ready/"
         try:
             store.put(ready + "0", rank_context, deadline=planning_end)
+        except TimeoutError:
+            return failed("CONTROL_TIMEOUT")
+        try:
             contexts = store.try_get(ready, ranks=world, deadline=planning_end)
             while contexts is None:
+                if time.perf_counter() >= planning_end:
+                    return failed("RANK_NOT_READY")
                 time.sleep(min(0.01, max(0.0, planning_end - time.perf_counter())))
                 contexts = store.try_get(ready, ranks=world, deadline=planning_end)
         except TimeoutError:
-            return None
+            return failed("RANK_NOT_READY")
+        finally:
+            trace["ready_seconds"] = time.perf_counter() - started
         if any(context != rank_context for context in contexts):
             raise RuntimeError("EXTERNAL_EXECUTION_RECIPE_ENV_MISMATCH")
         # Each peer sampled its local clock before making its Ready visible.
         # The same interval from that earlier sample expires no later than ours.
         lease_reference = time.perf_counter()
-        candidate = admit_cold(variant, planning_end)
+        try:
+            candidate = admit_cold(variant, planning_end)
+        except NativeGraphAdmissionError as error:
+            trace["admission"] = error.native_code
+            if not selector_deadlines:
+                raise
+            return failed("ADMISSION_REFUSED", error)
+        except (ProfileBudgetExpired, subprocess.TimeoutExpired):
+            if not selector_deadlines:
+                raise
+            # A timed-out planner did not measure any BFS behavior.
+            return failed("ADMISSION_DEADLINE")
+        finally:
+            trace["admission_seconds"] = time.perf_counter() - lease_reference
         if candidate is None:
-            return None
+            return failed("ADMISSION_UNAVAILABLE")
         admission, config = candidate
         now = time.perf_counter()
         # Leave time for another candidate, rank acknowledgements and readmission.
@@ -182,7 +291,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         else:
             seconds = min(1.75, (end - now - _CLEANUP_SECONDS) / 2)
         if seconds < _MIN_TRIAL_SECONDS:
-            return None
+            return failed("LAUNCH_BUDGET_EXHAUSTED")
+        trace.update(launch_index=index, lease_seconds=seconds)
         index += 1
         trial_end = now + seconds
         # Native execution still stops at trial_end. The distributed control
@@ -210,12 +320,13 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                 store.put(f"{label}/stop", True, deadline=cleanup_end)
                 stop_sent = True
                 store.put(launch_key, request, deadline=cleanup_end)
-                local = None
+                local = {_UNAVAILABLE: "LAUNCH_CONTROL_TIMEOUT"} if selector_deadlines else None
             else:
                 local = launch(label, config, trial_end)
             store.put(reaped + "0", local, deadline=cleanup_end)
             reports = None
-            if local is not None and time.perf_counter() < trial_end:
+            if (local is not None and (not selector_deadlines or _UNAVAILABLE not in local)
+                    and time.perf_counter() < trial_end):
                 try:
                     reports = collect(trial_end)
                 except TimeoutError:
@@ -226,11 +337,34 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                 reports = collect(cleanup_end)
         except TimeoutError as error:
             raise RuntimeError("EXTERNAL_PROFILE_RANK_CLEANUP_UNCONFIRMED_NO_RESTART") from error
-        if any(report is None for report in reports):
+        if selector_deadlines:
+            rows, failures, refusals = [], [], []
+            for worker, report in enumerate(reports):
+                row = dict((report or {}).get(_OBSERVATION, {}), rank=worker)
+                if report is None or _UNAVAILABLE in report:
+                    row["failure"] = (report or {}).get(_UNAVAILABLE, "MISSING_RANK_REPORT")
+                    failures.append(row["failure"])
+                elif PILOT_ADMISSION_REFUSAL in report:
+                    row["admission"] = report[PILOT_ADMISSION_REFUSAL]
+                    refusals.append(row["admission"])
+                rows.append(row)
+            trace.update(ranks=rows, elapsed_seconds=time.perf_counter() - started)
+            if failures:
+                # Cancellation of peers must not mask the initiating failure.
+                cause = next((reason for reason in failures if reason != "TRIAL_CANCELLED"), failures[0])
+                return failed(cause)
+            if refusals:
+                trace["reason"] = ("ADMISSION_REFUSED" if len(refusals) == world and len(set(refusals)) == 1
+                                   else "MIXED_ADMISSION")
+            else:
+                trace["reason"] = "REPORTS_RECEIVED"
+        elif any(report is None for report in reports):
             return None
         return admission, reports
 
     result = choose(end, probe)
+    if selector_deadlines:
+        result["evidence"]["external_trials"] = observations
     # This mandatory decision releases ranks that are waiting for production.
     store.put(selection_key, result, deadline=time.perf_counter() + _CLEANUP_SECONDS)
     return result
