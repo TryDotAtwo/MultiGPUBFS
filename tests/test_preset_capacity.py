@@ -85,3 +85,20 @@ def test_completion_refuses_incomparable_or_unsubstantiated_pair(side, path, inv
         target = target[part]
     target[path[-1]] = invalid
     assert compare_preset_runs(*reports) == {"status": "UNVERIFIED"}
+
+
+def test_pilot_replan_exposes_stop_without_charging_it_as_a_second_production_run():
+    from multigpubfs.api import _record_capacity_policy
+
+    old, new = _production("balanced"), _production("maxmemory")
+    del new["capacity_recovery"]
+    pilot = dict(candidate="current", last_depth=1, reason="SEGMENT_MEMORY_BUDGET",
+                 selected="hash_index_mapped")
+    new["execution_selection"].update(status="CAPACITY_REPLANNED", pilot_capacity_replan=pilot)
+    _record_capacity_policy(new["session_policy"], new)
+    recovery = new["capacity_recovery"]
+    assert recovery["mode"] == "PILOT_REPLAN" and recovery["pilot_stop"] == pilot
+    assert [a["native_seconds"] for a in recovery["attempts"]] == [new["bfs_seconds"]]
+    assert compare_preset_runs(old, new)["status"] == "CONFIRMED_CAPACITY_COMPLETION"
+    recovery["pilot_stop"]["selected"] = "other"
+    assert compare_preset_runs(old, new)["status"] != "CONFIRMED_CAPACITY_COMPLETION"

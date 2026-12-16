@@ -157,7 +157,11 @@ same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
 A confirmed pilot memory refusal can also trigger a fresh choice, recorded
-in `execution_selection.pilot_capacity_replan`. Failure to load the native
+in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
+`pilot_stop` identifies the original pilot and its confirmed depth when
+available. Mode `PILOT_REPLAN` means the job made a single production
+attempt. The `attempts` array excludes pilot time in both modes.
+Failure to load the native
 runtime, a timeout or a failed output write never authorizes a change of plan.
 
 Each traversal retry starts at the original seed and shares the remaining production

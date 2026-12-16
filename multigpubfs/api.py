@@ -78,6 +78,19 @@ def _record_graph(output, graph):
 
 
 def _record_capacity_policy(policy, report):
+    selection = report.get("execution_selection") or {}
+    replan = selection.get("pilot_capacity_replan")
+    if replan and not selection.get("reused"):
+        # Keep pilots outside production timing, even when only a pilot
+        # ran out of memory and the first full-size attempt completed.
+        from .capacity_recovery import annotate_recovery, attempt_record
+
+        receipt = report.get("capacity_recovery")
+        if receipt is None:
+            key = selection["selected"]
+            receipt = annotate_recovery(report, [attempt_record(key, report)])
+            receipt.update(mode="PILOT_REPLAN", selected=key)
+        receipt["pilot_stop"] = dict(replan)
     if report.get("capacity_recovery"):
         policy.update(capacity_recovery=report["capacity_recovery"]["status"],
                       capacity_slowdown_status="UNVERIFIED")

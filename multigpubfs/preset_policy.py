@@ -203,8 +203,15 @@ def _coverage_environment(report, preset):
         if not isinstance(recovery, dict) or not isinstance(recovery.get("attempts"), list) or not recovery["attempts"]:
             return None
         final = recovery["attempts"][-1]
+        pilot_only = recovery.get("mode") == "PILOT_REPLAN"
+        if pilot_only:
+            stop = recovery.get("pilot_stop")
+            if (not isinstance(stop, dict) or stop != choice.get("pilot_capacity_replan")
+                    or choice.get("reused") or choice.get("status") != "CAPACITY_REPLANNED"
+                    or stop.get("selected") != sample["selected"] or len(recovery["attempts"]) != 1):
+                return None
         if (preset != "maxmemory" or recovery.get("status") != "COMPLETE"
-                or recovery.get("mode") != "RESTART_FROM_SEED"
+                or not pilot_only and recovery.get("mode") != "RESTART_FROM_SEED"
                 or recovery.get("completed_depth") != len(sizes) - 1
                 or recovery.get("selected", sample["selected"]) != sample["selected"]
                 or not isinstance(final, dict) or final.get("candidate") != sample["selected"]
