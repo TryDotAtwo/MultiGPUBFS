@@ -51,7 +51,7 @@ def check(dso, cudart):
         # One empty row, repeated endpoints on both remote peers, an old
         # visited bit, a new bit contended across CTAs and a partial warp.
         base = 1 << 40
-        ids = [7, base + 3, base + 12, base + 64, 7] * 819 + [base + 64]
+        ids = [7, base + 3, base + 12, base + 64, base + 63] * 819 + [base + 64]
         size = len(ids) - 2
         ends = array(U64, [base, base + 64, base + 65])
         parents = array(U64, [0, 1, 2])
@@ -88,7 +88,8 @@ def check(dso, cudart):
         assert (visited[0], future[0], accepted[0]) == (1 << 12, 0, 0)
         view.edge_begin, error[0] = 1, 0
         assert run() == 0 and error[:] == [0, 0]
-        assert (visited[0], future[0], accepted[0]) == ((1 << 12) | 8, 8, 1)
+        fresh = (1 << 63) | 8
+        assert (visited[0], future[0], accepted[0]) == ((1 << 12) | fresh, fresh, 2)
         remote = [x for x in ids[1:-1] if x < base or x >= base + 64]
         assert counts[:] == [remote.count(7), 0, remote.count(base + 64)]
         routed = records[:4 * len(remote):4]

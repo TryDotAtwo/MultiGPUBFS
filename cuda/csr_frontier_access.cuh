@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "dense_bitmap_active.cuh"
 
 // Shared by the versioned CUDA ABIs that read a validated resident CSR slab.
 struct CsrGatherView {
@@ -74,6 +75,43 @@ __device__ __forceinline__ uint64_t warp_destination(
     const uint32_t owner = lane_edge < first_end ? first
         : edge_owner(view.prefix, lane_edge, first + 1, last);
     return view.destinations[view.offsets[view.parents[owner]] + lane_edge - view.prefix[owner]];
+}
+
+// Each participating lane owns one validated local endpoint. Claims race
+// with RX and other windows, so only the returned visited bits establish
+// novelty. The frontier (including its active index) can have many writers.
+__device__ __forceinline__ void claim_local(
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
+#if __CUDA_ARCH__ >= 800
+    const unsigned live = __activemask();
+    const unsigned lane = threadIdx.x & 31u;
+    const uint64_t word = local >> 6;
+    const unsigned peers = __match_any_sync(live, static_cast<unsigned long long>(word));
+    const auto bit = 1ull << (local & 63u);
+    auto merged = bit;
+    if (peers & (peers - 1u)) {
+        const unsigned lo = __reduce_or_sync(peers, unsigned(bit));
+        const unsigned hi = __reduce_or_sync(peers, unsigned(bit >> 32));
+        merged = (static_cast<unsigned long long>(hi) << 32) | lo;
+    }
+    unsigned count = 0;
+    if (lane == unsigned(__ffs(int(peers)) - 1)) {
+        const auto old = atomicOr(reinterpret_cast<unsigned long long*>(visited) + word, merged);
+        const auto fresh = merged & ~old;
+        if (fresh) {
+            auto* out = reinterpret_cast<unsigned long long*>(frontier) + word;
+            const auto prior = atomicOr(out, fresh);
+            if (!prior && banks == mgbfs_dense_active_banks)
+                mgbfs_dense_register_tile(mgbfs_dense_active(frontier), word / mgbfs_dense_words_per_tile);
+            count = __popcll(fresh);
+        }
+    }
+    const unsigned total = __reduce_add_sync(live, count);
+    if (total && lane == unsigned(__ffs(int(live)) - 1))
+        atomicAdd(reinterpret_cast<unsigned long long*>(accepted), total);
+#else
+    mgbfs_dense_claim(visited, frontier, banks, local, accepted);
+#endif
 }
 
 }  // namespace mgbfs_csr
