@@ -855,6 +855,9 @@ __global__ void dense_stage_local_preexpanded_ranks(
 
 constexpr uint32_t kCsrPartitionThreads = 256;
 constexpr uint32_t kCsrPartitionTileRows = 4096;
+// Single-peer output is one atomic reservation per warp into a single
+// bounded destination. It does not use the binary partition scan scratch.
+constexpr uint32_t kCsrSinglePeerWindow = 32768;
 constexpr uint32_t kCsrPartitionScanThreads = 32;
 static_assert(kCsrPartitionTileRows <= kCsrPartitionThreads * kCsrPartitionScanThreads);
 constexpr uint8_t kCsrDiscard = 2;
@@ -1568,7 +1571,8 @@ static int launch_csr_split_local(
         if (args.world < 2 || args.world > kCsrPeerLimit || args.owner >= args.world ||
             args.shards != 1 || args.rank_layout != mgbfs_bitmap_weighted_rank_interval ||
             !args.owner_rows || args.owner_rows >= args.domain || args.owner_map ||
-            !args.parents || args.parents > max_output_rows || args.parents > kCsrPartitionTileRows ||
+            !args.parents || args.parents > max_output_rows ||
+            args.parents > (args.world == 2 ? kCsrSinglePeerWindow : kCsrPartitionTileRows) ||
             !args.counts || !args.error || !args.output)
             return int(cudaErrorInvalidValue);
         if (args.world > 2 && (!scratch || uintptr_t(scratch) % alignof(CsrRemoteRow) ||
@@ -1608,6 +1612,10 @@ extern "C" int mgbfs_segmented_compact_csr_split_local_v1(
     void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
     return launch_csr_split_local<false>(input, owner_ends, view, visited, frontier, banks,
                                          accepted, scratch, scratch_bytes, max_output_rows, stream);
+}
+
+extern "C" uint32_t mgbfs_csr_single_peer_window_v1() {
+    return kCsrSinglePeerWindow;
 }
 
 extern "C" int mgbfs_segmented_compact_csr_remote_only_v1(

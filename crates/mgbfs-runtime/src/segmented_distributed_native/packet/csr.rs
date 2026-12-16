@@ -601,7 +601,15 @@ impl Producer {
         // On large shards the coordinator may admit a larger two-rank
         // window. Even if every endpoint is remote, one recipient queue
         // can hold the entire window. Runtime scratch can narrow it further.
-        let ceiling = if auto_split { 32_768 } else { TILE_ROWS };
+        let window = load(b"mgbfs_csr_single_peer_window_v1\0");
+        let ceiling = if auto_split && !window.is_null() {
+            let limit = unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> u32>(window)
+            };
+            (unsafe { limit() }).min(32_768)
+        } else {
+            TILE_ROWS
+        };
         let tile_rows = route_rows(queue_capacity, producer_rows).min(ceiling);
         if tile_rows == 0 {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
@@ -688,7 +696,13 @@ impl Producer {
         let selected = if self.sender_filter == CsrSenderFilter::HostTile {
             Err("host_sender_filter")
         } else {
-            DeviceAdjacency::try_upload(&mut self.shard, self.tile_rows, device, reserve, route)?
+            DeviceAdjacency::try_upload(
+                &mut self.shard,
+                self.tile_rows.min(TILE_ROWS),
+                device,
+                reserve,
+                route,
+            )?
         };
         match selected {
             Ok(mut adjacency) => {
@@ -1540,7 +1554,11 @@ impl SegmentedDistributedBfs {
             ..
         } = producer;
         // The arena can negotiate smaller route scratch during GPU admission.
-        let tile_rows = (*allocated_rows).min(self.admitted_batch);
+        let single_peer = p.world == 2 && adjacency.as_ref().is_some_and(|device| {
+            matches!(device.split_local, Some((SplitMode::RemoteOnly, _)))
+        });
+        let ceiling = if single_peer { *allocated_rows } else { TILE_ROWS };
+        let tile_rows = (*allocated_rows).min(self.admitted_batch).min(ceiling);
         if tile_rows == 0 {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
         }
@@ -1562,7 +1580,10 @@ impl SegmentedDistributedBfs {
             let mut source = range.begin;
             while source < range.end {
                 check_packet_stop(stop)?;
-                let parents_count = (range.end - source).min(u64::from(tile_rows)) as u32;
+                // A large edge window may span only a small parent slab.
+                // Prefix and gather have a separate 4096-parent ABI limit.
+                let parent_limit = u64::from(tile_rows.min(TILE_ROWS));
+                let parents_count = (range.end - source).min(parent_limit) as u32;
                 let selected_ids = adjacency
                     .as_ref()
                     .map(|device| device.parents.ptr.cast())
