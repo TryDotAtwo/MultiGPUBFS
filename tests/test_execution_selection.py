@@ -1879,17 +1879,17 @@ def test_admitted_alternative_replaces_refusal_but_not_baseline_timeout(refused)
     assert not confirms_execution(evidence, _prefix_report(2, 5.0))
 
 
-@pytest.mark.parametrize("preset,status,scope,compared,attempts,expected", [
-    ("balanced", "INCONCLUSIVE", None, (), (), "dihedral_dense"),
-    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "ranked_dense"), (), "dihedral_dense"),
+@pytest.mark.parametrize("preset,status,scope,compared,attempts,selected", [
+    ("balanced", "INCONCLUSIVE", None, (), (), "generic"),
+    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "ranked_dense"), (), "generic"),
     ("balanced", "MEASURED", "FULL_BFS", ("generic", "ranked_dense"), (), "generic"),
-    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "dihedral_dense"), (), "generic"),
+    ("balanced", "MEASURED", "MATCHED_PREFIX", ("generic", "dihedral_dense"), (), "dihedral_dense"),
     ("balanced", "INCONCLUSIVE", None, (),
      ({"candidate": "dihedral_dense", "capacity_stop": "SEGMENT_MEMORY_BUDGET"},), "generic"),
     ("maxmemory", "INCONCLUSIVE", None, (), (), "generic"),
 ])
-def test_certified_local_orbit_is_eligible_when_its_pilot_has_no_comparable_work(
-    monkeypatch, preset, status, scope, compared, attempts, expected,
+def test_certified_local_orbit_does_not_replace_the_pilot_decision(
+    monkeypatch, preset, status, scope, compared, attempts, selected,
 ):
     from multigpubfs import _topspin
 
@@ -1909,13 +1909,12 @@ def test_certified_local_orbit_is_eligible_when_its_pilot_has_no_comparable_work
     assert plan["allocated_rank_domain"] == 494_010_316_800
     assert max(plan["guarded_minimum_bytes_by_rank"]) == 23_223_877_624
 
-    evidence = {"status": status, "scope": scope, "selected": "generic",
+    assert plan["orbit_local_generators"] == 2
+    evidence = {"status": status, "scope": scope, "selected": selected,
                 "compared_candidates": compared, "attempts": attempts}
-    assert prefer_admitted_orbit(preset, evidence, plan, 8) == expected
-    if expected == "dihedral_dense":
-        assert evidence["status"] == "STRUCTURAL_FALLBACK_UNVERIFIED"
-        assert evidence["speed_status"] == "UNVERIFIED"
-        assert evidence["fallback_evidence"]["local_generators"] == 2
+    before = dict(evidence)
+    assert prefer_admitted_orbit(preset, evidence, plan, 8) == selected
+    assert evidence == before
 
 
 def test_execution_selection_rejects_wrong_layers_beyond_cpu_prefix():
@@ -1984,6 +1983,72 @@ def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     assert selected == "generic"
     assert evidence["status"] == "SMALL_EXACT_GRAPH"
     assert evidence["cpu_prefix"]["layer_sizes"] == [1, 1]
+
+
+@pytest.mark.parametrize("states,reason", [
+    (3_750, "BELOW_MINIMUM_WORK"),
+    (15_625, "LAUNCH_DOMINATES_SMALL_BFS"),
+])
+def test_balanced_stops_after_a_verified_small_native_completion(monkeypatch, states, reason):
+    from multigpubfs import execution_selection
+
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], states), ([2, 1, 0, 1], states)], [0, 1])
+    sizes = _layers(states.bit_length() - 1)
+    sizes.append(states - sum(sizes))
+    # Keep the CPU check strictly shorter than the native traversal.
+    monkeypatch.setattr(execution_selection, "_CPU_EDGE_LIMIT", 2_048)
+    clock = [monotonic()]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=states, state_bytes=8)
+    report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", world=2, layer_sizes=sizes,
+                  bfs_seconds=0.06, external_trial=0, rank_plans=[geometry] * 2,
+                  segment_memory_by_rank=[dict(admitted_batch=512, actual_queue_capacity=4096)] * 2)
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        clock[0] += 3.0
+        return report
+
+    candidates = ("balanced_default", *(f"other{i}" for i in range(18)))
+    selected, evidence = choose_execution(graph, candidates, "balanced", clock[0] + 110, launch)
+    assert calls == [selected] == ["balanced_default"]
+    assert evidence["status"] == "SMALL_NATIVE_COMPLETE"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["final_round_skipped"] == reason
+    assert evidence["matched_layer_sizes"] == evidence["completed_candidate_layer_sizes"] == sizes
+    assert evidence["selected_external_trial"] == 0
+    assert evidence["selected_rank_geometry"] == [geometry] * 2
+    assert evidence["speed_status"] == "UNVERIFIED" and "compared_seconds" not in evidence
+    assert confirms_execution(evidence, report)
+    assert not confirms_execution(evidence, dict(report, status="INCOMPLETE", reason="TIME_LIMIT",
+                                                layer_sizes=sizes[:-1]))
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(evidence, dict(report, layer_sizes=[*sizes[:-1], sizes[-1] + 1]))
+
+
+@pytest.mark.parametrize("preset,bits,archive,seconds", [
+    ("maxmemory", 14, False, 0.06),
+    ("balanced", 14, True, 0.06),
+    ("balanced", 17, False, 0.06),
+    ("balanced", 14, False, 1.0),
+])
+def test_balanced_small_completion_preserves_required_comparisons(monkeypatch, preset, bits, archive, seconds):
+    from multigpubfs import execution_selection
+
+    clock = [monotonic()]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        clock[0] += 3.0
+        return dict(_prefix_report(bits, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    _, evidence = choose_execution(_binary_graph(bits), ("generic", "other"), preset, clock[0] + 110,
+                                   launch, save_all_states=archive)
+    assert calls == ["generic", "other"]
+    assert evidence["status"] != "SMALL_NATIVE_COMPLETE"
 
 
 @pytest.mark.parametrize("mapped,installations,mapped_peak,used", [

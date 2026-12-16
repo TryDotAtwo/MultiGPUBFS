@@ -98,6 +98,10 @@ _WIDE_PORTFOLIO_MIN = 8
 # Isolated two-rank pilots can spend about five seconds in admission and
 # worker startup on a 3060 host before the BFS has reported comparable work.
 _COLD_PILOT_SLOT_SECONDS = 5.5
+# Below the comparison floor no timing pair can qualify. For larger, still
+# small traversals stop only when the observed launch dominates a full BFS.
+_SMALL_COMPLETE_STATE_LIMIT = 1 << 16
+_LAUNCH_OVERHEAD_RATIO = 16
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
 _HASH_GENERATION_ARM = "hash_generation_adaptive"
@@ -1291,6 +1295,16 @@ def _seconds(value):
     return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
 
 
+def _small_completion_reason(states, native, wall):
+    """The maximum possible native saving on a single query is one full BFS."""
+    if states < _MIN_WORK:
+        return "BELOW_MINIMUM_WORK"
+    if (states <= _SMALL_COMPLETE_STATE_LIMIT and native is not None
+            and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
+        return "LAUNCH_DOMINATES_SMALL_BFS"
+    return None
+
+
 def _mapped_hash_index_evidence(report, *, allow_mapped_scratch):
     ranks = report.get("segment_memory_by_rank") or ()
     if not ranks or any(not isinstance(row, dict) for row in ranks):
@@ -2243,6 +2257,13 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
             return False
+    elif selection["status"] == "SMALL_NATIVE_COMPLETE":
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+        if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
+                or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
+                or requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE"
+                or report.get("state_archive") is not None or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+            return False
     elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
@@ -2486,37 +2507,14 @@ def confirms_execution(selection, report):
 
 
 def prefer_admitted_orbit(preset, selection, orbit, world):
-    """Use a certified local-action majority when a pilot can't rank full plans."""
-    status = selection["status"]
-    orbit_compared = any(key.startswith("dihedral_dense") for key in selection.get("compared_candidates", ()))
-    full_comparison = status == "MEASURED" and selection.get("scope") == "FULL_BFS"
-    orbit_refused = any(
-        attempt["candidate"] == "dihedral_dense"
-        and (attempt.get("admission") in EXECUTION_MEMORY_REFUSALS or attempt.get("capacity_stop"))
-        for attempt in selection.get("attempts", ())
-    )
-    if (preset != "balanced" or status not in {"INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "MEASURED",
-                                              DORMANT_MIXED_PULL_STATUS}
-            or orbit_compared or full_comparison or orbit_refused
-            or orbit is None or world < 2 or not orbit.get("rotation_full_domain")
-            or orbit["allocated_rank_domain"] < _MIN_WORK):
-        return selection["selected"]
-    local, total = orbit["orbit_local_generators"], len(orbit["rotation_moves"])
-    if 2 * local <= total:
-        return selection["selected"]
-    # Within-orbit actions never send state payload to another rank. This
-    # is a bound on candidate traffic, not a prediction of elapsed time.
-    selection.update(selected="dihedral_dense", speed_status="UNVERIFIED",
-                     status="STRUCTURAL_FALLBACK_UNVERIFIED",
-                     fallback_evidence={"kind": "CERTIFIED_ORBIT_LOCAL_ACTIONS", "pilot_status": status,
-                                        "local_generators": local,
-                                        "generator_count": total, "rank_domain": orbit["allocated_rank_domain"]})
+    """Orbit locality is useful for scheduling probes, never for replacing their result."""
     return selection["selected"]
 
 
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None):
+                     completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
+                     allow_small_completion=True):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2620,7 +2618,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 selected = result["selected"] = control if control in candidates else base
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
-        if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED"}:
+        if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED",
+                                "SMALL_NATIVE_COMPLETE"}:
             _bind_selected_pilot(result, reports.get(selected, {}))
         return selected, result
 
@@ -2650,7 +2649,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if pull_cohort:
         priority = pull_cohort["candidates"]
         order = tuple(dict.fromkeys((*priority, *order)))
-        evidence["binary_pull_schedule"] = pull_cohort
+        evidence[pull_cohort.get("evidence_key", "binary_pull_schedule")] = pull_cohort
     dense_domains = dense_domains or {}
     product_domains = {
         candidate: dense_domains[candidate]
@@ -2700,6 +2699,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         remaining = [key for key in remaining if key in priority]
                     else:
                         slots = _cold_pilot_slots(deadline - now)
+                        if pull_cohort.get("evidence_key") == "external_launch_schedule":
+                            # A multi-node launch may take much longer than the
+                            # cold single-host estimate. Use only observed costs.
+                            cost = max(1.0, max(a.get("wall_seconds", 0.0) for a in evidence["attempts"]))
+                            slots = min(slots, int(max(0.0, deadline - now - 0.5) / cost))
                         if not slots:
                             attempt["reason"] = "STARTUP_BUDGET"
                             evidence["screening_deferred_candidates"] = remaining
@@ -2721,6 +2725,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         report = launch(candidate, Path(arm) / "result", depth, phase_end)
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
+                    if isinstance(getattr(error, "trial_evidence", None), dict):
+                        attempt["external_trial_failure"] = error.trial_evidence
                     if isinstance(error, NativeGraphAdmissionError) and error.native_code:
                         attempt["admission"] = error.native_code
                         if candidate == base and error.native_code in EXECUTION_MEMORY_REFUSALS:
@@ -3022,7 +3028,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["external_trial"] = report["external_trial"]
             if not complete and max(sizes) * 64 < dense_domains.get(candidate, 0):
                 attempt["density_estimate"] = "SPARSE_PREFIX"
-            if states < _MIN_WORK or monotonic() > deadline:
+            # Only the first real reference launch can short-circuit the search.
+            # Reused pilots and finalist probes have separate comparison obligations.
+            small_stop = None
+            if (allow_small_completion and preset == "balanced" and complete and index == 0 and candidate == base
+                    and not save_all_states and report.get("state_archive") is None
+                    and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))
+                    and not attempt.get("reused_full_pilot")):
+                small_stop = _small_completion_reason(
+                    states, _seconds(report.get("bfs_seconds")), attempt["wall_seconds"])
+            if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
                 continue
             committed = report.get("layer_committed_seconds") or ()
             commit = None
@@ -3116,6 +3131,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            if small_stop:
+                evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
+                                completed_candidate=candidate, completed_candidate_geometry=geometry,
+                                completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),
+                                final_round_skipped=small_stop)
+                return finish(candidate)
     for candidate in archive_reductions.intersection(reports):
         attempt = reports[candidate]
         if (base in archive_reductions or not reports.get(base, {}).get("archive_pilot_output_verified")
@@ -3533,12 +3554,12 @@ def _comparison_group(arm, controls):
     return tuple(group)
 
 
-def _balanced_coordinate_probe(candidates, domains, recipes):
+def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced"):
     """Reserve one ordinary Push before trying multiple storage geometries."""
     eligible = []
     for key in candidates:
         plan = DENSE_COORDINATE_RECIPES.get(key)
-        if (plan is None or plan.route_geometry != "balanced" or plan.expansion != "push"
+        if (plan is None or plan.route_geometry != route_geometry or plan.expansion != "push"
                 or plan.coordinate_control or plan.color_control or plan.frontier_bits != 3):
             continue
         if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
@@ -3852,8 +3873,9 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     )
     if bounded_screen:
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in screen_candidates]
-    if screening["status"] == "SMALL_EXACT_GRAPH":
+    if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE"}:
         return winner, dict(screening, candidates=list(candidates))
+    options["allow_small_completion"] = False
     if preset == "balanced" and screening.get("scope") == "FULL_BFS" and screening["status"] == "MEASURED":
         times = screening["compared_seconds"]
         # The comparison can drop a completed arm, for example when its
@@ -3881,7 +3903,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                 and attempt.get("wall_seconds") is not None
                 and attempt.get("native_seconds") is not None
             ]
-            if len(launch_overheads) >= len(times) and min(launch_overheads) >= 16 * runner_up:
+            if len(launch_overheads) >= len(times) and min(launch_overheads) >= _LAUNCH_OVERHEAD_RATIO * runner_up:
                 return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_REPROBE_OVERHEAD")
     if (
         preset == "maxmemory"
