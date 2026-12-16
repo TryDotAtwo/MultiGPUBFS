@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from .csr import (
-    CsrDataset, CsrShard, _CSR_BATCH, _csr_route_environment, _csr_route_policy,
+    CsrDataset, CsrShard, _csr_batch, _csr_route_environment, _csr_route_policy,
     _record_csr_route, _uint, collect_csr_result,
 )
 from .launch import (
@@ -143,15 +143,16 @@ def run_external_csr_job(cluster, job, output):
         if any(peer["packet_address"] != env[_PACKET_ADDR] for peer in peers):
             raise RuntimeError("CSR_CLUSTER_PACKET_ADDRESS_MISMATCH")
         inventories = [peer["inventory"] for peer in peers]
+        if any(peer.get("csr_route_policy") != route_policy for peer in peers):
+            route_policy = "RANK_POLICY_MISMATCH"
         manifest = dataset._native_manifest(
-            root=job["root"], devices=[row["device"] for row in inventories], batch=_CSR_BATCH,
+            root=job["root"], devices=[row["device"] for row in inventories],
+            batch=_csr_batch(dataset, route_policy, lambda: inventories),
             max_seconds=wire(job["max_seconds"]), packet_job_token=secrets.token_hex(16),
             archive_layers=archive is not None,
         )
         if archive is None:
             output.mkdir(parents=True, exist_ok=False)
-        if any(peer.get("csr_route_policy") != route_policy for peer in peers):
-            route_policy = "RANK_POLICY_MISMATCH"
         store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories,
                                       "csr_route_policy": route_policy}, deadline=setup_deadline)
     agreed = store.get(prefix + "agreed", deadline=setup_deadline)

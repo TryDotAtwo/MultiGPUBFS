@@ -72,3 +72,19 @@ def test_public_csr_reports_device_execution_separately_from_per_rank_fallback(
     assert host["reason"] == "vram_budget"
     assert host["auto_remote_only_selected"] is host["auto_remote_only_exercised"] is False
     assert saved["speed_status"] == "UNVERIFIED"
+
+
+def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
+    from multigpubfs.csr import CsrShard, _csr_batch
+
+    def dataset(edges):
+        return CsrDataset(4, (CsrShard(tmp_path / "left", 0, 2, 2**23, "a" * 64),
+                              CsrShard(tmp_path / "right", 2, 4, edges, "b" * 64)))
+
+    fast = {"physical_free_bytes": 4 << 30}
+    limited = {"physical_free_bytes": 256 << 20, "free_bytes": 4 << 30}
+    large = dataset(3_000_000)
+    assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, fast]) == 32_768
+    assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, limited]) == 4096
+    assert _csr_batch(large, "EXPLICIT_LOCAL_CLAIM", None) == 4096
+    assert _csr_batch(dataset(1), "AUTO_REMOTE_ONLY", lambda: pytest.fail("unexpected probe")) == 4096

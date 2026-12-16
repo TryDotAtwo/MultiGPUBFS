@@ -16,7 +16,7 @@ import time
 from . import generic_session
 from .artifact_paths import artifact_path
 from .csr import (
-    CsrDataset, CsrTraversalResult, _CSR_BATCH, _csr_route_environment,
+    CsrDataset, CsrTraversalResult, _CSR_BATCH, _csr_batch, _csr_route_environment,
     _csr_route_policy, _record_csr_route, collect_csr_result,
 )
 from .execution_cache import (
@@ -817,6 +817,9 @@ class BfsSession:
             self._release_path_memory()
             if not resident or not self._csr_resident_active:
                 self._pool.release_memory()
+            manifest["batch"] = _csr_batch(
+                dataset, route_policy, (lambda: self._live_inventory(native, devices, env)) if resident else None,
+            )
             destination.mkdir(parents=True, exist_ok=False)
             configuration = destination / "launch.json"
             configuration.write_text(json.dumps(manifest), encoding="utf-8")

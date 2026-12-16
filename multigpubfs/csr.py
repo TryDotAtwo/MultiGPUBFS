@@ -90,6 +90,34 @@ def _csr_route_policy(env, world, tune, capabilities):
     return "AUTO_REMOTE_ONLY"
 
 
+def _csr_batch(dataset, policy, inventory):
+    """Choose one bounded packet window across the ordered rank inventory.
+
+    The stock two-rank compact queue holds half the batch. Use the larger
+    windows only when all shards have enough edge work and free physical
+    VRAM. The native constructor still admits the actual live working set.
+    """
+    if policy != "AUTO_REMOTE_ONLY" or len(dataset.shards) != 2 or inventory is None:
+        return _CSR_BATCH
+    edges = min(shard.edge_count for shard in dataset.shards)
+    if edges < (1 << 19):
+        return _CSR_BATCH
+    # Aim for 128 or more windows per shard, rounded down to whole powers
+    # of two. Reserve headroom for communicator, context and route scratch.
+    window = min(32768, 1 << (edges.bit_length() - 8))
+    rows = inventory()
+    if len(rows) != 2:
+        return _CSR_BATCH
+    for row, shard in zip(rows, dataset.shards, strict=True):
+        free = row.get("physical_free_bytes")
+        vertices = shard.source_end - shard.source_begin
+        planes = 24 * ((vertices + 63) // 64)
+        headroom = (1 << 30) + row.get("additional_reserve_bytes", 0)
+        if not _uint(free) or free < shard._byte_length + planes + headroom + 1024 * window:
+            return _CSR_BATCH
+    return 2 * window
+
+
 def _csr_route_environment(env, policy):
     if policy == "AUTO_REMOTE_ONLY":
         return {**env, _LOCAL_CLAIM_ENV: "auto"}
@@ -117,6 +145,7 @@ def _record_csr_route(result, policy):
             "shard_local_edges": adjacency.get("csr_shard_local_edges"),
             "direct_local_edges": adjacency.get("csr_local_direct_edges"),
             "mixed_route_windows": windows,
+            "allocated_window_edges": adjacency.get("csr_allocated_window_edges"),
             "auto_remote_only_selected": auto,
             "auto_remote_only_exercised": auto and _uint(windows) and windows > 0,
         })
