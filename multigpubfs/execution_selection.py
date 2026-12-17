@@ -2061,6 +2061,33 @@ def _coordinate_recipe_evidence(report, domain, recipe):
     return phase
 
 
+def completed_external_coordinates(selection):
+    """A completed ranked pilot may establish a usable plan without a speed ratio."""
+    selected = selection.get("selected")
+    baseline = selection.get("unmeasured_baseline") or {}
+    sizes = selection.get("completed_candidate_layer_sizes")
+    trial = selection.get("selected_external_trial")
+    if (selected not in DENSE_COORDINATE_RECIPES or selected in _ADAPTATION_REQUIRES_CONTROL
+            or selected in DENSE_COLOR_ARMS or selected in _RANK_PREFILTER_CONTROLS
+            or selected != selection.get("completed_candidate") or selection.get("speed_status") != "UNVERIFIED"
+            or baseline.get("reason") != "PILOT_DEADLINE" or baseline.get("candidate") == selected
+            or not sizes or type(trial) is not int or trial < 0
+            or not selection.get("selected_cyclic_phase_rank")):
+        return False
+    attempts = selection.get("attempts") or ()
+    if not any(row.get("candidate") == baseline.get("candidate") and row.get("reason") in _PILOT_TIMEOUTS
+               and (row.get("external_trial_failure") or {}).get("reason") == "NATIVE_DEADLINE"
+               for row in attempts):
+        return False
+    return any(row.get("candidate") == selected and row.get("scope") == "FULL_BFS"
+               and row.get("reason") in _FULL_REASONS and row.get("external_trial") == trial
+               and row.get("layer_sizes") == sizes and not row.get("comparison_excluded")
+               and all(row.get(field) and row[field] == selection.get("selected_" + field)
+                       for field in ("rank_geometry", "admitted_batches", "admitted_queue_capacities",
+                                     "cyclic_phase_rank"))
+               for row in attempts)
+
+
 def _uncompared_coordinate_pull(selection, selected):
     """A complete, verified scalar Pull can prove coverage without proving speed."""
     control = selection.get("unmeasured_pull_control", {})
@@ -2290,6 +2317,13 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_batches")
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
+            return False
+    elif selection["status"] == "VERIFIED_FULL_PILOT":
+        selection["production_performance_status"] = "UNVERIFIED"
+        if (not completed_external_coordinates(selection) or expected != completed_sizes
+                or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
+                or requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE"
+                or report.get("state_archive") is not None):
             return False
     elif selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection.get("scope") == "EXTERNAL_ADMISSION_PREFIX":
         # A live witness can pin a replay after a complete traversal. It

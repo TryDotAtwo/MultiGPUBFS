@@ -152,6 +152,13 @@ must exceed or equal 16 times the slower layout's native traversal time.
 The report lists the untested plans in `screening_deferred_candidates`.
 This rule does not apply to archives, explicit full tuning or `maxmemory`.
 
+When an external balanced reference pilot times out, a competing ranked
+plan that completed the entire graph can supply a `VERIFIED_FULL_PILOT`.
+Reuse requires the same layer counts in production, a matching operator
+and geometry on every rank, and fresh memory admission on the next call.
+Relative speed remains `UNVERIFIED`. A rank failure cannot supply this
+timeout witness.
+
 For measured Compact HASH profiles, the measured and production runs must agree on the live owner cut points. A cluster cache hit can replay the confirmed cut points using the original capacity weights. `production_cache_owner_pin_status` reports whether the runtime accepted those weights or recomputed the map. A changed map invalidates the cached performance comparison.
 
 For `save_all_states=True`, the same external session can reuse a measured plan after a complete export confirms its layers and geometry. Each call writes a new archive. The selector checks the output filesystem and quota on every rank, accounts for possible shared storage, and repeats native memory admission. See `execution_selection.cache_decision` and `execution_selection.reused`. A disk check measures available space at launch. Other writers can still consume it during the run.

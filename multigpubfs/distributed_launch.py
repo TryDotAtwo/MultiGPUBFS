@@ -640,9 +640,19 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             capacity_fallback = evidence['status'] == 'CAPACITY_FALLBACK_UNVERIFIED'
             selected_trial = evidence.get('selected_external_trial')
             selected_plan, backend = trial_plans[selected_trial] if selected_trial is not None else (None, None)
+            if (completion_fallback and backend == 'EXPERIMENTAL_PERMUTATION_BITMAP'
+                    and preset == 'balanced' and not save_all_states):
+                from .execution_selection import completed_external_coordinates
+
+                if completed_external_coordinates(evidence):
+                    # The clock expired on a competing pilot before production.
+                    # Pin this actual full traversal. Never infer relative speed.
+                    evidence.update(status='VERIFIED_FULL_PILOT', scope='FULL_BFS',
+                                    matched_layer_sizes=list(evidence['completed_candidate_layer_sizes']))
+                    completion_fallback = False
             if selected_plan is not None and (capacity_fallback or evidence.get("scope") == "EXTERNAL_ADMISSION_PREFIX"
                                               or evidence['status'] in {
-                'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN',
+                'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN', 'VERIFIED_FULL_PILOT',
                 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
             }):
                 from .segmented_profile import batch_profile_geometry

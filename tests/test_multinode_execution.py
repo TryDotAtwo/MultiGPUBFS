@@ -12,6 +12,28 @@ from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudget
 from multigpubfs.production_selection import NativeSelectionError, require_native_selection
 
 
+def test_completed_coordinate_trial_survives_a_reference_deadline_only_with_full_geometry():
+    key = "ranked_dense_affine_cyclic_sparse"
+    other = dict(candidate="balanced_default", reason="ProfileBudgetExpired",
+                 external_trial_failure={"reason": "NATIVE_DEADLINE", "index": 0})
+    proof = dict(rank_geometry=[{"batch": 256}] * 4, admitted_batches=[256] * 4,
+                 admitted_queue_capacities=[8192] * 4, cyclic_phase_rank={"domain": 78125})
+    sizes = [1, 2, 1]
+    complete = dict(candidate=key, external_trial=0, scope="FULL_BFS", reason="FRONTIER_EXHAUSTED",
+                    layer_sizes=sizes, **proof)
+    selection = dict(selected=key, completed_candidate=key, completed_candidate_layer_sizes=sizes,
+                     speed_status="UNVERIFIED", selected_external_trial=0, attempts=[other, complete],
+                     unmeasured_baseline=dict(candidate="balanced_default", reason="PILOT_DEADLINE"),
+                     **{"selected_" + name: field for name, field in proof.items()})
+    eligible = execution_selection.completed_external_coordinates
+    assert eligible(selection)
+    assert not eligible(dict(selection, selected_external_trial=1))
+    assert not eligible(dict(selection, selected_admitted_batches=[128] * 4))
+    assert not eligible(dict(selection, attempts=[other, dict(complete, scope="MATCHED_PREFIX")]))
+    error = dict(other, external_trial_failure={"reason": "RANK_EXIT_FAILURE"})
+    assert not eligible(dict(selection, attempts=[error, complete]))
+
+
 def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, monkeypatch):
     # All probes in this fixture cost 45 seconds. A 110-second selection
     # cannot afford a third one. A missing report never supplies speed data.
