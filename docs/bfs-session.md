@@ -159,6 +159,14 @@ must exceed or equal 16 times the slower layout's native traversal time.
 The report lists the untested plans in `screening_deferred_candidates`.
 This rule does not apply to archives, explicit full tuning or `maxmemory`.
 
+For this local full comparison, the session can return the winning
+pilot's own output. It holds up to two complete coordinate results until
+the winner is known. The graph, committed counts, terminal file digest
+and executed plan must match before publication. Look for
+`production_result_source="COMPLETED_MEASURED_PILOT"` in
+`execution_selection`. The native time is already included in the pilot
+interval. A later profile hit starts a new traversal.
+
 An affine change of basis can shorten the direct transition program. When
 the GPU count is a power of the field size, the layout keeps the low owner
 digits fixed. Other counts can use a cyclic layout with the V2 capability

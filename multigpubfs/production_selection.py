@@ -75,15 +75,29 @@ class LocalPilotResult:
         self.output = output
         self.started = False
         self.retained = None
+        self.layouts = {}
 
-    def capture(self, key, target, report):
+    def capture(self, key, target, report, *, layout_graph=None):
         if self.started:
+            if layout_graph is not None:
+                self._capture_layout(layout_graph, key, target, report)
             return
         self.started = True
         if report.get("status") != "COMPLETE" or report.get("state_archive") is not None:
             return
         if (target / "states.json").is_file():
             self._retain(key, target, report)
+
+    def _capture_layout(self, graph, key, target, report):
+        """Keep at most one pair of complete local coordinate outputs."""
+        from .memory_admission import DENSE_LAYOUT_CONTROLS
+
+        if (len(self.layouts) >= 2 or key in self.layouts
+                or key not in DENSE_LAYOUT_CONTROLS and key not in DENSE_LAYOUT_CONTROLS.values()
+                or report.get("status") != "COMPLETE" or report.get("state_archive") is not None
+                or not (target / "states.json").is_file()):
+            return
+        self.layouts[key] = (graph.digest(), self._hold(target), report)
 
     def capture_counts(self, graph, key, target, report):
         """Keep the first complete, admitted counts result on the output volume."""
@@ -126,31 +140,69 @@ class LocalPilotResult:
         return True
 
     def _retain(self, key, target, report):
+        self.retained = (key, self._hold(target), report)
+
+    def _hold(self, target):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
         parent = self.stack.enter_context(TemporaryDirectory(prefix=".bfs-first-", dir=self.output.parent))
         held = Path(parent) / "result"
         target.rename(held)
-        self.retained = (key, held, report)
+        return held
+
+    def _winner(self, selection):
+        from hashlib import sha256
+
+        from .execution_selection import _FULL_REASONS
+
+        key = selection.get("selected")
+        pair = selection.get("completed_layout_screen") or {}
+        if (key not in self.layouts or key not in (pair.get("canonical"), pair.get("layout"))
+                or selection.get("scope") != "FULL_BFS"
+                or selection.get("final_round_skipped") != "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"
+                or selection.get("requested_result_contract", "LAYER_COUNTS") != "LAYER_COUNTS"
+                or selection.get("pilot_result_contract") == "STATE_ARCHIVE"):
+            return None
+        digest, held, report = self.layouts[key]
+        trials = [r for r in selection.get("attempts", ()) if r["candidate"] == key]
+        if (len(trials) != 1 or trials[0].get("reused_full_pilot") or trials[0].get("comparison_excluded")
+                or trials[0].get("scope") != "FULL_BFS" or report.get("reason") not in _FULL_REASONS
+                or trials[0].get("layer_sizes") != selection.get("matched_layer_sizes")
+                or report.get("layer_sizes") != selection.get("matched_layer_sizes")
+                or report.get("status") != "COMPLETE" or report.get("state_archive") is not None):
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
+        if (report.get("graph_digest") != digest
+                or sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
+        return key, held, report
 
     def publish(self, selection):
-        if (selection is None or selection.get("status") != "SMALL_NATIVE_COMPLETE"
-                or selection.get("reused")):
+        if selection is None or selection.get("reused"):
             return None
         from copy import deepcopy
         from .execution_selection import confirms_execution
 
-        if self.retained is None:
+        measured = selection.get("status") == "MEASURED"
+        if measured:
+            winner = self._winner(selection)
+            if winner is None:
+                return None
+        elif selection.get("status") == "SMALL_NATIVE_COMPLETE":
+            winner = self.retained
+        else:
+            return None
+        if winner is None:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
-        key, held, report = self.retained
+        key, held, report = winner
         if key != selection["selected"] or not confirms_execution(deepcopy(selection), report):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
         if self.output.exists():
             raise FileExistsError(self.output)
         held.rename(self.output)
         self.retained = None
-        selection["production_result_source"] = "COMPLETED_LOCAL_PILOT"
+        self.layouts.clear()
+        selection["production_result_source"] = "COMPLETED_MEASURED_PILOT" if measured else "COMPLETED_LOCAL_PILOT"
         return report
 
 

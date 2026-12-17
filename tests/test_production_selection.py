@@ -104,6 +104,40 @@ def test_small_selection_moves_one_complete_output_and_cannot_replay_old_states(
     assert json.loads((output / "states.json").read_text()) == {"current": [[2, 1]]}
 
 
+def test_measured_layout_can_only_publish_its_own_intact_current_counts(tmp_path):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from multigpubfs.memory_admission import DENSE_LAYOUT_CONTROLS
+
+    layout, canonical = next(iter(DENSE_LAYOUT_CONTROLS.items()))
+    pair = dict(layout=layout, canonical=canonical)
+    graph = SimpleNamespace(digest=lambda: "this-graph")
+    selected = dict(status="MEASURED", selected=layout, completed_layout_screen=pair,
+                    scope="FULL_BFS", final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD",
+                    attempts=[dict(candidate=layout, scope="FULL_BFS", layer_sizes=[1, 2])],
+                    matched_layer_sizes=[1, 2])
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+        pilot.capture("base", tmp_path, {"status": "INCOMPLETE"})
+        for key in (canonical, layout):
+            folder = tmp_path / key
+            folder.mkdir()
+            encoded = json.dumps({"candidate": key}).encode()
+            (folder / "states.json").write_bytes(encoded)
+            pilot.capture(key, folder, dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                          graph_digest=graph.digest(), layer_sizes=[1, 2],
+                          states_sha256=sha256(encoded).hexdigest()), layout_graph=graph)
+        assert pilot.publish(dict(selected, reused=True)) is None
+        assert pilot.publish(dict(selected, scope="MATCHED_PREFIX")) is None
+        assert pilot.publish(dict(selected, requested_result_contract="STATE_ARCHIVE")) is None
+        _, winning, _ = pilot.layouts[layout]
+        _, losing, _ = pilot.layouts[canonical]
+        (winning / "states.json").write_bytes((losing / "states.json").read_bytes())
+        with pytest.raises(NativeSelectionError, match="COUNTS_INVALID"):
+            pilot.publish(selected)
+        assert not pilot.output.exists()
+
+
 def _small_archive(pilot, *, external_rank=False):
     from hashlib import sha256
     from types import SimpleNamespace

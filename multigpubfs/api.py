@@ -1764,7 +1764,9 @@ class BfsSession:
                                         graph.digest(), actual, save_all_states=save_all_states,
                                     )
                                 if preset == "balanced" and not save_all_states:
-                                    local_pilot.capture(key, target, actual)
+                                    local_pilot.capture(key, target, actual, layout_graph=(
+                                        graph if self._tune == "auto" and request.automatic else None
+                                    ))
                                 return actual
 
                             pilot_directory = archive_directory
