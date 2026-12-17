@@ -140,6 +140,21 @@ def _generation_transfers(report, sizes, complete, *, dense):
     return {"limit": limit, "rows": [list(row) for row in sorted(witnesses)]}
 
 
+def _generation_samples(report, sizes, complete):
+    """Retain bounded, committed telemetry only. It never qualifies a timing comparison."""
+    rows = [rank.get("generation_samples") for rank in report["segment_memory_by_rank"]]
+    end = min(65, len(sizes) - int(not complete))
+    if not rows or any(not isinstance(rank, list) or len(rank) != end for rank in rows):
+        return None
+    for depth, layer in enumerate(zip(*rows)):
+        if any(not isinstance(row, dict) or row.get("source_depth") != depth
+               or type(row.get("source_parents")) is not int or row["source_parents"] < 0 for row in layer):
+            return None
+        if sum(row["source_parents"] for row in layer) != sizes[depth]:
+            return None
+    return rows
+
+
 def _generation_window(transfers, first, last):
     if transfers is None or not 0 <= first < last <= transfers["limit"]:
         return None

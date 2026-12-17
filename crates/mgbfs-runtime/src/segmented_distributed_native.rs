@@ -3127,6 +3127,15 @@ impl SegmentedDistributedBfs {
             };
             let local = ready.local;
             let global = ready.global;
+            if let Some(staging) = self.generation_staging.as_mut() {
+                staging.record_timing(
+                    self.depth,
+                    self.counts[self.rank as usize],
+                    generation_rate,
+                    generation_sample_parents,
+                    generation_transfer_ns,
+                );
+            }
             record!(6);
             if tracing {
                 eprintln!(

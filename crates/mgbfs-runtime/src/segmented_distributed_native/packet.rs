@@ -164,6 +164,26 @@ fn borrowed_dense_rank_owner(
     Ok((logical, rows))
 }
 
+/// The planner's inputs precede this layer's observations. Keep both so a
+/// later sample cannot be mistaken for the reason a transfer was scheduled.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+struct GenerationDecision {
+    rate_ns_per_parent: u32,
+    // First directed quote considered for this donor, including return traffic.
+    first_quote: Option<(usize, u64, u64)>,
+}
+
+#[derive(serde::Serialize)]
+struct GenerationSample {
+    source_depth: u64,
+    source_parents: u64,
+    decision: GenerationDecision,
+    generation_ns_per_parent: u32,
+    generation_sample_parents: u64,
+    generation_transfer_ns: u64,
+    route_q64_plus_one: u16,
+}
+
 #[derive(Default)]
 struct CommittedGeneration {
     last: Option<(u64, GenerationTransfer)>,
@@ -171,6 +191,7 @@ struct CommittedGeneration {
     received: u64,
     first_received_depth: Option<u64>,
     transfers: Vec<(u64, GenerationTransfer)>,
+    samples: Vec<GenerationSample>,
 }
 
 #[derive(serde::Serialize)]
@@ -231,6 +252,7 @@ pub(super) struct GenerationStaging {
     local: GenerationPeer,
     peers: Vec<GenerationPeer>,
     pending_transfers: Vec<GenerationTransfer>,
+    decision: GenerationDecision,
     links: BTreeMap<(u32, u32), GenerationLinkObservation>,
     route_samples: Vec<Option<(u64, u16)>>,
     local_route_sample: u16,
@@ -289,6 +311,7 @@ impl GenerationStaging {
             local_route_sample: 0,
             max_pairs_per_layer: 0,
             committed: CommittedGeneration::default(),
+            decision: GenerationDecision::default(),
             owner_cutover_depth: None,
         })
     }
@@ -344,11 +367,33 @@ impl GenerationStaging {
         out["generation_staging_bytes"] = self.bytes().into();
         out["generation_transfer_depth_limit"] = GENERATION_RECEIPT_SOURCE_LAYERS.into();
         out["generation_committed_transfers"] = serde_json::json!(&self.committed.transfers);
+        out["generation_samples"] = serde_json::json!(&self.committed.samples);
         if let Some(depth) = self.owner_cutover_depth {
             out["generation_last_owner_cutover_depth"] = depth.into();
         }
         if let Some(depth) = self.committed.first_received_depth {
             out["generation_first_delegated_depth"] = depth.into();
+        }
+    }
+
+    pub(super) fn record_timing(
+        &mut self,
+        source_depth: u64,
+        source_parents: u64,
+        generation_ns_per_parent: u32,
+        generation_sample_parents: u64,
+        generation_transfer_ns: u64,
+    ) {
+        if source_depth < GENERATION_RECEIPT_SOURCE_LAYERS {
+            self.committed.samples.push(GenerationSample {
+                source_depth,
+                source_parents,
+                decision: self.decision,
+                generation_ns_per_parent,
+                generation_sample_parents,
+                generation_transfer_ns,
+                route_q64_plus_one: self.local_route_sample,
+            });
         }
     }
 
@@ -851,6 +896,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         local_route_sample: 0,
         max_pairs_per_layer: 0,
         committed: CommittedGeneration::default(),
+        decision: GenerationDecision::default(),
         owner_cutover_depth: None,
     };
     let defaults = (100_000, 8);
@@ -930,6 +976,7 @@ fn raw_generation_witnesses_match_both_endpoints_and_bound_report_size() {
             local_route_sample: 0,
             max_pairs_per_layer: 0,
             committed: CommittedGeneration::default(),
+            decision: GenerationDecision::default(),
             owner_cutover_depth: None,
         };
         assert!(staging.committed.transfers.is_empty());
@@ -972,6 +1019,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local_route_sample: 0,
         max_pairs_per_layer: 0,
         committed: CommittedGeneration::default(),
+        decision: GenerationDecision::default(),
         owner_cutover_depth: None,
     };
     let choose = |depth, staging: &GenerationStaging| {
@@ -3969,6 +4017,11 @@ impl SegmentedDistributedBfs {
         let Some(staging) = staging else {
             return Ok(None);
         };
+        let rank = self.rank as usize;
+        staging.decision = GenerationDecision {
+            rate_ns_per_parent: self.generation_rates.get(rank).copied().unwrap_or_default(),
+            first_quote: None,
+        };
         if staging.owner_cutover_depth == Some(self.depth) {
             // This boundary already paid for an ownership change. Expand the
             // new local planes before considering another control action.
@@ -3985,12 +4038,13 @@ impl SegmentedDistributedBfs {
             .wire_record_bytes
             .saturating_add(packet.wire_payload_bytes) as u64;
         let pinned = generation_link_cost();
+        let first_quote = std::cell::Cell::new(None);
         let transfers = generation_transfer_plan(
             &self.counts,
             &self.generation_rates,
             &staging.peers,
             |source, helper| {
-                pinned.or_else(|| {
+                let quote = pinned.or_else(|| {
                     staging.automatic_link_cost(
                         self.depth,
                         source,
@@ -3998,13 +4052,17 @@ impl SegmentedDistributedBfs {
                         row_bytes,
                         candidate_bytes,
                     )
-                })
+                });
+                if source == rank && first_quote.get().is_none() {
+                    first_quote.set(quote.map(|(base, row)| (helper, base, row)));
+                }
+                quote
             },
         );
+        staging.decision.first_quote = first_quote.get();
         if transfers.is_empty() {
             return Ok(None);
         }
-        let rank = self.rank as usize;
         let local = transfers
             .iter()
             .copied()

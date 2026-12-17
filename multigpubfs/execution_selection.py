@@ -79,6 +79,7 @@ from .transport_evidence import (
     _compare_generation_work,
     _confirm_generation_work,
     _generation_parent_overlap,
+    _generation_samples,
     _generation_transfers,
     _generation_window,
     _hash_full_history_executed,
@@ -3427,6 +3428,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "HASH_GENERATION_PLAN_NOT_VERIFIED"
                     continue
                 attempt["generation_transfers"] = transfers
+            if "generation_transfers" in attempt:
+                samples = _generation_samples(report, sizes, complete)
+                if samples is not None:
+                    attempt["generation_samples_by_rank"] = samples
             if candidate == "ranked_dense" and adjacent_domain is not None:
                 attempt["cyclic_adjacent_without_prefilter"] = _observed_cyclic_adjacent_rank(
                     report, adjacent_domain, "off",
