@@ -718,7 +718,7 @@ def _external_rank_archive(root, graph, rank, report):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
-    "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch",
+    "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -736,7 +736,9 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     after_refusal = case == "native-refusal-next"
     warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
     replay_mismatch = case == "mapped-reuse-mismatch"
-    mapped_reuse = case == "mapped-reuse" or replay_mismatch
+    preseed_reuse = case == "preseed-mapped-reuse"
+    world = 4 if preseed_reuse else 2
+    mapped_reuse = case == "mapped-reuse" or replay_mismatch or preseed_reuse
     available = {first, "hash_index_mapped" if mapped_reuse else "ranked_dense"}
     if after_refusal:
         available.add("balanced_default")
@@ -776,19 +778,30 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
 
     monkeypatch.setattr(memory_admission, "resolve_traversal_memory", resolve)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (24, False)))
-    launches = [[], []]
+    launches = [[] for _ in range(world)]
     admissions = []
     if mapped_reuse:
         from multigpubfs import host_memory
+        from threading import local
 
-        monkeypatch.setattr(host_memory, "mapped_hash_inventory", lambda: ("same-node", 2 << 30))
-        rank_plan = dict(world=2, shards=4, batch=16, queue_capacity=64, capacity=1024,
+        # The 2+2 case has two independent RAM budgets and repeated CUDA
+        # ordinals. Keep instrumentation indexed by global rank.
+        worker = local()
+
+        def device_for_rank(peer):
+            worker.rank = peer.placement.rank
+            return peer.placement.local_rank
+
+        monkeypatch.setattr(Cluster, "_local_device", device_for_rank)
+        monkeypatch.setattr(host_memory, "mapped_hash_inventory", lambda: (f"node-{worker.rank // 2}", 2 << 30))
+        rank_plan = dict(world=world, shards=4, batch=16, queue_capacity=64, capacity=1024,
                          state_bytes=24, history_algorithm="HASH")
-        plan = dict(plan=rank_plan, rank_plans=[rank_plan] * 2, owner_cuts=[0, 1 << 31, 1 << 32])
-        pilots, readmissions, completed = [], [], [[], []]
+        plan = dict(plan=rank_plan, rank_plans=[rank_plan] * world,
+                    owner_cuts=[(i << 32) // world for i in range(world + 1)])
+        pilots, readmissions, completed = [], [], [[] for _ in range(world)]
 
         def native_plan(_native, env, _definition, _directory, inventory, shards, batch):
-            # Only the coordinator runs the live native query, for both ranks.
+            # Only the coordinator runs the live native query for all ranks.
             assert (shards, batch) == (4, 16)
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
             readmissions.append([row["free_bytes"] for row in inventory])
@@ -822,7 +835,15 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                                                "cpu_prefix": {"layer_sizes": layers[:2]}}}
 
     def inventory(_cluster, _native, _env, rank, *, timeout=60):
-        free = (8, 6, 5, 5)[len(launches[rank])]
+        index = _cluster.placement.rank
+        free = (8, 6, 5, 5)[len(launches[index])]
+        if preseed_reuse:
+            # The warm query fits the winner's 6-1 GiB headroom, but not
+            # the refused initial configuration's 8-1 GiB.
+            warm = len(launches[index]) >= 2
+            return dict(device=rank, uuid=f"gpu-{index}", free_bytes=free << 30, nccl_warmed=warm,
+                        physical_free_bytes=free << 30, additional_reserve_bytes=0 if warm else 1 << 30,
+                        cold_additional_reserve_bytes=1 << 30)
         return {"device": rank, "free_bytes": free << 30, "physical_free_bytes": 8 << 30,
                 "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
@@ -832,8 +853,21 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             return dict(env, MGBFS_MEMORY_PRESET=options["memory_preset"],
                         MGBFS_SEGMENT_STRATEGY=options["segment_strategy"])
         output.mkdir(parents=True)
-        (output / "states.json").write_text(memory_backend, encoding="utf-8")
+        if mapped_reuse:
+            assert device == worker.rank % 2
+            device = worker.rank
         launches[device].append(options)
+        if preseed_reuse and len(launches[device]) == 1:
+            from multigpubfs.process_control import NativeGraphAdmissionError
+
+            assert options["_external_recover_preseed"] is True
+            assert "_external_attempt_token" not in options and not options.get("save_all_states")
+            (output / "failure-evidence").mkdir()
+            (output / "failure-evidence" / "rank.txt").write_text(str(device))
+            failure = NativeGraphAdmissionError("refused before seed", "SEGMENTED_BATCH_ROUTE_ADMISSION")
+            failure.drained_rank_output = output.absolute()
+            raise failure
+        (output / "states.json").write_text(memory_backend, encoding="utf-8")
         if len(launches[device]) == 1:
             assert memory_backend == hashed.backend
             detail = dict(reason="hash_lookup_series_limit", completed_depth=2, series=65, limit=64)
@@ -857,13 +891,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert options["_external_admission"]["plan"] == plan
                 return dict(graph_digest=graph.digest(), status="INCOMPLETE", reason="LAYER_CAPACITY_LIMIT",
                             layer_sizes=layers[:3])
-            result = dict(plan, graph_digest=graph.digest(), world=2, status="COMPLETE",
+            result = dict(plan, graph_digest=graph.digest(), world=world, status="COMPLETE",
                           reason="FRONTIER_EXHAUSTED", layer_sizes=layers.copy(), states_sha256="shared",
                           backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="batch",
                           segment_memory_by_rank=[
                               dict(rank=i, segment_strategy="batch", resident_codec="wide", admitted_batch=16,
                                    actual_queue_capacity=64, admitted_owner_cuts=plan["owner_cuts"],
-                                   hash_snapshot_mapped_host_installations=i+1) for i in range(2)])
+                                   hash_snapshot_mapped_host_installations=i+1) for i in range(world)])
             completed[device].append(result)
             return result
         if after_refusal and len(launches[device]) == 3:
@@ -913,9 +947,9 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(launch, "run_graph", export if archive else run)
     port = _port()
-    stores = [ControlStore("127.0.0.1", port, rank, "capacity-retry", 5) for rank in range(2)]
-    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
-                     stores[rank], tmp_path) for rank in range(2)]
+    stores = [ControlStore("127.0.0.1", port, rank, "capacity-retry", 5) for rank in range(world)]
+    peers = [Cluster(Placement(rank, rank % 2, world, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
+                     stores[rank], tmp_path) for rank in range(world)]
     target = tmp_path / "bfs"
     if case == "archive-stale-ack":
         put = stores[1].put
@@ -934,23 +968,24 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
 
         monkeypatch.setattr(Path, "rename", fail_publish)
 
-    def serve():
+    def serve(peer):
         try:
-            peers[1].serve()
+            peer.serve()
         except BaseException as error:
-            peers[1]._fail(error)
+            peer._fail(error)
             raise
 
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(serve)
+        with ThreadPoolExecutor(max_workers=world - 1) as pool:
+            followers = [pool.submit(serve, peer) for peer in peers[1:]]
             try:
-                session = open_session(gpus=2, tune="auto")
+                session = open_session(gpus=world, tune="auto")
                 report = peers[0].traverse(session, graph, target, preset, 60, save_all_states=archive)
                 if mapped_reuse:
                     repeat = peers[0].traverse(session, graph, tmp_path / "repeat", preset, 60)
                 peers[0].stop()
-                worker.result(timeout=5)
+                for follower in followers:
+                    follower.result(timeout=5)
             except OSError as error:
                 assert case == "archive-rollback" and "injected archive publication failure" in str(error)
                 assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
@@ -958,7 +993,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             except RuntimeError as error:
                 if replay_mismatch:
                     assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(error)
-                    assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(worker.exception(timeout=5))
+                    assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(followers[0].exception(timeout=5))
                     assert [len(calls) for calls in launches] == [4, 4]
                     assert (tmp_path / "repeat" / "states.json").read_text(encoding="utf-8") == hashed.backend
                     assert not peers[0]._execution_profiles
@@ -974,9 +1009,17 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 return
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:
-            assert report["capacity_recovery"]["attempts"][0]["capacity_stop"] == "SEGMENT_MEMORY_BUDGET"
+            initial = report["capacity_recovery"]["attempts"][0]
+            if preseed_reuse:
+                assert initial == dict(candidate=first, status="REFUSED", stage="PRE_SEED",
+                                       reason="SEGMENTED_BATCH_ROUTE_ADMISSION")
+                assert (target / "failure-evidence" / "rank.txt").read_text() == "0"
+                assert len({calls[1]["_external_attempt_token"] for calls in launches}) == 1
+                assert admissions == [[free << 30] * world for free in (8, 6, 5)]
+            else:
+                assert initial["capacity_stop"] == "SEGMENT_MEMORY_BUDGET"
             assert report["execution_selection"]["cache_store"]["reason"] == "COMPLETED_RECOVERY"
-            assert sorted(pilots) == [0, 1] and readmissions == [[5 << 30] * 2]
+            assert sorted(pilots) == list(range(world)) and readmissions == [[5 << 30] * world]
             assert len(peers[0]._execution_profiles) == 1
             assert repeat["layer_sizes"] == report["layer_sizes"] == layers
             for rank, calls in enumerate(launches):
@@ -990,7 +1033,9 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert evidence["completed_candidate_layer_sizes"] == warm["layer_sizes"] == layers
                 assert evidence["production_prefix_confirmed"] and evidence["production_recovery_confirmed"]
                 assert evidence["production_geometry_confirmed"] and evidence["production_hash_owner_cuts_confirmed"]
-                assert evidence["production_mapped_hash_index_installations_by_rank"] == [1, 2]
+                assert evidence["production_mapped_hash_index_installations_by_rank"] == list(range(1, world + 1))
+                if preseed_reuse:
+                    assert evidence["cache_pressure_change"] == "COMMUNICATOR_WARMED"
                 assert evidence["speed_status"] == "UNVERIFIED" and not evidence["attempts"]
             return
         assert not peers[0]._execution_profiles
@@ -999,7 +1044,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert [row["candidate"] for row in recovery["attempts"]] == [first, "ranked_dense", "balanced_default"]
             assert recovery["attempts"][0]["capacity_stop"] == "HASH_SERIES_LIMIT"
             assert recovery["attempts"][1] == dict(candidate="ranked_dense", status="REFUSED",
-                                                    reason="DENSE_BITMAP_NO_VRAM")
+                                                    stage="PRE_SEED", reason="DENSE_BITMAP_NO_VRAM")
             assert recovery["selected"] == report["execution_selection"]["selected"] == "balanced_default"
             assert recovery["status"] == report["status"] == "COMPLETE" and report["layer_sizes"] == layers
             assert admissions == [[free << 30] * 2 for free in (8, 6, 5)]

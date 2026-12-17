@@ -203,6 +203,21 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
 _WORKSPACE_FIELDS = ("shards", "_batch", "queue_capacity")
 
 
+def preseed_attempt(key, code):
+    """There was no committed layer, even at depth zero."""
+    return dict(candidate=key, status="REFUSED", reason=code, stage="PRE_SEED")
+
+
+def preseed_candidates(execution, configs, admitted, refusal, *, save_all_states=False):
+    """Enumerate alternate placements only after a typed, retired memory refusal."""
+    from .execution_selection import EXECUTION_MEMORY_REFUSALS
+
+    if refusal not in EXECUTION_MEMORY_REFUSALS:
+        return []
+    return recovery_candidates(execution["selected"], configs, admitted, execution,
+                               save_all_states=save_all_states, stop=refusal)
+
+
 def _workspace_key(configs, admitted, key, arm):
     """Reuse an admitted equivalent or register a new proposal for live admission."""
     # A Registry hit can pin the same geometry as a catalog entry. Never

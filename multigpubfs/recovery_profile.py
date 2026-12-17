@@ -118,8 +118,13 @@ def _recovered(selection, report):
     if receipt.get("mode") == "PILOT_REPLAN":
         return (len(attempts) == 1 and receipt.get("pilot_stop") == selection.get("pilot_capacity_replan")
                 and _pilot_stop(selection))
+    first = attempts[0]
+    preseed = (first.get("stage") == "PRE_SEED" and first.get("status") == "REFUSED"
+               and first.get("reason") in EXECUTION_MEMORY_REFUSALS
+               and bool(first.get("candidate")) and first["candidate"] != key
+               and "completed_depth" not in first and "states" not in first)
     return (receipt.get("mode") == "RESTART_FROM_SEED" and len(attempts) > 1
-            and bool(attempts[0].get("capacity_stop")))
+            and (bool(first.get("capacity_stop")) or preseed))
 
 
 def _counts(report):
