@@ -392,6 +392,15 @@ See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
 
+In a [two-rank external nearest search](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8832bc4d28e01cbce24d90266a099d0d494489ac/docs/acceptance/2026-12-17-segmented-path-retirement-3060)
+on one dual RTX 3060 host, both ranks reported
+`SEGMENTED_BATCH_ROUTE_ADMISSION` before checking the seed. Once the
+temporary VRAM load ended, the new group completed the search. Both
+attempts together took 4.20 s. The returned word used generator ID 1
+eighteen times and matched the exact minimum. This verifies recovery
+after a transient refusal. The experiment left sustained pressure and
+relative search speed unmeasured.
+
 In a [two-rank nearest search on RTX 3060](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/3a569803745532880cc8e9db7080a7bc31272aa0/docs/acceptance/2026-12-17-public-bfs-3060/README.md#forward-nearest-under-memory-pressure)
 with 1,088 MiB of free VRAM targeted per rank, the earlier plan reached
 depth 24. Initial host index selection found the verified 25-step word.
