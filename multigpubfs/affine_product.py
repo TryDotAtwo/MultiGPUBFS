@@ -1,6 +1,7 @@
 """Find independent directed factors hidden by the physical matrix coordinates."""
 
 from dataclasses import dataclass
+from struct import Struct
 
 from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _matvec, compile_matrix_coordinates
 from .graph_definition import I64_MAX
@@ -15,6 +16,60 @@ class _ProjectedProduct(geometry.MatrixBlockProductLayers):
     coordinates: AffineCoordinates
     projection: tuple
     lift: tuple
+
+    def packed_archive_reader(self):
+        """Return a bounded original-row encoder for enumerated factors.
+
+        Fold each factor's contribution into an integer with one 64-bit lane
+        per original coordinate. The writer only consumes little-endian
+        signed int64 rows. Counts and path queries need no packing tables.
+        """
+        factors = self.components
+        width, p = len(self.lift), self.modulus
+        if not all(isinstance(f, geometry._EnumeratedMatrixBlock) for f in factors):
+            return None
+        if sum(len(f.distances) for f in factors) * width > geometry._INDEPENDENT_LOCAL_ELEMENTS:
+            return None
+        # Independent local rows are already bounded by the factor compiler.
+        # Cache their physical deltas lazily, never the Cartesian product.
+        codec = Struct(f"<{width}q")
+        origin = int.from_bytes(codec.pack(*(x for x, _ in self.lift)), "little")
+        encoders = []
+        for factor in factors:
+            indices = {j: i for i, j in enumerate(factor.positions)}
+            terms = tuple((64 * row, tuple((indices[j], a) for j, a in coeffs if j in indices))
+                          for row, (_, coeffs) in enumerate(self.lift))
+            encoders.append(({}, tuple((shift, coeffs) for shift, coeffs in terms if coeffs)))
+
+        # A residue fits in 63 bits. Given two residues, t=x+y and
+        # t+2**63-p are both in [0,2**64). In the latter value the high
+        # bit is set exactly when t>=p. Subtraction never borrows between
+        # lanes. This also works for primes very close to 2**63.
+        ones = ((1 << (64 * width)) - 1) // ((1 << 64) - 1)
+        high = ones << 63
+        bias = high - ones * p
+        suffix = [0] * (len(factors) + 1)
+        for i in reversed(range(len(factors))):
+            suffix[i] = suffix[i+1] + len(factors[i].layers) - 1
+
+        def visit(index, remaining, base):
+            layers = factors[index].layers
+            cache, terms = encoders[index]
+            for d in range(max(0, remaining - suffix[index+1]), min(remaining+1, len(layers))):
+                for local in layers[d]:
+                    delta = cache.get(local)
+                    if delta is None:
+                        delta = sum((sum(a * local[j] for j, a in coeffs) % p) << shift
+                                    for shift, coeffs in terms)
+                        cache[local] = delta
+                    total = base + delta
+                    row = total - (((total + bias) & high) >> 63) * p
+                    if index+1 == len(factors):
+                        yield row.to_bytes(codec.size, "little")
+                    else:
+                        yield from visit(index+1, remaining-d, row)
+
+        return lambda depth: visit(0, depth, origin)
 
     def iter_layer_states(self, depth):
         for q in super().iter_layer_states(depth):

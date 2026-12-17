@@ -159,6 +159,10 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
     manifest_path = output / _RANK_MANIFEST
     manifest_path.parent.mkdir()
     codec = struct.Struct(f"<{graph.state_elements}q")
+    # Some product codecs can emit the archive's exact int64 wire format
+    # directly. Keep one commit, deadline and disk-budget path for both.
+    factory = getattr(orbit, "packed_archive_reader", None)
+    packed = factory() if factory is not None else None
     state_hash = hashlib.sha256()
     index_hash = hashlib.sha256()
     committed = rows = index_bytes = 0
@@ -206,14 +210,17 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
                     chunk.clear()
 
             try:
-                for state in orbit.iter_layer_states(depth):
+                source = packed(depth) if packed is not None else orbit.iter_layer_states(depth)
+                for state in source:
                     if count == expected:
                         raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
                     if depth and deadline is not None and perf_counter() >= deadline:
                         break
-                    block = codec.pack(*state)
+                    block = state if packed is not None else codec.pack(*state)
+                    if len(block) != codec.size:
+                        raise RuntimeError("ANALYTIC_STATE_ARCHIVE_ROW_WIDTH")
                     if count < sample_limit:
-                        sample.append(list(state))
+                        sample.append(list(codec.unpack(block) if packed is not None else state))
                     chunk.extend(block)
                     if len(chunk) >= _CHUNK_BYTES:
                         flush_chunk()
