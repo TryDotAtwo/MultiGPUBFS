@@ -260,9 +260,9 @@ impl SegmentedDistributedBfs {
         minimum_tail_runs: u32,
         only_shard: Option<usize>,
     ) -> Result<()> {
-        if self.hash_lookup_limit.is_none() {
+        let Some(limit) = self.hash_lookup_limit else {
             return Ok(());
-        }
+        };
         let rolling = self.layout.banks == 3;
         let shards = only_shard.map_or(0..self.hash_shards.len(), |shard| shard..shard + 1);
         for shard in shards {
@@ -309,7 +309,49 @@ impl SegmentedDistributedBfs {
                 } else {
                     rows = self.segments[shard].iter().map(|s| s.banks[0]).sum::<u64>();
                 }
-                let snapshot = if rows == 0 || rows >= 0x7fffffff {
+                // Re-sorting the same mapped keys at each directory limit
+                // streams old history over PCIe. Only append-only traversal
+                // has an immutable prefix independent of the active layer.
+                let mut retained = None;
+                let mut suffix = None;
+                if self.layout.banks == 1
+                    && self.nearest.is_none()
+                    && self.window.is_none()
+                    && item.snapshots.iter().any(|s| s.storage.mapped_bytes() != 0)
+                {
+                    let lengths: Vec<_> = item.snapshots.iter().map(|s| s.view.length).collect();
+                    let keep =
+                        crate::segmented_history::append_prefix_to_keep(&lengths, rows, limit);
+                    if keep != 0 {
+                        let prefix_rows: u64 = lengths[..keep].iter().map(|&n| u64::from(n)).sum();
+                        let prefix_runs = item.snapshots[..keep]
+                            .iter()
+                            .try_fold(0u32, |n, s| n.checked_add(s.view.replaced_runs))
+                            .ok_or("SEGMENTED_HASH_SERIES_RUNS")?;
+                        let count = run_count
+                            .checked_sub(prefix_runs)
+                            .ok_or("SEGMENTED_HASH_SERIES_RUNS")?;
+                        let tail_rows = rows - prefix_rows;
+                        if count != 0 && (1..0x7fffffff).contains(&tail_rows) {
+                            // Gather verifies the run lengths. Never retire any
+                            // view until the new sort and prefix writes drain.
+                            suffix = self.build_hash_series_snapshot(
+                                shard,
+                                tail_rows as u32,
+                                prefix_runs,
+                                count,
+                                0,
+                                false,
+                            )?;
+                            if suffix.is_some() {
+                                retained = Some((keep, prefix_rows));
+                            }
+                        }
+                    }
+                }
+                let snapshot = if suffix.is_some() {
+                    suffix
+                } else if rows == 0 || rows >= 0x7fffffff {
                     None
                 } else {
                     self.build_hash_series_snapshot(
@@ -321,7 +363,7 @@ impl SegmentedDistributedBfs {
                         true,
                     )?
                 };
-                let replace_append_prefix = !rolling && snapshot.is_some();
+                let replace_append_prefix = !rolling && retained.is_none() && snapshot.is_some();
                 let snapshot = if !rolling && snapshot.is_none() {
                     let (snapshot, replace_newest) = self.build_append_tail_snapshot(shard)?;
                     extend_last = replace_newest;
@@ -340,7 +382,16 @@ impl SegmentedDistributedBfs {
                 self.hash_snapshot_installations += 1;
                 self.hash_snapshot_mapped_host_installations +=
                     u64::from(snapshot.storage.mapped_bytes() != 0);
-                if replace_append_prefix {
+                if let Some((keep, prefix_rows)) = retained {
+                    self.hash_snapshot_suffix_rebuilds += u64::from(keep < item.snapshots.len());
+                    for old in item.snapshots.drain(keep..) {
+                        self.remaining_bytes += old.storage.device_bytes();
+                    }
+                    self.hash_snapshot_reused_prefix_rebuilds += 1;
+                    self.hash_snapshot_reused_prefix_rows = self
+                        .hash_snapshot_reused_prefix_rows
+                        .saturating_add(prefix_rows);
+                } else if replace_append_prefix {
                     for old in item.snapshots.drain(..) {
                         self.remaining_bytes += old.storage.device_bytes();
                     }

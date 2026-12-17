@@ -445,6 +445,7 @@ def attempt_record(key, report):
         attempt["archive_completed_through_depth"] = archive["completed_through_depth"]
     fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
               "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations",
+              "hash_snapshot_reused_prefix_rows", "hash_snapshot_reused_prefix_rebuilds",
               "packet_capacity_drained")
     rows = report.get("segment_memory_by_rank") or ()
     if rows and all(isinstance(row, dict) and "queues_allocated_bytes" in row for row in rows):

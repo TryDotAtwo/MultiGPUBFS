@@ -3559,6 +3559,8 @@ impl SegmentedDistributedBfs {
             hash_snapshot_timed_lookups: 0,
             hash_snapshot_installations: 0,
             hash_snapshot_suffix_rebuilds: 0,
+            hash_snapshot_reused_prefix_rows: 0,
+            hash_snapshot_reused_prefix_rebuilds: 0,
             hash_snapshot_mapped_host_installations: 0,
             hash_snapshot_device_migrations: 0,
             hash_snapshot_migrated_device_bytes: 0,

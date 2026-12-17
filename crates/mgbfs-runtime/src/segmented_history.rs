@@ -889,6 +889,42 @@ pub(crate) fn snapshot_rebuild_admission(
 
 const APPEND_SNAPSHOT_SLOTS: u32 = 3;
 
+/// Keep large, immutable runs out of repeated mapped-memory sorts. Each
+/// retained view replaces a contiguous prefix of original run descriptors.
+/// The new view consumes the entire suffix, so it needs exactly one slot.
+pub(crate) fn append_prefix_to_keep(lengths: &[u32], total_rows: u64, limit: u32) -> usize {
+    if lengths.is_empty() || lengths.len() > APPEND_SNAPSHOT_SLOTS as usize || limit <= 1 {
+        return 0;
+    }
+    let indexed: u64 = lengths.iter().map(|&n| u64::from(n)).sum();
+    if indexed >= total_rows {
+        return 0;
+    }
+    let slots = limit.min(APPEND_SNAPSHOT_SLOTS) as usize;
+    let mut suffix = total_rows - indexed;
+    let mut keep = lengths.len();
+    while keep > 0 && (keep >= slots || u64::from(lengths[keep - 1]) <= suffix) {
+        keep -= 1;
+        suffix += u64::from(lengths[keep]);
+    }
+    keep
+}
+
+#[test]
+fn mapped_append_keeps_only_whole_series_with_room_for_the_tail() {
+    assert_eq!(append_prefix_to_keep(&[80], 94, 64), 1);
+    assert_eq!(append_prefix_to_keep(&[80, 20, 4], 106, 64), 2);
+    assert_eq!(append_prefix_to_keep(&[80, 20, 10], 120, 64), 1);
+    assert_eq!(append_prefix_to_keep(&[80, 20, 10], 160, 64), 0);
+    assert_eq!(append_prefix_to_keep(&[80, 20], 101, 2), 1);
+    assert_eq!(append_prefix_to_keep(&[80], 101, 1), 0);
+    assert_eq!(append_prefix_to_keep(&[80], 80, 2), 0);
+    assert_eq!(
+        append_prefix_to_keep(&[2_000_000_000, 900_000_000], 3_100_000_000, 3),
+        2
+    );
+}
+
 /// At the directory limit, keep the older snapshots and extend only the
 /// newest one. Replacing one entry costs no additional lookup. The two
 /// candidate lengths include every run of the snapshot being replaced.
