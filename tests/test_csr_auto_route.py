@@ -11,6 +11,7 @@ from multigpubfs.csr import CsrTraversalResult, _csr_route_environment, _csr_rou
 
 
 ROUTE = "MGBFS_SEGMENT_CSR_LOCAL_CLAIM"
+PACKET = "MGBFS_SEGMENT_CSR_PACKET_BATCH"
 STRICT = "segmented_compact_csr_remote_only_v1"
 AUTO = "segmented_compact_csr_remote_only_auto_v1"
 CAPS = {STRICT: True, AUTO: True, "segmented_explicit_csr_v1": True}
@@ -23,6 +24,8 @@ CAPS = {STRICT: True, AUTO: True, "segmented_explicit_csr_v1": True}
     (3, "auto", {}, CAPS, "UNMEASURED_GEOMETRY"),
     (2, "auto", {ROUTE: "0"}, CAPS, "EXPLICIT_LOCAL_CLAIM"),
     (2, "auto", {ROUTE: "mixed_compact"}, CAPS, "EXPLICIT_LOCAL_CLAIM"),
+    (2, "auto", {PACKET: "1"}, CAPS, "INCOMPATIBLE_ROUTE_OPTIONS"),
+    (2, "auto", {PACKET: "auto"}, CAPS, "INCOMPATIBLE_ROUTE_OPTIONS"),
     (2, "auto", {"MGBFS_SEGMENT_CSR_ADJACENCY": "host"}, CAPS, "INCOMPATIBLE_ROUTE_OPTIONS"),
 ])
 def test_optional_route_never_overrides_existing_settings(world, tune, env, caps, reason):
@@ -30,19 +33,35 @@ def test_optional_route_never_overrides_existing_settings(world, tune, env, caps
     assert _csr_route_environment(env, reason) is env
 
 
-@pytest.mark.parametrize("windows,exercised", [(7, True), (0, False), (None, False)])
+@pytest.mark.parametrize("env", [
+    {PACKET: "0"},
+    {"MGBFS_SEGMENT_PACKET_ROUTE_LOOKAHEAD": "1"},
+    {"MGBFS_SEGMENT_CSR_GATHER": "scalar"},
+])
+def test_remote_only_keeps_explicit_transport_and_gather_settings(env):
+    policy = _csr_route_policy(env, 2, "auto", CAPS)
+    assert policy == "AUTO_REMOTE_ONLY"
+    assert policy != _csr_route_policy({}, 2, "auto", CAPS)
+    assert _csr_route_environment(env, policy) == {**env, ROUTE: "auto"}
+
+
+@pytest.mark.parametrize("windows,exercised,batching", [
+    (32, True, "ACTIVE"), (7, True, "DORMANT"), (0, False, "DORMANT"),
+    (None, False, "WORKER_POLICY_UNAVAILABLE"),
+])
 def test_public_csr_reports_device_execution_separately_from_per_rank_fallback(
-    tmp_path, monkeypatch, windows, exercised
+    tmp_path, monkeypatch, windows, exercised, batching
 ):
     dataset = CsrDataset.from_csr([0, 1, 2, 2], [1, 2], tmp_path / "csr", shards=2)
     env = {}
     monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("mgbfs", env))
     monkeypatch.setattr(api, "_native_key_info", lambda *args: CAPS)
     command = external_csr_command(dataset, 0, 120, 2, None, tune="auto")
-    assert _csr_route_policy(env, 2, command["tune"], CAPS) == "AUTO_REMOTE_ONLY"
+    policy = _csr_route_policy(env, 2, command["tune"], CAPS)
+    assert _csr_route_environment(env, policy) == {ROUTE: "auto", PACKET: "auto"}
 
     def launch(**kwargs):
-        assert kwargs["executable_env"] == {ROUTE: "auto"}
+        assert kwargs["executable_env"] == {ROUTE: "auto", PACKET: "auto"}
         return {}
 
     def collect(dataset, root, output, *args, **kwargs):
@@ -57,13 +76,23 @@ def test_public_csr_reports_device_execution_separately_from_per_rank_fallback(
         }
         reports = [{"segment_memory": {"packet_transport": {"csr_adjacency": row}}}
                    for row in (device, host)]
+        if windows is not None:
+            reports[0]["segment_memory"]["packet_transport"]["csr_packet_batch"] = dict(
+                mode="auto", auto_eligible=True, committed_batched_layers=int(batching == "ACTIVE"),
+                committed_remote_spans=windows, committed_packets=20 if batching == "ACTIVE" else windows,
+                committed_shadow_packets=8 if batching == "ACTIVE" else windows, expired_flushes=0,
+            )
+        reports[1]["segment_memory"]["packet_transport"]["csr_packet_batch"] = dict(
+            mode="auto", auto_eligible=False, committed_batched_layers=0,
+        )
         return CsrTraversalResult(output, {"rank_reports": reports})
 
     monkeypatch.setattr(api, "launch_csr_workers", launch)
     monkeypatch.setattr(api, "collect_csr_result", collect)
     with open_session(devices=(0, 1)) as session:
         result = session.traverse_csr(dataset, root=0, output=tmp_path / "out")
-    saved = json.loads((result.output / "report.json").read_text())["csr_endpoint_selection"]
+    report = json.loads((result.output / "report.json").read_text())
+    saved = report["csr_endpoint_selection"]
     assert env == {}
     assert saved["policy"] == "AUTO_REMOTE_ONLY"
     device, host = saved["ranks"]
@@ -72,6 +101,12 @@ def test_public_csr_reports_device_execution_separately_from_per_rank_fallback(
     assert host["reason"] == "vram_budget"
     assert host["auto_remote_only_selected"] is host["auto_remote_only_exercised"] is False
     assert saved["speed_status"] == "UNVERIFIED"
+    device_packets, host_packets = report["csr_packet_batching_selection"]["ranks"]
+    assert device_packets["status"] == batching and host_packets["status"] == "INELIGIBLE"
+    assert device_packets["committed_remote_spans"] == windows
+    if batching == "ACTIVE":
+        assert device_packets["committed_packets"] == 20
+        assert device_packets["committed_shadow_packets"] == 8
 
 
 def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
@@ -84,6 +119,8 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     fast = {"physical_free_bytes": 4 << 30}
     limited = {"physical_free_bytes": 256 << 20, "free_bytes": 4 << 30}
     large = dataset(3_000_000)
+    combined = _csr_route_policy({}, 2, "auto", CAPS)
+    assert _csr_batch(large, combined, lambda: [fast, fast]) == 32_768
     assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, fast]) == 32_768
     assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, limited]) == 4096
     assert _csr_batch(large, "EXPLICIT_LOCAL_CLAIM", None) == 4096

@@ -31,6 +31,8 @@ _PACKET_BATCH_ENV = "MGBFS_SEGMENT_CSR_PACKET_BATCH"
 _LOCAL_CLAIM_ENV = "MGBFS_SEGMENT_CSR_LOCAL_CLAIM"
 _REMOTE_ONLY_ABI = "segmented_compact_csr_remote_only_v1"
 _REMOTE_ONLY_AUTO_ABI = "segmented_compact_csr_remote_only_auto_v1"
+_REMOTE_ONLY_BATCH = "AUTO_REMOTE_ONLY_WITH_PACKET_BATCH"
+_REMOTE_ONLY_POLICIES = ("AUTO_REMOTE_ONLY", _REMOTE_ONLY_BATCH)
 
 
 def _uint(value, maximum=_U64_MAX):
@@ -87,6 +89,12 @@ def _csr_route_policy(env, world, tune, capabilities):
     # it for an ordinary call, even if a static capacity estimate looks good.
     if any(capabilities.get(key) is not True for key in (_REMOTE_ONLY_ABI, _REMOTE_ONLY_AUTO_ABI)):
         return "REMOTE_ONLY_AUTO_ABI_UNAVAILABLE"
+    # Agree both choices together across ranks, including an explicit batch=0.
+    # A forced gather (even scalar) disables native automatic endpoint splitting.
+    # The device producer observes actual remote spans before enabling batching.
+    if (_PACKET_BATCH_ENV not in env and "MGBFS_SEGMENT_CSR_GATHER" not in env
+            and env.get("MGBFS_SEGMENT_PACKET_ROUTE_LOOKAHEAD", "0") == "0"):
+        return _REMOTE_ONLY_BATCH
     return "AUTO_REMOTE_ONLY"
 
 
@@ -97,7 +105,7 @@ def _csr_batch(dataset, policy, inventory):
     windows only when all shards have enough edge work and free physical
     VRAM. The native constructor still admits the actual live working set.
     """
-    if policy != "AUTO_REMOTE_ONLY" or len(dataset.shards) != 2 or inventory is None:
+    if policy not in _REMOTE_ONLY_POLICIES or len(dataset.shards) != 2 or inventory is None:
         return _CSR_BATCH
     edges = min(shard.edge_count for shard in dataset.shards)
     if edges < (1 << 19):
@@ -119,16 +127,20 @@ def _csr_batch(dataset, policy, inventory):
 
 
 def _csr_route_environment(env, policy):
-    if policy == "AUTO_REMOTE_ONLY":
-        return {**env, _LOCAL_CLAIM_ENV: "auto"}
-    if policy == "AUTO_PACKET_BATCH":
-        return {**env, _PACKET_BATCH_ENV: "auto"}
+    if policy in _REMOTE_ONLY_POLICIES:
+        env = {**env, _LOCAL_CLAIM_ENV: "auto"}
+    if policy in ("AUTO_PACKET_BATCH", _REMOTE_ONLY_BATCH):
+        env = {**env, _PACKET_BATCH_ENV: "auto"}
     return env
 
 
 def _record_csr_route(result, policy):
-    if policy == "AUTO_PACKET_BATCH":
+    if policy in ("AUTO_PACKET_BATCH", _REMOTE_ONLY_BATCH):
         result.report["csr_packet_batching_selection"] = _adaptive_packet_receipt(result.rank_reports)
+    # Endpoint and packet eligibility can differ on each device. Keep the
+    # endpoint receipt independent of the stream of actual batched sends.
+    if policy == _REMOTE_ONLY_BATCH:
+        policy = "AUTO_REMOTE_ONLY"
     ranks = []
     for rank, report in enumerate(result.rank_reports):
         packet = report.get("segment_memory", {}).get("packet_transport") or {}
@@ -174,6 +186,12 @@ def _adaptive_packet_receipt(rank_reports):
             "status": status,
             "mode": batching.get("mode"),
             "committed_batched_layers": layers,
+            "first_batched_source_depth": batching.get("first_batched_source_depth"),
+            "committed_remote_spans": batching.get("committed_remote_spans"),
+            "committed_packets": batching.get("committed_packets"),
+            "committed_shadow_packets": batching.get("committed_shadow_packets"),
+            "expired_flushes": batching.get("expired_flushes"),
+            "peak_staging_micros": batching.get("peak_staging_micros"),
             "adjacency": adjacency.get("placement"),
             "adjacency_reason": adjacency.get("reason"),
             "sender_filter": sender_filter.get("strategy"),
