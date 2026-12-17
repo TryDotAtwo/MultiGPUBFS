@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from math import comb
 from time import monotonic
 from types import SimpleNamespace
 
@@ -43,8 +44,45 @@ def _trial(n=131101):
     return graph, admission, reports
 
 
-def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=False):
-    graph, admission, reports = _trial(n)
+def _mixed_counts_trial():
+    # Each pair flips independently. A single marker moves around a directed
+    # three-cycle, so the exact layer polynomial is (1+z)^16 (1+z+z^2).
+    moves = [[j ^ int(j//2 == i) for j in range(35)] for i in range(16)]
+    graph = GraphDefinition.permutation(moves + [[*range(32), 33, 34, 32]], [0, 1]*16 + [2, 2, 3])
+    sizes = [sum(comb(16, d-t) for t in range(3) if d >= t) for d in range(19)]
+    _, admission, reports = _trial(5)
+    admission['graph_digest'] = graph.digest()
+    admission['plan'].update(capacity=sum(sizes), state_bytes=35*8)
+    last = [1, 0]*16 + [3, 2, 2]
+    # id = 3*pair_mask + phase. The last pair is the low bit of pair_mask.
+    previous = [[last[:2*i] + [0, 1] + last[2*i+2:] for i in range(16) if int(i != 15) == r]
+                for r in range(2)]
+    previous[0].append([1, 0]*16 + [2, 3, 2])
+    for rank, report in enumerate(reports):
+        snapshot = json.dumps(dict(schema=2, state_encoding='signed_int64_vectors',
+                                   current=[last] if rank == 1 else [], previous_small=previous[rank]))
+        packet = dict(protocol='nccl_compact_credit_v2', wire_record_bytes_per_row=4,
+                      wire_state_bytes_per_row=0, destination_local_rank_bytes=4,
+                      tx_exchange_slots=3, rx_exchange_slots=3, producer_slots=2, producer_rows=64,
+                      tx_pack_stream_separate=True, rx_unpack_stream_separate=True,
+                      adjacent_rank_action=False, product_rank_action=True, mixed_rank_action=True,
+                      rank_prefilter_policy='off', rank_prefilter_enabled=False,
+                      destination_rank_logical_owner=rank)
+        memory = dict(exact_exchange=True, resident_codec='dense-ranked-v1', bitmap_frontier='dense',
+                      bitmap_domain=sum(sizes), bitmap_owner_page=0, bitmap_logical_owner=rank,
+                      bitmap_owner_rows=sum(sizes)//2, product_route_generators=len(moves)+1,
+                      admitted_batch=64, actual_queue_capacity=128, frontier_tile_index={'prefix_layout': 'flat'},
+                      packet_transport=packet)
+        report.update(graph_digest=graph.digest(), backend='EXPERIMENTAL_PERMUTATION_BITMAP',
+                      segment_memory=memory, states_sha256=hashlib.sha256(snapshot.encode()).hexdigest(),
+                      layer_sizes=sizes, layer_seconds=[0.0] + [0.002]*18,
+                      layer_committed_seconds=[i * 0.002 for i in range(19)])
+        report['_execution_counts']['states_json'] = snapshot
+    return graph, admission, reports
+
+
+def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=False, direct=False):
+    graph, admission, reports = _mixed_counts_trial() if direct else _trial(n)
     clock = SimpleNamespace(now=monotonic())
     clock.monotonic = clock.perf_counter = lambda: clock.now
     monkeypatch.setattr(distributed_launch, 'time', clock)
@@ -56,6 +94,12 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
     if resident:
         cluster.launch_rank = lambda *args: pytest.fail("unexpected native launch")
     envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
+    domains = {}
+    if direct:
+        del envs['capacity_default']
+        for key in ('ranked_dense_mixed_push', 'ranked_dense_mixed_pull'):
+            envs[key] = dict(envs['balanced_default'], MGBFS_EXPERIMENTAL_BITMAP='1')
+            domains[key] = sum(reports[0]['layer_sizes'])
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
     launches = []
     broadcast = {}
@@ -82,7 +126,7 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
     monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
     choice = distributed_launch.profile_external_execution(
         graph, 'native', envs, preset, 'balanced_default', inventory, cluster,
-        clock.now + 110, dense_domains={}, counts_output=output, soft_deadline_capable=soft,
+        clock.now + 110, dense_domains=domains, counts_output=output, soft_deadline_capable=soft,
         geometry_by_arm=dict.fromkeys(envs, (1, 64)),
     )
     return graph, output, choice, launches, broadcast
@@ -142,6 +186,34 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     states = json.loads((output / 'states.json').read_text())
     assert sorted(states['current']) == [[x, 1] for x in range(n - 29, n)]
     assert states['previous_small'] == []
+    assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_PILOT'
+    assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+
+
+def test_external_balanced_counts_first_direct_retains_only_its_own_complete_trial(tmp_path, monkeypatch):
+    graph, output, choice, launches, broadcast = _select_counts(
+        tmp_path, monkeypatch, 'balanced', None, True, True, direct=True)
+    key = 'ranked_dense_mixed_push'
+    proof, held = choice['evidence'], choice['completed_counts']
+    assert launches == [key] and choice['selected'] == key and choice['geometry']['bitmap']
+    assert proof['selected_external_trial'] == held['trial'] == 0
+    assert proof['final_round_skipped'] == 'EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES'
+    assert 'states_json' not in json.dumps(broadcast)
+    publish = distributed_launch.publish_external_counts
+    publish(graph, output, broadcast['evidence'], broadcast['completed_counts'], rank=1, preset='balanced')
+    for change in (dict(candidate='balanced_default'), dict(trial=1), dict(backend='EXPERIMENTAL_SEGMENTED24')):
+        with pytest.raises(NativeSelectionError):
+            publish(graph, output, proof, dict(held, **change), rank=0, preset='balanced')
+    for change in (dict(selected_admitted_batches=[1, 1]), dict(scope='MATCHED_PREFIX'),
+                   dict(attempts=[dict(proof['attempts'][0], wall_seconds=0.1)])):
+        with pytest.raises(NativeSelectionError):
+            publish(graph, output, dict(proof, **change), held, rank=0, preset='balanced')
+    assert not output.exists()
+    report = publish(graph, output, proof, held, rank=0, preset='balanced')
+    assert report == _receipt(output, graph.digest()) and report['owner_cuts'] is None
+    assert sum(report['layer_sizes']) == 3*2**16 and report['rank_worker_pids'] == [40, 41]
+    states = json.loads((output / 'states.json').read_text())
+    assert states['current'] == [[1, 0]*16 + [3, 2, 2]] and len(states['previous_small']) == 17
     assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_PILOT'
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
 

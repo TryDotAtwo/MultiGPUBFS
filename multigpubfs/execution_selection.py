@@ -106,6 +106,8 @@ _COLD_PILOT_SLOT_SECONDS = 5.5
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
 _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
+_SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
+_MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
 _HASH_GENERATION_ARM = "hash_generation_adaptive"
@@ -113,7 +115,7 @@ _HASH_GENERATION_CONTROL = "hash_generation_control"
 DORMANT_MIXED_PULL_STATUS = "DORMANT_POLICY_UNVERIFIED"
 _DENSE_PULL_CONTROLS = {
     _XOR_PULL_ARM: ("ranked_dense_xor_push", "xor"),
-    _MIXED_PULL_ARM: ("ranked_dense_mixed_push", "mixed-radix"),
+    _MIXED_PULL_ARM: (_MIXED_PUSH_ARM, "mixed-radix"),
     LOCAL_XOR_PULL_ARM: (LOCAL_DIRECT_RANK_ARM, "xor"),
     LOCAL_MIXED_PULL_ARM: (LOCAL_DIRECT_RANK_ARM, "mixed-radix"),
 }
@@ -1325,6 +1327,15 @@ _CAPACITY_COMPLETIONS = {
 
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None):
     if preset == "balanced":
+        if candidate == _MIXED_PUSH_ARM:
+            # A cheap first exact rank program already produced this query.
+            # Charge the launch against its own observed traversal, without
+            # claiming a speed comparison against an unexecuted reference.
+            if (contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0
+                    and native is not None and native <= 0.5 and _seconds(wall)
+                    and wall - native >= 2 * native):
+                return _SHORT_EXTERNAL_DIRECT_COUNTS
+            return None
         states = sum(sizes)
         reason = _small_completion_reason(states, native, wall)
         if (not reason and candidate == "balanced_default" and external_trial == 0
@@ -2515,13 +2526,23 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
-        short_counts = selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
+        short_direct = selection.get("final_round_skipped") == _SHORT_EXTERNAL_DIRECT_COUNTS
+        short_counts = short_direct or selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
         retained_reference = capacity_result or short_counts or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
                 or not (capacity_result or short_counts) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
+        if short_direct:
+            domain = selection.get("product_rank_domains", {}).get(selected)
+            trial = selection["attempts"][0]
+            if (selected != _MIXED_PUSH_ARM or type(domain) is not int or sum(expected) > domain
+                    or not trial.get("mixed_push_shape")
+                    or _mixed_push_shape(report, domain) != trial["mixed_push_shape"]
+                    or any(not trial.get(field) or selection.get("selected_" + field) != trial[field]
+                           for field in ("rank_geometry", "admitted_batches", "admitted_queue_capacities"))):
+                return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
             if (requested_contract != pilot_contract or not isinstance(archive, dict)
                     or archive.get("archive_status") != "COMPLETE" or archive.get("layer_sizes") != list(expected)
@@ -2953,6 +2974,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     }
     if product_domains:
         evidence["product_rank_domains"] = product_domains
+    # A cyclic mixed-radix Push has an exact direct transition and sends
+    # destination-local IDs. Try it once ahead of the ordinary reference
+    # only when we can publish the resulting counts, and no smaller
+    # certified representation, pinned probe or reserved cohort competes.
+    direct_domain = product_domains.get(_MIXED_PUSH_ARM)
+    direct_first = (
+        allow_small_completion and capture_counts is not None and not save_all_states
+        and preset == "balanced" and base == "balanced_default"
+        and first_probe not in candidates and not pull_cohort
+        and type(direct_domain) is int and direct_domain > 0
+        and product_domains.get(_MIXED_PULL_ARM) == direct_domain
+        and all(not (type(n) is int and 0 < n < direct_domain) for n in product_domains.values())
+    )
+    if direct_first:
+        order = (_MIXED_PUSH_ARM, *(key for key in order if key != _MIXED_PUSH_ARM))
+        evidence["first_direct_probe"] = _MIXED_PUSH_ARM
     adjacent_domain = dense_domains.get(CYCLIC_ADJACENT_PREFILTER_ARM)
     if adjacent_domain is not None and CYCLIC_ADJACENT_PREFILTER_ARM in candidates:
         evidence["cyclic_adjacent_rank_domain"] = adjacent_domain
@@ -3020,12 +3057,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         capture = capture_archive if save_all_states else capture_counts
                         contract = "STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS"
                         if (capture is not None and allow_small_completion
-                                and index == 0 and candidate == base
+                                and index == 0 and (candidate == base or direct_first)
                                 and report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
                                 and (single_export or _completion_reason(
                                     preset, candidate, report["layer_sizes"],
                                     _seconds(report.get("bfs_seconds")), monotonic() - now, contract,
                                     report.get("external_trial")))
+                                and (not direct_first or (
+                                    _rank_geometry(report) and _admitted_batches(report)
+                                    and _admitted_queue_capacities(report) and not _partial_admission(report)
+                                    and sum(report["layer_sizes"]) <= direct_domain
+                                    and _mixed_push_shape(report, direct_domain)))
                                 and capture(graph, candidate, Path(arm) / "result", report)):
                             held_contract = contract
                         elif (save_all_states and capture is not None and allow_small_completion
@@ -3371,7 +3413,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Reused pilots and finalist probes have separate comparison obligations.
             small_stop = None
             if (allow_small_completion and (preset == "balanced" or held_contract)
-                    and complete and index == 0 and candidate == base
+                    and complete and index == 0 and (candidate == base or direct_first and held_contract)
                     and (held_contract or (not save_all_states and report.get("state_archive") is None))
                     and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))
                     and not attempt.get("reused_full_pilot")):
@@ -3485,6 +3527,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
+                if small_stop == _SHORT_EXTERNAL_DIRECT_COUNTS:
+                    evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
                                 completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),

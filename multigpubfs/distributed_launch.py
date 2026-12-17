@@ -574,6 +574,37 @@ def _measured_counts_trial(selection, key, index):
     return row
 
 
+def _direct_counts_trial(selection, held):
+    """A first direct Push can own the answer without winning a timing comparison."""
+    from .execution_selection import _MIXED_PUSH_ARM, _SHORT_EXTERNAL_DIRECT_COUNTS, _seconds
+    from .preset_policy import _FULL_REASONS
+
+    trials = selection.get('attempts') or ()
+    trial = trials[0] if len(trials) == 1 else None
+    report = held.get('report') or {}
+    if (not trial or selection.get('status') != 'SMALL_NATIVE_COMPLETE'
+            or selection.get('final_round_skipped') != _SHORT_EXTERNAL_DIRECT_COUNTS
+            or selection.get('first_direct_probe') != _MIXED_PUSH_ARM
+            or selection.get('scope') != 'FULL_BFS' or selection.get('reused')
+            or selection.get('completed_pilot_preset') != 'balanced'
+            or selection.get('speed_status') != 'UNVERIFIED'
+            or selection.get('requested_result_contract') != 'LAYER_COUNTS'
+            or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
+            or held.get('backend') != 'EXPERIMENTAL_PERMUTATION_BITMAP' or report.get('backend') != held['backend']
+            or not (held.get('candidate') == selection.get('selected') == trial.get('candidate') == _MIXED_PUSH_ARM)
+            or any(type(i) is not int or i != 0 for i in (
+                held.get('trial'), selection.get('selected_external_trial'), trial.get('external_trial')))
+            or trial.get('scope') != 'FULL_BFS' or trial.get('reason') not in _FULL_REASONS
+            or trial.get('comparison_excluded') or trial.get('reused_full_pilot')
+            or report.get('status') != 'COMPLETE' or report.get('reason') != trial.get('reason')
+            or not (report.get('layer_sizes') == trial.get('layer_sizes') == selection.get('matched_layer_sizes'))
+            or not _seconds(trial.get('native_seconds'))
+            or any(not trial.get(k) or trial[k] != selection.get('selected_' + k) for k in (
+                'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
+        return None
+    return trial
+
+
 def publish_external_counts(graph, output, selection, completed_counts, *, rank, preset='maxmemory'):
     """Publish the completed reference or measured winner without another traversal."""
     from copy import deepcopy
@@ -584,11 +615,16 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
     # Older private handoffs only retained a maxmemory counts result.
     legacy = 'maxmemory' if selection.get('final_round_skipped') == 'CAPACITY_COUNTS_LAUNCH_DOMINATED' else None
     measured = selection.get('status') == 'MEASURED'
+    direct = not measured and selection.get('selected') != 'balanced_default'
     if measured:
         trial = _measured_counts_trial(selection, completed_counts.get('candidate'), completed_counts.get('trial'))
         if (preset != 'balanced' or trial is None or report.get('status') != 'COMPLETE'
                 or report.get('reason') != trial['reason'] or report.get('layer_sizes') != trial['layer_sizes']
                 or report.get('backend') != completed_counts.get('backend')):
+            raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
+    elif direct:
+        trial = _direct_counts_trial(selection, completed_counts)
+        if preset != 'balanced' or trial is None:
             raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
     else:
         if (selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('selected') != 'balanced_default'
@@ -614,14 +650,15 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
         if output.exists():
             raise FileExistsError(output)
         output.parent.mkdir(parents=True, exist_ok=True)
-        if measured:
+        if measured or direct:
             import shutil
 
             # Only rank zero writes these two small JSON files. The final
             # public receipt also includes the completed selection evidence.
             required = len(raw) + len(json.dumps(dict(report, execution_selection=selection), indent=2).encode())
             if shutil.disk_usage(output.parent).free < required:
-                raise RuntimeError('HOST_DISK_ADMISSION_FAILED: measured external counts')
+                label = 'measured' if measured else 'direct'
+                raise RuntimeError(f'HOST_DISK_ADMISSION_FAILED: {label} external counts')
         with tempfile.TemporaryDirectory(dir=output.parent, prefix='.bfs-first-') as temporary:
             held = Path(temporary) / 'result'
             held.mkdir()
@@ -640,8 +677,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
                                remote_control_seconds=0.0, counts_output=None, archive_output=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
-    from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
-                                      choose_execution, execution_trial_bound)
+    from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _MIXED_PUSH_ARM, _compare_execution,
+                                      check_hash_dedup_receipt, choose_execution, execution_trial_bound)
     from .external_pilots import (
         ExternalTrialUnavailable, ResidentTrials, launch_trial, quota_archive_receipt, run_execution_trials,
     )
@@ -886,7 +923,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
             def capture_counts(graph, key, target, report):
                 nonlocal completed_counts
-                if key != 'balanced_default' or report.get('external_trial') != 0 or first_counts is None:
+                if report.get('external_trial') != 0:
+                    return False
+                if key == _MIXED_PUSH_ARM:
+                    # Reuse the single bounded counts buffer. If any rank did
+                    # not retain the first traversal, continue the portfolio.
+                    if (not retain_winner or len(trial_plans) != 1 or fastest is None
+                            or fastest[1:3] != (key, 0) or trial_plans[0][1] != 'EXPERIMENTAL_PERMUTATION_BITMAP'):
+                        return False
+                    completed_counts = _merge_external_counts(graph, trial_plans[0][0], fastest[3])
+                    return True
+                if key != 'balanced_default' or first_counts is None:
                     return False
                 if save_all_states and held_archive is None:
                     raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_MISSING')
@@ -974,13 +1021,19 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 raise RuntimeError('EXTERNAL_ARCHIVE_PILOT_QUOTA_PREFIX')
             if (quota_prefix or evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
                     and evidence.get('pilot_result_contract') == ('STATE_ARCHIVE' if save_all_states else 'LAYER_COUNTS')):
-                if selected != 'balanced_default' or selected_trial != 0 or completed_counts is None:
+                if selected_trial != 0 or completed_counts is None:
                     raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
                 # Both public presets can execute this same native recipe.
                 # Bind the early-stop rule to the request, not the recipe.
                 evidence['completed_pilot_preset'] = preset
                 coordinator_states = completed_counts['states_json']
                 choice['completed_counts'] = {'report': completed_counts['report']}
+                if selected != 'balanced_default':
+                    held = choice['completed_counts']
+                    held.update(candidate=selected, trial=selected_trial, backend=backend)
+                    if (not retain_winner or not geometry or not geometry['bitmap']
+                            or _direct_counts_trial(evidence, held) is None):
+                        raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
             elif (fastest is not None and geometry and fastest[1:3] == (selected, selected_trial)
                   and _measured_counts_trial(evidence, selected, selected_trial) is not None):
                 # Merge only this exact successful trial, using the original

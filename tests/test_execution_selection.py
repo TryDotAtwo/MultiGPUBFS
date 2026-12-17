@@ -3129,6 +3129,35 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
+def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_program():
+    from multigpubfs import execution_selection as selection
+
+    push, pull = selection._MIXED_PUSH_ARM, selection._MIXED_PULL_ARM
+    plans = ("balanced_default", "ranked_dense_product", push, pull)
+
+    class FirstProbe(Exception):
+        pass
+
+    def first(key, *_):
+        raise FirstProbe(key)
+
+    def probe(smaller=False, **kwargs):
+        domains = {push: 1 << 22, pull: 1 << 22, plans[1]: 1 << (20 if smaller else 22)}
+        with pytest.raises(FirstProbe) as sent:
+            selection._compare_execution(
+                _binary_graph(), plans, "balanced", monotonic() + 10, first, dense_domains=domains,
+                reference_prefix=dict(layer_sizes=(1, 1, 2), stop="LIMIT"), **kwargs,
+            )
+        return sent.value.args[0]
+
+    assert probe(capture_counts=object()) == push
+    assert probe(capture_counts=object(), first_probe=plans[1]) == plans[1]
+    assert probe(capture_counts=object(), smaller=True) == plans[0]
+    assert probe() == plans[0]
+    for native, wall in ((0.3, 0.6), (0.6, 3.0)):
+        assert selection._completion_reason("balanced", push, (1, 9), native, wall, "LAYER_COUNTS", 0) is None
+
+
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
 @pytest.mark.parametrize("fault", [None, "different-owner", "different-batch", "wrong-action"])
 def test_compiled_xor_pull_requires_the_same_push_geometry_and_committed_policy(preset, fault):
