@@ -1588,9 +1588,13 @@ class BfsSession:
                                     save_all_states=save_all_states,
                                 ), fresh
 
+                            first_archive = save_all_states and preset == "balanced" and self._tune == "auto"
+
                             def probe(key, target, depth, end):
-                                nonlocal pilot_selection, pilot_used
-                                sampler = sample_local_peak(devices, env) if preset == "maxmemory" else nullcontext({})
+                                nonlocal pilot_selection, pilot_used, first_archive
+                                sample_archive, first_archive = first_archive, False
+                                sampler = (sample_local_peak(devices, env)
+                                           if preset == "maxmemory" or sample_archive else nullcontext({}))
                                 with sampler as measured:
                                     if key in orbit_requests:
                                         actual = orbit_traverse(graph, target, native, env, devices,
@@ -1634,7 +1638,11 @@ class BfsSession:
                                             actual["layer_committed_seconds"] = actual.get(
                                                 "archive_layer_committed_seconds",
                                             )
-                                if measured.get("samples", 0) >= 3 and not measured.get("error"):
+                                if sample_archive and measured.get("samples") and not measured.get("error"):
+                                    actual["production_gpu_memory"] = {
+                                        **measured, "measurement_window": "completed_local_pilot",
+                                    }
+                                elif measured.get("samples", 0) >= 3 and not measured.get("error"):
                                     from .gpu_memory import physical_work_identity
 
                                     actual["physical_peak_bytes_by_rank"] = measured["peak_bytes_by_rank"]
@@ -1781,6 +1789,7 @@ class BfsSession:
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
+                                    capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
                                     adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )

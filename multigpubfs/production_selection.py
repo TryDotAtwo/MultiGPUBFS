@@ -57,7 +57,7 @@ def require_native_selection(selection, admitted):
 
 
 class LocalPilotResult:
-    """Retain only the first local counts pilot, inside the request's ExitStack."""
+    """Hold the completed first local result on the output volume until selection commits."""
 
     def __init__(self, stack, output):
         self.stack = stack
@@ -71,11 +71,41 @@ class LocalPilotResult:
         self.started = True
         if report.get("status") != "COMPLETE" or report.get("state_archive") is not None:
             return
+        if (target / "states.json").is_file():
+            self._retain(key, target, report)
+
+    def capture_archive(self, graph, key, target, report):
+        """Only a self-contained local archive can survive the pilot directory cleanup."""
+        from .traversal_receipt import _RANK_MANIFEST, completed_archive_rank_bytes, iter_archived_states
+
+        if self.started:
+            return False
+        self.started = True
+        archive = report.get("state_archive")
+        if (completed_archive_rank_bytes(graph, target, report) is None
+                or report.get("graph_digest") != graph.digest()
+                or archive.get("graph_digest") != report["graph_digest"]
+                or archive.get("world") != report.get("world")
+                or archive.get("rows") != sum(report["layer_sizes"])
+                or archive.get("completed_through_depth") != len(report["layer_sizes"]) - 1
+                or any(row["path"] != f"rank-{i}/{_RANK_MANIFEST}" for i, row in enumerate(archive["ranks"]))
+                or not (target / "states.json").is_file()):
+            raise RuntimeError("COMPLETED_PILOT_ARCHIVE_INVALID")
+        self._retain(key, target, report)
+        # Verify the moved manifests, indices and root layer through the public reader.
+        # The remaining payload digests are checked when their layers are consumed.
+        try:
+            root = list(iter_archived_states(self.retained[1], archive, 0))
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as error:
+            raise RuntimeError("COMPLETED_PILOT_ARCHIVE_UNREADABLE") from error
+        if root != [tuple(graph.start)]:
+            raise RuntimeError("COMPLETED_PILOT_ARCHIVE_START")
+        return True
+
+    def _retain(self, key, target, report):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        if not (target / "states.json").is_file():
-            return
         parent = self.stack.enter_context(TemporaryDirectory(prefix=".bfs-first-", dir=self.output.parent))
         held = Path(parent) / "result"
         target.rename(held)

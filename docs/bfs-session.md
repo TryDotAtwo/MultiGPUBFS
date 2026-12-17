@@ -188,10 +188,13 @@ For measured Compact HASH profiles, the measured and production runs must agree 
 
 For `save_all_states=True`, the same external session can reuse a measured plan after a complete export confirms its layers and geometry. Each call writes a new archive. The selector checks the output filesystem and quota on every rank, accounts for possible shared storage, and repeats native memory admission. See `execution_selection.cache_decision` and `execution_selection.reused`. A disk check measures available space at launch. Other writers can still consume it during the run.
 
-For a small local counts-only request, the first pilot may finish the entire
-graph. The selector validates its result and can publish it directly with
-`production_result_source="COMPLETED_LOCAL_PILOT"`. A repeated `balanced`
-query can readmit a proven plan before compiling the full catalog. Check
+For a small local `balanced` request, the first pilot may finish the entire
+graph. The selector can publish its verified output directly with
+`production_result_source="COMPLETED_LOCAL_PILOT"`. With `save_all_states=True`
+this requires a complete archive on the output volume, relative paths for
+every rank and a readable initial layer matching the start. The archive
+moves as one directory. Relative speed stays unverified.
+A repeated counts-only query can readmit a proven plan before compiling the full catalog. Check
 `execution_selection.cache_decision.selected_only` for that decision.
 A cache hit still performs a new traversal on the current devices.
 

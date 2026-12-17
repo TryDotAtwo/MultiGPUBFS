@@ -2347,10 +2347,17 @@ def confirms_execution(selection, report):
             return False
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+        archive = report.get("state_archive")
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
-                or requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE"
-                or report.get("state_archive") is not None or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+                or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+            return False
+        if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
+            if (requested_contract != pilot_contract or not isinstance(archive, dict)
+                    or archive.get("archive_status") != "COMPLETE" or archive.get("layer_sizes") != list(expected)
+                    or archive.get("completed_through_depth") != len(expected) - 1):
+                return False
+        elif archive is not None:
             return False
     elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
@@ -2589,7 +2596,7 @@ def confirms_execution(selection, report):
         if not in_window:
             return False
     confirmed = len(actual) >= len(expected) and (not pilot_complete or complete)
-    if confirmed and pilot_contract == "STATE_ARCHIVE":
+    if confirmed and pilot_contract == "STATE_ARCHIVE" and selection["status"] != "SMALL_NATIVE_COMPLETE":
         selection["archive_performance_status"] = selection["scope"]
     return confirmed
 
@@ -2602,7 +2609,7 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
-                     allow_small_completion=True, adaptive_layout_screen=False):
+                     allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2780,6 +2787,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
+            held_archive = False
             attempt = {"candidate": candidate}
             evidence["attempts"].append(attempt)
             previous = reusable.get(candidate)
@@ -2819,6 +2827,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
                         report = launch(candidate, Path(arm) / "result", depth, phase_end)
+                        # This is the last point before the private pilot directory is
+                        # removed. Only retain an eligible small full reference. The
+                        # normal prefix, geometry and admission checks still follow.
+                        if (save_all_states and capture_archive is not None and allow_small_completion
+                                and preset == "balanced" and index == 0 and candidate == base
+                                and report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
+                                and _small_completion_reason(sum(report["layer_sizes"]),
+                                                             _seconds(report.get("bfs_seconds")), monotonic() - now)):
+                            held_archive = capture_archive(graph, candidate, Path(arm) / "result", report)
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
                     if isinstance(getattr(error, "trial_evidence", None), dict):
@@ -3134,7 +3151,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Reused pilots and finalist probes have separate comparison obligations.
             small_stop = None
             if (allow_small_completion and preset == "balanced" and complete and index == 0 and candidate == base
-                    and not save_all_states and report.get("state_archive") is None
+                    and (held_archive or (not save_all_states and report.get("state_archive") is None))
                     and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))
                     and not attempt.get("reused_full_pilot")):
                 small_stop = _small_completion_reason(
@@ -3239,6 +3256,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     evidence["completed_layout_screen"] = cost
                     break
             if small_stop:
+                if held_archive:
+                    evidence.update(pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE")
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
                                 completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),
@@ -3930,12 +3949,13 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False):
+                     pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
+                     capture_archive=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
-                   pilot_directory=pilot_directory, save_all_states=save_all_states)
+                   pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive)
     started = monotonic()
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.

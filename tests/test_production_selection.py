@@ -95,6 +95,62 @@ def test_small_selection_moves_one_complete_output_and_cannot_replay_old_states(
     assert json.loads((output / "states.json").read_text()) == {"current": [[2, 1]]}
 
 
+def _small_archive(pilot, *, external_rank=False):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from multigpubfs import GraphDefinition
+    from multigpubfs.traversal_receipt import write_analytic_state_archive, write_state_archive
+
+    graph = GraphDefinition.permutation([[1, 0]], [-7, 301])
+    orbit = SimpleNamespace(iter_layer_states=lambda d: [graph.start[::-1] if d else graph.start])
+    pilot.mkdir()
+    rank_dir = (pilot.parent if external_rank else pilot) / "rank-0"
+    rank_dir.mkdir()
+    rank, current, previous, _ = write_analytic_state_archive(
+        rank_dir, graph, orbit, [1, 1], None, count_complete=True, sample_limit=2)
+    snapshot = json.dumps(dict(current=current, previous_small=previous)).encode()
+    (pilot / "states.json").write_bytes(snapshot)
+    report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1], world=1,
+                  graph_digest=graph.digest(), states_sha256=sha256(snapshot).hexdigest())
+    write_state_archive(pilot, report, [rank])
+    return graph, report
+
+
+def test_small_archive_survives_pilot_cleanup_and_publication(tmp_path):
+    from multigpubfs.traversal_receipt import iter_archived_states
+
+    pilot, output = tmp_path / "pilot", tmp_path / "result"
+    graph, report = _small_archive(pilot)
+    evidence = dict(selected="current", completed_candidate="current", status="SMALL_NATIVE_COMPLETE",
+                    scope="FULL_BFS", matched_layer_sizes=[1, 1], completed_candidate_layer_sizes=[1, 1],
+                    pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE")
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, output)
+        assert result.capture_archive(graph, "current", pilot, report) is True
+        assert not output.exists()
+        assert result.publish(evidence) is report
+        assert evidence["production_result_source"] == "COMPLETED_LOCAL_PILOT"
+    assert not pilot.exists()
+    assert [list(iter_archived_states(output, report["state_archive"], depth))
+            for depth in (0, 1)] == [[(-7, 301)], [(301, -7)]]
+
+
+@pytest.mark.parametrize("fault", ["damaged_manifest", "external_rank"])
+def test_small_archive_rejects_corrupt_or_nonportable_manifest(tmp_path, fault):
+    pilot, output = tmp_path / "pilot", tmp_path / "result"
+    # The external rank has valid content and digests, but would not move with the pilot.
+    graph, report = _small_archive(pilot, external_rank=fault == "external_rank")
+    if fault == "damaged_manifest":
+        manifest = pilot / report["state_archive"]["manifest"]
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, output)
+        with pytest.raises(RuntimeError, match="^COMPLETED_PILOT_ARCHIVE"):
+            result.capture_archive(graph, "current", pilot, report)
+    assert not output.exists()
+
+
 def _capacity_plans():
     from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
 
