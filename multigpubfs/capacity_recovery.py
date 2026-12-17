@@ -308,6 +308,18 @@ def check_overlap(previous, current):
         raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
 
 
+def check_recovery_reference(initial, report):
+    """Keep the original plan's full layer counts across storage changes."""
+    # A readmitted plan can stop before its earlier complete BFS. The
+    # replacement does not inherit its timing or geometry, but must agree
+    # even on layers beyond the current memory stop.
+    known = initial.get("completed_candidate_layer_sizes")
+    if known and initial["selected"] == initial.get("completed_candidate"):
+        from .execution_selection import _check_prefix
+
+        _check_prefix(tuple(report["layer_sizes"]), report["status"] == "COMPLETE", tuple(known), True)
+
+
 def archive_restart_eligible(previous, current):
     """Compare verified generations after checking their common BFS prefix.
 
@@ -572,6 +584,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     from .process_control import NativeGraphAdmissionError
 
     first = key = execution["selected"]
+    check_recovery_reference(execution, report)
     attempts = [attempt_record(key, report)]
     plan = execution
     output = Path(output)
@@ -641,6 +654,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     continue
                 break
             check_overlap(report, result)
+            check_recovery_reference(execution, result)
             if split and candidate == TMPFS_HISTORY_ARM:
                 _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
             attempts.append(attempt_record(candidate, result))

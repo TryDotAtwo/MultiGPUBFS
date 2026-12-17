@@ -1484,7 +1484,7 @@ class Cluster:
         import shutil
         from .capacity_recovery import (
             annotate_recovery, archive_restart_eligible, attempt_record, capacity_stop, check_overlap,
-            recovery_portfolio, recovery_selection,
+            check_recovery_reference, recovery_portfolio, recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
         from .process_control import NativeGraphAdmissionError
@@ -1492,6 +1492,10 @@ class Cluster:
         rank, world = self.placement.rank, self.placement.world
         output = Path(output)
         selected = execution["selected"]
+        # Keep the reference distributed with the original choice even
+        # after a longer partial restart replaces the selected storage.
+        initial = execution
+        check_recovery_reference(initial, report)
         attempts = [attempt_record(selected, report)]
         if archive is not None and not archive_capable:
             annotate_recovery(report, attempts).update(selected=selected, blocked="ARCHIVE_RANK_BUDGET_UNAVAILABLE")
@@ -1584,6 +1588,7 @@ class Cluster:
                     shutil.rmtree(staging)
                 continue
             check_overlap(report, trial)
+            check_recovery_reference(initial, trial)
             attempts.append(attempt_record(key, trial))
             candidate = archive.verify(target, trial, quota) if archive is not None else None
             retry = agree(label + "/committed", key, trial, locator=candidate)

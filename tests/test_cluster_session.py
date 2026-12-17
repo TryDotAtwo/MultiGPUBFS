@@ -718,7 +718,7 @@ def _external_rank_archive(root, graph, rank, report):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
-    "archive-registry", "counts-registry", "mapped-reuse",
+    "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -735,7 +735,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
     after_refusal = case == "native-refusal-next"
     warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
-    mapped_reuse = case == "mapped-reuse"
+    replay_mismatch = case == "mapped-reuse-mismatch"
+    mapped_reuse = case == "mapped-reuse" or replay_mismatch
     available = {first, "hash_index_mapped" if mapped_reuse else "ranked_dense"}
     if after_refusal:
         available.add("balanced_default")
@@ -800,6 +801,9 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         if len(admissions) == 1 or mapped_reuse and len(admissions) == 3:
             assert available <= candidates.keys()
             return {k: k in available for k in candidates}, {}
+        if replay_mismatch and len(admissions) == 4:
+            assert list(candidates) == [first]
+            return {first: True}, {}
         if mapped_reuse:
             assert list(candidates) == ["hash_index_mapped"]
             return {"hash_index_mapped": True}, {}
@@ -818,7 +822,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                                                "cpu_prefix": {"layer_sizes": layers[:2]}}}
 
     def inventory(_cluster, _native, _env, rank, *, timeout=60):
-        free = (8, 6, 5)[len(launches[rank])]
+        free = (8, 6, 5, 5)[len(launches[rank])]
         return {"device": rank, "free_bytes": free << 30, "physical_free_bytes": 8 << 30,
                 "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
@@ -841,8 +845,18 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                         **({"graph_digest": graph.digest()} if mapped_reuse else {}))
         if mapped_reuse:
             assert memory_backend == hashed.backend and options["segment_strategy"] == "batch"
+            if replay_mismatch and len(launches[device]) == 4:
+                # Both ranks report the same wrong tail with the right total.
+                (output / "states.json").write_text("incorrect", encoding="utf-8")
+                sync.wait()
+                return dict(graph_digest=graph.digest(), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                            layer_sizes=layers[:3] + [5, 6, 3, 1], states_sha256="shared")
             assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
             assert options["_native_env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(256 << 20)
+            if replay_mismatch and len(launches[device]) == 3:
+                assert options["_external_admission"]["plan"] == plan
+                return dict(graph_digest=graph.digest(), status="INCOMPLETE", reason="LAYER_CAPACITY_LIMIT",
+                            layer_sizes=layers[:3])
             result = dict(plan, graph_digest=graph.digest(), world=2, status="COMPLETE",
                           reason="FRONTIER_EXHAUSTED", layer_sizes=layers.copy(), states_sha256="shared",
                           backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="batch",
@@ -942,6 +956,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
             except RuntimeError as error:
+                if replay_mismatch:
+                    assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(error)
+                    assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(worker.exception(timeout=5))
+                    assert [len(calls) for calls in launches] == [4, 4]
+                    assert (tmp_path / "repeat" / "states.json").read_text(encoding="utf-8") == hashed.backend
+                    assert not peers[0]._execution_profiles
+                    return
                 if case == "archive-stale-ack":
                     assert "CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH" in str(error)
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
@@ -951,7 +972,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert "CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH" in str(error)
                 assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
                 return
-        assert case not in ("disagree", "archive-rollback", "archive-stale-ack")
+        assert case not in ("disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:
             assert report["capacity_recovery"]["attempts"][0]["capacity_stop"] == "SEGMENT_MEMORY_BUDGET"
             assert report["execution_selection"]["cache_store"]["reason"] == "COMPLETED_RECOVERY"

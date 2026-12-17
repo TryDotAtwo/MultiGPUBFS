@@ -93,6 +93,43 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     assert attempts[-1]["status"] == ("COMPLETE" if admitted else "NOT_ADMITTED")
 
 
+@pytest.mark.parametrize("case", ["stopped-prefix", "restart-tail", "matched"])
+def test_readmitted_recovery_keeps_full_layer_reference_until_publication(tmp_path, case):
+    arms, report = _workspace_case()
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "generation").write_text("original")
+    key = "hash_index_mapped"
+    execution = dict(status="CAPACITY_REPLANNED", selected=key, reused=True, completed_candidate=key,
+                     completed_candidate_layer_sizes=[1, 7, 9, 2])
+    if case == "stopped-prefix":
+        report["layer_sizes"] = [1, 6]
+    launches = []
+
+    def launch(arm, target, seconds):
+        launches.append(arm)
+        target.mkdir()
+        (target / "generation").write_text("replacement")
+        tail = [8, 3] if case == "restart-tail" else [9, 2]
+        return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    layer_sizes=report["layer_sizes"] + tail)
+
+    def recover():
+        return local_recovery(output, report, execution, arms, dict.fromkeys(arms, True),
+                              launch, deadline=None, save_all_states=False)
+
+    if case == "matched":
+        result, plan = recover()
+        assert result["status"] == "COMPLETE" and plan["selected"] == "current"
+        assert plan["speed_status"] == "UNVERIFIED"
+        assert (output / "generation").read_text() == "replacement"
+    else:
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            recover()
+        assert (output / "generation").read_text() == "original"
+    assert launches == ([] if case == "stopped-prefix" else [arms["current"]])
+
+
 @pytest.mark.parametrize("case", ["mapped-refused", "equivalent-refused", "pinned", "explicit"])
 def test_mapped_workspace_respects_refusals_and_pins(case):
     arms, report = _workspace_case()
