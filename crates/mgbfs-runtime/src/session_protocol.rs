@@ -29,6 +29,13 @@ impl Job {
     }
 }
 
+/// Large CSR traversals query live memory between two rank jobs to size
+/// packet windows. Only csr-rank can validate and readmit the parked graph.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn keep_csr_snapshot(command: Option<&str>) -> bool {
+    matches!(command, Some("inventory" | "csr-rank"))
+}
+
 /// Whether a rejected read-only plan leaves a healthy resident rank reusable.
 pub fn expected_plan_rejection(command: Option<&str>, error: &str, native_failed: bool) -> bool {
     !native_failed
@@ -49,6 +56,25 @@ pub fn expected_plan_rejection(command: Option<&str>, error: &str, native_failed
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn csr_window_probe_preserves_the_snapshot_until_live_readmission() {
+        for command in ["csr-rank", "inventory", "csr-rank"] {
+            assert!(keep_csr_snapshot(Some(command)));
+        }
+        for command in [
+            None,
+            Some("release-memory"),
+            Some("graph-local-plan"),
+            Some("graph-plan"),
+            Some("graph-rank"),
+            Some("graph-path-nearest"),
+            Some("bench"),
+            Some("inventory-extra"),
+        ] {
+            assert!(!keep_csr_snapshot(command), "{command:?}");
+        }
+    }
+
     #[test]
     fn sequence_and_environment_are_not_inherited_from_unrelated_jobs() {
         let valid = br#"{"schema":1,"sequence":3,"args":["bench","lrx17r1","2","b","a","o"],"env":{"MGBFS_MEMORY_QUERY":"1"}}"#;

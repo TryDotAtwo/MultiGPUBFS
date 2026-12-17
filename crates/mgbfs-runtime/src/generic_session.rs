@@ -51,9 +51,8 @@ pub fn run(root: &Path, rank: u32, device: u32) -> Result<()> {
             let _job_control = crate::job_phase::Control::start();
             crate::job_phase::set("control-thread-ready")?;
             command = v["command"].as_str().map(str::to_owned);
-            if command.as_deref() != Some("csr-rank") {
-                // A different operation may perform live admission or need the
-                // memory occupied by this immutable graph. Retire before it.
+            if !crate::session_protocol::keep_csr_snapshot(command.as_deref()) {
+                // Other jobs must retire the graph before using its memory.
                 crate::segmented_distributed_native::clear_csr_resident();
             }
             match command.as_deref() {
@@ -118,6 +117,9 @@ pub fn run(root: &Path, rank: u32, device: u32) -> Result<()> {
                     }
                 }
                 Some("inventory") => {
+                    // Retained CSR allocations stay in use. Never credit them
+                    // to free memory here. csr-rank verifies its key and
+                    // measures headroom again after trimming idle storage.
                     crate::job_phase::set("inventory-cudaSetDevice")?;
                     crate::generic_native::checked!(cudaSetDevice, unsafe {
                         cudaSetDevice(device as i32)
