@@ -386,8 +386,14 @@ multiplication when signed arithmetic is safe modulo the prime. The planner
 checks the dot product bound for odd primes. For 2, wrapping preserves parity.
 A fixed work limit keeps the choice consistent across ranks. Without a
 certificate the search retains the original columns.
+For a common composite modulus the planner can also certify column
+relations using invertible row operations. Each pivot must be coprime
+to the modulus. A nonzero remainder with no such pivot rules out this
+reduction. The same rule works for signed wrapping (`mod=0`) by computing
+modulo 2^64 and restoring signed values. With other moduli, wrapping is
+safe when the modulus divides 2^64 or the dot product cannot overflow.
 `native_path_coordinates` records both graph digests and either the copy
-map or the independent columns, prime and reconstruction coefficients.
+map or the selected columns, modulus and reconstruction coefficients.
 The public start, targets, generator IDs, path words and witness check
 retain the submitted coordinates.
 

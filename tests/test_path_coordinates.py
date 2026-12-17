@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from multigpubfs.graph_definition import GraphDefinition, I64_MAX
+from multigpubfs.graph_definition import GraphDefinition, I64_MAX, I64_MIN
 from multigpubfs.path_coordinates import compile_path_coordinates, restore_path_state
 
 
@@ -101,14 +101,87 @@ def test_field_projection_nonadjacent_pivots_preserve_targets_and_original_words
 
 
 @pytest.mark.parametrize("moduli,coefficient,start", [
-    ((0,), 1, [1, 2]), ((9,), 1, [1, 2]), ((5, 7), 1, [1, 2]),
-    ((7,), I64_MAX, [1, 2]), ((7,), 1, [1, 8]),
+    ((5, 7), 1, [1, 2]), ((0, 8), 1, [1, 2]), ((7,), I64_MAX, [1, 2]),
+    ((7,), 1, [1, 8]), ((9,), I64_MAX, [1, 2]), ((9,), 1, [1, 10]),
+    ((9,), 1, [3, 6]), ((0,), 1, [2, 4]),
 ])
-def test_field_projection_rejects_unsafe_or_noncanonical_actions(moduli, coefficient, start):
+def test_projection_rejects_unsafe_noncanonical_or_nonunit_actions(moduli, coefficient, start):
     graph = GraphDefinition.matrix(1, 2, [([coefficient], p) for p in moduli], start)
     targets = [graph.start]
     native, compact, proof = compile_path_coordinates(graph, targets)
     assert native is graph and compact is targets and proof is None
+
+
+@pytest.mark.parametrize("modulo,coefficient", [(9, 2), (8, I64_MAX), (0, I64_MAX)])
+def test_ring_projection_preserves_actual_wrapping(modulo, coefficient):
+    graph = GraphDefinition.matrix(1, 2, [([coefficient], modulo)], [1, 2])
+    target = graph.successor(graph.start, 0)
+    native, compact, proof = compile_path_coordinates(graph, [target])
+    assert proof["kind"] == "matrix_ring_columns" and "prime" not in proof
+    assert proof["modulo"] == modulo and proof["coefficients"] == [[1, 2]]
+    assert restore_path_state(native.start, proof) == graph.start
+    assert restore_path_state(compact[0], proof) == target
+    assert restore_path_state(native.successor(native.start, 0), proof) == target
+
+
+def test_signed_ring_recovers_negative_coefficients_and_minimum_value():
+    graph = GraphDefinition.matrix(1, 3, [([I64_MIN], 0)], [-1, I64_MIN, 1])
+    target = graph.successor(graph.start, 0)
+    assert target == [I64_MIN, 0, I64_MIN]
+    native, compact, proof = compile_path_coordinates(graph, [target])
+    proof = json.loads(json.dumps(proof))
+    assert proof["coefficients"] == [[1, I64_MIN, -1]]
+    assert restore_path_state(native.start, proof) == graph.start
+    assert restore_path_state(compact[0], proof) == target
+    with pytest.raises(ValueError, match="PATH_COLUMN_LAYOUT"):
+        restore_path_state([1 << 63], proof)
+
+
+def test_unit_elimination_revisits_early_nonunit_columns():
+    # The first column has no unit mod 6. Pivoting at column 1 changes
+    # the residual of column 0 to 3 - 2 = 1.
+    graph = GraphDefinition.matrix(2, 3, [([1, -1, 0, 1], 6)], [2, 1, 0, 3, 1, 1])
+    target = graph.successor(graph.start, 0)
+    native, compact, proof = compile_path_coordinates(graph, [target])
+    assert proof["representative_columns"] == [1, 0]
+    assert proof["coefficients"] == [[0, 1, 4], [1, 0, 1]]
+    assert restore_path_state(native.start, proof) == graph.start
+    assert restore_path_state(native.successor(list(compact[0]), 0), proof) == graph.successor(target, 0)
+    conflict = target.copy()
+    conflict[-1] = (conflict[-1] + 1) % 6
+    assert compile_path_coordinates(graph, [target, conflict])[2] is None
+
+
+def test_nonzero_residual_without_a_unit_never_returns_partial_pivots():
+    graph = GraphDefinition.matrix(2, 3, [([1, 0, 0, 1], 9)], [1, 2, 0, 0, 3, 6])
+    assert compile_path_coordinates(graph, [graph.start])[2] is None
+
+
+def test_failed_unit_scan_charges_work_even_without_elimination():
+    from multigpubfs.affine_coordinates import AffineBudgetExceeded, _Budget
+    from multigpubfs.path_coordinates import _ring_factor
+
+    graph = GraphDefinition.matrix(1, 4, [([1], 16)], [0, 2, 4, 6])
+    with pytest.raises(AffineBudgetExceeded):
+        _ring_factor(graph.action, graph.start, 4, _Budget(2, None, None))
+
+
+def test_composite_modulus_pressure_query_with_all_distinct_columns():
+    q, cols = (1 << 20) + 3, 68
+    assert q % 7 == 0
+    scales = list(range(1, cols + 1))
+    graph = GraphDefinition.matrix(
+        2, cols, [([a, b, 0, 1], q) for a, b in ((2, 0), (2, 1), (2, 0), (1, 0))],
+        [0] * cols + scales,
+    )
+    target = [((1 << 20) - 1) * scale % q for scale in scales] + scales
+    native, compact, proof = compile_path_coordinates(graph, [target])
+    assert proof["kind"] == "matrix_ring_columns" and proof["modulo"] == q
+    assert proof["coefficients"] == [scales] and native.state_elements == 2
+    state = native.start
+    for _ in range(20):
+        state = native.successor(state, 1)
+    assert compact == [tuple(state)] and restore_path_state(state, proof) == target
 
 
 def test_binary_field_projection_allows_wrapping_that_preserves_parity():
