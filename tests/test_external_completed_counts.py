@@ -218,7 +218,8 @@ def test_external_balanced_counts_first_direct_retains_only_its_own_complete_tri
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
 
 
-def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resident", (False, True))
+def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, monkeypatch, resident):
     from contextlib import ExitStack
     from multigpubfs.production_selection import LocalPilotResult
 
@@ -233,6 +234,8 @@ def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, 
                   world=2, layer_sizes=ranks[0]['layer_sizes'], states_sha256=hashlib.sha256(data).hexdigest(),
                   bfs_seconds=0.07, owner_cuts=None)
     domain = sum(report['layer_sizes'])
+    if resident:
+        report.update(pilot_launch_mode='resident', pilot_communicator_reused_by_rank=[True, True])
     with ExitStack() as stack:
         result = LocalPilotResult(stack, tmp_path / 'result')
 
@@ -241,14 +244,18 @@ def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, 
             folder.mkdir()
             (folder / 'states.json').write_bytes(data)
             result.capture(key, folder, report, layout_graph=graph)
-            clock[0] += 0.6
+            clock[0] += 0.10 if resident else 0.6
             return report
 
         key, proof = execution_selection.choose_execution(
             graph, ('current', push, pull), 'balanced', clock[0] + 110, launch,
             dense_domains={push: domain, pull: domain}, pilot_directory=tmp_path,
             capture_counts=result.confirm_direct_counts, direct_enumerated=True)
-        assert key == push and proof['final_round_skipped'] == 'LOCAL_DIRECT_COUNTS_SETUP_DOMINATES'
+        reason = 'LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE' if resident else 'LOCAL_DIRECT_COUNTS_SETUP_DOMINATES'
+        assert key == push and proof['final_round_skipped'] == reason
+        if resident:
+            drift = dict(report, pilot_communicator_reused_by_rank=[True, False])
+            assert not execution_selection.confirms_execution(dict(proof), drift)
         assert len(proof['attempts']) == 1 and not proof.get('selected_external_trial')
         held = result.retained[1] / 'states.json'
         held.write_bytes(b'{}')

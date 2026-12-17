@@ -248,7 +248,10 @@ again. It checks the graph, terminal samples, counts, executed codec,
 rank geometry, batches and queues. Look for `first_direct_probe` and
 `LOCAL_DIRECT_COUNTS_SETUP_DOMINATES` or `EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES`
 in `execution_selection`. The result is complete. Relative speed remains
-`UNVERIFIED`.
+`UNVERIFIED`. A local counts pilot can also use the live worker group.
+If every rank confirms communicator reuse and the entire trial takes at
+most 0.5 s, `LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE` allows publishing the
+same verified result even when setup is cheap.
 
 If the bounded startup traversal checked every edge (up to 12,000)
 and exhausted the graph, the engine can run the admitted reference

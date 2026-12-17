@@ -1662,11 +1662,27 @@ class BfsSession:
                                 varying_setting = MIXED_INTERVAL_ENV
                             pilot_selection = cold_selection if single_export else None
                             pilot_used = False
+                            first_probe_pending = True
 
                             def resident_setup(key, end):
                                 nonlocal pilot_selection
                                 from .owner_layout import _ResidentOwnerPilot
 
+                                # A stand-alone first probe can return the complete
+                                # result. Borrow the existing communicator without
+                                # replacing the pinned selection for later cohorts.
+                                if (first_probe_pending and allow_selected_only and retain_counts
+                                        and len(devices) > 1 and key in prepare and key != fallback
+                                        and fallback == "current" and preset == "balanced"):
+                                    from .execution_selection import _direct_counts_arm
+
+                                    if _direct_counts_arm(key) and configurations[key].memory.backend == "permutation_bitmap":
+                                        launch_env = prepare[key]()
+                                        group = generic_session.owner_pilot_selection(
+                                            native, devices, launch_env, resident_inventory,
+                                        ) if launch_env.get(_PACKET_ADDR) else None
+                                        if group:
+                                            return resident_inventory_for(group, launch_env, end, require_warm=True)
                                 if (key not in resident_arms or preset != "balanced"
                                         or not all(arm in candidates for arm in resident_arms)):
                                     return None, probe_inventory
@@ -1699,21 +1715,25 @@ class BfsSession:
                                     return None, probe_inventory
                                 if not pilot_selection:
                                     raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_RETIRED")
+                                return resident_inventory_for(
+                                    pilot_selection, prepare[key](), end,
+                                    require_warm=pilot_used or (save_all_states and not single_export),
+                                )
+
+                            def resident_inventory_for(group, launch_env, end, *, require_warm):
                                 if end - time.monotonic() < 0.8:
                                     raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
-                                launch_env = prepare[key]()
                                 fresh = generic_session.read_owner_pilot_inventory(
-                                    pilot_selection, launch_env, end, release_storage=pilot_used,
+                                    group, launch_env, end, release_storage=pilot_used,
                                 )
                                 warmed = fresh[0].get("nccl_warmed") if fresh else None
-                                require_warm = pilot_used or (save_all_states and not single_export)
                                 if (type(warmed) is not bool or require_warm and not warmed or single_export and warmed
                                         or generic_session.owner_pilot_selection(
                                             native, devices, launch_env, fresh, warmed=warmed,
-                                        ) != pilot_selection):
+                                        ) != group):
                                     raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_UNAVAILABLE")
                                 return _ResidentOwnerPilot(
-                                    None, pilot_selection, end - 0.40, phase_limit, communicator_warm=warmed,
+                                    None, group, end - 0.40, phase_limit, communicator_warm=warmed,
                                     save_all_states=save_all_states,
                                     enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
                                 ), fresh
@@ -1721,12 +1741,13 @@ class BfsSession:
                             first_archive = save_all_states and self._tune == "auto"
 
                             def probe(key, target, depth, end):
-                                nonlocal pilot_selection, pilot_used, first_archive
+                                nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
                                            if preset == "maxmemory" or sample_archive else nullcontext({}))
                                 with sampler as measured:
                                     if key in orbit_requests:
+                                        first_probe_pending = False
                                         actual = orbit_traverse(graph, target, native, env, devices,
                                                                 dict(orbit_requests[key], max_seconds=None,
                                                                      pilot_layers=depth + 1),
@@ -1736,7 +1757,10 @@ class BfsSession:
                                         memory = arm.memory
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
-                                        resident, arm_inventory = resident_setup(key, end)
+                                        try:
+                                            resident, arm_inventory = resident_setup(key, end)
+                                        finally:
+                                            first_probe_pending = False
                                         soft_profile_deadline = (
                                             key == "current" and preset == "balanced" and resident is None
                                             and memory.backend == "segmented24" and not save_all_states

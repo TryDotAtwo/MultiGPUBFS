@@ -108,7 +108,9 @@ _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
-_SHORT_DIRECT_COUNTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, _SHORT_LOCAL_DIRECT_COUNTS)
+_RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
+_LOCAL_DIRECT_RESULTS = (_SHORT_LOCAL_DIRECT_COUNTS, _RESIDENT_DIRECT_COUNTS)
+_SHORT_DIRECT_COUNTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS)
 _MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
@@ -1359,12 +1361,24 @@ def _first_direct_counts(candidates, domains, recipes):
     return min(eligible, key=lambda k: (domains[k], k != _MIXED_PUSH_ARM), default=None)
 
 
-def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None):
+def _reused_direct_group(row):
+    if not row or row.get("pilot_launch_mode") != "resident":
+        return False
+    ranks = row.get("pilot_communicator_reused_by_rank")
+    return isinstance(ranks, list) and len(ranks) > 1 and all(v is True for v in ranks)
+
+
+def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None, *, evidence=None):
     if preset == "balanced":
         if _direct_counts_arm(candidate):
             # A cheap first exact rank program already produced this query.
             # Charge the launch against its own observed traversal, without
             # claiming a speed comparison against an unexecuted reference.
+            # Reusing workers removes the setup cost itself. A complete
+            # sub-half-second resident call needs no further cold comparison.
+            if (contract == "LAYER_COUNTS" and external_trial is None and _reused_direct_group(evidence)
+                    and native is not None and _seconds(wall) and native <= wall <= 0.5):
+                return _RESIDENT_DIRECT_COUNTS
             if (contract == "LAYER_COUNTS"
                     and native is not None and native <= 0.5 and _seconds(wall)
                     and wall - native >= 2 * native):
@@ -1427,7 +1441,8 @@ def _completed_reference_result(selection, expected):
             and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
             and tuple(trial.get("layer_sizes", ())) == expected
             and wall is not None and selection["final_round_skipped"] == _completion_reason(
-                preset, key, expected, _seconds(trial.get("native_seconds")), wall, contract, trial.get("external_trial")))
+                preset, key, expected, _seconds(trial.get("native_seconds")), wall, contract,
+                trial.get("external_trial"), evidence=trial))
 
 
 def _launch_dominated_layout(reports, base, key, evidence, stamps):
@@ -2596,6 +2611,11 @@ def confirms_execution(selection, report):
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
             trial = selection["attempts"][0]
+            if selection.get("final_round_skipped") == _RESIDENT_DIRECT_COUNTS:
+                hits = trial.get("pilot_communicator_reused_by_rank")
+                if (not _reused_direct_group(report) or hits != report["pilot_communicator_reused_by_rank"]
+                        or len(hits) != report.get("world")):
+                    return False
             if (not _direct_counts_arm(selected) or selection.get("first_direct_probe") != selected
                     or type(domain) is not int or sum(expected) > domain
                     or any(not trial.get(field) or selection.get("selected_" + field) != trial[field]
@@ -3130,7 +3150,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 and (single_export or _completion_reason(
                                     preset, candidate, report["layer_sizes"],
                                     _seconds(report.get("bfs_seconds")), monotonic() - now, contract,
-                                    report.get("external_trial")))
+                                    report.get("external_trial"), evidence=report))
                                 and (not direct_first or (
                                     (base == "current") == ("external_trial" not in report) and
                                     _rank_geometry(report) and _admitted_batches(report)
@@ -3492,7 +3512,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     small_stop = "STARTUP_EDGE_SET_EXHAUSTED"
                 elif held_contract:
                     small_stop = _completion_reason(preset, candidate, sizes, native, attempt["wall_seconds"],
-                                                    held_contract, report.get("external_trial"))
+                                                    held_contract, report.get("external_trial"), evidence=report)
                 else:
                     small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
             if (direct_first and index > 0 and candidate == base and complete and states < _MIN_WORK

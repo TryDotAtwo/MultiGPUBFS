@@ -276,7 +276,7 @@ class LocalPilotResult:
         elif selection is None or selection.get("reused"):
             return None
         from copy import deepcopy
-        from .execution_selection import _SHORT_LOCAL_DIRECT_COUNTS, confirms_execution
+        from .execution_selection import _LOCAL_DIRECT_RESULTS, confirms_execution
 
         measured = selection.get("status") == "MEASURED"
         if measured:
@@ -290,7 +290,7 @@ class LocalPilotResult:
         if winner is None:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
         key, held, report = winner
-        if selection.get("final_round_skipped") == _SHORT_LOCAL_DIRECT_COUNTS:
+        if selection.get("final_round_skipped") in _LOCAL_DIRECT_RESULTS:
             from hashlib import sha256
 
             if (self._direct_counts is None or "external_trial" in report
