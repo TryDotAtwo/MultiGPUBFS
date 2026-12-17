@@ -156,6 +156,47 @@ def test_local_preseed_recovery_records_refusals_without_a_committed_root(tmp_pa
     assert runs == (checks if mapped_admitted else ["ranked_dense"])
 
 
+@pytest.mark.parametrize("failure", ["readmission", "launch", "after-improvement"])
+def test_fatal_counts_retry_keeps_history_and_last_verified_generation(tmp_path, failure):
+    arms, report = _workspace_case()
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "generation").write_text("current")
+    error = OSError("retry failed")
+    runs = []
+
+    def readmit(key, arm, quota):
+        if failure == "readmission":
+            raise error
+        return True, None
+
+    def launch(arm, target, seconds):
+        runs.append(arm)
+        target.mkdir()
+        if failure == "after-improvement" and len(runs) == 1:
+            (target / "generation").write_text("hash_capacity_geometry")
+            return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=[
+                dict(rank=0, resource_detail=dict(reason="segment_budget", completed_depth=2)), dict(rank=1)])
+        (target / "generation").write_text("unverified")
+        raise error
+
+    with pytest.raises(OSError) as failed:
+        local_recovery(output, report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                       launch, deadline=None, save_all_states=False, readmit=readmit, generators=8)
+    assert failed.value is error
+    improved = failure == "after-improvement"
+    assert len(runs) == (0 if failure == "readmission" else 1 + int(improved))
+    *previous, last = error.capacity_attempts
+    assert [a["completed_depth"] for a in previous] == ([1, 2] if improved else [1])
+    assert last == dict(candidate="hash_index_mapped" if improved else "hash_capacity_geometry",
+                        status="ERROR", reason="OSError", stage="READMISSION" if failure == "readmission" else "RETRY")
+    best = error.capacity_best_prefix
+    assert best["output"] == str(output) and best["candidate"] == previous[-1]["candidate"]
+    assert (output / "generation").read_text() == best["candidate"]
+    assert best["layer_sizes"] == ([1, 7, 9] if improved else [1, 7])
+    assert "capacity_recovery" not in report
+
+
 @pytest.mark.parametrize("case", ["stopped-prefix", "restart-tail", "matched"])
 def test_readmitted_recovery_keeps_full_layer_reference_until_publication(tmp_path, case):
     arms, report = _workspace_case()
@@ -187,9 +228,14 @@ def test_readmitted_recovery_keeps_full_layer_reference_until_publication(tmp_pa
         assert plan["speed_status"] == "UNVERIFIED"
         assert (output / "generation").read_text() == "replacement"
     else:
-        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH") as failed:
             recover()
         assert (output / "generation").read_text() == "original"
+        if case == "restart-tail":
+            retained, rejected = failed.value.capacity_attempts
+            assert retained["candidate"] == key and retained["completed_depth"] == 1
+            assert rejected["status"] == "ERROR" and "completed_depth" not in rejected
+            assert failed.value.capacity_best_prefix["layer_sizes"] == [1, 7]
     assert launches == ([] if case == "stopped-prefix" else [arms["current"]])
 
 

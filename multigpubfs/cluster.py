@@ -1554,7 +1554,8 @@ class Cluster:
         import shutil
         from .capacity_recovery import (
             annotate_recovery, archive_restart_eligible, attempt_record, capacity_stop, check_overlap,
-            check_recovery_reference, preseed_attempt, preseed_candidates, recovery_portfolio, recovery_selection,
+            check_recovery_reference, counts_retry_evidence, preseed_attempt, preseed_candidates, recovery_portfolio,
+            recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
         from .process_control import NativeGraphAdmissionError
@@ -1562,6 +1563,7 @@ class Cluster:
         rank, world = self.placement.rank, self.placement.world
         output = Path(output)
         selected = execution["selected"]
+        counts = None if archive is not None else output
         # Keep the reference distributed with the original choice even
         # after a longer partial restart replaces the selected storage.
         initial = execution
@@ -1652,7 +1654,9 @@ class Cluster:
                             if report is None:
                                 refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=blocked))
                             continue
-                    accepted, reason = admit(key, live, admission_end, quotas)
+                    with counts_retry_evidence(attempts + refusals, key, execution["selected"], report, counts,
+                                               stage="READMISSION"):
+                        accepted, reason = admit(key, live, admission_end, quotas)
                     if not accepted:
                         refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=reason))
                         continue
@@ -1676,39 +1680,40 @@ class Cluster:
             # including a failed rollback, for recovery and rank diagnostics.
             staging = Path(tempfile.mkdtemp(prefix=f"mgbfs-capacity-{proposal['token']}-r{rank}-", dir=output.parent))
             target = staging / "result"
-            try:
-                trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
-            except NativeGraphAdmissionError as error:
-                # A race with live pressure is recoverable only when the native
-                # store agreed on the same pre-seed refusal and drained every rank.
-                if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
-                    raise
-                if archive is not None:
-                    archive.require_preseed(target, error)
-                attempts.append(preseed_attempt(key, error.native_code))
-                retry, blocked, _ = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
-                continue
-            if report is not None:
-                check_overlap(report, trial)
-            elif (trial.get("graph_digest") != graph_digest or not trial.get("layer_sizes")
-                  or trial["layer_sizes"][0] != 1):
-                raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
-            check_recovery_reference(initial, trial)
-            attempts.append(attempt_record(key, trial))
-            if report is None and capacity_stop(trial):
-                # The first real traversal may stop after a committed layer.
-                # Its workspaces can now be resized using the observed cost.
-                pending, workspace = recovery_portfolio(
-                    trial, recovery_selection(execution, key, configs[key]), configs, admitted,
-                    save_all_states=archive is not None, generators=generators, env=env,
-                )
-                tried = {attempt["candidate"] for attempt in attempts}
-                pending = [candidate for candidate in pending if candidate not in tried]
-            candidate = archive.verify(target, trial, quota) if archive is not None else None
-            first = archive is not None and report is None
-            root_rows = (archive.first_root_rows(target, trial, graph_start)
-                         if first and trial["state_archive"]["layer_sizes"] else None)
-            retry, blocked, roots = agree(label + "/committed", key, trial, locator=candidate, root_rows=root_rows)
+            with counts_retry_evidence(attempts, key, execution["selected"], report, counts, stage="RETRY"):
+                try:
+                    trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
+                except NativeGraphAdmissionError as error:
+                    # A race with live pressure is recoverable only when the native
+                    # store agreed on the same pre-seed refusal and drained every rank.
+                    if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
+                        raise
+                    if archive is not None:
+                        archive.require_preseed(target, error)
+                    attempts.append(preseed_attempt(key, error.native_code))
+                    retry, blocked, _ = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
+                    continue
+                if report is not None:
+                    check_overlap(report, trial)
+                elif (trial.get("graph_digest") != graph_digest or not trial.get("layer_sizes")
+                      or trial["layer_sizes"][0] != 1):
+                    raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
+                check_recovery_reference(initial, trial)
+                attempts.append(attempt_record(key, trial))
+                if report is None and capacity_stop(trial):
+                    # The first real traversal may stop after a committed layer.
+                    # Its workspaces can now be resized using the observed cost.
+                    pending, workspace = recovery_portfolio(
+                        trial, recovery_selection(execution, key, configs[key]), configs, admitted,
+                        save_all_states=archive is not None, generators=generators, env=env,
+                    )
+                    tried = {attempt["candidate"] for attempt in attempts}
+                    pending = [candidate for candidate in pending if candidate not in tried]
+                candidate = archive.verify(target, trial, quota) if archive is not None else None
+                first = archive is not None and report is None
+                root_rows = (archive.first_root_rows(target, trial, graph_start)
+                             if first and trial["state_archive"]["layer_sizes"] else None)
+                retry, blocked, roots = agree(label + "/committed", key, trial, locator=candidate, root_rows=root_rows)
             if first and roots is None:
                 blocked = "ARCHIVE_RESTART_UNSEALED"
                 break

@@ -1072,6 +1072,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     raise
                 assert "CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH" in str(error)
                 assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
+                retained, rejected = error.capacity_attempts
+                assert retained["candidate"] == first and retained["completed_depth"] == 2
+                assert rejected == dict(candidate="ranked_dense", status="ERROR", stage="RETRY",
+                                        reason="RuntimeError")
+                assert error.capacity_best_prefix["output"] == str(target)
+                assert error.capacity_best_prefix["layer_sizes"] == layers[:3]
+                assert error.capacity_best_prefix["candidate"] == first
                 return
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:

@@ -1,5 +1,6 @@
 """Bounded exact retries after live memory refusal or a committed capacity stop."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -454,6 +455,34 @@ def annotate_recovery(report, attempts):
     return receipt
 
 
+@contextmanager
+def counts_retry_evidence(attempts, candidate, selected, retained, output, *, stage):
+    """Keep the last verified counts generation visible on a fatal retry error.
+
+    Never turn a broken launch or a disagreement into permission to continue.
+    A tentative receipt appended before a collective vote is not a verified
+    attempt. Archive transactions handle their own publication and rollback.
+    """
+    if output is None:
+        yield
+        return
+    previous = len(attempts)
+    try:
+        yield
+    except Exception as error:
+        failed = dict(candidate=candidate, stage=stage, status="ERROR",
+                      reason=getattr(error, "native_code", None) or type(error).__name__)
+        error.capacity_attempts = [*attempts[:previous], failed]
+        error.capacity_best_prefix = None
+        if retained is not None:
+            error.capacity_best_prefix = dict(
+                candidate=selected, output=str(output.absolute()), graph_digest=retained.get("graph_digest"),
+                states_sha256=retained.get("states_sha256"), completed_depth=len(retained["layer_sizes"]) - 1,
+                layer_sizes=list(retained["layer_sizes"]),
+            )
+        raise
+
+
 def _archive_restart_limits(width, report, volumes, history):
     """Keep the retained generation within any user cap and share live free space once."""
     from .host_memory import archive_finalization_reserve
@@ -703,6 +732,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     key = execution["selected"]
     plan = execution
     output = Path(output)
+    counts = None if save_all_states else output
     blocked = None
     if preseed_error is not None:
         if report is not None or readmit is None or not retired_preseed(output, preseed_error):
@@ -753,7 +783,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             launch_options["archive_budget"] = quota
         blocked = None
         if readmit is not None:
-            allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"))
+            with counts_retry_evidence(attempts, candidate, key, report, counts, stage="READMISSION"):
+                allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"))
             if not allowed:
                 attempts.append(dict(candidate=candidate, status="NOT_ADMITTED", reason=reason))
                 continue
@@ -764,28 +795,29 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     break
         with tempfile.TemporaryDirectory(prefix=".mgbfs-recovery-", dir=output.parent) as directory:
             trial = Path(directory) / "trial"
-            try:
-                result = launch(arm, trial, remaining, **launch_options)
-            except NativeGraphAdmissionError as exc:
-                if not retired_preseed(trial, exc, private_trial=True):
-                    raise
-                attempts.append(preseed_attempt(candidate, exc.native_code))
-                # The original committed stop still authorizes the remaining
-                # alternatives. Only a fully retired pre-seed generation can
-                # be followed by another live admission.
-                if readmit is not None and (preseed_error is not None or exc.drained_rank_output == trial.absolute()):
-                    continue
-                break
-            if report is not None:
-                check_overlap(report, result)
-            elif (not result.get("layer_sizes") or result["layer_sizes"][0] != 1
-                  or archive_graph is not None and result.get("graph_digest") != archive_graph.digest()
-                  or world is not None and result.get("world") != world):
-                raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
-            check_recovery_reference(execution, result)
-            if split and candidate == TMPFS_HISTORY_ARM:
-                _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
-            attempts.append(attempt_record(candidate, result))
+            with counts_retry_evidence(attempts, candidate, key, report, counts, stage="RETRY"):
+                try:
+                    result = launch(arm, trial, remaining, **launch_options)
+                except NativeGraphAdmissionError as exc:
+                    if not retired_preseed(trial, exc, private_trial=True):
+                        raise
+                    attempts.append(preseed_attempt(candidate, exc.native_code))
+                    # The original committed stop still authorizes the remaining
+                    # alternatives. Only a fully retired pre-seed generation can
+                    # be followed by another live admission.
+                    if readmit is not None and (preseed_error is not None or exc.drained_rank_output == trial.absolute()):
+                        continue
+                    break
+                if report is not None:
+                    check_overlap(report, result)
+                elif (not result.get("layer_sizes") or result["layer_sizes"][0] != 1
+                      or archive_graph is not None and result.get("graph_digest") != archive_graph.digest()
+                      or world is not None and result.get("world") != world):
+                    raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
+                check_recovery_reference(execution, result)
+                if split and candidate == TMPFS_HISTORY_ARM:
+                    _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
+                attempts.append(attempt_record(candidate, result))
             if save_all_states and report is not None and not archive_restart_eligible(report, result):
                 blocked = "ARCHIVE_RESTART_UNSEALED"
                 break
