@@ -266,6 +266,13 @@ unverified. On [two external ranks](https://github.com/TryDotAtwo/MultiGPUBFS-ar
 the 32,797-state counts query took 8.44 s with 11 full traversals and
 1.76 s with one. The selected plans sent different amounts of data.
 
+For larger external count queries, a complete first `balanced_default`
+trial can also end selection if native traversal takes at most 100 ms
+and measured overhead is at least four times the native duration.
+`EXTERNAL_COUNTS_SETUP_DOMINATES` records this decision. The coordinator
+checks the same publication contract. A partial result, a cached trial
+or a request to archive every state cannot take this shortcut.
+
 With `save_all_states=True`, each external rank holds its first complete
 archive privately until selection. A subsequent trial releases it before
 writing another archive. Each worker verifies its files and commits them
@@ -300,6 +307,10 @@ exception exposes `capacity_attempts`. Archive retries check current output
 quotas. External archive publication also verifies every rank index and a
 single matching seed across the ranks. Explicit plans and `balanced`
 propagate the refusal immediately.
+For count queries a fatal error in a later attempt still propagates.
+Inspect `capacity_attempts` on that error and `capacity_best_prefix`
+for the last accepted generation, or `None` before any committed layer.
+The latter carries the layer counts even when the caller used temporary files.
 When preflight excludes the requested reference, `NativeSelectionError`
 includes the admission status and native code if available. Inspect
 `error.selection["excluded"]` for the reasons for each excluded plan.
@@ -371,11 +382,20 @@ the cold reserve, the planner can request a bounded host-mapped Batch
 hash index before the first search. The host RAM budget is shared across
 ranks on the same node and both sides of a bidirectional search. The
 native plan must still fit on each GPU. `PRESELECT_MAPPED_INDEX` records
-one attempt. Explicit index limits take precedence.
+the initial placement. The first attempt retains ordinary packet queues
+when the estimated packet buffers fit in a quarter of the smallest warm
+headroom. Above that threshold, it bounds the queue before launch since
+a resource stop can make a cold restart impossible. This estimate guides
+batching. Every rank must still pass live memory admission.
+Explicit index and queue limits take precedence.
 
-When the first search uses a device index, `maxmemory` can retry a
-segmented Batch phase once after a `CUDA_MEMORY` stop. The retry
-starts from the original seed.
+After a confirmed `CUDA_MEMORY` stop, `maxmemory` can retry a segmented
+Batch phase once from the original seed. The new plan can tighten the
+packet cap even if the index was already mapped. The automatic cap is at
+least 2,048 rows and leaves room for every original label of one parent.
+The report preserves the original attempt and identifies the selected one.
+If the new plan fails RAM or disk admission before launching, the prior
+committed result remains available.
 It keeps the original generator IDs and direction, asks for a bounded
 host-mapped hash index and passes a fresh admission check on every rank.
 A typed memory refusal at admission can prompt a fresh plan before any

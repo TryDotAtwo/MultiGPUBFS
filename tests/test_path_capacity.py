@@ -236,7 +236,7 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search._launch_native_path(
-        GraphDefinition.permutation([[1, 0]] * 2051, [0, 1]), tmp_path, deadline=None,
+        GraphDefinition.permutation([[1, 0]] * (2051 if pinned == "stopped" else 1), [0, 1]), tmp_path, deadline=None,
         devices=(0, 1), executable="native", _native_env=resources, memory_preset=preset,
         _path_bidirectional=True, _path_targets=[(1, 0)], max_seconds=None,
     )
@@ -255,6 +255,9 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
         if pinned == "queue":
             assert jobs[0]["MGBFS_SEGMENT_QUEUE_CAP"] == "9001"
             assert "requested_queue_cap_rows" not in history["attempts"][0]
+        elif pinned == "stopped":
+            assert jobs[0]["MGBFS_SEGMENT_QUEUE_CAP"] == "262144"
+            assert history["attempts"][0]["requested_queue_cap_rows"] == 262144
         else:
             assert "MGBFS_SEGMENT_QUEUE_CAP" not in resources
             assert "MGBFS_SEGMENT_QUEUE_CAP" not in jobs[0]
@@ -263,6 +266,15 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
             assert history["mode"] == "RESTART_FROM_SEED"
             assert jobs[1]["MGBFS_SEGMENT_QUEUE_CAP"] == "2051"
             assert history["attempts"][1]["requested_queue_cap_rows"] == 2051
+
+
+def test_wide_path_queue_preserves_shorter_warm_admission():
+    risk = [{"warm_headroom_bytes": 4 << 30}, {"warm_headroom_bytes": 767 << 20}]
+    cap = path_capacity._warm_queue_cap
+    assert cap(risk, 2, 4, 136, False, 2048) is None
+    risk[1]["warm_headroom_bytes"] = 448 << 20
+    assert cap(risk, 2, 4, 136, False, 2048) == 8192
+    assert cap(risk, 2, 4, 136, False, None) is None
 
 
 def _window(output, depth, *, first_target=0):

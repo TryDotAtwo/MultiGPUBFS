@@ -230,6 +230,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
             initial = preselect_path_index(
                 inventory, native=options["executable"], env=env, world=world,
                 bidirectional=options["_path_bidirectional"], remaining=remaining, generator_count=graph.generator_count,
+                state_elements=graph.state_elements,
             )
             seconds = remaining()
             if seconds is not None and seconds <= 0:
