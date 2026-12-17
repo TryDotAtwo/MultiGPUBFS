@@ -21,7 +21,7 @@ def resources(monkeypatch):
     monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 128 << 20))
     monkeypatch.setattr(path_capacity, "cold_history_inventory", lambda path: dict(
         node="host", disk_bytes=1 << 30))
-    return {"MGBFS_SEGMENT_NEAREST_V1": "1", "MGBFS_SEGMENT_WINDOW_V1": "1"}
+    return {"MGBFS_SEGMENT_NEAREST_V1": "1"}
 
 
 def _nearest(*, found=False, reason="CUDA_MEMORY"):
@@ -96,6 +96,7 @@ def _window(output, depth):
 @pytest.mark.parametrize("scenario", ["complete", "shallower", "disk_limit", "deadline"])
 def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, resources, scenario):
     pytest.importorskip("pyarrow")
+    resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     graph = GraphDefinition.permutation([[0], [0]], [7])
     calls = []
 
@@ -151,6 +152,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def launch_rank(command, env, log):
         config = json.loads(Path(command[3]).read_text())
         assert config["max_seconds"] > 0
+        assert env["MGBFS_SEGMENT_NEAREST_V1"] == "1" and "MGBFS_SEGMENT_WINDOW_V1" not in env
         jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert jobs[-1] == admissions[-1]
         root = Path(command[6])
