@@ -1461,7 +1461,25 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
-def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_floor=None):
+def _first_layout_pair(candidates, recipes, domains, floor):
+    """Prefer an admitted direct comparison on the smallest certified domain."""
+    if type(floor) is not int or floor < _MIN_WORK:
+        return None
+    for key in candidates:
+        control = DENSE_LAYOUT_CONTROLS.get(key)
+        proposal = (recipes.get(key) or {}).get("coordinate_proposal")
+        if (control not in candidates or not proposal or not admission_only_execution_eligible(control)
+                or key in DENSE_COORDINATE_PULL_CONTROLS):
+            continue
+        if all(domains.get(k) == floor and recipes.get(k, {}).get("generation") == "direct"
+               and recipes[k].get("frontier_bits") == 3
+               and DENSE_COORDINATE_RECIPES[k].expansion == "push"
+               and not DENSE_COORDINATE_RECIPES[k].color_control for k in (control, key)):
+            return control, key
+    return None
+
+
+def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_floor=None, leading=False):
     """Stop a counts screen when a complete layout pair is cheaper than another launch.
 
     Compare two fresh traversals. A reference that timed out can only
@@ -1472,9 +1490,9 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
     if key not in DENSE_LAYOUT_CONTROLS or key in DENSE_COORDINATE_PULL_CONTROLS:
         return None
     control = _layout_control(key, evidence["candidates"])
-    if len({base, control, key}) != 3 or base not in reports or control not in reports:
+    if len({base, control, key}) != 3 or (base not in reports and not leading) or control not in reports:
         return None
-    reference, canonical, changed = (reports[k] for k in (base, control, key))
+    reference, canonical, changed = reports.get(base, {}), reports[control], reports[key]
     if any(row.get("scope") != "FULL_BFS" or row.get("reused_full_pilot")
            or row.get("comparison_excluded") or row.get("layer_sizes") != canonical.get("layer_sizes")
            or not _seconds(row.get("native_seconds")) or not _seconds(row.get("wall_seconds"))
@@ -1485,7 +1503,7 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
     slower = max(canonical["native_seconds"], changed["native_seconds"])
     overhead = min(row["wall_seconds"] - row["native_seconds"] for row in (canonical, changed))
     timed = reference.get("scope") == "MATCHED_PREFIX" and reference.get("reason") in _TIME_REASONS
-    if timed:
+    if timed or leading:
         # Require a decisive, directly paired improvement and no cheaper
         # certified domain waiting in the portfolio. Even saving the whole
         # winning traversal would not pay for the observed launch overhead.
@@ -1494,9 +1512,10 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
         sizes = canonical.get("layer_sizes")
         domains = evidence.get("coordinate_rank_domains") or {}
         best = changed["native_seconds"]
-        if (elapsed is None or elapsed < 2 * slower or not prefix or not sizes
-                or sizes[:len(prefix)] != prefix or len(prefix) >= len(sizes)
-                or domain_floor is None or domains.get(key) != domain_floor
+        if timed and (elapsed is None or elapsed < 2 * slower or not prefix or not sizes
+                      or sizes[:len(prefix)] != prefix or len(prefix) >= len(sizes)):
+            return None
+        if (domain_floor is None or domains.get(key) != domain_floor
                 or domains.get(control) != domain_floor or overhead < best
                 or canonical["native_seconds"] < 2 * best
                 or any(row.get("scope") == "FULL_BFS" and (_seconds(row.get("native_seconds")) or 0) < best
@@ -1507,14 +1526,14 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
           or 2 * slower > reference["native_seconds"] or overhead < _LAUNCH_OVERHEAD_RATIO * slower):
         return None
     comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
-    if timed and not isinstance(comparison, dict):
+    if (timed or leading) and not isinstance(comparison, dict):
         return None
     if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
         return None
     # Conflicting timings disqualify the proposed layout in _choose_measured.
     # The canonical traversal still provides the same upper bound on what
     # another launch can save. Keep these two decisions independent.
-    return dict(reference=base, reference_scope=reference["scope"], canonical=control, layout=key,
+    return dict(reference=base, reference_scope=reference.get("scope", "DEFERRED"), canonical=control, layout=key,
                 layout_timing_eligible=isinstance(comparison, dict),
                 minimum_launch_seconds=overhead, slower_native_seconds=slower)
 
@@ -3139,6 +3158,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if direct_first:
         order = (direct_key, *(key for key in order if key != direct_key))
         evidence["first_direct_probe"] = direct_key
+    leading = None
+    if (adaptive_layout_screen and retain_direct and not save_all_states and preset == "balanced"
+            and not admitted_fallback and not pull_cohort and first_probe not in candidates
+            and allow_small_completion and base in ("balanced_default", "current")):
+        pair = _first_layout_pair(candidates, recipes, product_domains, portfolio_domain_floor)
+        if pair and (not direct_first or pair[0] == direct_key):
+            leading = pair
+            # Reserve the ordinary reference's share. Only move the second
+            # trial ahead of it if the canonical run really finishes.
+            order = [pair[0], *(k for k in order if k != pair[0])]
+            evidence["first_layout_pair"] = list(pair)
     adjacent_domain = dense_domains.get(CYCLIC_ADJACENT_PREFILTER_ARM)
     if adjacent_domain is not None and CYCLIC_ADJACENT_PREFILTER_ARM in candidates:
         evidence["cyclic_adjacent_rank_domain"] = adjacent_domain
@@ -3687,8 +3717,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 continue
             reports[candidate] = attempt
             if adaptive_layout_screen and preset == "balanced" and not save_all_states and complete:
+                if leading and index == 0 and candidate == leading[0] and not small_stop:
+                    order.remove(leading[1])
+                    order.insert(1, leading[1])
+                first_pair = bool(leading and index == 1 and candidate == leading[1] and base not in reports)
                 cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps,
-                                                domain_floor=portfolio_domain_floor)
+                                                domain_floor=portfolio_domain_floor, leading=first_pair)
+                if cost is not None and first_pair:
+                    selected, decision = _choose_measured(
+                        preset, [reports[k] for k in leading], dict(evidence), stamps)
+                    if (selected == candidate and decision["status"] == "MEASURED"
+                            and decision.get("scope") == "FULL_BFS"):
+                        decision.pop("speed_status", None)
+                        decision.update(completed_layout_screen=cost,
+                                        unmeasured_baseline=dict(candidate=base, reason="DEFERRED_BY_LAYOUT_COST"))
+                        return finish(selected, decision)
+                    cost = None
                 if cost is not None:
                     evidence["completed_layout_screen"] = cost
                     break

@@ -3183,7 +3183,7 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
-def test_phase_interval_matches_only_the_installed_owner_pair():
+def test_phase_interval_matches_only_the_installed_owner_pair(monkeypatch):
     from dataclasses import replace
     from multigpubfs.memory_admission import (
         DENSE_CYCLIC_PHASE_ARM as control, DENSE_PHASE_INTERVAL_ARM as interval, DENSE_COORDINATE_RECIPES,
@@ -3216,6 +3216,30 @@ def test_phase_interval_matches_only_the_installed_owner_pair():
     assert confirms_execution(evidence, report)
     report["segment_memory_by_rank"][1]["bitmap_owner_layout"] = "cyclic"
     assert not confirms_execution(evidence, report)
+
+    from multigpubfs import execution_selection as es
+    clock = [0.]
+    calls = []
+    monkeypatch.setattr(es, "monotonic", lambda: clock[0])
+    plans[interval]["coordinate_proposal"] = {"model_target": "MIXED_RANK_OWNER_CUT"}
+
+    def complete(key, out, depth, end):
+        assert key in plans
+        calls.append(key)
+        result = launch(key, out, 24, end)
+        clock[0] += 1.25 + result["bfs_seconds"]
+        return dict(result, status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, bounded = choose_execution(
+        _binary_graph(24), ("balanced_default", control, interval, "other"), "balanced", 110, complete,
+        dense_domains={key: domain for key in plans}, dense_recipes=plans,
+        adaptive_layout_screen=True, capture_counts=lambda *_: False,
+    )
+    assert calls == [control, interval] and selected == interval
+    assert bounded["completed_layout_screen"]["reference_scope"] == "DEFERRED"
+    assert bounded["unmeasured_baseline"]["reason"] == "DEFERRED_BY_LAYOUT_COST"
+    assert bounded["screening_deferred_candidates"] == ["balanced_default", "other"]
+    assert es._first_layout_pair(tuple(plans), plans, {k:domain for k in plans}, domain // 2) is None
 
 
 def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_program():
