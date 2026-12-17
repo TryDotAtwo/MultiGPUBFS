@@ -1347,8 +1347,14 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # save. This works across codecs with very different widths and degrees.
     reference = (candidate == "current" and external_trial is None
                  or candidate == "balanced_default" and contract in _CAPACITY_COMPLETIONS and external_trial == 0)
+    # External archive trial zero has its real output staged at every rank.
+    # If the measured launch overhead alone covers another full BFS, keep
+    # that answer. Capture and publication still verify all rank manifests.
+    held_external_archive = (contract == "STATE_ARCHIVE" and candidate == "balanced_default"
+                             and type(external_trial) is int and external_trial == 0)
+    ratio = 1 if held_external_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
-            and _seconds(wall) and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
+            and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
     return None
 

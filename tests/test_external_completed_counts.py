@@ -249,6 +249,9 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
     preset = "maxmemory" if case == "maxmemory" else "balanced"
     if preset == "maxmemory":
         proof.update(completed_pilot_preset=preset, final_round_skipped='CAPACITY_ARCHIVE_LAUNCH_DOMINATED')
+        # This archive was retained on both ranks. One launch costs as much
+        # as a full traversal, below the usual 16x threshold for counts.
+        proof['attempts'][0]['wall_seconds'] = 2 * held['report']['bfs_seconds']
     votes = {}
     store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
 
@@ -259,6 +262,13 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
         return external_archive_pilot.publish_external_archive(
             graph, outputs[rank], choice, part, rank=rank, preset=preset, store=store, prefix='job/4/')
 
+    if case == 'maxmemory':
+        trial = proof['attempts'][0]
+        for change in (dict(wall_seconds=1.99 * trial['native_seconds']), dict(reused_full_pilot=True),
+                       dict(external_trial=1), dict(scope='MATCHED_PREFIX')):
+            with pytest.raises(NativeSelectionError):
+                publish(1, dict(proof, attempts=[dict(trial, **change)]))
+        assert not votes and not outputs[1].exists()
     if case == 'complete':
         for override in (dict(reused=True), dict(selected_external_trial=1),
                          dict(requested_result_contract='LAYER_COUNTS'), dict(completed_pilot_preset='maxmemory'),
