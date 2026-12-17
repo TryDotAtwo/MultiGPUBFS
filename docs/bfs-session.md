@@ -251,7 +251,7 @@ same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
 In a warm local session an isolated pilot can need more VRAM than the
-running NCCL group. For automatic balanced counts, if the cold reserve
+running NCCL group. For automatic balanced requests, if the cold reserve
 alone exceeds free memory on a rank, the selector can launch the already
 admitted reference on the same compatible workers. The report includes
 `resident_admission_by_rank` and the pilot skip reason. Live production
@@ -290,6 +290,22 @@ first. A smaller queue and a host index require fresh admission on a
 capacity retry. An aborted communicator cannot be reused. Check
 `execution_selection.resident_hash_plan` for both queue sizes and the
 host budget. An admission decision alone provides no speed evidence.
+
+For local maxmemory exports, a separate pilot also needs space for its
+CUDA context and routing buffers. When space above the cold reserve is
+smaller than one warm reserve (capped at 256 MiB), the selector checks
+the hybrid and mapped plans on the existing group. If both pass, it can
+skip isolated trials with `ISOLATED_ARCHIVE_LOW_HEADROOM`. This scheduling
+hint leaves the native allocation checks and disk budget unchanged.
+In the [warm export comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8364bda73c12539b937656ee2fdc82f78365d1c1/docs/acceptance/2026-12-17-projected-archive-3060#full-state-export-at-the-same-memory-pressure),
+the former request failed before traversal. The revised request returned
+all 131,079 original matrices in 19 layers. Relative speed is unverified.
+
+The capacity log treats a failure to grow the exact hash directory or
+allocate its device view as a metadata capacity stop only when the native
+report identifies the last committed depth. Maxmemory can then readmit
+a smaller workspace. A cancellation or an I/O error cannot trigger that
+retry.
 
 The [warm two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3437ad210915836e611c0057e5a6fda64bb59b92/docs/acceptance/2026-12-17-projected-archive-3060#completing-a-graph-under-pressure)
 reused the same device pair and pressure. With 32,768 queue entries
