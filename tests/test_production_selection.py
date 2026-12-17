@@ -31,6 +31,37 @@ def test_external_owner_readmission_never_replaces_winner(admission):
                                 else "OWNER_LAYOUT_RESIDENT_GEOMETRY_CHANGED")
 
 
+def test_local_measured_owner_refusal_preserves_native_error(tmp_path, monkeypatch):
+    from time import monotonic
+    from multigpubfs import generic_session, launch, owner_layout, profile_selection
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    baseline = dict(devices=[0, 1], inventory=[{}, {}], additional_reserve_bytes=0,
+                    plan=dict(shards=1, batch=8192))
+    monkeypatch.setattr(generic_session, "owner_pilot_selection", lambda *a: None)
+    monkeypatch.setattr(profile_selection, "local_profile_hardware", lambda *a: None)
+    monkeypatch.setattr(owner_layout, "read_owner_profile", lambda *a, **kw: None)
+    monkeypatch.setattr(owner_layout, "rank_layout_candidates", lambda *a, **kw: ("lex-rank-interval", {}))
+
+    def admit(cmd, env, end):
+        if cmd[1] == "graph-plan":
+            return baseline
+        raise NativeGraphAdmissionError("BITMAP_DOMAIN_NO_VRAM", "BITMAP_DOMAIN_NO_VRAM")
+
+    def pilot(*args, bitmap_owner_layout, **kwargs):
+        row = dict(admitted_batch=8192, actual_queue_capacity=4096, owner_lanes=1)
+        return dict(plan=baseline["plan"], layer_sizes=[1, 20, 400, 2000, 5000],
+                    layer_seconds=[2 if bitmap_owner_layout == "cyclic" else 1] * 4,
+                    segment_memory_by_rank=[row, row], reason="PROFILE_LAYER_LIMIT")
+
+    monkeypatch.setattr(owner_layout, "_admit_local_query", admit)
+    monkeypatch.setattr(launch, "run_graph", pilot)
+    with pytest.raises(NativeGraphAdmissionError, match="BITMAP_DOMAIN_NO_VRAM"):
+        owner_layout.select_local_owner(object(), "native", {}, baseline,
+                                        ["native", "graph-info", "graph", "0,1"],
+                                        tmp_path, "balanced", monotonic() + 5)
+
+
 def test_failed_pilot_cannot_authorize_an_unobserved_plan():
     attempt = dict(candidate="current", reason="ExternalTrialUnavailable",
                    external_trial_failure=dict(index=0, reason="RANK_EXIT"))

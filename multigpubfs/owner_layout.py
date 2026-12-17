@@ -593,21 +593,6 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         receipt["pilot_admitted_batches_by_rank"] = [row["admitted_batch"] for row in actual_geometry]
         receipt["pilot_actual_geometry_by_rank"] = actual_geometry
         option, receipt = select_measured_owner([reports[0]], [reports[1]], chosen, receipt)
-        if option != "cyclic":
-            stage = "winning-admission"
-            if selection is not None:
-                fresh_inventory = read_owner_pilot_inventory(selection, alternative_env, deadline)
-                if any(row.get("nccl_warmed") is not True for row in fresh_inventory):
-                    return result("cyclic", dict(receipt, status="OWNER_LAYOUT_RESIDENT_PILOT_NOT_REUSED"), baseline)
-                alternative = admit_with_inventory(fresh_inventory, "refreshed", alternative_env, deadline)
-            else:
-                alternative = _admit_local_query(command, alternative_env, deadline)
-            if matching_owner_geometry(baseline, alternative):
-                selected = result(option, receipt, alternative)
-                with profile_budget(deadline):
-                    write_owner_profile(cache, selected[1])
-                return selected
-            receipt = dict(receipt, status="OWNER_LAYOUT_GEOMETRY_CHANGED")
     except (NativeGraphAdmissionError, ProfileBudgetExpired) as error:
         code = error.native_code if isinstance(error, NativeGraphAdmissionError) else "AUTOTUNE_STARTUP_DEADLINE"
         receipt = dict(receipt, status="OWNER_LAYOUT_ADMISSION_OR_DEADLINE",
@@ -616,6 +601,23 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         if str(error) != "AUTOTUNE_PILOT_WALL_DEADLINE":
             raise
         receipt = dict(receipt, status="OWNER_LAYOUT_PILOT_INCONCLUSIVE")
+    else:
+        # After the comparison a rejected winner must stop the request.
+        # Keep live admission outside the optional candidate-probe handlers.
+        if option != "cyclic":
+            if selection is not None:
+                fresh_inventory = read_owner_pilot_inventory(selection, alternative_env, deadline)
+                if len(fresh_inventory) != world or any(row.get("nccl_warmed") is not True for row in fresh_inventory):
+                    raise RuntimeError("OWNER_LAYOUT_RESIDENT_PILOT_NOT_REUSED")
+                alternative = admit_with_inventory(fresh_inventory, "refreshed", alternative_env, deadline)
+            else:
+                alternative = _admit_local_query(command, alternative_env, deadline)
+            if not matching_owner_geometry(baseline, alternative):
+                raise RuntimeError("OWNER_LAYOUT_RESIDENT_GEOMETRY_CHANGED")
+            selected = result(option, receipt, alternative)
+            with profile_budget(deadline):
+                write_owner_profile(cache, selected[1])
+            return selected
     selected = result("cyclic", receipt, baseline)
     with profile_budget(deadline):
         write_owner_profile(cache, selected[1])
