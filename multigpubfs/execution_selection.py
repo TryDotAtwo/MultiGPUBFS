@@ -111,7 +111,9 @@ _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
 _LOCAL_DIRECT_RESULTS = (_SHORT_LOCAL_DIRECT_COUNTS, _RESIDENT_DIRECT_COUNTS)
 _SHORT_LOCAL_DIRECT_ARCHIVE = "LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES"
-_SHORT_DIRECT_RESULTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS, _SHORT_LOCAL_DIRECT_ARCHIVE)
+_RESIDENT_DIRECT_ARCHIVE = "LOCAL_RESIDENT_DIRECT_ARCHIVE_COMPLETE"
+_SHORT_DIRECT_RESULTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS,
+                         _SHORT_LOCAL_DIRECT_ARCHIVE, _RESIDENT_DIRECT_ARCHIVE)
 _MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
@@ -1377,9 +1379,9 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             # claiming a speed comparison against an unexecuted reference.
             # Reusing workers removes the setup cost itself. A complete
             # sub-half-second resident call needs no further cold comparison.
-            if (contract == "LAYER_COUNTS" and external_trial is None and _reused_direct_group(evidence)
+            if (contract in ("LAYER_COUNTS", "STATE_ARCHIVE") and external_trial is None and _reused_direct_group(evidence)
                     and native is not None and _seconds(wall) and native <= wall <= 0.5):
-                return _RESIDENT_DIRECT_COUNTS
+                return _RESIDENT_DIRECT_ARCHIVE if contract == "STATE_ARCHIVE" else _RESIDENT_DIRECT_COUNTS
             if (native is not None and native <= 0.5 and _seconds(wall)
                     and wall - native >= 2 * native):
                 if contract == "STATE_ARCHIVE" and external_trial is None:
@@ -2613,7 +2615,7 @@ def confirms_execution(selection, report):
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
             trial = selection["attempts"][0]
-            if selection.get("final_round_skipped") == _RESIDENT_DIRECT_COUNTS:
+            if selection.get("final_round_skipped") in (_RESIDENT_DIRECT_COUNTS, _RESIDENT_DIRECT_ARCHIVE):
                 hits = trial.get("pilot_communicator_reused_by_rank")
                 if (not _reused_direct_group(report) or hits != report["pilot_communicator_reused_by_rank"]
                         or len(hits) != report.get("world")):

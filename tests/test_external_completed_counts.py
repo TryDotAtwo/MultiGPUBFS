@@ -267,7 +267,8 @@ def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, 
         assert (tmp_path / 'result' / 'states.json').read_bytes() == data
 
 
-def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resident", (False, True))
+def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeypatch, resident):
     graph, admission, ranks = _mixed_counts_trial()
     push, pull = execution_selection._MIXED_PUSH_ARM, execution_selection._MIXED_PULL_ARM
     clock = [monotonic()]
@@ -277,11 +278,13 @@ def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeyp
     report = dict(admission, segment_memory_by_rank=[row['segment_memory'] for row in ranks],
                   status='COMPLETE', reason='FRONTIER_EXHAUSTED', backend=ranks[0]['backend'],
                   world=2, layer_sizes=sizes, state_archive=archive, bfs_seconds=0.07, owner_cuts=None)
+    if resident:
+        report.update(pilot_launch_mode='resident', pilot_communicator_reused_by_rank=[True, True])
     held = []
 
     def launch(key, folder, *_):
         assert key == push and not held
-        clock[0] += 0.6
+        clock[0] += 0.1 if resident else 0.6
         return report
 
     def capture(source, key, folder, actual):
@@ -293,7 +296,11 @@ def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeyp
         dense_domains={push: sum(sizes), pull: sum(sizes)}, pilot_directory=tmp_path,
         capture_archive=capture, save_all_states=True, direct_enumerated=True)
     assert held == [(graph, push, report)] and key == push
-    assert proof['final_round_skipped'] == 'LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES'
+    reason = 'LOCAL_RESIDENT_DIRECT_ARCHIVE_COMPLETE' if resident else 'LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES'
+    assert proof['final_round_skipped'] == reason
+    if resident:
+        drift = dict(report, pilot_communicator_reused_by_rank=[True, False])
+        assert not execution_selection.confirms_execution(dict(proof), drift)
     assert proof['speed_status'] == 'UNVERIFIED' and len(proof['attempts']) == 1
     assert execution_selection.confirms_execution(dict(proof), report)
     for invalid in (None, dict(archive, layer_sizes=sizes[:-1]), dict(archive, archive_status='INCOMPLETE')):

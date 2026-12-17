@@ -1670,7 +1670,10 @@ class BfsSession:
                                 # A stand-alone first probe can return the complete
                                 # result. Borrow the existing communicator without
                                 # replacing the pinned selection for later cohorts.
-                                if (first_probe_pending and allow_selected_only and retain_counts
+                                direct_export = (save_all_states and self._tune == "auto" and not safe_fallback
+                                                 and admitted.get("current") is True
+                                                 and capabilities.get("bitmap_dense_product_archive_v1") is True)
+                                if (first_probe_pending and allow_selected_only and (retain_counts or direct_export)
                                         and len(devices) > 1 and key in prepare and key != fallback
                                         and fallback == "current" and preset == "balanced"):
                                     from .execution_selection import _direct_counts_arm
@@ -1681,7 +1684,8 @@ class BfsSession:
                                             native, devices, launch_env, resident_inventory,
                                         ) if launch_env.get(_PACKET_ADDR) else None
                                         if group:
-                                            return resident_inventory_for(group, launch_env, end, require_warm=True)
+                                            return resident_inventory_for(group, launch_env, end, require_warm=True,
+                                                                          direct_archive=direct_export)
                                 if (key not in resident_arms or preset != "balanced"
                                         or not all(arm in candidates for arm in resident_arms)):
                                     return None, probe_inventory
@@ -1719,7 +1723,7 @@ class BfsSession:
                                     require_warm=pilot_used or (save_all_states and not single_export),
                                 )
 
-                            def resident_inventory_for(group, launch_env, end, *, require_warm):
+                            def resident_inventory_for(group, launch_env, end, *, require_warm, direct_archive=False):
                                 from .owner_layout import _ResidentOwnerPilot
 
                                 if end - time.monotonic() < 0.8:
@@ -1737,6 +1741,7 @@ class BfsSession:
                                     None, group, end - 0.40, phase_limit, communicator_warm=warmed,
                                     save_all_states=save_all_states,
                                     enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
+                                    direct_archive=direct_archive,
                                 ), fresh
 
                             first_archive = save_all_states and self._tune == "auto"

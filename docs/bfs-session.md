@@ -271,6 +271,9 @@ direct Push traversal under the same 0.5 s native and 2× overhead limits.
 destination filesystem. Each rank must match the admitted geometry and
 the published layer sizes. A time limit, a partial archive or a failed
 write cannot qualify. The result carries no comparative speed claim.
+With a compatible warm multi-GPU group, the first direct export can reuse
+the communicator. `LOCAL_RESIDENT_DIRECT_ARCHIVE_COMPLETE` requires all
+ranks to confirm reuse and the entire pilot to finish within 0.5 s.
 
 If the bounded startup traversal checked every edge (up to 12,000)
 and exhausted the graph, the engine can run the admitted reference
