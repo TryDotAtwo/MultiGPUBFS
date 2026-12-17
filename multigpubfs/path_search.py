@@ -1027,6 +1027,10 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
             product = MatrixTranslationProductLayers.compile(graph, check=deadline_check)
             if product is None:
                 product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
+            if product is None:
+                from .affine_product import compile_affine_phase_product
+
+                product = compile_affine_phase_product(graph, check=deadline_check)
             check()
     except _Stopped:
         return {"_selection_timed_out": True}

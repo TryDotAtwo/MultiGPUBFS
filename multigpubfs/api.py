@@ -549,6 +549,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
+            "analytic_affine_phase_product": "CERTIFIED_AFFINE_PHASE_FACTORS",
         }[backend],
     })
 
@@ -1035,6 +1036,10 @@ class BfsSession:
                                 paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
                             if paths is None:
                                 paths = MatrixBlockProductLayers.compile(graph, check=check_analysis)
+                            if paths is None:
+                                from .affine_product import compile_affine_phase_product
+
+                                paths = compile_affine_phase_product(graph, check=check_analysis)
                             if paths is not None:
                                 backend = getattr(paths, "backend", "analytic_xor")
                         except ProfileBudgetExpired:

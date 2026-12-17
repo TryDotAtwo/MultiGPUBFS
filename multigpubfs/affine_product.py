@@ -1,9 +1,12 @@
-"""Find independent directed factors hidden by the physical matrix coordinates."""
+"""Find independent directed factors in certified affine representations."""
 
 from dataclasses import dataclass
 from struct import Struct
 
-from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _matvec, compile_matrix_coordinates
+from .affine_coordinates import (
+    AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _matvec,
+    compile_cyclic_phase_coordinates, compile_matrix_coordinates,
+)
 from .graph_definition import I64_MAX
 from .matrix_coordinates import _inverse, _product, _rref, _transpose
 from . import workload_geometry as geometry
@@ -91,6 +94,22 @@ class _ProjectedProduct(geometry.MatrixBlockProductLayers):
                 yield distance, index, target, local
 
 
+@dataclass(frozen=True)
+class _PhaseProduct(_ProjectedProduct):
+    backend = "analytic_affine_phase_product"
+
+    def packed_archive_reader(self):
+        # The lift produces phase numbers. They are not the archive's
+        # original signed symbols, even if the two widths happen to agree.
+        return None
+
+    def iter_layer_states(self, depth):
+        # The parent has already applied origin + B D q in ambient phase
+        # space. Restore the full repeated words and fixed coordinates.
+        for phases in super().iter_layer_states(depth):
+            yield self.coordinates._decode_state(phases)
+
+
 def _change_of_basis(codec, budget):
     """Select independent directions from each label's possible displacements.
 
@@ -122,7 +141,7 @@ def _change_of_basis(codec, budget):
     return basis, projection
 
 
-def _compile(codec, check):
+def _compile(codec, check, product_type=_ProjectedProduct):
     p, n = codec.prime, len(codec.basis)
     if n < 2 or n + 1 > geometry._INDEPENDENT_MAX_WIDTH:
         return None
@@ -166,8 +185,8 @@ def _compile(codec, check):
     )
     if blocks is None:
         return None
-    return _ProjectedProduct(blocks.start, blocks.components, blocks.moves_by_label, blocks.sizes, blocks.domain,
-                             p, codec, projection, lift)
+    return product_type(blocks.start, blocks.components, blocks.moves_by_label, blocks.sizes, blocks.domain,
+                        p, codec, projection, lift)
 
 
 def compile_affine_product(graph, check):
@@ -180,5 +199,24 @@ def compile_affine_product(graph, check):
         codec = compile_matrix_coordinates(graph, precompress=False, check=check,
                                            maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
         return None if codec is None else _compile(codec, check)
+    except AffineBudgetExceeded:
+        return None
+
+
+def compile_affine_phase_product(graph, check=None):
+    """Factor fully certified actions on cyclic words of a common prime period."""
+    width, labels = graph.state_elements, graph.generator_count
+    # Each variable phase occupies at least two physical positions. Bound
+    # the adapter's dense local maps before any of them can be materialized.
+    if (width < 4 or width > geometry._INDEPENDENT_MAX_WIDTH or labels < 2
+            or (width // 2) ** 2 * labels > geometry._INDEPENDENT_SCAN_WORK):
+        return None
+    check = check if check is not None else lambda: None
+    check()
+    try:
+        codec = compile_cyclic_phase_coordinates(graph, check=check, maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
+        if codec is None or codec.local_verification != "COMPLETE":
+            return None
+        return _compile(codec, check, _PhaseProduct)
     except AffineBudgetExceeded:
         return None
