@@ -1055,6 +1055,20 @@ class BfsSession:
                             graph, paths, output, preset, started, deadline,
                             save_all_states=save_all_states, backend=backend,
                         )
+            # Only the coordinator lowers the request. External ranks receive
+            # the same graph through the normal launch and identity exchange.
+            from .traversal_coordinates import (
+                compile_traversal_coordinates, projected_output, restore_traversal_counts,
+            )
+            public_graph, public_output = graph, output
+            graph, coordinates = compile_traversal_coordinates(
+                public_graph, preset=preset, save_all_states=save_all_states,
+                tune=self._tune, native_options=manual, registry=self._profile_registry,
+                deadline=selection_deadline, output=public_output,
+            )
+            if coordinates is not None:
+                output = pilot_scope.enter_context(projected_output(public_graph, graph, public_output, coordinates))
+
             # A segmented traversal trims the previous request's inactive
             # pool at entry. Across presets, do that before *any* inventory,
             # isolated pilot or NVML window. Same-preset hits keep their arena.
@@ -1067,7 +1081,9 @@ class BfsSession:
                 self._resident_bfs_preset = (
                     preset if policy["memory_backend"] in ("segmented24", "permutation_bitmap") else None
                 )
-                return _traversal_result(graph, output, report, policy)
+                report = restore_traversal_counts(public_graph, graph, output, report, coordinates)
+                result = _traversal_result(public_graph, output, report, policy)
+                return replace(result, output=public_output) if coordinates is not None else result
 
             if cluster is not None:
                 settings = {"native_options": manual} if manual else {}

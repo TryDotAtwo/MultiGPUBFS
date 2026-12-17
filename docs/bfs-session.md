@@ -237,6 +237,20 @@ a confirmed storage stop can trigger another admitted storage plan on the
 same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
+For automatic `maxmemory` counts, the coordinator can factor a matrix start
+as `X = X[:, J] C`. Each generator multiplies on the left, so the same
+reconstruction applies at every depth when the arithmetic certificate holds.
+The native ranks store and exchange the selected columns. The coordinator
+restores the original graph and terminal samples before publishing the result,
+including a retained prefix after a failed retry. The report records the
+projection in `native_traversal_coordinates`. Rank receipts describe the
+actual compact graph. An explicit plan, a Registry profile or
+`save_all_states=True` keeps the original representation.
+
+When a `maxmemory` window cannot reserve RAM or disk after proving the
+shortest distance, its result retains that distance and the witness.
+Window coverage starts only once a whole length has been written.
+
 With local automatic `maxmemory`, the first admitted reference pilot may
 finish the entire request. If measured time outside native BFS is at least
 16 times the traversal time, the selector can publish this verified result

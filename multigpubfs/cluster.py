@@ -18,7 +18,7 @@ import time
 
 from .execution_cache import (
     archive_pilot_failed, cache_pressure_policy as _cache_pressure_policy, execution_pressure,
-    record_pressure_replay, recovered_execution, remember_execution,
+    coordinate_scope, record_pressure_replay, recovered_execution, remember_execution,
 )
 from .network_control import ControlStore
 
@@ -1133,7 +1133,7 @@ class Cluster:
                             if volumes and history:
                                 history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
                             execution_cache_key = json.dumps([
-                                graph.digest(), job["graph"].get("expected_max_unique_states"),
+                                graph.digest(), job["graph"].get("expected_max_unique_states"), coordinate_scope.get(),
                                 preset, job["max_seconds"], fallback, artifacts, recipes,
                                 output_contract.value, [row["identity"] for row in volumes] if volumes else None,
                                 sorted(preflight["features"]), sorted(preflight["strategies"]),

@@ -1,7 +1,13 @@
 """Admission rules shared by local and external execution profiles."""
 
+from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
+
+# Two different public inputs can lower to the very same native graph.
+# Partition the coordinator's local, external and batch measurements by
+# the public input and the codec. Native worker identities stay physical.
+coordinate_scope = ContextVar("mgbfs_coordinate_scope", default=None)
 
 
 def local_request_identity(request, runtime, configuration, budget):
@@ -11,7 +17,8 @@ def local_request_identity(request, runtime, configuration, budget):
     return (sha256(request.graph_json.encode()).digest(), request.preset, request.tune,
             request.output, request.options_json, request.max_seconds, budget,
             request.world, request.compact_allowed, request.same_host, request.rank_nodes,
-            sha256(request.capabilities_json.encode()).digest(), runtime, configuration)
+            sha256(request.capabilities_json.encode()).digest(), runtime, configuration,
+            coordinate_scope.get())
 
 
 def selected_only_eligible(selection, arm, geometry):

@@ -2,6 +2,8 @@
 
 import json
 
+from .execution_cache import coordinate_scope
+
 _SESSION_PROFILES = 16
 _MIN_DEPTH = 4
 _MIN_POST_WARMUP_STATES = 32768
@@ -37,7 +39,7 @@ def batch_profile_key(identity, env, inventory, baseline):
                 if key.startswith(("NCCL_", "CUDA_", "MGBFS_GENERIC_"))
                 or key == "MGBFS_PROFILE_PRESSURE_NAMESPACE"}
     return json.dumps([{key: value for key, value in identity.items() if key != "seconds"},
-                       settings, ranks, batch_profile_geometry(baseline)], sort_keys=True)
+                       settings, ranks, batch_profile_geometry(baseline), coordinate_scope.get()], sort_keys=True)
 
 
 def remember_batch_profile(cache, key, admission, profile, result):
