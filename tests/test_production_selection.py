@@ -173,7 +173,8 @@ def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp
 
     n = 131101
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
-    sizes = [1 << i for i in range(18)] + [29]
+    # Zero is the root. Only one one-bit integer is new at depth one.
+    sizes = [1] + [1 << i for i in range(17)] + [29]
     snapshot = json.dumps({"current": [[x, 1] for x in range(131072, n)]}).encode()
     clock = [monotonic()]
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
