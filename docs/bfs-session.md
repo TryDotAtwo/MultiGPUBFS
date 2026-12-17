@@ -256,6 +256,27 @@ For counts, only the coordinator publishes the merged terminal snapshots.
 The selection records `production_result_source="COMPLETED_EXTERNAL_PILOT"`.
 The two-rank measurement covers a single host.
 
+For external `balanced` queries with at most 65,536 states, a verified first
+reference can also supply the result when time outside the native traversal
+equals or exceeds its duration. The report records
+`EXTERNAL_SETUP_COVERS_SMALL_BFS` when the stricter 16× rule did not apply.
+The coordinator checks the preset, original graph, layer counts, rank geometry
+and output contract. Returning the existing result leaves relative speed
+unverified. On [two external ranks](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/81c42b919a69975f852bce6fd4919fc19ad2f0d3/docs/acceptance/2026-12-17-external-balanced-3060)
+the 32,797-state counts query took 8.44 s with 11 full traversals and
+1.76 s with one. The selected plans sent different amounts of data.
+
+With `save_all_states=True`, each external rank holds its first complete
+archive privately until selection. A subsequent trial releases it before
+writing another archive. Each worker verifies its files and commits them
+at its final location before acknowledging the common manifest. Rank zero
+checks the per-layer totals and publishes the coordinator directory last.
+Look for `production_result_source="COMPLETED_EXTERNAL_ARCHIVE_PILOT"`.
+Automatic `maxmemory` uses the 16× capacity rule for this contract too.
+A [single-host balanced export](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/813744d4c1e7bfa72e24de112b43a4807a199f0f/docs/acceptance/2026-12-17-external-balanced-archive-3060)
+took 22.43 s before and 2.62 s after publication changed. All 17 archived
+sets matched. The returned native traversals each took about 56 ms.
+
 In a [warmed two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-maxmemory-archive-cost-3060),
 the API call for a 131,101-state archive took 60.71 s before this change
 and 7.06 s after it. The native traversal itself took 0.115 and 0.123 s.
@@ -416,6 +437,15 @@ to see how many states actually moved to tmpfs.
 To configure disk history directly, set `MGBFS_SEGMENT_HISTORY_DIRECTORY` to an existing absolute scratch directory and set `MGBFS_SEGMENT_HISTORY_RAM_BYTES` and `MGBFS_SEGMENT_HISTORY_DISK_BYTES` per rank. Each rank keeps three GPU layer banks and moves older exact states to its own disk index. The disk budget includes sorting and compaction files. The RAM limit covers the index and its working buffers. The OS manages the filesystem cache separately. This mode uses Batch with exact exchange. Cluster workers that advertise `segmented_exact_cold_history_rank_budget_v1` can use different scratch directories and limits on each rank. For a native state archive, `MGBFS_STATE_ARCHIVE_DISK_BYTES` optionally limits each rank's payload, index and finalization reserve. The automatic SSD plan reserves the sum of the explicit archive quotas on each node and shares the remaining disk budget among that node's history indexes if their minimums fit. Set the quota on all cluster workers when using it. If the limit prevents writing a layer, the archive retains its previous complete layer. The report gives the computed BFS prefix and the archived prefix separately.
 
 Automatic traversal can count exact layers on the coordinator for certified XOR distances, independent adjacent-swap paths, Cartesian products of permutation components, or independent translation directions in coupled rotations. A component with distinct symbols and an exchange for every pair of positions uses the cycle count for exact distance. The rotation certificate can use unequal effective periods. The planner derives these cases from the actions and starting state. For a bounded set of XOR relations, it groups coordinates flipped by the same moves and counts states by their Hamming weights in those groups. With `save_all_states=True`, it streams the same layer archive. If the certificate or bounded computation is unavailable, selection proceeds to eligible GPU plans. Analytical `window` streams words with their original generator IDs for certified XOR and permutation actions.
+
+The solver can also prove independent factors in coupled affine coordinates,
+including rotations and reflections whose full local action tables have been
+verified. For `analytic_affine_hamming`, translations must cover all nonzero
+steps on each independent axis. Every other action must change at most one
+of those coordinates everywhere in the certified space. Distance then equals
+the number of nonzero coordinates relative to the start. This shortcut
+supports counts and state export. Labelled searches keep the original actions,
+including conditional moves that fix the start.
 
 An analytical state archive has one rank on the coordinator. Its payload, index and finalization reserve also count toward `MGBFS_STATE_ARCHIVE_DISK_BYTES`. If the next layer exceeds the quota, the result reports `INCOMPLETE` with the fully written prefix.
 
