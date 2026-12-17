@@ -299,6 +299,10 @@ The executable advertises separate capabilities for forward and bidirectional `n
 
 Pass `profile_registry` and `profile_registry_sha256` to `open_session()`, or use `--profile-registry` and `--profile-registry-sha256` with `multigpubfs run`. A GitHub commit URL or release asset requires a SHA-256 pin. Private GitHub release URLs use the local authenticated `gh` session when anonymous access is denied. The same pin reuses the verified cached bytes in offline mode. Set `MGBFS_PROFILE_REGISTRY_OFFLINE=1` to disable downloads. Explicit native options take precedence.
 
+An explicitly requested catalog must load and pass verification. A failed
+pin or an import deadline stops selection on all ranks. A valid catalog
+without a matching recipe still allows live selection.
+
 Use `multigpubfs profiles import URL --sha256 PIN --timeout 30 --output PATH` to warm the cache before opening a session when a private release download takes longer than the automatic startup budget.
 
 Run `multigpubfs profiles import URL --sha256 PIN --timeout 30 --activate` once to use a pinned GitHub catalog in future local and cluster sessions. The coordinator reuses the verified cached catalog, including offline. Use the same `MGBFS_PROFILE_REGISTRY_CACHE` for activation and execution if you override the default directory. Explicit API and environment settings take precedence. A missing or invalid cache falls back to live configuration and tuning.
