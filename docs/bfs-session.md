@@ -152,6 +152,25 @@ must exceed or equal 16 times the slower layout's native traversal time.
 The report lists the untested plans in `screening_deferred_candidates`.
 This rule does not apply to archives, explicit full tuning or `maxmemory`.
 
+An affine change of basis can shorten the direct transition program. When
+the GPU count is a power of the field size, the layout keeps the low owner
+digits fixed. Other counts can use a cyclic layout with the V2 capability
+on all ranks. For transformed rank `r` and world size `P`, the logical
+owner is `r % P` and the local row is `r // P`. This can move a state
+to a different GPU and increase traffic. The selector compares the complete
+transition and exchange against the original basis. The certificate binds
+the basis, inverse and world size. The hull size bounds the allocation,
+while the sum of the completed layers gives the number actually reached.
+
+Compatible segmented `balanced` count pilots in an external session use the
+same rank processes. Each launch has its own request, output and packet
+identity. Before another pilot, the coordinator collects live memory and
+the native workers agree on the communicator generation. See
+`execution_selection.external_trials` for each worker's PID, sequence and
+cache hits. A failed generation requires retirement acknowledgements from
+every rank before another launch. A retained worker alone does not prove
+that its communicator or allocation was reused.
+
 When an external balanced reference pilot times out, a competing ranked
 plan that completed the entire graph can supply a `VERIFIED_FULL_PILOT`.
 Reuse requires the same layer counts in production, a matching operator
