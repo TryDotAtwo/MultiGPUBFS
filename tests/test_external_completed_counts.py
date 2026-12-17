@@ -267,6 +267,40 @@ def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, 
         assert (tmp_path / 'result' / 'states.json').read_bytes() == data
 
 
+def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeypatch):
+    graph, admission, ranks = _mixed_counts_trial()
+    push, pull = execution_selection._MIXED_PUSH_ARM, execution_selection._MIXED_PULL_ARM
+    clock = [monotonic()]
+    monkeypatch.setattr(execution_selection, 'monotonic', lambda: clock[0])
+    sizes = ranks[0]['layer_sizes']
+    archive = dict(archive_status='COMPLETE', layer_sizes=sizes, completed_through_depth=len(sizes) - 1)
+    report = dict(admission, segment_memory_by_rank=[row['segment_memory'] for row in ranks],
+                  status='COMPLETE', reason='FRONTIER_EXHAUSTED', backend=ranks[0]['backend'],
+                  world=2, layer_sizes=sizes, state_archive=archive, bfs_seconds=0.07, owner_cuts=None)
+    held = []
+
+    def launch(key, folder, *_):
+        assert key == push and not held
+        clock[0] += 0.6
+        return report
+
+    def capture(source, key, folder, actual):
+        held.append((source, key, actual))
+        return True
+
+    key, proof = execution_selection.choose_execution(
+        graph, ('current', push, pull), 'balanced', clock[0] + 110, launch,
+        dense_domains={push: sum(sizes), pull: sum(sizes)}, pilot_directory=tmp_path,
+        capture_archive=capture, save_all_states=True, direct_enumerated=True)
+    assert held == [(graph, push, report)] and key == push
+    assert proof['final_round_skipped'] == 'LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES'
+    assert proof['speed_status'] == 'UNVERIFIED' and len(proof['attempts']) == 1
+    assert execution_selection.confirms_execution(dict(proof), report)
+    for invalid in (None, dict(archive, layer_sizes=sizes[:-1]), dict(archive, archive_status='INCOMPLETE')):
+        assert not execution_selection.confirms_execution(dict(proof), dict(report, state_archive=invalid))
+    assert not execution_selection.confirms_execution(dict(proof, requested_result_contract='LAYER_COUNTS'), report)
+
+
 def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch):
     graph, output, choice, launches, broadcast = _select_counts(
         tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=True)

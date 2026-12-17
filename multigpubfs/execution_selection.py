@@ -110,7 +110,8 @@ _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
 _LOCAL_DIRECT_RESULTS = (_SHORT_LOCAL_DIRECT_COUNTS, _RESIDENT_DIRECT_COUNTS)
-_SHORT_DIRECT_COUNTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS)
+_SHORT_LOCAL_DIRECT_ARCHIVE = "LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES"
+_SHORT_DIRECT_RESULTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS, _SHORT_LOCAL_DIRECT_ARCHIVE)
 _MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
@@ -1379,12 +1380,13 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             if (contract == "LAYER_COUNTS" and external_trial is None and _reused_direct_group(evidence)
                     and native is not None and _seconds(wall) and native <= wall <= 0.5):
                 return _RESIDENT_DIRECT_COUNTS
-            if (contract == "LAYER_COUNTS"
-                    and native is not None and native <= 0.5 and _seconds(wall)
+            if (native is not None and native <= 0.5 and _seconds(wall)
                     and wall - native >= 2 * native):
-                if external_trial is None:
+                if contract == "STATE_ARCHIVE" and external_trial is None:
+                    return _SHORT_LOCAL_DIRECT_ARCHIVE
+                if contract == "LAYER_COUNTS" and external_trial is None:
                     return _SHORT_LOCAL_DIRECT_COUNTS
-                if type(external_trial) is int and external_trial == 0:
+                if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
                     return _SHORT_EXTERNAL_DIRECT_COUNTS
             return None
         states = sum(sizes)
@@ -2600,13 +2602,13 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
-        short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_COUNTS
-        short_counts = short_direct or selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
-        retained_reference = capacity_result or short_counts or "completed_pilot_preset" in selection
+        short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
+        short_result = short_direct or selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
+        retained_reference = capacity_result or short_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
-                or not (capacity_result or short_counts) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+                or not (capacity_result or short_result) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
@@ -3062,12 +3064,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         evidence["product_rank_domains"] = product_domains
     # Direct Push has an exact rank transition and sends destination-local
     # IDs. Try it once ahead of the ordinary reference
-    # only when we can publish the resulting counts, and no smaller
+    # only when we can publish the requested output, and no smaller
     # certified representation, pinned probe or reserved cohort competes.
     direct_key = _first_direct_counts(candidates, product_domains, recipes)
     direct_domain = product_domains.get(direct_key)
+    # Local archive capture owns the complete directory on the destination
+    # filesystem. External probes cannot promise that all rank files survive.
+    retain_direct = (capture_archive is not None and base == "current" and direct_enumerated
+                     if save_all_states else capture_counts is not None)
     direct_first = (
-        allow_small_completion and capture_counts is not None and not save_all_states
+        allow_small_completion and retain_direct
         and preset == "balanced" and base in ("balanced_default", "current") and not admitted_fallback
         and first_probe not in candidates and not pull_cohort
         and type(direct_domain) is int and direct_domain >= _MIN_WORK
@@ -3626,7 +3632,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop in _SHORT_DIRECT_COUNTS:
+                if small_stop in _SHORT_DIRECT_RESULTS:
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,

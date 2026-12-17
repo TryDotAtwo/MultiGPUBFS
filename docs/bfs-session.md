@@ -265,6 +265,13 @@ If every rank confirms communicator reuse and the entire trial takes at
 most 0.5 s, `LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE` allows publishing the
 same verified result even when setup is cheap.
 
+An automatic local `balanced` export can also retain the first certified
+direct Push traversal under the same 0.5 s native and 2× overhead limits.
+`LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES` requires a complete archive on the
+destination filesystem. Each rank must match the admitted geometry and
+the published layer sizes. A time limit, a partial archive or a failed
+write cannot qualify. The result carries no comparative speed claim.
+
 If the bounded startup traversal checked every edge (up to 12,000)
 and exhausted the graph, the engine can run the admitted reference
 directly (`SMALL_EXACT_GRAPH`). For an eligible fresh local export on
