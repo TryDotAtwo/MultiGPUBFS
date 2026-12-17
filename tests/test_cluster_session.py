@@ -1654,6 +1654,15 @@ def test_external_planner_uses_live_communicator_reserve():
 
 
 def test_coordinator_dispatches_a_sequence_of_jobs(tmp_path, monkeypatch):
+    from multigpubfs import launch, native_distribution
+
+    # The coordinator probes the forward solver before dispatching _run.
+    # This CPU fixture has two ranks and no packet port.
+    for key in (launch._PATH_COMPACT, launch._PATH_SEGMENTED_NEAREST, "MGBFS_NATIVE_DISTRIBUTED_NEAREST"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(native_distribution, "native_runtime", lambda executable, *, devices: ("mgbfs", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {"graph_path_nearest_distributed_v1": True})
+
     port = _port()
     stores = [ControlStore("127.0.0.1", port, rank, "test-session", 5) for rank in range(2)]
     peers = [Cluster(Placement(rank, 0, 2, "127.0.0.1", port, port+1, port+2, "test-session"),
@@ -1661,6 +1670,8 @@ def test_coordinator_dispatches_a_sequence_of_jobs(tmp_path, monkeypatch):
     worker_jobs = []
 
     def run(self, job, output):
+        if job["mode"] == "solve":
+            assert job["native_nearest"] and not job["native_window"]
         if self.placement.rank != 0:
             worker_jobs.append((job["mode"], self.sequence, Path(output)))
         return self.sequence
