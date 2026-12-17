@@ -171,6 +171,12 @@ cache hits. A failed generation requires retirement acknowledgements from
 every rank before another launch. A retained worker alone does not prove
 that its communicator or allocation was reused.
 
+Each sampled pilot rank also records `nvml` in `external_trials[].ranks[]`.
+It includes the device baseline, highest polled usage in bytes, sample
+count and status. A worker may reuse memory already present at the start
+of the pilot (`NO_INCREASE`). Zero polls yield a null peak. Partial samples
+remain diagnostic and cannot establish a physical memory saving.
+
 When an external balanced reference pilot times out, a competing ranked
 plan that completed the entire graph can supply a `VERIFIED_FULL_PILOT`.
 Reuse requires the same layer counts in production, a matching operator

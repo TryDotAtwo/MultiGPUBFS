@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from multigpubfs import external_pilots
+from multigpubfs import distributed_launch, external_pilots
 from multigpubfs.network_control import ControlStore
 from multigpubfs.process_control import ProfileBudgetExpired
 
@@ -56,11 +56,16 @@ def test_peer_timeout_retires_both_resident_workers_before_next_launch():
                 assert retirements == [0, 0]
             if rank == 1 and config == "timeout":
                 return {"rank": rank, external_pilots._UNAVAILABLE: "NATIVE_DEADLINE"}
-            return {"rank": rank, "status": "COMPLETE"}
+            report = {"rank": rank, "status": "COMPLETE"}
+            sample = dict(samples=4 if rank == 0 else 1, baseline_bytes_by_rank=[120],
+                          peak_bytes_by_rank=[120 + 10 * rank], scope="device NVML", pci_bus_ids_by_rank=[str(rank)])
+            distributed_launch._record_trial_memory(report, sample)
+            return report
 
         def choose(end, probe):
             assert rank == 0
-            probe(("warm", 2), end)
+            _, reports = probe(("warm", 2), end)
+            assert not distributed_launch._physical_peak_fields([r["_execution_memory"] for r in reports])
             with pytest.raises(ProfileBudgetExpired) as failure:
                 probe(("timeout", 2), end)
             assert failure.value.trial_evidence["reason"] == "NATIVE_DEADLINE"
@@ -80,6 +85,10 @@ def test_peer_timeout_retires_both_resident_workers_before_next_launch():
             assert result == peer.result(timeout=5)
         trials = result["evidence"]["external_trials"]
         assert [row["resident_action"] for row in trials] == ["REUSE", "RETIRED", "REUSE"]
+        assert [row["nvml"] for row in trials[0]["ranks"]] == [
+            dict(status="NO_INCREASE", samples=4, baseline_bytes=120, peak_bytes=120),
+            dict(status="TOO_FEW_POLLS", samples=1, baseline_bytes=120, peak_bytes=130),
+        ]
         assert trials[1]["ranks"][1]["failure"] == "NATIVE_DEADLINE"
         assert retirements == [1, 1]
     finally:

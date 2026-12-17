@@ -150,6 +150,32 @@ def _rank_peak(sample, index=0):
     }
 
 
+def _record_trial_memory(report, sample):
+    """Keep the rank's raw NVML observation even when the cohort cannot certify a saving."""
+    from .external_pilots import _OBSERVATION
+
+    report['_execution_memory'] = _rank_peak(sample)
+    polls = sample.get('samples', 0)
+    baselines = sample.get('baseline_bytes_by_rank')
+    peaks = sample.get('peak_bytes_by_rank')
+    baseline = baselines[0] if baselines else None
+    # The sampler initializes its peak accumulator to zero before the first poll.
+    peak = peaks[0] if polls and peaks else None
+    if sample.get('error'):
+        status = 'SAMPLER_ERROR'
+    elif peak is None or baseline is None:
+        status = 'NO_SAMPLE'
+    elif report['_execution_memory'] is None:
+        status = 'TOO_FEW_POLLS'
+    elif peak <= baseline:
+        status = 'NO_INCREASE'
+    else:
+        status = 'OBSERVED'
+    report.setdefault(_OBSERVATION, {})['nvml'] = dict(
+        status=status, samples=polls, baseline_bytes=baseline, peak_bytes=peak,
+    )
+
+
 def _physical_peak_fields(memory):
     if not memory or any(sample is None for sample in memory):
         return {}
@@ -560,7 +586,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                           preserve_admission_refusal=True,
                                           **({"resident_launch": cluster.launch_rank} if resident is not None else {}))
             if report is not None:
-                report['_execution_memory'] = _rank_peak(sample)
+                _record_trial_memory(report, sample)
                 if resident is not None:
                     resident.snapshot(report, env, device, cutoff)
             return report
