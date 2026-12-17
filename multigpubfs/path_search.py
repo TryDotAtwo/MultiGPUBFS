@@ -180,7 +180,7 @@ def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
     return receipt
 
 
-def _launch_native_path(graph, output, *, deadline, **options):
+def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options):
     from .generic_session import resident_path_inventory
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, run_graph
     from .path_capacity import preselect_path_index, record_initial_path_index, recover_path
@@ -236,7 +236,7 @@ def _launch_native_path(graph, output, *, deadline, **options):
         first, native=options["executable"], env=options["_native_env"], output=output,
         window=options.get("_path_window"), world=world, bidirectional=options["_path_bidirectional"],
         target_count=len(options["_path_targets"]), generator_count=graph.generator_count,
-        remaining=remaining, launch=replay,
+        remaining=remaining, launch=replay, window_d_min=window_d_min,
     )
 
 
@@ -890,12 +890,12 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
     target_ids = tuple(index for index, _ in targets)
     native_targets = [state for _, state in targets]
 
-    def launch(root, config=None):
+    def launch(root, config=None, *, window_d_min=None):
         check()
         return _launch_native_path(
             graph, root, deadline=deadline, devices=devices, executable=executable, backend="generic",
             autotune=False, shards=_window_shards(environment), _native_env=environment, _path_targets=native_targets,
-            _path_window=config, _path_bidirectional=bidirectional,
+            _path_window=config, _path_bidirectional=bidirectional, window_d_min=window_d_min,
             memory_preset=report["preset"],
             max_seconds=None if deadline is None else max(1, ceil(deadline - perf_counter())),
         )
@@ -921,7 +921,7 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
         config = {"max_length": limit, "disk_budget": budget // len(devices)}
         if bidirectional:
             config["min_length"] = distance
-        result = launch(root / "window", config)
+        result = launch(root / "window", config, window_d_min=distance)
         _read_native_window(root / "window", result, distance, limit, target_ids, check, add, report, flush=flush)
 
 

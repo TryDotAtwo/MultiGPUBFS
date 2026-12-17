@@ -166,7 +166,7 @@ def _prefer_replay(first, second, window, target_count, generator_count):
 
 
 def recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
-                 generator_count, remaining, launch, rank=0, store=None):
+                 generator_count, remaining, launch, window_d_min=None, rank=0, store=None):
     """Return a single complete generation of search evidence, never a splice."""
     from .path_search import _validate_native_nearest_receipt
 
@@ -191,9 +191,13 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         depth = first.get("graph_completed_through_depth")
         if depth is None or len(first["ranks"]) != world:
             return blocked("NO_COMMITTED_CSR")
-        # A second traversal could consume the last seconds needed to read
-        # the first CSR and commit its words. Do not borrow that time.
-        if remaining() is not None and depth >= window.get("min_length", 0):
+        # Only the bidirectional CSR carries min_length on the native wire.
+        # Before the nearest proof's d_min a forward CSR has no words to emit.
+        # With no proof, keep the remaining time for the first generation.
+        first_length = window.get("min_length", window_d_min)
+        if remaining() is not None and (
+            type(first_length) is not int or not depth < first_length <= window["max_length"]
+        ):
             return blocked("PRESERVE_WINDOW_OUTPUT_DEADLINE")
     observation = _observation(native, env, output, window, remaining)
     if store is None:

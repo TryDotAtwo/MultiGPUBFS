@@ -1759,11 +1759,12 @@ class Cluster:
                                          job.get("window_lineage_witness")) as directory:
             root = Path(directory)
 
-            def launch(folder, config, seconds):
+            def launch(folder, config, seconds, *, window_d_min=None):
                 return run_graph(
                     graph, root / folder, device=self._local_device(), executable=native,
                     backend="generic", autotune=False, shards=_window_shards(env), _native_env=env,
                     max_seconds=seconds, _path_targets=roots, _path_window=config,
+                    _path_window_d_min=window_d_min,
                     _path_bidirectional=direction == "bidirectional",
                     memory_preset=options.get("preset", "balanced"),
                 )
@@ -1796,8 +1797,8 @@ class Cluster:
                     config = {"max_length": limit, "disk_budget": rank_budget}
                     if direction == "bidirectional":
                         config["min_length"] = nearest["d_min"]
-                    receipt = launch("window", config,
-                                     None if remaining is None else ceil(remaining))
+                    receipt = launch("window", config, None if remaining is None else ceil(remaining),
+                                     window_d_min=nearest["d_min"])
             window_root = root / "window"
             files_prefix = prefix + "files/"
             if rank != 0:

@@ -16,7 +16,7 @@ from multigpubfs.graph_definition import GraphDefinition
 @pytest.fixture
 def resources(monkeypatch):
     info = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
-                graph_path_segmented_nearest_v1=True)
+                graph_path_segmented_nearest_v1=True, graph_path_segmented_window_v1=True)
     monkeypatch.setattr(launch, "_native_key_info", lambda *args: info)
     monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 128 << 20))
     monkeypatch.setattr(path_capacity, "cold_history_inventory", lambda path: dict(
@@ -115,13 +115,14 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
         assert jobs[0]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
 
 
-def _window(output, depth):
+def _window(output, depth, *, first_target=0):
     replies = []
     for rank in range(2):
         root = output / f"rank-{rank}"
         root.mkdir(parents=True)
         for d in range(depth + 1):
-            (root / f"{d}.targets").write_bytes(pack("<QQ", 0, 0) if rank == 0 else b"")
+            hit = rank == 0 and d >= first_target
+            (root / f"{d}.targets").write_bytes(pack("<QQ", 0, 0) if hit else b"")
             if d:
                 csr = root / f"{d}.csr"
                 csr.mkdir()
@@ -170,21 +171,62 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
     assert sorted(words) == sorted(expected)
 
 
+@pytest.mark.parametrize("distance", [1, 2])
+def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeypatch, resources, distance):
+    pytest.importorskip("pyarrow")
+    resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
+    # Two different labels for the same rotation. The first CSR stops at depth 1.
+    graph = GraphDefinition.permutation([[1, 2, 0], [1, 2, 0]], [0, 1, 2])
+    target = [1, 2, 0] if distance == 1 else [2, 0, 1]
+    calls = []
+
+    def run(graph, output, **options):
+        config = options["_path_window"]
+        if config is None:
+            return dict(status="COMPLETE", stop_reason=None, d_min=distance, target_index=0,
+                        generator_ids=[0] * distance)
+        calls.append(options["max_seconds"])
+        assert not options["_path_bidirectional"]
+        assert config == dict(max_length=2, disk_budget=4096 if len(calls) == 1 else 4096 - 512)
+        if len(calls) == 2:
+            assert 0 < calls[1] <= calls[0]
+            assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        return _window(output, len(calls), first_target=distance)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[target], goal_mode="window", extra_steps=2 - distance, preset="maxmemory",
+        output=tmp_path, native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=8192, max_seconds=60)
+    recovery = result.report["path_capacity_recovery"]["window"]
+    assert len(calls) == len(recovery["attempts"]) == distance
+    assert recovery["selected_attempt"] == distance - 1
+    if distance == 1:
+        assert recovery["blocked"] == "PRESERVE_WINDOW_OUTPUT_DEADLINE"
+        assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "CUDA_MEMORY"
+        expected = [(0,), (1,)]
+    else:
+        assert result.status == "COMPLETE"
+        expected = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert result.report["completed_through_length"] == distance
+    assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == expected
+
+
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop",
-    "cold_risk_expired", "balanced", "pinned",
+    "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
+    window = scenario in {"forward_window", "window_without_proof"}
 
     warm = dict(device=0, free_bytes=3 << 30, nccl_warmed=True,
                 additional_reserve_bytes=256 << 20, cold_additional_reserve_bytes=2 << 30)
 
     def get(key):
-        if key == "production/inventory/1" and scenario not in {"complete", "expired_after_admission"}:
+        if key == "production/inventory/1" and not window and scenario not in {"complete", "expired_after_admission"}:
             return dict(warm, device=1, free_bytes=1088 << 20)
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return {"blocked": "RAM_UNVERIFIED"}
@@ -205,12 +247,22 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def launch_rank(command, env, log):
         config = json.loads(Path(command[3]).read_text())
         assert config["max_seconds"] > 0
-        assert env["MGBFS_SEGMENT_NEAREST_V1"] == "1" and "MGBFS_SEGMENT_WINDOW_V1" not in env
         jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert jobs[-1] == admissions[-1]
         root = Path(command[6])
         root.mkdir()
-        (root / "path.json").write_text(json.dumps(_nearest(found=len(jobs) == 2 or scenario == "cold_risk")))
+        if window:
+            assert env["MGBFS_SEGMENT_WINDOW_V1"] == "1"
+            depth = len(jobs) - 1
+            assert config["path_window"] == dict(max_length=1, disk_budget=4096 - depth * 512)
+            receipt = dict(native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET",
+                           native_state_bytes=8, graph_completed_through_depth=depth, layer_rows=[1] * (depth + 1),
+                           lineage_peak_bytes=512, lineage_csr_bytes=64 * depth,
+                           status="COMPLETE" if depth else "INCOMPLETE", stop_reason=None if depth else "CUDA_MEMORY")
+        else:
+            assert env["MGBFS_SEGMENT_NEAREST_V1"] == "1" and "MGBFS_SEGMENT_WINDOW_V1" not in env
+            receipt = _nearest(found=len(jobs) == 2 or scenario == "cold_risk")
+        (root / "path.json").write_text(json.dumps(receipt))
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
 
     store = SimpleNamespace(put=records.__setitem__, get=get, close=lambda: None, release_prefix=lambda key: None)
@@ -229,9 +281,24 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         env.pop("MGBFS_GENERIC_PATH_MAXMEMORY")
     if scenario == "pinned":
         env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] = "1234"
+    if window:
+        env.pop("MGBFS_SEGMENT_NEAREST_V1")
+        env["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     result = distributed_launch.run_external(
         graph, tmp_path / "query", devices=(0,), native="mgbfs", autotune=False, native_env=env,
-        shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)])
+        shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)],
+        path_window=dict(max_length=1, disk_budget=4096) if window else None,
+        path_window_d_min=1 if scenario == "forward_window" else None)
+    if window:
+        history = result["path_capacity_recovery"]
+        if scenario == "forward_window":
+            assert records["identity/0"]["path_window_d_min"] == 1
+            assert jobs == admissions == [None, str(16 << 20)]
+            assert history["selected_attempt"] == result["graph_completed_through_depth"] == 1
+        else:
+            assert jobs == admissions == [None]
+            assert history["blocked"] == "PRESERVE_WINDOW_OUTPUT_DEADLINE"
+        return
     if scenario.startswith("cold_risk"):
         assert admissions == [str(16 << 20)]
         history = result["path_capacity_recovery"]

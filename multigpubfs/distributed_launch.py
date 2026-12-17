@@ -1352,7 +1352,7 @@ def _retire_external_preseed_refusal(store, label, rank, world, job, cluster, co
     return error
 
 
-def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None,recover_preseed=False,attempt_token=None):
+def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_window_d_min=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None,recover_preseed=False,attempt_token=None):
  from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
                       _PATH_SEGMENTED_NEAREST,_PATH_SEGMENTED_WINDOW,_check_weighted_bitmap_owner_receipt,
@@ -1438,6 +1438,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
    if path_targets is not None:
     identity['path_bidirectional']=path_bidirectional
     identity['path_window']=path_window
+    if path_window_d_min is not None:identity['path_window_d_min']=path_window_d_min
     identity['path_maxmemory']=native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY','0')
     identity['path_fused_route']=native_env.get('MGBFS_GENERIC_PATH_FUSED_ROUTE','1')!='0'
     identity['path_exact_exchange']=native_env.get('MGBFS_GENERIC_PATH_EXACT_EXCHANGE')=='1'
@@ -1891,7 +1892,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     result=recover_path(result,native=native,env=native_env,output=output,window=path_window,
                         world=world,bidirectional=path_bidirectional,target_count=len(path_targets),
                         generator_count=graph.generator_count,remaining=path_remaining,launch=replay_path,
-                        rank=rank,store=store)
+                        window_d_min=path_window_d_min,rank=rank,store=store)
    if profile:profile['online_size_tuning']=result.get('size_profile_count',0)>0;result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
    if segmented_profile is not None:
     if profile_cache is not None:

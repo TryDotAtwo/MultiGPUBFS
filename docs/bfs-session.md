@@ -256,7 +256,8 @@ measure relative speed on a completed search.
 
 A window retry keeps the first CSR intact and charges both generations
 against the disk budget. Only one generation supplies the output writer.
-When a finite deadline applies and the first generation can already emit
+With a finite deadline, a forward window can retry while its committed
+depth is below the proven `d_min`. Once the first generation can emit
 a requested length, the writer keeps the remaining time. Read `d_min`,
 `window_graph_completed_through_length` and `completed_through_length`
 separately to distinguish the shortest distance, available graph and
