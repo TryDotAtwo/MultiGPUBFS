@@ -1036,9 +1036,21 @@ class Cluster:
                         key: prepared_baseline if key == default and prepared_baseline is not None else prepare_arm(arm)
                         for key, arm in configs.items()
                     }
+                    from .production_selection import warm_capacity_proposal
+
+                    warm_proposal = None
+                    if (preset == "maxmemory" and automatic_execution and not prepare_registry_recovery
+                            and "hash_index_mapped" in configs):
+                        warm_proposal = warm_capacity_proposal(
+                            configs, inventory, save_all_states=save_all_states, env=env,
+                        )
+                    preflight_envs = arm_envs
+                    if warm_proposal is not None:
+                        proposal = warm_proposal[0]
+                        preflight_envs = {**arm_envs, proposal.recipe.candidate: prepare_arm(proposal)}
                     if rank == 0:
                         self.store.put(prefix + "execution-admission", _preflight_execution_candidates(
-                            graph, native, env, arm_envs, inventory, orbit, orbit_devices,
+                            graph, native, env, preflight_envs, inventory, orbit, orbit_devices,
                             self.scratch, deadline, dihedral_v2=capabilities.get("dihedral_frontier_v2") is True,
                             memory_preset=preset, dihedral_modes=capabilities.get("dihedral_frontier_arena_modes", 0),
                             **geometry_options,
@@ -1047,6 +1059,8 @@ class Cluster:
                     excluded.update(admission["excluded"])
                     orbit = admission["orbit"]
                     admitted = admission["generic"]
+                    if warm_proposal is not None and admitted.pop(warm_proposal[0].recipe.candidate, None) is not True:
+                        warm_proposal = None
 
                     candidates = [key for key in configs if admitted.get(key)]
                     orbit_requests = dict(rotations) if orbit_devices else {}
@@ -1269,7 +1283,10 @@ class Cluster:
 
                         selected = select_native_plan(
                             execution, admitted, configs, preset, save_all_states=save_all_states,
+                            warm_proposal=warm_proposal,
                         )
+                        if warm_proposal is not None and selected == warm_proposal[0].recipe.candidate:
+                            arm_envs[selected] = preflight_envs[selected]
                         if execution.get("pilot_capacity_replan"):
                             inventory = load_inventory(refresh=True, receipt="capacity-pilot-inventory")
                     if selected in orbit_requests:

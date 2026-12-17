@@ -591,6 +591,34 @@ def _packed_recovery_arms(budget=64 << 20):
     return arms
 
 
+def test_warm_capacity_replan_requires_headroom_evidence_and_fresh_operand_admission():
+    from multigpubfs.production_selection import select_native_plan, warm_capacity_proposal
+
+    arms = _packed_recovery_arms()
+    inventory = [dict(nccl_warmed=True, free_bytes=1280 << 20, additional_reserve_bytes=256 << 20,
+                      cold_additional_reserve_bytes=2048 << 20)] * 2
+    proposal = warm_capacity_proposal(arms, inventory, save_all_states=False, env={})
+    assert proposal and proposal[0].recipe.mapped_index
+    assert not warm_capacity_proposal(arms, [dict(row, nccl_warmed=False) for row in inventory],
+                                      save_all_states=False, env={})
+    assert not warm_capacity_proposal(arms, [dict(row, free_bytes=3 << 30) for row in inventory],
+                                      save_all_states=False, env={})
+    source = proposal[1]["source"]
+    for allow in (False, True):
+        choice = dict(status="INCONCLUSIVE", selected="current", candidates=list(arms),
+                      attempts=[dict(candidate=k, admission="GENERIC_DISTRIBUTED_HEADROOM")
+                                for k in ("current", source)])
+        admitted = dict.fromkeys(arms, True)
+        admitted[source] = allow
+        plans = dict(arms)
+        selected = select_native_plan(choice, admitted, plans, "maxmemory", warm_proposal=proposal)
+        assert selected == (proposal[0].recipe.candidate if allow else "hash_index_mapped")
+        assert selected in choice["candidates"] and admitted[selected]
+        if allow:
+            assert choice["pilot_capacity_replan"]["warm_placement"]["risk_by_rank"][0][
+                "cold_reserve_shortfall_bytes"] == 768 << 20
+
+
 def test_maxmemory_packed_recovery_keeps_exact_matrix_keys_and_requires_real_mapped_snapshots():
     from multigpubfs.capacity_recovery import recovery_selection
     from multigpubfs.execution_selection import confirms_execution

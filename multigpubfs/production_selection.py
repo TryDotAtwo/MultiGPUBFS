@@ -154,7 +154,31 @@ class LocalPilotResult:
         return report
 
 
-def select_native_plan(selection, admitted, configs, preset, *, save_all_states=False):
+def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
+    """Preflight one joint placement while the current NCCL group is still usable."""
+    from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery
+    from .path_capacity import _cold_restart_risk
+
+    mapped = configs.get("hash_index_mapped")
+    if (mapped is None or not inventory or len(inventory) < 2 or explicit_frontier_environment(env)
+            or not (risk := _cold_restart_risk(inventory))):
+        return None
+    options = []
+    for name, source in configs.items():
+        if not source.memory.workers.affine_packed:
+            continue
+        plan = mapped_packed_affine_recovery(source, mapped, save_all_states=save_all_states)
+        if plan is not None and plan.recipe.candidate not in configs:
+            cert = plan.recipe.certificate
+            if cert["key_bytes"] < 8 * cert["original_elements"]:
+                options.append((cert["key_bytes"], name, plan))
+    if not options:
+        return None
+    _, source, plan = min(options, key=lambda item: item[:2])
+    return plan, dict(source=source, placement="hash_index_mapped", risk_by_rank=risk)
+
+
+def select_native_plan(selection, admitted, configs, preset, *, save_all_states=False, warm_proposal=None):
     """Respond to a certified pilot memory limit only in capacity mode."""
     try:
         require_native_selection(selection, admitted)
@@ -187,11 +211,32 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
         if not choices:
             raise
         selected = choices[0]
+        pressure = None
+        if (warm_proposal is not None and refusal == "GENERIC_DISTRIBUTED_HEADROOM"
+                and selected == "hash_index_mapped" and not latest.get(selected)):
+            plan, proof = warm_proposal
+            source = proof["source"]
+            proposed = plan.recipe.candidate
+            # A cold pilot launch can be impossible even when the same codec
+            # fits on the resident ranks. Require actual joint preflight plus
+            # both operands. The production launch still checks the live group.
+            if (proposed not in admitted and admitted.get(source) is True
+                    and latest.get(source, {}).get("admission") == refusal
+                    and not any(trial.get("external_trial_failure") or trial.get("comparison_excluded")
+                                for trial in selection["attempts"] if trial["candidate"] == source)):
+                selected = proposed
+                configs[selected] = plan
+                admitted[selected] = True
+                pressure = proof
         revised = recovery_selection(selection, selected, configs[selected])
+        if pressure is not None:
+            revised["candidates"] = list(dict.fromkeys([*selection.get("candidates", ()), selected]))
         revised["pilot_capacity_replan"] = {
             "candidate": key, "reason": denied.reason, "last_depth": last.get("last_depth"),
             "selected": selected,
         }
+        if pressure is not None:
+            revised["pilot_capacity_replan"]["warm_placement"] = pressure
         for field in ("catalog_digest", "cache_decision", "owner_layout_screening", "external_trials"):
             if field in selection:
                 revised[field] = selection[field]

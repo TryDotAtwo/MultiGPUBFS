@@ -1500,6 +1500,13 @@ class BfsSession:
                         dense_recipes = {key: arm.recipe.evidence() for key, arm in configurations.items()
                                          if arm.recipe is not None}
 
+                        from .production_selection import warm_capacity_proposal
+
+                        warm_proposal = None
+                        if time_for_probe and preset == "maxmemory" and "hash_index_mapped" in configurations:
+                            warm_proposal = warm_capacity_proposal(
+                                configurations, load_inventory(), save_all_states=save_all_states, env=env,
+                            )
                         prepare = {}
                         dense_first = ("ranked_dense", "ranked_dense_product")
                         for key in dict.fromkeys((*dense_first, *dense_domains, *configurations)):
@@ -1511,6 +1518,12 @@ class BfsSession:
                                 continue
                             prepare[key] = lambda arm=arm: launch(
                                 arm.memory, capabilities, target=None, prepare_execution=True, preset_override=arm.preset,
+                            )
+                        if warm_proposal is not None:
+                            proposal = warm_proposal[0]
+                            prepare[proposal.recipe.candidate] = lambda: launch(
+                                proposal.memory, capabilities, target=None, prepare_execution=True,
+                                preset_override=proposal.preset,
                             )
                         if orbit is not None:
                             try:
@@ -1561,6 +1574,8 @@ class BfsSession:
                             )
                             admitted.update(other)
                             generic_exclusions.update(rejections)
+                        if warm_proposal is not None and admitted.pop(warm_proposal[0].recipe.candidate, None) is not True:
+                            warm_proposal = None
                         excluded.update(generic_exclusions)
 
                         candidates = [key for key in configurations if admitted.get(key)]
@@ -1901,6 +1916,7 @@ class BfsSession:
 
                             selected = select_native_plan(
                                 execution_selection, admitted, configurations, preset, save_all_states=save_all_states,
+                                warm_proposal=warm_proposal,
                             )
                         if selected in orbit_requests:
                             self._pool.release_memory()
