@@ -749,6 +749,62 @@ fn frontier_transfer_preserves_bounds_and_identity() {
     );
 }
 
+/// Fit a directed startup + rows * slope quote using completed transfers.
+/// The timer spans staging, a rank vote and the send. A startup-dominated
+/// observation alone cannot identify a per-row bandwidth penalty.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn generation_link_quote(
+    startup: u64,
+    row_floor: u64,
+    latest: (u32, u64),
+    previous: Option<(u32, u64)>,
+) -> (u64, u64) {
+    let (mut small, mut large) = (previous.unwrap_or(latest), latest);
+    if small.0 > large.0 {
+        std::mem::swap(&mut small, &mut large);
+    }
+    if small.0 == 0 || small.1 == u64::MAX || large.1 == u64::MAX {
+        return (u64::MAX, u64::MAX);
+    }
+    let gap = u64::from(large.0 - small.0);
+    let variable = |rows: u32| u64::from(rows).saturating_mul(row_floor);
+    let slope = if gap >= u64::from(small.0) && gap.saturating_mul(row_floor) >= startup {
+        // At least a doubling and one startup's worth of expected traffic
+        // separates the observations. Charge only the incremental time.
+        large.1.saturating_sub(small.1).div_ceil(gap)
+    } else if variable(large.0) >= startup {
+        // A substantial payload is informative even without a second size.
+        large.1.saturating_sub(startup).div_ceil(u64::from(large.0))
+    } else {
+        row_floor
+    }
+    .max(row_floor);
+    // The estimate covers both observations, including a slow small send
+    // or two equally sized sends with different transfer times.
+    let base = [small, large].into_iter().fold(startup, |base, (n, ns)| {
+        base.max(ns.saturating_sub(slope.saturating_mul(u64::from(n))))
+    });
+    (base, slope)
+}
+
+#[cfg(test)]
+#[test]
+fn generation_link_separates_launch_delay_from_payload() {
+    let quote = |new, old| generation_link_quote(100_000, 8, new, old);
+    let tiny = (139, 200_000);
+    assert_eq!(quote(tiny, None), (198_888, 8));
+    let (base, slope) = quote(tiny, None);
+    assert!(generation_transfer_rows(50_000, 140, 0, 100, base, slope, 32_768).is_some());
+    assert!(generation_transfer_rows(500, 140, 0, 100, base, slope, 500).is_none());
+    let small = (1_000, 191_000);
+    let large = (32_000, 532_000);
+    assert_eq!(quote(large, Some(small)), (180_000, 11));
+    assert_eq!(quote(small, Some(large)), (180_000, 11));
+    assert_eq!(quote((20_000, 500_000), None), (100_000, 20));
+    assert_eq!(quote((139, 165_000), Some(tiny)), (198_888, 8));
+    assert_eq!(quote((2, u64::MAX), None), (u64::MAX, u64::MAX));
+}
+
 /// Estimate a bounded transfer of frontier rows. Both route streams wait for
 /// the parent transfer before generation. Returns pair time, transfer time
 /// and row count in minimization order.

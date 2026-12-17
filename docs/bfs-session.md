@@ -682,6 +682,14 @@ On a supported compact direct-rank backend, the selector can compare adaptive se
 
 With compact hash or supported direct-ranked Dense Push, measured generation imbalance can trigger bounded parent transfers between disjoint rank pairs at a layer boundary. The exact visited owners stay fixed. Each rank can stage at most one transfer per layer, and the model charges link delay to both participants. For Dense, the helper receives 64-bit local IDs and expands them in the donor's coordinates. The Dense runtime supports this path with fixed ownership, sender filtering off, and no full state archive. Receipts expose `generation_max_pairs_per_layer` and count parent payload bytes separately from child packets.
 
+The transfer estimate separates startup from time per row. A small first
+send can raise the startup estimate. Two sufficiently different completed
+sends on the same directed link can identify the incremental cost per row.
+The planner uses only earlier committed observations. When available,
+`generation_samples_by_rank` records the first 65 source layers, including
+loads before transfer, the quoted cost and the actual transfer duration.
+For longer traversals use the cumulative counters for the full run.
+
 On supported cyclic Dense plans, a pair of devices can exchange ownership at a committed layer boundary. The old map stays active until both frontier banks and the visited plane are ready on the new owners. Direct XOR and mixed-radix Push also bind each receiver's rank decoder to the new logical owner at that boundary. Before considering another change, the planner waits for two expansions with the new map and for the projected number of layers needed to repay the observed transfer. Receipts include the ordered migration depths, cumulative bytes sent and peak staged allocation per rank. The selector requires a measured improvement over the same direct plan with migration disabled.
 
 On a single host with two GPUs, large adjacent-transposition permutation workloads using three-bank atomic Pack4 and exact exchange start with eight shards and no more than 98,304 candidate states per producer tile. The runtime still admits the batch and shard geometry against available VRAM. The receipt records this choice under `startup_geometry`. The starting geometry comes from the physical S13 comparison and leaves measured Registry recipes, explicit geometry and full tuning in control.

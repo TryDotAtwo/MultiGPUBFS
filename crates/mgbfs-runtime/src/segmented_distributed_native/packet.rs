@@ -202,19 +202,26 @@ pub(super) struct LayerGenerationTraffic {
     received_payload_bytes: u64,
 }
 
+#[derive(Clone, Copy)]
 struct GenerationLinkObservation {
     depth: u64,
     rows: u32,
     ns: u64,
+    previous: Option<(u64, u32, u64)>,
 }
 
 impl GenerationLinkObservation {
-    fn apply(&self, startup: u64, prior_ns_per_row: u64) -> (u64, u64) {
-        let observed_ns_per_row = self
-            .ns
-            .saturating_sub(startup)
-            .div_ceil(u64::from(self.rows));
-        (startup, prior_ns_per_row.max(observed_ns_per_row))
+    fn apply(&self, depth: u64, startup: u64, prior_ns_per_row: u64) -> (u64, u64) {
+        let earlier = self
+            .previous
+            .filter(|(d, _, _)| depth.saturating_sub(*d) < GENERATION_LINK_SAMPLE_LAYERS)
+            .map(|(_, rows, ns)| (rows, ns));
+        crate::segmented_strategy::generation_link_quote(
+            startup,
+            prior_ns_per_row,
+            (self.rows, self.ns),
+            earlier,
+        )
     }
 }
 
@@ -499,9 +506,16 @@ impl GenerationStaging {
                 } else {
                     u64::from(micros) * 1_000
                 };
+                let key = (source as u32, helper as u32);
+                let previous = self.links.get(&key).map(|p| (p.depth, p.rows, p.ns));
                 self.links.insert(
-                    (source as u32, helper as u32),
-                    GenerationLinkObservation { depth, rows, ns },
+                    key,
+                    GenerationLinkObservation {
+                        depth,
+                        rows,
+                        ns,
+                        previous,
+                    },
                 );
             }
         }
@@ -531,7 +545,9 @@ impl GenerationStaging {
         self.links
             .get(&(source as u32, helper as u32))
             .filter(|sample| depth.saturating_sub(sample.depth) < GENERATION_LINK_SAMPLE_LAYERS)
-            .map_or(defaults, |sample| sample.apply(defaults.0, defaults.1))
+            .map_or(defaults, |sample| {
+                sample.apply(depth, defaults.0, defaults.1)
+            })
     }
 
     fn automatic_link_cost(
@@ -936,11 +952,11 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     assert_eq!(staging.committed.first_received_depth, Some(5));
     assert_eq!(staging.committed.transfers, vec![(5, transfer)]);
     assert_eq!(staging.max_pairs_per_layer(), 1);
-    assert_eq!(staging.link_cost(6, 0, 1, defaults), (100_000, 20_000));
+    assert_eq!(staging.link_cost(6, 0, 1, defaults), (299_920, 8));
     assert_eq!(staging.link_cost(6, 1, 0, defaults), defaults);
     assert_eq!(
         staging.automatic_link_cost(7, 0, 1, 8, 8),
-        Some((100_000, 20_008))
+        Some((299_920, 16))
     );
     assert!(!staging.needs_link_sample(transfer, 6));
     assert!(staging.needs_link_sample(transfer, 7));
@@ -1046,8 +1062,9 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         (1, 0),
         GenerationLinkObservation {
             depth: 1,
-            rows: 100,
-            ns: 120_000,
+            rows: 3_000,
+            ns: 700_000,
+            previous: None,
         },
     );
     assert_eq!(
