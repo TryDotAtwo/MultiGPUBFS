@@ -1666,7 +1666,6 @@ class BfsSession:
 
                             def resident_setup(key, end):
                                 nonlocal pilot_selection
-                                from .owner_layout import _ResidentOwnerPilot
 
                                 # A stand-alone first probe can return the complete
                                 # result. Borrow the existing communicator without
@@ -1721,6 +1720,8 @@ class BfsSession:
                                 )
 
                             def resident_inventory_for(group, launch_env, end, *, require_warm):
+                                from .owner_layout import _ResidentOwnerPilot
+
                                 if end - time.monotonic() < 0.8:
                                     raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
                                 fresh = generic_session.read_owner_pilot_inventory(
