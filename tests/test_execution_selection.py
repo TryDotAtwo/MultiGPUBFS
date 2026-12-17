@@ -4569,6 +4569,76 @@ def test_joint_catalog_keeps_supported_direct_controls_and_explicit_settings(blo
         options, dict(settings, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1"))
 
 
+@pytest.mark.parametrize("case", ["clear", "saturated", "close", "unmatched-queue", "no-removal"])
+def test_external_product_screen_preserves_filter_and_saturated_delegation_controls(monkeypatch, case):
+    from multigpubfs import execution_selection as es
+    from multigpubfs.distributed_launch import _measured_counts_trial
+
+    default, plain = "balanced_default", "ranked_dense"
+    control, filtered = "ranked_dense_product", "ranked_dense_product_prefilter"
+    push, pull, delegation = es._MIXED_PUSH_ARM, es._MIXED_PULL_ARM, es.DENSE_GENERATION_ARM
+    joint = [es.DENSE_DIRECT_OWNER_CONTROL, es.DENSE_DIRECT_JOINT_CONTROL, es.DENSE_DIRECT_JOINT_ARM]
+    candidates = [default, plain, control, delegation, filtered, push, pull, *joint]
+    domains = dict.fromkeys(candidates[1:], 3 ** 11)
+    times = {push: 4.14, control: 4.16, delegation: 4.07, pull: 4.13,
+             filtered: 4.06 if case == "close" else 3.67}
+    calls = []
+    clock = [0.]
+    monkeypatch.setattr(es, "monotonic", lambda: clock[0])
+
+    class OrdinaryReference(Exception):
+        pass
+
+    def launch(key, target, depth, end):
+        calls.append(key)
+        if key == default:
+            raise OrdinaryReference
+        seconds = times.get(key, 4.2)
+        clock[0] += 0.45 + seconds
+        report = _joint_dense_report(es.DENSE_DIRECT_JOINT_CONTROL if key == delegation else key, proof="dormant")
+        report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED", bfs_seconds=seconds,
+                      external_trial=len(calls) - 1, layer_committed_seconds=[seconds * i / 16 for i in range(17)])
+        for owner, rank in enumerate(report["segment_memory_by_rank"]):
+            rank["actual_queue_capacity"] = 16384
+            if key == filtered:
+                removed = 0 if case == "no-removal" else 64
+                if case == "unmatched-queue" and owner:
+                    rank["actual_queue_capacity"] //= 2
+                rank["packet_transport"].update(
+                    rank_prefilter_policy="auto", rank_prefilter_removed_remote_rows=removed,
+                    rank_prefilter_auto=dict(first_committed_policy_depth=6, committed_policy_removed_rows=removed,
+                                             first_committed_policy_removal_depth=7 if removed else None))
+            if key == delegation and case == "saturated":
+                sent, received = (32, 0) if not owner else (0, 32)
+                rank.update(generation_first_delegated_depth=14 if owner else None,
+                            generation_delegated_parents_sent=sent, generation_delegated_parents_received=received,
+                            generation_parent_payload_bytes_sent=8 * sent, generation_parent_payload_bytes_received=8 * received,
+                            generation_committed_transfers=[[i, dict(source=0, helper=1, rows=16)] for i in (14, 15)])
+        return report
+
+    def choose():
+        return choose_execution(_binary_graph(16), candidates, "balanced", 110, launch,
+                                dense_domains=domains, adaptive_layout_screen=True, capture_counts=lambda *_: False)
+
+    group = [push, control, delegation, pull, filtered]
+    if case not in ("clear", "saturated"):
+        with pytest.raises(OrdinaryReference):
+            choose()
+        assert calls == [*group, default]
+        return
+    winner, evidence = choose()
+    assert winner == filtered and evidence["status"] == "MEASURED" and evidence["scope"] == "FULL_BFS"
+    assert evidence["rank_prefilter_comparison"]["first_filtered_depth"] == 7
+    assert evidence["unmeasured_baseline"] == dict(candidate=default, reason="DEFERRED_BY_DIRECT_COMPARISON")
+    assert _measured_counts_trial(evidence, filtered, calls.index(filtered)) is not None
+    if case == "saturated":
+        assert calls == [*group, *joint]
+        assert evidence["screening"]["joint_delegation_probe"]["source_depths"] == [14, 15]
+    else:
+        assert calls == group and evidence["final_round_skipped"] == "COMPLETE_DIRECT_FILTER_LEAD"
+        assert evidence["screening_deferred_candidates"] == [default, plain, *joint]
+
+
 def test_joint_probe_needs_persistent_saturation_and_room_for_both_controls():
     from multigpubfs import execution_selection as selection
     from multigpubfs.memory_admission import (

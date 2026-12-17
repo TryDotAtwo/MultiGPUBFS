@@ -1479,6 +1479,67 @@ def _first_layout_pair(candidates, recipes, domains, floor):
     return None
 
 
+def _product_screen_order(candidates, screen, domains, excluded):
+    """Keep direct siblings and their controls together, without taking a reserved layout's slot."""
+    filtered = "ranked_dense_product_prefilter"
+    control = _RANK_PREFILTER_CONTROLS[filtered]
+    domain = domains.get(_MIXED_PUSH_ARM)
+    if (not domain or any(k not in screen or domains.get(k) != domain
+                          for k in (_MIXED_PUSH_ARM, _MIXED_PULL_ARM, control, filtered))
+            or any(k in DENSE_COORDINATE_RECIPES or k in (
+                DENSE_MIXED_INTERVAL_ARM, DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM,
+            ) for k in candidates)):
+        return ()
+    # Include the full dependency closure (e.g. delegation when admitted).
+    # A split cohort must retain the original broad search.
+    controls = _comparison_controls(candidates, excluded=excluded)
+    roots = {_MIXED_PUSH_ARM, control}
+    siblings = [k for k in candidates if roots.intersection(controls.get(k, ()))]
+    group = dict.fromkeys(key for arm in siblings for key in _comparison_group(arm, controls))
+    if not group.keys() <= set(screen):
+        return ()
+    # Finish with the filter. An installed but dormant Pull is recorded as
+    # excluded before we consider the matched filter comparison.
+    return (_MIXED_PUSH_ARM, control, *(k for k in group if k not in roots and k != filtered), filtered)
+
+
+def _complete_product_lead(attempts, group, domain):
+    """Bound tuning on an exhausted external counts job, never extrapolate to a larger one."""
+    if tuple(row["candidate"] for row in attempts) != group:
+        return None
+    push, control, *_, filtered = attempts
+    shape = push.get("mixed_push_shape")
+    if (not shape or control.get("mixed_push_shape") != shape or push["states"] > domain
+            or not push.get("admitted_batches") or not push.get("admitted_queue_capacities")):
+        return None
+    for index, row in enumerate(attempts):
+        if (row.get("scope") != "FULL_BFS" or row.get("reused_full_pilot")
+                or row.get("external_trial") != index or row.get("layer_sizes") != push["layer_sizes"]
+                or not _matched_rank_geometry(row, push) or row.get("admitted_batches") != push["admitted_batches"]
+                or not all(_seconds(row.get(k)) for k in ("native_seconds", "commit_seconds", "wall_seconds"))
+                or row["commit_seconds"] > row["native_seconds"] or row["native_seconds"] > row["wall_seconds"]):
+            return None
+        if row.get("comparison_excluded") and not (
+                row["candidate"] == _MIXED_PULL_ARM and row["comparison_excluded"] == "PULL_NOT_EXERCISED"):
+            return None
+        if row["candidate"] == DENSE_GENERATION_ARM:
+            if row.get("dense_generation_shape") != shape:
+                return None
+        elif row.get("product_route_generators_by_rank") != push["product_route_generators_by_rank"]:
+            return None
+    # The gain must exceed the entire observed spread among the other
+    # implementations. Reject an order reversed by launch or finalization
+    # costs, including a faster dormant policy which could own the retained result.
+    peers = attempts[:-1]
+    times = [row["native_seconds"] for row in peers]
+    spread = max(times) - min(times)
+    gap = min(times) - filtered["native_seconds"]
+    if (gap <= spread or any(filtered[k] >= row[k] for row in peers for k in ("wall_seconds", "commit_seconds"))):
+        return None
+    return dict(candidates=list(group), control=control["candidate"], native_lead_seconds=gap,
+                other_native_spread_seconds=spread, reference_scope="DEFERRED")
+
+
 def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_floor=None, leading=False):
     """Stop a counts screen when a complete layout pair is cheaper than another launch.
 
@@ -2965,7 +3026,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
-                     finalist_seconds=None):
+                     finalist_seconds=None, product_screen=()):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3156,8 +3217,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 for n in (dense_domains.get(key) for key in candidates))
     )
     if direct_first:
-        order = (direct_key, *(key for key in order if key != direct_key))
+        order = [direct_key, *(key for key in order if key != direct_key)]
         evidence["first_direct_probe"] = direct_key
+    if not (direct_first and direct_key == _MIXED_PUSH_ARM and base == "balanced_default"
+            and adaptive_layout_screen and not save_all_states and completed_pilots is not None):
+        product_screen = ()
     leading = None
     if (adaptive_layout_screen and retain_direct and not save_all_states and preset == "balanced"
             and not admitted_fallback and not pull_cohort and first_probe not in candidates
@@ -3717,6 +3781,23 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 continue
             reports[candidate] = attempt
             if adaptive_layout_screen and preset == "balanced" and not save_all_states and complete:
+                if (product_screen and not index and not small_stop and attempt.get("mixed_push_shape")
+                        and attempt.get("external_trial") == 0 and attempt.get("admitted_batches")
+                        and attempt.get("admitted_queue_capacities") and states <= direct_domain):
+                    # The iterator sees the updated tail only after the first
+                    # real job exhausted the frontier. Keep the reference's
+                    # reserved budget if any of these comparisons fail.
+                    order[1:] = [*product_screen[1:], *(k for k in order if k not in product_screen)]
+                if product_screen and candidate == product_screen[-1]:
+                    lead = _complete_product_lead(evidence["attempts"], product_screen, direct_domain)
+                    if lead:
+                        selected, decision = _choose_measured(preset, list(reports.values()), dict(evidence), stamps)
+                        if (selected == candidate and decision["status"] == "MEASURED"
+                                and decision.get("scope") == "FULL_BFS"
+                                and isinstance(decision.get("rank_prefilter_comparison"), dict)):
+                            decision.update(completed_product_screen=lead, unmeasured_baseline=dict(
+                                candidate=base, reason="DEFERRED_BY_DIRECT_COMPARISON"))
+                            return finish(selected, decision)
                 if leading and index == 0 and candidate == leading[0] and not small_stop:
                     order.remove(leading[1])
                     order.insert(1, leading[1])
@@ -4564,9 +4645,13 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     )
     if bounded_screen:
         options["completed_pilots"] = {}
+    product_screen = ()
+    if (bounded_screen and adaptive_layout_screen and preset == "balanced" and not save_all_states
+            and not has_certified_extension and first_probe not in candidates and capture_counts is not None):
+        product_screen = _product_screen_order(candidates, screen_candidates, dense_domains or {}, excluded)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
-        pilot_depth=screen_depth, adaptive_layout_screen=(
+        pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
@@ -4578,7 +4663,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                             screening_deferred_candidates=[key for key in candidates if key not in tried],
                             final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD")
     if bounded_screen:
-        screening["screening_deferred_candidates"] = [key for key in candidates if key not in screen_candidates]
+        screened = product_screen if screening.get("completed_product_screen") else screen_candidates
+        screening["screening_deferred_candidates"] = [key for key in candidates if key not in screened]
     if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}:
         return winner, dict(screening, candidates=list(candidates))
     options["allow_small_completion"] = False
@@ -4724,6 +4810,10 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             screening["deferred_final_probe"] = challengers[0]
             if len(challengers) > 1:
                 screening["deferred_final_probes"] = challengers
+    elif screening.get("completed_product_screen"):
+        # Only the observed saturation trigger below can add a new cohort.
+        # Keep both direct controls even when their timestamps were slower.
+        finalists = list(product_screen)
     elif bounded_screen and options["completed_pilots"]:
         completed = [key for key in screen_candidates if key in final_order and key in options["completed_pilots"]
                      and len(options["completed_pilots"][key]["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)]
@@ -4766,6 +4856,9 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                         _cold_pilot_slots(deadline - monotonic()))
         if probe:
             finalists, screening["joint_delegation_probe"] = probe
+        elif screening.get("completed_product_screen"):
+            return winner, dict(screening, candidates=list(candidates),
+                                final_round_skipped="COMPLETE_DIRECT_FILTER_LEAD")
         # An admitted, reusable full answer already exists. Limit each new
         # cold challenger independently; otherwise the last pair can spend
         # the whole unused portfolio budget on a much slower representation.
@@ -4934,7 +5027,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                 compared_candidates=check["candidates"], compared_seconds=check["means"])
                 _bind_selected_pilot(evidence, next(row for row in extra if row["candidate"] == selected))
             evidence["finalist_confirmation"] = check
-    if screening.get("excluded_from_final_by_elapsed_time") and "unmeasured_baseline" not in evidence:
+    if ((screening.get("excluded_from_final_by_elapsed_time") or screening.get("completed_product_screen"))
+            and "unmeasured_baseline" not in evidence):
         evidence["unmeasured_baseline"] = screening["unmeasured_baseline"]
     evidence.update(candidates=list(candidates), screening=screening, final_round=final,
                     attempts=[*screening["attempts"], *final["attempts"], *extra], seconds=monotonic() - started)
