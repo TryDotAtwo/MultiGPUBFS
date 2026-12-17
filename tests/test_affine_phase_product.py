@@ -101,7 +101,7 @@ def test_only_complete_axis_moves_certify_affine_hamming_layers(tmp_path, p):
              for a in range(1, p) for x, y in ((a, 0), (0, a))]
     shear = ([1, 1, 0, 0, 1, 0, 0, 0, 1], p)
     graph = GraphDefinition.matrix(3, 1, moves + [shear], [0, 0, 1])
-    oracle = graph.exact_layers(4)
+    oracle = graph.exact_layers(p**2)
     with open_session(gpus=2, output_root=tmp_path) as session:
         result = session.bfs(graph, save_all_states=True)
     assert result.execution_backend == "analytic_affine_hamming"
