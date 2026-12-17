@@ -1302,6 +1302,43 @@ def _small_completion_reason(states, native, wall):
     return None
 
 
+def _launch_dominated_layout(reports, base, key, evidence, stamps):
+    """Stop a counts screen when a complete layout pair is cheaper than another launch.
+
+    Compare only fresh traversals, including a separate complete reference.
+    An untested plan could still win. This limits the tuning cost of a single
+    request without transferring a speed claim to the deferred candidates.
+    """
+    if key not in DENSE_LAYOUT_CONTROLS or key in DENSE_COORDINATE_PULL_CONTROLS:
+        return None
+    control = _layout_control(key, evidence["candidates"])
+    if len({base, control, key}) != 3 or base not in reports or control not in reports:
+        return None
+    reference, canonical, changed = (reports[k] for k in (base, control, key))
+    if any(row.get("scope") != "FULL_BFS" or row.get("reused_full_pilot")
+           or row.get("comparison_excluded") or row.get("layer_sizes") != reference.get("layer_sizes")
+           or not _seconds(row.get("native_seconds")) or not _seconds(row.get("wall_seconds"))
+           for row in (reference, canonical, changed)):
+        return None
+    slower = max(canonical["native_seconds"], changed["native_seconds"])
+    overhead = min(row["wall_seconds"] - row["native_seconds"] for row in (canonical, changed))
+    if 2 * slower > reference["native_seconds"] or overhead < _LAUNCH_OVERHEAD_RATIO * slower:
+        return None
+    comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
+    if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
+        return None
+    # If the timings disagree, the normal selection rule keeps the
+    # canonical implementation. Do not shorten the search on that signal.
+    if not isinstance(comparison, dict):
+        left, right = stamps[key], stamps[control]
+        last = min(len(left), len(right)) - 1
+        if (changed["native_seconds"] < canonical["native_seconds"]
+                or left[last] - left[1] < right[last] - right[1]):
+            return None
+    return dict(reference=base, canonical=control, layout=key,
+                minimum_launch_seconds=overhead, slower_native_seconds=slower)
+
+
 def _mapped_hash_index_evidence(report, *, allow_mapped_scratch):
     ranks = report.get("segment_memory_by_rank") or ()
     if not ranks or any(not isinstance(row, dict) for row in ranks):
@@ -2521,7 +2558,7 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
-                     allow_small_completion=True):
+                     allow_small_completion=True, adaptive_layout_screen=False):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3152,6 +3189,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            if adaptive_layout_screen and preset == "balanced" and not save_all_states and complete:
+                cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps)
+                if cost is not None:
+                    evidence["completed_layout_screen"] = cost
+                    break
             if small_stop:
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
@@ -3844,7 +3886,7 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
-                     pilot_layer_sizes=None, save_all_states=False, dense_recipes=None):
+                     pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
@@ -3905,8 +3947,17 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         options["completed_pilots"] = {}
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
-        pilot_depth=screen_depth, **options,
+        pilot_depth=screen_depth, adaptive_layout_screen=(
+            adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
+        ), **options,
     )
+    if (screening.get("completed_layout_screen") and screening["status"] == "MEASURED"
+            and screening.get("scope") == "FULL_BFS" and winner in (
+                screening["completed_layout_screen"]["canonical"], screening["completed_layout_screen"]["layout"])):
+        tried = {row["candidate"] for row in screening["attempts"]}
+        return winner, dict(screening, candidates=list(candidates),
+                            screening_deferred_candidates=[key for key in candidates if key not in tried],
+                            final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD")
     if bounded_screen:
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in screen_candidates]
     if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE"}:

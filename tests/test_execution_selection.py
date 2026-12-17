@@ -4472,6 +4472,15 @@ def test_affine_layout_requires_actual_same_generation_canonical_measurement(iss
         rows[1]["native_seconds"] = 5.0
     elif issue == "no-control":
         rows[0]["candidate"] = "unrelated"
+    # A single cheap observation or a mismatched pair cannot cut off the screen.
+    full = {row["candidate"]: dict(row, scope="FULL_BFS", wall_seconds=100.) for row in rows}
+    full["base"] = dict(scope="FULL_BFS", layer_sizes=sizes, native_seconds=12., wall_seconds=100.)
+    assert bool(selection._launch_dominated_layout(full, "base", changed, evidence, stamps)) == (issue is None)
+    if issue is None:
+        for field, value in (("scope", "MATCHED_PREFIX"), ("reused_full_pilot", True),
+                             ("wall_seconds", 4.1), ("layer_sizes", sizes[:-1])):
+            bad = dict(full, **{canonical: dict(full[canonical], **{field: value})})
+            assert selection._launch_dominated_layout(bad, "base", changed, evidence, stamps) is None
     winner, result = selection._choose_measured("balanced", rows, evidence, stamps)
     assert winner == (changed if issue is None else rows[0]["candidate"])
     comparison = result["coordinate_layout_comparisons"][changed]

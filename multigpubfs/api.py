@@ -1783,6 +1783,7 @@ class BfsSession:
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
+                                    adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )
                             else:
