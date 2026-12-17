@@ -1587,6 +1587,106 @@ mod tests {
         assert_eq!(wide_plan.basis.len(), 1);
     }
     #[test]
+    fn cyclic_rank_layout_preserves_sparse_orbit_when_owners_change() {
+        use super::super::BitmapPartition;
+
+        // Independent sign changes reach four points of the nine-slot hull.
+        // A shear moves one child from rank 3 to 4, crossing owners at P=2.
+        let graph = make_graph(
+            vec![1, 1],
+            GraphAction::Matrix {
+                rows: 2,
+                cols: 1,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: vec![2, 0, 0, 1],
+                        modulo: 3,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 0, 0, 2],
+                        modulo: 3,
+                    },
+                ],
+            },
+        );
+        let plan = AffineRank::compile(&graph, "matrix").unwrap();
+        let q = vec![vec![1, 1], vec![0, 1]];
+        let inverse = vec![vec![1, 2], vec![0, 1]];
+        let mut request: serde_json::Value =
+            serde_json::from_str(&layout_request(&plan, &q, &inverse, &[])).unwrap();
+        request["schema"] = 2.into();
+        request["owner_mode"] = "cyclic_rank".into();
+        request["owner_world"] = 2.into();
+        let changed = plan.clone().with_layout(&request.to_string(), 2).unwrap();
+        assert_eq!(changed.codec_name(), "affine-layout-v1");
+        assert_eq!(changed.size(), 9);
+        assert!(!changed.full_orbit());
+        let description = changed.describe();
+        let proof = &description["layout"];
+        assert_eq!(proof["execution_status"], "NATIVE_CYCLIC_LAYOUT_V2");
+        for key in ["schema", "owner_axes", "owner_mode", "owner_world"] {
+            assert_eq!(proof[key], request[key]);
+        }
+        let partition = BitmapPartition::new(changed.size(), 2).unwrap();
+        let child = graph.successor(&graph.start, 1).unwrap();
+        assert_eq!(
+            partition.locate(plan.rank(&child).unwrap()).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            partition.locate(changed.rank(&child).unwrap()).unwrap(),
+            (0, 2)
+        );
+        for code in 0..plan.size() {
+            let state = plan.unrank(code).unwrap();
+            let (owner, local) = partition.locate(changed.rank(&state).unwrap()).unwrap();
+            let routed = partition.reconstruct(owner, local).unwrap();
+            assert_eq!(changed.unrank(routed).unwrap(), state);
+        }
+        // Compares every labelled edge, sparse program and decoded layer to GX.
+        compare_plan(&graph, changed, 4);
+    }
+
+    #[test]
+    fn cyclic_rank_layout_binds_world_and_separates_owner_protocols() {
+        let plan = AffineRank::compile(&phase_fixture(5, true), "cyclic").unwrap();
+        let q = vec![vec![0, 1], vec![1, 0]];
+        let mut request: serde_json::Value =
+            serde_json::from_str(&layout_request(&plan, &q, &q, &[])).unwrap();
+        for (key, value) in [
+            ("owner_world", 2.into()),
+            ("owner_mode", "cyclic_rank".into()),
+        ] {
+            let mut v1 = request.clone();
+            v1[key] = value;
+            assert!(plan.clone().with_layout(&v1.to_string(), 1).is_err());
+            v1[key] = serde_json::Value::Null;
+            assert!(plan.clone().with_layout(&v1.to_string(), 1).is_err());
+        }
+        request["schema"] = 2.into();
+        request["owner_mode"] = "cyclic_rank".into();
+        for world in [1u32, 129] {
+            request["owner_world"] = world.into();
+            assert!(plan
+                .clone()
+                .with_layout(&request.to_string(), world)
+                .is_err());
+        }
+        request["owner_world"] = 128.into();
+        assert!(plan.clone().with_layout(&request.to_string(), 128).is_ok());
+        assert!(plan.clone().with_layout(&request.to_string(), 2).is_err());
+        for (key, value) in [
+            ("owner_axes", serde_json::json!([0])),
+            ("owner_mode", "unknown".into()),
+            ("inverse_transform", serde_json::json!([[1, 0], [0, 1]])),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            assert!(plan.clone().with_layout(&invalid.to_string(), 128).is_err());
+        }
+    }
+
+    #[test]
     fn explicit_layout_rejects_bad_binding_projection_owners_and_transport() {
         let graph = phase_fixture(5, true);
         let plan = AffineRank::compile(&graph, "cyclic").unwrap();

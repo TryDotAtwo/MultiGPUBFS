@@ -12,6 +12,7 @@ pub(super) struct Layout {
     pub(super) transform: Vec<Vec<u32>>,
     inverse: Vec<Vec<u32>>,
     owner_axes: Vec<usize>,
+    cyclic_world: Option<u32>,
     canonical: serde_json::Value,
 }
 
@@ -53,7 +54,60 @@ struct Request {
     transform: Vec<Vec<u32>>,
     inverse_transform: Vec<Vec<u32>>,
     owner_axes: Vec<usize>,
+    #[serde(default, deserialize_with = "supplied")]
+    owner_mode: Option<String>,
+    #[serde(default, deserialize_with = "supplied")]
+    owner_world: Option<u32>,
     canonical_digest: String,
+}
+
+// Keep V1 strict even when the sender explicitly supplied a null V2 field.
+fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl Request {
+    fn validate_ownership(&self, world: u32) -> Result<(), &'static str> {
+        match (self.schema, self.owner_mode.as_deref(), self.owner_world) {
+            (2, Some("cyclic_rank"), Some(bound)) => {
+                // The transformed rank is partitioned again by quotient and
+                // remainder. No owner digits are assumed fixed under Q.
+                if bound != world || !(2..=128).contains(&world) {
+                    return Err("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY");
+                }
+                if !self.owner_axes.is_empty() {
+                    return Err("BITMAP_AFFINE_LAYOUT_OWNER_AXES");
+                }
+                return Ok(());
+            }
+            (1, None, None) => {}
+            _ => return Err("BITMAP_AFFINE_LAYOUT_BINDING"),
+        }
+        // V1 preserves rank % world using the low k digits for world=p^k.
+        let (mut owners, mut axes) = (1u64, 0usize);
+        while owners < u64::from(world) && axes < self.r {
+            owners = owners
+                .checked_mul(u64::from(self.prime))
+                .ok_or("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY")?;
+            axes += 1;
+        }
+        if world == 0 || owners != u64::from(world) {
+            return Err("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY");
+        }
+        if self.owner_axes != (0..axes).collect::<Vec<_>>() {
+            return Err("BITMAP_AFFINE_LAYOUT_OWNER_AXES");
+        }
+        for (i, row) in self.transform.iter().enumerate() {
+            if (i < axes && row.iter().enumerate().any(|(j, &v)| v != u32::from(i == j)))
+                || (i >= axes && row[..axes].iter().any(|&v| v != 0))
+            {
+                return Err("BITMAP_AFFINE_LAYOUT_OWNER_PROOF");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn product(
@@ -101,12 +155,19 @@ impl Layout {
                 out
             })
             .collect();
-        serde_json::json!({"schema":1,"convention":"u=Qz","transform":self.transform,
+        let mut proof = serde_json::json!({"schema":1,"convention":"u=Qz","transform":self.transform,
             "inverse_transform":self.inverse,"owner_axes":self.owner_axes,
             "projection":projection,"canonical":self.canonical,
             "canonical_digest":canonical_digest(&self.canonical),
             "execution_status":"NATIVE_EXPLICIT_LAYOUT_V1","measured_speed_status":"UNVERIFIED",
-            "source_group_cost_evidence":"COST_MODEL_ONLY"})
+            "source_group_cost_evidence":"COST_MODEL_ONLY"});
+        if let Some(world) = self.cyclic_world {
+            proof["schema"] = 2.into();
+            proof["owner_mode"] = "cyclic_rank".into();
+            proof["owner_world"] = world.into();
+            proof["execution_status"] = "NATIVE_CYCLIC_LAYOUT_V2".into();
+        }
+        proof
     }
 }
 
@@ -126,11 +187,7 @@ impl AffineRank {
         let request: Request =
             serde_json::from_str(json).map_err(|_| "BITMAP_AFFINE_LAYOUT_REQUEST_SHAPE")?;
         let r = self.basis.len();
-        if request.schema != 1
-            || request.prime != self.prime
-            || request.r != r
-            || self.layout.is_some()
-        {
+        if request.prime != self.prime || request.r != r || self.layout.is_some() {
             return Err("BITMAP_AFFINE_LAYOUT_BINDING");
         }
         let canonical = self.describe();
@@ -146,28 +203,7 @@ impl AffineRank {
                 return Err("BITMAP_AFFINE_LAYOUT_MATRIX_SHAPE");
             }
         }
-        // The current real owner is rank % world. It is the low k digits only
-        // for world=p^k; an arbitrary host axis list cannot redefine ownership.
-        let (mut owners, mut axes) = (1u64, 0usize);
-        while owners < u64::from(world) && axes < r {
-            owners = owners
-                .checked_mul(u64::from(self.prime))
-                .ok_or("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY")?;
-            axes += 1;
-        }
-        if world == 0 || owners != u64::from(world) {
-            return Err("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY");
-        }
-        if request.owner_axes != (0..axes).collect::<Vec<_>>() {
-            return Err("BITMAP_AFFINE_LAYOUT_OWNER_AXES");
-        }
-        for (i, row) in request.transform.iter().enumerate() {
-            if (i < axes && row.iter().enumerate().any(|(j, &v)| v != u32::from(i == j)))
-                || (i >= axes && row[..axes].iter().any(|&v| v != 0))
-            {
-                return Err("BITMAP_AFFINE_LAYOUT_OWNER_PROOF");
-            }
-        }
+        request.validate_ownership(world)?;
         let mut budget = Budget(MAX_WORK);
         if !identity(&product(
             &request.transform,
@@ -218,6 +254,7 @@ impl AffineRank {
             transform: request.transform,
             inverse: request.inverse_transform,
             owner_axes: request.owner_axes,
+            cyclic_world: request.owner_world,
             canonical,
         });
         Ok(self)
