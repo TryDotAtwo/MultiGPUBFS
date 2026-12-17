@@ -179,6 +179,7 @@ jobs:
         run: >-
           python -m pytest -q tests/test_session_api.py tests/test_preset_capacity.py tests/test_cluster_session.py
           tests/test_csr_auto_route.py
+          tests/test_network_control.py tests/test_production_agreement.py
           tests/test_path_search.py tests/test_path_capacity.py tests/test_launch_cli.py tests/test_launch_group_selection.py
           tests/test_path_preflight_recovery.py tests/test_path_coordinates.py
           tests/test_cayleypy_backend.py tests/test_cayleypy_real_adapter.py tests/test_graph_definition.py

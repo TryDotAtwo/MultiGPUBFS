@@ -1,10 +1,46 @@
 import unittest,socket
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Condition,Event,Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 from multigpubfs.network_control import ControlStore
 class NetworkControlTests(unittest.TestCase):
+ def test_blocking_get_wakes_on_publication_without_sleeping_after_a_miss(self):
+  waiting=Event()
+  class Observed(Condition):
+   def wait(self,timeout=None):
+    waiting.set()
+    return super().wait(timeout)
+  with patch('multigpubfs.network_control.threading',SimpleNamespace(Condition=Observed,Thread=Thread)):
+   server=ControlStore('127.0.0.1',0,0,'publication',2)
+  peer=ControlStore('127.0.0.1',server.server.server_port,1,'publication',2)
+  try:
+   with ThreadPoolExecutor(1) as pool,patch('multigpubfs.network_control._pause_retry') as pause:
+    self.assertIsNone(peer.try_get('job/1/probe'))
+    self.assertFalse(waiting.is_set())
+    pending=pool.submit(peer.get,'job/1/command')
+    self.assertTrue(waiting.wait(1))
+    peer.put('job/1/command',None)
+    self.assertIsNone(pending.result(timeout=2))
+    pause.assert_not_called()
+  finally:server.close()
+  self.assertFalse(server.thread.is_alive())
+
+ def test_blocking_get_bounds_server_wait_and_rejects_late_receipt(self):
+  client=ControlStore('127.0.0.1',1,1,'session',2)
+  now=100.0
+  remaining=.03125
+  def reply(path,key,wait,*,timeout):
+   nonlocal now
+   self.assertEqual(timeout,remaining)
+   self.assertTrue(0<wait<timeout)
+   now+=timeout
+   return {'present':True,'value':'late','error':None}
+  clock=SimpleNamespace(monotonic=lambda:now,perf_counter=lambda:now)
+  with patch('multigpubfs.network_control.time',clock),patch.object(client,'_request',side_effect=reply):
+   with self.assertRaisesRegex(TimeoutError,'DISTRIBUTED_CONTROL_JOB_DEADLINE'):
+    client.get('pilot/decision',deadline=now+remaining)
+
  def test_identity_token_immutable_keys_and_timeout(self):
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
   server=ControlStore('127.0.0.1',port,0,'session',.2,'secret')

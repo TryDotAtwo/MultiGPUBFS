@@ -12,6 +12,9 @@ def _deadline_remaining(deadline):
 def _pause_retry(deadline):
  time.sleep(.05 if deadline is None else min(.05,_deadline_remaining(deadline)))
 
+def _raise_on_peer_error(key):
+ return key!='error' and not key.startswith('error-ack/')
+
 def _job_sequence(key):
     parts = key.split("/", 2)
     if len(parts) != 3 or parts[0] != "job":
@@ -129,10 +132,21 @@ class ControlStore:
         done=stop in values
         result={'present':done or key in values,'value':None if done else values.get(key),'error':values.get('error')}
        else:
+        # Only blocking get sends a wait duration. Probes and legacy
+        # clients keep their immediate /get semantics.
+        wait=body.get('value') if self.path=='/get' else None
+        if wait is not None:
+         if type(wait) not in (float,int) or not 0<=wait<=.5:self.send_error(400);return
+         lock.wait_for(lambda:key in values or (_raise_on_peer_error(key) and values.get('error') is not None),timeout=wait)
         result={'present':key in values,'value':values.get(key),'error':values.get('error')}
+        if wait is not None:result['wait_supported']=True
       raw=json.dumps(result).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
      except (ValueError,KeyError,TypeError):self.send_error(400)
-   self.server=ThreadingHTTPServer(('0.0.0.0',port),Handler);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+   # Each external launch retires its own server immediately after the
+   # last reply. Bound idle shutdown latency below the default 500 ms.
+   self.server=ThreadingHTTPServer(('0.0.0.0',port),Handler)
+   self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True)
+   self.thread.start()
  def _request(self,path,key,value=None,*,timeout=3):
   raw=json.dumps({'session':self.session,'key':key,'value':value}).encode();request=urllib.request.Request(self.url+path,data=raw,headers={'Content-Type':'application/json','X-MGBFS-Token':self.token})
   with urllib.request.urlopen(request,timeout=timeout) as response:return json.load(response)
@@ -206,14 +220,19 @@ class ControlStore:
   end=time.monotonic()+(self.timeout if timeout is None else timeout)
   while True:
    request_timeout=self._request_timeout(deadline)
+   wait=max(0.,min(.5,end-time.monotonic(),request_timeout*.5))
    try:
-    v=self._request('/get',key,timeout=request_timeout)
-    if v['error'] is not None and key!='error' and not key.startswith('error-ack/'):raise RuntimeError('DISTRIBUTED_PEER_ERROR: '+str(v['error']))
-    if v['present']:return v['value']
+    v=self._request('/get',key,wait,timeout=request_timeout)
    except urllib.error.HTTPError as error:raise RuntimeError('DISTRIBUTED_CONTROL_REJECTED_'+str(error.code)) from error
-   except (OSError,urllib.error.URLError):pass
-   if time.monotonic()>end:raise RuntimeError('DISTRIBUTED_CONTROL_TIMEOUT_NO_RESTART '+key)
-   _pause_retry(deadline)
+   except (OSError,urllib.error.URLError):v=None
+   if v is not None:
+    if v['error'] is not None and _raise_on_peer_error(key):raise RuntimeError('DISTRIBUTED_PEER_ERROR: '+str(v['error']))
+    if deadline is not None:_deadline_remaining(deadline)
+    if v['present']:return v['value']
+   if time.monotonic()>=end:raise RuntimeError('DISTRIBUTED_CONTROL_TIMEOUT_NO_RESTART '+key)
+   # Retain backoff for transport faults and older servers without
+   # condition waits. A regular long-poll timeout needs no extra sleep.
+   if v is None or not v.get('wait_supported'):_pause_retry(deadline)
  def await_value(self,key,*,stop_key,deadline=None):
   # Quiet peers stay available as long as the coordinator is responsive.
   end=time.monotonic()+self.timeout

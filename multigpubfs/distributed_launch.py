@@ -1681,6 +1681,35 @@ def _confirm_drained_path(store, label, rank, world, folder, code, capture, wind
         time.sleep(min(.05, _deadline_remaining(deadline)))
 
 
+class _ProductionAgreement:
+    """Relay segmented startup and retirement votes without a fixed delay per barrier."""
+
+    def __init__(self, store, label, bootstrap, rank, world):
+        from .segmented_network import AgreementRelay
+
+        self.relay = AgreementRelay(store, label, bootstrap, rank, world,
+                                    combined=callable(getattr(store, "exchange_ranks", None)))
+        self.bootstrap = bootstrap
+        self.delivered = False
+        self._progress = None
+        self._delay = 0.0
+
+    def poll(self, phase):
+        self.delivered = self.relay.bootstrap(self.bootstrap, phase, self.delivered)
+        # A visible phase can precede its local file. A peer vote may also
+        # arrive much later. Only real progress restarts the short waits.
+        progress = (phase, self.delivered, len(self.relay.pending), len(self.relay.finished))
+        if self.delivered and phase == "bfs":
+            self._delay = 0.05
+        elif progress != self._progress:
+            self._delay = 0.001
+        else:
+            limit = 0.02 if not self.delivered or phase.startswith("segmented-host-") else 0.05
+            self._delay = min(limit, 2 * self._delay)
+        self._progress = progress
+        return self._delay
+
+
 def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_window_d_min=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None,recover_preseed=False,attempt_token=None):
  from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
@@ -1965,9 +1994,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if path_replay is not None:folder=path_replay['folder']
     folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
     if rank!=0 and not segmented:bootstrap.write_bytes(base64.b64decode(store.get(label+'/nccl-id')))
-    if segmented:
-     from .segmented_network import AgreementRelay
-     relay=AgreementRelay(store,label,bootstrap,rank,world)
+    if segmented:agreement=_ProductionAgreement(store,label,bootstrap,rank,world)
     from contextlib import ExitStack
     from .gpu_memory import sample_local_peak
     sampling=ExitStack()
@@ -1989,7 +2016,6 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       store.put(label+'/nccl-id',base64.b64encode(bootstrap.read_bytes()).decode())
      deadline=None if seconds is None else time.monotonic()+seconds+180
      observed_start=time.monotonic()
-     bootstrap_done=not segmented
      next_error_poll=0.
      while job.poll() is None:
       from .launch import _job_phase
@@ -1998,12 +2024,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       if now>=next_error_poll:
        store.check_error();next_error_poll=now+.2
       host_phase=(observed or {}).get('phase','')
-      if segmented:
-       bootstrap_done=relay.bootstrap(bootstrap,host_phase,bootstrap_done)
-      if not bootstrap_done and time.monotonic()-observed_start>600:
+      delay=agreement.poll(host_phase) if segmented else .05
+      if segmented and not agreement.delivered and time.monotonic()-observed_start>600:
        raise RuntimeError('EXTERNAL_BOOTSTRAP_TIMEOUT_NO_RESTART')
       if (deadline is not None and time.monotonic()>deadline) or (observed is not None and phase_expired(observed,time.time(),seconds)) or (observed is None and time.monotonic()-observed_start>600):raise RuntimeError('EXTERNAL_WORKER_OBSERVATION_TIMEOUT_NO_RESTART')
-      time.sleep(.02 if segmented and (not bootstrap_done or host_phase.startswith('segmented-host-')) else .05)
+      time.sleep(delay)
      if job.returncode:
       if depth is None and (recover_preseed and label=='production'
                             or recover_path_rank and label in ('production','path-replay')):
