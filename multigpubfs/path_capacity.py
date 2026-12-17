@@ -71,6 +71,32 @@ def _observation(native, env, output, window, remaining, generator_count):
     return row
 
 
+def _admitted_packet_rows(output, initial, world, generators):
+    """Recover the first compact queue bound, including the post-admission arena cap."""
+    from .metadata_io import read_json
+
+    # Both launchers keep the worker's configuration next to the retained
+    # generation. Path rank plans must agree on batch, queue and transport.
+    try:
+        config = read_json(Path(output) / "launch.json")
+    except (OSError, ValueError):
+        return None
+    plan = config.get("plan") if isinstance(config, dict) else None
+    if (not isinstance(plan, dict) or plan.get("world") != world or not 2 <= world <= 128
+            or plan.get("compact_transport") is not True or plan.get("compact_packet_slots") != 3
+            or plan.get("compact_receive_slots") != 3):
+        return None
+    batch, rows = plan.get("batch"), plan.get("queue_capacity")
+    if type(batch) is not int or type(rows) is not int or not 0 < batch * generators < 1 << 31:
+        return None
+    # generic_distributed_memory sizes one recipient across all shards.
+    # Paths retain every original label. Only the producer rounds down to
+    # whole parents, not the packet. arena.rs applies min(plan, env cap).
+    if rows != max(generators, (batch * generators + world - 1) // world):
+        return None
+    return min(rows, int(initial["env"].get(_QUEUE_CAP, rows)))
+
+
 def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
@@ -95,9 +121,15 @@ def _proposal(rows, window, first, bidirectional):
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
     cap = rows[0]["queue_cap"]
+    previous = rows[0].get("previous_queue_rows")
+    if any(row.get("previous_queue_rows") != previous for row in rows):
+        return {"blocked": "PACKET_PLAN_UNVERIFIED"}
     if cap is not None and all(row["queue_cap"] == cap for row in rows):
         env[_QUEUE_CAP] = str(cap)
-    return {"seconds": seconds, "window": window, "env": env}
+    plan = {"seconds": seconds, "window": window, "env": env}
+    if previous is not None:
+        plan["previous_queue_rows"] = previous
+    return plan
 
 
 def _requested_limits(plan):
@@ -321,6 +353,23 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     # for space or output time. Keep the submitted window budget.
     retained_window = None if before_seed else window
     observation = _observation(native, env, output, retained_window, remaining, generator_count)
+    if initial is not None and observation.get("queue_cap") is not None:
+        # The mapped index is already in use. A smaller requested cap alone
+        # need not shrink the packet if live admission reduced the batch.
+        if before_seed and not drained:
+            # Graph admission failed before any worker ran. There is no
+            # queue to measure or launch.json, only the requested bound.
+            requested = initial["env"].get(_QUEUE_CAP)
+            previous = int(requested) if requested is not None else None
+        else:
+            previous = _admitted_packet_rows(output, initial, world, generator_count)
+            if previous is None:
+                observation = {"blocked": "PACKET_PLAN_UNVERIFIED"}
+            else:
+                observation["previous_queue_rows"] = previous
+                observation["remaining"] = remaining()
+        if previous is not None and observation["queue_cap"] >= previous:
+            observation["queue_cap"] = max(generator_count, previous // 2)
     if store is None:
         plan = _proposal([observation] * world, retained_window, first, bidirectional)
     else:
@@ -334,9 +383,12 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if "blocked" in plan:
         return blocked(plan["blocked"])
     if initial is not None:
-        old_cap, new_cap = initial["env"].get(_QUEUE_CAP), plan["env"].get(_QUEUE_CAP)
+        old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
+        new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
             return blocked("NO_DISTINCT_PACKET_PLAN")
+        if "previous_queue_rows" in plan:
+            history["attempts"][0]["admitted_queue_rows"] = plan["previous_queue_rows"]
     if before_seed:
         plan = dict(plan, window=window)
     folder = Path(output) if before_seed else Path(output) / _REPLAY

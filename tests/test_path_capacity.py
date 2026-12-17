@@ -162,6 +162,11 @@ def _nearest(*, found=False, reason="CUDA_MEMORY"):
                 d_min=1 if found else None, target_index=0 if found else None, generator_ids=[0] if found else [])
 
 
+def _compact_plan(world, batch, generators):
+    return dict(world=world, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3,
+                batch=batch, queue_capacity=max(generators, (batch * generators + world - 1) // world))
+
+
 @pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission", "unprobed"])
 def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch, resources, scenario):
     pytest.importorskip("pyarrow")
@@ -232,6 +237,8 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
 
     def run(graph, folder, **options):
         jobs.append(options["_native_env"])
+        if pinned == "stopped" and len(jobs) == 1:
+            (folder / "launch.json").write_text(json.dumps(dict(plan=_compact_plan(2, 512, graph.generator_count))))
         return _nearest(found=pinned != "stopped" or len(jobs) == 2)
 
     monkeypatch.setattr(launch, "run_graph", run)
@@ -275,6 +282,66 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     risk[1]["warm_headroom_bytes"] = 448 << 20
     assert cap(risk, 2, 4, 136, False, 2048) == 8192
     assert cap(risk, 2, 4, 136, False, None) is None
+
+
+@pytest.mark.parametrize("case,world,generators,batch,expected", [
+    ("preseed", 2, 2, None, 1024),
+    ("at-cap", 2, 2, 8192, 1024),
+    ("short-batch", 3, 5, 335, 279),  # ceil(335 * 5 / 3) = 559 rows, not 2048
+    ("one-parent", 2, 2, 1, None),
+    ("missing-plan", 2, 2, None, None),
+    ("explicit", 2, 2, 8192, None),
+])
+def test_preselected_queue_retry_uses_real_packet_bound(
+        tmp_path, monkeypatch, resources, case, world, generators, batch, expected):
+    from multigpubfs import generic_session
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    if case == "explicit":
+        resources["MGBFS_SEGMENT_QUEUE_CAP"] = "2048"
+    inventory = [dict(free_bytes=384 << 20, nccl_warmed=True, additional_reserve_bytes=256 << 20,
+                      cold_additional_reserve_bytes=2 << 30) for _ in range(world)]
+    monkeypatch.setattr(generic_session, "resident_path_inventory", lambda *args: inventory)
+    start = list(range(512))
+    shift = start[1:] + [0]
+    graph = GraphDefinition.permutation([shift] + [[1, 0, *start[2:]]] * (generators - 1), start)
+    jobs = []
+
+    def run(graph, folder, **options):
+        env = options["_native_env"]
+        assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        jobs.append(int(env["MGBFS_SEGMENT_QUEUE_CAP"]))
+        if len(jobs) == 2:
+            assert not folder.exists()
+            return _nearest(found=True)
+        if case == "preseed":
+            raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
+        folder.mkdir()
+        if batch is not None:
+            (folder / "launch.json").write_text(json.dumps(dict(plan=_compact_plan(world, batch, generators))))
+        return _nearest()
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search._launch_native_path(
+        graph, tmp_path / "query", deadline=None, devices=tuple(range(world)), executable="native",
+        _native_env=resources, memory_preset="maxmemory", _path_bidirectional=False,
+        _path_targets=[tuple(shift)], max_seconds=None,
+    )
+    history = result["path_capacity_recovery"]
+    first = history["attempts"][0]
+    if expected is None:
+        assert jobs == [2048] and history["selected_attempt"] == 0 and result["status"] == "INCOMPLETE"
+        assert history["blocked"] == ("PACKET_PLAN_UNVERIFIED" if case == "missing-plan"
+                                      else "NO_DISTINCT_PACKET_PLAN")
+        return
+    assert jobs == [2048, expected] and history["selected_attempt"] == 1
+    assert [a["requested_queue_cap_rows"] for a in history["attempts"]] == jobs
+    if case == "preseed":
+        assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
+    else:
+        assert first["admitted_queue_rows"] == (559 if case == "short-batch" else 2048)
+        assert generators <= expected < first["admitted_queue_rows"]
+    assert result["status"] == "COMPLETE" and result["generator_ids"] == [0]
 
 
 def _window(output, depth, *, first_target=0):
@@ -607,7 +674,7 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("scenario", [
-    "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop",
+    "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
     "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced",
 ])
@@ -630,6 +697,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             return dict(warm, device=1, free_bytes=1088 << 20)
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return {"blocked": "RAM_UNVERIFIED"}
+        if key == "path-replan/observation/1" and scenario == "cold_risk_drift":
+            return dict(records["path-replan/observation/0"], previous_queue_rows=3072)
         if key == "production/remaining/1" and scenario == "cold_risk_expired":
             return 0
         if key == "path-replay/remaining/1" and scenario == "expired_after_admission":
@@ -645,7 +714,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             return subprocess.CompletedProcess(command, 1, "", json.dumps(
                 dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
         config = dict(graph_digest=graph.digest(), additional_reserve_bytes=reserve,
-                      plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
+                      plan=_compact_plan(2, 8192, graph.generator_count))
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
 
     def failed_worker(command, root):
@@ -783,10 +852,14 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert history["attempts"][0]["requested_hash_host_bytes_per_arena"] == 16 << 20
         assert "requested_queue_cap_rows" not in history["attempts"][0]
         if attempts == 2:
+            assert history["attempts"][0]["admitted_queue_rows"] == 4096
             assert history["attempts"][1]["requested_queue_cap_rows"] == 2048
         assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == 960 << 20
         if scenario == "cold_risk_expired":
             assert not jobs and result["stop_reason"] == "TIME_LIMIT"
+        elif scenario == "cold_risk_drift":
+            assert jobs == admissions and result["search_confirmed_through_depth"] == 0
+            assert history["blocked"] == "PACKET_PLAN_UNVERIFIED"
         else:
             assert jobs == admissions
             assert result["search_confirmed_through_depth"] == 1
