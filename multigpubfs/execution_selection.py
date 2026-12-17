@@ -2271,7 +2271,7 @@ def confirms_execution(selection, report):
             selection["production_archive_prefix_confirmed"] = archived is not None
             if archived is None:
                 return False
-    mapped_index = selected in {"hash_index_mapped", "hash_index_hybrid"}
+    mapped_index = selected in {"hash_index_mapped", "hash_index_hybrid", "hash_index_mapped_geometry"}
     mapped = None
     if mapped_index:
         mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
@@ -2314,6 +2314,13 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
             return False
+    elif selection["status"] == "CAPACITY_REPLANNED" and selection.get("reused"):
+        from .recovery_profile import confirm_recovery_profile
+
+        # The saved completion proves feasibility under its own limits.
+        selection.update(production_performance_status="UNVERIFIED", speed_status="UNVERIFIED",
+                         public_balanced_slowdown_status="UNVERIFIED")
+        return confirm_recovery_profile(selection, report)
     elif selection["status"] == "VERIFIED_FULL_PILOT":
         selection["production_performance_status"] = "UNVERIFIED"
         if (not completed_external_coordinates(selection) or expected != completed_sizes

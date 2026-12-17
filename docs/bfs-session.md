@@ -195,6 +195,19 @@ reported `bfs_seconds` belongs to the retained traversal. Measure the API
 call for total elapsed time including discarded work. A successful retry
 does not establish a speed ratio against an incomplete traversal.
 
+For a Batch hash traversal the planner can reduce shards, batch and queue
+sizes, move the exact index to mapped host RAM, or combine both changes.
+Each retry needs a fresh admission on every rank.
+
+For automatic layer counts, a session can remember the recipe that finished
+after a memory stop. On the next identical request it checks the current
+catalog, memory and native launch geometry before running a new BFS.
+Look for `cache_decision.reason="RECOVERY_RECIPE_READMITTED"` and
+`production_recovery_confirmed=true` under `execution_selection`.
+A hit runs no new pilots. The earlier completion supplies a layer-by-layer
+check. Its speed remains `UNVERIFIED`. Archive requests and Registry
+overrides keep their own admission rules.
+
 This recovery applies to automatic native portfolios with supported
 placements. Explicit configurations, user cancellation, exhausted time,
 loss of a rank and archive I/O errors do not request another BFS. Distributed

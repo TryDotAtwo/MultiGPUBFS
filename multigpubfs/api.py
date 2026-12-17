@@ -20,8 +20,8 @@ from .csr import (
     _csr_route_policy, _record_csr_route, collect_csr_result,
 )
 from .execution_cache import (
-    archive_pilot_failed, cache_pressure_policy, execution_pressure, local_request_identity,
-    replay_local_selection, selected_only_eligible,
+    _cached_launch_geometry, archive_pilot_failed, cache_pressure_policy, execution_pressure, local_request_identity,
+    recovered_execution, remember_execution, replay_local_selection, selected_only_eligible,
 )
 from .graph_definition import GraphDefinition, _flatten, _normalize_graph
 from .launch import (
@@ -248,48 +248,6 @@ def _readmit_selected_local(profiles, identity, graph, native, load_inventory, d
     check["seconds"] = time.monotonic() - started
     decision["catalog_rebuilt"] = True
     return None
-
-
-def _cached_launch_geometry(report, arm, selection):
-    """A complete realized native plan, never an estimated portfolio geometry."""
-    from .execution_selection import _rank_geometry
-    from .distributed_launch import _live_hash_owner_plan, hash_archive_recipe, hash_recipe_storage
-    from .segmented_profile import batch_profile_geometry
-
-    ranks = _rank_geometry(report)
-    if (not ranks or selection.get("selected_compact_hash_pin_shape") is not None
-            or any(row["world"] != len(ranks) or min(row.values()) <= 0 for row in ranks)
-            or len({row["shards"] for row in ranks}) != 1
-            or len({row["batch"] for row in ranks}) != 1):
-        return None
-    bitmap = arm.memory.backend == "permutation_bitmap"
-    cuts = report.get("owner_cuts")
-    if not bitmap and (not isinstance(cuts, list) or len(cuts) != len(ranks) + 1
-                       or any(type(cut) is not int for cut in cuts)
-                       or cuts[0] != 0 or cuts[-1] != 1 << 32
-                       or any(left >= right for left, right in zip(cuts, cuts[1:]))):
-        return None
-    # Bitmap ownership is proved by its codec/layout, not the hash planner's
-    # otherwise present cut points. launch._rank_launch_config does the same.
-    plan = dict(report, owner_cuts=None if bitmap else cuts)
-    geometry = dict(shards=ranks[0]["shards"], batch=ranks[0]["batch"], bitmap=bitmap,
-                    admission=batch_profile_geometry(plan), rank_geometry=ranks)
-    # Only an already executed, fully bound bitmap plan is eligible for
-    # readmission with a different legacy hash estimate. Keep the original
-    # pilot and the most recent admission distinct through successive hits.
-    if (bitmap and selection.get("production_dense_allocation_confirmed") is True
-            and selection.get("production_geometry_confirmed") is True):
-        geometry["dense_xor_pilot_geometry"] = selection["selected_rank_geometry"]
-    archive = hash_archive_recipe(report) if report.get("state_archive") is not None else None
-    if (not bitmap and _live_hash_owner_plan(report, archive=archive is not None)
-            and (report.get("state_archive") is None or archive is not None)):
-        geometry["live_hash_owner_map"] = True
-        if archive is not None:
-            geometry["hash_archive_recipe"] = archive
-        storage = hash_recipe_storage(report)
-        if storage is not None:
-            geometry["hash_storage_recipe"] = storage
-    return geometry
 
 
 def _readmit_cached_execution(graph, native, prepare, inventory, deadline, geometry, decision, *, archive_context=None):
@@ -1165,6 +1123,24 @@ class BfsSession:
                 execution_selection["production_prefix_confirmed"] = confirmed
                 if execution_cache_key is None:
                     return
+                if execution_selection["status"] == "CAPACITY_REPLANNED":
+                    self._execution_profiles.pop(execution_cache_key, None)
+                    learned = recovered_execution(
+                        graph, report, execution_selection, configurations, preset=preset,
+                        save_all_states=save_all_states, pressure=execution_cache_pressure,
+                    )
+                    if learned is None:
+                        execution_selection["cache_store"] = dict(status="NOT_STORED", reason="RECOVERY_UNVERIFIED")
+                    else:
+                        selected = learned["selected"]
+                        cached = dict(learned["evidence"],
+                                      _execution_cache_arm=_execution_arm_identity(configurations[selected]),
+                                      _execution_cache_geometry=learned["geometry"],
+                                      _execution_cache_pressure=learned["pressure"])
+                        remember_execution(self._execution_profiles, execution_cache_key, cached)
+                        execution_selection["cache_store"] = dict(status="STORED", reason="COMPLETED_RECOVERY",
+                                                                  selected=selected)
+                    return
                 if not confirmed or execution_selection["status"] == "COMPLETION_FALLBACK_UNVERIFIED":
                     reason = "UNVERIFIED_SPEED" if confirmed else "PRODUCTION_PREFIX_OR_RECIPE_UNVERIFIED"
                     execution_selection["cache_store"] = {"status": "NOT_STORED", "reason": reason}
@@ -1720,7 +1696,8 @@ class BfsSession:
                                     live = self._live_inventory(native, devices, env)
                                     inventory = live
                                     pressure_change = cache_pressure_policy(
-                                        saved.get("_execution_cache_pressure"), execution_pressure(live), preset)
+                                        saved.get("_execution_cache_pressure"), execution_pressure(live), preset,
+                                        recovered=saved.get("recovery_profile") is not None)
                                     if pressure_change == "REFUSE":
                                         self._execution_profiles.pop(key, None)
                                         execution_cache_decision.update(status="MISS", reason="MEMORY_PRESSURE_CHANGED")
@@ -1729,7 +1706,17 @@ class BfsSession:
                                     arm = configurations.get(selected)
                                     restored = False
                                     configure = prepare.get(selected)
-                                    if arm is None:
+                                    if saved.get("recovery_profile") is not None:
+                                        from .recovery_profile import recovery_arm
+
+                                        arm = recovery_arm(saved["recovery_profile"], configurations, admitted)
+                                        if arm is not None and selected not in configurations:
+                                            restored = True
+                                            configure = lambda arm=arm: launch(
+                                                arm.memory, capabilities, target=None, prepare_execution=True,
+                                                preset_override=arm.preset,
+                                            )
+                                    elif arm is None:
                                         previous = saved.get("_execution_cache_geometry_arm")
                                         compatible = (previous is not None and any(
                                             admitted.get(name) is True
@@ -1759,6 +1746,11 @@ class BfsSession:
                                     if cached_native_plan is None:
                                         self._execution_profiles.pop(key, None)
                                         return None
+                                    if saved.get("recovery_profile") is not None:
+                                        execution_cache_decision.update(
+                                            status="HIT", reason="RECOVERY_RECIPE_READMITTED",
+                                            admission=execution_cache_decision.get("reason"),
+                                        )
                                     if restored:
                                         # Only the successful exact native check admits the
                                         # saved arm. It never changes this call's pilot set.
@@ -1867,7 +1859,7 @@ class BfsSession:
                     pilot_attempted = True
                     if execution_cache_key is not None:
                         self._execution_profiles.pop(execution_cache_key, None)
-                    execution_cache_key = None
+                    # Keep the request key until we know whether the replacement completed.
 
                     def readmit(key, arm, quota):
                         self._pool.release_memory()
@@ -1905,6 +1897,8 @@ class BfsSession:
                         archive_env=env if capabilities.get("graph_state_archive_rank_budget_v1") is True else None,
                         readmit=readmit, generators=graph.generator_count, env=env,
                     )
+                    if report.get("status") != "COMPLETE":
+                        execution_cache_key = None
                     memory = configurations[execution_selection["selected"]].memory
             if execution_selection is not None:
                 record_execution(report)

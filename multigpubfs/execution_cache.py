@@ -79,7 +79,7 @@ def execution_pressure(inventory):
                  for row in inventory)
 
 
-def cache_pressure_policy(previous, current, preset):
+def cache_pressure_policy(previous, current, preset, *, recovered=False):
     """Decide whether to try live admission. This never admits a plan itself."""
     if not previous or not current or len(previous) != len(current):
         return "REFUSE"
@@ -97,7 +97,9 @@ def cache_pressure_policy(previous, current, preset):
         lost_headroom |= now - floor < before - reserve
         if was_warm == is_warm and reserve == floor:
             continue
-        if preset != "balanced" or was_warm or not is_warm or floor >= reserve:
+        # A capacity witness has no timing claim. A warmed communicator
+        # may readmit it if every rank retains at least the original headroom.
+        if (preset != "balanced" and not recovered) or was_warm or not is_warm or floor >= reserve:
             return "REFUSE"
         warmed = True
     if warmed:
@@ -142,3 +144,70 @@ def archive_pilot_failed(evidence):
         or attempt.get("comparison_excluded") == "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
         for attempt in evidence.get("attempts", ())
     )
+
+
+def _cached_launch_geometry(report, arm, selection):
+    """A complete realized native plan, never an estimated portfolio geometry."""
+    from .execution_selection import _rank_geometry
+    from .distributed_launch import _live_hash_owner_plan, hash_archive_recipe, hash_recipe_storage
+    from .segmented_profile import batch_profile_geometry
+
+    ranks = _rank_geometry(report)
+    if (not ranks or selection.get("selected_compact_hash_pin_shape") is not None
+            or any(row["world"] != len(ranks) or min(row.values()) <= 0 for row in ranks)
+            or len({row["shards"] for row in ranks}) != 1
+            or len({row["batch"] for row in ranks}) != 1):
+        return None
+    bitmap = arm.memory.backend == "permutation_bitmap"
+    cuts = report.get("owner_cuts")
+    if not bitmap and (not isinstance(cuts, list) or len(cuts) != len(ranks) + 1
+                       or any(type(cut) is not int for cut in cuts)
+                       or cuts[0] != 0 or cuts[-1] != 1 << 32
+                       or any(left >= right for left, right in zip(cuts, cuts[1:]))):
+        return None
+    # Bitmap ownership is proved by its codec/layout, not the hash planner's
+    # otherwise present cut points. launch._rank_launch_config does the same.
+    plan = dict(report, owner_cuts=None if bitmap else cuts)
+    geometry = dict(shards=ranks[0]["shards"], batch=ranks[0]["batch"], bitmap=bitmap,
+                    admission=batch_profile_geometry(plan), rank_geometry=ranks)
+    # Only an already executed, fully bound bitmap plan is eligible for
+    # readmission with a different legacy hash estimate. Keep the original
+    # pilot and the most recent admission distinct through successive hits.
+    if (bitmap and selection.get("production_dense_allocation_confirmed") is True
+            and selection.get("production_geometry_confirmed") is True):
+        geometry["dense_xor_pilot_geometry"] = selection["selected_rank_geometry"]
+    archive = hash_archive_recipe(report) if report.get("state_archive") is not None else None
+    if (not bitmap and _live_hash_owner_plan(report, archive=archive is not None)
+            and (report.get("state_archive") is None or archive is not None)):
+        geometry["live_hash_owner_map"] = True
+        if archive is not None:
+            geometry["hash_archive_recipe"] = archive
+        storage = hash_recipe_storage(report)
+        if storage is not None:
+            geometry["hash_storage_recipe"] = storage
+    return geometry
+
+
+def recovered_execution(graph, report, selection, configs, *, preset, save_all_states, pressure):
+    """Keep a completed storage recipe apart from the original timing contest."""
+    from .recovery_profile import recovery_profile
+
+    if (selection.get("reused") and selection.get("production_recovery_confirmed") is not True
+            or selection.get("production_hash_recipe_confirmed") is False):
+        return None
+    profile = recovery_profile(graph, report, selection, configs, preset=preset,
+                               save_all_states=save_all_states, pressure=pressure)
+    if not profile or not profile.get("geometry"):
+        return None
+    # Keep the previous run as a witness, never as an attempt in the new run.
+    # The external coordinator distributes this same JSON to every rank.
+    evidence = dict(profile["evidence"], recovery_profile=profile)
+    return dict(selected=profile["selected"], pressure=pressure, geometry=profile["geometry"],
+                evidence=evidence)
+
+
+def remember_execution(profiles, key, value):
+    """Bound private session storage and isolate it from mutable public reports."""
+    if key not in profiles and len(profiles) >= 32:
+        del profiles[next(iter(profiles))]
+    profiles[key] = deepcopy(value)

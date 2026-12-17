@@ -18,7 +18,7 @@ import time
 
 from .execution_cache import (
     archive_pilot_failed, cache_pressure_policy as _cache_pressure_policy, execution_pressure,
-    record_pressure_replay,
+    record_pressure_replay, recovered_execution, remember_execution,
 )
 from .network_control import ControlStore
 
@@ -1118,7 +1118,8 @@ class Cluster:
                             if volumes and history:
                                 history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
                             execution_cache_key = json.dumps([
-                                graph.digest(), preset, job["max_seconds"], fallback, artifacts, recipes,
+                                graph.digest(), job["graph"].get("expected_max_unique_states"),
+                                preset, job["max_seconds"], fallback, artifacts, recipes,
                                 output_contract.value, [row["identity"] for row in volumes] if volumes else None,
                                 sorted(preflight["features"]), sorted(preflight["strategies"]),
                                 preflight["execution_environments"], rank_nodes,
@@ -1136,9 +1137,16 @@ class Cluster:
                                 refusal = "REMOTE_CONTROL_RECOVERED"
                                 saved = None
                             if saved is not None and _cache_pressure_policy(
-                                    saved.get("pressure"), pressure, preset) == "REFUSE":
+                                    saved.get("pressure"), pressure, preset,
+                                    recovered=saved["evidence"].get("recovery_profile") is not None) == "REFUSE":
                                 refusal = "MEMORY_PRESSURE_CHANGED"
                                 saved = None
+                            if saved is not None and saved["evidence"].get("recovery_profile") is not None:
+                                from .recovery_profile import recovery_arm
+
+                                if recovery_arm(saved["evidence"]["recovery_profile"], configs, admitted) is None:
+                                    refusal = "RECOVERY_RECIPE_NOT_ADMITTED"
+                                    saved = None
                             if saved is not None and volumes:
                                 cold = configs[saved["selected"]].memory.workers.cold_history is not None
                                 if cold and saved.get("history") != history:
@@ -1154,9 +1162,20 @@ class Cluster:
                         if save_all_states:
                             cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
                         if saved is not None:
+                            # Reconstruct an optional smaller workspace against the
+                            # same agreed catalog on every rank. Do not expose it to
+                            # the current pilot portfolio if readmission fails.
+                            recovery = saved["evidence"].get("recovery_profile")
+                            restored_arm = None
+                            if recovery is not None:
+                                from .recovery_profile import recovery_arm
+
+                                restored_arm = recovery_arm(recovery, configs, admitted)
+                                if restored_arm is None:
+                                    raise RuntimeError("RECOVERY_CATALOG_MISMATCH")
                             live = load_inventory(refresh=True, receipt="reuse-inventory")
                             pressure_change = _cache_pressure_policy(
-                                saved["pressure"], execution_pressure(live), preset)
+                                saved["pressure"], execution_pressure(live), preset, recovered=recovery is not None)
                             if rank == 0:
                                 from .process_control import ProfileBudgetExpired, profile_budget
 
@@ -1168,8 +1187,9 @@ class Cluster:
                                     try:
                                         with profile_budget(deadline):
                                             plan = readmit_external_execution(
-                                                graph, native, arm_envs[saved["selected"]], live, self,
-                                                saved["geometry"],
+                                                graph, native, (prepare_arm(restored_arm) if restored_arm is not None
+                                                                else arm_envs[saved["selected"]]),
+                                                live, self, saved["geometry"],
                                             )
                                     except ProfileBudgetExpired:
                                         pass
@@ -1180,6 +1200,13 @@ class Cluster:
                                     execution_cache_key = None
                                 self.store.put(label + "-admission", plan)
                             reused = self.store.get(label + "-admission")
+                            if restored_arm is not None:
+                                if reused is not None:
+                                    configs[saved["selected"]] = restored_arm
+                                    admitted[saved["selected"]] = True
+                                    cache_decision = dict(status="HIT", reason="RECOVERY_RECIPE_READMITTED")
+                                else:
+                                    cache_decision = dict(status="MISS", reason="RECOVERY_GEOMETRY_REFUSED")
                             if save_all_states:
                                 cache_decision = (dict(status="HIT", reason="ARCHIVE_AND_GEOMETRY_READMITTED")
                                                   if reused is not None else
@@ -1368,7 +1395,6 @@ class Cluster:
 
                 if execution_cache_key is not None:
                     self._execution_profiles.pop(execution_cache_key, None)
-                    execution_cache_key = None
                 report, execution = self._recover_capacity(
                     output, prefix, report, execution, configs, admitted, started, job["max_seconds"],
                     load_inventory, admit_retry, run_retry, archive=archive,
@@ -1402,7 +1428,18 @@ class Cluster:
             if execution_cache_key is not None:
                 self._execution_profiles.pop(execution_cache_key, None)
                 archive_rank_bytes = completed_archive_rank_bytes(graph, output, report) if save_all_states else None
-                if save_all_states and archive_pilot_failed(execution):
+                if execution["status"] == "CAPACITY_REPLANNED":
+                    learned = recovered_execution(
+                        graph, report, execution, configs, preset=preset,
+                        save_all_states=save_all_states, pressure=pressure,
+                    )
+                    if learned is None:
+                        execution["cache_store"] = dict(status="NOT_STORED", reason="RECOVERY_UNVERIFIED")
+                    else:
+                        remember_execution(self._execution_profiles, execution_cache_key, learned)
+                        execution["cache_store"] = dict(status="STORED", reason="COMPLETED_RECOVERY",
+                                                        selected=learned["selected"])
+                elif save_all_states and archive_pilot_failed(execution):
                     execution["cache_store"] = {"status": "NOT_STORED", "reason": "ARCHIVE_PILOT_FAILED"}
                 elif ((execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "SMALL_NATIVE_COMPLETE",
                                                "VERIFIED_FULL_PILOT"}
