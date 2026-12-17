@@ -93,6 +93,69 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     assert attempts[-1]["status"] == ("COMPLETE" if admitted else "NOT_ADMITTED")
 
 
+@pytest.mark.parametrize("mapped_admitted", [True, False])
+def test_local_preseed_recovery_records_refusals_without_a_committed_root(tmp_path, mapped_admitted):
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    arms, _ = _workspace_case()
+    dense = TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
+    arms["ranked_dense"] = TraversalArm(dense, "maxmemory", 24)
+    output = tmp_path / "out"
+    output.mkdir()
+    initial = NativeGraphAdmissionError("first rank group refused", "SEGMENTED_BATCH_ROUTE_ADMISSION")
+    initial.drained_rank_output = output.absolute()
+    checks, runs = [], []
+
+    def readmit(key, arm, quota):
+        assert arm is arms[key] and quota is None
+        checks.append(key)
+        if key == "hash_index_mapped" and not mapped_admitted:
+            return False, "SEGMENTED_NO_CAPACITY"
+        return True, None
+
+    def launch(arm, target, seconds):
+        key = checks[-1]
+        assert arm is arms[key]
+        runs.append(key)
+        target.mkdir()
+        if key == "ranked_dense":
+            refused = NativeGraphAdmissionError("alternate rank group refused", "DENSE_BITMAP_NO_VRAM")
+            refused.drained_rank_output = target.absolute()
+            raise refused
+        assert key == "hash_index_mapped" and mapped_admitted
+        (target / "winner").write_text(key)
+        return dict(world=2, graph_digest="g", status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    layer_sizes=[1, 7, 9, 2])
+
+    def recover():
+        return local_recovery(output, None, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                              launch, deadline=None, save_all_states=False, readmit=readmit,
+                              generators=8, preseed_error=initial)
+
+    refused_attempts = [
+        dict(candidate="current", status="REFUSED", reason=initial.native_code, stage="PRE_SEED"),
+        dict(candidate="ranked_dense", status="REFUSED", reason="DENSE_BITMAP_NO_VRAM", stage="PRE_SEED"),
+    ]
+    if mapped_admitted:
+        result, selection = recover()
+        assert result["layer_sizes"] == [1, 7, 9, 2]
+        assert (output / "winner").read_text() == selection["selected"] == "hash_index_mapped"
+        attempts = result["capacity_recovery"]["attempts"]
+        assert attempts[:-1] == refused_attempts
+        assert attempts[-1]["candidate"] == selection["selected"] and attempts[-1]["status"] == "COMPLETE"
+        assert attempts[-1]["completed_depth"] == 3 and attempts[-1]["states"] == 19
+    else:
+        with pytest.raises(NativeGraphAdmissionError) as failure:
+            recover()
+        assert failure.value is initial
+        assert list(initial.capacity_attempts) == refused_attempts + [
+            dict(candidate="hash_index_mapped", status="NOT_ADMITTED", reason="SEGMENTED_NO_CAPACITY")
+        ]
+        assert not (output / "winner").exists()
+    assert checks == ["ranked_dense", "hash_index_mapped"]
+    assert runs == (checks if mapped_admitted else ["ranked_dense"])
+
+
 @pytest.mark.parametrize("case", ["stopped-prefix", "restart-tail", "matched"])
 def test_readmitted_recovery_keeps_full_layer_reference_until_publication(tmp_path, case):
     arms, report = _workspace_case()

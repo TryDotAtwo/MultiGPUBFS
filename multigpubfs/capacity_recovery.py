@@ -1,4 +1,4 @@
-"""Bounded, exact production restarts after a committed memory stop."""
+"""Bounded exact retries after live memory refusal or a committed capacity stop."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -201,6 +201,22 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
 
 
 _WORKSPACE_FIELDS = ("shards", "_batch", "queue_capacity")
+
+
+def retired_preseed(output, error):
+    """Allow a refused admission or a generation whose workers are all retired."""
+    from .execution_selection import EXECUTION_MEMORY_REFUSALS
+    from .process_control import NativeGraphAdmissionError
+
+    if (not isinstance(error, NativeGraphAdmissionError) or error.native_code not in EXECUTION_MEMORY_REFUSALS
+            or error.retained_rank_output is not None):
+        return False
+    output = Path(output)
+    if not output.exists():
+        return error.drained_rank_output is None
+    return (error.drained_rank_output == output.absolute() and output.is_dir()
+            and not any((output / name).exists() for name in ("report.json", "states.json", "state-archive.json"))
+            and not any(output.glob("rank-*/report.json")))
 
 
 def preseed_attempt(key, code):
@@ -406,15 +422,18 @@ def _archive_restart_limits(width, report, volumes, history):
     from .host_memory import archive_finalization_reserve
 
     world = len(volumes)
-    if not world or len(report["state_archive"]["ranks"]) != world:
+    if not world or (report is not None and len(report["state_archive"]["ranks"]) != world):
         return None
     # Workers can share a filesystem even across hosts. Count the smallest
     # live observation once, including any competing cold-history scratch.
     share = (min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())) // world
     reserve = archive_finalization_reserve(width)
     limits = []
-    for rank, row in enumerate(report["state_archive"]["ranks"]):
-        held = row["states"]["bytes"] + row["layers"]["bytes"]
+    for rank in range(world):
+        held = 0
+        if report is not None:
+            row = report["state_archive"]["ranks"][rank]
+            held = row["states"]["bytes"] + row["layers"]["bytes"]
         limit = volumes[rank]["limit"]
         cap = share if limit is None else min(share, limit - held)
         if history:
@@ -427,7 +446,7 @@ def _archive_restart_limits(width, report, volumes, history):
         limits.append(cap)
     # A new owner map may redistribute states. Only the aggregate lower
     # bound is known until the new writer actually commits its layers.
-    if sum(limits) - world * reserve < sum(report["layer_sizes"]) * width * 8:
+    if report is not None and sum(limits) - world * reserve < sum(report["layer_sizes"]) * width * 8:
         return None
     return limits
 
@@ -532,26 +551,31 @@ class ExternalArchiveRecovery:
             shutil.rmtree(previous)
 
 
-def _local_archive_limit(output, report, arm, env):
+def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):
     from shutil import disk_usage
     from .host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, parse_archive_disk_budget
 
-    archive = report.get("state_archive")
-    if not archive or archive.get("layer_sizes") != report["layer_sizes"]:
-        return None
+    if report is None:
+        if not world or graph is None:
+            return None
+        width, rows = graph.state_elements, 0
+    else:
+        archive = report.get("state_archive")
+        if not archive or archive.get("layer_sizes") != report["layer_sizes"]:
+            return None
+        world, width, rows = report["world"], archive["state_width"], archive["rows"]
     cap = parse_archive_disk_budget(env.get(STATE_ARCHIVE_DISK_ENV))
     if STATE_ARCHIVE_DISK_ENV in env and cap is None:
         return None
-    world, width = report["world"], archive["state_width"]
     try:
-        free = disk_usage(output).free
+        free = disk_usage(output if report is not None else output.parent).free
     except OSError:
         return None
     cold = arm.memory.workers.cold_history
     history = [vars(cold)] * world if cold is not None else None
     limits = _archive_restart_limits(width, report, [dict(free=free, limit=cap)] * world, history)
     # A local launch sets a single environment budget for every rank.
-    if limits and world * (min(limits) - archive_finalization_reserve(width)) >= archive["rows"] * width * 8:
+    if limits and world * (min(limits) - archive_finalization_reserve(width)) >= rows * width * 8:
         return min(limits)
     return None
 
@@ -592,22 +616,30 @@ def _verify_split_archive(result, budget, quota, trial):
 
 
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
-                   archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None):
+                   archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None,
+                   preseed_error=None, world=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
-    from .execution_selection import EXECUTION_MEMORY_REFUSALS
     from .memory_admission import COLD_HISTORY_MEDIA, TMPFS_HISTORY_ARM
     from .process_control import NativeGraphAdmissionError
 
-    first = key = execution["selected"]
-    check_recovery_reference(execution, report)
-    attempts = [attempt_record(key, report)]
+    key = execution["selected"]
     plan = execution
     output = Path(output)
     blocked = None
-    pending, workspace = recovery_portfolio(
-        report, execution, configs, admitted, save_all_states=save_all_states,
-        generators=generators if readmit is not None else None, env=env,
-    )
+    if preseed_error is not None:
+        if report is not None or readmit is None or not retired_preseed(output, preseed_error):
+            raise preseed_error
+        attempts = [preseed_attempt(key, preseed_error.native_code)]
+        workspace = None
+        pending = preseed_candidates(execution, configs, admitted, preseed_error.native_code,
+                                     save_all_states=save_all_states)
+    else:
+        check_recovery_reference(execution, report)
+        attempts = [attempt_record(key, report)]
+        pending, workspace = recovery_portfolio(
+            report, execution, configs, admitted, save_all_states=save_all_states,
+            generators=generators if readmit is not None else None, env=env,
+        )
     # Keep this candidate out of startup pilots and external ranks. Probe
     # live resources only if the resident alternatives have not finished.
     split = (save_all_states and archive_env is not None and archive_graph is not None
@@ -617,7 +649,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         before_disk = next((i for i, name in enumerate(pending) if name in COLD_HISTORY_MEDIA), len(pending))
         pending.insert(before_disk, TMPFS_HISTORY_ARM)
     split_refusal = None
-    for candidate in pending:
+    while pending:
+        candidate = pending.pop(0)
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
             blocked = "WORK_DEADLINE"
@@ -635,7 +668,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             if archive_env is None:
                 blocked = "ARCHIVE_RANK_BUDGET_UNAVAILABLE"
                 break
-            quota = _local_archive_limit(output, report, arm, archive_env)
+            quota = _local_archive_limit(output, report, arm, archive_env, world=world, graph=archive_graph)
             if quota is None:
                 blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
                 continue
@@ -656,39 +689,60 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             try:
                 result = launch(arm, trial, remaining, **launch_options)
             except NativeGraphAdmissionError as exc:
-                if exc.native_code not in EXECUTION_MEMORY_REFUSALS:
+                if not retired_preseed(trial, exc):
                     raise
-                if trial.exists() and (exc.drained_rank_output != trial.absolute()
-                                       or (trial / "report.json").exists()):
-                    raise
-                attempts.append(dict(candidate=candidate, status="REFUSED", reason=exc.native_code))
+                attempts.append(preseed_attempt(candidate, exc.native_code))
                 # The original committed stop still authorizes the remaining
                 # alternatives. Only a fully retired pre-seed generation can
                 # be followed by another live admission.
-                if exc.drained_rank_output == trial.absolute() and readmit is not None:
+                if readmit is not None and (preseed_error is not None or exc.drained_rank_output == trial.absolute()):
                     continue
                 break
-            check_overlap(report, result)
+            if report is not None:
+                check_overlap(report, result)
+            elif (not result.get("layer_sizes") or result["layer_sizes"][0] != 1
+                  or archive_graph is not None and result.get("graph_digest") != archive_graph.digest()
+                  or world is not None and result.get("world") != world):
+                raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
             check_recovery_reference(execution, result)
             if split and candidate == TMPFS_HISTORY_ARM:
                 _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
             attempts.append(attempt_record(candidate, result))
-            if save_all_states and not archive_restart_eligible(report, result):
+            if save_all_states and report is not None and not archive_restart_eligible(report, result):
                 blocked = "ARCHIVE_RESTART_UNSEALED"
                 break
-            if len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
+            if report is None and capacity_stop(result):
+                # Only now do we have actual queue and batch geometry to resize.
+                pending, workspace = recovery_portfolio(
+                    result, recovery_selection(execution, candidate, arm), configs, admitted,
+                    save_all_states=save_all_states, generators=generators, env=env,
+                )
+                tried = {a["candidate"] for a in attempts}
+                pending = [k for k in pending if k not in tried]
+            if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 old = output.with_name(trial.parent.name + "-previous")
-                output.rename(old)
+                if output.exists():
+                    output.rename(old)
                 try:
                     trial.rename(output)
                 except BaseException:
-                    old.rename(output)
+                    if old.exists():
+                        old.rename(output)
                     raise
-                old.rename(trial)
+                if old.exists():
+                    if report is None and any(old.iterdir()):
+                        attempts[0]["evidence_directory"] = old.name
+                    else:
+                        old.rename(trial)
                 key, report = candidate, result
                 plan = recovery_selection(execution, key, arm)
             if not capacity_stop(result):
                 break
+    if report is None:
+        preseed_error.capacity_attempts = attempts
+        if blocked:
+            preseed_error.capacity_blocked = blocked
+        raise preseed_error
     receipt = annotate_recovery(report, attempts)
     receipt["selected"] = key
     if workspace:

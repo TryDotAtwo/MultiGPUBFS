@@ -1316,6 +1316,7 @@ class BfsSession:
                     }
                 return report
 
+            preseed_error = None
             prepare_registry_recovery = (
                 recipe is not None and preset == "maxmemory" and self._tune == "auto"
                 and not manual and not explicit_frontier_environment(env)
@@ -1913,20 +1914,34 @@ class BfsSession:
                         and not explicit_frontier_environment(env) and execution_selection is None):
                     raise TimeoutError("STARTUP_BUDGET_EXHAUSTED")
                 started = time.perf_counter()
+                from .process_control import NativeGraphAdmissionError
+                from .profile_selection import RegistryAdmissionRefused
+
                 if prepare_registry_recovery:
-                    # The catalogue is only a source of candidates for a later
-                    # committed memory stop. Registry owns the first launch.
                     memory, expected = recipe.memory, recipe.evidence
-                    report = launch(memory, capabilities, recipe)
+                    report = None
                 else:
                     report = local_pilot.publish(execution_selection)
-                    if report is None:
-                        report = launch(memory, capabilities, preset_override=execution_preset)
+                if report is None:
+                    try:
+                        if prepare_registry_recovery:
+                            report = launch(memory, capabilities, recipe)
+                        else:
+                            report = launch(memory, capabilities, preset_override=execution_preset)
+                    except (NativeGraphAdmissionError, RegistryAdmissionRefused) as exc:
+                        from .capacity_recovery import retired_preseed
+
+                        refusal = exc.__cause__ if isinstance(exc, RegistryAdmissionRefused) else exc
+                        if (preset != "maxmemory" or self._tune != "auto" or manual
+                                or explicit_frontier_environment(env) or execution_selection is None
+                                or self._pool.poisoned or not retired_preseed(output, refusal)):
+                            raise
+                        preseed_error = refusal
             original_registry = recipe
             if prepare_registry_recovery and recipe is not None:
                 from .capacity_recovery import capacity_stop
 
-                if capacity_stop(report) and execution_selection is not None:
+                if (preseed_error is not None or capacity_stop(report)) and execution_selection is not None:
                     execution_selection = registry_recovery_selection(
                         recipe, configurations, execution_selection, save_all_states=save_all_states,
                     )
@@ -1938,7 +1953,7 @@ class BfsSession:
                     and not explicit_frontier_environment(env)):
                 from .capacity_recovery import capacity_stop, local_recovery, recovery_environment, recovery_geometry_options
 
-                if capacity_stop(report):
+                if preseed_error is not None or capacity_stop(report):
                     # The initial traversal and all recovery work share one clock.
                     # No new pilot portfolio, pinned geometry or second time budget.
                     production_end = None if not max_seconds else started + max_seconds
@@ -1947,6 +1962,8 @@ class BfsSession:
                     if execution_cache_key is not None:
                         self._execution_profiles.pop(execution_cache_key, None)
                     # Keep the request key until we know whether the replacement completed.
+
+                    retry_pressure = {}
 
                     def readmit(key, arm, quota):
                         self._pool.release_memory()
@@ -1969,6 +1986,8 @@ class BfsSession:
                             graph, native, {key: prepare_retry}, live, time.monotonic() + budget,
                             **recovery_geometry_options(key, arm),
                         )
+                        if accepted.get(key) is True:
+                            retry_pressure[key] = execution_pressure(live)
                         return accepted.get(key) is True, refused.get(key, {}).get("reason", "LIVE_ADMISSION_UNVERIFIED")
 
                     def retry_storage(arm, target, remaining, *, archive_budget=None):
@@ -1984,9 +2003,12 @@ class BfsSession:
                         archive_env=env if capabilities.get("graph_state_archive_rank_budget_v1") is True else None,
                         archive_graph=graph, capabilities=capabilities,
                         readmit=readmit, generators=graph.generator_count, env=env,
+                        preseed_error=preseed_error, world=len(devices),
                     )
                     if report.get("status") != "COMPLETE":
                         execution_cache_key = None
+                    elif execution_selection["selected"] in retry_pressure:
+                        execution_cache_pressure = retry_pressure[execution_selection["selected"]]
                     memory = configurations[execution_selection["selected"]].memory
             if execution_selection is not None:
                 record_execution(report)
