@@ -1554,10 +1554,15 @@ impl SegmentedDistributedBfs {
             ..
         } = producer;
         // The arena can negotiate smaller route scratch during GPU admission.
-        let single_peer = p.world == 2 && adjacency.as_ref().is_some_and(|device| {
-            matches!(device.split_local, Some((SplitMode::RemoteOnly, _)))
-        });
-        let ceiling = if single_peer { *allocated_rows } else { TILE_ROWS };
+        let single_peer = p.world == 2
+            && adjacency.as_ref().is_some_and(|device| {
+                matches!(device.split_local, Some((SplitMode::RemoteOnly, _)))
+            });
+        let ceiling = if single_peer {
+            *allocated_rows
+        } else {
+            TILE_ROWS
+        };
         let tile_rows = (*allocated_rows).min(self.admitted_batch).min(ceiling);
         if tile_rows == 0 {
             return Err("CSR_PACKET_TILE_CAPACITY".into());
@@ -2318,7 +2323,12 @@ mod tests {
         for (peer, stock, gather, reason) in [
             (false, true, None, "CSR_FUSED_FILL_WORLD_SIZE"),
             (true, false, None, "CSR_FUSED_FILL_ROUTE_CONFIGURATION"),
-            (true, true, Some("warp"), "CSR_FUSED_FILL_GATHER_CONFIGURATION"),
+            (
+                true,
+                true,
+                Some("warp"),
+                "CSR_FUSED_FILL_GATHER_CONFIGURATION",
+            ),
         ] {
             assert_eq!(
                 resolve_device_route(gather, true, peer, stock, |_| present).unwrap_err(),
