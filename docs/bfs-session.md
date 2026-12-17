@@ -113,6 +113,14 @@ with `mixed`, with unchanged physical peaks. This does not establish a speed or
 memory benefit; `mixed` remains opt-in. The [paired receipt](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/9a6c890edb515c788e9943aacfa8e9c6b6639992/docs/acceptance/2026-12-13-completed-affine-storage-csr/README.md)
 preserves the input, timing scopes and build identity.
 
+For the two-rank device-resident CSR route with one remote peer, the runtime
+can admit an edge window of up to 32,768 entries. A parent prefix still
+contains at most 4,096 rows. The larger window requires matching native
+support and enough memory on each rank. Inspect `admitted_batch` and
+`actual_queue_capacity` in the rank reports. On the
+[98,305-vertex mixed CSR graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/7e578591053ea1eff5226ebe4fed71fce46207bd/docs/acceptance/2026-12-17-public-bfs-3060/README.md#automatic-csr-windows-for-one-remote-peer)
+it reduced submissions from 3,028 to 385 on two RTX 3060 GPUs.
+
 A local session with `segmented_explicit_csr_resident_v1` keeps one verified device CSR and its locality certificate across sequential `traverse_csr()` calls. Each query validates the pinned input files again and starts fresh visited, frontiers, packet identity and output files. Changing the graph, device layout or working geometry retires the snapshot. Switching to another search mode releases it before admission. Rank reports expose actual reuse and upload bytes in `csr_resident`. `MGBFS_CSR_RESIDENT=0` selects the detached process path for comparison. Older native bundles use that path automatically.
 
 Before each resident query, the worker measures free VRAM and retains the snapshot only if the previous mandatory constructor's measured peak plus the current reserve still fits. Otherwise it releases the snapshot before constructing the next query; automatic adjacency admission can select bounded host-file reads. The receipt reports that decision under `csr_resident.admission`. This bound applies to the same plan and does not guarantee future allocations against concurrent external memory changes. A failed resident rank retires its complete worker generation. The pinned `599dfaf` two-RTX-3060 run verified repeated-query reuse with zero adjacency upload, exact cancellation and a complete next query on the same workers. Its pressure case correctly retained a snapshot that still fit after trimming; eviction and reload remain unverified.
@@ -161,8 +169,9 @@ in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
 `pilot_stop` identifies the original pilot and its confirmed depth when
 available. Mode `PILOT_REPLAN` means the job made a single production
 attempt. The `attempts` array excludes pilot time in both modes.
-Failure to load the native
-runtime, a timeout or a failed output write never authorizes a change of plan.
+A failed native load, a timeout or a failed output write never authorizes a change of plan.
+If live admission rejects the measured owner map or batch size, the ranks
+report the rejection together and stop before production.
 
 Each traversal retry starts at the original seed and shares the remaining production
 time. The engine keeps the deepest verified output until a replacement
@@ -187,6 +196,24 @@ records. A series limit is an index constraint, distinct from exhausted VRAM.
 After a series limit, recovery prioritizes a different exact lookup strategy
 over relocating the same index. A segment or descriptor allocation failure
 can also trigger recovery. A change in storage never relaxes key equality.
+
+For `nearest` and `window`, an automatic multi-GPU `maxmemory` request can
+retry a segmented Batch phase once after a `CUDA_MEMORY` stop with a
+confirmed search or CSR prefix. The retry starts from the original seed.
+It keeps the original generator IDs and direction, asks for a bounded
+host-mapped hash index and passes a fresh admission check on every rank.
+A refusal before the first committed layer has no prefix to recover.
+See `result.report["path_capacity_recovery"]` for the recorded attempts,
+the retained attempt and any reason a restart was blocked. Requested host
+bytes are an upper bound. They do not measure actual RAM use.
+
+A window retry keeps the first CSR intact and charges both generations
+against the disk budget. Only one generation supplies the output writer.
+When a finite deadline applies and the first generation can already emit
+a requested length, the writer keeps the remaining time. Read `d_min`,
+`window_graph_completed_through_length` and `completed_through_length`
+separately to distinguish the shortest distance, available graph and
+committed words.
 
 Use `compare_preset_runs(balanced, maxmemory)` for paired results on
 the same host, GPU order, graph, start, limits and output contract. It
