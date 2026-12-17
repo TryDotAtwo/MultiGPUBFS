@@ -1442,6 +1442,40 @@ def test_coupled_matrix_projects_independent_directed_factors(tmp_path, monkeypa
     assert geometry.MatrixBlockProductLayers.compile(graph) is None
 
 
+def test_affine_product_with_an_independent_physical_tail(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession
+
+    # Over GF(3), D = diag(I + J_9, 1, 1) has inverse diag(I - J_9, 1, 1).
+    # Conjugate each translation and reflection by D. The last coordinate
+    # is homogeneous. The physical blocks contain 3**9 and 3 states, but
+    # the first alone exceeds the 8192-row local enumeration budget.
+    actions = []
+    for axis in range(10):
+        column = [int(i == axis) + int(i < 9 and axis < 9) for i in range(11)]
+        inverse_row = [int(j == axis) - int(j < 9 and axis < 9) for j in range(11)]
+        shift = [(int(i == j) + column[i] * int(j == 10)) % 3
+                 for i in range(11) for j in range(11)]
+        reflect = [(int(i == j) - 2 * column[i] * inverse_row[j]) % 3
+                   for i in range(11) for j in range(11)]
+        actions.extend(((shift, 3), (reflect, 3)))
+    graph = GraphDefinition.matrix(11, 1, actions, [0] * 10 + [1])
+
+    # Each factor has distances 0, 1, 2 from zero. Verify the public archive
+    # in physical coordinates, independently of the discovered basis.
+    expected = [set() for _ in range(21)]
+    for x in product(range(3), repeat=10):
+        offset = sum(x[:9])
+        expected[sum(x)].add(tuple((v + offset) % 3 for v in x[:9]) + (x[9], 1))
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+    assert result.report["backend"] == "analytic_matrix_block_product"
+    assert result.report["rank_domain"] == 3 ** 10
+    assert result.layer_sizes == list(map(len, expected))
+    for depth, rows in enumerate(expected):
+        assert set(result.iter_states(depth)) == rows
+
+
 def test_session_composes_modular_translation_with_directed_matrix_block(tmp_path, monkeypatch):
     from multigpubfs import workload_geometry
     from multigpubfs.api import BfsSession

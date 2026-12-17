@@ -3371,11 +3371,12 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
         if not groups:
             return None
         plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check)
-        if plan is None and len(groups) == 1:
-            # A single physical support can conceal a Cartesian product in
-            # the action's invariant affine coordinates.
+        if plan is None:
+            # An oversized physical block can hide a finer Cartesian product
+            # even when other blocks are already independent.
             from .affine_product import compile_affine_product
 
+            check()
             return compile_affine_product(graph, check)
         return plan
 
