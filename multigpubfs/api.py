@@ -1915,7 +1915,7 @@ class BfsSession:
                             # live profile hits and resident comparisons ahead of
                             # either admission-only plan on the existing workers.
                             warm_reference = warm_hash = None
-                            if (saved is None and allow_selected_only and not save_all_states
+                            if (saved is None and allow_selected_only
                                     and default == fallback == "current" and admitted.get("current") is True
                                     and baseline.backend == "segmented24" and "current" in prepare
                                     and not orbit_requests and not any(k in dense_domains for k in candidates)
@@ -1926,14 +1926,14 @@ class BfsSession:
                                     resident_inventory, native, devices, prepare["current"],
                                 )
                             elif (saved is None and preset == "maxmemory" and automatic and self._tune == "auto"
-                                  and registry is None and not save_all_states and not orbit_requests
+                                  and registry is None and not orbit_requests
                                   and warm_proposal is None and not selection_budget_expired(phase_limit)):
                                 from .production_selection import resident_hash_plan
 
                                 proposal = resident_hash_plan(
                                     graph, configurations, admitted, resident_inventory,
                                     native=native, devices=devices, env=env, host_budget=host_budget,
-                                    deadline=phase_limit, excluded=excluded,
+                                    deadline=phase_limit, excluded=excluded, save_all_states=save_all_states,
                                     prepare=lambda arm: launch(arm.memory, capabilities, target=None,
                                                                prepare_execution=True, preset_override=arm.preset),
                                 )

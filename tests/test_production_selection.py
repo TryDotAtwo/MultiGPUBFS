@@ -27,7 +27,7 @@ def test_resident_reference_needs_live_generation_and_a_proven_cold_shortfall(mo
     assert choose(True, [ok, dict(low, free_bytes=255)]) is None
 
 
-@pytest.mark.parametrize("case", ["warm", "narrow", "pinned", "packed", "dense", "retired", "mapped_refused"])
+@pytest.mark.parametrize("case", ["warm", "archive", "narrow", "pinned", "packed", "dense", "retired", "mapped_refused"])
 def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch, case):
     from dataclasses import replace
     from time import monotonic
@@ -39,13 +39,15 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     from multigpubfs.production_selection import resident_hash_plan
 
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 96), ([2, 1, 0, 1], 96)], [0, 1])
+    archive = case == "archive"
     caps = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
-                segmented_packet_transport_v1=True, segmented_exact_exchange_v1=True)
+                segmented_packet_transport_v1=True, segmented_exact_exchange_v1=True,
+                graph_save_all_states_v1=archive, graph_profile_state_archive_v1=archive)
     memory = TraversalMemory("segmented24", "batch", "SEGMENTED_BOUNDED_HASH", {})
     host_budget = lambda: 128 << 20
     configs = compile_traversal_arms(
         graph, "maxmemory", memory, lambda preset: memory, caps, {}, balanced_key="current",
-        automatic=True, compact_allowed=True, save_all_states=False, world=2, host_budget=host_budget,
+        automatic=True, compact_allowed=True, save_all_states=archive, world=2, host_budget=host_budget,
     )
     selected, control = "hash_index_hybrid", "hash_index_mapped"
     if case == "packed":
@@ -85,13 +87,14 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
                         lambda *a: ("pool", 2 if case == "retired" and plans else 1))
     result = resident_hash_plan(graph, configs, admitted, inventory, native="native", devices=[0, 1],
                                 env=env, prepare=prepare, host_budget=host_budget,
-                                deadline=monotonic() + 5, excluded=excluded)
-    if case != "warm":
+                                deadline=monotonic() + 5, excluded=excluded, save_all_states=archive)
+    if case not in ("warm", "archive"):
         assert result is None
         if case == "mapped_refused":
             assert excluded["resident_hash_index_mapped"]["reason"] == "MISSING_GRAPH_PLAN"
         return
     arm, risk, evidence = result
+    assert evidence["save_all_states"] is archive
     assert plans == [("32768", None), ("2048", "0")]
     assert evidence["estimated_queue_bytes"] <= evidence["queue_budget_bytes"]
     assert evidence["queue_capacity"] == arm.memory.launch_options["queue_capacity"] == 32768

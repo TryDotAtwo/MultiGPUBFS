@@ -313,12 +313,14 @@ def resident_reference(inventory, native, devices, prepare):
 
 
 def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, env, prepare,
-                       host_budget, deadline, excluded):
+                       host_budget, deadline, excluded, save_all_states=False):
     """Admit a larger compact Batch window on an otherwise irreplaceable warm group.
 
     The index can stay on device or use the bounded host allocation. Keep
     the original, smaller mapped plan available for a fresh capacity attempt.
-    No timings or coverage transfer to this placement.
+    The catalog and recovery plan must support the requested output. A
+    direct production call still performs normal disk admission and seals
+    the requested archive. No timings or coverage transfer to this placement.
     """
     from dataclasses import replace
     from time import monotonic
@@ -368,7 +370,8 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
     proposal = replace(hybrid, memory=replace(memory, reason="RESIDENT_COMPACT_HASH_WINDOW",
                                               launch_options={"queue_capacity": cap}))
     arms = {**configs, key: proposal}
-    if control not in recovery_candidates(key, arms, admitted, {}, stop="SEGMENT_MEMORY_BUDGET"):
+    if control not in recovery_candidates(key, arms, admitted, {}, save_all_states=save_all_states,
+                                          stop="SEGMENT_MEMORY_BUDGET"):
         return None
     settings = {name: prepare(arms[name]) for name in (key, control)}
     for name, expected in ((key, cap), (control, _MAXMEMORY_QUEUE_ROWS)):
@@ -389,7 +392,8 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
     if monotonic() >= deadline or any(
             owner_pilot_selection(native, devices, opts, inventory) != workers for opts in settings.values()):
         return None
-    return proposal, risk, dict(candidate=key, queue_capacity=cap, queue_budget_bytes=queue_budget,
+    return proposal, risk, dict(candidate=key, save_all_states=save_all_states,
+                                queue_capacity=cap, queue_budget_bytes=queue_budget,
                                 estimated_queue_bytes=cap * row_bytes, host_limit_bytes_per_rank=int(host),
                                 recovery_candidate=control, recovery_queue_capacity=_MAXMEMORY_QUEUE_ROWS)
 
