@@ -310,6 +310,14 @@ def _proposals(canonical, masks, weights, hardware, axes, budget, maximum_row_we
 
 
 @dataclass(frozen=True)
+class AffineProgramCost:
+    """Exact descriptor length predicted by the native generation ABI."""
+
+    total: int
+    mode: str
+
+
+@dataclass(frozen=True)
 class AffineLayoutPlan:
     coordinates: object
     transform: tuple
@@ -318,8 +326,8 @@ class AffineLayoutPlan:
     word_axes: tuple
     lane_axes: tuple
     tile_axes: tuple
-    baseline_cost: AffineLayoutCost
-    selected_cost: AffineLayoutCost
+    baseline_cost: AffineLayoutCost | AffineProgramCost
+    selected_cost: AffineLayoutCost | AffineProgramCost
     candidate_count: int
     search_stop_reason: str
     hardware_key: str
@@ -385,6 +393,86 @@ class AffineLayoutPlan:
         if len(request.encode("ascii")) > 24 << 10:
             raise ValueError("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
         return request
+
+
+def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, deadline=None, check=None):
+    """Compress the row program of u' = Q M Q^-1 u + Q c.
+
+    For D = M-I, every changed direction is in the image of D. A basis
+    containing its image basis makes a rank-one action write one local row.
+    Keep the owner digits fixed, including for moves crossing owner boundaries.
+    Project *all* columns, since a local change can depend on an owner digit.
+    """
+    width, prime = len(source.basis), source.prime
+    if not isinstance(hardware, AffineLayoutHardware):
+        raise ValueError("AFFINE_LAYOUT_HARDWARE")
+    local, words, lanes, tiles = hardware.axes(width)
+    identity = _identity(width)
+    active = sum(move != identity for move in source.M)
+    if not active or len(local) < 2:
+        raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
+    # Match the native layout validator's independent arithmetic budget.
+    native_work = width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
+    if native_work > 2_000_000:
+        raise AffineBudgetExceeded("BITMAP_AFFINE_LAYOUT_WORK_LIMIT")
+    budget = _Budget(maximum_work, deadline, check)
+
+    def cost(coordinates):
+        budget.charge(width * width * len(source.M))
+        value = program(dict(prime=prime, basis=tuple(zip(*coordinates.B)),
+                             move_linear=coordinates.M, move_deltas=coordinates.c))
+        if value is None:
+            raise ValueError("AFFINE_LAYOUT_DELTA_PROGRAM_UNAVAILABLE")
+        return AffineProgramCost(value["program_words"], value["mode"])
+
+    baseline = cost(source)
+    # Count one vote per direction per label. Repeated columns of a single
+    # rank-one generator all span the same line, even over an odd field.
+    votes = {}
+    for matrix, bias in zip(source.M, source.c, strict=True):
+        budget.charge(width * (width + 1))
+        directions = {}
+        for j in range(width + int(prime != 2)):
+            # A binary bias costs one whole mask in every basis.
+            vector = (tuple((matrix[i][j] - int(i == j)) % prime for i in local)
+                      if j < width else tuple(bias[i] for i in local))
+            leading = next((v for v in vector if v), None)
+            if leading is not None:
+                scale = pow(leading, -1, prime)
+                directions[tuple(v * scale % prime for v in vector)] = None
+        for ray in directions:
+            votes[ray] = votes.get(ray, 0) + 1
+    # Complete the chosen original columns by unit vectors at nonpivots.
+    # The reduced residuals are only for testing independence. Using them
+    # as the basis would destroy the original generators' sparse images.
+    columns, echelon = list(identity), {}
+    for ray in sorted(votes, key=votes.get, reverse=True):
+        budget.charge(len(local) * (1 + len(echelon)))
+        row = ray
+        for axis in sorted(echelon):
+            if row[axis]:
+                scale = row[axis]
+                row = tuple((a - scale * b) % prime for a, b in zip(row, echelon[axis]))
+        pivot = next((i for i, value in enumerate(row) if value), None)
+        if pivot is None:
+            continue
+        scale = pow(row[pivot], -1, prime)
+        echelon[pivot] = tuple(value * scale % prime for value in row)
+        column = [0] * width
+        for axis, value in zip(local, ray):
+            column[axis] = value
+        columns[local[pivot]] = tuple(column)
+        if len(echelon) == len(local):
+            break
+    if tuple(columns) == identity:
+        raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
+    transform = _inverse(tuple(zip(*columns)), prime, budget)
+    changed = certify_affine_basis(source, transform, _budget=budget)
+    proposed = cost(changed)
+    if proposed.total >= baseline.total:
+        raise ValueError("AFFINE_LAYOUT_NO_SMALLER_DELTA_PROGRAM")
+    return AffineLayoutPlan(changed, transform, changed.inverse_transform, hardware.owner_axes,
+                            words, lanes, tiles, baseline, proposed, 2, "IMAGE_BASIS", hardware.hardware_key)
 
 
 def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_candidates=128,

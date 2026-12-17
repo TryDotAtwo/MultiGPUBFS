@@ -975,7 +975,8 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
                 timing_basis="post_start_commit_seconds", expansion_checkpoints=[first, last],
                 layout_seconds=changed_seconds, canonical_seconds=canonical_seconds,
                 layout_native_seconds=changed_total, canonical_native_seconds=canonical_total,
-                model_status="MODEL_PROPOSAL_ONLY", model_target="XOR_PULL_SOURCE_GROUPS",
+                model_status="MODEL_PROPOSAL_ONLY",
+                model_target=(recipe.get("coordinate_proposal") or {}).get("model_target", "XOR_PULL_SOURCE_GROUPS"),
                 actual_generation=(recipe.get("coordinate_proposal") or {}).get("actual_generation", (
                     "MIXED_AFFINE_PUSH" if recipe["generation"] == "direct" else "MATERIALIZED_AFFINE_PUSH")))
 
@@ -3593,7 +3594,8 @@ def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
     return min(choices, key=lambda pair: pair[0])[1] if choices else None
 
 
-def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None, speed_probe=None):
+def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=None, speed_probe=None,
+                      dense_recipes=None):
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
     if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
@@ -3601,6 +3603,17 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
     if preset == "balanced":
+        # Keep one smaller compiled delta program together with its original
+        # generation operator. Descriptor size orders pilots only.
+        for key in candidates:
+            plan = DENSE_COORDINATE_RECIPES.get(key)
+            proposal = ((dense_recipes or {}).get(key) or {}).get("coordinate_proposal") or {}
+            if (key in DENSE_LAYOUT_CONTROLS and plan.frontier_bits == 3 and not plan.color_control
+                    and proposal.get("model_target") == "AFFINE_DELTA_PROGRAM_WORDS"):
+                group = {candidates[0], *_comparison_group(key, controls)}
+                if len(group) <= slots and group.issubset(candidates):
+                    order = (key, *order)
+                    break
         # A new layout may be the only one able to reuse source words.
         # Reserve one coherent comparison, only if the entire group fits.
         for key in candidates:
@@ -3838,7 +3851,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             if eligible:
                 placement = eligible[0]
         cohort = _screening_cohort(candidates, slots, preset, placement=placement, excluded=excluded,
-                                   speed_probe=speed_probe)
+                                   speed_probe=speed_probe, dense_recipes=dense_recipes)
         selected, evidence = _compare_execution(graph, cohort, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, **options)
         evidence.update(candidates=list(candidates), screening_deferred_candidates=[
@@ -3852,7 +3865,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
     screen_candidates = (
-        _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe)
+        _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe,
+                          dense_recipes=dense_recipes)
         if bounded_screen else candidates
     )
     if bounded_screen:

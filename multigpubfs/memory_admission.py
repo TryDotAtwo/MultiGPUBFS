@@ -1466,6 +1466,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
 
     codec = next(item for item in AFFINE_LAYOUT_COORDINATES
                  if item.canonical_candidate == canonical_codec.candidate)
+    if env.get(DENSE_AFFINE_LAYOUT_ENV) == "0":
+        return reject("EXPLICIT_AFFINE_LAYOUT_DISABLED")
     if capabilities.get(codec.capability) is not True:
         return reject("AFFINE_LAYOUT_NATIVE_ABI_UNAVAILABLE")
     world, remaining = len(ranks), len(ranks)
@@ -1476,7 +1478,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     if remaining != 1 or owner_count > len(coordinates.basis):
         return reject("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED", world=world, prime=coordinates.prime)
     from .affine_coordinates import AffineBudgetExceeded
-    from .physical_coordinates import AffineLayoutHardware
+    from .physical_coordinates import AffineLayoutHardware, compile_delta_layout
 
     hardware_description = {
         "topology": topology, "world": world, "owner_axes": list(range(owner_count)),
@@ -1486,8 +1488,20 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     }
     hardware_key = sha256(json.dumps(hardware_description, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     hardware = AffineLayoutHardware(owner_axes=tuple(range(owner_count)), hardware_key=hardware_key)
+    width = len(coordinates.basis)
+    identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
+    delta_program = any(matrix != identity for matrix in coordinates.M)
     try:
-        layout = coordinates.compile_layout(hardware, deadline=deadline)
+        if delta_program:
+            if _binary_generation_available(canonical_certificate, capabilities, env):
+                program = affine_binary_program
+            elif _sparse_generation_available(canonical_certificate, capabilities, env):
+                program = affine_sparse_program
+            else:
+                return reject("AFFINE_LAYOUT_DELTA_CONTROL_UNAVAILABLE")
+            layout = compile_delta_layout(coordinates, hardware, program=program, deadline=deadline)
+        else:
+            layout = coordinates.compile_layout(hardware, deadline=deadline)
         # The helper independently proves Q/Qinv and canonical binding and owns
         # the only native request serializer, including its 24KiB UTF8 bound.
         request = layout.native_request(canonical_certificate, deadline=deadline)
@@ -1495,8 +1509,6 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
         return reject(str(error))
-    width = len(coordinates.basis)
-    identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
     if layout.transform == identity:
         return reject("NO_NONIDENTITY_MODEL_PROPOSAL", search_stop_reason=layout.search_stop_reason)
     if len(request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES:
@@ -1517,13 +1529,17 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         move_deltas=[list(row) for row in changed.c], layout=proof,
     )
     proposal = dict(
-        status="MODEL_PROPOSAL_ONLY", model_target="XOR_PULL_SOURCE_GROUPS",
+        status="MODEL_PROPOSAL_ONLY", model_target=("AFFINE_DELTA_PROGRAM_WORDS" if delta_program
+                                                   else "XOR_PULL_SOURCE_GROUPS"),
         actual_generation="MIXED_AFFINE_PUSH" if direct else "MATERIALIZED_AFFINE_PUSH",
         measured_speed_status="UNVERIFIED", hardware_key=hardware_key,
         baseline_model_cost=layout.baseline_cost.total, proposed_model_cost=layout.selected_cost.total,
         candidate_count=layout.candidate_count, search_stop_reason=layout.search_stop_reason,
         requires_matched_canonical_pilot=True,
     )
+    if delta_program:
+        proposal.update(canonical_program_mode=layout.baseline_cost.mode,
+                        proposed_program_mode=layout.selected_cost.mode)
     return _coordinate_dense_catalog(
         graph, preset, codec, changed, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
@@ -1686,6 +1702,10 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     legacy_allowed = not any(env.get(key) == "1" for key in (
         DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)) and (
         direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
+    # A smaller delta program has no predicted benefit for a materialized
+    # or fixed-length tagged generator. Only pilot its matched operator.
+    if proposal and proposal.get("model_target") == "AFFINE_DELTA_PROGRAM_WORDS":
+        legacy_allowed = False
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}
     programs = {
