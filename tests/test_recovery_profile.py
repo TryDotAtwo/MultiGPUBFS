@@ -1,0 +1,113 @@
+"""Completed capacity evidence survives session replay without becoming a timing pilot."""
+
+from copy import deepcopy
+from dataclasses import replace
+import json
+
+import pytest
+
+from multigpubfs.capacity_recovery import (
+    annotate_recovery, attempt_record, recovery_portfolio, recovery_selection,
+)
+from multigpubfs.graph_definition import GraphDefinition
+from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+from multigpubfs.production_selection import select_native_plan
+from multigpubfs.recovery_profile import confirm_recovery_profile, recovery_arm, recovery_profile
+
+
+GRAPH = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+PRESSURE = ((1000, 20, True, 950), (1050, 20, True, 990))
+MAPPED = "hash_index_mapped"
+
+
+def _catalog():
+    memory = TraversalMemory("segmented24", "batch", "base", {})
+    mapped = replace(memory, workers=WorkerPlan(hash_index_host_bytes="4096", hash_index_vram_bytes="0"))
+    return dict(current=TraversalArm(memory, "balanced"), hash_index_mapped=TraversalArm(mapped, "maxmemory"))
+
+
+def _report(*, stopped=False, smaller=False, mapped=True):
+    shards, batch, queue = (2, 8, 32) if smaller else (4, 16, 64)
+    return dict(
+        world=2, graph_digest=GRAPH.digest(), backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="batch",
+        status="INCOMPLETE" if stopped else "COMPLETE",
+        reason="LAYER_CAPACITY_LIMIT" if stopped else "FRONTIER_EXHAUSTED",
+        layer_sizes=[1, 1] if stopped else [1, 1, 1], owner_cuts=[0, 1 << 31, 1 << 32],
+        rank_plans=[dict(world=2, capacity=256, shards=shards, batch=batch, queue_capacity=queue,
+                         state_bytes=24, history_algorithm="HASH") for _ in range(2)],
+        segment_memory_by_rank=[dict(rank=i, admitted_batch=batch, actual_queue_capacity=queue,
+                                     queues_allocated_bytes=6144, segment_strategy="batch", resident_codec="wide",
+                                     hash_snapshot_mapped_host_installations=int(mapped)) for i in range(2)],
+    )
+
+
+def _save(report, selection, configs, **kw):
+    options = dict(preset="maxmemory", pressure=PRESSURE, save_all_states=False)
+    options.update(kw)
+    return recovery_profile(GRAPH, report, selection, configs, **options)
+
+
+def _pilot(configs):
+    selection = dict(status="INCONCLUSIVE", selected="current", candidates=list(configs),
+                     attempts=[dict(candidate="current", reason="RESOURCE_10", last_depth=1,
+                                    capacity_stop="SEGMENT_MEMORY_BUDGET", capacity_stop_depth=1)])
+    select_native_plan(selection, dict.fromkeys(configs, True), configs, preset="maxmemory",
+                       save_all_states=False)
+    assert selection["selected"] == MAPPED
+    return selection
+
+
+def test_pilot_recovery_replays_exact_counts_without_stale_attempts_or_speed():
+    configs = _catalog()
+    selection = _pilot(configs)
+    report = _report()
+    profile = json.loads(json.dumps(_save(report, selection, configs)))
+    assert recovery_arm(profile, configs, {MAPPED: True}) is configs[MAPPED]
+    assert recovery_arm(profile, configs, {MAPPED: False}) is None
+    assert recovery_arm(profile, dict(configs, hash_index_mapped=configs["current"]), {MAPPED: True}) is None
+    warm = dict(deepcopy(profile["evidence"]), reused=True, recovery_profile=profile)
+    assert warm["attempts"] == [] and warm["seconds"] == 0 and "pilot_capacity_replan" not in warm
+    assert confirm_recovery_profile(warm, report)
+    assert warm["production_recovery_confirmed"] and warm["speed_status"] == "UNVERIFIED"
+    assert warm["production_hash_owner_cuts_confirmed"] and warm["production_geometry_confirmed"]
+    assert _save(report, warm, configs)["evidence"] == profile["evidence"]
+    assert not confirm_recovery_profile(warm, _report(stopped=True))
+    assert not warm["production_recovery_confirmed"]
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirm_recovery_profile(warm, dict(report, layer_sizes=[1, 2]))
+
+
+@pytest.mark.parametrize("key", ["hash_capacity_geometry", "hash_index_mapped_geometry"])
+def test_workspace_restart_reconstructs_only_current_admitted_recipe(key):
+    configs = _catalog()
+    admitted = dict.fromkeys(configs, True)
+    stopped = _report(stopped=True, mapped=False)
+    before = dict(selected="current")
+    candidates, _ = recovery_portfolio(stopped, before, configs, admitted, save_all_states=False, generators=1)
+    assert key in candidates
+    selected = recovery_selection(before, key, configs[key])
+    report = _report(smaller=True, mapped="mapped" in key)
+    attempts = [attempt_record("current", stopped), attempt_record(key, report)]
+    annotate_recovery(report, attempts)["selected"] = key
+    profile = json.loads(json.dumps(_save(report, selected, configs)))
+    restored = recovery_arm(profile, _catalog(), admitted)
+    assert restored == configs[key]
+    assert recovery_arm(profile, _catalog(), dict(admitted, **{key: False})) is None
+    template = profile["template"]
+    assert recovery_arm(profile, _catalog(), dict(admitted, **{template["source"]: False})) is None
+    template["limits"]["queue_capacity"] += 1
+    assert recovery_arm(profile, _catalog(), admitted) is None
+
+
+def test_reject_unproved_completion_mismatched_contract_or_partial_receipts():
+    configs = _catalog()
+    selection = _pilot(configs)
+    report = _report()
+    assert _save(report, selection, configs, preset="balanced") is None
+    assert _save(report, selection, configs, save_all_states=True) is None
+    assert _save(dict(report, graph_digest="different"), selection, configs) is None
+    assert _save(_report(stopped=True), selection, configs) is None
+    assert _save(_report(mapped=False), selection, configs) is None
+    assert _save(report, dict(selection, attempts=[]), configs) is None
+    report["segment_memory_by_rank"][0]["admitted_owner_cuts"] = report["owner_cuts"]
+    assert _save(report, selection, configs) is None
