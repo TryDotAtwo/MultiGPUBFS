@@ -8,8 +8,22 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 
 _REPLAY = "mapped-index"
 _PRESEED = "REPLAN_BEFORE_SEED"
+DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
 _PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
            "MGBFS_SEGMENT_MAX_RANK_STATES", "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES")
+
+
+def drained_path_refusal(code, world, window):
+    """For the supervisor after unanimous rank retirement before the first layer."""
+    from .path_search import _path_preflight_stop
+
+    if code not in DRAINED_PATH_CODES or type(world) is not int or world < 2:
+        raise ValueError("PATH_CAPACITY_REFUSAL_SCOPE")
+    receipt = _path_preflight_stop(code, world, window)
+    receipt["native_path_admission"].update(
+        launched=True, retired_ranks=world, native_phase="segmented-host-memory",
+    )
+    return receipt
 
 
 def window_root(root, receipt):
@@ -194,16 +208,24 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     nearest = window is None
     refusal = first.get("native_path_admission")
     before_seed = refusal is not None
+    drained = False
     if before_seed:
-        # Locally the typed exception preceded creation of the job directory.
-        # Externally rank zero broadcast the same refusal before issuing any
-        # rank command. Never reinterpret an ordinary rank failure as either.
+        # Only the native supervisor can certify a launched refusal. Never
+        # infer it from an error string, missing CSR or an empty directory.
         mode = _PATH_SEGMENTED_NEAREST if nearest else _PATH_SEGMENTED_WINDOW
         code = refusal.get("native_code") if isinstance(refusal, dict) else None
-        if (world < 2 or env.get(mode) != "1" or not isinstance(code, str) or code not in _PATH_MEMORY_REFUSALS
-                or first != _path_preflight_stop(code, world, window)):
+        if world < 2 or env.get(mode) != "1" or not isinstance(code, str):
             return first
-        if Path(output).exists():
+        if code in DRAINED_PATH_CODES:
+            if (refusal.get("launched") is not True or type(refusal.get("retired_ranks")) is not int
+                    or first != drained_path_refusal(code, world, window)):
+                return first
+            drained = True
+            if not Path(output).is_dir() or (Path(output) / _REPLAY).exists():
+                raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
+        elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
+            return first
+        elif Path(output).exists():
             raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
     history = {"mode": _PRESEED if before_seed else "RESTART_FROM_SEED",
                "attempts": [_attempt(first)], "selected_attempt": 0}
@@ -252,10 +274,9 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if before_seed:
         plan = dict(plan, window=window)
     folder = Path(output) if before_seed else Path(output) / _REPLAY
-    # Local NCCL preflight reserves a sibling directory exclusively, even
-    # on a prefix headroom refusal before the rank directory exists. Keep
-    # its evidence intact and give the second rehearsal its own namespace.
-    if before_seed and store is None and Path(str(output) + "-communication-evidence").exists():
+    # Preserve a drained generation and its per-rank evidence. Local NCCL
+    # preflight can also have reserved a sibling directory before launch.
+    if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
         folder = Path(output) / _REPLAY
         history["replay_directory"] = _REPLAY
     host_budget = int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
@@ -273,6 +294,8 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
             sum(row["lineage_peak_bytes_by_rank"]) for row in history["attempts"])
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
+    if replay.get("native_path_admission", {}).get("launched") is True:
+        return blocked("MAPPED_INDEX_RANK_MEMORY_REFUSAL")
     use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
     history["selected_attempt"] = int(use_replay)
     return dict(replay if use_replay else first, path_capacity_recovery=history)

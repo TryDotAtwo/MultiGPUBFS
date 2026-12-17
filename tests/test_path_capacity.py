@@ -380,6 +380,7 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
+    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
@@ -387,13 +388,16 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
     before_seed = scenario == "preseed_window"
-    window = before_seed or scenario in {"forward_window", "window_without_proof"}
+    window = before_seed or scenario in {"forward_window", "window_without_proof", "rank_window"}
+    rank_refusal = scenario.startswith("rank_")
+    code = "SEGMENTED_LANE_ADMISSION_FAILED" if window else "SEGMENTED_BATCH_ROUTE_ADMISSION"
 
     warm = dict(device=0, free_bytes=3 << 30, nccl_warmed=True,
                 additional_reserve_bytes=256 << 20, cold_additional_reserve_bytes=2 << 30)
 
-    def get(key):
-        if key == "production/inventory/1" and not window and scenario not in {"complete", "expired_after_admission"}:
+    def get(key, *, deadline=None):
+        if (key == "production/inventory/1" and not window and not rank_refusal
+                and scenario not in {"complete", "expired_after_admission"}):
             return dict(warm, device=1, free_bytes=1088 << 20)
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return {"blocked": "RAM_UNVERIFIED"}
@@ -406,13 +410,34 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def query(command, env, **options):
         assert command[1] == "graph-plan"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
-        assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(256 << 20)
+        reserve = (2 << 30) if rank_refusal and len(admissions) > 1 else (256 << 20)
+        assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(reserve)
         if before_seed and len(admissions) == 1:
             return subprocess.CompletedProcess(command, 1, "", json.dumps(
                 dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
-        config = dict(graph_digest=graph.digest(), additional_reserve_bytes=256 << 20,
+        config = dict(graph_digest=graph.digest(), additional_reserve_bytes=reserve,
                       plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
+
+    def failed_worker(command, root):
+        agreement = Path(command[5] + ".segmented-host")
+        agreement.mkdir()
+        # A peer can report the same remote failure without failing locally.
+        local = None if scenario == "rank_relayed" else code + " required_bytes=1024"
+        (agreement / "memory-rank-0.json").write_text(json.dumps(
+            dict(schema=1, rank=0, world=2, phase="memory", error=local)))
+        if scenario == "rank_output":
+            (root / "path.json").write_text("{}")
+        phase = dict(rank=0, last_completed_layer=None, native_secondary_error_count=0,
+                     native_error=dict(phase="segmented-host-memory",
+                                       message=f"SEGMENTED_HOST_FAILURE phase=memory rank=1 error={code}"))
+        worker = tmp_path / "worker"
+        worker.mkdir()
+        (worker / "phase-00000001.json").write_text(json.dumps(phase))
+        process = SimpleNamespace(wait=lambda timeout: 1, poll=lambda: 1)
+        resident.worker = SimpleNamespace(root=worker, process=process, rank=0, device=0)
+        return SimpleNamespace(worker=resident.worker, sequence=1, phase=lambda: phase,
+                               poll=lambda: 1, wait=lambda timeout: 1, returncode=1)
 
     def launch_rank(command, env, log):
         config = json.loads(Path(command[3]).read_text())
@@ -421,10 +446,16 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert jobs[-1] == admissions[-1]
         root = Path(command[6])
         root.mkdir()
+        if rank_refusal:
+            if len(jobs) == 1:
+                return failed_worker(command, root)
+            assert resident.worker == "replacement"
+            assert root == tmp_path / "query" / "mapped-index" / "rank-0"
         if window:
             assert env["MGBFS_SEGMENT_WINDOW_V1"] == "1"
             depth = 1 if before_seed else len(jobs) - 1
-            assert config["path_window"] == dict(max_length=1, disk_budget=4096 - (len(jobs) - 1) * 512)
+            retained = 0 if rank_refusal else (len(jobs) - 1) * 512
+            assert config["path_window"] == dict(max_length=1, disk_budget=4096 - retained)
             receipt = dict(native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET",
                            native_state_bytes=8, graph_completed_through_depth=depth, layer_rows=[1] * (depth + 1),
                            lineage_peak_bytes=512, lineage_csr_bytes=64 * depth,
@@ -435,8 +466,23 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         (root / "path.json").write_text(json.dumps(receipt))
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
 
-    store = SimpleNamespace(put=records.__setitem__, get=get, close=lambda: None, release_prefix=lambda key: None)
-    resident = SimpleNamespace(inventory=lambda *args: warm, launch_rank=launch_rank)
+    def inventory(*args):
+        if rank_refusal and jobs:
+            assert resident.worker is None
+            resident.worker = "replacement"
+            return dict(warm, nccl_warmed=False, additional_reserve_bytes=2 << 30)
+        return warm
+
+    def exchange(key, vote, *, ranks, deadline):
+        assert key == "production/path-preseed-proof/" and deadline and resident.worker is None
+        assert (tmp_path / "query" / "failure-evidence" / "summary.json").is_file()
+        return [vote, code]
+
+    store = SimpleNamespace(put=lambda k, v, **kw: records.__setitem__(k, v), get=get,
+                            try_get=lambda k, ranks, deadline: [records[k+"0"]] * ranks,
+                            exchange_ranks=exchange, close=lambda: None, release_prefix=lambda key: None)
+    resident = SimpleNamespace(inventory=inventory, launch_rank=launch_rank,
+                               _close_worker=lambda: setattr(resident, "worker", None))
     monkeypatch.setattr(cluster, "current_cluster", lambda: resident)
     monkeypatch.setattr(distributed_launch, "ControlStore", lambda *args: store)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *args: {"cuda": "stub"})
@@ -447,18 +493,41 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         monkeypatch.setenv(name, value)
     env = dict(resources, MGBFS_SEGMENT_EXTERNAL_LINK="1", MGBFS_GENERIC_PATH_MAXMEMORY="1",
                MGBFS_SEGMENT_PACKET_CONTROL_ADDR="127.0.0.1:12345")
-    if scenario == "balanced":
+    if scenario in {"balanced", "rank_balanced"}:
         env.pop("MGBFS_GENERIC_PATH_MAXMEMORY")
     if scenario == "pinned":
         env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] = "1234"
     if window:
         env.pop("MGBFS_SEGMENT_NEAREST_V1")
         env["MGBFS_SEGMENT_WINDOW_V1"] = "1"
-    result = distributed_launch.run_external(
-        graph, tmp_path / "query", devices=(0,), native="mgbfs", autotune=False, native_env=env,
-        shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)],
-        path_window=dict(max_length=1, disk_budget=4096) if window else None,
-        path_window_d_min=1 if scenario == "forward_window" else None)
+    def run():
+        return distributed_launch.run_external(
+            graph, tmp_path / "query", devices=(0,), native="mgbfs", autotune=False, native_env=env,
+            shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)],
+            path_window=dict(max_length=1, disk_budget=4096) if window else None,
+            path_window_d_min=1 if scenario == "forward_window" else None)
+
+    if scenario in {"rank_balanced", "rank_output", "rank_relayed"}:
+        error = "EXTERNAL_NATIVE_RANK_FAILED" if scenario == "rank_balanced" else "EXTERNAL_PATH_PRESEED_PROOF_MISMATCH"
+        with pytest.raises(RuntimeError, match=error):
+            run()
+        assert jobs == admissions == [None]
+        return
+    result = run()
+    if rank_refusal:
+        history = result["path_capacity_recovery"]
+        assert history["selected_attempt"] == 1 and history["replay_directory"] == "mapped-index"
+        first, second = history["attempts"]
+        assert first["native_path_admission"] == dict(phase="window" if window else "nearest", launched=True,
+                                                      retired_ranks=2, native_code=code,
+                                                      native_phase="segmented-host-memory")
+        assert first["graph_completed_through_depth" if window else "search_confirmed_through_depth"] is None
+        assert second["status"] == result["status"] == "COMPLETE"
+        assert jobs == admissions == [None, str(16 << 20)]
+        assert records["production/config"]["packet_job_token"] != records["path-replay/config"]["packet_job_token"]
+        if window:
+            assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / "mapped-index"
+        return
     if window:
         history = result["path_capacity_recovery"]
         if before_seed:

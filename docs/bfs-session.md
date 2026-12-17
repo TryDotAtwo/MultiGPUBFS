@@ -379,8 +379,14 @@ starts from the original seed.
 It keeps the original generator IDs and direction, asks for a bounded
 host-mapped hash index and passes a fresh admission check on every rank.
 A typed memory refusal at admission can prompt a fresh plan before any
-workers start (`REPLAN_BEFORE_SEED`). A worker result with explicit null
-coverage can also qualify. Neither case claims a confirmed layer zero.
+workers start (`REPLAN_BEFORE_SEED`). The same mode also covers a
+segmented run that launched but failed to allocate its first arena.
+Every rank must independently report the same route or lane memory
+refusal and exit before any result or CSR was committed. A forwarded
+error from one rank is insufficient. Check `native_path_admission.launched`
+and `retired_ranks` in the first attempt. The new attempt uses a separate
+`mapped-index` directory. A worker result with explicit null coverage
+can also qualify. These cases preserve an unconfirmed depth zero.
 Admission and the retry share the remaining work deadline.
 See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host

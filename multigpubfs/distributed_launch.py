@@ -1565,6 +1565,35 @@ def _retire_external_preseed_refusal(store, label, rank, world, job, cluster, co
     return error
 
 
+def _confirm_drained_path(store, label, rank, world, folder, code, capture, window):
+    """Require a local refusal on every rank, after worker exit and evidence capture."""
+    from .metadata_io import read_json
+    from .path_capacity import drained_path_refusal
+
+    # Native agreement broadcasts the first error, including to peers that
+    # successfully allocated their arenas. A matching exit code is insufficient.
+    local = read_json(folder / 'nccl-id.segmented-host' / f'memory-rank-{rank}.json') or {}
+    phase = read_json(folder / 'failure-evidence' / f'rank-{rank}' / 'phase.json') or {}
+    target = folder / f'rank-{rank}'
+    clean = (capture.get('status') == 'CAPTURED'
+             and local.get('schema') == 1 and local.get('phase') == 'memory'
+             and local.get('rank') == rank and local.get('world') == world
+             and (local.get('error') or '').partition(' ')[0] == code
+             and phase.get('rank') == rank and phase.get('last_completed_layer') is None
+             and (phase.get('native_error') or {}).get('phase') == 'segmented-host-memory'
+             and not target.is_symlink() and target.is_dir() and not any(target.iterdir())
+             and not any((folder / name).exists() for name in ('path.json', 'report.json', 'states.json')))
+    deadline = time.perf_counter() + 15
+    key = f'{label}/path-preseed-proof/'
+    while True:
+        votes = store.exchange_ranks(key, code if clean else False, ranks=world, deadline=deadline)
+        if votes is not None:
+            if votes != [code] * world:
+                raise RuntimeError('EXTERNAL_PATH_PRESEED_PROOF_MISMATCH')
+            return drained_path_refusal(code, world, window)
+        time.sleep(min(.05, _deadline_remaining(deadline)))
+
+
 def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,shards,autotune,batch=None,path_targets=None,path_bidirectional=False,path_window=None,path_window_d_min=None,path_max_depth=None,inventory_snapshot=None,admitted_plan=None,profile_deadline=None,owner_auto=False,save_all_states=False,fixed_owner_selection=None,recover_preseed=False,attempt_token=None):
  from .host_memory import STATE_ARCHIVE_DISK_ENV
  from .launch import (_PACKET_ADDR,_PACKET_RING,_PACKET_RX,_PATH_COMPACT,_PACKET_ENV,
@@ -1617,6 +1646,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
  try:
   segmented_nearest=path_targets is not None and native_env.get(_PATH_SEGMENTED_NEAREST)=='1'
   segmented_window=path_window is not None and native_env.get(_PATH_SEGMENTED_WINDOW)=='1'
+  recover_path_rank=(segmented and cluster is not None and capacity is None and path_targets is not None
+                     and (segmented_nearest if path_window is None else segmented_window)
+                     and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1')
   path_compact=path_targets is not None and (segmented_nearest or segmented_window or native_env.get(_PATH_COMPACT)=='1')
   if path_compact:
    native_env=_compact_path_env(native,native_env,world,path_bidirectional,external=True)
@@ -1849,10 +1881,14 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       if (deadline is not None and time.monotonic()>deadline) or (observed is not None and phase_expired(observed,time.time(),seconds)) or (observed is None and time.monotonic()-observed_start>600):raise RuntimeError('EXTERNAL_WORKER_OBSERVATION_TIMEOUT_NO_RESTART')
       time.sleep(.02 if segmented and (not bootstrap_done or host_phase.startswith('segmented-host-')) else .05)
      if job.returncode:
-      if recover_preseed and label=='production' and depth is None:
+      if depth is None and (recover_preseed and label=='production'
+                            or recover_path_rank and label in ('production','path-replay')):
        from .external_pilots import PILOT_ADMISSION_REFUSAL, _preseed_admission_refusal
        fault=_preseed_admission_refusal(job,folder,rank)
        if fault is not None:refusal=fault[PILOT_ADMISSION_REFUSAL]
+       if recover_path_rank:
+        from .path_capacity import DRAINED_PATH_CODES
+        if refusal not in DRAINED_PATH_CODES:refusal=None
       if refusal is None:raise _native_rank_failure('EXTERNAL_NATIVE_RANK_FAILED',rank,job,log.name)
     finally:
      try:
@@ -1869,9 +1905,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       sampling.close()
       log.close()
     if refusal is not None:
-     error=_retire_external_preseed_refusal(store,label,rank,world,job,cluster,refusal,output)
+     error=_retire_external_preseed_refusal(store,label,rank,world,job,cluster,refusal,folder)
      from .failure_evidence import preserve_native_failure
-     preserve_native_failure([job],output,error,when='after_cleanup')
+     capture=preserve_native_failure([job],folder,error,when='after_cleanup')
+     if recover_path_rank:
+      return _confirm_drained_path(store,label,rank,world,folder,refusal,capture,phase_window)
      raise error
     if path_targets is not None:
      local=json.loads((folder/f'rank-{rank}'/'path.json').read_text(encoding='utf-8'))
