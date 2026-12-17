@@ -345,10 +345,11 @@ def _file_hash(path):
 
 
 class _ParquetPaths:
-    def __init__(self, output, max_paths, max_bytes, check, arrow, pq):
+    def __init__(self, output, max_paths, max_bytes, check, arrow, pq, *, separate_lengths=False):
         self.output = output
         self.max_paths = max_paths
         self.max_bytes = max_bytes
+        self.separate_lengths = separate_lengths
         self.check = check
         self.arrow = arrow
         self.pq = pq
@@ -400,15 +401,23 @@ class _ParquetPaths:
         return size
 
     def add(self, target, generators):
-        size = self.require_space(len(generators))
+        length = len(generators)
+        # Window output is ordered by length. A flushed row group still
+        # needs its footer, so seal the preceding nonempty length before
+        # a disk failure on this one can invalidate its words.
+        if self.separate_lengths and self.part_counts and length not in self.part_counts:
+            self.flush()
+            if self.writer is not None and not self._commit_part():
+                raise _Stopped("OUTPUT_LIMIT")
+        size = self.require_space(length)
         self.pending.append({
             "target_index": target,
-            "length": len(generators),
+            "length": length,
             "generator_ids": generators,
         })
         self.pending_bytes += size
-        self.counts[len(generators)] += 1
-        self.part_counts[len(generators)] += 1
+        self.counts[length] += 1
+        self.part_counts[length] += 1
         self.total += 1
         if len(self.pending) >= 256 or self.pending_bytes >= 1 << 20:
             self.flush()
@@ -1502,7 +1511,8 @@ def solve(
     def prepare_writer():
         if not _output_reserved:
             _reserve_output(output, graph, lineage=window_lineage)
-        return _ParquetPaths(output, max_paths, max_output_bytes, check, arrow, pq)
+        return _ParquetPaths(output, max_paths, max_output_bytes, check, arrow, pq,
+                             separate_lengths=goal_mode == "window" and preset == "maxmemory")
 
     def prepare_lineage():
         return DiskLineage(lineage_dir if lineage_dir is not None else output, max_lineage_bytes, lineage_cache_bytes)

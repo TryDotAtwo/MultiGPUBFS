@@ -1,6 +1,7 @@
 """Path recovery before publication. Native rank execution is substituted."""
 
 from contextlib import nullcontext
+import errno
 import json
 from pathlib import Path
 from struct import pack
@@ -136,12 +137,35 @@ def _window(output, depth, *, first_target=0):
     return path_search._agree_window_receipts(replies, max_length=2)
 
 
-@pytest.mark.parametrize("scenario", ["complete", "shallower", "disk_limit", "deadline"])
+@pytest.mark.parametrize("scenario", ["complete", "shallower", "disk_limit", "deadline", "row_enospc", "footer_enospc"])
 def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, resources, scenario):
-    pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     graph = GraphDefinition.permutation([[0], [0]], [7])
     calls = []
+    faults = []
+    fail_output = scenario.endswith("_enospc")
+    replay_complete = scenario == "complete" or fail_output
+    if fail_output:
+        # Keep the default row-group cap. The failure is on the extension
+        # of the recovered CSR, after both one-step labels were written.
+        class FaultingWriter(pq.ParquetWriter):
+            last_length = None
+
+            def write_table(self, table, *args, **kwargs):
+                self.last_length = table["length"][0].as_py()
+                if self.last_length == 2 and scenario == "row_enospc":
+                    faults.append(self.last_length)
+                    raise OSError(errno.ENOSPC, "window row group")
+                return super().write_table(table, *args, **kwargs)
+
+            def close(self):
+                if self.last_length == 2 and scenario == "footer_enospc" and not faults:
+                    faults.append(self.last_length)
+                    raise OSError(errno.ENOSPC, "window footer")
+                return super().close()
+
+        monkeypatch.setattr(pq, "ParquetWriter", FaultingWriter)
 
     def run(graph, output, **options):
         calls.append(options["_path_window"])
@@ -151,19 +175,26 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
             return _window(output, 1)
         assert (output.parent / "rank-0" / "1.csr" / "edges").is_file()
         assert calls[-1]["disk_budget"] == 4096 - 512
-        return _window(output, 2 if scenario == "complete" else 0)
+        return _window(output, 2 if replay_complete else 0)
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
         graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
         native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if scenario == "disk_limit" else 8192,
         max_seconds=60 if scenario == "deadline" else None)
-    assert len(calls) == (3 if scenario in {"complete", "shallower"} else 2)
+    assert len(calls) == (3 if replay_complete or scenario == "shallower" else 2)
     assert result.report["nearest_witness"] == dict(target_index=0, generator_ids=[])
     assert result.report["d_min"] == 0
     assert result.report["completed_through_length"] == (2 if scenario == "complete" else 1)
     recovery = result.report["path_capacity_recovery"]["window"]
-    assert recovery["selected_attempt"] == int(scenario == "complete")
+    assert recovery["selected_attempt"] == int(replay_complete)
+    if fail_output:
+        assert faults == [2]
+        assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "OUTPUT_LIMIT"
+        assert result.report["window_lineage_available_through_length"] == 2
+        assert result.report["path_count"] == 3
+        assert result.report["counts"] == [{"length": 0, "count": 1}, {"length": 1, "count": 2}]
+        assert not list(tmp_path.glob(".*.tmp"))
     words = [tuple(row["generator_ids"]) for row in result.iter_paths()]
     expected = [(), (0,), (1,)]
     if scenario == "complete":
