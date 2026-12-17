@@ -18,7 +18,9 @@ class NativeOptions:
     devices: tuple[int, ...] | None = None
     max_seconds: int | None = None
     autotune: bool = True
-    memory_backend: str = "legacy"
+    # None delegates placement to the session. An explicit legacy pin
+    # must remain distinguishable from the ordinary graph.bfs() call.
+    memory_backend: str | None = None
     memory_preset: str = "balanced"
     segment_rows: int = 1 << 32
     segment_strategy: str = field(default_factory=lambda: os.environ.get("MGBFS_SEGMENT_STRATEGY", "atomic"))
@@ -137,7 +139,7 @@ def _search_session(graph, definition, options, output, session_options):
         gpus = None  # Keep the GPU order chosen by the caller or recovery profile.
     session_options.setdefault("preset", options.memory_preset)
     manual = {}
-    if options.memory_backend != "legacy":
+    if options.memory_backend is not None:
         manual["memory_backend"] = options.memory_backend
     if options.segment_rows != 1 << 32:
         manual["segment_rows"] = options.segment_rows
@@ -175,7 +177,30 @@ def _search(original, graph, backend, options, output, kwargs):
         if len(start) != len(definition.start):
             raise NotImplementedError("Native BFS supports a single decoded start state")
         definition = _normalize_graph(definition, start)
-    if session_options:
+    # An omitted preset means balanced, including when the caller does not
+    # supply any of the newer session keywords. Legacy and low-level controls
+    # still have their original direct launcher.
+    if options.memory_backend == "legacy" and session_options:
+        from dataclasses import replace
+        from .cluster import current_cluster
+
+        if current_cluster() is not None:
+            raise ValueError("CLUSTER_LEGACY_BACKEND_UNAVAILABLE")
+        if session_options.get("save_all_states", False) is not False:
+            raise ValueError("STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND")
+        if any(session_options.get(k) is not None for k in ("atlas_author", "atlas_token")):
+            raise ValueError("ATLAS_REQUIRES_SESSION_BACKEND")
+        gpus = session_options.get("gpus")
+        if gpus is not None:
+            if type(gpus) is not int or gpus < 1:
+                raise ValueError("INVALID_GPU_COUNT")
+            if options.devices is not None and gpus != len(options.devices):
+                raise ValueError("INVALID_DEVICES")
+            if options.devices is None:
+                options = replace(options, devices=tuple(range(gpus)))
+        if "preset" in session_options:
+            options = replace(options, memory_preset=session_options["preset"])
+    elif session_options or (options.memory_backend is None and options.autotune):
         return _search_session(graph, definition, options, output, session_options)
     if output is None:
         root = Path(options.output_root or artifact_path("bfs-results"))
@@ -193,7 +218,7 @@ def _search(original, graph, backend, options, output, kwargs):
     with scope:
         report = run_graph(definition, output, devices=options.devices,
                            max_seconds=options.max_seconds, autotune=options.autotune,
-                           memory_backend=options.memory_backend,
+                           memory_backend="legacy" if options.memory_backend is None else options.memory_backend,
                            segment_rows=options.segment_rows, memory_preset=options.memory_preset,
                            segment_strategy=options.segment_strategy, bitmap_owner_page=options.bitmap_owner_page)
     from .api import _record_graph

@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from cayleypy import CayleyGraph, PermutationGroups
 import multigpubfs.cayleypy_backend as api
@@ -25,9 +26,19 @@ class IntegrationTests(unittest.TestCase):
         (output/'states.json').write_text(json.dumps(dict(current=[[2,1,0]], previous_small=[[0,2,1]])))
         return dict(status='COMPLETE', layer_sizes=[1,2,3])
 
+    def traversal(self, definition, output=None, **kwargs):
+        self.definition = definition
+        self.options = kwargs
+        return SimpleNamespace(
+            output=output or self.root / "session-result",
+            report=dict(status="COMPLETE", layer_sizes=[1,2,3]),
+            layer_samples={2:[[2,1,0]], 1:[[0,2,1]]},
+        )
+
     def test_simple_call_and_compact_samples(self):
         api.enable_native(api.NativeOptions(output_root=self.root))
-        with patch.object(api, 'run_graph', side_effect=self.native):
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal), \
+             patch.object(api, "run_graph", side_effect=AssertionError("legacy dispatch")):
             result = self.graph.bfs()
         self.assertTrue(result.bfs_completed)
         self.assertEqual(result.layer_sizes, [1,2,3])
@@ -35,8 +46,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result.num_vertices(), 6)
         self.assertEqual(set(result.layer_samples), {1,2})
         self.assertEqual(result.layers, {})
-        self.assertIsNone(self.options['devices'])
-        self.assertTrue(self.options['autotune'])
+        self.assertEqual(self.options, {"max_seconds": None, "preset": "balanced"})
         with self.assertRaises(KeyError): result.last_layer()
 
     def test_disable_and_reenable(self):
@@ -44,8 +54,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertIs(CayleyGraph.bfs, self.original)
 
     def test_one_shot_does_not_patch(self):
-        with patch.object(api, 'run_graph', side_effect=self.native):
-            api.bfs(self.graph, output=self.root/'one')
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal):
+            api.bfs(self.graph, output=self.root/'one',
+                    native_options=api.NativeOptions(memory_preset="maxmemory"))
+        self.assertEqual(self.options["preset"], "maxmemory")
         self.assertIs(CayleyGraph.bfs, self.original)
 
     def test_torch_preserves_kwargs(self):
@@ -66,7 +78,7 @@ class IntegrationTests(unittest.TestCase):
                 run.assert_not_called()
 
     def test_single_decoded_start(self):
-        with patch.object(api, 'run_graph', side_effect=self.native):
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal):
             api.bfs(self.graph, output=self.root/'start', start_states=[[2,1,0]])
         self.assertEqual(self.definition.start, [2,1,0])
 
@@ -76,14 +88,17 @@ class IntegrationTests(unittest.TestCase):
 
     def test_incomplete_not_diameter(self):
         def incomplete(*args, **kwargs):
-            report = self.native(*args, **kwargs); report['status']='INCOMPLETE'; return report
-        with patch.object(api, 'run_graph', side_effect=incomplete):
+            result = self.traversal(*args, **kwargs)
+            result.report['status'] = 'INCOMPLETE'
+            return result
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=incomplete):
             result = api.bfs(self.graph, output=self.root/'partial')
         self.assertFalse(result.bfs_completed)
         with self.assertRaises(RuntimeError): result.diameter()
 
     def test_runtime_failure_no_cpu_restart(self):
-        with patch.object(api, 'run_graph', side_effect=RuntimeError('GPU failed')):
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=RuntimeError("GPU failed")), \
+             patch.object(api, "run_graph", side_effect=AssertionError("legacy restart")):
             with self.assertRaisesRegex(RuntimeError, 'GPU failed'):
                 api.bfs(self.graph, backend='auto', output=self.root/'failed')
 
@@ -101,8 +116,10 @@ class IntegrationTests(unittest.TestCase):
 
     def test_full_retained_layer_is_available(self):
         def full(*args, **kwargs):
-            report = self.native(*args, **kwargs); report['layer_sizes']=[1,1,1]; return report
-        with patch.object(api, 'run_graph', side_effect=full):
+            result = self.traversal(*args, **kwargs)
+            result.report["layer_sizes"] = [1,1,1]
+            return result
+        with patch("multigpubfs.api.BfsSession.bfs", side_effect=full):
             result=api.bfs(self.graph, output=self.root/'full')
         self.assertEqual(result.last_layer().tolist(), [[2,1,0]])
 
@@ -111,6 +128,16 @@ class IntegrationTests(unittest.TestCase):
             api.bfs(self.graph, output=self.root/'devices',
                     native_options=api.NativeOptions(devices=(1,0),max_seconds=12,autotune=False))
         self.assertEqual(self.options, dict(devices=(1,0),max_seconds=12,autotune=False,memory_backend='legacy',segment_rows=1<<32,memory_preset='balanced',segment_strategy='atomic',bitmap_owner_page=None))
+
+    def test_legacy_pin_preserves_device_order_and_preset(self):
+        options = api.NativeOptions(devices=(1,0), memory_backend="legacy")
+        with patch.object(api, "run_graph", side_effect=self.native):
+            api.bfs(self.graph, gpus=2, preset="maxmemory", native_options=options, output=self.root/"legacy")
+        self.assertEqual(self.options["devices"], (1,0))
+        self.assertEqual(self.options["memory_backend"], "legacy")
+        self.assertEqual(self.options["memory_preset"], "maxmemory")
+        with self.assertRaisesRegex(ValueError, "STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND"):
+            api.bfs(self.graph, native_options=options, save_all_states=True)
 
     def test_explicit_memory_backend_is_forwarded(self):
         for backend in ('segmented24', 'permutation_bitmap'):
