@@ -1997,6 +1997,28 @@ def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     assert evidence["cpu_prefix"]["layer_sizes"] == [1, 1]
 
 
+def test_exhausted_startup_enumeration_skips_timing_only_for_the_original_work(monkeypatch):
+    from multigpubfs import execution_selection
+
+    graph = GraphDefinition.permutation([[1, 2, 3, 4, 5, 6, 0], [1, 0, 2, 3, 4, 5, 6]], list(range(7)))
+    # Avoid binding eligibility to the CI host's wall clock.
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: 0.0)
+    selected, proof = choose_execution(graph, ("current", "other"), "balanced", 110,
+                                       lambda *_: pytest.fail("unnecessary pilot"),
+                                       direct_enumerated=True, save_all_states=True)
+    assert selected == "current" and proof["enumerated_reference"] and not proof["attempts"]
+    sizes = proof["cpu_prefix"]["layer_sizes"]
+    assert sum(sizes) == 5040 and proof["cpu_prefix"]["checked_edges"] == 10080
+    proof.update(requested_result_contract="STATE_ARCHIVE")
+    report = dict(layer_sizes=sizes, status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+    assert not confirms_execution(proof, report)
+    report["state_archive"] = dict(archive_status="COMPLETE", layer_sizes=sizes,
+                                   completed_through_depth=len(sizes) - 1)
+    assert confirms_execution(proof, report) and proof["archive_performance_status"] == "UNVERIFIED"
+    with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+        confirms_execution(proof, dict(report, layer_sizes=sizes[:-1]))
+
+
 @pytest.mark.parametrize("states,reason", [
     (3_750, "BELOW_MINIMUM_WORK"),
     (15_625, "LAUNCH_DOMINATES_SMALL_BFS"),

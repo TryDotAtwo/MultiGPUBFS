@@ -120,7 +120,11 @@ def _record_execution_scope(policy, report):
     live = execution.get("live_admission") or {}
     changed = (live.get("pressure_changed") or live.get("geometry_changed")
                or execution.get("cache_pressure_change"))
-    if execution.get("recovery_profile") is not None:
+    if execution.get("enumerated_reference"):
+        policy["execution_comparison_scope"] = "UNVERIFIED"
+        if live:
+            live["comparison_scope"] = "UNVERIFIED"
+    elif execution.get("recovery_profile") is not None:
         # Completion under pressure is evidence of capacity. There was
         # never a comparable timing pilot for this learned recipe.
         policy["execution_comparison_scope"] = "UNVERIFIED"
@@ -1120,7 +1124,7 @@ class BfsSession:
                 execution_selection["cache_decision"] = dict(execution_cache_decision)
                 execution_selection["requested_result_contract"] = output_contract.value
                 if save_all_states:
-                    if output_contract.pilot_refusal(capabilities) is None:
+                    if not execution_selection.get("enumerated_reference") and output_contract.pilot_refusal(capabilities) is None:
                         execution_selection["pilot_result_contract"] = output_contract.value
                     else:
                         execution_selection["archive_performance_status"] = "UNVERIFIED"
@@ -1790,6 +1794,7 @@ class BfsSession:
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
+                                    direct_enumerated=request.automatic and admitted.get("current") is True,
                                     adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )

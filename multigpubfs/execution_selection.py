@@ -2345,6 +2345,24 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_batches")
                 or not selection.get("selected_admitted_queue_capacities")):
             return False
+    elif selection["status"] == "SMALL_EXACT_GRAPH" and selection.get("enumerated_reference"):
+        # There was no timing contest. Only the fully enumerated domain can
+        # certify this direct run, and only after all its rows are committed.
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+        if (not expected or selected != "current" or selection.get("attempts")
+                or oracle_sizes != expected or oracle.get("stop") != "EXHAUSTED"
+                or not complete or report.get("reason") not in _FULL_REASONS):
+            return False
+        if requested_contract == "STATE_ARCHIVE":
+            archive = report.get("state_archive")
+            valid = (isinstance(archive, dict) and archive.get("archive_status") == "COMPLETE"
+                     and archive.get("layer_sizes") == list(expected)
+                     and archive.get("completed_through_depth") == len(expected) - 1)
+            selection.update(production_archive_prefix_confirmed=valid, archive_performance_status="UNVERIFIED")
+            if not valid:
+                return False
+        elif report.get("state_archive") is not None:
+            return False
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
@@ -2609,7 +2627,8 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
-                     allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None):
+                     allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None,
+                     direct_enumerated=False):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2732,6 +2751,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     cpu = evidence["cpu_prefix"] = _cpu_prefix(graph, min(deadline, started + _CPU_SECONDS))
     known = tuple(cpu["layer_sizes"])
     cpu_full = cpu["stop"] == "EXHAUSTED"
+    if (direct_enumerated and preset == "balanced" and cpu_full and not admitted_fallback
+            and base == fallback == "current" and first_probe not in candidates
+            and cpu.get("checked_edges") == graph.generator_count * sum(known)
+            and 0 < cpu["checked_edges"] <= _CPU_EDGE_LIMIT):
+        # The bounded startup traversal already exhausted the graph, including
+        # the last frontier. Run the admitted reference once on the production
+        # workers. An analytic layer formula alone says nothing about edge work.
+        evidence.update(status="SMALL_EXACT_GRAPH", speed_status="UNVERIFIED",
+                        matched_layer_sizes=list(known), enumerated_reference=True,
+                        scope="FULL_BFS", final_round_skipped="STARTUP_EDGE_SET_EXHAUSTED")
+        return finish(base)
     if cpu_full and sum(known) < _MIN_WORK:
         if not admitted_fallback:
             evidence["status"] = "SMALL_EXACT_GRAPH"
@@ -3950,12 +3980,13 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
-                     capture_archive=None):
+                     capture_archive=None, direct_enumerated=False):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
-                   pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive)
+                   pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
+                   direct_enumerated=direct_enumerated)
     started = monotonic()
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.
