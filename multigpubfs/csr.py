@@ -151,11 +151,22 @@ def _record_csr_route(result, policy):
                     and adjacency.get("csr_local_claim") is True)
         windows = adjacency.get("csr_mixed_route_windows")
         auto = policy == "AUTO_REMOTE_ONLY" and eligible and selected
+        direct_edges = adjacency.get("csr_local_direct_edges")
+        shard_edges = adjacency.get("csr_shard_edges")
+        local = (policy == "AUTO_REMOTE_ONLY" and eligible
+                 and adjacency.get("device_fill") == "direct_local"
+                 and adjacency.get("device_fill_symbol") == "mgbfs_csr_claim_local_v1"
+                 and adjacency.get("csr_local_claim_scope") == "entire_shard"
+                 and adjacency.get("csr_local_claim") is True
+                 and _uint(shard_edges) and shard_edges > 0
+                 and shard_edges == adjacency.get("csr_shard_local_edges"))
         ranks.append({
             "rank": rank, "placement": adjacency.get("placement"), "fill": adjacency.get("device_fill"),
             "reason": adjacency.get("csr_local_claim_reason"), "shard_edges": adjacency.get("csr_shard_edges"),
             "shard_local_edges": adjacency.get("csr_shard_local_edges"),
-            "direct_local_edges": adjacency.get("csr_local_direct_edges"),
+            "direct_local_edges": direct_edges,
+            "auto_local_shard_selected": local,
+            "auto_local_shard_exercised": local and _uint(direct_edges) and direct_edges > 0,
             "mixed_route_windows": windows,
             "allocated_window_edges": adjacency.get("csr_allocated_window_edges"),
             "auto_remote_only_selected": auto,

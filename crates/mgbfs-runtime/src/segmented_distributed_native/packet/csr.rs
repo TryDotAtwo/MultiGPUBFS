@@ -25,6 +25,8 @@ use std::{
 
 const TILE_ROWS: u32 = 4096;
 const LOCAL_CLAIM_ROWS: u32 = 1 << 16;
+// Poll the transport and the sticky device error at least once per Mi-edge.
+const LOCAL_CLAIM_BURST: u64 = 16 * LOCAL_CLAIM_ROWS as u64;
 const UPLOAD_BYTES: usize = 1 << 20;
 const SENDER_CACHE_SLOTS: u32 = 1 << 16;
 const MAX_PACKET_BATCH_WAVES: u64 = 8;
@@ -200,14 +202,18 @@ pub(super) fn mixed_local_claim_requested() -> bool {
     SplitMode::requested().is_some()
 }
 
+fn certified_local_shard(edges: u64, local: u64) -> bool {
+    // CsrShard::open counts every validated destination against the same
+    // half-open interval the claim kernel checks again before touching bits.
+    edges != 0 && local == edges
+}
+
 fn auto_split_refusal(edges: u64, local: u64) -> Option<&'static str> {
     // The measured win was on mixed, predominantly local shards. Require at
     // least one route tile and three local endpoints per remote endpoint.
     // This is a cost heuristic only. The kernel classifies every actual ID.
     if edges < u64::from(TILE_ROWS) {
         Some("small_shard")
-    } else if local == edges {
-        Some("all_local_shard")
     } else if local < edges - edges / 4 {
         Some("remote_heavy_shard")
     } else {
@@ -447,6 +453,7 @@ struct DeviceAdjacency {
     gather_symbol: &'static str,
     fused_fill: Option<FusedFillFn>,
     split_local: Option<(SplitMode, SplitLocalFn)>,
+    shard_claim: Option<LocalClaimFn>,
     locality: Option<Rc<CsrLocality>>,
     shard_reused: bool,
     locality_reused: bool,
@@ -729,7 +736,10 @@ impl Producer {
         if self.split_mode.is_some() && route.gather_symbol != "mgbfs_csr_gather_v1" {
             return Err("CSR_MIXED_LOCAL_GATHER_CONFIGURATION".into());
         }
+        let local_shard =
+            certified_local_shard(self.shard.spec().edge_count, self.shard.local_edges());
         let degree = if self.auto_split
+            && !local_shard
             && single_peer
             && !explicit_device
             && self.shard.spec().edge_count > u64::from(self.tile_rows)
@@ -760,6 +770,17 @@ impl Producer {
                         || explicit_device
                     {
                         "route_configuration"
+                    } else if local_shard {
+                        let claim = load(b"mgbfs_csr_claim_local_v1\0");
+                        if claim.is_null() {
+                            "native_abi"
+                        } else {
+                            adjacency.shard_claim = Some(unsafe {
+                                std::mem::transmute::<*mut c_void, LocalClaimFn>(claim)
+                            });
+                            self.device_ids = None;
+                            "validated_local_shard"
+                        }
                     } else if let Some(reason) =
                         auto_split_refusal(self.shard.spec().edge_count, self.shard.local_edges())
                     {
@@ -845,6 +866,10 @@ impl Producer {
             .as_ref()
             .and_then(|v| v.split_local.map(|(mode, _)| mode));
         let split_local = split_mode.is_some();
+        let direct = self
+            .adjacency
+            .as_ref()
+            .is_some_and(|v| v.shard_claim.is_some());
         serde_json::json!({
             "placement": if self.adjacency.is_some() { "device" } else { "host_file" },
             "reason": self.adjacency_reason,
@@ -852,17 +877,17 @@ impl Producer {
             "device_extra_workspace_bytes": self.adjacency.as_ref().map_or(0, |v| v.parents.bytes + v.prefix.bytes),
             "device_gather_symbol": self.adjacency.as_ref().map(|v| v.gather_symbol),
             "device_gather_fallback": null,
-            "device_fill": if split_mode == Some(SplitMode::RemoteOnly) { "fused_remote_only" } else if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
-            "device_fill_symbol": split_mode.map(SplitMode::symbol).or_else(|| fused.then_some(FUSED_FILL_SYMBOL)),
+            "device_fill": if direct { "direct_local" } else if split_mode == Some(SplitMode::RemoteOnly) { "fused_remote_only" } else if split_local { "fused_split_local" } else if fused { "fused" } else { "staged" },
+            "device_fill_symbol": if direct { Some("mgbfs_csr_claim_local_v1") } else { split_mode.map(SplitMode::symbol).or_else(|| fused.then_some(FUSED_FILL_SYMBOL)) },
             "device_fill_fallback": null,
             "device_id_staging_bytes": self.device_ids.as_ref().map_or(0, |ids| ids.bytes),
-            "device_route_lookahead": route_prefetch && self.adjacency.is_some(),
-            "csr_local_claim": locality.is_some(),
+            "device_route_lookahead": !direct && route_prefetch && self.adjacency.is_some(),
+            "csr_local_claim": direct || locality.is_some(),
             "csr_auto_remote_only": self.auto_split,
             "csr_allocated_window_edges": self.tile_rows,
             "csr_shard_local_edges": self.shard.local_edges(),
             "csr_shard_edges": self.shard.spec().edge_count,
-            "csr_local_claim_scope": if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
+            "csr_local_claim_scope": if direct { "entire_shard" } else if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
             "csr_local_claim_reason": self.local_claim_reason,
             "csr_locality_bytes": locality.map_or(0, |v| v.remote_rows.bytes),
             "csr_degree_route_symbol": locality.and_then(|v| v.degree_route).map(|_| DEGREE_ROUTE_SYMBOL),
@@ -1054,6 +1079,7 @@ impl DeviceAdjacency {
                 std::mem::transmute::<*mut c_void, FusedFillFn>(function)
             }),
             split_local: None,
+            shard_claim: None,
             locality,
             shard_reused,
             locality_reused,
@@ -1727,11 +1753,18 @@ impl SegmentedDistributedBfs {
                     // This is the second status word of the parent-prefix
                     // launch, not one of the per-destination bucket counts.
                     let remote = unsafe { *metadata[0].add(queues + 1) };
-                    if let Some(locality) = device.locality.as_ref().filter(|_| remote == 0) {
+                    let local_claim = device.shard_claim.or_else(|| {
+                        device
+                            .locality
+                            .as_ref()
+                            .filter(|_| remote == 0)
+                            .map(|v| v.claim)
+                    });
+                    if let Some(claim) = local_claim {
                         if total != 0 {
                             self.claim_csr_local_slab(
                                 transport,
-                                locality,
+                                claim,
                                 device.gather_view(parents_count, 0),
                                 extent,
                                 total,
@@ -2173,7 +2206,7 @@ impl SegmentedDistributedBfs {
     fn claim_csr_local_slab(
         &mut self,
         transport: &mut PacketRuntime,
-        locality: &CsrLocality,
+        claim: LocalClaimFn,
         mut view: CsrGatherView,
         extent: CsrShardSpec,
         edges: u64,
@@ -2198,27 +2231,33 @@ impl SegmentedDistributedBfs {
             .counts
             .at::<u32>(self.send[0].counts.bytes - PACKET_ROUTE_STATUS_BYTES);
         let stream = self.route_stream.ptr;
-        // The parent status was zero and only this stream writes this word.
-        // Each bounded claim drains before reuse of the source slab and Seal.
+        // The parent status was zero. Each kernel ORs errors into this same
+        // word, and all read one immutable slab on the same stream. Bound the
+        // burst so incoming grants still progress even on a very large hub.
         while view.edge_begin < edges {
             check_packet_stop(stop)?;
-            let rows = (edges - view.edge_begin).min(u64::from(LOCAL_CLAIM_ROWS)) as u32;
-            crate::native_fault::begin("mgbfs_csr_claim_local_v1", file!(), line!());
-            let status = unsafe {
-                (locality.claim)(
-                    &view,
-                    rows,
-                    extent.source_begin,
-                    extent.source_end,
-                    visited,
-                    frontier,
-                    banks,
-                    counter,
-                    error,
-                    stream,
-                )
-            };
-            crate::native_fault::finish(status)?;
+            let end = view.edge_begin.saturating_add(LOCAL_CLAIM_BURST).min(edges);
+            while view.edge_begin < end {
+                let rows = (end - view.edge_begin).min(u64::from(LOCAL_CLAIM_ROWS)) as u32;
+                crate::native_fault::begin("mgbfs_csr_claim_local_v1", file!(), line!());
+                let status = unsafe {
+                    claim(
+                        &view,
+                        rows,
+                        extent.source_begin,
+                        extent.source_end,
+                        visited,
+                        frontier,
+                        banks,
+                        counter,
+                        error,
+                        stream,
+                    )
+                };
+                crate::native_fault::finish(status)?;
+                view.edge_begin += u64::from(rows);
+                stats.rank_prefilter.csr_local_chunks += 1;
+            }
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
                 cudaMemcpyAsync(
                     host_status.cast(),
@@ -2235,8 +2274,6 @@ impl SegmentedDistributedBfs {
             if unsafe { *host_status } != 0 {
                 return Err("CSR_PACKET_LOCAL_CLAIM_STATUS".into());
             }
-            view.edge_begin += u64::from(rows);
-            stats.rank_prefilter.csr_local_chunks += 1;
         }
         stats.rank_prefilter.csr_local_edges += edges;
         stats.candidates = stats
@@ -2519,7 +2556,10 @@ mod tests {
     fn remote_only_auto_requires_mixed_local_heavy_shards() {
         assert_eq!(auto_split_refusal(0, 0), Some("small_shard"));
         assert_eq!(auto_split_refusal(4095, 4094), Some("small_shard"));
-        assert_eq!(auto_split_refusal(4096, 4096), Some("all_local_shard"));
+        assert!(!certified_local_shard(0, 0));
+        assert!(certified_local_shard(1, 1));
+        assert!(certified_local_shard(4096, 4096));
+        assert!(!certified_local_shard(u64::MAX, u64::MAX - 1));
         assert_eq!(auto_split_refusal(4097, 3072), Some("remote_heavy_shard"));
         assert_eq!(auto_split_refusal(4096, 3072), None);
         // No multiplication of edge counts, even on very large domains.
