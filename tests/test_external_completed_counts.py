@@ -19,15 +19,15 @@ def _trial(n=131101):
     cuts = [0, 1 << 31, 1 << 32]
     admission = dict(graph_digest=graph.digest(), devices=[0, 1], plan=plan, rank_plans=[plan] * 2,
                      owner_cuts=cuts)
-    layers = [[[0, 1]]]
-    while (begin := 1 << (len(layers) - 1)) < n:
-        layers.append([[x, 1] for x in range(begin, min(2 * begin, n))])
-    sizes = list(map(len, layers))
-    previous = layers[-2] if sizes[-2] < 1000 else []
+    # The children of the interval [0, 2^d) fill [0, 2^(d+1)) until reduction mod n.
+    begin = 1 << ((n - 1).bit_length() - 1)
+    sizes = [1] + [1 << i for i in range(begin.bit_length() - 1)] + [n - begin]
+    current = [[x, 1] for x in range(begin, n)]
+    previous = [[x, 1] for x in range(begin // 2, begin)] if sizes[-2] < 1000 else []
     reports = []
     for rank in range(2):
         snapshot = json.dumps(dict(schema=2, state_encoding='signed_int64_vectors',
-                                   current=layers[-1][rank::2], previous_small=previous[rank::2]))
+                                   current=current[rank::2], previous_small=previous[rank::2]))
         reports.append(dict(
             status='COMPLETE', reason='FRONTIER_EXHAUSTED', graph_digest=graph.digest(), plan=plan,
             backend='EXPERIMENTAL_SEGMENTED24', segment_strategy='warp', world=2, rank=rank, device=rank,
