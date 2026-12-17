@@ -1901,6 +1901,8 @@ class Cluster:
         use_native = use_native and mode == "nearest"
         if deadline is not None and time.perf_counter() >= deadline:
             return solve(graph, output=output, _started=started, _selection_timed_out=True, **options)
+        if not (use_native or use_window):
+            raise RuntimeError("NATIVE_PATH_NO_COMPATIBLE_PLAN")
         output = Path(output).resolve()
         lineage = Path(options["lineage_dir"]).resolve() if options.get("lineage_dir") is not None else None
         if lineage is not None:
