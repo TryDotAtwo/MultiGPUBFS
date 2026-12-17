@@ -1449,9 +1449,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      check_admission(value,admission_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
     return {'value':value}
 
-   def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None,path_replay=None):
+   def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None,path_placement=None):
     admission_env=_phase_environment(native_env,transport,order,history,lanes,generator)
-    if path_replay is not None:admission_env.update(path_replay['env'])
+    if path_placement is not None:admission_env.update(path_placement['env'])
     if admission_env.get('MGBFS_GENERIC_HISTORY')=='sorted':
      target=batch or max(1,(1<<20)//max(1,len(graph.action['generators'])))
      def local_probe(stage,target):
@@ -1478,7 +1478,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      result=store.get(label+'/admitted')
     if 'error' in result:raise RuntimeError(result['error'])
     return result['value']
+   def path_remaining():
+    return None if max_seconds is None else int(max_seconds-(time.monotonic()-started))
+
+   initial_index=None
    def phase(label,count,requested,batch_fraction,seconds,depth=None,transport=None,order=None,history=None,lanes=None,generator=None,prepared=None,owner_selection=None,path_replay=None):
+    nonlocal initial_index
     phase_env=_phase_environment(native_env,transport,order,history,lanes,generator)
     phase_window=path_window
     if path_replay is not None:
@@ -1488,20 +1493,31 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      phase_env=_checked_owner_environment(graph,phase_env,owner_selection,world)
     config=prepared
     if config is None:
-     inventory=inventories(label)
+     check_index=(label=='production' and resident_admission and requested is None
+                  and (segmented_nearest or segmented_window)
+                  and phase_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1')
+     inventory=inventories(label,refresh=check_index or path_replay is not None)
+     if check_index:
+      from .path_capacity import preselect_path_index
+      initial_index=preselect_path_index(inventory,native=native,env=phase_env,bidirectional=path_bidirectional,
+                                         remaining=path_remaining,rank=rank,world=world,store=store)
+      if initial_index is not None:phase_env.update(initial_index['env'])
      config=admit(label,inventory,count,requested,batch if label in ('production','path-replay') else None,
-                  transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_replay=path_replay)
+                  transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_placement=path_replay or initial_index)
      if path_targets is not None and 'path_capacity_refusal' in config:
       from .path_search import _path_preflight_stop
       return _path_preflight_stop(config['path_capacity_refusal'],world,phase_window)
      if batch_fraction!=1.0:config=admit(label+'-batch',inventory,count,requested,max(1,int(config['plan']['batch']*batch_fraction)),transport=transport,order=order,history=history,lanes=lanes,generator=generator)
-    if path_replay is not None and seconds is not None:
+    if (path_replay is not None or initial_index is not None) and seconds is not None:
      # Admission consumes the same query budget. Agree again before launching
      # any rank; native wire seconds==0 would mean an unlimited traversal.
      store.put(label+f'/remaining/{rank}',min(seconds,path_remaining()))
      if rank==0:store.put(label+'/work',min(store.get(label+f'/remaining/{i}') for i in range(world)))
      seconds=store.get(label+'/work')
-     if seconds<=0:return None
+     if seconds<=0:
+      if path_replay is not None:return None
+      from .path_search import _path_preflight_stop
+      return _path_preflight_stop('WORK_DEADLINE',world,phase_window,reason='TIME_LIMIT')
     if rank==0:
      config=_rank_launch_config(
       config,digest,bitmap=segmented and native_env.get('MGBFS_EXPERIMENTAL_BITMAP')=='1',depth=depth,
@@ -1813,11 +1829,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)
-   if path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
+   if initial_index is not None:
+    from .path_capacity import record_initial_path_index
+    result=record_initial_path_index(result,initial_index)
+   elif path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
     from .path_capacity import recover_path
-
-    def path_remaining():
-     return None if max_seconds is None else int(max_seconds-(time.monotonic()-started))
 
     def replay_path(folder,plan):
      return phase('path-replay',shards,capacity,1.0,plan['seconds'],path_replay=dict(plan,folder=folder))

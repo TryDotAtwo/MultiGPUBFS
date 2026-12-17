@@ -161,14 +161,14 @@ def _path_memory_refusal(error):
     ) and error.retained_rank_output is None and error.drained_rank_output is None)
 
 
-def _path_preflight_stop(code, world, window):
+def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
     """A refused phase has no committed layers, including the seed layer."""
     if window is None:
-        receipt = _empty_native_path_receipt("CUDA_MEMORY")
+        receipt = _empty_native_path_receipt(reason)
         receipt["search_confirmed_through_depth"] = None
     else:
         # Empty file lists for the owner service. No peer has created a CSR.
-        rank = dict(status="INCOMPLETE", stop_reason="CUDA_MEMORY", graph_completed_through_depth=None,
+        rank = dict(status="INCOMPLETE", stop_reason=reason, graph_completed_through_depth=None,
                     lineage_peak_bytes=0, lineage_csr_bytes=0)
         if "min_length" in window:
             rank.update(side_layer_rows=[[], []], first_cut_length=window["min_length"], last_cut_length=None)

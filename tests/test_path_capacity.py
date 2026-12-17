@@ -128,16 +128,26 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
     assert sorted(words) == sorted(expected)
 
 
-@pytest.mark.parametrize("scenario", ["complete", "no_ram", "expired_after_admission"])
+@pytest.mark.parametrize("scenario", [
+    "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop",
+    "cold_risk_expired", "balanced", "pinned",
+])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
 
+    warm = dict(device=0, free_bytes=3 << 30, nccl_warmed=True,
+                additional_reserve_bytes=256 << 20, cold_additional_reserve_bytes=2 << 30)
+
     def get(key):
-        if key == "path-replan/observation/1" and scenario == "no_ram":
+        if key == "production/inventory/1" and scenario not in {"complete", "expired_after_admission"}:
+            return dict(warm, device=1, free_bytes=1088 << 20)
+        if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return {"blocked": "RAM_UNVERIFIED"}
+        if key == "production/remaining/1" and scenario == "cold_risk_expired":
+            return 0
         if key == "path-replay/remaining/1" and scenario == "expired_after_admission":
             return 0
         return records.get(key, records.get(key.removesuffix("/1") + "/0"))
@@ -145,7 +155,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def query(command, env, **options):
         assert command[1] == "graph-plan"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
-        config = dict(graph_digest=graph.digest(), additional_reserve_bytes=0,
+        assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(256 << 20)
+        config = dict(graph_digest=graph.digest(), additional_reserve_bytes=256 << 20,
                       plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
 
@@ -157,12 +168,11 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert jobs[-1] == admissions[-1]
         root = Path(command[6])
         root.mkdir()
-        (root / "path.json").write_text(json.dumps(_nearest(found=len(jobs) == 2)))
+        (root / "path.json").write_text(json.dumps(_nearest(found=len(jobs) == 2 or scenario == "cold_risk")))
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
 
     store = SimpleNamespace(put=records.__setitem__, get=get, close=lambda: None, release_prefix=lambda key: None)
-    resident = SimpleNamespace(inventory=lambda *args: {"device": 0, "additional_reserve_bytes": 0},
-                               launch_rank=launch_rank)
+    resident = SimpleNamespace(inventory=lambda *args: warm, launch_rank=launch_rank)
     monkeypatch.setattr(cluster, "current_cluster", lambda: resident)
     monkeypatch.setattr(distributed_launch, "ControlStore", lambda *args: store)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *args: {"cuda": "stub"})
@@ -173,9 +183,30 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         monkeypatch.setenv(name, value)
     env = dict(resources, MGBFS_SEGMENT_EXTERNAL_LINK="1", MGBFS_GENERIC_PATH_MAXMEMORY="1",
                MGBFS_SEGMENT_PACKET_CONTROL_ADDR="127.0.0.1:12345")
+    if scenario == "balanced":
+        env.pop("MGBFS_GENERIC_PATH_MAXMEMORY")
+    if scenario == "pinned":
+        env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] = "1234"
     result = distributed_launch.run_external(
         graph, tmp_path / "query", devices=(0,), native="mgbfs", autotune=False, native_env=env,
         shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)])
+    if scenario.startswith("cold_risk"):
+        assert admissions == [str(16 << 20)]
+        history = result["path_capacity_recovery"]
+        assert history["mode"] == "PRESELECT_MAPPED_INDEX"
+        assert len(history["attempts"]) == 1 and history["selected_attempt"] == 0
+        assert history["attempts"][0]["requested_hash_host_bytes_per_arena"] == 16 << 20
+        assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == 960 << 20
+        if scenario == "cold_risk_expired":
+            assert not jobs and result["stop_reason"] == "TIME_LIMIT"
+        else:
+            assert jobs == admissions
+            assert result["search_confirmed_through_depth"] == int(scenario == "cold_risk")
+        return
+    if scenario in {"balanced", "pinned"}:
+        assert admissions == jobs == [None]
+        assert "path-initial/observation/0" not in records or scenario == "pinned"
+        return
     assert admissions == ([None] if scenario == "no_ram" else [None, str(16 << 20)])
     if scenario == "complete":
         assert jobs == admissions and result["d_min"] == 1

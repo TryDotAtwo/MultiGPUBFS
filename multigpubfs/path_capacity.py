@@ -1,4 +1,4 @@
-"""One exact, pre-publication path restart with a RAM-backed Batch hash index."""
+"""Choose a bounded RAM-backed path index before launch or on one exact restart."""
 
 from pathlib import Path
 
@@ -75,6 +75,53 @@ def _attempt(result):
     if "ranks" in result:
         attempt["lineage_peak_bytes_by_rank"] = [rank["lineage_peak_bytes"] for rank in result["ranks"]]
     return attempt
+
+
+def _cold_restart_risk(inventory):
+    """A stopped packet epoch may retire NCCL. Assess the cold reserve at today's free bytes."""
+    ranks = []
+    for rank, item in enumerate(inventory):
+        free = item.get("free_bytes")
+        warm = item.get("additional_reserve_bytes")
+        cold = item.get("cold_additional_reserve_bytes")
+        if (item.get("nccl_warmed") is not True
+                or not all(type(v) is int and v >= 0 for v in (free, warm, cold))
+                or free <= warm or cold <= warm):
+            return None
+        ranks.append(dict(rank=rank, free_bytes=free, warm_reserve_bytes=warm, cold_reserve_bytes=cold,
+                          warm_headroom_bytes=free - warm, cold_reserve_shortfall_bytes=max(0, cold - free)))
+    return ranks if any(row["cold_reserve_shortfall_bytes"] for row in ranks) else None
+
+
+def preselect_path_index(inventory, *, native, env, bidirectional, remaining, rank, world, store):
+    """Agree on one initial placement before live graph admission, without retrying a cold job."""
+    if rank == 0:
+        store.put("path-initial/risk", _cold_restart_risk(inventory))
+    risk = store.get("path-initial/risk")
+    if risk is None:
+        return None
+    # A first launch has no retained CSR. Keep its original window contract,
+    # including disk admission, and charge the bounded index to shared RAM.
+    observation = _observation(native, env, None, None, remaining)
+    store.put(f"path-initial/observation/{rank}", observation)
+    if rank == 0:
+        rows = [store.get(f"path-initial/observation/{i}") for i in range(world)]
+        store.put("path-initial/plan", _proposal(rows, None, None, bidirectional))
+    plan = store.get("path-initial/plan")
+    if "blocked" in plan:
+        return None
+    return dict(plan, ranks=risk, arenas_per_rank=2 if bidirectional else 1)
+
+
+def record_initial_path_index(result, placement):
+    """Report requested limits, not the number of snapshots the device actually created."""
+    attempt = _attempt(result)
+    budget = int(placement["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+    attempt["requested_hash_host_bytes_per_arena"] = budget
+    history = dict(mode="PRESELECT_MAPPED_INDEX", reason="COLD_RESTART_RESERVE_RISK",
+                   ranks=placement["ranks"], requested_hash_host_bytes_per_rank=budget * placement["arenas_per_rank"],
+                   attempts=[attempt], selected_attempt=0)
+    return dict(result, path_capacity_recovery=history)
 
 
 def _prefer_replay(first, second, window, target_count, generator_count):
