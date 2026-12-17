@@ -70,7 +70,71 @@ def test_whole_matrix_projection_preserves_the_pressure_query_word():
     GraphDefinition.matrix(1, 2, [([1], 5)], [0, 5]),
     GraphDefinition.matrix(2, 1, [([0, 1, 1, 0], 0)], [2, 2]),
 ])
-def test_no_equal_matrix_columns_is_an_identity(graph):
+def test_no_applicable_matrix_projection_is_an_identity(graph):
     targets = [graph.start]
     native, selected, proof = compile_path_coordinates(graph, targets)
     assert native is graph and selected is targets and proof is None
+
+
+def test_field_projection_nonadjacent_pivots_preserve_targets_and_original_words():
+    # No two columns coincide. Column 1 = 3 col 0, column 3 = col 0 - col 2.
+    shear = ([1, -1, 0, 1], 7)
+    graph = GraphDefinition.matrix(
+        2, 4, [shear, ([0, 1, 1, 0], 7), shear, ([1, 0, 0, 1], 7)],
+        [1, 3, 0, 1, 0, 0, 1, 6], generator_names=["s", "swap", "s2", "loop"],
+    )
+    targets = [graph.successor(graph.start, label) for label in range(graph.generator_count)]
+    native, compact, proof = compile_path_coordinates(graph, targets)
+    proof = json.loads(json.dumps(proof))
+    assert proof["kind"] == "matrix_dependent_columns" and proof["prime"] == 7
+    assert proof["representative_columns"] == [0, 2]
+    assert proof["coefficients"] == [[1, 3, 0, 1], [0, 0, 1, 6]]
+    assert proof["original_graph_sha256"] == graph.digest()
+    assert proof["native_graph_sha256"] == native.digest()
+    assert native.generator_names == graph.generator_names
+    assert native.action == dict(graph.action, cols=2)
+    assert restore_path_state(native.start, proof) == graph.start
+    assert [restore_path_state(t, proof) for t in compact] == targets
+    for x, y in zip(targets, compact, strict=True):
+        for label in range(graph.generator_count):
+            assert restore_path_state(native.successor(list(y), label), proof) == graph.successor(x, label)
+
+
+@pytest.mark.parametrize("moduli,coefficient,start", [
+    ((0,), 1, [1, 2]), ((9,), 1, [1, 2]), ((5, 7), 1, [1, 2]),
+    ((7,), I64_MAX, [1, 2]), ((7,), 1, [1, 8]),
+])
+def test_field_projection_rejects_unsafe_or_noncanonical_actions(moduli, coefficient, start):
+    graph = GraphDefinition.matrix(1, 2, [([coefficient], p) for p in moduli], start)
+    targets = [graph.start]
+    native, compact, proof = compile_path_coordinates(graph, targets)
+    assert native is graph and compact is targets and proof is None
+
+
+def test_binary_field_projection_allows_wrapping_that_preserves_parity():
+    graph = GraphDefinition.matrix(2, 3, [([I64_MAX, I64_MAX, 1, 0], 2)], [1, 0, 1, 0, 1, 1])
+    expected = graph.successor(graph.start, 0)
+    native, compact, proof = compile_path_coordinates(graph, [expected])
+    assert proof["prime"] == 2 and native.state_elements == 4
+    assert restore_path_state(native.successor(native.start, 0), proof) == expected
+    assert restore_path_state(compact[0], proof) == expected
+
+
+@pytest.mark.parametrize("conflict", [[3, 4], [3, 11]])
+def test_projection_rejects_incompatible_or_noncanonical_target(conflict):
+    graph = GraphDefinition.matrix(1, 2, [([3], 5)], [1, 2])
+    targets = [graph.start, conflict]
+    native, compact, proof = compile_path_coordinates(graph, targets)
+    assert native is graph and compact is targets and proof is None
+
+
+@pytest.mark.parametrize("limit", [{"maximum_work": 1}, {"deadline": 0.0}])
+def test_independent_copy_certificate_survives_incomplete_field_probe(limit):
+    graph = GraphDefinition.matrix(1, 3, [([3], 5)], [1, 2, 1])
+    targets = [graph.start, graph.successor(graph.start, 0)]
+    native, compact, proof = compile_path_coordinates(graph, targets, **limit)
+    assert proof["kind"] == "matrix_equal_columns" and native.state_elements == 2
+    assert [restore_path_state(t, proof) for t in compact] == targets
+    native, compact, proof = compile_path_coordinates(graph, targets)
+    assert proof["kind"] == "matrix_dependent_columns" and native.state_elements == 1
+    assert [restore_path_state(t, proof) for t in compact] == targets

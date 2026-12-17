@@ -378,8 +378,16 @@ can also trigger recovery. A change in storage never relaxes key equality.
 For matrix actions, each generator left-multiplies every column by the
 same matrix. Native `nearest` and `window` keep one copy of equal starting
 columns when all targets have the same equalities. This works even with
-signed wrapping and distinct moduli. Otherwise the original width is used.
-`native_path_coordinates` records both graph digests and the column map.
+signed wrapping and distinct moduli. For a common prime modulus with
+canonical inputs, the planner also looks for independent start columns
+`J` and coefficients `C` such that `X = X[:, J] C`. This equality must hold
+exactly for the start and every target. It is preserved by each left
+multiplication when signed arithmetic is safe modulo the prime. The planner
+checks the dot product bound for odd primes. For 2, wrapping preserves parity.
+A fixed work limit keeps the choice consistent across ranks. Without a
+certificate the search retains the original columns.
+`native_path_coordinates` records both graph digests and either the copy
+map or the independent columns, prime and reconstruction coefficients.
 The public start, targets, generator IDs, path words and witness check
 retain the submitted coordinates.
 
