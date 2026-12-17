@@ -95,8 +95,10 @@ record the Python package, native CLI and CUDA source revisions separately.
 
 `python -m multigpubfs prefetch --sm 86` prepares the components selected by that
 installed index. This checks files and hashes; successful GPU execution must be
-confirmed separately. A multi-node job needs a compatible published universal
-component and agreement across all ranks. A successful local SM86 run provides
+confirmed separately. External ranks use the universal component even on a
+single host with identical GPUs. Prepare it on each node with
+`python -m multigpubfs prefetch --sm universal --timeout 1200` before a
+time-limited cluster run. All ranks must agree on the native components. A successful local SM86 run provides
 no execution evidence for another architecture or a multi-node deployment.
 
 ## Install the pinned dev44 release

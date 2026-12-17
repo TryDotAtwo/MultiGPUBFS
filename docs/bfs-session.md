@@ -197,15 +197,30 @@ After a series limit, recovery prioritizes a different exact lookup strategy
 over relocating the same index. A segment or descriptor allocation failure
 can also trigger recovery. A change in storage never relaxes key equality.
 
-For `nearest` and `window`, an automatic multi-GPU `maxmemory` request can
-retry a segmented Batch phase once after a `CUDA_MEMORY` stop with a
-confirmed search or CSR prefix. The retry starts from the original seed.
+For automatic multi-GPU `nearest` and `window`, `maxmemory` considers the
+cost of restarting the exchange. A memory stop can retire a working NCCL
+communicator. If every rank has a warm communicator but any rank lacks
+the cold reserve, the planner can request a bounded host-mapped Batch
+hash index before the first search. The host RAM budget is shared across
+ranks on the same node and both sides of a bidirectional search. The
+native plan must still fit on each GPU. `PRESELECT_MAPPED_INDEX` records
+one attempt. Explicit index limits take precedence.
+
+When the first search uses a device index, `maxmemory` can retry a
+segmented Batch phase once after a `CUDA_MEMORY` stop with a confirmed
+search or CSR prefix. The retry starts from the original seed.
 It keeps the original generator IDs and direction, asks for a bounded
 host-mapped hash index and passes a fresh admission check on every rank.
 A refusal before the first committed layer has no prefix to recover.
 See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
+
+In a [two-rank nearest search on RTX 3060](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/3a569803745532880cc8e9db7080a7bc31272aa0/docs/acceptance/2026-12-17-public-bfs-3060/README.md#forward-nearest-under-memory-pressure)
+with 1,088 MiB of free VRAM targeted per rank, the earlier plan reached
+depth 24. Initial host index selection found the verified 25-step word.
+These runs establish a capacity difference for this task. They do not
+measure relative speed on a completed search.
 
 A window retry keeps the first CSR intact and charges both generations
 against the disk budget. Only one generation supplies the output writer.
