@@ -837,7 +837,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in options["_native_env"]
                 detail = dict(reason="segment_budget", completed_depth=2)
             return dict(status="INCOMPLETE", reason="TIME_LIMIT" if case == "timeout" else "RESOURCE_10",
-                        layer_sizes=layers[:3], segment_memory_by_rank=[{"resource_detail": detail}, {}])
+                        layer_sizes=layers[:3], segment_memory_by_rank=[{"resource_detail": detail}, {}],
+                        **({"graph_digest": graph.digest()} if mapped_reuse else {}))
         if mapped_reuse:
             assert memory_backend == hashed.backend and options["segment_strategy"] == "batch"
             assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
