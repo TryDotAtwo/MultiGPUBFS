@@ -1337,6 +1337,7 @@ def _completed_capacity_archive(selection, expected):
         return False
     trial = trials[0]
     return (trial.get("candidate") == "current" and trial.get("scope") == "FULL_BFS"
+            and trial.get("reason") in _FULL_REASONS
             and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
             and tuple(trial.get("layer_sizes", ())) == expected
             and _archive_completion_reason("maxmemory", "current", expected,
@@ -2420,9 +2421,11 @@ def confirms_execution(selection, report):
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
+        capacity_archive = selection.get("final_round_skipped") == "CAPACITY_ARCHIVE_LAUNCH_DOMINATED"
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
-                or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT and not _completed_capacity_archive(selection, expected)):
+                or capacity_archive and not _completed_capacity_archive(selection, expected)
+                or not capacity_archive and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
             if (requested_contract != pilot_contract or not isinstance(archive, dict)

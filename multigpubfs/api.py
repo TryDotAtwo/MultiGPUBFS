@@ -120,7 +120,9 @@ def _record_execution_scope(policy, report):
     live = execution.get("live_admission") or {}
     changed = (live.get("pressure_changed") or live.get("geometry_changed")
                or execution.get("cache_pressure_change"))
-    if execution.get("enumerated_reference"):
+    if execution.get("enumerated_reference") or execution.get("status") == "SMALL_NATIVE_COMPLETE":
+        # A complete first traversal proves coverage but supplies no second
+        # measurement to compare, including after live readmission.
         policy["execution_comparison_scope"] = "UNVERIFIED"
         if live:
             live["comparison_scope"] = "UNVERIFIED"
@@ -1668,7 +1670,7 @@ class BfsSession:
                                     enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
                                 ), fresh
 
-                            first_archive = save_all_states and preset == "balanced" and self._tune == "auto"
+                            first_archive = save_all_states and self._tune == "auto"
 
                             def probe(key, target, depth, end):
                                 nonlocal pilot_selection, pilot_used, first_archive
@@ -1722,7 +1724,10 @@ class BfsSession:
                                     actual["production_gpu_memory"] = {
                                         **measured, "measurement_window": "completed_local_pilot",
                                     }
-                                elif measured.get("samples", 0) >= 3 and not measured.get("error"):
+                                # A first maxmemory trial may supply the final archive
+                                # or take part in a normal comparison. Keep both scopes.
+                                if (not sample_archive or preset == "maxmemory") and (
+                                        measured.get("samples", 0) >= 3 and not measured.get("error")):
                                     from .gpu_memory import physical_work_identity
 
                                     actual["physical_peak_bytes_by_rank"] = measured["peak_bytes_by_rank"]
