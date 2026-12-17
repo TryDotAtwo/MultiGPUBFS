@@ -1911,11 +1911,10 @@ class BfsSession:
                                        for row in live):
                                     resident_inventory = self._live_inventory(native, devices, env)
                                     probe_inventory = _cold_profile_inventory(resident_inventory)
-                            # Isolated hash trials reserve a fresh communicator. When
-                            # that alone exceeds free VRAM, run the very same admitted
-                            # reference on our warm workers, before attempting a trial.
-                            # Keep any hot profile and any resident comparison first.
-                            warm_reference = None
+                            # Isolated hash trials need a fresh communicator. Keep
+                            # live profile hits and resident comparisons ahead of
+                            # either admission-only plan on the existing workers.
+                            warm_reference = warm_hash = None
                             if (saved is None and allow_selected_only and not save_all_states
                                     and default == fallback == "current" and admitted.get("current") is True
                                     and baseline.backend == "segmented24" and "current" in prepare
@@ -1926,14 +1925,32 @@ class BfsSession:
                                 warm_reference = resident_reference(
                                     resident_inventory, native, devices, prepare["current"],
                                 )
+                            elif (saved is None and preset == "maxmemory" and automatic and self._tune == "auto"
+                                  and registry is None and not save_all_states and not orbit_requests
+                                  and warm_proposal is None and not selection_budget_expired(phase_limit)):
+                                from .production_selection import resident_hash_plan
+
+                                proposal = resident_hash_plan(
+                                    graph, configurations, admitted, resident_inventory,
+                                    native=native, devices=devices, env=env, host_budget=host_budget,
+                                    deadline=phase_limit, excluded=excluded,
+                                    prepare=lambda arm: launch(arm.memory, capabilities, target=None,
+                                                               prepare_execution=True, preset_override=arm.preset),
+                                )
+                                if proposal is not None:
+                                    warm_arm, warm_reference, warm_hash = proposal
+                                    configurations[warm_hash["candidate"]] = warm_arm
                             if warm_reference:
                                 execution_cache_key = None
                                 execution_selection = dict(
                                     status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED",
-                                    selected="current", candidates=candidates, excluded=excluded, attempts=[],
+                                    selected=warm_hash["candidate"] if warm_hash else "current",
+                                    candidates=candidates, excluded=excluded, attempts=[],
                                     pilot_skip_reason="COLD_COMMUNICATOR_RESERVE_EXCEEDS_FREE_MEMORY",
                                     resident_admission_by_rank=warm_reference,
                                 )
+                                if warm_hash:
+                                    execution_selection["resident_hash_plan"] = warm_hash
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,

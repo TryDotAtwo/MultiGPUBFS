@@ -27,6 +27,80 @@ def test_resident_reference_needs_live_generation_and_a_proven_cold_shortfall(mo
     assert choose(True, [ok, dict(low, free_bytes=255)]) is None
 
 
+@pytest.mark.parametrize("case", ["warm", "narrow", "pinned", "packed", "dense", "retired", "mapped_refused"])
+def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch, case):
+    from dataclasses import replace
+    from time import monotonic
+
+    from multigpubfs import api, distributed_launch, generic_session, launch
+    from multigpubfs.capacity_recovery import recovery_candidates
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.memory_admission import TraversalMemory, compile_traversal_arms
+    from multigpubfs.production_selection import resident_hash_plan
+
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 96), ([2, 1, 0, 1], 96)], [0, 1])
+    caps = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
+                segmented_packet_transport_v1=True, segmented_exact_exchange_v1=True)
+    memory = TraversalMemory("segmented24", "batch", "SEGMENTED_BOUNDED_HASH", {})
+    host_budget = lambda: 128 << 20
+    configs = compile_traversal_arms(
+        graph, "maxmemory", memory, lambda preset: memory, caps, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=2, host_budget=host_budget,
+    )
+    selected, control = "hash_index_hybrid", "hash_index_mapped"
+    if case == "packed":
+        worker = replace(memory.workers, affine_packed="matrix")
+        configs["packed"] = replace(configs[selected], memory=replace(memory, workers=worker))
+    elif case == "dense":
+        configs["dense"] = replace(configs[selected], rank_domain=1024)
+    admitted = dict.fromkeys(configs, True)
+    env = {"MGBFS_SEGMENT_QUEUE_CAP": "1536"} if case == "pinned" else {}
+    inventory = [dict(device=i, free_bytes=1792 << 20, physical_free_bytes=1792 << 20,
+                      nccl_warmed=True, additional_reserve_bytes=256 << 20,
+                      cold_additional_reserve_bytes=2048 << 20) for i in range(2)]
+    if case == "narrow":
+        inventory[1]["physical_free_bytes"] = 320 << 20
+
+    def prepare(arm):
+        options, worker = arm.memory.compile_launch(env)
+        worker = api._traversal_exchange_env(worker, caps, 2, None, arm.preset, False, lambda: "localhost:9000")
+        return launch.run_graph(
+            graph, None, devices=(0, 1), memory_preset=arm.preset, memory_backend=arm.memory.backend,
+            segment_strategy=arm.memory.strategy, backend="generic", _native_env=worker, autotune=False,
+            _prepare_execution_env=True, **options,
+        )
+
+    plans, excluded = [], {}
+
+    def plan(native, settings, definition, directory, rows, shards, *, raise_refusal):
+        assert rows is inventory and raise_refusal
+        plans.append((settings["MGBFS_SEGMENT_QUEUE_CAP"], settings.get("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES")))
+        return None if case == "mapped_refused" and len(plans) == 2 else {"plan": {}}
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(launch, "native_runtime", lambda *a, **k: ("native", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *a: caps)
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
+    monkeypatch.setattr(generic_session, "owner_pilot_selection",
+                        lambda *a: ("pool", 2 if case == "retired" and plans else 1))
+    result = resident_hash_plan(graph, configs, admitted, inventory, native="native", devices=[0, 1],
+                                env=env, prepare=prepare, host_budget=host_budget,
+                                deadline=monotonic() + 5, excluded=excluded)
+    if case != "warm":
+        assert result is None
+        if case == "mapped_refused":
+            assert excluded["resident_hash_index_mapped"]["reason"] == "MISSING_GRAPH_PLAN"
+        return
+    arm, risk, evidence = result
+    assert plans == [("32768", None), ("2048", "0")]
+    assert evidence["estimated_queue_bytes"] <= evidence["queue_budget_bytes"]
+    assert evidence["queue_capacity"] == arm.memory.launch_options["queue_capacity"] == 32768
+    assert risk[0]["cold_reserve_shortfall_bytes"] == 256 << 20
+    assert control in recovery_candidates(selected, {**configs, selected: arm}, admitted, {},
+                                          stop="SEGMENT_MEMORY_BUDGET")
+    assert not configs[control].memory.launch_options
+
+
 @pytest.mark.parametrize("admission", ["refused", "changed", "accepted"])
 def test_external_owner_readmission_never_replaces_winner(admission):
     from multigpubfs.distributed_launch import _readmit_external_owner

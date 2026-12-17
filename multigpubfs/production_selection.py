@@ -219,6 +219,88 @@ def resident_reference(inventory, native, devices, prepare):
     return risk
 
 
+def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, env, prepare,
+                       host_budget, deadline, excluded):
+    """Admit a larger compact Batch window on an otherwise irreplaceable warm group.
+
+    The index can stay on device or use the bounded host allocation. Keep
+    the original, smaller mapped plan available for a fresh capacity attempt.
+    No timings or coverage transfer to this placement.
+    """
+    from dataclasses import replace
+    from time import monotonic
+
+    from .capacity_recovery import recovery_candidates
+    from .distributed_launch import preflight_execution_candidates
+    from .generic_session import owner_pilot_selection
+    from .launch import _MAXMEMORY_QUEUE_ROWS, _PACKET_ADDR
+    from .memory_admission import explicit_frontier_environment
+    from .path_capacity import _cold_restart_risk
+
+    key, control = "hash_index_hybrid", "hash_index_mapped"
+    world = len(devices)
+    if (world < 2 or not inventory or len(inventory) != world or monotonic() >= deadline
+            or explicit_frontier_environment(env)
+            or any(name not in configs or admitted.get(name) is not True for name in (key, control))
+            or any(admitted.get(name) is not False and (
+                arm.rank_domain is not None or arm.memory.backend == "permutation_bitmap"
+                or arm.memory.workers.affine_packed or arm.memory.launch_options.get("resident_alphabet8")
+            ) for name, arm in configs.items())):
+        return None
+    hybrid, mapped = configs[key], configs[control]
+    memory = hybrid.memory
+    host = memory.workers.hash_index_host_bytes
+    if (hybrid.preset != "maxmemory" or memory.backend != "segmented24" or memory.strategy != "batch"
+            or memory.launch_options or memory.workers.cold_history is not None
+            or memory.workers.hash_index_vram_bytes is not None or not host
+            or mapped != replace(hybrid, memory=replace(
+                memory, workers=replace(memory.workers, hash_index_vram_bytes="0")))):
+        return None
+    risk = _cold_restart_risk(inventory)
+    if not risk or any(type(row.get("physical_free_bytes")) is not int for row in inventory):
+        return None
+    # Use the weakest physical headroom even if a worker reports additional
+    # reusable storage. Estimate TX3/RX3, two decode windows, two producers
+    # and 8 bytes per wire header per row. This only sizes the proposed
+    # queues. The native allocator still admits scratch and history.
+    room = min(min(item["free_bytes"], item["physical_free_bytes"]) - item["additional_reserve_bytes"]
+               for item in inventory)
+    row_bytes = (8 + 2 * min(world, 4)) * (32 + 8 * graph.state_elements) + 6 * 8
+    queue_budget = max(0, room) // 64
+    rows = min(32768, queue_budget // row_bytes)
+    if (rows < 2 * _MAXMEMORY_QUEUE_ROWS or not 0 < graph.generator_count <= _MAXMEMORY_QUEUE_ROWS
+            or not 0 < int(host) <= host_budget()):
+        return None
+    cap = 1 << (rows.bit_length() - 1)
+    proposal = replace(hybrid, memory=replace(memory, reason="RESIDENT_COMPACT_HASH_WINDOW",
+                                              launch_options={"queue_capacity": cap}))
+    arms = {**configs, key: proposal}
+    if control not in recovery_candidates(key, arms, admitted, {}, stop="SEGMENT_MEMORY_BUDGET"):
+        return None
+    settings = {name: prepare(arms[name]) for name in (key, control)}
+    for name, expected in ((key, cap), (control, _MAXMEMORY_QUEUE_ROWS)):
+        options = settings[name]
+        if (not options.get(_PACKET_ADDR) or options.get("MGBFS_SEGMENT_QUEUE_CAP") != str(expected)
+                or options.get("MGBFS_SEGMENT_HASH_HOST_BYTES") != host
+                or options.get("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES") != (None if name == key else "0")):
+            return None
+    workers = owner_pilot_selection(native, devices, settings[key], inventory)
+    if not workers or monotonic() >= deadline:
+        return None
+    accepted, reasons = preflight_execution_candidates(
+        graph, native, {name: lambda opts=opts: opts for name, opts in settings.items()}, inventory, deadline,
+    )
+    if any(accepted.get(name) is not True for name in settings):
+        excluded.update({f"resident_{name}": reason for name, reason in reasons.items()})
+        return None
+    if monotonic() >= deadline or any(
+            owner_pilot_selection(native, devices, opts, inventory) != workers for opts in settings.values()):
+        return None
+    return proposal, risk, dict(candidate=key, queue_capacity=cap, queue_budget_bytes=queue_budget,
+                                estimated_queue_bytes=cap * row_bytes, host_limit_bytes_per_rank=int(host),
+                                recovery_candidate=control, recovery_queue_capacity=_MAXMEMORY_QUEUE_ROWS)
+
+
 def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
     """Preflight one joint placement while the current NCCL group is still usable."""
     from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery
