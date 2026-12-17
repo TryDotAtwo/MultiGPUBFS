@@ -305,6 +305,11 @@ class ColdHistoryBudgetTests(unittest.TestCase):
                 first = cold_history_inventory(scratch / "future-output", proc)
                 self.assertEqual(first, {"node": boot.replace("-", ""), "directory": str(scratch),
                                          "ram_bytes": 256 << 20, "disk_bytes": 2 << 30})
+                split = cold_history_inventory(scratch, proc, medium="split_archive")
+                self.assertEqual(split, dict(first, filesystem="xfs", device=device))
+                mountinfo.write_text(mounts + " - overlay overlay rw\n")
+                self.assertIsNone(cold_history_inventory(scratch, proc, medium="split_archive"))
+                self.assertEqual(cold_history_inventory(scratch, proc), first)
                 mountinfo.write_text(mounts + " - tmpfs tmpfs rw\n")
                 self.assertIsNone(cold_history_inventory(scratch, proc))
 

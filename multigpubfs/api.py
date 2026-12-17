@@ -1901,6 +1901,7 @@ class BfsSession:
                         output, report, execution_selection, configurations, admitted, retry_storage,
                         deadline=production_end, save_all_states=save_all_states,
                         archive_env=env if capabilities.get("graph_state_archive_rank_budget_v1") is True else None,
+                        archive_graph=graph, capabilities=capabilities,
                         readmit=readmit, generators=graph.generator_count, env=env,
                     )
                     if report.get("status") != "COMPLETE":

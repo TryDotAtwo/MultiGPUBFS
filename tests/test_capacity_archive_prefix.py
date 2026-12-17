@@ -11,15 +11,17 @@ from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPl
 from multigpubfs.traversal_receipt import iter_archived_states, write_analytic_state_archive, write_state_archive
 
 
-def _sealed_run(folder, depth, *, disk_stop=False):
+def _sealed_run(folder, depth, *, disk_stop=False, complete=False):
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 7)], [0, 1])
     orbit = SimpleNamespace(iter_layer_states=lambda d: [(d, 1)])
     layers = [1] * (depth + 1)
     folder.mkdir()
     rank, *_ = write_analytic_state_archive(
-        folder, graph, orbit, layers, None, count_complete=False, sample_limit=1)
+        folder, graph, orbit, layers, None, count_complete=complete, sample_limit=1)
     report = dict(status="INCOMPLETE", world=1, graph_digest=graph.digest(), layer_sizes=layers)
-    if disk_stop:
+    if complete:
+        report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+    elif disk_stop:
         report.update(reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers + [1],
                       state_archive_failed_depth=depth + 1)
     else:
@@ -73,3 +75,92 @@ def test_archive_recovery_rejects_ambiguous_stops_and_inconsistent_boundaries(tm
         archive_restart_eligible(first, dict(second, state_archive_failed_depth=3))
     with pytest.raises(RuntimeError, match="DISK_PREFIX_UNVERIFIED"):
         archive_restart_eligible(first, dict(second, state_archive=dict(second["state_archive"], rows=99)))
+
+
+@pytest.mark.parametrize("case", ["complete", "missing-abi", "no-guard", "wrong-quota", "wrong-volume"])
+def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
+    from multigpubfs import host_memory
+    from multigpubfs.execution_selection import confirms_execution
+    from multigpubfs.memory_admission import (
+        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_ARCHIVE_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI, TMPFS_HISTORY_ARM,
+    )
+
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 7)], [0, 1])
+    output = tmp_path / "run"
+    first = _sealed_run(output, 1)
+    retained = first["state_archive"]["ranks"][0]
+    cap = 4 << 20
+    expected = cap - retained["states"]["bytes"] - retained["layers"]["bytes"]
+    features = dict.fromkeys((
+        "graph_save_all_states_v1", "graph_profile_state_archive_v1", "graph_state_archive_rank_budget_v1",
+        "segmented_exact_cold_history_v1", "segmented_exact_exchange_v1", COLD_HISTORY_TMPFS_ABI,
+        COLD_HISTORY_TMPFS_ARCHIVE_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+    ), True)
+    features["segmented_strategies_v1"] = {"batch": True}
+    if case == "missing-abi":
+        del features[COLD_HISTORY_TMPFS_ARCHIVE_ABI]
+    arms = {"current": TraversalArm(TraversalMemory("segmented24", "batch", "base", {}), "balanced")}
+    checked = []
+
+    def inventory(path, *, medium):
+        assert case != "missing-abi"
+        common = dict(directory=str(path), ram_bytes=256 << 20, node="local")
+        if medium == "split_archive":
+            assert path == tmp_path
+            return dict(common, disk_bytes=512 << 20)
+        assert medium == "tmpfs" and path == "/dev/shm"
+        return dict(common, tmpfs_device="0:42", tmpfs_bytes=64 << 20,
+                    tmpfs_grouped_cgroup_identity=None if case == "no-guard" else "a" * 64)
+
+    def readmit(key, arm, quota):
+        assert key == TMPFS_HISTORY_ARM and quota == expected
+        options, env = arm.memory.compile_launch({})
+        assert options["transport"] == "exact" and arm.memory.strategy == "batch"
+        assert env[host_memory.HISTORY_TMPFS_CGROUP_ENV] == "a" * 64
+        assert host_memory.HISTORY_TMPFS_GROUPS_ENV not in env
+        assert "MGBFS_SEGMENT_HISTORY_DISK_BYTES" not in env
+        checked.append(key)
+        return True, None
+
+    def restart(arm, folder, seconds, *, archive_budget):
+        assert checked == [TMPFS_HISTORY_ARM] and archive_budget == expected
+        assert list(iter_archived_states(output, first["state_archive"], 1)) == [(1, 1)]
+        result = _sealed_run(folder, 6, complete=True)
+        budget = arm.memory.workers.cold_history
+        split = dict(filesystem="ext4", device=folder.stat().st_dev + int(case == "wrong-volume"),
+                     rank_budget_bytes=archive_budget + int(case == "wrong-quota"))
+        history = dict(storage_medium="tmpfs", tmpfs_swap_guard="cgroup-v2-zero-swap",
+                       tmpfs_swap_guard_verified=True, tmpfs_page_reserve_bytes=4096, rows=4,
+                       storage_bytes=96, peak_storage_bytes_upper_bound=8192, tmpfs_budget_bytes=budget.tmpfs_bytes,
+                       ram_budget_bytes=budget.ram_bytes, split_archive=split)
+        result["segment_memory_by_rank"] = [dict(banks=3, segment_strategy="batch", exact_exchange=True,
+                                                  state_archive_disk_budget_bytes=archive_budget,
+                                                  exact_cold_history=history)]
+        return result
+
+    monkeypatch.setattr(host_memory, "cold_history_inventory", inventory)
+
+    def recover():
+        return local_recovery(
+            output, first, {"selected": "current"}, arms, {"current": True}, restart,
+            deadline=None, save_all_states=True, archive_graph=graph, capabilities=features,
+            archive_env={host_memory.STATE_ARCHIVE_DISK_ENV: str(cap)}, readmit=readmit,
+        )
+
+    if case in {"wrong-quota", "wrong-volume"}:
+        with pytest.raises(RuntimeError, match="CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH"):
+            recover()
+        assert list(iter_archived_states(output, first["state_archive"], 1)) == [(1, 1)]
+        return
+    result, selection = recover()
+    if case != "complete":
+        assert not checked and result["status"] == "INCOMPLETE"
+        assert result["capacity_recovery"]["split_archive_excluded"] == (
+            "SPLIT_ARCHIVE_UNSUPPORTED" if case == "missing-abi" else "SPLIT_ARCHIVE_STORAGE_UNVERIFIED")
+        return
+    assert selection["selected"] == TMPFS_HISTORY_ARM and result["status"] == "COMPLETE"
+    assert [row["archive_completed_through_depth"] for row in result["capacity_recovery"]["attempts"]] == [1, 6]
+    assert [list(iter_archived_states(output, result["state_archive"], d)) for d in range(7)] == [
+        [(d, 1)] for d in range(7)]
+    confirms_execution(selection, result)
+    assert selection["production_cold_history_by_rank"][0]["split_archive"]["rank_budget_bytes"] == expected

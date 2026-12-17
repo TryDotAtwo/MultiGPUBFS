@@ -281,6 +281,16 @@ When a session reuses a plan, `execution_selection.seconds` and `attempts` descr
 
 For layer counts, the same selector can use `/dev/shm` when all ranks share a verified Linux tmpfs mount and cgroup. This applies to both local and single-node cluster sessions. The planner budgets file pages and index scratch from the same available RAM. Each launch gets private rank scratch directories.
 
+After a confirmed storage stop, a local `maxmemory` traversal with
+`save_all_states=True` can also retry with exact history in `/dev/shm` and
+the state archive on a separate local disk. This requires a verified
+zero-swap cgroup and a disk filesystem identifiable by the native writer.
+Overlay mounts and external ranks are ineligible. The disk quota still
+includes the previous archive. For a selected `hash_tmpfs_history` retry,
+each rank records the archive device, filesystem and quota in
+`exact_cold_history.split_archive`. Check `rows` in `exact_cold_history`
+to see how many states actually moved to tmpfs.
+
 To configure disk history directly, set `MGBFS_SEGMENT_HISTORY_DIRECTORY` to an existing absolute scratch directory and set `MGBFS_SEGMENT_HISTORY_RAM_BYTES` and `MGBFS_SEGMENT_HISTORY_DISK_BYTES` per rank. Each rank keeps three GPU layer banks and moves older exact states to its own disk index. The disk budget includes sorting and compaction files. The RAM limit covers the index and its working buffers. The OS manages the filesystem cache separately. This mode uses Batch with exact exchange. Cluster workers that advertise `segmented_exact_cold_history_rank_budget_v1` can use different scratch directories and limits on each rank. For a native state archive, `MGBFS_STATE_ARCHIVE_DISK_BYTES` optionally limits each rank's payload, index and finalization reserve. The automatic SSD plan reserves the sum of the explicit archive quotas on each node and shares the remaining disk budget among that node's history indexes if their minimums fit. Set the quota on all cluster workers when using it. If the limit prevents writing a layer, the archive retains its previous complete layer. The report gives the computed BFS prefix and the archived prefix separately.
 
 Automatic traversal can count exact layers on the coordinator for certified XOR distances, independent adjacent-swap paths, Cartesian products of permutation components, or independent translation directions in coupled rotations. A component with distinct symbols and an exchange for every pair of positions uses the cycle count for exact distance. The rotation certificate can use unequal effective periods. The planner derives these cases from the actions and starting state. For a bounded set of XOR relations, it groups coordinates flipped by the same moves and counts states by their Hamming weights in those groups. With `save_all_states=True`, it streams the same layer archive. If the certificate or bounded computation is unavailable, selection proceeds to eligible GPU plans. Analytical `window` streams words with their original generator IDs for certified XOR and permutation actions.

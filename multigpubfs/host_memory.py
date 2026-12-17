@@ -1,5 +1,5 @@
 """Cold launch inventory; no host checks in the GPU iteration path."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import logging
 from pathlib import Path
@@ -78,6 +78,9 @@ def mapped_hash_inventory(proc=Path("/proc")):
 _LOCAL_DISK_FILESYSTEMS = frozenset({
     "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay", "xfs", "zfs",
 })
+# Keep in sync with ColdHistorySpec::admit_split_archive. The upper layer
+# of an overlay need not be on a disk independent of the tmpfs memory pool.
+SPLIT_ARCHIVE_FILESYSTEMS = _LOCAL_DISK_FILESYSTEMS - {"overlay"}
 STATE_ARCHIVE_DISK_ENV = "MGBFS_STATE_ARCHIVE_DISK_BYTES"
 HISTORY_TMPFS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
 HISTORY_TMPFS_CGROUP_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP"
@@ -142,7 +145,7 @@ def _zero_swap_cgroup(proc):
 
 def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
     """Read the actual writable mount and host headroom for exact history."""
-    if medium not in {"disk", "tmpfs"}:
+    if medium not in {"disk", "tmpfs", "split_archive"}:
         raise ValueError("unknown exact history medium")
     try:
         path = Path(scratch).resolve()
@@ -169,6 +172,8 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
                 kind, _, options = right.split()[:3]
                 mount = (depth, kind, fields[5].split(","), options.split(","))
         kinds = {"tmpfs"} if medium == "tmpfs" else _LOCAL_DISK_FILESYSTEMS
+        if medium == "split_archive":
+            kinds = SPLIT_ARCHIVE_FILESYSTEMS
         if mount is None or mount[1] not in kinds or "rw" not in mount[2]:
             return None
         volume = os.statvfs(path)
@@ -208,6 +213,8 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
             if grouped_identity is not None:
                 result["tmpfs_grouped_cgroup_identity"] = grouped_identity
             return result
+        if medium == "split_archive":
+            return dict(result, disk_bytes=space, filesystem=mount[1], device=stat.st_dev)
         return dict(result, disk_bytes=space)
     except (AttributeError, IndexError, OSError, RuntimeError, ValueError):
         return None
@@ -305,6 +312,30 @@ def tmpfs_history_budgets(rank_observations, *, external=False):
                  for row in rows)
 
 
+def split_archive_history_budget(graph, parent, world):
+    """Local ranks share one certified tmpfs pool and a separate disk writer pool."""
+    disk = cold_history_inventory(parent, medium="split_archive")
+    if disk is None or world < 1:
+        return None
+    scratch = cold_history_inventory("/dev/shm", medium="tmpfs")
+    if not scratch or scratch["node"] != disk["node"]:
+        return None
+    # Even on a machine with no active swaps the split ABI requires a
+    # cgroup proof that remains checkable after the first layer.
+    identity = scratch.get("tmpfs_cgroup_identity") or scratch.get("tmpfs_grouped_cgroup_identity")
+    if not identity:
+        return None
+    budgets = tmpfs_history_budgets([dict(scratch, tmpfs_cgroup_identity=identity)] * world)
+    if not budgets:
+        return None
+    # Free space already excludes the retained generation. The restart
+    # planner separately deducts its bytes from any explicit user cap.
+    cap = (disk["disk_bytes"] - _compact_output_reserve(graph, world)) // world
+    if cap < archive_finalization_reserve(graph.state_elements) + graph.state_elements * 8 + 256:
+        return None
+    return replace(budgets[0], archive_disk_bytes=cap)
+
+
 def grouped_tmpfs_history(rank_observations):
     """Compile equal per-rank quotas within each independently guarded kernel."""
     groups_by_boot = {}
@@ -370,6 +401,11 @@ def release_private_tmpfs_history(path):
         logging.getLogger(__name__).warning("Could not remove retired rank history at %s: %s", path, error)
 
 
+def _compact_output_reserve(graph, world):
+    payload = 2000 * graph.state_elements * 22 + (1 << 20)
+    return (64 << 20) + payload * 4 + len(graph.to_json()) * 4 + world * (1 << 20)
+
+
 def admit(graph,world=1,external=False,output=None):
  info=inventory()
  # Compact retention is globally <=1999 rows. Allow Python integers/lists,
@@ -382,7 +418,7 @@ def admit(graph,world=1,external=False,output=None):
  disk=[]
  if output is not None:
   # Native rank snapshots and final merged JSON coexist. Pilots live in temp.
-  disk_required=(64<<20)+payload*4+len(graph.to_json())*4+world*(1<<20)
+  disk_required=_compact_output_reserve(graph,world)
   targets = [Path(output)]
   if not external:
    # Local native admission and profiling can use system scratch. External

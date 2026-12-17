@@ -239,6 +239,7 @@ def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
     numeric_fields = ("rows", storage, peak, "ram_budget_bytes", budget)
     group_fields = ("tmpfs_groups_sha256", "tmpfs_group_index", "tmpfs_group_ranks")
     history = []
+    split_archive = None
     for rank in ranks:
         if (not isinstance(rank, dict) or rank.get("banks") != 3
                 or rank.get("segment_strategy") != "batch" or rank.get("exact_exchange") is not True
@@ -267,10 +268,22 @@ def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
         if medium == "tmpfs":
             reserve = stats.get("tmpfs_page_reserve_bytes")
             if (type(reserve) is not int or not 0 < reserve < stats[budget]
-                    or stats[peak] and stats[peak] < reserve + stats[storage]
-                    or "state_archive_disk_budget_bytes" in rank):
+                    or stats[peak] and stats[peak] < reserve + stats[storage]):
                 return None
         row = {field: stats[field] for field in (*numeric_fields, *fields)}
+        if "split_archive" in stats or medium == "tmpfs" and "state_archive_disk_budget_bytes" in rank:
+            from .host_memory import SPLIT_ARCHIVE_FILESYSTEMS
+
+            split = stats.get("split_archive")
+            if (medium != "tmpfs" or not guarded or any(key in stats for key in group_fields)
+                    or not isinstance(split, dict) or not isinstance(split.get("filesystem"), str)
+                    or split["filesystem"] not in SPLIT_ARCHIVE_FILESYSTEMS
+                    or type(split.get("device")) is not int or split["device"] < 0
+                    or type(split.get("rank_budget_bytes")) is not int
+                    or split["rank_budget_bytes"] != rank.get("state_archive_disk_budget_bytes")
+                    or split_archive is not None and split_archive != split):
+                return None
+            split_archive = row["split_archive"] = split
         if guarded:
             row.update(tmpfs_swap_guard=guard, tmpfs_swap_guard_verified=verified)
         if any(field in stats for field in group_fields):
@@ -287,6 +300,8 @@ def _cold_history_evidence(report, medium, *, allow_invalidated_guard=False):
                 return None
             row["state_archive_disk_budget_bytes"] = archive_disk
         history.append(row)
+    if split_archive is not None and any("split_archive" not in row for row in history):
+        return None
     grouped = [row for row in history if group_fields[0] in row]
     if grouped:
         counts = Counter(row["tmpfs_group_index"] for row in grouped)

@@ -529,10 +529,46 @@ def _local_archive_limit(output, report, arm, env):
     return None
 
 
+def _split_archive_arm(graph, capabilities, env, parent, world):
+    """The native split writer accepts only a local, single-cgroup Batch job."""
+    from .host_memory import split_archive_history_budget
+    from .memory_admission import (
+        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_ARCHIVE_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+        _cold_history_arm, cold_history_available,
+    )
+
+    if not all(capabilities.get(key) is True for key in (
+        COLD_HISTORY_TMPFS_ABI, COLD_HISTORY_TMPFS_ARCHIVE_ABI, COLD_HISTORY_TMPFS_CGROUP_ABI,
+    )) or not cold_history_available(capabilities, env, save_all_states=True):
+        return None, "SPLIT_ARCHIVE_UNSUPPORTED"
+    budget = split_archive_history_budget(graph, parent, world)
+    if budget is None:
+        return None, "SPLIT_ARCHIVE_STORAGE_UNVERIFIED"
+    arm = _cold_history_arm(graph, "maxmemory", budget, capabilities)
+    return arm, None if arm is not None else "SPLIT_ARCHIVE_NOT_APPLICABLE"
+
+
+def _verify_split_archive(result, budget, quota, trial):
+    """Bind the actual per-rank placements before switching the retained directory."""
+    from .transport_evidence import _cold_history_evidence
+
+    history = _cold_history_evidence(result, "tmpfs", allow_invalidated_guard=True)
+    device = trial.stat().st_dev
+    if not history or any(
+        row.get("split_archive", {}).get("device") != device
+        or row.get("state_archive_disk_budget_bytes") != quota
+        or row["tmpfs_budget_bytes"] != budget.tmpfs_bytes
+        or row["ram_budget_bytes"] != budget.ram_bytes
+        for row in history
+    ):
+        raise RuntimeError("CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH")
+
+
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
-                   archive_env=None, readmit=None, generators=None, env=None):
+                   archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
+    from .memory_admission import COLD_HISTORY_MEDIA, TMPFS_HISTORY_ARM
     from .process_control import NativeGraphAdmissionError
 
     first = key = execution["selected"]
@@ -544,11 +580,27 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         report, execution, configs, admitted, save_all_states=save_all_states,
         generators=generators if readmit is not None else None, env=env,
     )
+    # Keep this candidate out of startup pilots and external ranks. Probe
+    # live resources only if the resident alternatives have not finished.
+    split = (save_all_states and archive_env is not None and archive_graph is not None
+             and readmit is not None and capacity_stop(report)
+             and TMPFS_HISTORY_ARM not in configs)
+    if split:
+        before_disk = next((i for i, name in enumerate(pending) if name in COLD_HISTORY_MEDIA), len(pending))
+        pending.insert(before_disk, TMPFS_HISTORY_ARM)
+    split_refusal = None
     for candidate in pending:
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
             blocked = "WORK_DEADLINE"
             break
+        if split and candidate == TMPFS_HISTORY_ARM:
+            arm, split_refusal = _split_archive_arm(
+                archive_graph, capabilities or {}, archive_env, output.parent, report["world"],
+            )
+            if arm is None:
+                continue
+            configs[candidate] = arm
         arm = configs[candidate]
         launch_options = {}
         if save_all_states:
@@ -589,6 +641,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     continue
                 break
             check_overlap(report, result)
+            if split and candidate == TMPFS_HISTORY_ARM:
+                _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
             attempts.append(attempt_record(candidate, result))
             if save_all_states and not archive_restart_eligible(report, result):
                 blocked = "ARCHIVE_RESTART_UNSEALED"
@@ -612,4 +666,6 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         receipt["workspace"] = workspace
     if blocked:
         receipt["blocked"] = blocked
+    if split_refusal:
+        receipt["split_archive_excluded"] = split_refusal
     return report, plan
