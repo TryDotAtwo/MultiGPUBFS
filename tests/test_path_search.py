@@ -1405,6 +1405,43 @@ def test_session_certifies_independent_directed_matrix_blocks(tmp_path, monkeypa
     assert MatrixBlockProductLayers.compile(coupled) is None
 
 
+def test_coupled_matrix_projects_independent_directed_factors(tmp_path, monkeypatch):
+    from multigpubfs import workload_geometry as geometry
+    from multigpubfs.api import BfsSession
+
+    # Physical coordinates (x+t, 1-t, t, 1) hide x -> 2x+b and t -> 1-t.
+    # The first digit fixes the seed. Both flip labels must survive in words.
+    def digit(bit):
+        return [2, 0, -1, bit, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+
+    flip = [1, 1, -1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+    actions = [(move, 5) for move in (digit(0), digit(1), flip, flip)]
+    start = [0, 1, 0, 1]
+    graph = GraphDefinition.matrix(4, 1, actions, start)
+    exact = graph.exact_layers(10)
+    targets = [[1, 0, 1, 1], [3, 1, 0, 1], [0, 0, 0, 1]]
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *args, **kwargs: pytest.fail("unexpected GPU probe"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        counts = session.bfs(graph)
+        archive = session.bfs(graph, save_all_states=True)
+        window = session.solve(graph, targets=targets, goal_mode="window", extra_steps=2)
+    assert counts.report["backend"] == archive.report["backend"] == "analytic_matrix_block_product"
+    assert counts.report["rank_domain"] == 10  # The invariant plane itself has 25 points.
+    assert counts.layer_sizes == archive.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert set(archive.iter_states(depth)) == set(map(tuple, layer))
+        if depth >= len(exact)-2:
+            assert set(map(tuple, counts.get_layer(depth))) == set(map(tuple, layer))
+    assert window.report["d_min"] == 1 and _records(window) == _oracle(graph, targets, 3)
+
+    # A third action x -> x+t makes the two projected factors dependent.
+    coupled = [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    assert geometry.MatrixBlockProductLayers.compile(
+        GraphDefinition.matrix(4, 1, actions + [(coupled, 5)], start)) is None
+    monkeypatch.setattr(geometry, "_INDEPENDENT_LOCAL_STATES", 6)
+    assert geometry.MatrixBlockProductLayers.compile(graph) is None
+
+
 def test_session_composes_modular_translation_with_directed_matrix_block(tmp_path, monkeypatch):
     from multigpubfs import workload_geometry
     from multigpubfs.api import BfsSession

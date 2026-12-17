@@ -3370,9 +3370,20 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
         groups = [(block, labels) for block, labels in _move_support_groups(rows, supports, check) if labels]
         if not groups:
             return None
+        plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check)
+        if plan is None and len(groups) == 1:
+            # A single physical support can conceal a Cartesian product in
+            # the action's invariant affine coordinates.
+            from .affine_product import compile_affine_product
+
+            return compile_affine_product(graph, check)
+        return plan
+
+    @classmethod
+    def _compile_blocks(cls, start, rows, cols, modulus, fixed, updates, groups, check):
         independent = len(groups) > 1
         components, sizes = [], [1]
-        moves_by_label = [None] * len(generators)
+        moves_by_label = [None] * len(updates)
         remaining_states = _INDEPENDENT_LOCAL_STATES
         remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
         remaining_work = _INDEPENDENT_EXPANSION_WORK
