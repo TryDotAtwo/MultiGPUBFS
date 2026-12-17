@@ -1058,7 +1058,7 @@ class BfsSession:
             # Only the coordinator lowers the request. External ranks receive
             # the same graph through the normal launch and identity exchange.
             from .traversal_coordinates import (
-                compile_traversal_coordinates, projected_output, restore_traversal_counts,
+                compile_traversal_coordinates, projected_output, restore_traversal_result,
             )
             public_graph, public_output = graph, output
             graph, coordinates = compile_traversal_coordinates(
@@ -1067,7 +1067,9 @@ class BfsSession:
                 deadline=selection_deadline, output=public_output,
             )
             if coordinates is not None:
-                output = pilot_scope.enter_context(projected_output(public_graph, graph, public_output, coordinates))
+                output, release_publication_reserve = pilot_scope.enter_context(projected_output(
+                    public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
+                ))
 
             # A segmented traversal trims the previous request's inactive
             # pool at entry. Across presets, do that before *any* inventory,
@@ -1081,7 +1083,11 @@ class BfsSession:
                 self._resident_bfs_preset = (
                     preset if policy["memory_backend"] in ("segmented24", "permutation_bitmap") else None
                 )
-                report = restore_traversal_counts(public_graph, graph, output, report, coordinates)
+                if coordinates is not None:
+                    release_publication_reserve()
+                    report = restore_traversal_result(
+                        public_graph, graph, output, report, coordinates, save_all_states=save_all_states,
+                    )
                 result = _traversal_result(public_graph, output, report, policy)
                 return replace(result, output=public_output) if coordinates is not None else result
 

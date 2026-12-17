@@ -1,17 +1,19 @@
-"""Lossless matrix columns for native counts traversals and retained prefixes."""
+"""Lossless matrix columns for native traversals, archives and retained prefixes."""
 
 from contextlib import contextmanager
+import errno
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
 from time import monotonic
 
 from . import host_memory
 from .execution_cache import coordinate_scope
 from .graph_definition import I64_MAX, I64_MIN
-from .memory_admission import explicit_frontier_environment
+from .memory_admission import TraversalOutput, explicit_frontier_environment
 from .path_coordinates import compile_path_coordinates, restore_path_state
 
 
@@ -20,7 +22,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                                   output=None):
     """Lower before device planning. The coordinator alone publishes decoded rows."""
     env = os.environ if env is None else env
-    if (preset != "maxmemory" or save_all_states or tune != "auto" or native_options
+    if (preset != "maxmemory" or tune != "auto" or native_options
             or registry is not None or "MGBFS_PROFILE_REGISTRY" in env
             or explicit_frontier_environment(env)
             or any(k.startswith("MGBFS_DENSE_") for k in env)
@@ -102,7 +104,7 @@ def _replace_files(output, payloads):
             raise
 
 
-def _restore(original, native, output, report, proof, *, persist_report):
+def _restore(original, native, output, report, proof, *, persist_report, save_all_states):
     original_digest, native_digest = original.digest(), native.digest()
     original_action, native_action = original.action, native.action
     columns = proof.get("representative_columns")
@@ -121,9 +123,10 @@ def _restore(original, native, output, report, proof, *, persist_report):
             or restore_path_state(native.start, proof) != original.start):
         raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
     if (report.get("graph_digest") != native_digest or report.get("status") not in ("COMPLETE", "INCOMPLETE")
-            or report.get("state_archive") is not None or report.get("save_all_states")
+            or (report.get("state_archive") is not None) != save_all_states
+            or report.get("save_all_states", save_all_states) is not save_all_states
             or report.get("terminal_states_sha256") is not None or report.get("path_targets") is not None
-            or report.get("path_window") is not None or (output / "state-archive.json").exists()):
+            or report.get("path_window") is not None or (output / "state-archive.json").exists() != save_all_states):
         raise RuntimeError("TRAVERSAL_COORDINATES_CONTRACT")
     graph_file = output / "graph.json"
     if graph_file.exists() and json.loads(graph_file.read_bytes()) not in (native.to_dict(), original.to_dict()):
@@ -134,24 +137,32 @@ def _restore(original, native, output, report, proof, *, persist_report):
     states = _decode_samples(original, native, proof, raw, report.get("layer_sizes"))
     # Rank receipts, admission, pilot observations and capacity profiles keep
     # their native identities. Only the merged public artifact is expanded.
-    evidence = dict(proof, native_states_sha256=report["states_sha256"], result_contract="LAYER_COUNTS")
+    evidence = dict(proof, native_states_sha256=report["states_sha256"],
+                    result_contract=TraversalOutput.requested(save_all_states).value)
     restored = dict(report, graph_digest=original_digest, states_sha256=sha256(states).hexdigest(),
                     native_traversal_coordinates=evidence)
     files = {"graph.json": original.to_json().encode(), "states.json": states}
+    if save_all_states:
+        from .traversal_receipt import wrap_projected_archive
+
+        restored["state_archive"], files["state-archive.json"] = wrap_projected_archive(
+            output, original, native, report, proof,
+        )
     if persist_report:
         files["report.json"] = json.dumps(restored, separators=(",", ":")).encode()
     _replace_files(output, files)
     return restored
 
 
-def restore_traversal_counts(original, native, output, report, coordinates):
+def restore_traversal_result(original, native, output, report, coordinates, *, save_all_states=False):
     """The normal session finalizer writes the resulting report exactly once."""
     if coordinates is None:
         return report
-    return _restore(original, native, Path(output), report, coordinates, persist_report=False)
+    return _restore(original, native, Path(output), report, coordinates,
+                    persist_report=False, save_all_states=save_all_states)
 
 
-def restore_capacity_prefix(original, native, output, error, coordinates):
+def restore_capacity_prefix(original, native, output, error, coordinates, *, save_all_states=False):
     """A failed retry bypasses session finalization. Publish only the retained run."""
     prefix = getattr(error, "capacity_best_prefix", None)
     if coordinates is None or prefix is None:
@@ -165,40 +176,89 @@ def restore_capacity_prefix(original, native, output, error, coordinates):
             or len(sizes) - 1 != prefix.get("completed_depth")
             or report.get("states_sha256") != prefix.get("states_sha256")):
         raise RuntimeError("TRAVERSAL_COORDINATES_PREFIX_MISMATCH")
-    restored = _restore(original, native, output, report, coordinates, persist_report=True)
+    if save_all_states:
+        retained = report.get("state_archive")
+        if (not isinstance(retained, dict) or not retained.get("manifest_sha256")
+                or retained["manifest_sha256"] != prefix.get("archive_manifest_sha256")
+                or "archive_completed_through_depth" not in prefix
+                or retained.get("completed_through_depth") != prefix["archive_completed_through_depth"]):
+            raise RuntimeError("TRAVERSAL_COORDINATES_ARCHIVE_PREFIX_MISMATCH")
+    restored = _restore(original, native, output, report, coordinates,
+                        persist_report=True, save_all_states=save_all_states)
     error.capacity_best_prefix = dict(
         prefix, graph_digest=restored["graph_digest"], states_sha256=restored["states_sha256"],
         native_traversal_coordinates=restored["native_traversal_coordinates"],
     )
+    if save_all_states:
+        error.capacity_best_prefix["archive_manifest_sha256"] = restored["state_archive"]["manifest_sha256"]
 
 
 @contextmanager
-def projected_output(original, native, output, proof):
+def _publication_space(root, original, native, proof, archive):
+    # The rank writers can use nearly all remaining disk. Hold only the
+    # coordinator's extra bytes, on the same volume, until all writers drain.
+    if not archive:
+        yield lambda: None
+        return
+    size = (host_memory.archive_finalization_reserve(original.state_elements)
+            - host_memory.archive_finalization_reserve(native.state_elements)
+            + len(original.to_json().encode()) + 3 * len(json.dumps(proof)) + (2 << 20))
+    with TemporaryFile(dir=root) as space:
+        try:
+            if hasattr(os, "posix_fallocate"):
+                try:
+                    os.posix_fallocate(space.fileno(), 0, size)
+                    size = 0
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+                        raise
+            if size:
+                chunk = bytes(64 << 10)
+                while size:
+                    size -= space.write(chunk[:size])
+                space.flush()
+                os.fsync(space.fileno())
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            raise host_memory.HostDiskAdmissionError("Insufficient space for original matrix snapshots") from exc
+        yield space.close
+
+
+@contextmanager
+def projected_output(original, native, output, proof, *, save_all_states):
     """Publish only original-coordinate snapshots, including retained stops."""
     output.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(mkdtemp(prefix=".mgbfs-columns-", dir=output.parent))
+    pending = root / "result"
     token = coordinate_scope.set((proof["schema"], proof["kind"], proof["original_graph_sha256"]))
+    keep = False
+
+    def publish():
+        if output.exists():
+            raise FileExistsError(output)
+        pending.rename(output)
+
     try:
-        with TemporaryDirectory(prefix=".mgbfs-counts-", dir=output.parent) as root:
-            pending = Path(root) / "result"
-
-            def publish():
-                if output.exists():
-                    raise FileExistsError(output)
-                pending.rename(output)
-
+        with _publication_space(root, original, native, proof, save_all_states) as release:
+            yield pending, release
+        publish()
+    except BaseException as error:
+        if getattr(error, "capacity_best_prefix", None) is not None:
             try:
-                yield pending
-            except Exception as error:
-                if getattr(error, "capacity_best_prefix", None) is not None:
-                    try:
-                        restore_capacity_prefix(original, native, pending, error, proof)
-                        publish()
-                        error.capacity_best_prefix["output"] = str(output)
-                    except Exception as cause:
-                        error.capacity_best_prefix = None
-                        error.capacity_prefix_restore_error = str(cause)
-                raise
-            else:
+                restore_capacity_prefix(original, native, pending, error, proof, save_all_states=save_all_states)
                 publish()
+                error.capacity_best_prefix["output"] = str(output)
+            except Exception as cause:
+                error.capacity_best_prefix = None
+                error.capacity_prefix_restore_error = str(cause)
+        # On a failed decode, retain native rank files for recovery. They
+        # cannot appear at the public output with the wrong graph identity.
+        if save_all_states and any(root.iterdir()):
+            keep = True
+            error.archive_recovery_directory = str(root)
+        raise
     finally:
         coordinate_scope.reset(token)
+        if not keep:
+            shutil.rmtree(root)

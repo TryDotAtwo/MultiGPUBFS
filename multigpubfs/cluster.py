@@ -1563,7 +1563,7 @@ class Cluster:
         rank, world = self.placement.rank, self.placement.world
         output = Path(output)
         selected = execution["selected"]
-        counts = None if archive is not None else output
+        counts = output if archive is None or (rank == 0 and coordinate_scope.get() is not None) else None
         # Keep the reference distributed with the original choice even
         # after a longer partial restart replaces the selected storage.
         initial = execution

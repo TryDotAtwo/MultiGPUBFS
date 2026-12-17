@@ -1,5 +1,6 @@
 """Validate and merge exact traversal results from local or external ranks."""
 
+from contextlib import nullcontext
 import errno
 import hashlib
 import json
@@ -13,6 +14,7 @@ import tempfile
 _ARCHIVE = "state-archive.json"
 _RANK_MANIFEST = "states-all/manifest.json"
 _STATE_ENCODING = "signed_int64_le_vectors"
+_COLUMN_ENCODING = "matrix_columns_i64_le_v1"
 _RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
 _STATUSES = ("COMPLETE", "INCOMPLETE")
 _CHUNK_BYTES = 128 * 1024
@@ -276,8 +278,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
     return receipt, current, previous_small, disk_limited
 
 
-def validate_state_archive_prefix(aggregate_report, rank_archives):
-    """Check that rank manifests cover the traversal's committed prefix."""
+def _agreed_archive_rank(aggregate_report, rank_archives):
     world = aggregate_report.get("world")
     if not _count(world) or not 1 <= world <= 128 or len(rank_archives) != world:
         raise RuntimeError("STATE_ARCHIVE_WORLD_MISMATCH")
@@ -294,6 +295,12 @@ def validate_state_archive_prefix(aggregate_report, rank_archives):
         location = Path(item["path"])
         if not location.is_absolute():
             raise RuntimeError("STATE_ARCHIVE_RANK_LOCATION")
+    return first
+
+
+def validate_state_archive_prefix(aggregate_report, rank_archives):
+    """Check that rank manifests cover the traversal's committed prefix."""
+    first = _agreed_archive_rank(aggregate_report, rank_archives)
     sizes = _archive_prefix(aggregate_report, first["completed_through_depth"])
     rows = sum(sizes)
     if sum(item["rows"] for item in rank_archives) != rows:
@@ -312,13 +319,22 @@ def completed_archive_rank_bytes(graph, output, report):
             or archive.get("layer_sizes") != report.get("layer_sizes")):
         return None
     try:
+        output = Path(output)
         # Workers already checked their manifests. Absolute remote paths
         # must never be opened or resolved against the coordinator's mounts.
-        ranks = [dict(row, path=str(_rank_location(output, row["path"]).absolute()))
-                 for row in archive["ranks"]]
-        if (validate_state_archive_prefix(report, ranks) != archive["layer_sizes"]
-                or any(row["state_width"] != graph.state_elements for row in ranks)):
-            return None
+        if archive.get("schema") == 2:
+            if report.get("graph_digest") != graph.digest() or report.get("world") != archive.get("world"):
+                return None
+            manifest = _verified_locator(output, archive)
+            graph = _column_graph(graph, manifest)
+            archive = manifest["storage"]
+            native_report = dict(report, graph_digest=graph.digest(), state_archive=archive)
+            ranks = _checked_column_ranks(output, archive, native_report)
+        else:
+            ranks = _physical_ranks(output, archive)
+            if (validate_state_archive_prefix(report, ranks) != archive["layer_sizes"]
+                    or any(row["state_width"] != graph.state_elements for row in ranks)):
+                return None
         return [row["states"]["bytes"] + row["layers"]["bytes"]
                 + archive_finalization_reserve(graph.state_elements) for row in ranks]
     except (KeyError, TypeError, ValueError, RuntimeError, OSError):
@@ -408,25 +424,154 @@ def _unavailable(rank):
         f"host={rank.get('hostname', 'local')} manifest={rank['path']}")
 
 
+def _verified_locator(output, state_archive):
+    """Bind a public locator to disk or an embedded native locator to its digest."""
+    if not isinstance(state_archive, dict) or state_archive.get("manifest") != _ARCHIVE:
+        raise RuntimeError("STATE_ARCHIVE_MANIFEST_IDENTITY")
+    manifest = {key: value for key, value in state_archive.items() if key not in ("manifest", "manifest_sha256")}
+    manifest_hash = hashlib.sha256()
+    # For schema 2 the old schema 1 locator is embedded intact. Only the
+    # outer locator occupies state-archive.json in the published directory.
+    source = nullcontext() if output is None else (output / _ARCHIVE).open("rb")
+    with source as stream:
+        for piece in _JSON_ENCODER.iterencode(manifest):
+            block = piece.encode("utf-8")
+            if stream is not None and stream.read(len(block)) != block:
+                raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+            manifest_hash.update(block)
+        if stream is not None and stream.read(1):
+            raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+    if manifest_hash.hexdigest() != state_archive.get("manifest_sha256"):
+        raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+    return manifest
+
+
+def _column_graph(original, manifest):
+    """Certify the decoder once per layer, independent of the number of rows."""
+    from .path_coordinates import compile_path_coordinates
+
+    native, _, proof = compile_path_coordinates(original, ())
+    if (proof is None or type(manifest.get("schema")) is not int or manifest["schema"] != 2
+            or manifest.get("state_encoding") != _COLUMN_ENCODING or "ranks" in manifest
+            or manifest.get("graph_digest") != original.digest()
+            or not _count(manifest.get("state_width")) or manifest["state_width"] != original.state_elements
+            or _JSON_ENCODER.encode(proof) != _JSON_ENCODER.encode(manifest.get("coordinates"))):
+        raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+    storage = manifest.get("storage")
+    _verified_locator(None, storage)
+    fields = ("world", "archive_status", "rows", "completed_through_depth", "layer_sizes")
+    if (type(storage.get("schema")) is not int or storage["schema"] != 1
+            or storage.get("state_encoding") != _STATE_ENCODING
+            or storage.get("graph_digest") != native.digest()
+            or not _count(storage.get("state_width")) or storage["state_width"] != native.state_elements
+            or not isinstance(storage.get("ranks"), list)
+            or any(k not in manifest or k not in storage or _JSON_ENCODER.encode(manifest[k])
+                   != _JSON_ENCODER.encode(storage[k]) for k in fields)):
+        raise RuntimeError("STATE_ARCHIVE_COLUMN_STORAGE")
+    return native
+
+
+def _physical_ranks(output, storage):
+    # Absolute remote locations stay opaque on the coordinator. Relative
+    # paths are resolved only under the current (possibly renamed) output.
+    return [dict(row, path=str(_rank_location(output, row["path"]).absolute())) for row in storage["ranks"]]
+
+
+def _checked_column_ranks(output, storage, report=None):
+    ranks = _physical_ranks(output, storage)
+    scope = report if report is not None else dict(
+        world=storage["world"], graph_digest=storage["graph_digest"], status=storage["archive_status"])
+    first = _agreed_archive_rank(scope, ranks)
+    sizes = storage["layer_sizes"]
+    if (not isinstance(sizes, list) or any(not _count(n) or not n for n in sizes)
+            or (sizes and sizes[0] != 1) or (not sizes and storage["archive_status"] != "INCOMPLETE")
+            or not _count(storage["world"]) or storage["world"] != first["world"]
+            or storage["archive_status"] != first["archive_status"]
+            or storage["graph_digest"] != first["graph_digest"]
+            or not _count(storage["rows"]) or sum(sizes) != storage["rows"]
+            or sum(item["rows"] for item in ranks) != storage["rows"]
+            or storage["state_width"] != first["state_width"]
+            or storage["completed_through_depth"] is not None and not _count(storage["completed_through_depth"])
+            or storage["completed_through_depth"] != first["completed_through_depth"]
+            or storage["completed_through_depth"] != (len(sizes) - 1 if sizes else None)
+            or report is not None and _archive_prefix(report, storage["completed_through_depth"]) != sizes):
+        raise RuntimeError("STATE_ARCHIVE_COLUMN_PREFIX")
+    return ranks
+
+
+def wrap_projected_archive(output, original, native, report, proof):
+    """Build a public locator without modifying any file or the native receipt."""
+    output = Path(output).resolve()
+    storage = report.get("state_archive")
+    _verified_locator(output, storage)
+    manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
+                    state_encoding=_COLUMN_ENCODING, coordinates=proof, storage=storage)
+    for field in ("world", "archive_status", "rows", "completed_through_depth", "layer_sizes"):
+        manifest[field] = storage.get(field)
+    projected = _column_graph(original, manifest)
+    if projected.to_dict() != native.to_dict() or report.get("graph_digest") != native.digest():
+        raise RuntimeError("STATE_ARCHIVE_COLUMN_GRAPH")
+    _checked_column_ranks(output, storage, report)
+    for row in storage["ranks"]:
+        if not Path(row["path"]).is_absolute():
+            _verify_rank_manifest(_rank_location(output, row["path"]), row)
+    raw = _JSON_ENCODER.encode(manifest).encode("utf-8")
+    return dict(json.loads(raw), manifest=_ARCHIVE, manifest_sha256=hashlib.sha256(raw).hexdigest()), raw
+
+
+def _column_decoder(proof):
+    """Lower the certified column map once, keeping one physical row live."""
+    from .graph_definition import wrap_i64
+
+    width = proof["native_columns"]
+    if proof["kind"] == "matrix_equal_columns":
+        indices = tuple(i * width + j for i in range(proof["rows"]) for j in proof["column_map"])
+        return lambda row: tuple(row[i] for i in indices)
+
+    modulo = proof["prime"] if proof["kind"] == "matrix_dependent_columns" else proof["modulo"]
+    coefficients = proof["coefficients"]
+    if width == 1:
+        factors = tuple(coefficients[0])
+
+        def expand(row):
+            if not modulo:
+                return tuple(wrap_i64(x * c) for x in row for c in factors)
+            if any(x < 0 or x >= modulo for x in row):
+                raise RuntimeError("STATE_ARCHIVE_COLUMN_DOMAIN")
+            return tuple(x * c % modulo for x in row for c in factors)
+    else:
+        terms = tuple(tuple((i, c) for i, c in enumerate(column) if c)
+                      for column in zip(*coefficients, strict=True))
+        bases = range(0, proof["native_state_elements"], width)
+
+        def expand(row):
+            if modulo and any(x < 0 or x >= modulo for x in row):
+                raise RuntimeError("STATE_ARCHIVE_COLUMN_DOMAIN")
+            values = (sum(row[base+i] * c for i, c in column) for base in bases for column in terms)
+            return tuple(v % modulo for v in values) if modulo else tuple(map(wrap_i64, values))
+    return expand
+
+
 def iter_archived_states(output, state_archive, depth):
     """Stream exact signed tuples. Each rank's selected payload digest is checked on exhaustion."""
     if state_archive is None:
         raise RuntimeError("STATE_ARCHIVE_NOT_SAVED")
     if not _count(depth):
         raise ValueError("STATE_ARCHIVE_INVALID_DEPTH")
-    if not isinstance(state_archive, dict) or state_archive.get("manifest") != _ARCHIVE:
-        raise RuntimeError("STATE_ARCHIVE_MANIFEST_IDENTITY")
     output = Path(output).resolve()
-    manifest = {key: value for key, value in state_archive.items() if key not in ("manifest", "manifest_sha256")}
-    manifest_hash = hashlib.sha256()
-    with (output / _ARCHIVE).open("rb") as stream:
-        for piece in _JSON_ENCODER.iterencode(manifest):
-            block = piece.encode("utf-8")
-            if stream.read(len(block)) != block:
-                raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
-            manifest_hash.update(block)
-        if stream.read(1) or manifest_hash.hexdigest() != state_archive.get("manifest_sha256"):
-            raise RuntimeError("STATE_ARCHIVE_MANIFEST_DIGEST")
+    manifest = _verified_locator(output, state_archive)
+    decoder = None
+    if manifest.get("schema") == 2:
+        from .graph_definition import GraphDefinition
+
+        original = GraphDefinition.from_dict(json.loads((output / "graph.json").read_bytes()))
+        native = _column_graph(original, manifest)
+        decoder = _column_decoder(manifest["coordinates"])
+        manifest = manifest["storage"]
+        _checked_column_ranks(output, manifest)
+        seed = tuple(native.start)
+    elif manifest.get("schema") != 1 or manifest.get("state_encoding") != _STATE_ENCODING:
+        raise RuntimeError("STATE_ARCHIVE_MANIFEST_IDENTITY")
     last = manifest["completed_through_depth"]
     if last is None or depth > last:
         raise IndexError(f"STATE_ARCHIVE_DEPTH_UNAVAILABLE depth={depth} completed_through_depth={last}")
@@ -460,7 +605,13 @@ def iter_archived_states(output, state_archive, depth):
                     if len(block) != amount:
                         raise RuntimeError("STATE_ARCHIVE_LAYER_PAYLOAD_TRUNCATED")
                     digest.update(block)
-                    yield from record.iter_unpack(block)
+                    if decoder is None:
+                        yield from record.iter_unpack(block)
+                    else:
+                        for row in record.iter_unpack(block):
+                            if (row == seed) != (depth == 0):
+                                raise RuntimeError("STATE_ARCHIVE_COLUMN_ROOT")
+                            yield decoder(row)
                     remaining -= amount
         except FileNotFoundError as error:
             raise _unavailable(rank) from error

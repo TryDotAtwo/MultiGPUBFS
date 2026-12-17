@@ -461,7 +461,8 @@ def counts_retry_evidence(attempts, candidate, selected, retained, output, *, st
 
     Never turn a broken launch or a disagreement into permission to continue.
     A tentative receipt appended before a collective vote is not a verified
-    attempt. Archive transactions handle their own publication and rollback.
+    attempt. A projected archive also needs the identity of the retained
+    locator after the archive transaction rolls back.
     """
     if output is None:
         yield
@@ -480,6 +481,11 @@ def counts_retry_evidence(attempts, candidate, selected, retained, output, *, st
                 states_sha256=retained.get("states_sha256"), completed_depth=len(retained["layer_sizes"]) - 1,
                 layer_sizes=list(retained["layer_sizes"]),
             )
+            if isinstance(archive := retained.get("state_archive"), dict):
+                error.capacity_best_prefix.update(
+                    archive_manifest_sha256=archive.get("manifest_sha256"),
+                    archive_completed_through_depth=archive.get("completed_through_depth"),
+                )
         raise
 
 
@@ -726,13 +732,14 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                    archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None,
                    preseed_error=None, world=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
+    from .execution_cache import coordinate_scope
     from .memory_admission import COLD_HISTORY_MEDIA, TMPFS_HISTORY_ARM
     from .process_control import NativeGraphAdmissionError
 
     key = execution["selected"]
     plan = execution
     output = Path(output)
-    counts = None if save_all_states else output
+    counts = output if not save_all_states or coordinate_scope.get() is not None else None
     blocked = None
     if preseed_error is not None:
         if report is not None or readmit is None or not retired_preseed(output, preseed_error):

@@ -10,7 +10,7 @@ from multigpubfs.api import _traversal_result
 from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.launch import _receipt
 from multigpubfs.traversal_coordinates import (
-    compile_traversal_coordinates, restore_capacity_prefix, restore_traversal_counts,
+    compile_traversal_coordinates, restore_capacity_prefix, restore_traversal_result,
 )
 
 
@@ -45,7 +45,7 @@ def test_original_graph_receipt_and_both_layers(tmp_path, modulo, columns, kind)
     assert native.start == [0, 1] and native.generator_names == graph.generator_names
     layers, expected = native.exact_layers(modulo), graph.exact_layers(modulo)
     receipt = _write_native(tmp_path, native, list(map(len, layers)), layers[-1], layers[-2])
-    report = restore_traversal_counts(graph, native, tmp_path, receipt, proof)
+    report = restore_traversal_result(graph, native, tmp_path, receipt, proof)
     assert json.loads((tmp_path / "report.json").read_bytes()) == receipt
     public = _traversal_result(graph, tmp_path, report, {"preset": "maxmemory"})
     assert public.bfs_completed and public.layer_sizes == list(map(len, expected))
@@ -68,7 +68,7 @@ def test_large_previous_frontier_remains_unsampled(tmp_path):
     sizes = [1] + [1 << i for i in range(23)] + [32]
     tail = range(1 << 23, modulo)
     receipt = _write_native(tmp_path, native, sizes, [[x, 1] for x in tail], [])
-    report = restore_traversal_counts(graph, native, tmp_path, receipt, proof)
+    report = restore_traversal_result(graph, native, tmp_path, receipt, proof)
     public = _traversal_result(graph, tmp_path, report, {"preset": "maxmemory"})
     assert public.num_vertices() == modulo
     assert public.layer_samples == {24: [[x * c % modulo for c in columns] + columns for x in tail]}
@@ -108,15 +108,15 @@ def test_decline_inconsistent_snapshot_before_any_replacement(tmp_path, fault):
         receipt["state_archive"] = {}
     before = {p: p.read_bytes() for p in tmp_path.iterdir()}
     with pytest.raises((RuntimeError, ValueError), match="TRAVERSAL_COORDINATES|PATH_COLUMN_LAYOUT"):
-        restore_traversal_counts(graph, native, tmp_path, receipt, proof)
+        restore_traversal_result(graph, native, tmp_path, receipt, proof)
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 @pytest.mark.parametrize("options", [
-    dict(preset="balanced"), dict(tune="off"), dict(save_all_states=True), dict(registry=object()),
+    dict(preset="balanced"), dict(tune="off"), dict(registry=object()),
     dict(native_options={"segment_shards": 2}), dict(env={"MGBFS_DENSE_COLOR_BITS": "2"}), dict(deadline=0),
 ])
-def test_nonautomatic_or_noncounts_contract_is_unchanged(options):
+def test_nonautomatic_or_incompatible_contract_is_unchanged(options):
     graph = _graph()
     args = dict(preset="maxmemory", env={})
     args.update(options)
