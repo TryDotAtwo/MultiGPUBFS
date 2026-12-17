@@ -59,6 +59,8 @@ impl PacketBatchMode {
 #[derive(Clone, Copy, Default)]
 pub(super) struct PacketBatchLayer {
     enabled: bool,
+    degree_windows: u64,
+    degree_edges: u64,
     remote_spans: u64,
     actual_packets: u64,
     shadow_packets: u64,
@@ -107,6 +109,8 @@ impl PacketBatchPolicy {
             self.first_batched_source_depth.get_or_insert(depth);
         }
         let total = &mut self.total;
+        total.degree_windows += observation.degree_windows;
+        total.degree_edges += observation.degree_edges;
         total.remote_spans += observation.remote_spans;
         total.actual_packets += observation.actual_packets;
         total.shadow_packets += observation.shadow_packets;
@@ -125,6 +129,36 @@ const FILTERED_PARTITION_SYMBOL: &str = "mgbfs_segmented_compact_csr_filtered_pa
 const FUSED_FILL_SYMBOL: &str = "mgbfs_segmented_compact_csr_fused_fill_v1";
 const SPLIT_LOCAL_SYMBOL: &str = "mgbfs_segmented_compact_csr_split_local_v1";
 const REMOTE_ONLY_SYMBOL: &str = "mgbfs_segmented_compact_csr_remote_only_v1";
+const DEGREE_ROUTE_SYMBOL: &str = "mgbfs_segmented_compact_csr_remote_only_v2";
+
+// Optional local extension. An older DSO, or even one missing a single
+// symbol, keeps the v1 bit directory and its original queue bounds.
+#[derive(Clone, Copy)]
+struct DegreeKernels {
+    mark: *mut c_void,
+    prefix: *mut c_void,
+    route: *mut c_void,
+}
+
+fn degree_kernels(lookup: impl Fn(&'static [u8]) -> *mut c_void) -> Option<DegreeKernels> {
+    let mark = lookup(b"mgbfs_csr_mark_remote_rows_v2\0");
+    let prefix = lookup(b"mgbfs_csr_frontier_locality_v2\0");
+    let route = lookup(b"mgbfs_segmented_compact_csr_remote_only_v2\0");
+    (!mark.is_null() && !prefix.is_null() && !route.is_null()).then_some(DegreeKernels {
+        mark,
+        prefix,
+        route,
+    })
+}
+
+fn degree_window(total: u64, remote: u32, queue: u32) -> bool {
+    // A saturated u16 count always exceeds the largest accepted queue.
+    queue <= 32_768
+        && remote != 0
+        && remote <= queue
+        && total > u64::from(queue)
+        && total <= (16 * u64::from(queue)).min(1 << 18)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitMode {
@@ -422,6 +456,7 @@ struct CsrLocality {
     remote_rows: RawBuffer,
     prefix: LocalityPrefixFn,
     claim: LocalClaimFn,
+    degree_route: Option<SplitLocalFn>,
 }
 
 /// A single immutable snapshot per resident worker. Query scratch, visited,
@@ -547,6 +582,7 @@ enum CsrTileInput<'a> {
         device: &'a DeviceAdjacency,
         parent_rows: u32,
         edge_begin: u64,
+        remote_bound: Option<u32>,
     },
     Host(&'a [u64]),
 }
@@ -693,6 +729,15 @@ impl Producer {
         if self.split_mode.is_some() && route.gather_symbol != "mgbfs_csr_gather_v1" {
             return Err("CSR_MIXED_LOCAL_GATHER_CONFIGURATION".into());
         }
+        let degree = if self.auto_split
+            && single_peer
+            && !explicit_device
+            && self.shard.spec().edge_count > u64::from(self.tile_rows)
+        {
+            degree_kernels(load)
+        } else {
+            None
+        };
         let selected = if self.sender_filter == CsrSenderFilter::HostTile {
             Err("host_sender_filter")
         } else {
@@ -702,6 +747,7 @@ impl Producer {
                 device,
                 reserve,
                 route,
+                degree.is_some(),
             )?
         };
         match selected {
@@ -719,8 +765,12 @@ impl Producer {
                     {
                         reason
                     } else if let Ok(split) = SplitMode::RemoteOnly.resolve() {
-                        let reason =
-                            adjacency.configure_locality(self.shard.spec(), device, reserve)?;
+                        let reason = adjacency.configure_locality(
+                            self.shard.spec(),
+                            device,
+                            reserve,
+                            degree,
+                        )?;
                         if reason == "device_certified" {
                             // Only discard the ordinary route after all admission checks.
                             adjacency.split_local = Some((SplitMode::RemoteOnly, split));
@@ -747,12 +797,13 @@ impl Producer {
                     self.device_ids = None;
                 }
                 if self.local_claim_requested {
-                    self.local_claim_reason =
-                        if !local_claim_supported || self.sender_filter != CsrSenderFilter::Off {
-                            "owner_configuration"
-                        } else {
-                            adjacency.configure_locality(self.shard.spec(), device, reserve)?
-                        };
+                    self.local_claim_reason = if !local_claim_supported
+                        || self.sender_filter != CsrSenderFilter::Off
+                    {
+                        "owner_configuration"
+                    } else {
+                        adjacency.configure_locality(self.shard.spec(), device, reserve, None)?
+                    };
                 }
                 if self.local_claim_reason != "device_certified" {
                     adjacency.locality = None;
@@ -814,6 +865,9 @@ impl Producer {
             "csr_local_claim_scope": if split_local { "all_local_endpoints" } else { "whole_local_slabs" },
             "csr_local_claim_reason": self.local_claim_reason,
             "csr_locality_bytes": locality.map_or(0, |v| v.remote_rows.bytes),
+            "csr_degree_route_symbol": locality.and_then(|v| v.degree_route).map(|_| DEGREE_ROUTE_SYMBOL),
+            "csr_degree_windows": self.packet_batch.total.degree_windows,
+            "csr_degree_edges": self.packet_batch.total.degree_edges,
             "csr_local_direct_chunks": self.committed_local_chunks,
             "csr_mixed_route_windows": self.committed_split_windows,
             "csr_local_direct_edges": self.committed_local_edges,
@@ -914,6 +968,7 @@ impl DeviceAdjacency {
         device: i32,
         reserve: u64,
         route: DeviceRoute,
+        degree: bool,
     ) -> Result<std::result::Result<Self, &'static str>> {
         let prefix_fn = load(b"mgbfs_csr_frontier_prefix_v1\0");
         let DeviceRoute {
@@ -928,7 +983,8 @@ impl DeviceAdjacency {
             return Ok(Err("address_space"));
         };
         let parent_bytes = tile_rows as usize * size_of::<u64>();
-        let prefix_bytes = parent_bytes + size_of::<u64>();
+        // v2 adds one device-only proof word, reusing the v1 pinned status.
+        let prefix_bytes = parent_bytes + (1 + usize::from(degree)) * size_of::<u64>();
         let resident = take_resident(payload_bytes, device);
         let shard_reused = resident.is_some();
         let required_payload = if shard_reused { 0 } else { payload_bytes };
@@ -1009,39 +1065,78 @@ impl DeviceAdjacency {
         spec: CsrShardSpec,
         device: i32,
         reserve: u64,
+        degree: Option<DegreeKernels>,
     ) -> Result<&'static str> {
-        let prefix = load(b"mgbfs_csr_frontier_locality_v1\0");
-        let mark = load(b"mgbfs_csr_mark_remote_rows_v1\0");
+        let mut prefix = load(b"mgbfs_csr_frontier_locality_v1\0");
+        let mut mark = load(b"mgbfs_csr_mark_remote_rows_v1\0");
         let claim = load(b"mgbfs_csr_claim_local_v1\0");
         if prefix.is_null() || mark.is_null() || claim.is_null() {
             return Ok("native_abi");
-        }
-        if self.locality.is_some() {
-            return Ok("device_certified");
         }
         let rows = spec.source_end - spec.source_begin;
         if rows == 0 {
             return Ok("empty_shard");
         }
-        let bytes = usize::try_from(rows.div_ceil(32) * size_of::<u32>() as u64)
+        let bit_bytes = usize::try_from(rows.div_ceil(32) * size_of::<u32>() as u64)
             .map_err(|_| "CSR_LOCALITY_ADDRESS_SPACE")?;
+        let degree_bytes = rows
+            .checked_mul(size_of::<u16>() as u64)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        // A cached v1 directory is always valid as v1. Never use its
+        // predicate as an edge count. A v2 snapshot also needs a v2 prefix.
+        if let Some(cached) = &self.locality {
+            let compatible = if cached.degree_route.is_some() {
+                degree.is_some() && Some(cached.remote_rows.bytes) == degree_bytes
+            } else {
+                cached.remote_rows.bytes == bit_bytes
+            };
+            if compatible && cached.remote_rows.device == device {
+                return Ok("device_certified");
+            }
+            self.locality = None;
+            self.locality_reused = false;
+        }
         let (mut free, mut total) = (0usize, 0usize);
         crate::generic_native::checked!(cudaMemGetInfo, unsafe {
             mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
         })?;
-        if bytes as u64 > (free as u64).saturating_sub(reserve) {
+        let available = (free as u64).saturating_sub(reserve);
+        if bit_bytes as u64 > available {
             return Ok("vram_budget");
         }
-        let Some(remote_rows) = RawBuffer::try_new(bytes, device)? else {
-            return Ok("vram_allocation");
+        let mut degree_route = None;
+        let mut directory = None;
+        if let (Some(kernels), Some(bytes)) = (degree, degree_bytes) {
+            if bytes as u64 <= available {
+                directory = RawBuffer::try_new(bytes, device)?;
+                if directory.is_some() {
+                    mark = kernels.mark;
+                    prefix = kernels.prefix;
+                    degree_route = Some(unsafe {
+                        std::mem::transmute::<*mut c_void, SplitLocalFn>(kernels.route)
+                    });
+                }
+            }
+        }
+        let remote_rows = match directory {
+            Some(buffer) => buffer,
+            None => match RawBuffer::try_new(bit_bytes, device)? {
+                Some(buffer) => buffer,
+                None => return Ok("vram_allocation"),
+            },
         };
         let stream = ptr::null_mut();
         let mark = unsafe { std::mem::transmute::<*mut c_void, MarkRemoteRowsFn>(mark) };
         let launched = crate::generic_native::checked!(cudaMemsetAsync, unsafe {
-            cudaMemsetAsync(remote_rows.ptr, 0, bytes, stream)
+            cudaMemsetAsync(remote_rows.ptr, 0, remote_rows.bytes, stream)
         })
         .and_then(|()| {
-            crate::native_fault::begin("mgbfs_csr_mark_remote_rows_v1", file!(), line!());
+            let symbol = if degree_route.is_some() {
+                "mgbfs_csr_mark_remote_rows_v2"
+            } else {
+                "mgbfs_csr_mark_remote_rows_v1"
+            };
+            crate::native_fault::begin(symbol, file!(), line!());
             let status = unsafe {
                 mark(
                     self.payload.ptr.cast(),
@@ -1061,6 +1156,7 @@ impl DeviceAdjacency {
         launched.and(completed)?;
         self.locality = Some(Rc::new(CsrLocality {
             remote_rows,
+            degree_route,
             prefix: unsafe { std::mem::transmute::<*mut c_void, LocalityPrefixFn>(prefix) },
             claim: unsafe { std::mem::transmute::<*mut c_void, LocalClaimFn>(claim) },
         }));
@@ -1075,7 +1171,12 @@ impl DeviceAdjacency {
         stream: *mut c_void,
     ) -> Result<()> {
         let status = if let Some(locality) = &self.locality {
-            crate::native_fault::begin("mgbfs_csr_frontier_locality_v1", file!(), line!());
+            let symbol = if locality.degree_route.is_some() {
+                "mgbfs_csr_frontier_locality_v2"
+            } else {
+                "mgbfs_csr_frontier_locality_v1"
+            };
+            crate::native_fault::begin(symbol, file!(), line!());
             unsafe {
                 (locality.prefix)(
                     self.parents.ptr.cast(),
@@ -1616,6 +1717,7 @@ impl SegmentedDistributedBfs {
                 if error != 0 {
                     return Err(format!("CSR_PACKET_PARENT_SELECT_{error}").into());
                 }
+                let mut remote_bound = None;
                 let (mut cursor, device_edges) = if let Some(device) = adjacency.as_ref() {
                     // The preceding route event covers the pinned scalar as well as status.
                     let total = unsafe { *device.edge_total.ptr.cast::<u64>() };
@@ -1624,8 +1726,8 @@ impl SegmentedDistributedBfs {
                     }
                     // This is the second status word of the parent-prefix
                     // launch, not one of the per-destination bucket counts.
-                    let may_cross = unsafe { *metadata[0].add(queues + 1) };
-                    if let Some(locality) = device.locality.as_ref().filter(|_| may_cross == 0) {
+                    let remote = unsafe { *metadata[0].add(queues + 1) };
+                    if let Some(locality) = device.locality.as_ref().filter(|_| remote == 0) {
                         if total != 0 {
                             self.claim_csr_local_slab(
                                 transport,
@@ -1641,6 +1743,17 @@ impl SegmentedDistributedBfs {
                         }
                         (None, 0)
                     } else {
+                        // Only v2 certifies a count. A v1 nonzero flag is
+                        // insufficient, even when the physical queue is large.
+                        if single_peer
+                            && degree_window(total, remote, tile_rows)
+                            && device
+                                .locality
+                                .as_ref()
+                                .is_some_and(|v| v.degree_route.is_some())
+                        {
+                            remote_bound = Some(remote);
+                        }
                         (None, total)
                     }
                 } else {
@@ -1672,7 +1785,13 @@ impl SegmentedDistributedBfs {
                     let prefetched = prefetched_slot.take();
                     let slot = prefetched.unwrap_or(0);
                     let (edges_count, routed_rows) = if let Some(device) = adjacency.as_ref() {
-                        let rows = (device_edges - edge_begin).min(u64::from(tile_rows)) as u32;
+                        let rows = if remote_bound.is_some() {
+                            // One entire bounded slab. There can be no
+                            // prefetched tail or partial-claim replay.
+                            device_edges as u32
+                        } else {
+                            (device_edges - edge_begin).min(u64::from(tile_rows)) as u32
+                        };
                         if prefetched.is_none() {
                             self.start_csr_route(
                                 transport,
@@ -1687,6 +1806,7 @@ impl SegmentedDistributedBfs {
                                     device,
                                     parent_rows: parents_count,
                                     edge_begin,
+                                    remote_bound,
                                 },
                             )?;
                         }
@@ -1761,6 +1881,7 @@ impl SegmentedDistributedBfs {
                                 device,
                                 parent_rows: parents_count,
                                 edge_begin,
+                                remote_bound: None,
                             },
                         )?;
                         self.copy_route_metadata(
@@ -1787,7 +1908,15 @@ impl SegmentedDistributedBfs {
                         );
                     }
                     spans.clear();
-                    let (produced, max_bucket) = read_route_counts(counts, routed_rows, spans)?;
+                    let (produced, max_bucket) =
+                        read_route_counts(counts, remote_bound.unwrap_or(routed_rows), spans)?;
+                    if let Some(remote) = remote_bound {
+                        if produced != remote {
+                            return Err("CSR_REMOTE_DEGREE_MISMATCH".into());
+                        }
+                        stats.rank_prefilter.csr_packet.degree_windows += 1;
+                        stats.rank_prefilter.csr_packet.degree_edges += u64::from(routed_rows);
+                    }
                     let removed = routed_rows
                         .checked_sub(produced)
                         .ok_or("CSR_PACKET_PRODUCER_COUNT")?;
@@ -2170,14 +2299,17 @@ impl SegmentedDistributedBfs {
                 device,
                 parent_rows,
                 edge_begin,
-            } => Some((*device, *parent_rows, *edge_begin)),
+                remote_bound,
+            } => Some((*device, *parent_rows, *edge_begin, *remote_bound)),
             CsrTileInput::Host(_) => None,
         };
-        let fused = resident.and_then(|(device, _, _)| device.fused_fill);
-        let split_local = resident.and_then(|(device, _, _)| device.split_local);
+        let fused = resident.and_then(|(device, ..)| device.fused_fill);
+        let split_local = resident.and_then(|(device, ..)| device.split_local);
         let view = resident
             .filter(|_| fused.is_some() || split_local.is_some())
-            .map(|(device, parent_rows, edge_begin)| device.gather_view(parent_rows, edge_begin));
+            .map(|(device, parent_rows, edge_begin, _)| {
+                device.gather_view(parent_rows, edge_begin)
+            });
         let parent_locals = if let Some(view) = &view {
             view.parents
         } else {
@@ -2187,6 +2319,7 @@ impl SegmentedDistributedBfs {
                     device,
                     parent_rows,
                     edge_begin,
+                    ..
                 } => {
                     device.gather(parent_rows, edge_begin, rows, ids, stream)?;
                 }
@@ -2222,14 +2355,25 @@ impl SegmentedDistributedBfs {
         };
         if let Some((mode, split)) = split_local {
             let scratch = scratch.ok_or("CSR_MIXED_LOCAL_ROUTE_SCRATCH")?;
-            let view = view.ok_or("CSR_MIXED_LOCAL_GATHER_VIEW")?;
+            let mut view = view.ok_or("CSR_MIXED_LOCAL_GATHER_VIEW")?;
+            let (split, symbol) = if let Some((device, _, _, Some(bound))) = resident {
+                let kernel = device
+                    .locality
+                    .as_ref()
+                    .and_then(|v| v.degree_route)
+                    .ok_or("CSR_REMOTE_DEGREE_ABI")?;
+                view.reserved = bound;
+                (kernel, DEGREE_ROUTE_SYMBOL)
+            } else {
+                (split, mode.symbol())
+            };
             let dense = bitmap.dense.as_ref().ok_or("CSR_MIXED_LOCAL_DENSE")?;
             let counter = self.segments[0]
                 .first()
                 .ok_or("CSR_MIXED_LOCAL_COUNTER")?
                 .counts
                 .at(future as usize * size_of::<u64>());
-            crate::native_fault::begin(mode.symbol(), file!(), line!());
+            crate::native_fault::begin(symbol, file!(), line!());
             let status = unsafe {
                 split(
                     &args,
@@ -2292,6 +2436,35 @@ impl SegmentedDistributedBfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_slab_requires_all_degree_symbols_and_a_bounded_queue() {
+        let present = ptr::NonNull::<u8>::dangling().as_ptr().cast::<c_void>();
+        assert!(degree_kernels(|_| present).is_some());
+        for missing in [
+            b"mgbfs_csr_mark_remote_rows_v2\0".as_slice(),
+            b"mgbfs_csr_frontier_locality_v2\0",
+            b"mgbfs_segmented_compact_csr_remote_only_v2\0",
+        ] {
+            let symbols = degree_kernels(|name| {
+                if name == missing {
+                    ptr::null_mut()
+                } else {
+                    present
+                }
+            });
+            assert!(symbols.is_none());
+        }
+        assert!(degree_window(256_866, 15_887, 16_384));
+        assert!(degree_window(65_536, 4_096, 4_096));
+        assert!(!degree_window(65_537, 4_096, 4_096));
+        assert!(!degree_window(262_145, 1, 32_768));
+        assert!(!degree_window(u64::MAX, 1, 32_768));
+        assert!(!degree_window(65_536, 65_535, 32_768));
+        assert!(!degree_window(65_536, 4_097, 4_096));
+        assert!(!degree_window(4_096, 1, 4_096));
+        assert!(!degree_window(65_536, 0, 4_096));
+    }
 
     #[test]
     fn explicit_csr_route_requires_its_own_abi() {
