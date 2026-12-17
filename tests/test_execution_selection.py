@@ -2814,19 +2814,40 @@ def test_production_checks_certified_layers_beyond_the_timing_window():
     with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
         confirms_execution(fallback, {"status": "COMPLETE", "layer_sizes": [1, 2, 2]})
 
+@pytest.mark.parametrize("preset,failed", [("balanced", "baseline"), ("maxmemory", "challenger")])
+def test_failed_archive_layer_stops_selection_even_with_another_complete_plan(preset, failed):
+    from multigpubfs.production_selection import NativeSelectionError
+
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        if candidate == failed:
+            return dict(_prefix_report(depth - 1, 1.0), reason="STATE_ARCHIVE_LAYER")
+        return dict(_prefix_report(depth, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    plans = ("baseline", "challenger", "other")
+    with pytest.raises(NativeSelectionError, match="STATE_ARCHIVE_LAYER failed_depth=23") as failure:
+        choose_execution(_binary_graph(24), plans, preset, monotonic() + 2, launch,
+                         pilot_depth=24, save_all_states=True)
+    assert calls == list(plans[:plans.index(failed) + 1])
+    evidence = failure.value.selection
+    assert evidence["status"] == "PILOT_FAILED" and evidence["selected"] == failed
+    attempt = evidence["attempts"][-1]
+    assert attempt["archive_stop"] == "STATE_ARCHIVE_WRITE_FAILED" and attempt["archive_failed_depth"] == 23
+    assert "capacity_stop" not in attempt
+
+
 @pytest.mark.parametrize("stop,timed_out", [
     ("PILOT_DEADLINE", "profile"),
     ("PILOT_DEADLINE", "subprocess"),
     ("PILOT_DEADLINE", "native"),
     ("HASH_SERIES_LIMIT", None),
-    ("STATE_ARCHIVE_WRITE_FAILED", None),
     ("STATE_ARCHIVE_DISK_BUDGET", None),
 ])
 def test_completed_alternatives_remain_comparable_when_baseline_stops(stop, timed_out):
     def launch(candidate, target, depth, phase_end):
         if candidate == "baseline":
-            if stop == "STATE_ARCHIVE_WRITE_FAILED":
-                return dict(_prefix_report(depth - 1, 1.0), reason="STATE_ARCHIVE_LAYER")
             if stop == "STATE_ARCHIVE_DISK_BUDGET" or timed_out == "native":
                 reason = "TIME_LIMIT" if timed_out == "native" else stop
                 return dict(_prefix_report(depth - 1, 1.0), reason=reason)

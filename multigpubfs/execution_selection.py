@@ -3003,6 +3003,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
+            if reason == "STATE_ARCHIVE_LAYER":
+                # Native export failed on the current committed frontier. This
+                # can be a decode or I/O error, even if a different plan already
+                # finished. Only the distinct disk-budget stop is a quota.
+                from .production_selection import NativeSelectionError
+
+                attempt.update(archive_stop="STATE_ARCHIVE_WRITE_FAILED", archive_failed_depth=len(sizes) - 1)
+                raise NativeSelectionError(dict(evidence, selected=candidate, status="PILOT_FAILED"),
+                                           f"STATE_ARCHIVE_LAYER failed_depth={len(sizes) - 1}")
             if save_all_states and candidate in DENSE_COLOR_ARMS and _dense_color_archive(report) is None:
                 attempt["comparison_excluded"] = "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
                 continue
@@ -3011,11 +3020,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["archive_pilot_output_verified"] = (
                     isinstance(archive, dict) and archive.get("layer_sizes") == list(sizes)
                 )
-                # A computed frontier can be ahead of the exported prefix on a
-                # real write failure. Keep its capacity status but never time it.
-                if rotation_archive and not attempt["archive_pilot_output_verified"] and reason not in {
-                    "STATE_ARCHIVE_LAYER", "STATE_ARCHIVE_DISK_BUDGET",
-                }:
+                # A disk quota can stop export after the frontier committed.
+                if (rotation_archive and not attempt["archive_pilot_output_verified"]
+                        and reason != "STATE_ARCHIVE_DISK_BUDGET"):
                     attempt["comparison_excluded"] = "STATE_ARCHIVE_PILOT_OUTPUT_NOT_VERIFIED"
                     continue
             if candidate in _REDUCED_GENERATOR_ARMS:
@@ -3231,9 +3238,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 completed_pilots[candidate] = report
 
             states = sum(sizes)
-            if (report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_LAYER"):
-                attempt["archive_stop"] = "STATE_ARCHIVE_WRITE_FAILED"
-            elif report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_DISK_BUDGET":
+            if report.get("status") == "INCOMPLETE" and reason == "STATE_ARCHIVE_DISK_BUDGET":
                 attempt["archive_stop"] = reason
             elif report.get("status") == "INCOMPLETE" and reason == "RESOURCE_10":
                 stop = capacity_stop(report)
