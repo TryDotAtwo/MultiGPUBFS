@@ -1445,7 +1445,8 @@ class Cluster:
         from hashlib import sha256
         import shutil
         from .capacity_recovery import (
-            annotate_recovery, attempt_record, capacity_stop, check_overlap, recovery_portfolio, recovery_selection,
+            annotate_recovery, archive_restart_eligible, attempt_record, capacity_stop, check_overlap,
+            recovery_portfolio, recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
         from .process_control import NativeGraphAdmissionError
@@ -1548,9 +1549,10 @@ class Cluster:
             attempts.append(attempt_record(key, trial))
             candidate = archive.verify(target, trial, quota) if archive is not None else None
             retry = agree(label + "/committed", key, trial, locator=candidate)
-            if archive is not None and trial["state_archive"]["layer_sizes"] != trial["layer_sizes"]:
-                # Archive disk/cancel failures can leave the counts one layer
-                # ahead of the sealed archive. Never publish a partial export.
+            if archive is not None and not archive_restart_eligible(report, trial):
+                # The verified locator is shared. Every rank must retain or
+                # publish the same generation, including its sealed boundary.
+                blocked = "ARCHIVE_RESTART_UNSEALED"
                 shutil.rmtree(staging)
                 break
             if trial["status"] == "COMPLETE" or len(trial["layer_sizes"]) > len(report["layer_sizes"]):

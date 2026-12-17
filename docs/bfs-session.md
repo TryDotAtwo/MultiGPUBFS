@@ -188,7 +188,12 @@ state archives keep a verified generation on each rank during a retry.
 A second generation needs space for both the retained prefix and new output,
 plus any concurrent history files. Each rank checks its live free space.
 An explicit archive cap includes both generations. The coordinator publishes
-the replacement only after the ranks agree on it. Read the returned manifest
+the replacement only after the ranks agree on it. When the disk quota
+stops a retry during a layer, the engine retains that generation only if
+it has more fully archived layers than the previous one. The recovery
+report separates `completed_depth` (counts) from
+`archive_completed_through_depth` (readable states) on each attempt.
+A disk stop ends recovery. Read the returned manifest
 for the final worker paths. A storage stop in a reduced pilot alone cannot
 exclude an admitted full-sized retry.
 If no alternative finishes, inspect `result.completed_depth` and the attempt

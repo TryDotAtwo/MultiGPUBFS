@@ -717,7 +717,7 @@ def _external_rank_archive(root, graph, rank, report):
 
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
-    "archive-complete", "archive-quota", "archive-disk-stop", "archive-rollback", "archive-stale-ack",
+    "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
     "archive-registry", "counts-registry",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
@@ -822,9 +822,10 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             raise error
         if case == "shallower":
             return dict(status="INCOMPLETE", reason="TIME_LIMIT", layer_sizes=layers[:2])
-        if case == "archive-disk-stop":
-            return dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers[:4],
-                        state_archive_failed_depth=3)
+        if case in ("archive-disk-stop", "archive-disk-longer"):
+            failed = 4 if case == "archive-disk-longer" else 3
+            return dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers[:failed + 1],
+                        state_archive_failed_depth=failed)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=layers,
                     states_sha256=str(device) if case == "disagree" else "shared")
 
@@ -923,10 +924,12 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert tokens[0] == tokens[1] and tokens[0][0] != tokens[0][1]
             return
         done = case in ("complete", "archive-complete", "archive-registry", "counts-registry")
-        backend = dense.backend if done else hashed.backend
-        assert report["layer_sizes"] == (layers if done else layers[:3])
+        longer = case == "archive-disk-longer"
+        retained_retry = done or longer
+        backend = dense.backend if retained_retry else hashed.backend
+        assert report["layer_sizes"] == (layers if done else layers[:5] if longer else layers[:3])
         assert report["cluster_memory_backend"] == (target / "states.json").read_text(encoding="utf-8") == backend
-        assert report["execution_selection"]["selected"] == ("ranked_dense" if done else first)
+        assert report["execution_selection"]["selected"] == ("ranked_dense" if retained_retry else first)
         if case in ("timeout", "balanced"):
             assert "capacity_recovery" not in report and len(admissions) == 1
             assert all(len(group) == 1 for group in launches)
@@ -934,8 +937,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         receipt = report["capacity_recovery"]
         if archive:
             locator = report["state_archive"]
-            assert locator == locators[2 if done else 1]
-            for d, n in enumerate(report["layer_sizes"]):
+            assert locator == locators[2 if retained_retry else 1]
+            if longer:
+                assert report["status"] == "INCOMPLETE" and report["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
+                assert receipt["completed_depth"] == 4 and receipt["archive_completed_through_depth"] == 3
+            expected = layers[:4] if longer else report["layer_sizes"]
+            assert locator["layer_sizes"] == expected
+            for d, n in enumerate(expected):
                 assert len(set(iter_archived_states(target, locator, d))) == n
             if case == "archive-quota":
                 assert receipt["blocked"] == "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
@@ -944,7 +952,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             for i in range(2):
                 held = sum(manifests[1, i][kind]["bytes"] for kind in ("states", "layers"))
                 assert quotas[2, i] == disk_cap - held
-            if done:
+            if retained_retry:
                 assert launches[1][1]["_external_attempt_token"] in locator["ranks"][1]["path"]
                 assert not Path(manifests[1, 1]["path"]).exists()
         assert admissions == [[8 << 30] * 2, [6 << 30] * 2]
