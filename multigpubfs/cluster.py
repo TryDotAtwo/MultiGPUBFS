@@ -735,7 +735,7 @@ class Cluster:
             registry = None
         if registry is not None and network:
             from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
-            from .profile_selection import (RegistryRecipe, cluster_hardware, cluster_rank_hardware,
+            from .profile_selection import (RegistryCatalogError, RegistryRecipe, cluster_hardware, cluster_rank_hardware,
                                             select_registry_recipe)
 
             # Inventory is required by either policy. Bound the optional phase separately.
@@ -759,13 +759,20 @@ class Cluster:
                         raise ProfileBudgetExpired("REGISTRY_RANK_HARDWARE_DEADLINE") from error
                     return cluster_hardware(metadata, inventory)
 
-                recipe, profile_status = select_registry_recipe(
-                    registry, graph, preset, native, env, capabilities, deadline,
-                    hardware=hardware, inventory=load_inventory,
-                    packet_address=self._packet_address if self.placement.packet_port is not None else None,
-                    catalog=active_catalog, save_all_states=save_all_states,
-                    archive_volumes=preflight.get("archive_volumes"),
-                )
+                try:
+                    recipe, profile_status = select_registry_recipe(
+                        registry, graph, preset, native, env, capabilities, deadline,
+                        hardware=hardware, inventory=load_inventory,
+                        packet_address=self._packet_address if self.placement.packet_port is not None else None,
+                        catalog=active_catalog, save_all_states=save_all_states,
+                        archive_volumes=preflight.get("archive_volumes"),
+                    )
+                except RegistryCatalogError as error:
+                    # Retire this request on every rank before raising to the
+                    # caller. A bad input catalog leaves healthy workers usable.
+                    refusal = {"registry_refusal": str(error)}
+                    self.store.put(prefix + "profile-selection", refusal)
+                    return refusal
                 resolved = None
                 if recipe is not None:
                     resolved = {"memory": dict(vars(recipe.memory), workers=vars(recipe.memory.workers)),
@@ -776,6 +783,8 @@ class Cluster:
             else:
                 # Only the coordinator may choose a recipe for this job.
                 profile = self.store.get(prefix + "profile-selection")
+                if "registry_refusal" in profile:
+                    return profile
                 profile_status = profile["receipt"]
                 if profile["recipe"] is not None:
                     from .memory_admission import TraversalMemory, WorkerPlan
@@ -1789,6 +1798,10 @@ class Cluster:
             if registry is not None:
                 job["profile_registry"] = registry
         report = self._dispatch(job, output)
+        if isinstance(report, dict) and "registry_refusal" in report:
+            from .profile_selection import RegistryCatalogError
+
+            raise RegistryCatalogError(report["registry_refusal"])
         if isinstance(report, dict) and orbit_request is not None and "orbit_refusal" in report:
             from ._topspin import FrontierUnavailable
 

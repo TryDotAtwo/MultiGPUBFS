@@ -33,6 +33,10 @@ class RegistryAdmissionRefused(RuntimeError):
     pass
 
 
+class RegistryCatalogError(RuntimeError):
+    """The caller's explicit catalog could not be loaded and verified."""
+
+
 def registry_recovery_selection(recipe, configs, execution, *, save_all_states=True):
     """Identify the stopped production plan without inheriting another plan's pilot or timing."""
     from .memory_admission import TraversalArm
@@ -485,6 +489,22 @@ def _load_catalog(spec, env):
     return json.loads(result.stdout)
 
 
+def _explicit_catalog(spec, env):
+    # Keep import failures separate from a later timeout while matching the
+    # verified catalog against the live ranks. The latter is an ordinary miss.
+    try:
+        catalog = _load_catalog(spec, env)
+    except ProfileBudgetExpired as error:
+        raise RegistryCatalogError("REGISTRY_CATALOG_DEADLINE") from error
+    except (OSError, ValueError, TypeError) as error:
+        raise RegistryCatalogError(f"REGISTRY_CATALOG_UNVERIFIED: {type(error).__name__}") from error
+    if not isinstance(catalog, dict):
+        raise RegistryCatalogError("REGISTRY_CATALOG_UNVERIFIED: missing catalog")
+    if "error" in catalog:
+        raise RegistryCatalogError(f"REGISTRY_CATALOG_UNVERIFIED: {catalog['error']}")
+    return catalog
+
+
 def load_activated_catalog(spec, env, graph, *, startup_deadline=None, save_all_states=False):
     """Read the saved default once, charging discovery to the optional phase."""
     from .execution_selection import selection_phase_deadline
@@ -529,7 +549,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
     try:
         with profile_budget(deadline):
             if catalog is None:
-                catalog = _load_catalog(spec, env)
+                catalog = (_explicit_catalog(spec, env) if spec["source"] is not None
+                           else _load_catalog(spec, env))
             profile_timeout(5)
             if catalog is None:
                 return None, None

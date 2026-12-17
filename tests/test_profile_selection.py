@@ -454,7 +454,7 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     assert policy["cross_backend_slowdown_status"] == ("UNVERIFIED" if drift or capacity_faster else bound)
 
 
-@pytest.mark.parametrize("mode", ["rolling", "metadata-timeout", "full-history", "legacy-placement"])
+@pytest.mark.parametrize("mode", ["rolling", "metadata-timeout", "full-history", "legacy-placement", "bad-pin"])
 def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypatch, registry_case, mode):
     case = registry_case
     metadata_timeout = mode == "metadata-timeout"
@@ -521,7 +521,11 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
         assert self is peers[0]
         with ThreadPoolExecutor(max_workers=2) as executor:
             tasks = [executor.submit(peer._run, job, output) for peer in peers]
-            return [task.result(timeout=6) for task in tasks]
+            results = [task.result(timeout=6) for task in tasks]
+            if mode == "bad-pin":
+                assert results[0] == results[1]
+                return results[0]
+            return results
 
     def native_launch(graph, output, **options):
         if output is None:
@@ -551,6 +555,12 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     monkeypatch.setattr(Cluster, "inventory", lambda self, native, env, device: by_device[device])
     monkeypatch.setattr(Cluster, "_dispatch", dispatch)
 
+    if mode == "bad-pin":
+        session = open_session(gpus=2, profile_registry=case["catalog"], profile_registry_sha256="0" * 64)
+        with pytest.raises(profile_selection.RegistryCatalogError, match="REGISTRY_CATALOG_UNVERIFIED"):
+            peers[0].traverse(session, case["graph"], tmp_path / "cluster", "balanced", None)
+        assert not plans and not fallback_admissions and not runs
+        return
     if metadata_timeout:
         session = open_session(gpus=2, profile_registry=case["catalog"], profile_registry_sha256=case["pin"])
     else:
@@ -794,7 +804,7 @@ def test_registry_replays_one_bank_hash_only_on_comparable_full_history(
 
 
 @pytest.mark.parametrize("catalog_source", ["local", "offline-cache", "remote"])
-def test_stalled_catalog_returns_to_startup_fallback(tmp_path, monkeypatch, registry_case, catalog_source):
+def test_stalled_explicit_catalog_stops_before_live_selection(tmp_path, monkeypatch, registry_case, catalog_source):
     remote = "https://github.com/test/profiles/releases/download/v1/catalog.json"
     source = str(registry_case["catalog"]) if catalog_source == "local" else remote
     digest = registry_case["pin"]
@@ -810,12 +820,12 @@ def test_stalled_catalog_returns_to_startup_fallback(tmp_path, monkeypatch, regi
         raise TimeoutExpired(command, timeout)
 
     monkeypatch.setattr(profile_selection.subprocess, "run", stopped_import)
-    recipe, status = profile_selection.select_registry_recipe(
-        {"source": source, "sha256": digest}, registry_case["graph"], "balanced", "fake-native", env,
-        registry_case["capabilities"], time.monotonic() + 0.5, hardware=lambda: pytest.fail("no catalog"),
-        inventory=lambda: pytest.fail("no catalog"), packet_address=None,
-    )
-    assert recipe is None and status["status"] == "REGISTRY_STARTUP_DEADLINE"
+    with pytest.raises(profile_selection.RegistryCatalogError, match="REGISTRY_CATALOG_DEADLINE"):
+        profile_selection.select_registry_recipe(
+            {"source": source, "sha256": digest}, registry_case["graph"], "balanced", "fake-native", env,
+            registry_case["capabilities"], time.monotonic() + 0.5, hardware=lambda: pytest.fail("no catalog"),
+            inventory=lambda: pytest.fail("no catalog"), packet_address=None,
+        )
 
 
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
