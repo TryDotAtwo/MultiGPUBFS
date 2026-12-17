@@ -189,7 +189,19 @@ def _compile(codec, check, product_type=_ProjectedProduct):
                         p, codec, projection, lift)
 
 
-def compile_affine_product(graph, check):
+def _factor_or_count(codec, check, product_type, traversal):
+    if codec is None:
+        return None
+    if traversal:
+        from .affine_hamming import certify_hamming
+
+        hamming = certify_hamming(codec, check, geometry._INDEPENDENT_SCAN_WORK)
+        if hamming is not None:
+            return hamming
+    return _compile(codec, check, product_type)
+
+
+def compile_affine_product(graph, check, *, traversal=False):
     """Try one bounded basis on a coupled matrix action. Never enumerate the hull."""
     if graph.generator_count < 2:
         return None
@@ -198,12 +210,12 @@ def compile_affine_product(graph, check):
         # the original signed-int64 matrix arithmetic. No scalar p**n ID is used.
         codec = compile_matrix_coordinates(graph, precompress=False, check=check,
                                            maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
-        return None if codec is None else _compile(codec, check)
+        return _factor_or_count(codec, check, _ProjectedProduct, traversal)
     except AffineBudgetExceeded:
         return None
 
 
-def compile_affine_phase_product(graph, check=None):
+def compile_affine_phase_product(graph, check=None, *, traversal=False):
     """Factor fully certified actions on cyclic words of a common prime period."""
     width, labels = graph.state_elements, graph.generator_count
     # Each variable phase occupies at least two physical positions. Bound
@@ -217,6 +229,6 @@ def compile_affine_phase_product(graph, check=None):
         codec = compile_cyclic_phase_coordinates(graph, check=check, maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
         if codec is None or codec.local_verification != "COMPLETE":
             return None
-        return _compile(codec, check, _PhaseProduct)
+        return _factor_or_count(codec, check, _PhaseProduct, traversal)
     except AffineBudgetExceeded:
         return None

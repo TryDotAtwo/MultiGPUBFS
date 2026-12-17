@@ -87,3 +87,30 @@ def test_seed_fixing_nonaffine_phase_table_is_ineligible():
     swap = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9]
     graph = GraphDefinition.permutation([joint, second, swap], [1, 0, 0, 0, 0] * 2)
     assert compile_affine_phase_product(graph) is None
+
+
+@pytest.mark.parametrize("p", (2, 3))
+def test_only_complete_axis_moves_certify_affine_hamming_layers(tmp_path, p):
+    from multigpubfs.affine_coordinates import compile_matrix_coordinates
+    from multigpubfs.affine_hamming import certify_hamming
+    from multigpubfs.workload_geometry import MatrixBlockProductLayers
+
+    # The last move x += y fixes the seed. It is allowed to change a
+    # coordinate conditional on another, but not two at once.
+    moves = [([1, 0, x, 0, 1, y, 0, 0, 1], p)
+             for a in range(1, p) for x, y in ((a, 0), (0, a))]
+    shear = ([1, 1, 0, 0, 1, 0, 0, 0, 1], p)
+    graph = GraphDefinition.matrix(3, 1, moves + [shear], [0, 0, 1])
+    oracle = graph.exact_layers(4)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+    assert result.execution_backend == "analytic_affine_hamming"
+    assert result.layer_sizes == [1, 2*(p-1), (p-1)**2]
+    for d, rows in enumerate(oracle):
+        assert set(result.iter_states(d)) == set(map(tuple, rows))
+    # A traversal-only distance proof cannot discard a conditional label
+    # for the path solver. The remaining action is not an independent product.
+    assert MatrixBlockProductLayers.compile(graph) is None
+    for invalid in (moves[:-1] + [shear], moves + [([1, 0, 1, 1, 1, 0, 0, 0, 1], p)]):
+        code = compile_matrix_coordinates(GraphDefinition.matrix(3, 1, invalid, [0, 0, 1]), precompress=False)
+        assert certify_hamming(code, None, 250_000) is None

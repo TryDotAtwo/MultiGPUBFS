@@ -3315,7 +3315,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
     modulus: int
 
     @classmethod
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, traversal=False):
         width = graph.state_elements
         if width > _INDEPENDENT_MAX_WIDTH or width * width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
             return None
@@ -3377,7 +3377,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             from .affine_product import compile_affine_product
 
             check()
-            return compile_affine_product(graph, check)
+            return compile_affine_product(graph, check, traversal=traversal)
         return plan
 
     @classmethod

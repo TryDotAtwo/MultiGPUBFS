@@ -72,6 +72,16 @@ compares this solver with the previous public automatic choice.
 
 ## Physical semantics
 
+For counts and archives, `analytic_affine_hamming` can also certify
+distances in the presence of conditional moves. It needs a basis for
+which all single-coordinate translations by nonzero field elements exist.
+Every other generator's shift and every column of its linear part minus
+identity must lie on one of these same lines, using a single line for
+that generator. Then each step changes at most one digit, and the
+unconditional translations achieve the number of nonzero digits.
+The conditional labels remain necessary for word enumeration. Path
+queries retain the original actions and use their own admission.
+
 External states must round-trip through the physical adapter and lie in the
 certified hull. Unused hull slots need not decode to valid physical states.
 Only actually reached states may be exported as graph vertices.
