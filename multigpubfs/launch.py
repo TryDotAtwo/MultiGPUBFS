@@ -1553,6 +1553,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     from .generic_session import path_workspace
     from .distributed_launch import _with_local_path_peak
     result=dict(result, native_workspace={'ranks':[path_workspace(job) for job in jobs]})
+    from .path_capacity import with_path_packet_geometry
+    result=with_path_packet_geometry(result,launch_config,native_env,graph.generator_count)
     return _with_local_path_peak(result,path_sample,len(devices))
    parts=[_receipt(output/f'rank-{rank}',digest) for rank in range(len(devices))]
    from .traversal_receipt import (merge_rank_traversal, merge_terminal_evidence,

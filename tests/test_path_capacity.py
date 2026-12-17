@@ -39,7 +39,7 @@ def test_local_path_replay_requires_unanimous_drained_memory_vote(tmp_path, monk
         assert command[1] == "graph-info"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         config = dict(graph_digest=graph.digest(), devices=[0, 1],
-                      plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
+                      plan=_compact_plan(2, 4096, graph.generator_count))
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
 
     def select(native, devices, env):
@@ -137,6 +137,10 @@ def test_local_path_replay_requires_unanimous_drained_memory_vote(tmp_path, monk
     assert result["status"] == "COMPLETE" and history["selected_attempt"] == 1
     assert "requested_queue_cap_rows" not in first
     assert history["attempts"][1]["requested_queue_cap_rows"] == 2048
+    assert "path_packet_plan" not in first
+    geometry = history["attempts"][1]["path_packet_plan"]
+    assert geometry["planned_batch_parents"] == geometry["producer_capacity_rows"] == 4096
+    assert geometry["planned_queue_rows"] == geometry["admitted_queue_rows"] == 2048
     if window:
         assert path_capacity.window_root(output, result) == output / "mapped-index"
     else:
@@ -858,6 +862,11 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if attempts == 2:
             assert history["attempts"][0]["admitted_queue_rows"] == 4096
             assert history["attempts"][1]["requested_queue_cap_rows"] == 2048
+            # A native build admitting the full batch still applies the
+            # requested queue limit in the arena. Report both quantities.
+            packet = history["attempts"][1]["path_packet_plan"]
+            assert packet["planned_queue_rows"] == 4096 and packet["admitted_queue_rows"] == 2048
+            assert packet["producer_capacity_rows"] == 4096 and packet["additional_reserve_bytes"] == 256 << 20
         assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == 960 << 20
         if scenario == "cold_risk_expired":
             assert not jobs and result["stop_reason"] == "TIME_LIMIT"

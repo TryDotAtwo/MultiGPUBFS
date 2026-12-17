@@ -2155,6 +2155,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       # Rank-local NVML samples must not enter the witness/coverage consensus.
       peak=_physical_peak_fields([reply['production_peak'] for reply in replies])
       if peak:result=dict(result,production_gpu_memory=peak)
+      from .path_capacity import with_path_packet_geometry
+      result=with_path_packet_geometry(result,config,phase_env,graph.generator_count)
       store.put(label+'/result',dict(result,native_workspace=workspaces))
      result=store.get(label+'/result')
      store.put(label+f'/consumed/{rank}',True)

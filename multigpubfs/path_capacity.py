@@ -71,20 +71,13 @@ def _observation(native, env, output, window, remaining, generator_count):
     return row
 
 
-def _admitted_packet_rows(output, initial, world, generators):
-    """Recover the first compact queue bound, including the post-admission arena cap."""
-    from .metadata_io import read_json
-
-    # Both launchers keep the worker's configuration next to the retained
-    # generation. Path rank plans must agree on batch, queue and transport.
-    try:
-        config = read_json(Path(output) / "launch.json")
-    except (OSError, ValueError):
-        return None
+def _packet_geometry(config, env, world, generators):
+    """The agreed raw packet layout. This is not a count of bytes touched."""
     plan = config.get("plan") if isinstance(config, dict) else None
-    if (not isinstance(plan, dict) or plan.get("world") != world or not 2 <= world <= 128
+    if (not isinstance(plan, dict) or type(world) is not int or not 2 <= world <= 128
+            or type(generators) is not int or generators <= 0 or plan.get("world") != world
             or plan.get("compact_transport") is not True or plan.get("compact_packet_slots") != 3
-            or plan.get("compact_receive_slots") != 3):
+            or plan.get("compact_receive_slots") != 3 or "MGBFS_SEGMENT_TEST_QUEUE_CAP" in env):
         return None
     batch, rows = plan.get("batch"), plan.get("queue_capacity")
     if type(batch) is not int or type(rows) is not int or not 0 < batch * generators < 1 << 31:
@@ -94,7 +87,59 @@ def _admitted_packet_rows(output, initial, world, generators):
     # whole parents, not the packet. arena.rs applies min(plan, env cap).
     if rows != max(generators, (batch * generators + world - 1) // world):
         return None
-    return min(rows, int(initial["env"].get(_QUEUE_CAP, rows)))
+    cap = min(rows, int(env.get(_QUEUE_CAP, rows)))
+    # PacketRuntime::new sizes the producer independently of TX and RX.
+    # Route scratch admission may further lower the number of active parents.
+    row_budget = min(cap * min(world, 4), 0x7fff_fffe)
+    parents = min(batch, max(1, row_budget // generators))
+    geometry = dict(world=world, generators=generators, planned_batch_parents=batch,
+                    planned_queue_rows=rows, admitted_queue_rows=cap,
+                    producer_capacity_rows=parents * generators,
+                    tx_slots=plan["compact_packet_slots"], rx_slots=plan["compact_receive_slots"],
+                    route_lookahead=plan.get("compact_route_lookahead", False))
+    for key in ("elements", "state_bytes", "shards"):
+        if key in plan:
+            geometry[key] = plan[key]
+    for key in ("additional_reserve_bytes", "path_workspace_bytes", "shared_path_queue_bytes"):
+        if key in config:
+            geometry[key] = config[key]
+    for section, key, field in (
+        ("rank_plans", "device_bytes", "plan_device_bytes_by_rank"),
+        ("rank_plans", "capacity", "plan_capacity_by_rank"),
+        ("inventory", "free_bytes", "free_bytes_by_rank"),
+    ):
+        entries = config.get(section)
+        if isinstance(entries, list) and len(entries) == world and all(
+            isinstance(entry, dict) and type(entry.get(key)) is int for entry in entries
+        ):
+            geometry[field] = [entry[key] for entry in entries]
+    return geometry
+
+
+def with_path_packet_geometry(receipt, config, env, generators):
+    """Attach only after the workers agree, before publishing the result."""
+    if (env.get("MGBFS_GENERIC_PATH_MAXMEMORY") != "1"
+            or receipt.get("native_storage") not in ("SEGMENTED_BATCH_HASH", "SEGMENTED_LAYER_BATCH_HASH")
+            or receipt.get("native_exchange") != "COMPACT_PACKET"):
+        return receipt
+    geometry = _packet_geometry(config, env, config["plan"].get("world"), generators)
+    return receipt if geometry is None else dict(receipt, path_packet_plan=geometry)
+
+
+def _admitted_packet_rows(output, initial, world, generators, first):
+    """A drained worker may have reached queue setup without a path receipt."""
+    from .metadata_io import read_json
+
+    geometry = first.get("path_packet_plan")
+    if geometry is None:
+        try:
+            config = read_json(Path(output) / "launch.json")
+        except (OSError, ValueError):
+            return None
+        geometry = _packet_geometry(config, initial["env"], world, generators)
+    if not geometry or geometry["world"] != world or geometry["generators"] != generators:
+        return None
+    return geometry["admitted_queue_rows"]
 
 
 def _proposal(rows, window, first, bidirectional):
@@ -145,7 +190,7 @@ def _requested_limits(plan):
 def _attempt(result):
     attempt = {key: result[key] for key in (
         "status", "stop_reason", "native_path_admission", "d_min", "search_confirmed_through_depth",
-        "native_search_depths", "graph_completed_through_depth", "production_gpu_memory",
+        "native_search_depths", "graph_completed_through_depth", "production_gpu_memory", "path_packet_plan",
     ) if key in result}
     if "ranks" in result:
         attempt["lineage_peak_bytes_by_rank"] = [rank["lineage_peak_bytes"] for rank in result["ranks"]]
@@ -364,7 +409,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
             requested = initial["env"].get(_QUEUE_CAP)
             previous = int(requested) if requested is not None else None
         else:
-            previous = _admitted_packet_rows(output, initial, world, generator_count)
+            previous = _admitted_packet_rows(output, initial, world, generator_count, first)
             if previous is None:
                 observation = {"blocked": "PACKET_PLAN_UNVERIFIED"}
             else:
