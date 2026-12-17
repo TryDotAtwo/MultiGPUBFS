@@ -2475,6 +2475,28 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
             return False
+    elif selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection.get("resident_coordinate_plan"):
+        # There was no comparable isolated timing. Bind the live launch to
+        # the certified plan and to the independent bounded prefix only.
+        witness = selection["resident_coordinate_plan"]
+        selection["production_performance_status"] = "UNVERIFIED"
+        if (coordinate_phase is None or coordinate_phase["generation"] == "materialized"
+                or witness.get("candidate") != selected or witness.get("rank_domain") != coordinate_domain
+                or selection.get("attempts") or not oracle_sizes or not actual or actual[0] != 1
+                or sum(actual) > coordinate_domain or not _rank_geometry(report) or _partial_admission(report)
+                or not _covers_declared_ranks(report, len(report["rank_plans"]))
+                or witness.get("save_all_states") is not (requested_contract == "STATE_ARCHIVE")):
+            return False
+        if requested_contract == "STATE_ARCHIVE":
+            archive = report.get("state_archive")
+            valid = (isinstance(archive, dict) and archive.get("layer_sizes") == list(actual)
+                     and archive.get("completed_through_depth") == len(actual) - 1
+                     and (not complete or archive.get("archive_status") == "COMPLETE"))
+            selection["production_archive_prefix_confirmed"] = valid
+            if not valid:
+                return False
+        selection["reference_layers_checked"] = min(len(oracle_sizes), len(actual))
+        return True
     elif selection["status"] == "CAPACITY_REPLANNED" and selection.get("reused"):
         from .recovery_profile import confirm_recovery_profile
 

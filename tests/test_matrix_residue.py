@@ -1,0 +1,153 @@
+"""Independent checks of a closed matrix box over a ring with zero divisors."""
+
+import pytest
+
+from multigpubfs import GraphDefinition
+from multigpubfs.affine_coordinates import AffineBudgetExceeded
+from multigpubfs.matrix_residue import MatrixResidueCoordinates, compile_matrix_residue
+
+
+def fixture():
+    # Only entry 2 changes at the seed. The shear fixes the seed and then
+    # changes entry 0. Its dependency never propagates to the second column.
+    shift = [1, 0, 0, 0, 1, 2, 0, 0, 1]
+    shear = [1, -1, 0, 0, 1, 0, 0, 0, 1]
+    loop = [1, 0, 0, 0, 1, 0, 0, 6, 1]
+    return GraphDefinition.matrix(3, 2, [(g, 6) for g in (shift, shear, shear, loop)],
+                                  [2, 1, 0, 0, 1, 0], generator_names=["add", "sub", "alias", "loop"])
+
+
+def test_authorize_only_direct_resident_archive_with_matching_native_capability(monkeypatch):
+    from time import monotonic
+    from multigpubfs import generic_session, memory_admission as ma
+    from multigpubfs.launch import _check_affine_matrix_receipt
+    from multigpubfs.production_selection import resident_coordinate_plan
+
+    q = (1 << 25) + 32
+    graph = GraphDefinition.matrix(2, 1, [([2, bit, 0, 1], q) for bit in (0, 1)], [0, 1])
+    ranks = [dict(device=i, free_bytes=640 << 20, additional_reserve_bytes=256 << 20,
+                  cold_additional_reserve_bytes=2 << 30, nccl_warmed=True) for i in range(2)]
+    codec = ma.MATRIX_RESIDUE_COORDINATES
+    caps = {k: True for k in (
+        ma.BITMAP_AFFINE_ABI, ma.BITMAP_MIXED_WIDE_ABI, "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+        "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+        "segmented_packet_transport_v1", "bitmap_dense_product_archive_v1")}
+
+    def candidate(env):
+        return ma.automatic_affine_coordinates(
+            graph, "maxmemory", caps, env, {}, lambda: ranks, adapter=codec.worker_value,
+            compact_allowed=True, save_all_states=True)
+
+    assert candidate({}) is None
+    caps[codec.capability] = True
+    assert candidate({"MGBFS_DENSE_PRODUCT_RANK": "0"}) is None
+    arm = candidate({})
+    assert arm.rank_domain == q and arm.recipe.generation == "direct"
+    assert arm.memory.workers.affine_coordinates == "matrix-residue"
+    assert arm.recipe.certificate["pivot_columns"] == [0]
+    assert arm.recipe.certificate["move_deltas"] == [[0], [1]]
+    assert arm.recipe.certificate["move_linear"] == [[[2]], [[2]]]
+    key = arm.recipe.candidate
+    opts = dict(native="native", devices=[0, 1], prepare={key: lambda: {}},
+                deadline=monotonic() + 60, save_all_states=True)
+    monkeypatch.setattr(generic_session, "owner_pilot_selection", lambda *args: ("resident",))
+    assert resident_coordinate_plan({key: arm}, {key: False}, ranks, **opts) is None
+    proof = resident_coordinate_plan({key: arm}, {key: True}, ranks, **opts)[1]
+    assert proof["plane_bytes_by_rank"] == [24 * ((q // 2 + 63) // 64)] * 2
+    assert proof["speed_status"] == "UNVERIFIED"
+    receipts = [dict(bitmap_coordinate_codec=codec.receipt_codec, bitmap_domain=q,
+                     bitmap_affine_coordinates=arm.recipe.certificate) for _ in ranks]
+    _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)
+    receipts[1]["bitmap_affine_coordinates"] = dict(arm.recipe.certificate, modulus=7)
+    with pytest.raises(RuntimeError, match="RECEIPT_MISMATCH"):
+        _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)
+
+
+def test_closed_box_preserves_each_label_and_each_physical_column():
+    graph = fixture()
+    plan = compile_matrix_residue(graph)
+    assert isinstance(plan, MatrixResidueCoordinates)
+    assert plan.labels == tuple(graph.generator_names)
+    identity = [[1, 0], [0, 1]]
+    shear = [[1, 5], [0, 1]]
+    assert plan.certificate() == {
+        "adapter": "matrix-residue", "domain_kind": "closed-modular-box", "modulus": 6,
+        "origin": graph.start, "pivot_columns": [0, 2],
+        "basis": [[1, 0, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]],
+        "move_linear": [identity, shear, shear, identity],
+        "move_deltas": [[0, 2], [0, 0], [0, 0], [0, 0]],
+        "domain": 36, "full_reachable_orbit_certified": False,
+    }
+    assert not hasattr(plan, "prime") and not plan.full_orbit
+    assert plan.encode(graph.start) == 0 and plan.step(0, 0) == 12
+    for code in range(plan.domain):
+        state = plan.decode(code)
+        assert state == ((2 + code % 6) % 6, 1, code // 6, 0, 1, 0)
+        assert plan.encode(state) == code
+        for g in range(graph.generator_count):
+            assert list(plan.decode(plan.step(code, g))) == graph.successor(list(state), g)
+    layers = graph.exact_layers(plan.domain)
+    assert sum(map(len, layers)) == 9 < plan.domain
+    frontier, seen = {0}, {0}
+    for layer in layers:
+        assert {plan.decode(i) for i in frontier} == set(map(tuple, layer))
+        frontier = {plan.step(i, g) for i in frontier for g in range(graph.generator_count)} - seen
+        seen.update(frontier)
+    assert not frontier
+
+
+def test_zero_dimensional_box_and_external_validation():
+    plan = compile_matrix_residue(GraphDefinition.matrix(1, 1, [([4], 9)], [3]))
+    assert plan.domain == 1 and plan.step(0, 0) == 0 and plan.decode(0) == (3,)
+    assert not plan.full_orbit and plan.pivot_columns == ()
+    with pytest.raises(ValueError, match="OUTSIDE_MATRIX_RESIDUE_BOX"):
+        plan.encode([2])
+    with pytest.raises(ValueError):
+        plan.decode(1)
+    with pytest.raises(ValueError):
+        plan.step(0, True)
+    with pytest.raises(ValueError):
+        plan.step(0, 1)
+    with pytest.raises(ValueError):
+        compile_matrix_residue(fixture()).encode([8, 1, 0, 0, 1, 0])
+
+
+@pytest.mark.parametrize("graph", [
+    GraphDefinition.permutation([[1, 0]], [0, 1]),
+    GraphDefinition.matrix(1, 1, [([2], 0)], [1]),
+    GraphDefinition.matrix(1, 1, [([2], 2)], [1]),
+    GraphDefinition.matrix(1, 1, [([2], 257)], [1]),
+    GraphDefinition.matrix(1, 1, [([2], 1 << 31)], [1]),
+    GraphDefinition.matrix(1, 1, [([2], 4), ([3], 6)], [1]),
+    GraphDefinition.matrix(1, 1, [([2], 4)], [-1]),
+    GraphDefinition.matrix(1, 1, [([2], 4)], [4]),
+    GraphDefinition.matrix(1, 1, [([1 << 62], 4)], [0]),
+    GraphDefinition.matrix(1, 65, [([2], 4)], [1] + [0]*64),
+])
+def test_unsupported_arithmetic_or_width(graph):
+    assert compile_matrix_residue(graph) is None
+
+
+def test_native_size_and_program_limits_keep_duplicate_labels():
+    def compile_case(cols, labels):
+        return compile_matrix_residue(GraphDefinition.matrix(1, cols, [([2], 4)] * labels, [1]*cols))
+
+    ok = compile_case(31, 8)
+    assert ok.domain == 1 << 62 and len(ok.move_linear) == 8
+    assert compile_case(31, 9) is None  # 4 + 9 * (31 + 31**2) words
+    assert compile_case(32, 1) is None  # size 2**64 overflows even though every ID fits
+
+
+def test_budget_exception_never_returns_a_partial_box():
+    with pytest.raises(AffineBudgetExceeded, match="DEADLINE"):
+        compile_matrix_residue(fixture(), deadline=0)
+    calls = 0
+
+    def check():
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise AffineBudgetExceeded("interrupted")
+
+    with pytest.raises(AffineBudgetExceeded, match="interrupted"):
+        compile_matrix_residue(fixture(), check=check)

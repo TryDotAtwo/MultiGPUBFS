@@ -25,6 +25,8 @@ const MAX_PROGRAM: usize = 8192;
 #[derive(Clone, Debug)]
 enum Physical {
     Canonical,
+    // Same physical i64 layout, but no field or orbit certificate.
+    Residue,
     Structural(structural::MatrixStructure),
     Alphabet(Vec<i64>),
     Phases {
@@ -86,6 +88,12 @@ fn is_prime(p: u32) -> bool {
 }
 fn addmul(a: u32, b: u32, c: u32, p: u32) -> u32 {
     ((u64::from(a) + u64::from(b) * u64::from(c)) % u64::from(p)) as u32
+}
+fn row_may_wrap(row: &[i64], modulus: u32) -> bool {
+    row.iter()
+        .try_fold(0u128, |s, &v| s.checked_add(u128::from(v.unsigned_abs())))
+        .and_then(|s| s.checked_mul(u128::from(modulus - 1)))
+        .map_or(true, |v| v > i64::MAX as u128)
 }
 fn matvec(
     a: &[Vec<u32>],
@@ -246,6 +254,7 @@ impl AffineRank {
         match std::env::var("MGBFS_DENSE_AFFINE_COORDINATES").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
             Ok("matrix") => Ok(Some("matrix")),
+            Ok("matrix-residue") => Ok(Some("matrix-residue")),
             Ok("matrix-structural") => Ok(Some("matrix-structural")),
             Ok("cyclic") => Ok(Some("cyclic")),
             Ok("permutation") => Ok(Some("permutation")),
@@ -257,6 +266,9 @@ impl AffineRank {
         // structural model's much smaller affine ambient / packed HASH key.
         if graph.start.len() > MAX_WIDTH {
             return Err("BITMAP_AFFINE_PHYSICAL_WIDTH_LIMIT");
+        }
+        if adapter == "matrix-residue" {
+            return Self::from_coordinates(AffineCoordinates::residue_box(graph)?);
         }
         Self::from_coordinates(AffineCoordinates::compile(graph, adapter)?)
     }
@@ -276,6 +288,131 @@ impl AffineRank {
 }
 
 impl AffineCoordinates {
+    /// A closed coordinate box over Z/qZ. Only the dense direct push ABI
+    /// calls this constructor. Never send a composite modulus to field reduction.
+    fn residue_box(graph: &GraphDefinitionV2) -> Result<Self, &'static str> {
+        let GraphAction::Matrix {
+            rows,
+            cols,
+            generators,
+        } = &graph.action
+        else {
+            return Err("BITMAP_AFFINE_ADAPTER_ACTION_MISMATCH");
+        };
+        let (rows, cols) = (*rows as usize, *cols as usize);
+        let width = graph.start.len();
+        if !(1..=64).contains(&width)
+            || rows.checked_mul(cols) != Some(width)
+            || generators.is_empty()
+            || generators.len() != graph.generator_names.len()
+        {
+            return Err("BITMAP_MATRIX_RESIDUE_DIMENSION_LIMIT");
+        }
+        let q = generators[0].modulo;
+        if !(2..(1 << 31)).contains(&q)
+            || is_prime(q)
+            || generators.iter().any(|g| g.modulo != q)
+            || graph.start.iter().any(|&v| v < 0 || v >= i64::from(q))
+        {
+            return Err("BITMAP_MATRIX_RESIDUE_CANONICAL_COMPOSITE");
+        }
+        let mut budget = Budget(MAX_WORK);
+        budget.charge(
+            (width * rows)
+                .checked_mul(generators.len())
+                .ok_or("BITMAP_AFFINE_COMPILE_WORK_LIMIT")?,
+        )?;
+        let origin: Vec<_> = graph.start.iter().map(|&v| v as u32).collect();
+        let mut dependents = [0u64; 64];
+        let mut variable = 0u64;
+        let mut biases = Vec::with_capacity(generators.len());
+        for g in generators {
+            if g.matrix.len() != rows * rows
+                || g.matrix.chunks_exact(rows).any(|row| row_may_wrap(row, q))
+            {
+                return Err("BITMAP_AFFINE_MATRIX_WRAP_PROOF");
+            }
+            let mut bias = Vec::with_capacity(width);
+            for dst in 0..width {
+                let mut image = 0;
+                for k in 0..rows {
+                    let src = k * cols + dst % cols;
+                    let a = g.matrix[(dst / cols) * rows + k].rem_euclid(i64::from(q)) as u32;
+                    if a != 0 {
+                        dependents[src] |= 1u64 << dst;
+                        image = addmul(image, a, origin[src], q);
+                    }
+                }
+                if image != origin[dst] {
+                    variable |= 1u64 << dst;
+                }
+                bias.push((image + q - origin[dst]) % q);
+            }
+            biases.push(bias);
+        }
+        // For an omitted destination every seed displacement vanishes and
+        // every coefficient from a variable source is zero modulo q. Hence
+        // that coordinate remains exactly at its original value for all words.
+        let mut pending = variable;
+        while pending != 0 {
+            let src = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            pending |= dependents[src] & !variable;
+            variable |= dependents[src];
+        }
+        let pivot_columns: Vec<_> = (0..width)
+            .filter(|&i| variable & (1u64 << i) != 0)
+            .collect();
+        let r = pivot_columns.len();
+        if generators.len() * r * (r + 1) + 4 > MAX_PROGRAM {
+            return Err("BITMAP_MATRIX_RESIDUE_PROGRAM_LIMIT");
+        }
+        budget.charge(r * width + generators.len() * r * (r + 1))?;
+        let basis = pivot_columns
+            .iter()
+            .map(|&i| {
+                let mut row = vec![0; width];
+                row[i] = 1;
+                row
+            })
+            .collect();
+        let move_deltas = biases
+            .iter()
+            .map(|bias| pivot_columns.iter().map(|&i| bias[i]).collect())
+            .collect();
+        let move_linear = generators
+            .iter()
+            .map(|g| {
+                pivot_columns
+                    .iter()
+                    .map(|&dst| {
+                        pivot_columns
+                            .iter()
+                            .map(|&src| {
+                                if src % cols == dst % cols {
+                                    g.matrix[dst / cols * rows + src / cols]
+                                        .rem_euclid(i64::from(q))
+                                        as u32
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            prime: q,
+            origin,
+            pivot_columns,
+            basis,
+            move_linear,
+            move_deltas,
+            physical: Physical::Residue,
+        })
+    }
+
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
         let width = graph.start.len();
         if width == 0 || graph.generator_names.is_empty() {
@@ -315,15 +452,7 @@ impl AffineCoordinates {
                 let mut maps = Vec::new();
                 for g in generators {
                     if g.matrix.len() != rows * rows
-                        || (p != 2
-                            && g.matrix.chunks_exact(rows).any(|row| {
-                                row.iter()
-                                    .try_fold(0u128, |s, &v| {
-                                        s.checked_add(u128::from(v.unsigned_abs()))
-                                    })
-                                    .and_then(|s| s.checked_mul(u128::from(p - 1)))
-                                    .map_or(true, |v| v > i64::MAX as u128)
-                            }))
+                        || (p != 2 && g.matrix.chunks_exact(rows).any(|row| row_may_wrap(row, p)))
                     {
                         return Err("BITMAP_AFFINE_MATRIX_WRAP_PROOF");
                     }
@@ -618,6 +747,9 @@ impl AffineCoordinates {
         })
     }
     pub(crate) fn full_orbit(&self) -> bool {
+        if matches!(self.physical, Physical::Residue) {
+            return false;
+        }
         self.move_linear.iter().all(|m| {
             m.iter()
                 .enumerate()
@@ -627,6 +759,7 @@ impl AffineCoordinates {
     pub(crate) fn adapter(&self) -> &'static str {
         match self.physical {
             Physical::Canonical => "matrix-left-gx",
+            Physical::Residue => "matrix-residue",
             Physical::Structural(_) => "matrix-structural",
             Physical::Alphabet(_) => "permutation-symbols",
             Physical::Phases { .. } => "cyclic-complete-local-tables",
@@ -647,7 +780,7 @@ impl AffineCoordinates {
     pub(crate) fn decode_digits(&self, digits: &[u32]) -> Result<Vec<i64>, &'static str> {
         let x = self.ambient_digits(digits)?;
         match &self.physical {
-            Physical::Canonical => Ok(x.into_iter().map(i64::from).collect()),
+            Physical::Canonical | Physical::Residue => Ok(x.into_iter().map(i64::from).collect()),
             Physical::Structural(model) => model.decode(&x, self.prime),
             Physical::Alphabet(symbols) => x
                 .into_iter()
@@ -673,7 +806,7 @@ impl AffineCoordinates {
     fn physical_coordinates(&self, state: &[i64]) -> Result<Vec<u32>, &'static str> {
         let x: Vec<u32> = match &self.physical {
             Physical::Structural(model) => model.encode(state, self.prime)?,
-            Physical::Canonical => state
+            Physical::Canonical | Physical::Residue => state
                 .iter()
                 .map(|&v| {
                     if v >= 0 && v < i64::from(self.prime) {
@@ -811,7 +944,7 @@ impl AffineRank {
 impl AffineCoordinates {
     fn source_device_layout(&self, layout: Option<&layout::Layout>) -> (Vec<i64>, Vec<u32>, u32) {
         let (kind, k, symbols) = match &self.physical {
-            Physical::Canonical => (0, 0, vec![0]),
+            Physical::Canonical | Physical::Residue => (0, 0, vec![0]),
             Physical::Structural(model) => (3, model.physical_width() as u32, vec![0]),
             Physical::Alphabet(symbols) => (1, symbols.len() as u32, symbols.clone()),
             Physical::Phases { start, .. } => (2, start.len() as u32, start.clone()),
@@ -863,7 +996,14 @@ impl AffineRank {
         self.coordinates.source_device_layout(self.layout.as_ref())
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
-        let mut value = serde_json::json!({"prime":self.prime,"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"domain_kind":"invariant-affine-hull","full_reachable_orbit_certified":self.full_orbit()});
+        let mut value = serde_json::json!({"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"full_reachable_orbit_certified":self.full_orbit()});
+        if matches!(self.physical, Physical::Residue) {
+            value["modulus"] = self.prime.into();
+            value["domain_kind"] = "closed-modular-box".into();
+        } else {
+            value["prime"] = self.prime.into();
+            value["domain_kind"] = "invariant-affine-hull".into();
+        }
         if let Physical::Structural(model) = &self.physical {
             value["matrix_structure"] = model.describe();
             value["device_metadata_words"] = self.device_layout().1.len().into();
@@ -878,6 +1018,8 @@ impl AffineRank {
             "affine-layout-v1"
         } else if matches!(self.physical, Physical::Structural(_)) {
             "matrix-structural-affine-v1"
+        } else if matches!(self.physical, Physical::Residue) {
+            "matrix-residue-v1"
         } else {
             "affine-coordinates-v1"
         }
@@ -1500,6 +1642,167 @@ mod tests {
             assert!(plan.rank(&outside).is_err());
         }
     }
+    #[test]
+    fn matrix_residue_push_has_the_exact_i64_archive_codec_and_label_order() {
+        let q = (1u32 << 25) + 32;
+        let graph = make_graph(
+            vec![0, 1],
+            GraphAction::Matrix {
+                rows: 2,
+                cols: 1,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: vec![2, 0, 0, 1],
+                        modulo: q,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![2, 1, 0, 1],
+                        modulo: q,
+                    },
+                ],
+            },
+        );
+        graph.validate().unwrap();
+        let plan = AffineRank::compile(&graph, "matrix-residue").unwrap();
+        assert_eq!(plan.codec_name(), "matrix-residue-v1");
+        assert_eq!(
+            plan.describe(),
+            serde_json::json!({
+                "adapter": "matrix-residue", "modulus": q, "origin": [0,1],
+                "domain_kind": "closed-modular-box", "domain": q,
+                "pivot_columns": [0], "basis": [[1,0]],
+                "move_deltas": [[0],[1]], "move_linear": [[[2]],[[2]]],
+                "full_reachable_orbit_certified": false,
+            })
+        );
+        let program = plan.transition_program().unwrap();
+        let q = u64::from(q);
+        assert_eq!(program, vec![u64::MAX, q, 1, 2, 0, 2, 1, 2]);
+        for rank in [0, 1, 63, 64, q / 2 - 1, q / 2, q - 1] {
+            let state = vec![rank as i64, 1];
+            assert_eq!(decode_flat(&plan, rank).unwrap(), state);
+            assert_eq!(rank_flat(&plan, &state).unwrap(), rank);
+            for label in 0..2 {
+                let child = graph.successor(&state, label).unwrap();
+                let child_rank = step(&program, label, rank);
+                assert_eq!(child_rank, plan.rank(&child).unwrap());
+                assert_eq!(decode_flat(&plan, child_rank).unwrap(), child);
+            }
+        }
+        assert!(plan.rank(&[0, 0]).is_err());
+        assert!(plan.sparse_program().is_err());
+        assert!(plan.binary_program().is_err());
+        assert!(plan.with_layout("{}", 2).is_err());
+        assert!(PackedAffine::compile(&graph, "matrix-residue").is_err());
+        assert!(AffineRank::compile(&graph, "matrix").is_err());
+    }
+
+    #[test]
+    fn residue_closure_preserves_frozen_columns_and_does_not_certify_reachability() {
+        // The first generator fixes the seed. The second changes y by -2,
+        // exposing x' = x + 2y. The 6x in the last row always vanishes.
+        let graph = make_graph(
+            vec![1, 0, 0, 0, 1, 0],
+            GraphAction::Matrix {
+                rows: 3,
+                cols: 2,
+                generators: vec![
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 2, 0, 0, 1, 0, 6, 0, 1],
+                        modulo: 6,
+                    },
+                    MatrixGeneratorV2 {
+                        matrix: vec![1, 0, 0, 0, 1, -2, 0, 0, 1],
+                        modulo: 6,
+                    },
+                ],
+            },
+        );
+        graph.validate().unwrap();
+        let plan = AffineRank::compile(&graph, "matrix-residue").unwrap();
+        assert_eq!(plan.pivot_columns, vec![0, 2]);
+        assert_eq!(plan.size(), 36);
+        assert!(!plan.full_orbit());
+        let program = plan.transition_program().unwrap();
+        for code in 0..plan.size() {
+            let state = decode_flat(&plan, code).unwrap();
+            assert_eq!(plan.rank(&state).unwrap(), code);
+            for label in 0..graph.generator_count() {
+                assert_eq!(
+                    plan.unrank(step(&program, label, code)).unwrap(),
+                    graph.successor(&state, label).unwrap()
+                );
+            }
+        }
+        let mut seen = BTreeSet::from([0]);
+        let mut queue = VecDeque::from([0]);
+        while let Some(rank) = queue.pop_front() {
+            for label in 0..graph.generator_count() {
+                let next = step(&program, label, rank);
+                if seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 9);
+        let shift = make_graph(
+            vec![0, 1],
+            GraphAction::Matrix {
+                rows: 2,
+                cols: 1,
+                generators: vec![MatrixGeneratorV2 {
+                    matrix: vec![1, 2, 0, 1],
+                    modulo: 6,
+                }],
+            },
+        );
+        assert!(!AffineRank::compile(&shift, "matrix-residue")
+            .unwrap()
+            .full_orbit());
+    }
+
+    #[test]
+    fn residue_rejects_invalid_or_unrepresentable_actions_before_lowering() {
+        let compile = |seed: Vec<i64>, coefficient: i64, a: u32, b: u32| {
+            let graph = make_graph(
+                seed.clone(),
+                GraphAction::Matrix {
+                    rows: 1,
+                    cols: seed.len() as u32,
+                    generators: vec![
+                        MatrixGeneratorV2 {
+                            matrix: vec![coefficient],
+                            modulo: a,
+                        },
+                        MatrixGeneratorV2 {
+                            matrix: vec![2],
+                            modulo: b,
+                        },
+                    ],
+                },
+            );
+            AffineRank::compile(&graph, "matrix-residue")
+        };
+        for q in [0, 1, 2, 7, 1 << 31] {
+            assert!(compile(vec![1], 3, q, q).is_err());
+        }
+        assert!(compile(vec![1], 3, 6, 9).is_err());
+        assert!(compile(vec![-1], 3, 6, 6).is_err());
+        assert!(compile(vec![6], 3, 6, 6).is_err());
+        assert!(compile(vec![0; 65], 3, 6, 6).is_err());
+        assert_eq!(
+            compile(vec![1], i64::MIN, 6, 6).unwrap_err(),
+            "BITMAP_AFFINE_MATRIX_WRAP_PROOF"
+        );
+        assert_eq!(
+            compile(vec![1; 3], 2, 1 << 30, 1 << 30).unwrap_err(),
+            "BITMAP_AFFINE_DOMAIN_OVERFLOW"
+        );
+        let mut last = vec![0; 64];
+        last[63] = 1;
+        assert_eq!(compile(last, 2, 6, 6).unwrap().pivot_columns, vec![63]);
+    }
+
     #[test]
     fn matrix_closure_creates_nonseed_unitriangular_direction() {
         let identity = vec![1, 0, 0, 0, 1, 0, 0, 0, 1];

@@ -357,7 +357,12 @@ MATRIX_STRUCTURAL_COORDINATES = DenseCoordinateCodec(
     "bitmap_affine_coordinates", "matrix-structural",
     generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
 )
-AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
+MATRIX_RESIDUE_COORDINATES = DenseCoordinateCodec(
+    "ranked_dense_matrix_residue", "bitmap_dense_matrix_residue_v1", DENSE_AFFINE_ENV,
+    "affine_coordinates", "matrix-residue-v1", "CERTIFIED_MODULAR_COORDINATE_BOX",
+    "bitmap_affine_coordinates", "matrix-residue",
+)
+AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES, MATRIX_RESIDUE_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
@@ -391,6 +396,9 @@ def _normal_geometry_recipe(recipe):
 
 def coordinate_dense_recipes(codec):
     """Finite executable generation/frontier products for a negotiated exact codec."""
+    if codec is MATRIX_RESIDUE_COORDINATES:
+        direct = DenseTraversalRecipe(codec.candidate, codec, "direct")
+        return {plan.candidate: plan for plan in (direct, _normal_geometry_recipe(direct))}
     templates = (
         DenseTraversalRecipe(codec.candidate, codec, None),
         DenseTraversalRecipe(f"{codec.candidate}_materialized", codec, "materialized"),
@@ -1324,6 +1332,10 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
             coordinates = None if bridge is None else bridge.coordinates
         elif adapter == "matrix":
             coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
+        elif adapter == "matrix-residue":
+            from .matrix_residue import compile_matrix_residue
+
+            coordinates = compile_matrix_residue(graph, deadline=deadline)
         elif adapter == "cyclic":
             coordinates = compile_cyclic_phase_coordinates(graph, **limits)
         else:
@@ -1355,7 +1367,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             or _explicit_dense_coordinate_action(env)):
         return reject("EXPLICIT_CONFIGURATION")
     structural = codec is MATRIX_STRUCTURAL_COORDINATES
-    expected_kind = "matrix" if adapter in ("matrix", "matrix-structural") else "permutation"
+    residue = codec is MATRIX_RESIDUE_COORDINATES
+    expected_kind = "matrix" if adapter == "matrix" or structural or residue else "permutation"
     if graph.action["kind"] != expected_kind:
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
     if not 1 <= graph.state_elements <= 256:
@@ -1378,7 +1391,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("MATRIX_STRUCTURAL_CERTIFICATE_REFUSED", detail=str(error))
     if (coordinates is None or not 1 < coordinates.domain < 1 << 64
             or not 1 <= len(coordinates.basis) <= 63):
-        return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
+        return reject("NO_CLOSED_MODULAR_BOX" if residue else "NO_NATIVE_AFFINE_HULL_CERTIFICATE")
     ranks = load_inventory()
     world = len(ranks)
     if not 1 <= world <= min(128, coordinates.domain):
@@ -1389,7 +1402,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
     archive_abi = LOCAL_DIRECT_ARCHIVE_ABI if local else "bitmap_dense_product_archive_v1"
     if save_all_states and capabilities.get(archive_abi) is not True:
         return reject("AFFINE_STATE_ARCHIVE_UNAVAILABLE")
-    certificate = {
+    certificate = coordinates.certificate() if residue else {
         "prime": coordinates.prime, "origin": list(coordinates.origin),
         "pivot_columns": list(coordinates.pivot_columns), "basis": [list(row) for row in coordinates.basis],
         "move_linear": [[list(row) for row in matrix] for matrix in coordinates.move_linear],
@@ -1413,6 +1426,22 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
     if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not (direct or binary_available or sparse_available):
         return reject("EXPLICIT_AFFINE_DIRECT_UNAVAILABLE")
+    if residue:
+        if not direct or any(env.get(key) == "1" for key in (DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)):
+            return reject("MODULAR_BOX_DIRECT_ABI_REQUIRED")
+        if diagnostics is not None:
+            diagnostics.update(reachability="CLOSED_BOX_NOT_FULL_ORBIT_CERTIFICATE",
+                               native_coordinate_certificate=certificate)
+        width, digits = len(coordinates.origin), len(coordinates.basis)
+        # One canonical symbol, source metadata and the complete tagged
+        # transition program. Native admission charges the remaining workspace.
+        metadata = 8 + 4 * (6 + width + digits + width * digits)
+        return _coordinate_dense_catalog(
+            graph, preset, codec, coordinates, capabilities, env, ranks, direct=True,
+            save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
+            metadata_bytes=metadata + 8 * _affine_transition_words(coordinates),
+            storage_refusal="MODULAR_BOX_AND_PROGRAM_EXCEED_RANK_VRAM",
+        )
     compilation = None
     if bridge is not None:
         certificate = bridge.certificate()
@@ -1577,6 +1606,8 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
+        if codec is MATRIX_RESIDUE_COORDINATES:
+            continue
         status = {}
         packed = automatic_packed_affine_hash(
             graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
@@ -1752,12 +1783,13 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                 continue
             candidate = plan.lower(colored[DENSE_COLOR_CONTROL].memory)
         raw.append((plan, candidate))
-    if legacy_allowed and direct and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1":
+    if (legacy_allowed and direct and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1"
+            and f"{codec.candidate}_materialized" in templates):
         materialized = templates[f"{codec.candidate}_materialized"]
         raw.append((replace(materialized, logical_owners=tuple(owners)), materialized.lower(memory)))
     colors = (_dense_color_arms(graph, memory, coordinates.domain, RankedDenseArm(memory, coordinates.domain),
                                 capabilities, env, world, save_all_states=save_all_states)
-              if legacy_allowed and direct else {})
+              if legacy_allowed and direct and any(t.frontier_bits == 2 for t in templates.values()) else {})
     if colors:
         for template in templates.values():
             if template.operator is None and (template.color_control or template.frontier_bits == 2):
@@ -1771,7 +1803,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                            for plan in templates.values()
                            if plan.operator is None and (plan.color_control or plan.frontier_bits == 2))
     materialized_key = f"{codec.candidate}_materialized"
-    if not any(plan.candidate == materialized_key for plan, _ in raw):
+    if materialized_key in templates and not any(plan.candidate == materialized_key for plan, _ in raw):
         unavailable[materialized_key] = {
             "status": "EXCLUDED", "reason": ("LOCAL_MATERIALIZED_COORDINATES_UNSUPPORTED" if local else
                                                 "EXPLICIT_DIRECT_RANK" if direct else "DUPLICATE_PRIMARY_RECIPE"),
@@ -2833,7 +2865,7 @@ class WorkerPlan:
     adjacent_rank: Literal["0", "1"] | None = None
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
-    affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
+    affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue"] | None = None
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None

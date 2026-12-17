@@ -1918,7 +1918,7 @@ class BfsSession:
                             # Isolated hash trials need a fresh communicator. Keep
                             # live profile hits and resident comparisons ahead of
                             # either admission-only plan on the existing workers.
-                            warm_reference = warm_hash = None
+                            warm_reference = warm_hash = warm_coordinates = None
                             if (saved is None and allow_selected_only
                                     and default == fallback == "current" and admitted.get("current") is True
                                     and baseline.backend == "segmented24" and "current" in prepare
@@ -1932,23 +1932,30 @@ class BfsSession:
                             elif (saved is None and preset == "maxmemory" and automatic and self._tune == "auto"
                                   and registry is None and not orbit_requests
                                   and warm_proposal is None and not selection_budget_expired(phase_limit)):
-                                from .production_selection import resident_hash_plan
+                                from .production_selection import resident_coordinate_plan, resident_hash_plan
 
-                                proposal = resident_hash_plan(
-                                    graph, configurations, admitted, resident_inventory,
-                                    native=native, devices=devices, env=env, host_budget=host_budget,
-                                    deadline=phase_limit, excluded=excluded, save_all_states=save_all_states,
-                                    prepare=lambda arm: launch(arm.memory, capabilities, target=None,
-                                                               prepare_execution=True, preset_override=arm.preset),
+                                dense_choice = resident_coordinate_plan(
+                                    configurations, admitted, resident_inventory, native=native, devices=devices,
+                                    prepare=prepare, deadline=phase_limit, save_all_states=save_all_states,
                                 )
-                                if proposal is not None:
-                                    warm_arm, warm_reference, warm_hash = proposal
-                                    configurations[warm_hash["candidate"]] = warm_arm
+                                if dense_choice is not None:
+                                    warm_reference, warm_coordinates = dense_choice
+                                else:
+                                    proposal = resident_hash_plan(
+                                        graph, configurations, admitted, resident_inventory,
+                                        native=native, devices=devices, env=env, host_budget=host_budget,
+                                        deadline=phase_limit, excluded=excluded, save_all_states=save_all_states,
+                                        prepare=lambda arm: launch(arm.memory, capabilities, target=None,
+                                                                   prepare_execution=True, preset_override=arm.preset),
+                                    )
+                                    if proposal is not None:
+                                        warm_arm, warm_reference, warm_hash = proposal
+                                        configurations[warm_hash["candidate"]] = warm_arm
                             if warm_reference:
                                 execution_cache_key = None
                                 execution_selection = dict(
                                     status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED",
-                                    selected=warm_hash["candidate"] if warm_hash else "current",
+                                    selected=(warm_coordinates or warm_hash or {"candidate": "current"})["candidate"],
                                     candidates=candidates, excluded=excluded, attempts=[],
                                     pilot_skip_reason=("ISOLATED_ARCHIVE_LOW_HEADROOM"
                                                        if "isolated_archive_margin_bytes" in warm_reference[0]
@@ -1957,6 +1964,13 @@ class BfsSession:
                                 )
                                 if warm_hash:
                                     execution_selection["resident_hash_plan"] = warm_hash
+                                if warm_coordinates:
+                                    from .execution_selection import startup_prefix
+
+                                    execution_selection["cpu_prefix"] = reference_prefix or startup_prefix(
+                                        graph, phase_limit)
+                                    execution_selection["resident_coordinate_plan"] = warm_coordinates
+                                    execution_selection["public_balanced_slowdown_status"] = "UNVERIFIED"
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,

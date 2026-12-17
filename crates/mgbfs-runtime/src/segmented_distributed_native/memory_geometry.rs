@@ -134,6 +134,10 @@ impl SegmentedDistributedBfs {
             out["bitmap_coordinate_codec"] = if affine.get("layout").is_some() {
                 "affine-layout-v1"
             } else if affine.get("adapter").and_then(serde_json::Value::as_str)
+                == Some("matrix-residue")
+            {
+                "matrix-residue-v1"
+            } else if affine.get("adapter").and_then(serde_json::Value::as_str)
                 == Some("matrix-structural")
             {
                 "matrix-structural-affine-v1"

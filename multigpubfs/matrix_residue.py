@@ -1,0 +1,184 @@
+"""Exact coordinate boxes for left matrix actions over Z/qZ with composite q."""
+
+from collections import deque
+from dataclasses import dataclass
+from math import isqrt
+
+from .affine_coordinates import _Budget, _vector
+from .graph_definition import GraphDefinition, I64_MAX
+
+
+@dataclass(frozen=True)
+class MatrixResidueCoordinates:
+    """Free entries of X - X0, in row-major order and least significant first.
+
+    Every digit tuple decodes into the closed box. Reachability inside that
+    box still requires a traversal. No coefficient is presumed invertible.
+    """
+
+    modulus: int
+    origin: tuple
+    labels: tuple
+    pivot_columns: tuple
+    basis: tuple
+    move_linear: tuple
+    move_deltas: tuple
+    domain: int
+    adapter_kind = "matrix-residue"
+    full_orbit = False
+
+    def certificate(self):
+        return {
+            "adapter": self.adapter_kind,
+            "domain_kind": "closed-modular-box",
+            "modulus": self.modulus,
+            "origin": list(self.origin),
+            "pivot_columns": list(self.pivot_columns),
+            "basis": [list(row) for row in self.basis],
+            "move_linear": [[list(row) for row in matrix] for matrix in self.move_linear],
+            "move_deltas": [list(delta) for delta in self.move_deltas],
+            "domain": self.domain,
+            "full_reachable_orbit_certified": self.full_orbit,
+        }
+
+    @property
+    def rank_bits(self):
+        return (self.domain - 1).bit_length()
+
+    def encode_digits(self, state):
+        x = _vector(state, len(self.origin), self.modulus)
+        digits = tuple((x[i] - self.origin[i]) % self.modulus for i in self.pivot_columns)
+        if self.decode_digits(digits) != x:
+            raise ValueError("STATE_OUTSIDE_MATRIX_RESIDUE_BOX")
+        return digits
+
+    def decode_digits(self, digits):
+        digits = _vector(digits, len(self.pivot_columns), self.modulus)
+        x = list(self.origin)
+        for i, z in zip(self.pivot_columns, digits):
+            x[i] = (x[i] + z) % self.modulus
+        return tuple(x)
+
+    def rank(self, digits):
+        digits = _vector(digits, len(self.pivot_columns), self.modulus)
+        value = 0
+        for digit in reversed(digits):
+            value = value * self.modulus + digit
+        return value
+
+    def digits(self, rank):
+        if type(rank) is not int or not 0 <= rank < self.domain:
+            raise ValueError("RANK_OUTSIDE_MATRIX_RESIDUE_BOX")
+        digits = []
+        for _ in self.pivot_columns:
+            rank, digit = divmod(rank, self.modulus)
+            digits.append(digit)
+        return tuple(digits)
+
+    def encode(self, state):
+        return self.rank(self.encode_digits(state))
+
+    def decode(self, rank):
+        return self.decode_digits(self.digits(rank))
+
+    def step_digits(self, digits, generator):
+        if type(generator) is not int or not 0 <= generator < len(self.labels):
+            raise ValueError("UNKNOWN_GENERATOR")
+        digits = _vector(digits, len(self.pivot_columns), self.modulus)
+        return tuple((bias + sum(a * z for a, z in zip(row, digits))) % self.modulus
+                     for row, bias in zip(self.move_linear[generator], self.move_deltas[generator]))
+
+    def step(self, rank, generator):
+        return self.rank(self.step_digits(self.digits(rank), generator))
+
+
+def compile_matrix_residue(graph, *, deadline=None, check=None):
+    """Return a checked native-sized coordinate plan or None for unsupported inputs.
+
+    Work or deadline exhaustion raises AffineBudgetExceeded before publishing
+    any partial closure. The original label order includes duplicates and
+    generators fixing the start.
+    """
+    budget = _Budget(2_000_000, deadline, check)
+    budget.charge()
+    if not isinstance(graph, GraphDefinition) or not 1 <= graph.state_elements <= 64:
+        return None
+    # Read the validated action in place. GraphDefinition.action deep-copies
+    # every generator before even the first budget check. No reference to the
+    # input matrices escapes compilation.
+    action = graph._data["action"]
+    if action["kind"] != "matrix":
+        return None
+    moves = action["generators"]
+    q = moves[0]["modulo"]
+    origin = tuple(graph.start)
+    if not 2 <= q < 1 << 31 or any(not 0 <= v < q for v in origin):
+        return None
+    for divisor in range(2, isqrt(q) + 1):
+        budget.charge()
+        if q % divisor == 0:
+            break
+    else:
+        return None
+
+    n, m = action["rows"], action["cols"]
+    width = n * m
+    # G acts identically on each column. Store row dependencies once, but
+    # propagate free entries separately in each physical column of X.
+    dependents = [set() for _ in range(n)]
+    variable = set()
+    displacements = []
+    for move in moves:
+        if move["modulo"] != q:
+            return None
+        budget.charge(n * n + n * width + width)
+        matrix = move["matrix"]
+        delta = []
+        for i in range(n):
+            row = matrix[i*n:(i+1)*n]
+            # Prove the actual wrap_i64 dot product cannot overflow on any
+            # canonical input before doing reduction in Z/qZ.
+            if sum(map(abs, row)) * (q - 1) > I64_MAX:
+                return None
+            for k, a in enumerate(row):
+                if a % q:
+                    dependents[k].add(i)
+            for j in range(m):
+                pos = i*m + j
+                value = sum(a * origin[k*m+j] for k, a in enumerate(row))
+                delta.append((value - origin[pos]) % q)
+                if delta[-1]:
+                    variable.add(pos)
+        displacements.append(delta)
+
+    # Outside this fixed point, both G X0 - X0 and every column of G
+    # fed by a free entry vanish. Thus all omitted entries stay constant.
+    pending = deque(variable)
+    while pending:
+        k, j = divmod(pending.popleft(), m)
+        budget.charge(1 + len(dependents[k]))
+        for i in dependents[k]:
+            pos = i*m + j
+            if pos not in variable:
+                variable.add(pos)
+                pending.append(pos)
+    pivots = tuple(sorted(variable))
+    r = len(pivots)
+    domain = q**r
+    # Native AffineRank stores the size itself in u64. Its tagged transition
+    # program has four header words and one bias and square map per label.
+    if r >= 64 or domain >= 1 << 64 or 4 + len(moves) * r * (r + 1) > 8192:
+        return None
+    budget.charge(width * r + len(moves) * (1 + r + r*r))
+    basis = tuple(tuple(int(j == pos) for j in range(width)) for pos in pivots)
+    linear, biases = [], []
+    for move, delta in zip(moves, displacements):
+        budget.charge()
+        matrix = move["matrix"]
+        linear.append(tuple(tuple(matrix[(i//m)*n + k//m] % q if i % m == k % m else 0
+                                  for k in pivots) for i in pivots))
+        biases.append(tuple(delta[i] for i in pivots))
+    plan = MatrixResidueCoordinates(q, origin, tuple(graph.generator_names), pivots, basis,
+                                    tuple(linear), tuple(biases), domain)
+    budget.charge()
+    return plan

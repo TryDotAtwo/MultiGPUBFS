@@ -34,6 +34,9 @@ impl AffineRank {
     }
 
     pub(crate) fn sparse_program(&self) -> Result<SparseProgram, &'static str> {
+        if matches!(self.physical, super::Physical::Residue) {
+            return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH");
+        }
         let p = self.prime;
         let r = self.basis.len();
         let g = self.move_linear.len();

@@ -332,6 +332,52 @@ def resident_reference(inventory, native, devices, prepare):
     return risk
 
 
+def resident_coordinate_plan(configs, admitted, inventory, *, native, devices, prepare,
+                             deadline, save_all_states):
+    """Use an admitted direct coordinate plan when isolated pilots would lose NCCL.
+
+    The box is a coverage bound only. Compare rounded per-owner storage among
+    independent plans. Admission of queues, scratch and output stays native.
+    """
+    from time import monotonic
+    from .execution_selection import admission_only_execution_eligible
+    from .generic_session import owner_pilot_selection
+    from .memory_admission import DenseTraversalRecipe
+    from .path_capacity import _cold_restart_risk
+
+    world = len(devices)
+    if world < 2 or not inventory or len(inventory) != world or monotonic() >= deadline:
+        return None
+    risk = _cold_restart_risk(inventory, isolated_archive=save_all_states)
+    if not risk:
+        return None
+    choices = []
+    for name, arm in configs.items():
+        plan = arm.recipe
+        if (admitted.get(name) is not True or not isinstance(plan, DenseTraversalRecipe)
+                or not admission_only_execution_eligible(name) or name not in prepare
+                or plan.candidate != name or plan.generation != "direct" or plan.expansion != "push"
+                or plan.frontier_bits != 3 or plan.color_control or not plan.certificate
+                or plan.control or plan.execution_control or plan.coordinate_control
+                or arm.preset != "maxmemory" or plan.route_geometry != "requested"
+                or arm.memory.backend != "permutation_bitmap" or not arm.rank_domain
+                or sorted(plan.logical_owners) != list(range(world))):
+            continue
+        q, r = divmod(arm.rank_domain, world)
+        planes = [24 * max(1, (q + (owner < r) + 63) // 64) for owner in plan.logical_owners]
+        if any(size > row["warm_headroom_bytes"] for size, row in zip(planes, risk)):
+            continue
+        load = max(size / row["warm_headroom_bytes"] for size, row in zip(planes, risk))
+        choices.append((load, arm.rank_domain, name, planes))
+    for _, domain, name, planes in sorted(choices):
+        if monotonic() >= deadline:
+            break
+        if owner_pilot_selection(native, devices, prepare[name](), inventory):
+            return risk, dict(candidate=name, rank_domain=domain, plane_bytes_by_rank=planes,
+                              save_all_states=save_all_states, speed_status="UNVERIFIED")
+    return None
+
+
 def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, env, prepare,
                        host_budget, deadline, excluded, save_all_states=False):
     """Admit a larger compact Batch window on an otherwise irreplaceable warm group.

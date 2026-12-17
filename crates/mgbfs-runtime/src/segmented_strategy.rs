@@ -1065,6 +1065,13 @@ pub fn agree_owner_page_geometry(
     {
         return Err("BITMAP_AFFINE_BINARY_RANK_MISMATCH");
     }
+    if bitmap != 0
+        && advertisements
+            .iter()
+            .any(|v| (v >> 30) & 1 != (first >> 30) & 1)
+    {
+        return Err("BITMAP_MATRIX_RESIDUE_RANK_MISMATCH");
+    }
     if advertisements.iter().any(|v| (v >> 11) & 0x3f != code) {
         return Err("BITMAP_OWNER_PAGE_RANK_MISMATCH");
     }
@@ -1887,6 +1894,12 @@ pub fn segmented_compact_csr_remote_only_auto_abi_ready() -> bool {
     false
 }
 
+/// The checked Z/qZ box uses the existing tagged mixed push and canonical
+/// i64 affine decoder. No new device symbol or field arithmetic is needed.
+pub fn bitmap_dense_matrix_residue_abi_ready() -> bool {
+    bitmap_dense_affine_coordinates_abi_ready() && bitmap_dense_mixed_rank_abi_ready()
+}
+
 pub fn bitmap_dense_matrix_structural_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -2470,6 +2483,10 @@ mod bitmap_owner_page_agreement_tests {
     #[test]
     fn owner_page_requires_identical_bitmap_mode_mapping_and_native_capability() {
         let v2 = 1 << 21;
+        assert_eq!(
+            agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 30), ad(8, 1, 0, 1)]),
+            Err("BITMAP_MATRIX_RESIDUE_RANK_MISMATCH")
+        );
         assert_eq!(
             agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 28), ad(8, 1, 0, 1)]),
             Err("BITMAP_AFFINE_BINARY_RANK_MISMATCH")

@@ -463,6 +463,34 @@ impl SegmentedDistributedBfs {
             let affine_layout = AffineRank::requested_layout()?;
             let affine_binary = AffineRank::binary_requested()?;
             let affine_sparse = AffineRank::sparse_requested()?;
+            let residue = affine_adapter == Some("matrix-residue");
+            if residue {
+                if !crate::segmented_strategy::bitmap_dense_matrix_residue_abi_ready() {
+                    return Err("BITMAP_MATRIX_RESIDUE_NATIVE_ABI_MISSING".into());
+                }
+                if affine_layout.is_some()
+                    || affine_binary
+                    || affine_sparse
+                    || packed.is_some()
+                    || dense::adaptive_owner_swap()
+                    || !dense::owner_swap_depths().is_empty()
+                    || packet::generation_transfer_cap() != 0
+                    || !matches!(
+                        action_option("MGBFS_DENSE_XOR_PULL").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                    || !matches!(
+                        action_option("MGBFS_DENSE_COLOR_BITS").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("3")
+                    )
+                    || !matches!(
+                        action_option("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                {
+                    return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH".into());
+                }
+            }
             if affine_sparse && affine_binary {
                 return Err("BITMAP_AFFINE_GENERATION_OPTIONS_CONFLICT".into());
             }
@@ -477,7 +505,7 @@ impl SegmentedDistributedBfs {
             }
             let affine_code = match affine_adapter {
                 None => 0u64,
-                Some("matrix") => 1,
+                Some("matrix" | "matrix-residue") => 1,
                 Some("matrix-structural") => 1,
                 Some("cyclic") => 2,
                 Some("permutation") => 3,
@@ -500,7 +528,8 @@ impl SegmentedDistributedBfs {
                 | (u64::from(affine_layout.is_some()) << 26)
                 | (u64::from(affine_adapter == Some("matrix-structural")) << 27)
                 | (u64::from(affine_binary) << 28)
-                | (u64::from(affine_sparse) << 29);
+                | (u64::from(affine_sparse) << 29)
+                | (u64::from(residue) << 30);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -582,7 +611,7 @@ impl SegmentedDistributedBfs {
                 {
                     return Err("BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING".into());
                 }
-                if matches!(adapter, "matrix" | "matrix-structural")
+                if matches!(adapter, "matrix" | "matrix-structural" | "matrix-residue")
                     && !p.compact_transport
                     && !local_rank
                 {
@@ -590,6 +619,9 @@ impl SegmentedDistributedBfs {
                     return Err("BITMAP_AFFINE_MATRIX_REQUIRES_COMPACT_OR_LOCAL_RANK".into());
                 }
                 let mut affine = AffineRank::compile(graph()?, adapter)?;
+                if residue && (affine.size() < 2 || u64::from(p.world) > affine.size()) {
+                    return Err("BITMAP_MATRIX_RESIDUE_DOMAIN_GEOMETRY".into());
+                }
                 if let Some(layout) = affine_layout.as_deref() {
                     if !crate::segmented_strategy::bitmap_dense_affine_layout_abi_ready() {
                         return Err("BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING".into());
@@ -1472,6 +1504,10 @@ impl SegmentedDistributedBfs {
             }
             if affine_sparse && affine_sparse_generation.is_none() {
                 return Err("BITMAP_AFFINE_SPARSE_REQUIRES_DIRECT_RANK".into());
+            }
+            if residue && (!mixed_rank_action || product_program.is_none() || rank_packet.is_none())
+            {
+                return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH".into());
             }
             if product_requested == Some(true) && product_program.is_none() {
                 return Err(
