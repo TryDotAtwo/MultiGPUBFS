@@ -1556,16 +1556,16 @@ class Cluster:
                 # only. Keep the last committed result and re-admit the next
                 # distinct storage plan under the same work deadline.
                 retry = bool(pending and (capacity_stop(result) or result is None and refusal is not None)
-                             and (refusal is None or refusal in EXECUTION_MEMORY_REFUSALS)
-                             and (end is None or remaining() > 0))
-                self.store.put(label, retry, deadline=deadline)
+                             and (refusal is None or refusal in EXECUTION_MEMORY_REFUSALS))
+                expired = retry and end is not None and remaining() <= 0
+                self.store.put(label, [retry and not expired, "WORK_DEADLINE" if expired else None],
+                               deadline=deadline)
             return self.store.get(label, deadline=deadline)
 
         base = prefix + "capacity-recovery/"
         locator = archive.verify(output, report) if archive is not None else None
-        retry = agree(base + "initial", selected, report, locator=locator,
-                      refusal=preseed_error.native_code if preseed_error is not None else None)
-        blocked = None
+        retry, blocked = agree(base + "initial", selected, report, locator=locator,
+                               refusal=preseed_error.native_code if preseed_error is not None else None)
         while retry:
             label = base + str(len(attempts))
             self._release_traversal_memory()
@@ -1595,7 +1595,11 @@ class Cluster:
                     left = remaining()
                     if left is None or left > 0:
                         proposal = dict(key=key, token=secrets.token_hex(16), seconds=left, quotas=quotas)
+                    else:
+                        blocked = "WORK_DEADLINE"
                     break
+                if proposal is None and pending:
+                    blocked = "WORK_DEADLINE" if end is not None and remaining() <= 0 else "ADMISSION_DEADLINE"
                 self.store.put(label + "/launch", dict(proposal or {"blocked": blocked}, refusals=refusals))
             proposal = self.store.get(label + "/launch")
             attempts.extend(proposal["refusals"])
@@ -1616,7 +1620,7 @@ class Cluster:
                 if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
                     raise
                 attempts.append(preseed_attempt(key, error.native_code))
-                retry = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
+                retry, blocked = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
                 if archive is not None:
                     shutil.rmtree(staging)
                 continue
@@ -1637,7 +1641,7 @@ class Cluster:
                 tried = {attempt["candidate"] for attempt in attempts}
                 pending = [candidate for candidate in pending if candidate not in tried]
             candidate = archive.verify(target, trial, quota) if archive is not None else None
-            retry = agree(label + "/committed", key, trial, locator=candidate)
+            retry, blocked = agree(label + "/committed", key, trial, locator=candidate)
             if archive is not None and not archive_restart_eligible(report, trial):
                 # The verified locator is shared. Every rank must retain or
                 # publish the same generation, including its sealed boundary.
@@ -1663,6 +1667,27 @@ class Cluster:
                 execution = recovery_selection(execution, key, configs[key])
             shutil.rmtree(staging)
         if report is None:
+            preseed_error.capacity_attempts = attempts
+            if blocked:
+                preseed_error.capacity_blocked = blocked
+            # _fail reports a peer error that takes priority over pending
+            # control reads. Every rank must consume the final admission
+            # refusals before any one can raise the original exception.
+            evidence = sha256(json.dumps([attempts, blocked], sort_keys=True).encode()).hexdigest()
+            deadline = time.perf_counter() + 30
+            try:
+                while True:
+                    votes = self.store.exchange_ranks(base + "exhausted/", evidence, ranks=world, deadline=deadline)
+                    if votes is not None:
+                        if votes != [evidence] * world:
+                            raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
+                        break
+                    time.sleep(.02)
+            except RuntimeError as error:
+                # A faster peer already verified all votes and raised this
+                # exact refusal. Never mask a different control/rank failure.
+                if str(error) != f"DISTRIBUTED_PEER_ERROR: {preseed_error}":
+                    raise
             raise preseed_error
         receipt = annotate_recovery(report, attempts)
         receipt["selected"] = execution["selected"]

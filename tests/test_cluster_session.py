@@ -719,6 +719,7 @@ def _external_rank_archive(root, graph, rank, report):
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
+    "preseed-mapped-refused", "preseed-work-deadline",
 ])
 def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -736,9 +737,10 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     after_refusal = case == "native-refusal-next"
     warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
     replay_mismatch = case == "mapped-reuse-mismatch"
-    preseed_reuse = case == "preseed-mapped-reuse"
-    world = 4 if preseed_reuse else 2
-    mapped_reuse = case == "mapped-reuse" or replay_mismatch or preseed_reuse
+    preseed = case.startswith("preseed-")
+    world = 4 if preseed else 2
+    initial_failures = {}
+    mapped_reuse = case == "mapped-reuse" or replay_mismatch or preseed
     available = {first, "hash_index_mapped" if mapped_reuse else "ranked_dense"}
     if after_refusal:
         available.add("balanced_default")
@@ -819,6 +821,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             return {first: True}, {}
         if mapped_reuse:
             assert list(candidates) == ["hash_index_mapped"]
+            if case == "preseed-mapped-refused":
+                return {"hash_index_mapped": False}, {"hash_index_mapped": {"reason": "SEGMENTED_NO_CAPACITY"}}
             return {"hash_index_mapped": True}, {}
         if after_refusal and len(admissions) == 3:
             assert list(candidates) == ["balanced_default"]
@@ -837,7 +841,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     def inventory(_cluster, _native, _env, rank, *, timeout=60):
         index = _cluster.placement.rank
         free = (8, 6, 5, 5)[len(launches[index])]
-        if preseed_reuse:
+        if preseed:
             # The warm query fits the winner's 6-1 GiB headroom, but not
             # the refused initial configuration's 8-1 GiB.
             warm = len(launches[index]) >= 2
@@ -857,7 +861,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert device == worker.rank % 2
             device = worker.rank
         launches[device].append(options)
-        if preseed_reuse and len(launches[device]) == 1:
+        if preseed and len(launches[device]) == 1:
             from multigpubfs.process_control import NativeGraphAdmissionError
 
             assert options["_external_recover_preseed"] is True
@@ -866,6 +870,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             (output / "failure-evidence" / "rank.txt").write_text(str(device))
             failure = NativeGraphAdmissionError("refused before seed", "SEGMENTED_BATCH_ROUTE_ADMISSION")
             failure.drained_rank_output = output.absolute()
+            initial_failures[device] = failure
             raise failure
         (output / "states.json").write_text(memory_backend, encoding="utf-8")
         if len(launches[device]) == 1:
@@ -946,6 +951,15 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     monkeypatch.setattr(distributed_launch, "profile_external_execution", profile)
     monkeypatch.setattr(Cluster, "inventory", inventory)
     monkeypatch.setattr(launch, "run_graph", export if archive else run)
+    if case == "preseed-work-deadline":
+        recover = Cluster._recover_capacity
+
+        def after_work_deadline(peer, path, prefix, report, selection, configs, admitted, started, seconds, *args, **kwargs):
+            # Account for a spent work budget without sleeping in a control test.
+            return recover(peer, path, prefix, report, selection, configs, admitted, started - seconds,
+                           seconds, *args, **kwargs)
+
+        monkeypatch.setattr(Cluster, "_recover_capacity", after_work_deadline)
     port = _port()
     stores = [ControlStore("127.0.0.1", port, rank, "capacity-retry", 5) for rank in range(world)]
     peers = [Cluster(Placement(rank, rank % 2, world, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
@@ -991,6 +1005,22 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
             except RuntimeError as error:
+                if case in ("preseed-mapped-refused", "preseed-work-deadline"):
+                    expected = [dict(candidate=first, status="REFUSED", stage="PRE_SEED",
+                                     reason="SEGMENTED_BATCH_ROUTE_ADMISSION")]
+                    if case == "preseed-mapped-refused":
+                        expected.append(dict(candidate="hash_index_mapped", status="NOT_ADMITTED",
+                                             reason="SEGMENTED_NO_CAPACITY"))
+                    blocked = "WORK_DEADLINE" if case == "preseed-work-deadline" else None
+                    failures = [error, *(pending.exception(timeout=5) for pending in followers)]
+                    for rank, failure in enumerate(failures):
+                        assert failure is initial_failures[rank]
+                        assert failure.capacity_attempts == expected
+                        assert getattr(failure, "capacity_blocked", None) == blocked
+                        assert len(launches[rank]) == 1
+                    assert (target / "failure-evidence" / "rank.txt").read_text() == "0"
+                    assert not (target / "states.json").exists()
+                    return
                 if replay_mismatch:
                     assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(error)
                     assert "EXECUTION_PILOT_PREFIX_MISMATCH" in str(followers[0].exception(timeout=5))
@@ -1010,7 +1040,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:
             initial = report["capacity_recovery"]["attempts"][0]
-            if preseed_reuse:
+            if preseed:
+                assert case == "preseed-mapped-reuse"
                 assert initial == dict(candidate=first, status="REFUSED", stage="PRE_SEED",
                                        reason="SEGMENTED_BATCH_ROUTE_ADMISSION")
                 assert (target / "failure-evidence" / "rank.txt").read_text() == "0"
@@ -1034,7 +1065,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert evidence["production_prefix_confirmed"] and evidence["production_recovery_confirmed"]
                 assert evidence["production_geometry_confirmed"] and evidence["production_hash_owner_cuts_confirmed"]
                 assert evidence["production_mapped_hash_index_installations_by_rank"] == list(range(1, world + 1))
-                if preseed_reuse:
+                if preseed:
                     assert evidence["cache_pressure_change"] == "COMMUNICATOR_WARMED"
                 assert evidence["speed_status"] == "UNVERIFIED" and not evidence["attempts"]
             return
