@@ -110,6 +110,7 @@ class LocalPilotResult:
         self.started = False
         self.retained = None
         self._quota_graph = None
+        self._direct_counts = None
         self.layouts = {}
 
     def capture(self, key, target, report, *, layout_graph=None):
@@ -145,6 +146,17 @@ class LocalPilotResult:
             raise RuntimeError("COMPLETED_PILOT_COUNTS_INVALID")
         self.capture(key, target, report)
         return self.retained is not None
+
+    def confirm_direct_counts(self, graph, key, target, report):
+        """The local balanced probe already moved its first complete output."""
+        from .execution_selection import _MIXED_PUSH_ARM
+
+        if (key != _MIXED_PUSH_ARM or self.retained is None or self.retained[0] != key
+                or self.retained[2] is not report or "external_trial" in report
+                or report.get("state_archive") is not None):
+            return False
+        self._direct_counts = graph.digest(), report.get("states_sha256")
+        return True
 
     def capture_archive(self, graph, key, target, report):
         """Only a self-contained local archive can survive the pilot directory cleanup."""
@@ -264,7 +276,7 @@ class LocalPilotResult:
         elif selection is None or selection.get("reused"):
             return None
         from copy import deepcopy
-        from .execution_selection import confirms_execution
+        from .execution_selection import _SHORT_LOCAL_DIRECT_COUNTS, confirms_execution
 
         measured = selection.get("status") == "MEASURED"
         if measured:
@@ -278,6 +290,14 @@ class LocalPilotResult:
         if winner is None:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
         key, held, report = winner
+        if selection.get("final_round_skipped") == _SHORT_LOCAL_DIRECT_COUNTS:
+            from hashlib import sha256
+
+            if (self._direct_counts is None or "external_trial" in report
+                    or (report.get("graph_digest"), report.get("states_sha256")) != self._direct_counts
+                    or not (held / "states.json").is_file()
+                    or sha256((held / "states.json").read_bytes()).hexdigest() != self._direct_counts[1]):
+                raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         if quota:
             if self._quota_graph is None or report.get("status") != "INCOMPLETE":
                 raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")

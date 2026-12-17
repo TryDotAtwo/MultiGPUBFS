@@ -3153,6 +3153,7 @@ def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_progr
     assert probe(capture_counts=object()) == push
     assert probe(capture_counts=object(), first_probe=plans[1]) == plans[1]
     assert probe(capture_counts=object(), smaller=True) == plans[0]
+    assert probe(capture_counts=object(), portfolio_domain_floor=1 << 20) == plans[0]
     assert probe() == plans[0]
     for native, wall in ((0.3, 0.6), (0.6, 3.0)):
         assert selection._completion_reason("balanced", push, (1, 9), native, wall, "LAYER_COUNTS", 0) is None

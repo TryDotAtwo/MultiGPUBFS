@@ -107,6 +107,8 @@ _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
 _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
+_SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
+_SHORT_DIRECT_COUNTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, _SHORT_LOCAL_DIRECT_COUNTS)
 _MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
@@ -1331,10 +1333,13 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             # A cheap first exact rank program already produced this query.
             # Charge the launch against its own observed traversal, without
             # claiming a speed comparison against an unexecuted reference.
-            if (contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0
+            if (contract == "LAYER_COUNTS"
                     and native is not None and native <= 0.5 and _seconds(wall)
                     and wall - native >= 2 * native):
-                return _SHORT_EXTERNAL_DIRECT_COUNTS
+                if external_trial is None:
+                    return _SHORT_LOCAL_DIRECT_COUNTS
+                if type(external_trial) is int and external_trial == 0:
+                    return _SHORT_EXTERNAL_DIRECT_COUNTS
             return None
         states = sum(sizes)
         reason = _small_completion_reason(states, native, wall)
@@ -2526,7 +2531,7 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
-        short_direct = selection.get("final_round_skipped") == _SHORT_EXTERNAL_DIRECT_COUNTS
+        short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_COUNTS
         short_counts = short_direct or selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
         retained_reference = capacity_result or short_counts or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
@@ -2803,7 +2808,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
-                     direct_enumerated=False, reference_prefix=None):
+                     direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2981,11 +2986,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     direct_domain = product_domains.get(_MIXED_PUSH_ARM)
     direct_first = (
         allow_small_completion and capture_counts is not None and not save_all_states
-        and preset == "balanced" and base == "balanced_default"
+        and preset == "balanced" and base in ("balanced_default", "current") and not admitted_fallback
         and first_probe not in candidates and not pull_cohort
-        and type(direct_domain) is int and direct_domain > 0
+        and type(direct_domain) is int and direct_domain >= _MIN_WORK
+        and (portfolio_domain_floor is None or portfolio_domain_floor >= direct_domain)
         and product_domains.get(_MIXED_PULL_ARM) == direct_domain
-        and all(not (type(n) is int and 0 < n < direct_domain) for n in product_domains.values())
+        and all(not (type(n) is int and 0 < n < direct_domain)
+                for n in (dense_domains.get(key) for key in candidates))
     )
     if direct_first:
         order = (_MIXED_PUSH_ARM, *(key for key in order if key != _MIXED_PUSH_ARM))
@@ -3064,6 +3071,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     _seconds(report.get("bfs_seconds")), monotonic() - now, contract,
                                     report.get("external_trial")))
                                 and (not direct_first or (
+                                    (base == "current") == ("external_trial" not in report) and
                                     _rank_geometry(report) and _admitted_batches(report)
                                     and _admitted_queue_capacities(report) and not _partial_admission(report)
                                     and sum(report["layer_sizes"]) <= direct_domain
@@ -3425,6 +3433,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                     held_contract, report.get("external_trial"))
                 else:
                     small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
+            if (direct_first and index > 0 and candidate == base and complete and states < _MIN_WORK
+                    and not attempt.get("reused_full_pilot") and monotonic() <= deadline):
+                # A rank domain bounds capacity, not reachability. The first
+                # trial could not be retained. A tiny complete reference is
+                # useful for correctness even below the timing threshold.
+                evidence.update(status="SMALL_EXACT_GRAPH", speed_status="UNVERIFIED",
+                                matched_layer_sizes=list(sizes), scope="FULL_BFS",
+                                final_round_skipped="REFERENCE_BELOW_MEASUREMENT_FLOOR")
+                return finish(base)
             if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
                 continue
             committed = report.get("layer_committed_seconds") or ()
@@ -3527,7 +3544,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop == _SHORT_EXTERNAL_DIRECT_COUNTS:
+                if small_stop in _SHORT_DIRECT_COUNTS:
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
@@ -4265,7 +4282,12 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
+    # Screening can defer a smaller certified representation. Only
+    # admitted candidates in the original portfolio veto the shortcut.
+    domain_floor = min((n for k, n in (dense_domains or {}).items()
+                        if k in candidates and type(n) is int and n > 0), default=None)
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
+                   portfolio_domain_floor=domain_floor,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
                    capture_counts=capture_counts, direct_enumerated=direct_enumerated, reference_prefix=reference_prefix)

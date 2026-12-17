@@ -218,6 +218,48 @@ def test_external_balanced_counts_first_direct_retains_only_its_own_complete_tri
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
 
 
+def test_local_direct_completion_reuses_the_already_moved_counts_only(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from multigpubfs.production_selection import LocalPilotResult
+
+    graph, admission, ranks = _mixed_counts_trial()
+    push, pull = execution_selection._MIXED_PUSH_ARM, execution_selection._MIXED_PULL_ARM
+    clock = [monotonic()]
+    monkeypatch.setattr(execution_selection, 'monotonic', lambda: clock[0])
+    views = [json.loads(row['_execution_counts']['states_json']) for row in ranks]
+    data = json.dumps({k: views[0][k] + views[1][k] for k in ('current', 'previous_small')}).encode()
+    report = dict(admission, segment_memory_by_rank=[row['segment_memory'] for row in ranks],
+                  status='COMPLETE', reason='FRONTIER_EXHAUSTED', backend=ranks[0]['backend'],
+                  world=2, layer_sizes=ranks[0]['layer_sizes'], states_sha256=hashlib.sha256(data).hexdigest(),
+                  bfs_seconds=0.07, owner_cuts=None)
+    domain = sum(report['layer_sizes'])
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, tmp_path / 'result')
+
+        def launch(key, folder, *_):
+            assert key == push and not result.started
+            folder.mkdir()
+            (folder / 'states.json').write_bytes(data)
+            result.capture(key, folder, report, layout_graph=graph)
+            clock[0] += 0.6
+            return report
+
+        key, proof = execution_selection.choose_execution(
+            graph, ('current', push, pull), 'balanced', clock[0] + 110, launch,
+            dense_domains={push: domain, pull: domain}, pilot_directory=tmp_path,
+            capture_counts=result.confirm_direct_counts, direct_enumerated=True)
+        assert key == push and proof['final_round_skipped'] == 'LOCAL_DIRECT_COUNTS_SETUP_DOMINATES'
+        assert len(proof['attempts']) == 1 and not proof.get('selected_external_trial')
+        held = result.retained[1] / 'states.json'
+        held.write_bytes(b'{}')
+        with pytest.raises(NativeSelectionError, match='COMPLETED_PILOT_COUNTS_INVALID'):
+            result.publish(proof)
+        held.write_bytes(data)
+        assert result.publish(proof) is report
+        assert proof['production_result_source'] == 'COMPLETED_LOCAL_PILOT'
+        assert (tmp_path / 'result' / 'states.json').read_bytes() == data
+
+
 def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch):
     graph, output, choice, launches, broadcast = _select_counts(
         tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=True)
