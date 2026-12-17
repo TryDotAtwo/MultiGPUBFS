@@ -2945,7 +2945,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
-                     direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None):
+                     direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
+                     finalist_seconds=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3189,7 +3190,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
                 weight = 1 + (reference_reserve if candidate == base else 0)
                 phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
-                if pull_cohort:
+                if finalist_seconds is not None:
+                    phase_end = min(phase_end, now + finalist_seconds)
+                if pull_cohort or finalist_seconds is not None:
                     attempt["budget_seconds"] = max(0.0, phase_end - now)
                 if phase_end - now < 0.35:
                     attempt["reason"] = "STARTUP_BUDGET"
@@ -4719,6 +4722,24 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                         _cold_pilot_slots(deadline - monotonic()))
         if probe:
             finalists, screening["joint_delegation_probe"] = probe
+        # An admitted, reusable full answer already exists. Limit each new
+        # cold challenger independently; otherwise the last pair can spend
+        # the whole unused portfolio budget on a much slower representation.
+        # Leave one additional measured wall time for startup variation.
+        if (not admitted_fallback and screening["status"] == "MEASURED"
+                and screening.get("scope") == "FULL_BFS" and winner in reusable
+                and set(_comparison_group(winner, controls)).issubset(finalists)
+                and set(_comparison_group(winner, controls)).issubset(reusable)
+                and any(k not in reusable for k in finalists)):
+            wall = next((_seconds(row.get("wall_seconds")) for row in screening["attempts"]
+                         if row["candidate"] == winner and row.get("scope") == "FULL_BFS"
+                         and not row.get("comparison_excluded") and not row.get("reused_full_pilot")
+                         and row.get("layer_sizes") == screening.get("matched_layer_sizes")), None)
+            if wall:
+                limit = max(_COLD_PILOT_SLOT_SECONDS, 2 * wall)
+                options["finalist_seconds"] = limit
+                screening["finalist_budget"] = dict(reference=winner, full_wall_seconds=wall,
+                                                      max_seconds_per_new_trial=limit)
     if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
             and screening.get("scope") == "MATCHED_PREFIX"):
         final_depth = _certified_final_depth(

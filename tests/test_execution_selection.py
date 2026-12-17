@@ -3359,6 +3359,30 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
     assert [child.returncode for child in children] == [-15, -15]
 
 
+def test_completed_balanced_screen_bounds_slow_new_finalists(monkeypatch):
+    from multigpubfs import execution_selection as es
+
+    clock = [0.]
+    calls = []
+    monkeypatch.setattr(es, "monotonic", lambda: clock[0])
+    candidates = ["current", *[f"cold{i}" for i in range(16)]]
+    def launch(key, _out, depth, cutoff):
+        calls.append((key, cutoff - clock[0]))
+        native = 2.8 if key == "cold0" else 4.
+        clock[0] += native + 0.4
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=_layers(13),
+                    bfs_seconds=native)
+
+    winner, proof = choose_execution(_binary_graph(13), candidates, "balanced", 110, launch)
+    plan = proof["screening"]["finalist_budget"]
+    assert plan["reference"] == winner == "cold0"
+    assert plan["max_seconds_per_new_trial"] == pytest.approx(6.4)
+    new = [seconds for arm, seconds in calls if arm in proof["screening"]["screening_deferred_candidates"]]
+    assert new and max(new) <= 6.4 + 1e-9
+    assert sum(key == winner for key, _ in calls) == 1
+    assert proof["scope"] == "FULL_BFS"
+
+
 @pytest.mark.parametrize("budget", [25.0, 42.0])
 def test_wide_balanced_screen_budgets_a_complete_comparison_and_reuses_full_reports(monkeypatch, budget):
     from multigpubfs import execution_selection
