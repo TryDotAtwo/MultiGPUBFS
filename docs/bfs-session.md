@@ -121,6 +121,13 @@ support and enough memory on each rank. Inspect `admitted_batch` and
 [98,305-vertex mixed CSR graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/7e578591053ea1eff5226ebe4fed71fce46207bd/docs/acceptance/2026-12-17-public-bfs-3060/README.md#automatic-csr-windows-for-one-remote-peer)
 it reduced submissions from 3,028 to 385 on two RTX 3060 GPUs.
 
+With automatic tuning, a compatible two-rank route can also combine
+small remote windows into one packet after observing the savings on a
+committed layer. See `csr_packet_batching_selection` for the number of
+layers that used batching. Setting `MGBFS_SEGMENT_CSR_PACKET_BATCH=0`
+disables it. The [paired run on that graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/d1f7be512d9c0af37d75832385d210fd024094be/docs/acceptance/2026-12-17-csr-remote-batching-3060)
+reduced send calls from 385 to 87 with identical vertex payloads.
+
 A local session with `segmented_explicit_csr_resident_v1` keeps one verified device CSR and its locality certificate across sequential `traverse_csr()` calls. Each query validates the pinned input files again and starts fresh visited, frontiers, packet identity and output files. Changing the graph, device layout or working geometry retires the snapshot. Switching to another search mode releases it before admission. Rank reports expose actual reuse and upload bytes in `csr_resident`. `MGBFS_CSR_RESIDENT=0` selects the detached process path for comparison. Older native bundles use that path automatically.
 
 Before each resident query, the worker measures free VRAM and retains the snapshot only if the previous mandatory constructor's measured peak plus the current reserve still fits. Otherwise it releases the snapshot before constructing the next query; automatic adjacency admission can select bounded host-file reads. The receipt reports that decision under `csr_resident.admission`. This bound applies to the same plan and does not guarantee future allocations against concurrent external memory changes. A failed resident rank retires its complete worker generation. The pinned `599dfaf` two-RTX-3060 run verified repeated-query reuse with zero adjacency upload, exact cancellation and a complete next query on the same workers. Its pressure case correctly retained a snapshot that still fit after trimming; eviction and reload remain unverified.
@@ -194,9 +201,25 @@ graph. The selector can publish its verified output directly with
 this requires a complete archive on the output volume, relative paths for
 every rank and a readable initial layer matching the start. The archive
 moves as one directory. Relative speed stays unverified.
-A repeated counts-only query can readmit a proven plan before compiling the full catalog. Check
-`execution_selection.cache_decision.selected_only` for that decision.
-A cache hit still performs a new traversal on the current devices.
+
+If the bounded startup traversal checked every edge (up to 12,000)
+and exhausted the graph, the engine can run the admitted reference
+directly (`SMALL_EXACT_GRAPH`). For an eligible fresh local export on
+multiple GPUs, it can instead use the existing workers for a single
+full native pilot (`SMALL_NATIVE_COMPLETE`). The report records
+`STARTUP_EDGE_SET_EXHAUSTED` and the deferred candidates. Confirm
+`pilot_launch_mode="resident"` in the attempt. The first use of the
+communicator on a resident worker can still be cold. Paired archive pilots
+sharing workers still require warm ranks. The reference supplies
+layer counts for verification. The native traversal produces the archive.
+
+A repeated local `balanced` query can readmit a proven plan before compiling
+the full catalog. Check `execution_selection.cache_decision.selected_only`
+and `catalog_rebuilt` for that decision. A hit still performs a new traversal.
+With `save_all_states=True` the previous archive must have been confirmed
+on the same filesystem. The session checks current free space, admits the
+GPU plan again and verifies per-rank disk quotas for hash storage. Each call
+writes its own archive. A recipe that fails production confirmation is evicted.
 
 ### Finishing a traversal under memory pressure
 
