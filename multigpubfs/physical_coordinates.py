@@ -335,7 +335,7 @@ class AffineLayoutPlan:
     native_lowering: str = "PENDING_EXPLICIT_LAYOUT_ABI"
     measured_speed_status: str = "UNVERIFIED"
 
-    def native_request(self, canonical_certificate, *, deadline=None, check=None):
+    def native_request(self, canonical_certificate, *, cyclic_owner_world=None, deadline=None, check=None):
         """Bind an explicit layout to the current native canonical hull ABI.
 
         Native must independently recompute this digest and prove Q/ownership.
@@ -385,14 +385,72 @@ class AffineLayoutPlan:
             if ((axis in owners and row != identity[axis])
                     or axis not in owners and any(row[owner] for owner in owners)):
                 raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        ownership = _layout_ownership(owners, cyclic_owner_world)
         request = encode(dict(
-            schema=1, prime=source.prime, r=width, transform=proved.transform,
+            **ownership, prime=source.prime, r=width, transform=proved.transform,
             inverse_transform=proved.inverse_transform, owner_axes=owners,
             canonical_digest=sha256(certificate.encode("ascii")).hexdigest(),
         ))
         if len(request.encode("ascii")) > 24 << 10:
             raise ValueError("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
         return request
+
+
+def _layout_ownership(axes, cyclic_owner_world):
+    if cyclic_owner_world is None:
+        return {"schema": 1}
+    if type(cyclic_owner_world) is not int or not 2 <= cyclic_owner_world <= 128 or axes:
+        raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+    return dict(schema=2, owner_mode="cyclic_rank", owner_world=cyclic_owner_world)
+
+
+def native_layout_certificate(canonical, changed, request, world):
+    """Build the expected native proof at both planning and receipt verification.
+
+    V1 keeps the original owner digits. V2 reassigns the *transformed* rank
+    by remainder and quotient, so the same Q need not preserve an owner.
+    """
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+    width, prime = len(canonical["basis"]), canonical["prime"]
+    if type(world) is not int or not 1 <= world <= 128:
+        raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+    if request.get("schema") == 2:
+        axes = []
+        ownership = _layout_ownership(axes, world)
+        status = "NATIVE_CYCLIC_LAYOUT_V2"
+    else:
+        axes, remaining = [], world
+        while remaining > 1 and remaining % prime == 0:
+            axes.append(len(axes))
+            remaining //= prime
+        if remaining != 1 or len(axes) > width:
+            raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        identity = _identity(width)
+        for i, row in enumerate(changed.transform):
+            if (i in axes and row != identity[i]) or (i not in axes and any(row[:len(axes)])):
+                raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        ownership = _layout_ownership(axes, None)
+        status = "NATIVE_EXPLICIT_LAYOUT_V1"
+    binding = dict(
+        **ownership, transform=[list(row) for row in changed.transform],
+        inverse_transform=[list(row) for row in changed.inverse_transform], owner_axes=axes,
+        canonical_digest=sha256(encode(canonical).encode("ascii")).hexdigest(),
+    )
+    if encode(request) != encode(dict(binding, prime=prime, r=width)):
+        raise ValueError("AFFINE_LAYOUT_CANONICAL_BINDING")
+    proof = dict(
+        **binding, convention="u=Qz", projection=[list(row) for row in changed.P],
+        canonical=canonical, execution_status=status, measured_speed_status="UNVERIFIED",
+        source_group_cost_evidence="COST_MODEL_ONLY",
+    )
+    return dict(
+        canonical,
+        basis=[[row[axis] for row in changed.B] for axis in range(width)],
+        move_linear=[[list(row) for row in matrix] for matrix in changed.M],
+        move_deltas=[list(row) for row in changed.c], layout=proof,
+    )
 
 
 def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, deadline=None, check=None):

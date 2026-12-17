@@ -1,4 +1,4 @@
-"""Matched direct generation on a proved image basis, with no change of ownership."""
+"""Matched affine generation with either fixed owner digits or exact repartition."""
 
 import json
 
@@ -68,6 +68,48 @@ def test_delta_program_preserves_every_labeled_step_owner_and_inverse(p, width, 
                 graph.successor(list(state), label))
     arms = _catalog(graph, world)
     assert any(arm.recipe.coordinate_control in arms for arm in arms.values())
+
+
+@pytest.mark.parametrize("prime,width,world", [(3, 4, 2), (5, 6, 2), (3, 4, 6)])
+def test_cyclic_layout_binds_world_and_repartitions_the_exact_rank(prime, width, world):
+    from multigpubfs.launch import _check_affine_matrix_receipt
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    graph = _actions(prime, width, extra_labels=True)
+    control = "ranked_dense_affine_matrix_sparse"
+    layout = "ranked_dense_affine_matrix_layout_sparse"
+    old = _catalog(graph, world)
+    assert control in old and layout not in old
+    caps = {policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI: True}
+    arms = _catalog(graph, world, features=caps)
+    chosen = arms[layout]
+    assert chosen.recipe.coordinate_control == control
+    environment = chosen.memory.compile_launch({})[1]
+    request = json.loads(environment[policy.DENSE_AFFINE_LAYOUT_ENV])
+    assert request["schema"] == 2 and request["owner_axes"] == []
+    assert request["owner_mode"] == "cyclic_rank" and request["owner_world"] == world
+    certificate = chosen.recipe.certificate
+    assert certificate["layout"]["execution_status"] == "NATIVE_CYCLIC_LAYOUT_V2"
+    assert certificate["layout"]["canonical"] == arms[control].recipe.certificate
+    report = dict(bitmap_coordinate_codec="affine-layout-v1", bitmap_affine_coordinates=certificate,
+                  bitmap_domain=prime ** width)
+    _check_affine_matrix_receipt(graph, [report] * world, "matrix", environment, caps)
+    with pytest.raises(RuntimeError, match="LAYOUT_CANONICAL_BINDING"):
+        _check_affine_matrix_receipt(graph, [report] * (world + 1), "matrix", environment, caps)
+    source = compile_matrix_coordinates(graph, precompress=False)
+    changed = certify_affine_basis(source, request["transform"])
+    # GF(3) exercises all edges. For the larger GF(5) domain check unit
+    # directions and the last local word across the rank boundary.
+    rows = range(source.domain) if prime == 3 else [0, *(prime ** i for i in range(width)), source.domain - 1]
+    reassigned = False
+    for rank in rows:
+        state = source.decode(rank)
+        transformed = changed.encode(state)
+        reassigned |= rank % world != transformed % world
+        for label in range(graph.generator_count):
+            local, owner = divmod(changed.step(transformed, label), world)
+            assert changed.decode(local * world + owner) == tuple(graph.successor(list(state), label))
+    assert reassigned
 
 
 def test_physical_binary_case_has_a_matched_operator_and_unchanged_owner_digit():

@@ -180,7 +180,7 @@ EXECUTION_NATIVE_INCOMPATIBILITIES = frozenset({
     *("BITMAP_AFFINE_LAYOUT_" + suffix for suffix in (
         "REQUEST_LIMIT", "REQUEST_SHAPE", "BINDING", "CANONICAL_MISMATCH", "MATRIX_SHAPE",
         "OWNER_GEOMETRY", "OWNER_AXES", "OWNER_PROOF", "INVERSE_PROOF", "NATIVE_ABI_MISSING",
-        "REQUIRES_AFFINE_CODEC",
+        "REQUIRES_AFFINE_CODEC", "CYCLIC_NATIVE_ABI_MISSING",
     )),
     "BITMAP_OWNER_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_OWNER_MULTISET_INTERVAL_NATIVE_ABI_MISSING",
     "BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING", "BITMAP_WEIGHTED_INTERVAL_NATIVE_ABI_MISSING",
@@ -2025,6 +2025,13 @@ def _coordinate_recipe_evidence(report, domain, recipe):
         expected = recipe.get("coordinate_certificate")
         if not isinstance(expected, dict) or expected.get("domain") != domain:
             return None
+        proof = expected.get("layout")
+        if isinstance(proof, dict) and proof.get("schema") == 2:
+            if (proof.get("owner_mode") != "cyclic_rank" or proof.get("owner_axes") != []
+                    or type(proof.get("owner_world")) is not int
+                    or proof["owner_world"] != len(report["segment_memory_by_rank"])
+                    or proof.get("execution_status") != "NATIVE_CYCLIC_LAYOUT_V2"):
+                return None
         # Canonical JSON distinguishes booleans from integers as well as binding
         # every original labeled delta. Missing old cache evidence is inconclusive.
         expected_json = json.dumps(expected, sort_keys=True, separators=(",", ":"))

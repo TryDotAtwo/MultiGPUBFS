@@ -7,7 +7,8 @@ from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_T
                           STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
                           parse_archive_disk_budget)
 from .memory_admission import (
- BITMAP_AFFINE_ABI, BITMAP_AFFINE_LAYOUT_ABI, DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
+ BITMAP_AFFINE_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
+ DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
@@ -266,23 +267,13 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
  request=environment.get(DENSE_AFFINE_LAYOUT_ENV,'0')
  if request not in ('','0'):
   if adapter!='matrix':raise RuntimeError('BITMAP_AFFINE_LAYOUT_REQUIRES_CANONICAL_MATRIX')
-  from .physical_coordinates import certify_affine_basis
+  from .physical_coordinates import certify_affine_basis, native_layout_certificate
   value=json.loads(request)
   changed=certify_affine_basis(coordinates,value['transform'],maximum_work=8_000_000)
-  canonical=expected
-  proof=dict(schema=1,convention='u=Qz',transform=value['transform'],
-             inverse_transform=value['inverse_transform'],owner_axes=value['owner_axes'],
-             projection=[list(row) for row in changed.P],canonical=canonical,
-             canonical_digest=hashlib.sha256(encoded(canonical).encode('ascii')).hexdigest(),
-             execution_status='NATIVE_EXPLICIT_LAYOUT_V1',measured_speed_status='UNVERIFIED',
-             source_group_cost_evidence='COST_MODEL_ONLY')
-  if (value.get('canonical_digest')!=proof['canonical_digest']
-      or encoded(value['inverse_transform'])!=encoded(changed.inverse_transform)):
-   raise RuntimeError('BITMAP_AFFINE_LAYOUT_CANONICAL_BINDING')
-  expected=dict(canonical,
-                basis=[[changed.B[column][axis] for column in range(len(coordinates.origin))]
-                       for axis in range(len(coordinates.basis))],
-                move_linear=changed.M,move_deltas=changed.c,layout=proof)
+  try:
+   expected=native_layout_certificate(expected,changed,value,len(ranks) if isinstance(ranks,list) else 0)
+  except ValueError as error:
+   raise RuntimeError('BITMAP_AFFINE_LAYOUT_CANONICAL_BINDING') from error
   codec='affine-layout-v1'
  certificate=encoded(expected)
  if (not isinstance(ranks,list) or not ranks or any(
@@ -929,9 +920,18 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if (affine_matrix_adapter=='matrix-structural'
        and capabilities.get('bitmap_dense_matrix_structural_v1') is not True):
     raise RuntimeError('BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING')
-   if (native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0') not in ('','0')
-       and capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True):
+  layout_request=native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0')
+  if layout_request not in ('','0'):
+   if capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True:
     raise RuntimeError('BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING')
+   layout_value=json.loads(layout_request)
+   if not isinstance(layout_value,dict):raise ValueError('BITMAP_AFFINE_LAYOUT_BINDING')
+   if layout_value.get('schema')==2:
+    if capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True:
+     raise RuntimeError('BITMAP_AFFINE_LAYOUT_CYCLIC_NATIVE_ABI_MISSING')
+    expected_world=int(os.environ['WORLD_SIZE']) if external else len(devices) if devices is not None else None
+    if expected_world is not None and layout_value.get('owner_world')!=expected_world:
+     raise ValueError('BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY')
   if binary_matrix_dense and capabilities.get(BITMAP_BINARY_MATRIX_ABI) is not True:
    raise RuntimeError('BITMAP_MATRIX_REQUIRES_BINARY_DENSE_RANK_ABI')
   if binary_matrix_wide and capabilities.get(BITMAP_BINARY_MATRIX_WIDE_ABI) is not True:

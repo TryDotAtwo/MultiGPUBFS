@@ -211,6 +211,7 @@ DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
 BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
 DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
 BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
+BITMAP_AFFINE_CYCLIC_LAYOUT_ABI = "bitmap_dense_affine_cyclic_layout_v2"
 DENSE_AFFINE_LAYOUT_ENV = "MGBFS_DENSE_AFFINE_LAYOUT"
 DENSE_AFFINE_BINARY_ENV = "MGBFS_DENSE_AFFINE_BINARY"
 BITMAP_AFFINE_BINARY_ABI = "bitmap_dense_affine_binary_v1"
@@ -1475,10 +1476,20 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     while remaining > 1 and remaining % coordinates.prime == 0:
         owner_count += 1
         remaining //= coordinates.prime
-    if remaining != 1 or owner_count > len(coordinates.basis):
-        return reject("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED", world=world, prime=coordinates.prime)
+    width = len(coordinates.basis)
+    identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
+    delta_program = any(matrix != identity for matrix in coordinates.M)
+    cyclic_world = None
+    if remaining != 1 or owner_count > width:
+        # No fixed subset of low base-p digits identifies a rank here. A
+        # transformed Push can repartition by rank % world. Do not apply this
+        # argument to the bitwise source grouping used by XOR Pull.
+        if (not delta_program or not 2 <= world <= 128
+                or capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True):
+            return reject("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED", world=world, prime=coordinates.prime)
+        cyclic_world, owner_count = world, 0
     from .affine_coordinates import AffineBudgetExceeded
-    from .physical_coordinates import AffineLayoutHardware, compile_delta_layout
+    from .physical_coordinates import AffineLayoutHardware, compile_delta_layout, native_layout_certificate
 
     hardware_description = {
         "topology": topology, "world": world, "owner_axes": list(range(owner_count)),
@@ -1486,11 +1497,10 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         "ranks": [{key: row.get(key) for key in ("device", "compute_major", "compute_minor", "sm_count")}
                   for row in ranks],
     }
+    if cyclic_world is not None:
+        hardware_description["owner_mode"] = "cyclic_rank"
     hardware_key = sha256(json.dumps(hardware_description, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     hardware = AffineLayoutHardware(owner_axes=tuple(range(owner_count)), hardware_key=hardware_key)
-    width = len(coordinates.basis)
-    identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
-    delta_program = any(matrix != identity for matrix in coordinates.M)
     try:
         if delta_program:
             if _binary_generation_available(canonical_certificate, capabilities, env):
@@ -1504,7 +1514,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
             layout = coordinates.compile_layout(hardware, deadline=deadline)
         # The helper independently proves Q/Qinv and canonical binding and owns
         # the only native request serializer, including its 24KiB UTF8 bound.
-        request = layout.native_request(canonical_certificate, deadline=deadline)
+        request = layout.native_request(canonical_certificate, cyclic_owner_world=cyclic_world, deadline=deadline)
+        certificate = native_layout_certificate(canonical_certificate, layout.coordinates, json.loads(request), world)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
@@ -1514,20 +1525,6 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     if len(request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES:
         return reject("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
     changed = layout.coordinates
-    request_value = json.loads(request)
-    proof = dict(
-        schema=1, convention="u=Qz", transform=[list(row) for row in layout.transform],
-        inverse_transform=[list(row) for row in layout.inverse_transform], owner_axes=list(layout.owner_axes),
-        projection=[list(row) for row in changed.P], canonical=canonical_certificate,
-        canonical_digest=request_value["canonical_digest"], execution_status="NATIVE_EXPLICIT_LAYOUT_V1",
-        measured_speed_status="UNVERIFIED", source_group_cost_evidence="COST_MODEL_ONLY",
-    )
-    certificate = dict(
-        canonical_certificate,
-        basis=[[changed.B[column][axis] for column in range(len(coordinates.origin))] for axis in range(width)],
-        move_linear=[[list(row) for row in matrix] for matrix in changed.M],
-        move_deltas=[list(row) for row in changed.c], layout=proof,
-    )
     proposal = dict(
         status="MODEL_PROPOSAL_ONLY", model_target=("AFFINE_DELTA_PROGRAM_WORDS" if delta_program
                                                    else "XOR_PULL_SOURCE_GROUPS"),
@@ -1537,6 +1534,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         candidate_count=layout.candidate_count, search_stop_reason=layout.search_stop_reason,
         requires_matched_canonical_pilot=True,
     )
+    if cyclic_world is not None:
+        proposal.update(owner_mode="cyclic_rank", owner_world=world, owner_reassignment_possible=True)
     if delta_program:
         proposal.update(canonical_program_mode=layout.baseline_cost.mode,
                         proposed_program_mode=layout.selected_cost.mode)
