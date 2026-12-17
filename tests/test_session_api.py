@@ -2605,6 +2605,7 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
         expected = {key for key, recipe in memory_admission.DENSE_COORDINATE_RECIPES.items()
                     if recipe.coordinates in expected_codecs
                     and recipe.route_geometry == "requested"
+                    and recipe.owner_layout == "cyclic"  # This inventory has no mixed-interval ABI.
                     and (recipe.operator is None or features.get(recipe.operator.capability) is True)
                     and (grouped or recipe.expansion == "push")}
         assert set(recipes) == expected

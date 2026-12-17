@@ -3458,6 +3458,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 samples = _generation_samples(report, sizes, complete)
                 if samples is not None:
                     attempt["generation_samples_by_rank"] = samples
+                    attempt["generation_sampled_source_layers"] = len(samples[0])
             if candidate == "ranked_dense" and adjacent_domain is not None:
                 attempt["cyclic_adjacent_without_prefilter"] = _observed_cyclic_adjacent_rank(
                     report, adjacent_domain, "off",
@@ -3803,6 +3804,27 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if faster:
                 fastest = min(faster, key=lambda row: row["native_seconds"])
                 unmeasured = {"candidate": base, "reason": reference["reason"]}
+                # The elapsed reference is only a lower bound. Among fully
+                # completed trials we can still verify each layout, filter
+                # and transfer against its own measured control. Start with
+                # a standalone plan that has already beaten the bound.
+                finished = [fastest, *(row for row in comparable
+                                      if row is not fastest and row["scope"] == "FULL_BFS"
+                                      and row["native_seconds"] is not None
+                                      and row["candidate"] not in COLD_HISTORY_MEDIA
+                                      and row["candidate"] not in archive_reductions
+                                      and row["candidate"] != LOOP_FREE_HASH_ARM)]
+                if len(finished) > 1:
+                    selected, decision = _choose_measured(preset, finished, dict(evidence), stamps)
+                    if decision["status"] == "MEASURED" and reports[selected]["native_seconds"] < lower_bound:
+                        decision.pop("speed_status", None)
+                        decision.update(unmeasured_baseline=unmeasured, completed_faster_than_reference={
+                            "reference_committed_depth": reference["last_depth"],
+                            "reference_seconds_lower_bound": lower_bound,
+                            "completed_native_seconds": reports[selected]["native_seconds"],
+                            "complete_control": fastest["candidate"],
+                        })
+                        return finish(selected, decision)
                 return finish_completed(fastest, unmeasured, completed_faster_than_reference={
                     "reference_committed_depth": reference["last_depth"],
                     "reference_seconds_lower_bound": lower_bound,
@@ -4588,6 +4610,20 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         final_order = [candidate for candidate in final_order if candidate not in exhausted]
         if exhausted:
             screening["excluded_from_final_by_capacity"] = sorted(exhausted)
+    beaten = screening.get("completed_faster_than_reference") or {}
+    control = beaten.get("complete_control")
+    if (bounded_screen and preset == "balanced" and control in options.get("completed_pilots", {})
+            and winner in options["completed_pilots"] and screening.get("scope") == "FULL_BFS"):
+        # A timed prefix whose committed work already costs more than a
+        # complete reference cannot win by doing more work in this round.
+        # Retain its scope separately and use a completed anchor instead.
+        limit = beaten["completed_native_seconds"]
+        slow = {a["candidate"] for a in screening["attempts"]
+                if a.get("reason") in _TIME_REASONS and (a.get("commit_seconds") or 0) > limit}
+        dependencies = _comparison_controls(candidates, excluded=excluded)
+        final_order = [control, *(key for key in final_order if key != control
+                                  and slow.isdisjoint(_comparison_group(key, dependencies)))]
+        screening["excluded_from_final_by_elapsed_time"] = sorted(slow)
     finalists = final_order[:_FINAL_PILOT_COUNT]
     if bounded_screen and preset == "maxmemory":
         reusable = {key for key, report in options["completed_pilots"].items()
@@ -4785,7 +4821,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             earlier = {row["candidate"]: row for row in screening["attempts"] if row["candidate"] in initial_times}
             later = {row["candidate"]: row for row in final["attempts"] if row["candidate"] in final_times}
             if len(final_times) > 1 and all(
-                key in earlier and _same_trial_context(earlier[key], later[key])
+                key in earlier and not later[key].get("reused_full_pilot")
+                and _same_trial_context(earlier[key], later[key])
                 for key in final_times
             ):
                 mean_times = {key: (initial_times[key] + seconds) / 2 for key, seconds in final_times.items()}
@@ -4806,6 +4843,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                 compared_candidates=check["candidates"], compared_seconds=check["means"])
                 _bind_selected_pilot(evidence, next(row for row in extra if row["candidate"] == selected))
             evidence["finalist_confirmation"] = check
+    if screening.get("excluded_from_final_by_elapsed_time") and "unmeasured_baseline" not in evidence:
+        evidence["unmeasured_baseline"] = screening["unmeasured_baseline"]
     evidence.update(candidates=list(candidates), screening=screening, final_round=final,
                     attempts=[*screening["attempts"], *final["attempts"], *extra], seconds=monotonic() - started)
     fresh = any(attempt["candidate"] == _MIXED_PULL_ARM for attempt in final["attempts"])

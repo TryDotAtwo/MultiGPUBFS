@@ -2319,6 +2319,60 @@ def test_full_bfs_must_beat_the_timed_reference_committed_lower_bound(candidate,
         assert "completed_faster_than_reference" not in evidence
 
 
+def test_dense_exhaustion_only_charges_expanded_sources():
+    from multigpubfs.transport_evidence import _generation_samples
+
+    ranks = [dict(dense_rank_domain_exhausted=True, bitmap_domain=4,
+                  generation_samples=[dict(source_depth=0, source_parents=n)]) for n in (1, 0)]
+    report = dict(segment_memory_by_rank=ranks)
+    assert _generation_samples(report, [1, 3], True) == [r["generation_samples"] for r in ranks]
+    ranks[0]["dense_rank_domain_exhausted"] = False
+    assert _generation_samples(report, [1, 3], True) is None
+    ranks[1]["dense_rank_domain_exhausted"] = False
+    assert _generation_samples(report, [1, 3], True) is None
+    for r, n in zip(ranks, (1, 2)):
+        r["generation_samples"].append(dict(source_depth=1, source_parents=n))
+    assert _generation_samples(report, [1, 3], True) is not None
+
+
+def test_timed_balanced_reference_keeps_full_product_and_prefilter_comparison():
+    baseline = "balanced_default"
+    control = "ranked_dense_product"
+    filtered = "ranked_dense_product_prefilter"
+    domain = 1 << 13
+    plan = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=domain, state_bytes=1)
+    times = {control: 4.211, filtered: 3.583}
+
+    def launch(candidate, target, depth, phase_end):
+        if candidate == baseline:
+            # The last committed prefix alone took longer than both complete runs.
+            return dict(_prefix_report(12, 6.1), reason="DEADLINE",
+                        layer_committed_seconds=[0.5 * i for i in range(13)])
+        packet = {"rank_prefilter_policy": "off", "destination_local_rank_bytes": 4}
+        if candidate == filtered:
+            packet.update(rank_prefilter_policy="auto", rank_prefilter_removed_remote_rows=256,
+                          rank_prefilter_auto=dict(first_committed_policy_depth=10,
+                                                   first_committed_policy_removal_depth=11,
+                                                   committed_policy_removed_rows=64))
+        ranks = [dict(bitmap_domain=domain, bitmap_owner_page=0, product_route_generators=2,
+                      admitted_batch=plan["batch"], actual_queue_capacity=plan["queue_capacity"],
+                      packet_transport=dict(packet)) for _ in range(2)]
+        return dict(_prefix_report(13, times[candidate]), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    world=2, rank_plans=[plan, plan], segment_memory_by_rank=ranks)
+
+    selected, evidence = choose_execution(
+        _binary_graph(13), (baseline, control, filtered), "balanced", monotonic() + 20, launch,
+        pilot_depth=16, dense_domains={control: domain, filtered: domain},
+    )
+    assert selected == filtered
+    assert evidence["status"] == "MEASURED"
+    assert evidence["scope"] == "FULL_BFS"
+    assert evidence["unmeasured_baseline"] == {"candidate": baseline, "reason": "DEADLINE"}
+    assert evidence["compared_seconds"] == times
+    assert evidence["rank_prefilter_comparisons"][filtered]["first_filtered_depth"] == 11
+    assert confirms_execution(evidence, launch(selected, None, 13, None))
+
+
 def test_timed_reference_win_survives_a_final_round_without_a_speed_comparison():
     calls = []
 

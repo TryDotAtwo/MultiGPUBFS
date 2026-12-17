@@ -70,12 +70,27 @@ def _wide_sender_counts_between(row, first, last):
     return None
 
 
+def _generation_expansions(report, sizes, complete):
+    # The native Dense runner checks domain exhaustion *before* expanding
+    # another layer. Frontier exhaustion does expand the last nonempty layer.
+    ranks = report.get("segment_memory_by_rank") or ()
+    if complete and any(r.get("dense_rank_domain_exhausted") is True for r in ranks):
+        reached = sum(sizes)
+        if not all(r.get("dense_rank_domain_exhausted") is True
+                   and r.get("bitmap_domain") == reached for r in ranks):
+            return None
+        return len(sizes) - 1
+    return len(sizes) - int(not complete)
+
+
 def _generation_transfers(report, sizes, complete, *, dense):
     """Verify peer witnesses and account only expansions of committed layers."""
-    end = len(sizes) - int(not complete)
     ranks = report.get("segment_memory_by_rank") or ()
     if (not isinstance(ranks, list) or not ranks or report.get("world") != len(ranks)
             or not all(isinstance(rank, dict) for rank in ranks)):
+        return None
+    end = _generation_expansions(report, sizes, complete)
+    if end is None:
         return None
     limit = ranks[0].get("generation_transfer_depth_limit")
     row_bytes = ranks[0].get("generation_parent_row_bytes")
@@ -143,7 +158,10 @@ def _generation_transfers(report, sizes, complete, *, dense):
 def _generation_samples(report, sizes, complete):
     """Retain bounded, committed telemetry only. It never qualifies a timing comparison."""
     rows = [rank.get("generation_samples") for rank in report["segment_memory_by_rank"]]
-    end = min(65, len(sizes) - int(not complete))
+    expanded = _generation_expansions(report, sizes, complete)
+    if expanded is None:
+        return None
+    end = min(65, expanded)
     if not rows or any(not isinstance(rank, list) or len(rank) != end for rank in rows):
         return None
     for depth, layer in enumerate(zip(*rows)):

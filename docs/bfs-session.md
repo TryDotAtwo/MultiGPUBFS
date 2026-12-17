@@ -689,6 +689,16 @@ The planner uses only earlier committed observations. When available,
 `generation_samples_by_rank` records the first 65 source layers, including
 loads before transfer, the quoted cost and the actual transfer duration.
 For longer traversals use the cumulative counters for the full run.
+If a complete Dense traversal fills the rank domain, the final layer
+needs no expansion. The sample count reflects this only when all ranks
+confirm domain exhaustion and their domain matches the reached count.
+
+When a reference times out, its elapsed time through the last committed
+layer is a lower bound. If a standalone traversal already finished faster,
+`balanced` can use that traversal as the reference for other complete
+pilots. Each optimization still needs its own matched control. The measured
+comparison covers those full traversals only. The original reference
+remains marked `unmeasured_baseline`.
 
 For counts on multiple GPUs, direct cyclic-phase Push can compare two
 owner maps over the compressed domain. The cyclic map assigns rank modulo
