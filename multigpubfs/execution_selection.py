@@ -1324,7 +1324,16 @@ _CAPACITY_COMPLETIONS = {
 
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None):
     if preset == "balanced":
-        return _small_completion_reason(sum(sizes), native, wall)
+        states = sum(sizes)
+        reason = _small_completion_reason(states, native, wall)
+        if (not reason and candidate == "balanced_default" and external_trial == 0
+                and contract in _CAPACITY_COMPLETIONS and states <= _SMALL_COMPLETE_STATE_LIMIT
+                and native is not None and _seconds(wall) and wall - native >= native):
+            # We already hold the public result of all ranks. Even removing
+            # every expansion would save less than this trial's setup and
+            # coordination. No claim about the speed of future queries.
+            return "EXTERNAL_SETUP_COVERS_SMALL_BFS"
+        return reason
     # A complete, retained result has already met the capacity objective.
     # Compare the cost of a new launch with the entire traversal it could
     # save. This works across codecs with very different widths and degrees.

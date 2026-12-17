@@ -73,7 +73,7 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
             launches.append(variant[0])
             plan, request = admit(variant, cutoff)
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
-            clock.now += 3
+            clock.now += 0.5 if resident else 3
             return plan, reports
 
         selection = choose(end, probe)
@@ -91,6 +91,7 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     assert proof['status'] == 'SMALL_NATIVE_COMPLETE' and proof['selected_external_trial'] == 0
     assert proof['completed_pilot_preset'] == preset
     assert proof['final_round_skipped'] == ('CAPACITY_COUNTS_LAUNCH_DOMINATED' if preset == 'maxmemory'
+                                            else 'EXTERNAL_SETUP_COVERS_SMALL_BFS' if resident
                                             else 'LAUNCH_DOMINATES_SMALL_BFS')
     assert 'states_json' not in json.dumps(broadcast)
     peer = tmp_path / 'private-peer-output'
