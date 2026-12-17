@@ -128,7 +128,23 @@ layers that used batching. Setting `MGBFS_SEGMENT_CSR_PACKET_BATCH=0`
 disables it. The [paired run on that graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/d1f7be512d9c0af37d75832385d210fd024094be/docs/acceptance/2026-12-17-csr-remote-batching-3060)
 reduced send calls from 385 to 87 with identical vertex payloads.
 
-A local session with `segmented_explicit_csr_resident_v1` keeps one verified device CSR and its locality certificate across sequential `traverse_csr()` calls. Each query validates the pinned input files again and starts fresh visited, frontiers, packet identity and output files. Changing the graph, device layout or working geometry retires the snapshot. Switching to another search mode releases it before admission. Rank reports expose actual reuse and upload bytes in `csr_resident`. `MGBFS_CSR_RESIDENT=0` selects the detached process path for comparison. Older native bundles use that path automatically.
+With `segmented_explicit_csr_resident_v1`, local and external sessions can retain
+one verified device CSR shard and its locality index per rank across calls to
+`traverse_csr()`. Each query checks the pinned inputs again and starts with
+fresh visited bits, frontiers, packet identity and output. Changing the graph,
+device layout or working geometry invalidates the snapshot. Switching to a
+different search releases it before admission. Older bundles and
+`MGBFS_CSR_RESIDENT=0` use detached processes.
+
+All external ranks must agree on resident operation before starting. The
+report exposes `csr_resident_workers`, `rank_worker_pids`, `rank_worker_sequences`
+and `rank_worker_cache`. Inventory checks also consume worker sequence numbers.
+For actual data reuse, inspect `csr_resident.shard_reused` and
+`csr_resident.device_payload_upload_bytes` in each rank report.
+In a [two-root comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/49440036a27691c53fc2fa9d83c1465a391d8757/docs/acceptance/2026-12-17-resident-csr-and-path-3060#reuse-across-external-csr-ranks)
+the resident session reused the same workers and uploaded zero adjacency bytes
+after warm-up. Both calls together took 1.34 s versus 4.20 s including setup.
+The native traversal sum rose from 83 to 93 ms.
 
 Before each resident query, the worker measures free VRAM and retains the
 snapshot only if the previous mandatory constructor's measured peak plus
@@ -165,14 +181,30 @@ The `tune="auto"` selector reserves up to 110 seconds for profile admission and 
 
 With multiple GPUs and no eligible ranked or orbit candidate, the same portfolio can compare segmented hash configurations with different logical shard counts and source batch sizes. It derives these candidates from the live graph admission and compares them within the existing startup budget. Ranks verify the requested geometry before a candidate can enter the timing comparison. Production rechecks admission for the selected geometry.
 
-For local layer counts, automatic `balanced` tuning can stop after a complete
-reference and a matched pair of coordinate layouts. Both layouts must finish
-in at most half the reference's native time. Each layout's launch overhead
-must exceed or equal 16 times the slower layout's native traversal time.
-The report lists the untested plans in `screening_deferred_candidates`.
-This rule does not apply to archives, explicit full tuning or `maxmemory`.
+For local and external layer counts, automatic `balanced` tuning can stop
+after a matched pair of complete coordinate layouts. If the ordinary
+reference completed, both layouts must finish in at most half its native
+time and each launch overhead must cover 16 traversals of the slower layout.
 
-For this local full comparison, the session can return the winning
+A direct pair on the smallest admitted domain can run before the ordinary
+reference. To defer that reference, the proposed layout must halve total
+native time, improve the measured interval after startup and cost no more
+than either observed launch overhead. If the reference has already timed
+out, the last committed timestamp must also be at least twice the cost of
+the slower complete layout. The report identifies the actual comparison
+in `coordinate_layout_comparisons` and lists deferred candidates in
+`screening_deferred_candidates`. No speed ratio applies to a deferred or
+unfinished reference. Archive requests and `maxmemory` keep their own rules.
+
+For a wide counts portfolio with a measured, reusable complete winner and
+all its controls, each new finalist gets at most twice the winner's wall
+time, with a 5.5 s minimum allowance when the remaining budget permits.
+The original selection deadline still applies. The timing limit in
+`screening.finalist_budget` excludes cleanup after a deadline.
+See the [installed-package comparisons](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/507921e116b1417c23c4844a171dcac876a8bdcb/docs/acceptance/2026-12-17-bounded-search-3060)
+for both the new launch order and the per-trial time limit.
+
+For a local full comparison, the session can return the winning
 pilot's own output. It holds up to two complete coordinate results until
 the winner is known. The graph, committed counts, terminal file digest
 and executed plan must match before publication. Look for
@@ -585,8 +617,13 @@ Explicit index and queue limits take precedence.
 
 After a confirmed `CUDA_MEMORY` stop, `maxmemory` can retry a segmented
 Batch phase once from the original seed. The new plan can tighten the
-packet cap even if the index was already mapped. The automatic cap is at
-least 2,048 rows and leaves room for every original label of one parent.
+packet cap even if the index was already mapped. The initial automatic cap
+is at least 2,048 rows. A retry can go lower but must still hold every
+original label of one parent. For a launched job the workers must agree on
+the prior admitted bound. For a refusal before any worker launches, only
+the requested limit is known. A [two-GPU nearest request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/49440036a27691c53fc2fa9d83c1465a391d8757/docs/acceptance/2026-12-17-resident-csr-and-path-3060#nearest-after-a-pre-seed-memory-refusal)
+completed with a 1,024-row limit after the initial 2,048-row request saw
+a transient memory refusal.
 The report preserves the original attempt and identifies the selected one.
 If the new plan fails RAM or disk admission before launching, the prior
 committed result remains available.
