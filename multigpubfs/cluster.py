@@ -1852,12 +1852,11 @@ class Cluster:
         if (not compact and not segmented and path_setting is None and setting != "0"
                 and graph.generator_count < 0x7fff_ffff and self.placement.world > 1
                 and self.placement.packet_port is not None):
-            try:
-                native, env = native_runtime(executable, devices=(self._local_device(),))
-                capabilities = _require_memory_backend(native, env, "segmented24")
-            except (OSError, RuntimeError):
-                pass
-            if (capabilities is not None and capabilities.get("segmented_network_agreement_v1") is True
+            # A failed probe is not a capability report. Propagate its diagnostic
+            # before reserving output or dispatching a different solver.
+            native, env = native_runtime(executable, devices=(self._local_device(),))
+            capabilities = _require_memory_backend(native, env, "segmented24")
+            if (capabilities.get("segmented_network_agreement_v1") is True
                     and _supports_segmented_path(capabilities, direction == "bidirectional", window=mode == "window")):
                 segmented = True
                 segmented_window = mode == "window"
@@ -1894,13 +1893,10 @@ class Cluster:
                     capability = "graph_path_nearest_bidirectional_v1"
                 else:
                     capability = "graph_path_nearest_distributed_v1"
-                try:
-                    if capabilities is None:
-                        native, env = native_runtime(executable, devices=(self._local_device(),))
-                        capabilities = _require_memory_backend(native, env, "segmented24")
-                    use_native = capabilities.get(capability) is True
-                except (OSError, RuntimeError):
-                    pass
+                if capabilities is None:
+                    native, env = native_runtime(executable, devices=(self._local_device(),))
+                    capabilities = _require_memory_backend(native, env, "segmented24")
+                use_native = capabilities.get(capability) is True
         use_window = use_native and mode == "window"
         use_native = use_native and mode == "nearest"
         if deadline is not None and time.perf_counter() >= deadline:

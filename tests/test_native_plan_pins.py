@@ -60,6 +60,38 @@ def test_segmented_nearest_cannot_downgrade_on_one_device(monkeypatch, tmp_path,
     assert not (tmp_path / "one").exists()
 
 
+@pytest.mark.parametrize("mode,segmented,error", [
+    ("nearest", None, OSError),
+    ("window", "0", RuntimeError),
+])
+def test_cluster_path_probe_failure_stops_before_dispatch(monkeypatch, tmp_path, mode, segmented, error):
+    from multigpubfs import native_distribution
+
+    for key in (launch._PATH_SEGMENTED_NEAREST, launch._PATH_SEGMENTED_WINDOW,
+                launch._PATH_COMPACT, "MGBFS_NATIVE_DISTRIBUTED_NEAREST"):
+        monkeypatch.delenv(key, raising=False)
+    if segmented is not None:
+        monkeypatch.setenv(launch._PATH_SEGMENTED_WINDOW, segmented)
+    probes = []
+
+    def fail_probe(executable, *, devices):
+        probes.append(devices)
+        raise error("BROKEN_NATIVE_LIBRARY")
+
+    monkeypatch.setattr(native_distribution, "native_runtime", fail_probe)
+    placement = Placement.from_environment({
+        "RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "2",
+        "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500",
+    })
+    cluster = Cluster(placement, None, tmp_path)
+    output = tmp_path / "paths"
+    with open_session(gpus=2, tune="off") as session:
+        with pytest.raises(error, match="BROKEN_NATIVE_LIBRARY"):
+            cluster.solve(session, graph(), output, {"goal_mode": mode, "targets": [[1, 0]]})
+    assert len(probes) == 1
+    assert not output.exists()
+
+
 def test_segmented_nearest_rejects_single_rank_at_both_launch_boundaries(monkeypatch, tmp_path):
     monkeypatch.setenv(launch._PATH_SEGMENTED_NEAREST, "1")
     monkeypatch.setenv("WORLD_SIZE", "1")

@@ -334,6 +334,8 @@ Put the Python code above in `pipeline.py`. Use a shared checkout or the same in
 srun --ntasks="$SLURM_NTASKS" --gpus-per-task=1 python -m multigpubfs cluster pipeline.py
 ```
 
+For a thin wheel on a fresh cluster, run `python -m multigpubfs prefetch --sm universal --timeout 1200` once per node before timing the first query. This keeps library downloads outside the search deadline. A device-specific cache alone does not prepare the universal build used by external ranks.
+
 With `torchrun`, invoke the following command on each allocated node with the appropriate node ordinal and the same master address. `GPUS_PER_NODE` is the number of local ranks that torchrun starts.
 
 ```bash
