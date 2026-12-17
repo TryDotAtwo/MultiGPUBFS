@@ -14,6 +14,132 @@ from multigpubfs import launch, path_capacity, path_search
 from multigpubfs.graph_definition import GraphDefinition
 
 
+@pytest.mark.parametrize("case", [
+    "nearest", "resident-window", "one-refusal", "mixed-votes", "secondary", "stale-phase",
+    "path.json", "partial.csr", "survivor", "balanced", "pinned",
+])
+def test_local_path_replay_requires_unanimous_drained_memory_vote(tmp_path, monkeypatch, resources, case):
+    from multigpubfs import generic_session, gpu_memory, host_memory, nccl_preflight
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    output = tmp_path / "ranks"
+    window = None
+    if case == "resident-window":
+        resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
+        window = dict(max_length=1, disk_budget=1 << 20)
+    if case == "pinned":
+        resources["MGBFS_SEGMENT_MAX_RANK_STATES"] = "10"
+    code = "SEGMENTED_LANE_ADMISSION_FAILED" if window else "SEGMENTED_BATCH_ROUTE_ADMISSION"
+    admissions = []
+    pool = SimpleNamespace(generation=1, workers=[], poisoned=False)
+    pool.close_workers = pool.workers.clear
+
+    def query(command, env, **kwargs):
+        assert command[1] == "graph-info"
+        admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
+        config = dict(graph_digest=graph.digest(), devices=[0, 1],
+                      plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
+        return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
+
+    def select(native, devices, env):
+        if not window or len(admissions) > 1:
+            assert not pool.workers and not pool.poisoned
+            return None
+        monkeypatch.setattr(generic_session, "_active", pool)
+        for rank in range(2):
+            worker = SimpleNamespace(root=tmp_path / f"worker-{rank}", rank=rank, device=rank,
+                                     process=SimpleNamespace(pid=10 + rank, poll=lambda: 1))
+            worker.root.mkdir()
+            pool.workers.append(worker)
+        return pool, 1, tuple(pool.workers), native, tuple(devices)
+
+    def submit(argv, env, log, devices, *, _selection):
+        rank, root = int(argv[4]), Path(argv[6])
+        root.mkdir()
+        if len(admissions) > 1:
+            assert root.parent == output / "mapped-index"
+            reply = _nearest(found=True) if not window else dict(
+                status="COMPLETE", stop_reason=None, graph_completed_through_depth=1,
+                lineage_peak_bytes=8, lineage_csr_bytes=8, layer_rows=[1 - rank, rank],
+                native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET",
+                native_state_bytes=8)
+            (root / "path.json").write_text(json.dumps(reply))
+            return SimpleNamespace(pid=20 + rank, returncode=0, poll=lambda: 0)
+        # The native collective broadcasts the first error even when rank 1
+        # was ready or failed for an entirely different reason.
+        votes = Path(argv[5] + ".segmented-host")
+        votes.mkdir(exist_ok=True)
+        detail = f"{code} required_bytes={16 + rank}"
+        if rank and case in ("one-refusal", "mixed-votes"):
+            detail = None if case == "one-refusal" else "TRANSPORT_FAILURE"
+        (votes / f"memory-rank-{rank}.json").write_text(json.dumps(
+            dict(schema=1, phase="memory", world=2, rank=rank, error=detail, descriptor=None)))
+        message = f"SEGMENTED_HOST_FAILURE phase=memory rank=0 error={code} required_bytes=16"
+        stage = "segmented-host-memory"
+        fault = dict(phase=stage, kind="host", call="host-agreement", code=-1, message=message,
+                     rank=rank, device=rank, layer=None, last_completed_layer=None)
+        phase = dict(schema=1, rank=rank, device=rank, pid=10 + rank, entered={stage: 1}, phase=stage,
+                     sequence="", native_error=fault, native_last_error=fault, layer=None,
+                     last_completed_layer=None, native_secondary_error_count=int(rank and case == "secondary"))
+        line = "MGBFS_NATIVE_ERROR " + json.dumps(fault) + "\n"
+        if _selection:
+            worker = pool.workers[rank]
+            worker.job = generic_session.Job(worker, 3)
+            (worker.root / "worker.log").write_text(line)
+            (worker.root / "phase-00000003.json").write_text(json.dumps(dict(phase, sequence="3", phase="failed")))
+            (worker.root / "response-00000003.json").write_text(json.dumps(
+                dict(schema=1, sequence=3, ok=False, error=message)))
+            return worker.job
+        if rank and case in ("path.json", "partial.csr"):
+            (root / case).touch()
+        if rank and case == "stale-phase":
+            phase["pid"] = 77
+        Path(env["MGBFS_JOB_PHASE_PATH"]).write_text(json.dumps(phase))
+        log.write(line)
+        log.flush()
+        return SimpleNamespace(pid=10 + rank, returncode=1, poll=lambda: 1)
+
+    monkeypatch.setattr(host_memory, "admit", lambda *args, **kwargs: {})
+    monkeypatch.setattr(launch, "native_runtime", lambda *args, **kwargs: ("native", {}))
+    monkeypatch.setattr(launch, "_fresh_loopback_packet_address", lambda: "127.0.0.1:12345")
+    monkeypatch.setattr(nccl_preflight, "prepare", lambda native, devices, env, *args: (env, None))
+    monkeypatch.setattr(launch, "native_query", query)
+    monkeypatch.setattr(generic_session, "launch_group_selection", select)
+    monkeypatch.setattr(generic_session, "launch", submit)
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *args: nullcontext({}))
+    if case == "survivor":
+        monkeypatch.setattr(launch, "_stop_rank_jobs", lambda jobs: [11])
+
+    def run():
+        return path_search._launch_native_path(
+            graph, output, devices=(0, 1), executable="native", _native_env=resources,
+            memory_preset="balanced" if case == "balanced" else "maxmemory", _path_window=window,
+            _path_bidirectional=False, _path_targets=[(1, 0)], backend="generic", autotune=False, shards=1,
+            deadline=None, max_seconds=None)
+
+    if case not in ("nearest", "resident-window", "pinned"):
+        with pytest.raises(NativeGraphAdmissionError):
+            run()
+        assert admissions == [None]
+        return
+    result = run()
+    history = result["path_capacity_recovery"]
+    first = history["attempts"][0]
+    assert first["native_path_admission"] == path_capacity.drained_path_refusal(code, 2, window)["native_path_admission"]
+    assert first["graph_completed_through_depth" if window else "search_confirmed_through_depth"] is None
+    if case == "pinned":
+        assert history["blocked"] == "EXPLICIT_PATH_LIMIT" and admissions == [None]
+        return
+    assert (output / "failure-evidence" / "summary.json").is_file()
+    assert admissions == [None, str(16 << 20)]
+    assert result["status"] == "COMPLETE" and history["selected_attempt"] == 1
+    if window:
+        assert path_capacity.window_root(output, result) == output / "mapped-index"
+    else:
+        assert result["generator_ids"] == [0]
+
+
 @pytest.fixture
 def resources(monkeypatch):
     info = dict(segmented24_v1=True, segmented32_v2=True, segmented_memory_presets_v1=True,

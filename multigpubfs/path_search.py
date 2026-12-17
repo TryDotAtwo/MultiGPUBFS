@@ -187,7 +187,9 @@ def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
 def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options):
     from .generic_session import resident_path_inventory
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, run_graph
-    from .path_capacity import preselect_path_index, record_initial_path_index, recover_path
+    from .path_capacity import (
+        DRAINED_PATH_CODES, drained_path_refusal, preselect_path_index, record_initial_path_index, recover_path,
+    )
     from .process_control import NativeGraphAdmissionError
 
     world = len(options["devices"])
@@ -196,9 +198,16 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         try:
             return run_graph(graph, folder, **request)
         except NativeGraphAdmissionError as error:
-            # A path rank does not issue a retirement certificate. Its
-            # launch directory rules out a clean graph-plan refusal even
-            # if a later error happens to carry the same memory code.
+            # A launched path needs its own unanimous retirement proof.
+            # Generic cleanup or an empty rank directory alone is insufficient.
+            window = request.get("_path_window")
+            mode = _PATH_SEGMENTED_NEAREST if window is None else _PATH_SEGMENTED_WINDOW
+            if (request["memory_preset"] == "maxmemory" and request.get("capacity") is None
+                    and world > 1 and request["_native_env"].get(mode) == "1"
+                    and error.native_code in DRAINED_PATH_CODES and error.retained_rank_output is None
+                    and error.drained_rank_output == Path(folder).absolute()
+                    and getattr(error, "drained_path_devices", None) == tuple(request["devices"])):
+                return drained_path_refusal(error.native_code, world, window)
             if not _path_memory_refusal(error) or (
                     request["memory_preset"] == "maxmemory" and Path(folder).exists()):
                 raise
@@ -229,7 +238,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                 request = dict(options, _native_env=dict(env, **initial["env"]), _path_deadline=deadline)
                 return record_initial_path_index(run(output, request), initial)
 
-    first = run(output, options)
+    first = run(output, dict(options, _path_deadline=deadline))
 
     def replay(folder, plan):
         seconds = remaining()

@@ -406,8 +406,73 @@ def _rank_stage_expired(phase,wall_now,max_seconds,setup_expired):
  return setup_expired
 
 
+def _path_memory_agreement(jobs,output,devices,selection,bootstrap,code,deadline):
+ """Verify this launch's pre-seed vote and failed job on every local path rank."""
+ from . import generic_session
+ from .metadata_io import read_json
+ from .path_capacity import DRAINED_PATH_CODES
+
+ world=len(devices)
+ if code not in DRAINED_PATH_CODES or world<2 or len(jobs)!=world:return False
+ try:
+  if selection is not None:
+   pool,generation,workers,_,ordered=selection
+   if (pool is not generic_session._active or pool.generation!=generation or pool.poisoned
+       or tuple(pool.workers)!=workers or len(workers)!=world or ordered!=tuple(devices)
+       or any(w.job is not job or job.worker is not w or w.process.pid!=job.pid
+              for w,job in zip(workers,jobs))):return False
+  # HostAgreement reports the first failing rank to *all* peers. Inspect
+  # their original votes as well, so a simultaneous different fault is fatal.
+  votes=bootstrap.with_name(bootstrap.name+'.segmented-host')
+  expected=None
+  for rank in range(world):
+   vote=read_json(votes/f'memory-rank-{rank}.json')
+   if (not isinstance(vote,dict) or vote.get('schema')!=1 or vote.get('world')!=world
+       or vote.get('phase')!='memory' or vote.get('rank')!=rank or 'error' not in vote):return False
+   detail=vote['error']
+   if not isinstance(detail,str) or detail.partition(' ')[0]!=code:return False
+   if rank==0:expected=f'SEGMENTED_HOST_FAILURE phase=memory rank=0 error={detail}'
+
+  # The log can precede the phase checkpoint and the resident response.
+  # Never turn a killed sibling into a vote. Share one short grace period.
+  until=time.perf_counter()+2
+  if deadline is not None:until=min(until,deadline)
+  while (any(job.poll() is None for job in jobs)
+         or (selection is not None and any(w.process.poll() is None for w in workers))):
+   left=until-time.perf_counter()
+   if left<=0:return False
+   time.sleep(min(.002,left))
+  if selection is not None and any(w.process.poll()!=1 for w in workers):return False
+  if any((output/name).exists() for name in ('path.json','report.json','states.json')):return False
+  for rank,(job,device) in enumerate(zip(jobs,devices)):
+   if job.returncode!=1:return False
+   phase=_job_phase(job,output,rank) or {}
+   fault=phase.get('native_error')
+   entered=phase.get('entered',{})
+   if (phase.get('rank')!=rank or phase.get('device')!=device
+       or phase.get('sequence')!=('' if selection is None else str(job.sequence))
+       or phase.get('phase') not in ('segmented-host-memory','failed')
+       or 'segmented-host-memory' not in entered or any(s in entered for s in ('bfs','retiring','done'))
+       or phase.get('layer') is not None or phase.get('last_completed_layer') is not None
+       or phase.get('native_secondary_error_count')!=0 or not isinstance(fault,dict)
+       or fault!=phase.get('native_last_error') or fault.get('kind')!='host'
+       or fault.get('call')!='host-agreement' or fault.get('phase')!='segmented-host-memory'
+       or fault.get('rank')!=rank or fault.get('device')!=device or fault.get('code')!=-1
+       or fault.get('layer') is not None or fault.get('last_completed_layer') is not None
+       or fault.get('message')!=expected):return False
+   if selection is not None and (not job.response or job.response.get('ok') is not False
+                                 or job.response.get('error')!=expected):return False
+   # Native validation creates empty rank directories before memory
+   # agreement. Even an unfinished path receipt or CSR prevents a replay.
+   folder=output/f'rank-{rank}'
+   if folder.is_symlink() or any(folder.iterdir()):return False
+  return True
+ except (OSError,ValueError,RuntimeError,TypeError,AttributeError):
+  return False  # Preserve the original launch failure and invalidate as usual.
+
+
 def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadline_error=None,
-                         cancel_at=None,phase_files=None,setup_timeout=None):
+                         cancel_at=None,phase_files=None,setup_timeout=None,path_admission=False):
  """Wait for one local rank group, including resident jobs with a cancel signal."""
  def read_phases():
   return [_job_phase(job,output,rank,None if phase_files is None else phase_files[rank])
@@ -428,6 +493,9 @@ def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadlin
    if log_faults:_raise_native_rank_failure([(rank,1) for rank,_ in log_faults],log_faults)
    phases=read_phases()
    failed=_phase_failures(phases)
+   if failed and path_admission:
+    # A phase checkpoint can race the preceding log read.
+    _raise_native_rank_failure(failed,[(r,phases[r]['native_error']) for r,_ in failed])
    if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
    if setup_timeout is None:
     timed_out=any(phase_expired(phase,time.time(),max_seconds) for phase in phases if phase is not None)
@@ -451,10 +519,11 @@ def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadlin
 
 def _capture_rank_failure(jobs,output,error,*,when):
  from .failure_evidence import preserve_native_failure
- preserve_native_failure(jobs,output,error,when=when)
+ capture=preserve_native_failure(jobs,output,error,when=when)
  if (when=='before_cleanup' and isinstance(error,RuntimeError)
      and str(error)!='AUTOTUNE_PILOT_WALL_DEADLINE'):
   error.args=(str(error)+'; evidence='+str(output/'failure-evidence'),)
+ return capture
 
 
 def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_seconds,
@@ -635,6 +704,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if requested_window and world<2:raise ValueError('NATIVE_PATH_SEGMENTED_WINDOW_REQUIRES_MULTIPLE_GPUS')
   segmented_window=requested_window
  segmented_path=segmented_nearest or segmented_window
+ path_admission=(segmented_path and not external and memory_preset=='maxmemory'
+                 and capacity is None and _profile_layers is None)
  if segmented_path:
   if (memory_backend is not None and _normalize_memory_backend(memory_backend)!='segmented24'
       or segment_strategy not in (None,'batch') or bitmap_pack4 or resident_alphabet8
@@ -1373,7 +1444,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
    _supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
                         deadline_error=pilot_timeout_error,
-                        cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at)
+                        cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at,
+                        **({'path_admission':True} if path_admission else {}))
    if soft_profile and time.monotonic()>=_profile_deadline:raise PilotWallDeadline()
 
   except BaseException as error:
@@ -1389,6 +1461,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
    preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
                    and (_profile_layers is None or portfolio_pilot) and _path_targets is None)
+   path_refusal=(path_admission and isinstance(failure,NativeGraphAdmissionError)
+                 and _path_memory_agreement(jobs,output,devices,selection,bootstrap,failure.native_code,_path_deadline))
    if failure is not None and selection is not None and (jobs or history_root is not None):
     from .generic_session import invalidate_launch_group
     if _resident_owner_pilot is not None:
@@ -1398,7 +1472,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
       # A resident pilot that did not acknowledge cancellation invalidated
       # the production group; the selector must not continue with cyclic.
       failure.args=('OWNER_LAYOUT_RESIDENT_PILOT_DRAIN_FAILED',)
-    else:survivors=invalidate_launch_group(selection,recover_preseed=preseed_refusal)
+    else:survivors=invalidate_launch_group(selection,recover_preseed=preseed_refusal or path_refusal)
     if history_root is not None:
      # A stale generation can decline invalidation, and launch may have
      # submitted work before returning a job handle. Check the captured ranks.
@@ -1422,12 +1496,19 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if note is not None:
     if failure is not None:failure.args=(str(failure)+'; '+note,)
     else:cleanup_error=RuntimeError(note)
-   if failure is not None:_capture_rank_failure(jobs,output,failure,when='after_cleanup')
+   if failure is not None:capture=_capture_rank_failure(jobs,output,failure,when='after_cleanup')
    for log in logs:log.close()
    if (preseed_refusal and jobs and note is None
        and (selection is None or
             (not selection[0].poisoned and all(w.process.poll() is not None for w in selection[2])))):
     failure.drained_rank_output=output
+   if (path_refusal and note is None and capture and capture.get('status')=='CAPTURED'
+       and all('phase.json' in row['files'] and not row['capture_errors'] for row in capture['ranks'])
+       and (selection is None or
+       (not selection[0].poisoned and not selection[0].workers and selection[0].generation==selection[1]
+        and all(w.process.poll() is not None for w in selection[2])))):
+    failure.drained_rank_output=output
+    failure.drained_path_devices=tuple(devices)
    if cleanup_error is not None:raise cleanup_error
   try:
    if _path_targets is not None:
