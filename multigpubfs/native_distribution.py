@@ -10,19 +10,33 @@ def _digest_stream(stream):
 def _stream_digest(path):
  with Path(path).open('rb') as stream:return _digest_stream(stream)
 
-def _file_digest(path):
+def _digest_owner():
  from .generic_session import _active
  from .cluster import current_cluster
- owner=_active if _active is not None else current_cluster()
- if owner is None:return _stream_digest(path)
+ return _active if _active is not None else current_cluster()
+
+def _verified_stream(path,stream,stamp,*,publish_as=None):
+ """Reuse a read only for the same opened file in this rank's live session."""
  from .autotune import _stat_identity
- key=(str(Path(path).resolve()),_stat_identity(path))
+ owner=_digest_owner()
  cache=getattr(owner,'file_digests',None)
- if cache is None:cache={};owner.file_digests=cache
- if key not in cache:
+ if owner is not None and cache is None:cache={};owner.file_digests=cache
+ # Always hash the assembled asset. Renaming its enclosing directory
+ # publishes the very same inode at the destination, checked on next open.
+ key=(str(publish_as or Path(path).resolve()),stamp)
+ digest=None if publish_as is not None or cache is None else cache.get(key)
+ if digest is None:digest=_digest_stream(stream)
+ if stamp is None or _stat_identity(stream.fileno())!=stamp or _stat_identity(path)!=stamp:
+  raise RuntimeError('NATIVE_ARTIFACT_CHANGED_DURING_VERIFICATION')
+ if cache is not None and key not in cache:
   if len(cache)>=64:cache.clear()
-  cache[key]=_stream_digest(path)
- return cache[key]
+  cache[key]=digest
+ return digest
+
+def _file_digest(path,*,publish_as=None):
+ from .autotune import _stat_identity
+ with Path(path).open('rb') as stream:
+  return _verified_stream(path,stream,_stat_identity(stream.fileno()),publish_as=publish_as)
 
 def _external_ranks():
  # The cluster launcher exports WORLD_SIZE for both torchrun and SLURM.
@@ -63,7 +77,7 @@ def _verify_bundled_nccl(path,expected):
   stamp=_stat_identity(library.fileno())
   key=(str(resolved),stamp)
   digest=_nccl_profile_digests.get(key)
-  if digest is None:digest=_digest_stream(library)
+  if digest is None:digest=_verified_stream(path,library,stamp)
   if (digest!=expected or stamp is None or _stat_identity(library.fileno())!=stamp
       or _stat_identity(path)!=stamp):
    raise RuntimeError('NATIVE_BUNDLE_CHECKSUM_'+_BUNDLE_NCCL)
@@ -166,7 +180,7 @@ print(digest.hexdigest())
 
 def _runtime_identity_uncached(native,env,*,profile_nccl=False):
  """Cold provenance for the artifacts actually resolved by the launcher."""
- binary=Path(native);digest=hashlib.sha256(binary.read_bytes()).hexdigest()
+ binary=Path(native);digest=_file_digest(binary)
  python_root=Path(__file__).resolve().parent
  python_digest=hashlib.sha256()
  for path in sorted(python_root.glob('*.py')):
@@ -179,7 +193,7 @@ def _runtime_identity_uncached(native,env,*,profile_nccl=False):
  if manifest_path.is_file():
   manifest=json.loads(manifest_path.read_text());library=root/'lib/libmgbfs_cuda.so'
   if manifest.get('schema')==1 and manifest.get('sha256',{}).get('bin/mgbfs')==digest and library.is_file():
-   library_digest=hashlib.sha256(library.read_bytes()).hexdigest()
+   library_digest=_file_digest(library)
    if library_digest!=manifest['sha256'].get('lib/libmgbfs_cuda.so'):raise RuntimeError('NATIVE_IDENTITY_LIBRARY_CHECKSUM')
    # Package provenance applies only if the actual loader resolves its bytes.
    if dependency is not None and dependency['cuda_library_sha256']==library_digest:
@@ -188,13 +202,13 @@ def _runtime_identity_uncached(native,env,*,profile_nccl=False):
 
 _runtime_identity_cache={}
 def runtime_identity(native,env,*,profile_nccl=False):
- from .generic_session import _active
- if _active is None:return _runtime_identity_uncached(native,env,profile_nccl=profile_nccl)
+ if _digest_owner() is None:return _runtime_identity_uncached(native,env,profile_nccl=profile_nccl)
  from .autotune import _dependency_identity,_stat_identity
  dependency=_dependency_identity(native,env)
  if dependency is None:return _runtime_identity_uncached(native,env)
  root=Path(__file__).resolve().parent
- files=[Path(native),*sorted(root.glob('*.py')),Path(native).parent.parent/'manifest.json']
+ bundle=Path(native).parent.parent
+ files=[Path(native),*sorted(root.glob('*.py')),bundle/'manifest.json',bundle/'lib/libmgbfs_cuda.so']
  key=(tuple((str(p),_stat_identity(p)) for p in files),dependency['cuda_library_sha256'])
  if key not in _runtime_identity_cache:
   _runtime_identity_cache.clear();_runtime_identity_cache[key]=_runtime_identity_uncached(native,env)

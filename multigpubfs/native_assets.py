@@ -97,13 +97,18 @@ def _compat_directories(toolkit):
  directory=Path('/usr/local/cuda/compat');library=directory/'libcuda.so.1'
  if library.is_file() and library.resolve() not in seen:yield directory
 
+def _probe_command(*args):
+ # The probe uses only ctypes, json and sys. Running it directly avoids
+ # loading the package and its full scheduler in every diagnostic process.
+ return [sys.executable,'-I','-S',str(Path(__file__).resolve().with_name('_native_hardware.py')),*args]
+
 def compatible_driver(validate,env,toolkit,*,runtime=None,after=None):
  """Use the working host driver, or a preinstalled NVIDIA driver compatibility package."""
  deadline=time.monotonic()+20
  def probe(candidate):
   remaining=deadline-time.monotonic()
   if remaining<=0:raise AssetError('NATIVE_ASSET_PROBE_TIMEOUT: CUDA driver selection exceeded its deadline')
-  command=None if runtime is None else [sys.executable,'-m','multigpubfs._native_hardware',str(runtime)]
+  command=None if runtime is None else _probe_command(str(runtime))
   hardware=run_hardware_probe(command,timeout=remaining,env=candidate)
   validate(hardware)
   return hardware
@@ -127,11 +132,18 @@ def safe_path(name):
  if not name or not p.parts or p.is_absolute() or '..' in p.parts or '\\' in name or ':' in name or p.as_posix()!=name:raise AssetError('NATIVE_ASSET_ARCHIVE_PATH '+name)
  return p
 def checksum(value):return isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None
-def checked_file(root,name,info):
+def _asset_file(root,name,info):
  safe_path(name);root=Path(root);path=root/name
  if not path.resolve().is_relative_to(root.resolve()) or path.is_symlink():raise AssetError('NATIVE_ASSET_ARCHIVE_SYMLINK '+name)
  if not path.is_file() or path.stat().st_size!=info['size']:raise AssetError('NATIVE_ASSET_SIZE '+name)
- if digest(path)!=info['sha256']:raise AssetError('NATIVE_ASSET_CHECKSUM '+name)
+ return path
+def checked_file(root,name,info,*,publish_as=None):
+ path=_asset_file(root,name,info)
+ if publish_as is None:actual=digest(path)
+ else:
+  from .native_distribution import _file_digest
+  actual=_file_digest(path,publish_as=publish_as)
+ if actual!=info['sha256']:raise AssetError('NATIVE_ASSET_CHECKSUM '+name)
  return path
 
 _probe_blocked=False
@@ -151,7 +163,7 @@ def _stop_hardware_probe(process,owned_group):
 def run_hardware_probe(command=None,timeout=20,*,env=None):
  global _probe_blocked
  if _probe_blocked:raise AssetError('OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED: no more hardware probes')
- command=command or [sys.executable,'-m','multigpubfs._native_hardware']
+ command=command or _probe_command()
  owned_group=os.name=='posix' and not os.environ.get('MGBFS_DIAGNOSTIC_TRACE_FILE')
  p=subprocess.Popen(command,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=owned_group)
  try:
@@ -321,12 +333,16 @@ class AssetManager:
     # HTTPResponse.read(n) may signal a broken transfer with a short EOF.
     offset=end
   raise AssetError('NATIVE_ASSET_SIZE '+name)
- def _component(self,name,deadline,*,events=None):
+ def _component(self,name,deadline,*,events=None,verify_in_bundle=()):
   c=self.index['components'][name];folder=self.cache/'components'/c['sha256']
   with self._lock('component-'+c['sha256'],deadline):
    if folder.is_symlink():raise AssetError('NATIVE_ASSET_CACHE_SYMLINK')
    if folder.exists():
-    for p,f in c['files'].items():checked_file(folder,p,f)
+    for p,f in c['files'].items():
+     # A prefetched input used in this assembly is hashed after linking,
+     # before publication. Validate its path, type and size before use.
+     if p in verify_in_bundle:_asset_file(folder,p,f)
+     else:checked_file(folder,p,f)
     return folder
    if os.environ.get('MGBFS_NATIVE_OFFLINE')=='1':raise AssetError('NATIVE_ASSET_OFFLINE_MISSING '+name)
    downloads=self.cache/'downloads';downloads.mkdir(parents=True,exist_ok=True);part=downloads/(c['sha256']+'.part')
@@ -359,7 +375,7 @@ class AssetManager:
    finally:
     if stage.exists():shutil.rmtree(stage)
   return folder
- def _components(self,names,deadline,*,transfers=None):
+ def _components(self,names,deadline,*,transfers=None,verify_in_bundle=None):
   """Overlap independent cold downloads. Each component keeps its own lock and hash."""
   ready={};cold=[];events={name:[] for name in names}
   for name in dict.fromkeys(names):
@@ -367,7 +383,8 @@ class AssetManager:
    folder=self.cache/'components'/component['sha256']
    if folder.is_symlink():raise AssetError('NATIVE_ASSET_CACHE_SYMLINK')
    if folder.exists() or os.environ.get('MGBFS_NATIVE_OFFLINE')=='1':
-    ready[name]=self._component(name,deadline,events=events[name])
+    ready[name]=self._component(name,deadline,events=events[name],
+                                verify_in_bundle=(verify_in_bundle or {}).get(name,()))
    else:cold.append(name)
   def fetch(name):
    self._remaining(deadline)
@@ -432,10 +449,10 @@ class AssetManager:
   manifest.update(schema=1,architectures=build['architectures'],ptx_architectures=build.get('ptx_architectures',[]),production_build='shared-sm120',cuda_runtime_linkage='Shared',cuda_library_source_commit=build['source_commit'],cuda_source_tree=build['cuda_source_tree'],cuda_kernel_source_sha256=build['cuda_kernel_source_sha256'],native_delivery={'schema':1,'index_sha256':self.identity,'layout_schema':LAYOUT_SCHEMA,'selected_component':selected,'index_id':self.index['id']})
   manifest['sha256']={p:f['sha256'] for p,f in files.items()};manifest['sha256'][variants]=hashlib.sha256(metadata[variants]).hexdigest()
   return files,metadata,manifest
- def _verify(self,root,selected):
+ def _verify(self,root,selected,*,publish_as=None):
   files,metadata,manifest=self._layout(selected)
   if (root/'manifest.json').is_symlink() or (root/'manifest.json').read_bytes()!=canonical(manifest):raise AssetError('NATIVE_ASSET_MANIFEST_CHECKSUM')
-  for p,f in files.items():checked_file(root,p,f)
+  for p,f in files.items():checked_file(root,p,f,publish_as=(publish_as or root)/p)
   for p,b in metadata.items():
    if (root/p).is_symlink() or not (root/p).is_file() or (root/p).read_bytes()!=b:raise AssetError('NATIVE_ASSET_METADATA_CHECKSUM '+p)
   return root
@@ -446,24 +463,28 @@ class AssetManager:
   except OSError:shutil.copyfile(source,destination);destination.chmod(source.stat().st_mode&0o777)
  def prepare(self,hardware,*,universal=False,devices=None):
   selected=self.select(hardware,universal=universal,devices=devices);deadline=time.monotonic()+self.timeout;root=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
-  with self._lock('bundle-'+root.name,deadline):
-   if root.exists():return self._verify(root,selected)
-   executable=self._executable(selected)
-   names=[self.index['common'],selected]
-   if executable:names.append(executable)
-   parts=self._components(names,deadline)
-   common=parts[self.index['common']];cli=parts.get(executable);cuda=parts[selected]
-   root.parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix='assemble-',dir=root.parent))
-   try:
-    files,metadata,manifest=self._layout(selected)
-    for p in self.index['components'][self.index['common']]['files']:
-     if p!='bin/mgbfs' or cli is None:self._link(common/p,stage/p)
-    if cli is not None:self._link(cli/'bin/mgbfs',stage/'bin/mgbfs')
-    self._link(cuda/'libmgbfs_cuda.so',stage/'lib/libmgbfs_cuda.so')
-    for p,b in metadata.items():(stage/p).parent.mkdir(parents=True,exist_ok=True);(stage/p).write_bytes(b)
-    (stage/'manifest.json').write_bytes(canonical(manifest));self._verify(stage,selected);os.replace(stage,root)
-   finally:
-    if stage.exists():shutil.rmtree(stage)
+  # Publication is an atomic rename. Once published, ranks can verify
+  # independently without serializing full reads under the writer lock.
+  if not root.exists():
+   with self._lock('bundle-'+root.name,deadline):
+    if not root.exists():return self._assemble(root,selected,deadline)
+  return self._verify(root,selected)
+ def _assemble(self,root,selected,deadline):
+  common=self.index['common'];executable=self._executable(selected)
+  links={p:(common,p) for p in self.index['components'][common]['files']}
+  if executable:links['bin/mgbfs']=(executable,'bin/mgbfs')
+  links['lib/libmgbfs_cuda.so']=(selected,'libmgbfs_cuda.so')
+  inputs={common:set(),selected:set()}
+  for name,p in links.values():inputs.setdefault(name,set()).add(p)
+  parts=self._components(inputs,deadline,verify_in_bundle=inputs)
+  root.parent.mkdir(parents=True,exist_ok=True);stage=Path(tempfile.mkdtemp(prefix='assemble-',dir=root.parent))
+  try:
+   _,metadata,manifest=self._layout(selected)
+   for target,(name,p) in links.items():self._link(parts[name]/p,stage/target)
+   for p,b in metadata.items():(stage/p).parent.mkdir(parents=True,exist_ok=True);(stage/p).write_bytes(b)
+   (stage/'manifest.json').write_bytes(canonical(manifest));self._verify(stage,selected,publish_as=root);os.replace(stage,root)
+  finally:
+   if stage.exists():shutil.rmtree(stage)
   return root
  def ensure_variant(self,root,identifier,timeout=None):
   if identifier=='shared-sm120':return Path(root)/'lib/libmgbfs_cuda.so'

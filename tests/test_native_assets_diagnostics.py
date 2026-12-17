@@ -101,6 +101,58 @@ class Assets(unittest.TestCase):
  def test_changed_cached_library_is_rejected(self):
   root=self.manager().prepare(hardware(75));(root/'lib/libmgbfs_cuda.so').write_bytes(b'corrupt')
   with self.assertRaisesRegex(self.module.AssetError,'CHECKSUM|SIZE'):self.manager().prepare(hardware(75))
+ def test_external_rank_hashes_prefetched_libraries_once_through_profile_identity(self):
+  from types import SimpleNamespace
+  from multigpubfs import autotune,cluster,generic_session,native_distribution as distribution
+  manager=self.manager()
+  manager.prefetch("universal")
+  reads=[]
+  artifacts=("mgbfs","libmgbfs_cuda.so","libnccl.so.2")
+  read_bytes=Path.read_bytes
+  def metadata_only(path):
+   self.assertNotIn(path.name,artifacts)
+   return read_bytes(path)
+  original=distribution._digest_stream
+  def record(stream):
+   reads.append(Path(stream.name).name)
+   return original(stream)
+  with (patch.object(generic_session,"_active",None),
+        patch.object(cluster,"current_cluster",return_value=SimpleNamespace()),
+        patch.object(Path,"read_bytes",metadata_only),
+        patch.object(distribution,"_digest_stream",side_effect=record),
+        patch.dict(distribution._nccl_profile_digests,{},clear=True),
+        patch.dict(distribution._runtime_identity_cache,{},clear=True),
+        patch.dict(os.environ,{"WORLD_SIZE":"2","MGBFS_NATIVE_OFFLINE":"1"},clear=True),
+        patch.object(self.module,"digest",side_effect=AssertionError("prefetched source read twice"))):
+   root=manager.prepare(hardware(86),universal=True)
+   cuda=root/"lib/libmgbfs_cuda.so"
+   nccl=root/"lib/libnccl.so.2"
+   def dependencies(*args):
+    return {"cuda_library_sha256":distribution._file_digest(cuda),
+            "resolved_dependencies":[["libnccl.so.2",str(nccl.resolve())]]}
+   with (patch.object(distribution,"native_root",return_value=root),
+         patch.object(distribution,"_configure_packaged_driver",side_effect=lambda root,manifest,env,devices:env),
+         patch.object(autotune,"_dependency_identity",side_effect=dependencies)):
+    binary,env=distribution.native_runtime(devices=(0,))
+    identity=distribution.runtime_identity(binary,env,profile_nccl=True)
+    self.assertEqual(identity["cuda_library_sha256"],h(b"universal"))
+    self.assertEqual(identity["nccl_library_sha256"],h(b"private nccl"))
+    for name in artifacts:
+     self.assertEqual(reads.count(name),1,reads)
+    replacement=cuda.with_suffix(".replacement")
+    replacement.write_bytes(b"X"*cuda.stat().st_size)
+    replacement.replace(cuda)
+    with self.assertRaisesRegex(RuntimeError,"NATIVE_BUNDLE_CHECKSUM_lib/libmgbfs_cuda.so"):
+     distribution.native_runtime(devices=(0,))
+ def test_same_size_corrupt_prefetch_cannot_publish_a_bundle(self):
+  manager=self.manager()
+  manager.prefetch("universal")
+  component=self.index["components"]["cuda-universal"]
+  library=self.cache/"components"/component["sha256"]/"libmgbfs_cuda.so"
+  library.write_bytes(b"X"*library.stat().st_size)
+  with self.assertRaisesRegex(self.module.AssetError,"NATIVE_ASSET_CHECKSUM"):
+   manager.prepare(hardware(86),universal=True)
+  self.assertFalse(list(self.cache.glob("bundles/*/manifest.json")))
  def test_untrusted_url_is_rejected_without_fetch(self):
   for url in ('http://github.com/file','https://evil.invalid/payload','file:///tmp/payload'):
    index=copy.deepcopy(self.index);index['components']['common']['url']=url
