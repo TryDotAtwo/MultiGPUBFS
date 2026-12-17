@@ -1316,6 +1316,33 @@ def _small_completion_reason(states, native, wall):
     return None
 
 
+def _archive_completion_reason(preset, candidate, sizes, native, wall):
+    if preset == "balanced":
+        return _small_completion_reason(sum(sizes), native, wall)
+    # A complete, readable archive has already met the capacity objective.
+    # Compare the cost of a new launch with the entire traversal it could
+    # save. This works across codecs with very different widths and degrees.
+    if (preset == "maxmemory" and candidate == "current" and native is not None
+            and _seconds(wall) and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
+        return "CAPACITY_ARCHIVE_LAUNCH_DOMINATED"
+    return None
+
+
+def _completed_capacity_archive(selection, expected):
+    trials = selection.get("attempts", ())
+    if (selection.get("final_round_skipped") != "CAPACITY_ARCHIVE_LAUNCH_DOMINATED"
+            or selection.get("requested_result_contract") != "STATE_ARCHIVE"
+            or selection.get("pilot_result_contract") != "STATE_ARCHIVE"
+            or selection.get("selected") != "current" or len(trials) != 1):
+        return False
+    trial = trials[0]
+    return (trial.get("candidate") == "current" and trial.get("scope") == "FULL_BFS"
+            and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
+            and tuple(trial.get("layer_sizes", ())) == expected
+            and _archive_completion_reason("maxmemory", "current", expected,
+                                           _seconds(trial.get("native_seconds")), trial.get("wall_seconds")) is not None)
+
+
 def _launch_dominated_layout(reports, base, key, evidence, stamps):
     """Stop a counts screen when a complete layout pair is cheaper than another launch.
 
@@ -2395,7 +2422,7 @@ def confirms_execution(selection, report):
         archive = report.get("state_archive")
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
-                or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+                or sum(expected) > _SMALL_COMPLETE_STATE_LIMIT and not _completed_capacity_archive(selection, expected)):
             return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
             if (requested_contract != pilot_contract or not isinstance(archive, dict)
@@ -2890,10 +2917,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         # removed. Only retain an eligible small full reference. The
                         # normal prefix, geometry and admission checks still follow.
                         if (save_all_states and capture_archive is not None and allow_small_completion
-                                and preset == "balanced" and index == 0 and candidate == base
+                                and index == 0 and candidate == base
                                 and report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
-                                and (single_export or _small_completion_reason(sum(report["layer_sizes"]),
-                                                             _seconds(report.get("bfs_seconds")), monotonic() - now))):
+                                and (single_export or _archive_completion_reason(
+                                    preset, candidate, report["layer_sizes"],
+                                    _seconds(report.get("bfs_seconds")), monotonic() - now))):
                             held_archive = capture_archive(graph, candidate, Path(arm) / "result", report)
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
@@ -3209,12 +3237,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Only the first real reference launch can short-circuit the search.
             # Reused pilots and finalist probes have separate comparison obligations.
             small_stop = None
-            if (allow_small_completion and preset == "balanced" and complete and index == 0 and candidate == base
+            if (allow_small_completion and (preset == "balanced" or held_archive)
+                    and complete and index == 0 and candidate == base
                     and (held_archive or (not save_all_states and report.get("state_archive") is None))
                     and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))
                     and not attempt.get("reused_full_pilot")):
-                small_stop = ("STARTUP_EDGE_SET_EXHAUSTED" if single_export else _small_completion_reason(
-                    states, _seconds(report.get("bfs_seconds")), attempt["wall_seconds"]))
+                native = _seconds(report.get("bfs_seconds"))
+                if single_export:
+                    small_stop = "STARTUP_EDGE_SET_EXHAUSTED"
+                elif held_archive:
+                    small_stop = _archive_completion_reason(preset, candidate, sizes, native, attempt["wall_seconds"])
+                else:
+                    small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
             if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
                 continue
             committed = report.get("layer_committed_seconds") or ()
