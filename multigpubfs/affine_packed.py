@@ -11,7 +11,10 @@ PACKED_AFFINE_ARCHIVE_ABI = "segmented_affine_packed_archive_v1"
 PACKED_AFFINE_ENV = "MGBFS_SEGMENT_AFFINE_PACKED"
 PACKED_AFFINE_EXPECTED_ENV = "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED"
 PACKED_AFFINE_ADAPTERS = ("matrix", "cyclic", "permutation", "matrix-structural")
-PACKED_AFFINE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
+_PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
+# The mapped variants are composed after a resource stop, outside the pilot catalog.
+PACKED_AFFINE_MAPPED_ARMS = frozenset(f"{name}_mapped" for name in _PACKED_BASE_ARMS)
+PACKED_AFFINE_ARMS = _PACKED_BASE_ARMS | PACKED_AFFINE_MAPPED_ARMS
 
 
 def canonical(value):
@@ -93,10 +96,12 @@ class PackedAffineHashRecipe:
     adapter: str
     certificate_json: str
     archive: bool = False
+    mapped_index: bool = False
 
     @property
     def candidate(self):
-        return f"hash_affine_packed_{self.adapter}"
+        base = f"hash_affine_packed_{self.adapter}"
+        return f"{base}_mapped" if self.mapped_index else base
 
     @property
     def certificate(self):

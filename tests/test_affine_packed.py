@@ -576,6 +576,141 @@ def test_selection_does_not_confuse_hash_coordinate_proof_with_measured_dense_ra
     assert selection["production_affine_packed_confirmed"] is False
 
 
+def _packed_recovery_arms(budget=64 << 20):
+    graph = _matrix()
+    caps = _features()
+    packed_arm = policy.automatic_packed_affine_hash(
+        graph, "maxmemory", caps, {}, {}, lambda: [dict(free_bytes=1 << 30)] * 2,
+        adapter="matrix", compact_allowed=True)
+    baseline = policy.TraversalMemory("segmented24", "batch", "ordinary", {})
+    arms = policy.compile_traversal_arms(
+        graph, "maxmemory", baseline, lambda _: baseline, caps, {}, balanced_key="current",
+        automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        host_budget=lambda: budget, coordinate_arms=(packed_arm,))
+    assert packed.PACKED_AFFINE_MAPPED_ARMS.isdisjoint(arms)
+    return arms
+
+
+def test_maxmemory_packed_recovery_keeps_exact_matrix_keys_and_requires_real_mapped_snapshots():
+    from multigpubfs.capacity_recovery import recovery_selection
+    from multigpubfs.execution_selection import confirms_execution
+
+    budget = 64 << 20
+    arms = _packed_recovery_arms(budget)
+    source, mapped = arms["hash_affine_packed_matrix"], arms["hash_index_mapped"]
+    assert source.memory.workers.hash_index_host_bytes == "0"
+    combine = policy.mapped_packed_affine_recovery
+    assert combine(source, mapped, save_all_states=True) is None
+    assert combine(source, arms["hash_index_hybrid"], save_all_states=False) is None
+    assert combine(replace(source, preset="balanced"), mapped, save_all_states=False) is None
+    recovered = combine(source, mapped, save_all_states=False)
+    key = recovered.recipe.candidate
+    assert key == "hash_affine_packed_matrix_mapped" and key in packed.PACKED_AFFINE_MAPPED_ARMS
+    options, env = recovered.memory.compile_launch({})
+    original_options, original_env = source.memory.compile_launch({})
+    assert options == original_options == {"shards": 1, "transport": "compact"}
+    assert env == dict(original_env, MGBFS_SEGMENT_HASH_HOST_BYTES=str(budget),
+                       MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES="0")
+    assert recovered.recipe.certificate == source.recipe.certificate
+    selection = recovery_selection({}, key, recovered)
+    report = _report(source.recipe.certificate)
+    for row in report["segment_memory_by_rank"]:
+        row.update(hash_snapshot_mapped_host_installations=0, hash_snapshot_mapped_peak_bytes=1024)
+    # Mapped scratch by itself provides no evidence of a mapped index.
+    assert not confirms_execution(selection, report)
+    assert selection["production_affine_packed_confirmed"] is True
+    assert selection["production_mapped_hash_index_installations_by_rank"] is None
+    report["segment_memory_by_rank"][0]["hash_snapshot_mapped_host_installations"] = 2
+    confirms_execution(selection, report)
+    assert selection["production_mapped_hash_index_installations_by_rank"] == [2, 0]
+    assert selection["speed_status"] == "UNVERIFIED"
+    report["segment_memory_by_rank"][1]["affine_packed_execution"]["equality"] = "fingerprint"
+    assert not confirms_execution(selection, report)
+    assert selection["production_affine_packed_confirmed"] is False
+    assert selection["production_mapped_hash_index_installations_by_rank"] == [2, 0]
+
+
+@pytest.mark.parametrize("first", ["hash_affine_packed_matrix", "hash_index_mapped", "current"])
+def test_packed_mapped_is_only_proposed_for_live_readmission_after_vram_stop(first):
+    from multigpubfs.capacity_recovery import recovery_portfolio
+
+    key = "hash_affine_packed_matrix_mapped"
+    arms = _packed_recovery_arms()
+    admitted = dict.fromkeys(arms, True)
+    detail = dict(reason="hash_lookup_series_limit", completed_depth=1)
+    report = dict(status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=[1, 1],
+                  segment_memory_by_rank=[dict(resource_detail=detail)])
+
+    def choices(**env):
+        return recovery_portfolio(report, dict(selected=first), arms, admitted, save_all_states=False,
+                                  generators=2, env=env)[0]
+
+    assert key not in choices()
+    detail["reason"] = "segment_budget"
+    assert key not in choices(MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES="1024")
+    admitted["hash_index_mapped"] = False
+    assert key not in choices() and key not in arms
+    admitted["hash_index_mapped"] = True
+    pending = choices()
+    assert pending.count(key) == 1 and first not in pending
+    assert key not in admitted
+    assert arms[key].recipe.mapped_index
+    assert arms[key].memory.workers.affine_packed == "matrix"
+    if first == "current":
+        assert pending.index(key) > max(pending.index("hash_affine_packed_matrix"),
+                                        pending.index("hash_index_mapped"))
+    else:
+        assert pending[0] == key
+
+
+def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical_proofs():
+    from multigpubfs.capacity_recovery import annotate_recovery, attempt_record, recovery_selection
+    from multigpubfs.execution_selection import confirms_execution
+    from multigpubfs.recovery_profile import recovery_arm, recovery_profile
+
+    graph = _matrix()
+    arms = _packed_recovery_arms()
+    source, mapped = "hash_affine_packed_matrix", "hash_index_mapped"
+    arm = policy.mapped_packed_affine_recovery(arms[source], arms[mapped], save_all_states=False)
+    key = arm.recipe.candidate
+    selection = recovery_selection({}, key, arm)
+    report = dict(_report(arm.recipe.certificate), world=2, graph_digest=graph.digest(),
+                  backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="batch",
+                  reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1, 2, 3, 1],
+                  owner_cuts=[0, 1 << 31, 1 << 32],
+                  rank_plans=[dict(world=2, capacity=256, shards=1, batch=16, queue_capacity=64,
+                                   state_bytes=1, history_algorithm="HASH") for _ in range(2)])
+    rows = report["segment_memory_by_rank"]
+    for row in rows:
+        row.update(admitted_batch=16, actual_queue_capacity=64, segment_strategy="batch",
+                   resident_codec="packed", hash_snapshot_mapped_host_installations=0)
+    first = dict(candidate=source, status="INCOMPLETE", capacity_stop="SEGMENT_MEMORY_BUDGET",
+                 completed_depth=2, states=4)
+    annotate_recovery(report, [first, attempt_record(key, report)]).update(selected=key)
+
+    def save():
+        return recovery_profile(graph, report, selection, {**arms, key: arm}, preset="maxmemory",
+                                save_all_states=False, pressure=((1000, 20, True, 950),) * 2)
+
+    assert save() is None
+    rows[1]["hash_snapshot_mapped_host_installations"] = 2
+    profile = json.loads(json.dumps(save()))
+    admitted = dict.fromkeys(arms, True)
+    assert recovery_arm(profile, arms, admitted) == arm
+    assert recovery_arm(profile, _packed_recovery_arms(32 << 20), admitted) is None
+    for dependency in (source, mapped):
+        assert recovery_arm(profile, arms, {**admitted, dependency: False}) is None
+    warm = dict(deepcopy(profile["evidence"]), reused=True, recovery_profile=profile)
+    report.pop("capacity_recovery")
+    assert confirms_execution(warm, report) and warm["speed_status"] == "UNVERIFIED"
+    rows[1]["hash_snapshot_mapped_host_installations"] = 0
+    assert not confirms_execution(warm, report)
+    assert not warm["production_recovery_confirmed"] and warm["production_affine_packed_confirmed"]
+    rows[1]["hash_snapshot_mapped_host_installations"] = 2
+    rows[0]["affine_packed_execution"]["equality"] = "fingerprint"
+    assert not confirms_execution(warm, report) and not warm["production_affine_packed_confirmed"]
+
+
 @pytest.mark.parametrize("bad", [None, "codec", "output"])
 def test_selected_pilot_binds_identity_without_requiring_equal_route_launch_counts(bad):
     from multigpubfs.execution_selection import _bind_selected_pilot, confirms_execution

@@ -10,12 +10,13 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 
+from .affine_packed import PACKED_AFFINE_MAPPED_ARMS
 from .capacity_recovery import _WORKSPACE_FIELDS, pilot_capacity_stop, recovery_selection
 from .distributed_launch import hash_recipe_storage
 from .execution_cache import _cached_launch_geometry
 from .execution_selection import (
     EXECUTION_MEMORY_REFUSALS, _admitted_batches, _admitted_hash_owner_cuts,
-    _admitted_queue_capacities, _check_prefix, _mapped_hash_index_evidence, _rank_geometry,
+    _admitted_queue_capacities, _check_prefix, _confirm_hash_storage, _rank_geometry,
     admission_only_execution_eligible,
 )
 from .preset_policy import _FULL_REASONS
@@ -69,7 +70,18 @@ def recovery_arm(profile, configs, admitted):
             or not admission_only_execution_eligible(key)):
         return None
     arm = configs.get(key)
-    if key in _DYNAMIC and key not in configs:
+    if key in PACKED_AFFINE_MAPPED_ARMS and key not in configs:
+        from .memory_admission import mapped_packed_affine_recovery
+
+        # Recompose from the live codec and the current per-rank host cap.
+        # Never restore worker settings or a RAM allowance from the receipt.
+        source, mapped = key.removesuffix("_mapped"), "hash_index_mapped"
+        if key in admitted or any(k not in configs or admitted.get(k) is not True for k in (source, mapped)):
+            return None
+        arm = mapped_packed_affine_recovery(configs[source], configs[mapped], save_all_states=False)
+        if arm is None or arm.recipe.candidate != key:
+            return None
+    elif key in _DYNAMIC and key not in configs:
         template = profile.get("template")
         if not isinstance(template, dict) or key in admitted:
             return None
@@ -82,6 +94,9 @@ def recovery_arm(profile, configs, admitted):
             return None
         arm = _resize(configs[source], limits, _DYNAMIC[key])
     elif arm is None or admitted.get(key) is not True:
+        return None
+    if (key in PACKED_AFFINE_MAPPED_ARMS
+            and evidence.get("hash_coordinate_recipes", {}).get(key) != arm.recipe.evidence()):
         return None
     return arm if _identity(arm) == profile.get("arm_identity") else None
 
@@ -162,14 +177,7 @@ def _admission(selection, report):
         else:
             cuts = report.get("owner_cuts")
         out["selected_admitted_hash_owner_cuts"] = cuts
-    key = selection["selected"]
-    if key in {"hash_index_mapped", "hash_index_mapped_geometry", "hash_index_hybrid"}:
-        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=key == "hash_index_hybrid")
-        if mapped is None:
-            return None
-        selection["production_mapped_hash_index_installations_by_rank"] = mapped[0]
-        selection["production_mapped_hash_index_peak_bytes_by_rank"] = mapped[1]
-    return out
+    return out if _confirm_hash_storage(selection, report) else None
 
 
 def confirm_recovery_profile(selection, report):
@@ -223,6 +231,9 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
             or selection.get("launch_segment_strategy") != arm.memory.strategy
             or selection.get("launch_memory_preset") != arm.preset
             or report.get("segment_strategy", arm.memory.strategy) != arm.memory.strategy):
+        return None
+    if (key in PACKED_AFFINE_MAPPED_ARMS
+            and selection.get("hash_coordinate_recipes", {}).get(key) != arm.recipe.evidence()):
         return None
     if selection.get("reused"):
         previous = selection.get("recovery_profile")

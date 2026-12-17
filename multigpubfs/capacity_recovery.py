@@ -273,6 +273,8 @@ def _mapped_workspace(choices, configs, admitted, smaller):
 
 def recovery_portfolio(report, execution, configs, admitted, *, save_all_states, generators=None, env=None):
     """List distinct storage plans and bounded workspace combinations for live admission."""
+    from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery
+
     first = execution["selected"]
     stop = capacity_stop(report)
     if not stop or first not in configs:
@@ -280,6 +282,37 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
     choices = recovery_candidates(first, configs, admitted, execution, save_all_states=save_all_states, stop=stop)
     if generators is None:
         return choices, None
+    # Include the stopped plan itself as an operand. It is absent from choices
+    # even when it supplies exactly the codec or the RAM allowance we need.
+    mapped = "hash_index_mapped"
+    if (stop in {"SEGMENT_MEMORY_BUDGET", *_ALLOCATION_STOPS.values()}
+            and mapped in configs and admitted.get(mapped) is True
+            and not explicit_frontier_environment(env or {})):
+        tried = {_storage(k, configs[k]) for k in (first, *choices)}
+        for source in (first, *choices):
+            if not configs[source].memory.workers.affine_packed or admitted.get(source) is not True:
+                continue
+            packed = mapped_packed_affine_recovery(
+                configs[source], configs[mapped], save_all_states=save_all_states)
+            if packed is None:
+                continue
+            name = packed.recipe.candidate
+            placement = _storage(name, packed)
+            if name in configs or name in admitted or placement in tried:
+                continue
+            # Keep measured and bitmap alternatives ahead of this unmeasured
+            # proposal. When either operand stopped, preserve it on the next
+            # hash attempt. Otherwise try the two individual changes first.
+            if first in (source, mapped):
+                proved = {row.get("candidate") for row in execution.get("attempts", ())
+                          if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded")}
+                index = next((i for i, k in enumerate(choices)
+                              if k not in proved and configs[k].memory.backend == "segmented24"), len(choices))
+            else:
+                index = max(choices.index(k) for k in (source, mapped) if k in choices) + 1
+            configs[name] = packed  # both launchers still readmit the combined plan
+            choices.insert(index, name)
+            tried.add(placement)
     arm, geometry = smaller_hash_geometry(report, configs[first], generators, env or {})
     if arm is None:
         return choices, geometry

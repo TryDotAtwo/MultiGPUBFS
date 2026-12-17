@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ._topspin import FrontierUnavailable
-from .affine_packed import PACKED_AFFINE_ARMS, execution_evidence as packed_affine_execution_evidence
+from .affine_packed import (
+    PACKED_AFFINE_ARMS, PACKED_AFFINE_MAPPED_ARMS, execution_evidence as packed_affine_execution_evidence,
+)
 from .capacity_recovery import _COLD_STORAGE_LIMITS, _HASH_CAPACITY_STOPS, capacity_stop, pilot_capacity_stop
 from .memory_admission import (
     BALANCED_COMPACT_CONTROL_ARM,
@@ -1363,6 +1365,30 @@ def _mapped_hash_index_evidence(report, *, allow_mapped_scratch):
     return installations, peaks
 
 
+def _confirm_hash_storage(selection, report):
+    """Verify the key codec and the snapshot placement independently, also on replay."""
+    selected = selection.get("selected")
+    confirmed = True
+    if selected in PACKED_AFFINE_MAPPED_ARMS or selected in {
+            "hash_index_mapped", "hash_index_mapped_geometry", "hash_index_hybrid"}:
+        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
+        installations, peaks = mapped if mapped is not None else (None, None)
+        selection["production_mapped_hash_index_installations_by_rank"] = installations
+        selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
+        confirmed = mapped is not None
+    if selected in PACKED_AFFINE_ARMS:
+        recipe = selection.get("hash_coordinate_recipes", {}).get(selected, {})
+        contract = selection.get("requested_result_contract", selection.get("pilot_result_contract"))
+        packed = packed_affine_execution_evidence(
+            report, recipe.get("coordinate_certificate"),
+            archive=contract == "STATE_ARCHIVE" or recipe.get("archive") is True)
+        expected = selection.get("selected_affine_packed")
+        exact = packed is not None and (expected is None or packed == expected)
+        selection["production_affine_packed_confirmed"] = exact
+        confirmed = confirmed and exact
+    return confirmed
+
+
 def _align_balanced_prefixes(reports, stamps):
     base, *alternatives = reports
     if (base["scope"] == "FULL_BFS" and base["native_seconds"] is not None
@@ -2142,15 +2168,11 @@ def confirms_execution(selection, report):
         selection.pop("production_hash_generation_parents", None)
     pilot_contract = selection.get("pilot_result_contract")
     requested_contract = selection.get("requested_result_contract", pilot_contract)
-    if selected in PACKED_AFFINE_ARMS:
-        recipe = selection.get("hash_coordinate_recipes", {}).get(selected, {})
-        packed = packed_affine_execution_evidence(
-            report, recipe.get("coordinate_certificate"), archive=requested_contract == "STATE_ARCHIVE")
-        expected_packed = selection.get("selected_affine_packed")
-        confirmed = packed is not None and (expected_packed is None or packed == expected_packed)
-        selection["production_affine_packed_confirmed"] = confirmed
-        if not confirmed:
-            return False
+    hash_storage_confirmed = _confirm_hash_storage(selection, report)
+    if selected in PACKED_AFFINE_ARMS and not hash_storage_confirmed:
+        if selection.get("reused") and selection["status"] == "CAPACITY_REPLANNED":
+            selection["production_recovery_confirmed"] = False
+        return False
     if pilot_contract is not None:
         selection["archive_performance_status"] = "UNVERIFIED"
     # Exact reference layers still apply if a runtime detail prevents a
@@ -2290,13 +2312,6 @@ def confirms_execution(selection, report):
             selection["production_archive_prefix_confirmed"] = archived is not None
             if archived is None:
                 return False
-    mapped_index = selected in {"hash_index_mapped", "hash_index_hybrid", "hash_index_mapped_geometry"}
-    mapped = None
-    if mapped_index:
-        mapped = _mapped_hash_index_evidence(report, allow_mapped_scratch=selected == "hash_index_hybrid")
-        installations, peaks = mapped if mapped is not None else (None, None)
-        selection["production_mapped_hash_index_installations_by_rank"] = installations
-        selection["production_mapped_hash_index_peak_bytes_by_rank"] = peaks
     coordinate_phase = None
     if selected in DENSE_COORDINATE_RECIPES:
         recipe = selection.get("dense_plan_recipes", {}).get(selected)
@@ -2572,7 +2587,7 @@ def confirms_execution(selection, report):
         selection["production_adaptation_confirmed"] = confirmed
         if not confirmed:
             return False
-    if mapped_index and mapped is None:
+    if not hash_storage_confirmed:
         return False
     if selected in _DENSE_PULL_CONTROLS:
         counts = _dense_pull_layers_by_rank(report, selected)

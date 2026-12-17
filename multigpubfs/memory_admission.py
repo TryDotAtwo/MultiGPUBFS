@@ -3083,6 +3083,39 @@ class TraversalArm:
     alternatives: tuple["TraversalArm", ...] = ()
 
 
+def mapped_packed_affine_recovery(packed: TraversalArm, mapped: TraversalArm, *,
+                                  save_all_states: bool) -> TraversalArm | None:
+    """Combine a certified packed Batch plan and an admitted per-rank RAM allowance.
+
+    Recovery still has to admit the composite on the live ranks. Only the
+    snapshot placement changes. The source codec, transport, workspace and
+    original-state output contract all come from the packed plan.
+    """
+    from .affine_packed import validate_certificate
+
+    recipe = packed.recipe
+    if (not isinstance(recipe, PackedAffineHashRecipe) or recipe.mapped_index
+            or recipe.archive != save_all_states
+            or any(arm.preset != "maxmemory" or arm.memory.backend != "segmented24"
+                   or arm.memory.strategy != "batch" or arm.memory.workers.cold_history is not None
+                   for arm in (packed, mapped))):
+        return None
+    workers = packed.memory.workers
+    placement = mapped.memory.workers
+    budget = placement.hash_index_host_bytes
+    if (placement.hash_index_vram_bytes != "0" or not isinstance(budget, str)
+            or not budget.isascii() or not budget.isdecimal() or int(budget) <= 0
+            or workers.hash_index_vram_bytes is not None
+            or workers.hash_index_host_bytes not in (None, "0")
+            or workers.affine_packed != recipe.adapter
+            or not workers.affine_packed_expected
+            or not validate_certificate(recipe.certificate, workers.affine_packed_expected)):
+        return None
+    workers = replace(workers, hash_index_vram_bytes="0", hash_index_host_bytes=budget)
+    memory = replace(packed.memory, reason="MAPPED_PACKED_AFFINE_HASH", workers=workers)
+    return replace(packed, memory=memory, recipe=replace(recipe, mapped_index=True), alternatives=())
+
+
 def bind_traversal_recipe(evidence, candidate, arm):
     """Keep the chosen executable contract even when timing was inconclusive."""
     if arm.recipe is not None:
