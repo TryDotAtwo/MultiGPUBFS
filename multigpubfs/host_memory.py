@@ -406,6 +406,14 @@ def _compact_output_reserve(graph, world):
     return (64 << 20) + payload * 4 + len(graph.to_json()) * 4 + world * (1 << 20)
 
 
+class HostMemoryAdmissionError(RuntimeError):
+    code = "HOST_MEMORY_ADMISSION_FAILED"
+
+
+class HostDiskAdmissionError(RuntimeError):
+    code = "HOST_DISK_ADMISSION_FAILED"
+
+
 def admit(graph,world=1,external=False,output=None):
  info=inventory()
  # Compact retention is globally <=1999 rows. Allow Python integers/lists,
@@ -414,7 +422,9 @@ def admit(graph,world=1,external=False,output=None):
  payload=2000*graph.state_elements*22+(1<<20)
  if external and payload>64<<20:raise RuntimeError('HOST_CONTROL_PAYLOAD_EXCEEDS_LIMIT')
  available=info['available_bytes']
- if available is not None and required>available//2:raise RuntimeError('HOST_MEMORY_ADMISSION_FAILED: estimated cold control memory '+str(required)+'; available '+str(available))
+ if available is not None and required>available//2:
+  raise HostMemoryAdmissionError(
+   f'{HostMemoryAdmissionError.code}: estimated cold control memory {required}; available {available}')
  disk=[]
  if output is not None:
   # Native rank snapshots and final merged JSON coexist. Pilots live in temp.
@@ -432,6 +442,8 @@ def admit(graph,world=1,external=False,output=None):
     continue
    checked_filesystems.add(filesystem)
    free=shutil.disk_usage(target).free
-   if free<disk_required:raise RuntimeError('HOST_DISK_ADMISSION_FAILED: estimated compact output '+str(disk_required)+'; free '+str(free))
+   if free<disk_required:
+    raise HostDiskAdmissionError(
+     f'{HostDiskAdmissionError.code}: estimated compact output {disk_required}; free {free}')
    disk.append({'free_bytes':free,'estimated_required_bytes':disk_required})
  return dict(info,estimated_control_bytes=required,disk=disk,scope='cold compact control/output estimate; excludes native pinned transfer allocations')

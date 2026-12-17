@@ -188,7 +188,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
     from .generic_session import resident_path_inventory
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, run_graph
     from .path_capacity import (
-        DRAINED_PATH_CODES, drained_path_refusal, preselect_path_index, record_initial_path_index, recover_path,
+        DRAINED_PATH_CODES, drained_path_refusal, preselect_path_index, recover_path,
     )
     from .process_control import NativeGraphAdmissionError
 
@@ -220,6 +220,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         return None if deadline is None else int(deadline - perf_counter())
 
     env = options["_native_env"]
+    initial = None
     seconds = remaining()
     if (world > 1 and (seconds is None or seconds > 0)
             and (env.get(_PATH_SEGMENTED_NEAREST) == "1" or env.get(_PATH_SEGMENTED_WINDOW) == "1")):
@@ -234,13 +235,12 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
             if seconds is not None and seconds <= 0:
                 return _path_preflight_stop("WORK_DEADLINE", world, options.get("_path_window"), reason="TIME_LIMIT")
             options = dict(options, max_seconds=seconds)
-            if initial is not None:
-                request = dict(options, _native_env=dict(env, **initial["env"]), _path_deadline=deadline)
-                return record_initial_path_index(run(output, request), initial)
-
-    first = run(output, dict(options, _path_deadline=deadline))
+    first_env = env if initial is None else dict(env, **initial["env"])
+    first = run(output, dict(options, _native_env=first_env, _path_deadline=deadline))
 
     def replay(folder, plan):
+        from .host_memory import HostDiskAdmissionError, HostMemoryAdmissionError
+
         seconds = remaining()
         if seconds is not None and seconds <= 0:
             return None
@@ -248,13 +248,20 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                        max_seconds=seconds, _path_deadline=deadline)
         if plan["window"] is not None:
             request["_path_window"] = plan["window"]
-        return run(folder, request)
+        try:
+            return run(folder, request)
+        except (HostDiskAdmissionError, HostMemoryAdmissionError) as error:
+            # A fresh control/output reservation can fail while the first
+            # CSR is still on disk. Only the pre-launch refusal is safe.
+            if Path(folder).exists():
+                raise
+            return _path_preflight_stop(error.code, world, request.get("_path_window"), reason=error.code)
 
     return recover_path(
         first, native=options["executable"], env=options["_native_env"], output=output,
         window=options.get("_path_window"), world=world, bidirectional=options["_path_bidirectional"],
         target_count=len(options["_path_targets"]), generator_count=graph.generator_count,
-        remaining=remaining, launch=replay, window_d_min=window_d_min,
+        remaining=remaining, launch=replay, window_d_min=window_d_min, initial=initial,
     )
 
 

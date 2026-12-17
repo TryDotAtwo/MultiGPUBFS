@@ -2219,10 +2219,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)
-   if initial_index is not None:
-    from .path_capacity import record_initial_path_index
-    result=record_initial_path_index(result,initial_index)
-   elif path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
+   if path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
     from .path_capacity import recover_path
 
     def replay_path(folder,plan):
@@ -2231,7 +2228,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     result=recover_path(result,native=native,env=native_env,output=output,window=path_window,
                         world=world,bidirectional=path_bidirectional,target_count=len(path_targets),
                         generator_count=graph.generator_count,remaining=path_remaining,launch=replay_path,
-                        window_d_min=path_window_d_min,rank=rank,store=store)
+                        window_d_min=path_window_d_min,rank=rank,store=store,initial=initial_index)
    if profile:profile['online_size_tuning']=result.get('size_profile_count',0)>0;result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
    if segmented_profile is not None:
     if profile_cache is not None:

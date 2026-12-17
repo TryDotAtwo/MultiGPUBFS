@@ -1,4 +1,4 @@
-"""Bound the path index and packet queues before launch or on one exact restart."""
+"""Plan the path index and tighten packet queues on a resource restart."""
 
 from pathlib import Path
 
@@ -95,7 +95,9 @@ def _proposal(rows, window, first, bidirectional):
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
     cap = rows[0]["queue_cap"]
-    if cap is not None and all(row["queue_cap"] == cap for row in rows):
+    # A cold restart reserve shortfall is not a queue allocation failure.
+    # Keep normal batching on a warm first attempt, even with a mapped index.
+    if first is not None and cap is not None and all(row["queue_cap"] == cap for row in rows):
         env[_QUEUE_CAP] = str(cap)
     return {"seconds": seconds, "window": window, "env": env}
 
@@ -222,13 +224,14 @@ def _prefer_replay(first, second, window, target_count, generator_count):
 
 
 def recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
-                 generator_count, remaining, launch, window_d_min=None, rank=0, store=None):
+                 generator_count, remaining, launch, window_d_min=None, rank=0, store=None, initial=None):
     """Return a single complete generation of search evidence, never a splice."""
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
     from .path_search import _PATH_MEMORY_REFUSALS, _path_preflight_stop, _validate_native_nearest_receipt
 
+    original = first if initial is None else record_initial_path_index(first, initial)
     if first.get("status") != "INCOMPLETE" or first.get("stop_reason") != "CUDA_MEMORY":
-        return first
+        return original
     nearest = window is None
     refusal = first.get("native_path_admission")
     before_seed = refusal is not None
@@ -239,20 +242,23 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         mode = _PATH_SEGMENTED_NEAREST if nearest else _PATH_SEGMENTED_WINDOW
         code = refusal.get("native_code") if isinstance(refusal, dict) else None
         if world < 2 or env.get(mode) != "1" or not isinstance(code, str):
-            return first
+            return original
         if code in DRAINED_PATH_CODES:
             if (refusal.get("launched") is not True or type(refusal.get("retired_ranks")) is not int
                     or first != drained_path_refusal(code, world, window)):
-                return first
+                return original
             drained = True
             if not Path(output).is_dir() or (Path(output) / _REPLAY).exists():
                 raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
-            return first
+            return original
         elif Path(output).exists():
             raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
     history = {"mode": _PRESEED if before_seed else "RESTART_FROM_SEED",
                "attempts": [_attempt(first)], "selected_attempt": 0}
+    if initial is not None:
+        history.update(original["path_capacity_recovery"], mode=history["mode"],
+                       initial_mode="PRESELECT_MAPPED_INDEX")
 
     def blocked(reason):
         return dict(first, path_capacity_recovery=dict(history, blocked=reason))
@@ -295,6 +301,8 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         plan = store.get("path-replan/plan")
     if "blocked" in plan:
         return blocked(plan["blocked"])
+    if initial is not None and _QUEUE_CAP not in plan["env"]:
+        return blocked("NO_DISTINCT_PACKET_PLAN")
     if before_seed:
         plan = dict(plan, window=window)
     folder = Path(output) if before_seed else Path(output) / _REPLAY

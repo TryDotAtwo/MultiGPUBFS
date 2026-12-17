@@ -209,13 +209,14 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("preset, pinned", [
     ("maxmemory", False), ("maxmemory", True), ("balanced", False), ("maxmemory", "queue"),
+    ("maxmemory", "stopped"),
 ])
 def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset, pinned):
     from multigpubfs import generic_session
 
     if pinned == "queue":
         resources["MGBFS_SEGMENT_QUEUE_CAP"] = "9001"
-    elif pinned:
+    elif pinned is True:
         resources["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] = "1048576"
     probes, jobs = [], []
 
@@ -231,7 +232,7 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
 
     def run(graph, folder, **options):
         jobs.append(options["_native_env"])
-        return _nearest(found=True)
+        return _nearest(found=pinned != "stopped" or len(jobs) == 2)
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search._launch_native_path(
@@ -239,16 +240,16 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
         devices=(0, 1), executable="native", _native_env=resources, memory_preset=preset,
         _path_bidirectional=True, _path_targets=[(1, 0)], max_seconds=None,
     )
-    assert len(jobs) == 1 and "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
+    assert len(jobs) == (2 if pinned == "stopped" else 1) and "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
     if preset == "balanced" or pinned is True:
         assert jobs[0] == resources and "path_capacity_recovery" not in result
         if preset == "balanced":
             assert not probes
     else:
         history = result["path_capacity_recovery"]
-        assert probes == [(0, 1)] and history["mode"] == "PRESELECT_MAPPED_INDEX"
+        assert probes == [(0, 1)] and history.get("initial_mode", history["mode"]) == "PRESELECT_MAPPED_INDEX"
         assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == (2048 - 1088) << 20
-        assert len(history["attempts"]) == 1 and history["selected_attempt"] == 0
+        assert len(history["attempts"]) == len(jobs) and history["selected_attempt"] == len(jobs) - 1
         assert history["requested_hash_host_bytes_per_rank"] == 16 << 20
         assert jobs[0]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
         if pinned == "queue":
@@ -256,8 +257,12 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
             assert "requested_queue_cap_rows" not in history["attempts"][0]
         else:
             assert "MGBFS_SEGMENT_QUEUE_CAP" not in resources
-            assert jobs[0]["MGBFS_SEGMENT_QUEUE_CAP"] == "2051"
-            assert history["attempts"][0]["requested_queue_cap_rows"] == 2051
+            assert "MGBFS_SEGMENT_QUEUE_CAP" not in jobs[0]
+            assert "requested_queue_cap_rows" not in history["attempts"][0]
+        if pinned == "stopped":
+            assert history["mode"] == "RESTART_FROM_SEED"
+            assert jobs[1]["MGBFS_SEGMENT_QUEUE_CAP"] == "2051"
+            assert history["attempts"][1]["requested_queue_cap_rows"] == 2051
 
 
 def _window(output, depth, *, first_target=0):
@@ -407,6 +412,7 @@ def test_path_preseed_retry_charges_the_second_local_admission(tmp_path, monkeyp
 
 @pytest.mark.parametrize("scenario", [
     "complete", "shallower", "disk_limit", "deadline", "row_enospc", "footer_enospc", "uncommitted",
+    "disk_admission", "memory_admission",
 ])
 def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, resources, scenario):
     pq = pytest.importorskip("pyarrow.parquet")
@@ -415,6 +421,7 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
     calls = []
     faults = []
     fail_output = scenario.endswith("_enospc")
+    host_refusal = scenario.endswith("_admission")
     replay_complete = scenario in {"complete", "uncommitted"} or fail_output
     if fail_output:
         # Keep the default row-group cap. The failure is on the extension
@@ -448,6 +455,18 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
         else:
             assert (output.parent / "rank-0" / "1.csr" / "edges").is_file()
         assert calls[-1]["disk_budget"] == 4096 - 512
+        if host_refusal:
+            from multigpubfs import host_memory
+
+            # The first generation still fits. Exercise the real control
+            # reservation made by run_graph before any second rank starts.
+            free = host_memory._compact_output_reserve(graph, 1) - 1
+            ram = 128 << 20 if scenario == "memory_admission" else 1 << 30
+            with monkeypatch.context() as patch:
+                patch.setattr(host_memory, "inventory", lambda: {"available_bytes": ram})
+                patch.setattr(host_memory, "shutil", SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=free)))
+                host_memory.admit(graph, output=output)
+            pytest.fail("control admission should refuse the second launch")
         return _window(output, 2 if replay_complete else 0)
 
     monkeypatch.setattr(launch, "run_graph", run)
@@ -455,12 +474,19 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
         graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
         native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if scenario == "disk_limit" else 8192,
         max_seconds=60 if scenario in {"deadline", "uncommitted"} else None)
-    assert len(calls) == (3 if replay_complete or scenario == "shallower" else 2)
+    assert len(calls) == (3 if replay_complete or host_refusal or scenario == "shallower" else 2)
     assert result.report["nearest_witness"] == dict(target_index=0, generator_ids=[])
     assert result.report["d_min"] == 0
     assert result.report["completed_through_length"] == (2 if scenario in {"complete", "uncommitted"} else 1)
     recovery = result.report["path_capacity_recovery"]["window"]
     assert recovery["selected_attempt"] == int(replay_complete)
+    if host_refusal:
+        first, refused = recovery["attempts"]
+        assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "CUDA_MEMORY"
+        assert first["graph_completed_through_depth"] == 1 and refused["graph_completed_through_depth"] is None
+        code = "HOST_DISK_ADMISSION_FAILED" if scenario == "disk_admission" else "HOST_MEMORY_ADMISSION_FAILED"
+        assert refused["native_path_admission"] == dict(phase="window", launched=False, native_code=code)
+        assert refused["stop_reason"] == code
     if scenario == "uncommitted":
         assert recovery["attempts"][0]["graph_completed_through_depth"] is None
     if fail_output:
@@ -584,7 +610,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert config["max_seconds"] > 0
         jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert jobs[-1] == admissions[-1]
-        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == ("2048" if jobs[-1] is not None else None)
+        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == ("2048" if len(admissions) > 1 else None)
         root = Path(command[6])
         root.mkdir()
         if rank_refusal:
@@ -686,18 +712,21 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             assert history["blocked"] == "PRESERVE_WINDOW_OUTPUT_DEADLINE"
         return
     if scenario.startswith("cold_risk"):
-        assert admissions == [str(16 << 20)]
+        attempts = 2 if scenario == "cold_risk_stop" else 1
+        assert admissions == [str(16 << 20)] * attempts
         history = result["path_capacity_recovery"]
-        assert history["mode"] == "PRESELECT_MAPPED_INDEX"
-        assert len(history["attempts"]) == 1 and history["selected_attempt"] == 0
+        assert history.get("initial_mode", history["mode"]) == "PRESELECT_MAPPED_INDEX"
+        assert len(history["attempts"]) == attempts and history["selected_attempt"] == attempts - 1
         assert history["attempts"][0]["requested_hash_host_bytes_per_arena"] == 16 << 20
-        assert history["attempts"][0]["requested_queue_cap_rows"] == 2048
+        assert "requested_queue_cap_rows" not in history["attempts"][0]
+        if attempts == 2:
+            assert history["attempts"][1]["requested_queue_cap_rows"] == 2048
         assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == 960 << 20
         if scenario == "cold_risk_expired":
             assert not jobs and result["stop_reason"] == "TIME_LIMIT"
         else:
             assert jobs == admissions
-            assert result["search_confirmed_through_depth"] == int(scenario == "cold_risk")
+            assert result["search_confirmed_through_depth"] == 1
         return
     if scenario in {"balanced", "pinned"}:
         assert admissions == jobs == [None]
