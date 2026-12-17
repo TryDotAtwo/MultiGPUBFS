@@ -74,6 +74,18 @@ class LocalPilotResult:
         if (target / "states.json").is_file():
             self._retain(key, target, report)
 
+    def capture_counts(self, graph, key, target, report):
+        """Keep the first complete, admitted counts result on the output volume."""
+        from hashlib import sha256
+
+        if self.started or key != "current" or report.get("state_archive") is not None:
+            return False
+        if (report.get("graph_digest") != graph.digest()
+                or sha256((target / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+            raise RuntimeError("COMPLETED_PILOT_COUNTS_INVALID")
+        self.capture(key, target, report)
+        return self.retained is not None
+
     def capture_archive(self, graph, key, target, report):
         """Only a self-contained local archive can survive the pilot directory cleanup."""
         from .traversal_receipt import _RANK_MANIFEST, completed_archive_rank_bytes, iter_archived_states

@@ -136,7 +136,11 @@ def test_small_archive_survives_pilot_cleanup_and_publication(tmp_path):
             for depth in (0, 1)] == [[(-7, 301)], [(301, -7)]]
 
 
-def test_maxmemory_complete_archive_needs_a_fresh_launch_cost_witness():
+@pytest.mark.parametrize("contract,reason", [
+    ("STATE_ARCHIVE", "CAPACITY_ARCHIVE_LAUNCH_DOMINATED"),
+    ("LAYER_COUNTS", "CAPACITY_COUNTS_LAUNCH_DOMINATED"),
+])
+def test_maxmemory_complete_result_needs_a_fresh_launch_cost_witness(contract, reason):
     from multigpubfs.api import _record_execution_scope
     from multigpubfs.execution_selection import confirms_execution
 
@@ -145,11 +149,14 @@ def test_maxmemory_complete_archive_needs_a_fresh_launch_cost_witness():
                  native_seconds=0.1, wall_seconds=3.0, reason="FRONTIER_EXHAUSTED")
     evidence = dict(selected="current", completed_candidate="current", status="SMALL_NATIVE_COMPLETE",
                     scope="FULL_BFS", matched_layer_sizes=sizes, completed_candidate_layer_sizes=sizes,
-                    pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE",
-                    final_round_skipped="CAPACITY_ARCHIVE_LAUNCH_DOMINATED", attempts=[trial])
-    report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
-                  state_archive=dict(archive_status="COMPLETE", layer_sizes=sizes, completed_through_depth=1))
+                    pilot_result_contract=contract, requested_result_contract=contract,
+                    final_round_skipped=reason, attempts=[trial])
+    report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes)
+    if contract == "STATE_ARCHIVE":
+        report["state_archive"] = dict(archive_status="COMPLETE", layer_sizes=sizes, completed_through_depth=1)
     assert confirms_execution(evidence, report)
+    other = "LAYER_COUNTS" if contract == "STATE_ARCHIVE" else "STATE_ARCHIVE"
+    assert not confirms_execution(dict(evidence, requested_result_contract=other), report)
     for change in (dict(wall_seconds=0.11), dict(reused_full_pilot=True), dict(scope="MATCHED_PREFIX"),
                    dict(layer_sizes=[1, 119999]), dict(reason="TIME_LIMIT")):
         assert not confirms_execution(dict(evidence, attempts=[dict(trial, **change)]), report)
@@ -157,6 +164,40 @@ def test_maxmemory_complete_archive_needs_a_fresh_launch_cost_witness():
         policy = {}
         _record_execution_scope(policy, dict(execution_selection=dict(evidence, reused=reused)))
         assert policy["execution_comparison_scope"] == "UNVERIFIED"
+
+
+def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from time import monotonic
+    from multigpubfs import GraphDefinition, execution_selection
+
+    n = 131101
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
+    sizes = [1 << i for i in range(18)] + [29]
+    snapshot = json.dumps({"current": [[x, 1] for x in range(131072, n)]}).encode()
+    clock = [monotonic()]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    calls = []
+
+    def launch(key, directory, depth, end):
+        calls.append(key)
+        directory.mkdir()
+        (directory / "states.json").write_bytes(snapshot)
+        clock[0] += 3.0
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                    graph_digest=graph.digest(), states_sha256=sha256(snapshot).hexdigest(), bfs_seconds=0.07)
+
+    with ExitStack() as stack:
+        output = tmp_path / "result"
+        result = LocalPilotResult(stack, output)
+        _, proof = execution_selection.choose_execution(
+            graph, ("current", "other"), "maxmemory", clock[0] + 110, launch,
+            pilot_directory=tmp_path, capture_counts=result.capture_counts)
+        assert calls == ["current"]
+        assert proof["final_round_skipped"] == "CAPACITY_COUNTS_LAUNCH_DOMINATED"
+        assert result.publish(proof)["layer_sizes"] == sizes
+        assert proof["speed_status"] == "UNVERIFIED"
+    assert (output / "states.json").read_bytes() == snapshot
 
 
 @pytest.mark.parametrize("fault", ["damaged_manifest", "external_rank"])

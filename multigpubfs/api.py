@@ -1720,7 +1720,8 @@ class BfsSession:
                                             actual["layer_committed_seconds"] = actual.get(
                                                 "archive_layer_committed_seconds",
                                             )
-                                if sample_archive and measured.get("samples") and not measured.get("error"):
+                                if (sample_archive or preset == "maxmemory" and key == "current") and (
+                                        measured.get("samples") and not measured.get("error")):
                                     actual["production_gpu_memory"] = {
                                         **measured, "measurement_window": "completed_local_pilot",
                                     }
@@ -1742,7 +1743,9 @@ class BfsSession:
                                 return actual
 
                             pilot_directory = archive_directory
-                            if preset == "balanced" and not save_all_states:
+                            retain_counts = (preset == "maxmemory" and self._tune == "auto" and not save_all_states
+                                             and request.automatic and not safe_fallback and admitted.get("current") is True)
+                            if (preset == "balanced" and not save_all_states) or retain_counts:
                                 # Keep promotion a rename, including when TEMP is on another volume.
                                 output.parent.mkdir(parents=True, exist_ok=True)
                                 pilot_directory = output.parent
@@ -1864,6 +1867,7 @@ class BfsSession:
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
+                                    capture_counts=local_pilot.capture_counts if retain_counts else None,
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
                                     reference_prefix=reference_prefix,
                                     adaptive_layout_screen=self._tune == "auto",
