@@ -1327,9 +1327,41 @@ _CAPACITY_COMPLETIONS = {
 }
 
 
+def _direct_counts_arm(key):
+    """Only ordinary direct Push can stand alone without a matched control."""
+    if key == _MIXED_PUSH_ARM:
+        return True
+    plan = DENSE_COORDINATE_RECIPES.get(key)
+    return bool(plan and plan.coordinates.certificate_field and plan.route_geometry == "requested"
+                and plan.expansion == "push" and plan.generation != "materialized"
+                and plan.frontier_bits == 3 and not plan.color_control
+                and not (plan.control or plan.coordinate_control or plan.execution_control)
+                and admission_only_execution_eligible(key))
+
+
+def _first_direct_counts(candidates, domains, recipes):
+    eligible = []
+    for key in candidates:
+        domain = domains.get(key)
+        if type(domain) is not int or domain < _MIN_WORK or not _direct_counts_arm(key):
+            continue
+        if key == _MIXED_PUSH_ARM:
+            if domains.get(_MIXED_PULL_ARM) != domain:
+                continue
+        else:
+            recipe = recipes.get(key) or {}
+            certificate = recipe.get("coordinate_certificate")
+            if (recipe.get("generation") != "direct"
+                    or not isinstance(certificate, dict) or certificate.get("domain") != domain
+                    or recipe.get("coordinate_codec") != DENSE_COORDINATE_RECIPES[key].coordinates.receipt_codec):
+                continue
+        eligible.append(key)
+    return min(eligible, key=lambda k: (domains[k], k != _MIXED_PUSH_ARM), default=None)
+
+
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None):
     if preset == "balanced":
-        if candidate == _MIXED_PUSH_ARM:
+        if _direct_counts_arm(candidate):
             # A cheap first exact rank program already produced this query.
             # Charge the launch against its own observed traversal, without
             # claiming a speed comparison against an unexecuted reference.
@@ -2564,11 +2596,18 @@ def confirms_execution(selection, report):
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
             trial = selection["attempts"][0]
-            if (selected != _MIXED_PUSH_ARM or type(domain) is not int or sum(expected) > domain
-                    or not trial.get("mixed_push_shape")
-                    or _mixed_push_shape(report, domain) != trial["mixed_push_shape"]
+            if (not _direct_counts_arm(selected) or selection.get("first_direct_probe") != selected
+                    or type(domain) is not int or sum(expected) > domain
                     or any(not trial.get(field) or selection.get("selected_" + field) != trial[field]
                            for field in ("rank_geometry", "admitted_batches", "admitted_queue_capacities"))):
+                return False
+            if selected == _MIXED_PUSH_ARM:
+                if not trial.get("mixed_push_shape") or _mixed_push_shape(report, domain) != trial["mixed_push_shape"]:
+                    return False
+            elif (not coordinate_phase or coordinate_phase["generation"] == "materialized"
+                  or domain != coordinate_domain or recipe.get("generation") != "direct"
+                  or coordinate_phase != trial.get("cyclic_phase_rank")
+                  or coordinate_phase != selection.get("selected_cyclic_phase_rank")):
                 return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
             if (requested_contract != pilot_contract or not isinstance(archive, dict)
@@ -3001,24 +3040,24 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     }
     if product_domains:
         evidence["product_rank_domains"] = product_domains
-    # A cyclic mixed-radix Push has an exact direct transition and sends
-    # destination-local IDs. Try it once ahead of the ordinary reference
+    # Direct Push has an exact rank transition and sends destination-local
+    # IDs. Try it once ahead of the ordinary reference
     # only when we can publish the resulting counts, and no smaller
     # certified representation, pinned probe or reserved cohort competes.
-    direct_domain = product_domains.get(_MIXED_PUSH_ARM)
+    direct_key = _first_direct_counts(candidates, product_domains, recipes)
+    direct_domain = product_domains.get(direct_key)
     direct_first = (
         allow_small_completion and capture_counts is not None and not save_all_states
         and preset == "balanced" and base in ("balanced_default", "current") and not admitted_fallback
         and first_probe not in candidates and not pull_cohort
         and type(direct_domain) is int and direct_domain >= _MIN_WORK
         and (portfolio_domain_floor is None or portfolio_domain_floor >= direct_domain)
-        and product_domains.get(_MIXED_PULL_ARM) == direct_domain
         and all(not (type(n) is int and 0 < n < direct_domain)
                 for n in (dense_domains.get(key) for key in candidates))
     )
     if direct_first:
-        order = (_MIXED_PUSH_ARM, *(key for key in order if key != _MIXED_PUSH_ARM))
-        evidence["first_direct_probe"] = _MIXED_PUSH_ARM
+        order = (direct_key, *(key for key in order if key != direct_key))
+        evidence["first_direct_probe"] = direct_key
     adjacent_domain = dense_domains.get(CYCLIC_ADJACENT_PREFILTER_ARM)
     if adjacent_domain is not None and CYCLIC_ADJACENT_PREFILTER_ARM in candidates:
         evidence["cyclic_adjacent_rank_domain"] = adjacent_domain
@@ -3097,7 +3136,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     _rank_geometry(report) and _admitted_batches(report)
                                     and _admitted_queue_capacities(report) and not _partial_admission(report)
                                     and sum(report["layer_sizes"]) <= direct_domain
-                                    and _mixed_push_shape(report, direct_domain)))
+                                    and (_mixed_push_shape(report, direct_domain) if candidate == _MIXED_PUSH_ARM
+                                         else _coordinate_recipe_evidence(report, direct_domain, recipes[candidate]))))
                                 and capture(graph, candidate, Path(arm) / "result", report)):
                             held_contract = contract
                         elif (save_all_states and capture is not None and allow_small_completion

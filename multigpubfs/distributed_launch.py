@@ -576,7 +576,7 @@ def _measured_counts_trial(selection, key, index):
 
 def _direct_counts_trial(selection, held):
     """A first direct Push can own the answer without winning a timing comparison."""
-    from .execution_selection import _MIXED_PUSH_ARM, _SHORT_EXTERNAL_DIRECT_COUNTS, _seconds
+    from .execution_selection import _SHORT_EXTERNAL_DIRECT_COUNTS, _direct_counts_arm, _seconds
     from .preset_policy import _FULL_REASONS
 
     trials = selection.get('attempts') or ()
@@ -584,14 +584,15 @@ def _direct_counts_trial(selection, held):
     report = held.get('report') or {}
     if (not trial or selection.get('status') != 'SMALL_NATIVE_COMPLETE'
             or selection.get('final_round_skipped') != _SHORT_EXTERNAL_DIRECT_COUNTS
-            or selection.get('first_direct_probe') != _MIXED_PUSH_ARM
+            or selection.get('first_direct_probe') != trial.get('candidate')
+            or not _direct_counts_arm(trial.get('candidate'))
             or selection.get('scope') != 'FULL_BFS' or selection.get('reused')
             or selection.get('completed_pilot_preset') != 'balanced'
             or selection.get('speed_status') != 'UNVERIFIED'
             or selection.get('requested_result_contract') != 'LAYER_COUNTS'
             or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
             or held.get('backend') != 'EXPERIMENTAL_PERMUTATION_BITMAP' or report.get('backend') != held['backend']
-            or not (held.get('candidate') == selection.get('selected') == trial.get('candidate') == _MIXED_PUSH_ARM)
+            or not (held.get('candidate') == selection.get('selected') == trial.get('candidate'))
             or any(type(i) is not int or i != 0 for i in (
                 held.get('trial'), selection.get('selected_external_trial'), trial.get('external_trial')))
             or trial.get('scope') != 'FULL_BFS' or trial.get('reason') not in _FULL_REASONS
@@ -677,7 +678,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
                                remote_control_seconds=0.0, counts_output=None, archive_output=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
-    from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _MIXED_PUSH_ARM, _compare_execution,
+    from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, _direct_counts_arm,
                                       check_hash_dedup_receipt, choose_execution, execution_trial_bound)
     from .external_pilots import (
         ExternalTrialUnavailable, ResidentTrials, launch_trial, quota_archive_receipt, run_execution_trials,
@@ -925,7 +926,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 nonlocal completed_counts
                 if report.get('external_trial') != 0:
                     return False
-                if key == _MIXED_PUSH_ARM:
+                if _direct_counts_arm(key):
                     # Reuse the single bounded counts buffer. If any rank did
                     # not retain the first traversal, continue the portfolio.
                     if (not retain_winner or len(trial_plans) != 1 or fastest is None

@@ -190,6 +190,22 @@ transition and exchange against the original basis. The certificate binds
 the basis, inverse and world size. The hull size bounds the allocation,
 while the sum of the completed layers gives the number actually reached.
 
+For left matrix actions with a common composite modulus `2 <= q < 2^31`,
+Dense can use `matrix-residue-v1`. The compiler starts with entries changed
+by a generator at the seed and follows nonzero dependencies modulo `q`.
+All remaining entries stay fixed. The rank stores the `r` variable entries
+of `X - X0` as base-`q` digits. The `closed-modular-box` certificate in
+`bitmap_affine_coordinates` bounds storage by `q^r`. It makes no claim
+that every code is reachable, even for translations.
+
+This requires `bitmap_dense_matrix_residue_v1` on every rank, a canonical
+start of at most 64 entries and `(q - 1) * sum(abs(row)) <= INT64_MAX`
+for every original generator row. The domain size must fit in `u64` and
+the transition program in 8,192 words. The ABI supports direct Push with
+cyclic ownership and three bitmap planes. It decodes the full matrix for
+output. A separate column projection retains its own reconstruction
+certificate when present.
+
 Compatible segmented `balanced` count pilots in an external session use the
 same rank processes. Each launch has its own request, output and packet
 identity. Before another pilot, the coordinator collects live memory and
@@ -222,6 +238,17 @@ graph. The selector can publish its verified output directly with
 this requires a complete archive on the output volume, relative paths for
 every rank and a readable initial layer matching the start. The archive
 moves as one directory. Relative speed stays unverified.
+
+For local and external `balanced` layer counts, the selector can try a
+mixed-radix or certified direct Push plan first when it can retain the
+answer and the plan requires no comparison control. If this first pilot
+finishes the full BFS in at most 0.5 s of native time and overhead is at
+least twice that time, the session can publish it without running BFS
+again. It checks the graph, terminal samples, counts, executed codec,
+rank geometry, batches and queues. Look for `first_direct_probe` and
+`LOCAL_DIRECT_COUNTS_SETUP_DOMINATES` or `EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES`
+in `execution_selection`. The result is complete. Relative speed remains
+`UNVERIFIED`.
 
 If the bounded startup traversal checked every edge (up to 12,000)
 and exhausted the graph, the engine can run the admitted reference
@@ -291,12 +318,18 @@ capacity retry. An aborted communicator cannot be reused. Check
 `execution_selection.resident_hash_plan` for both queue sizes and the
 host budget. An admission decision alone provides no speed evidence.
 
-For local maxmemory exports, a separate pilot also needs space for its
-CUDA context and routing buffers. When space above the cold reserve is
-smaller than one warm reserve (capped at 256 MiB), the selector checks
-the hybrid and mapped plans on the existing group. If both pass, it can
-skip isolated trials with `ISOLATED_ARCHIVE_LOW_HEADROOM`. This scheduling
-hint leaves the native allocation checks and disk budget unchanged.
+For automatic local `maxmemory` exports on a warm multi-GPU group, a
+separate pilot also needs space for its CUDA context and routing buffers.
+If a rank cannot cover the cold reserve or the space above it is less than
+one warm reserve (capped at 256 MiB), the selector can skip isolated trials.
+It first checks independent certified direct Push plans in order of their
+largest per-rank fraction of warm headroom used by the three rounded planes.
+See `execution_selection.resident_coordinate_plan` for the admitted domain
+and bytes per rank. If none qualifies, the existing hybrid and mapped hash
+checks still apply. `ISOLATED_ARCHIVE_LOW_HEADROOM` records the margin case.
+Native workspace and disk admission, prefix checks and archive verification
+still apply. Admission alone leaves speed `UNVERIFIED`.
+
 In the [warm export comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8364bda73c12539b937656ee2fdc82f78365d1c1/docs/acceptance/2026-12-17-projected-archive-3060#full-state-export-at-the-same-memory-pressure),
 the former request failed before traversal. The revised request returned
 all 131,079 original matrices in 19 layers. Relative speed is unverified.
@@ -432,6 +465,18 @@ After a device allocation or segment budget stop it can also pair a certified
 packed affine key with a mapped index. Each retry needs a fresh admission
 on every rank. Profile reuse requires evidence for the exact key codec and
 actual host index installations. A mapped scratch buffer alone is insufficient.
+
+On a supported Compact Batch hash capacity stop, owners finish outstanding
+reads and return receive credits. The ranks discard the unfinished layer
+together. `packet_capacity_drained` marks a rank that handled the stop
+without aborting its communicator. A retry still starts at the seed
+with fresh admission.
+
+Within one append-only traversal, a growing mapped hash index can keep
+whole immutable sorted runs and rebuild only the suffix. The old views
+stay live until the new index is ready. `hash_snapshot_reused_prefix_rebuilds`
+and `hash_snapshot_reused_prefix_rows` count this work within the attempt.
+No visited history carries over to a retry.
 
 A warm group can sometimes run with less free memory than a fresh
 communicator needs. If a pilot reports a headroom refusal and all ranks

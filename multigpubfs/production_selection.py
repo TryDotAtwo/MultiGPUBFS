@@ -149,9 +149,9 @@ class LocalPilotResult:
 
     def confirm_direct_counts(self, graph, key, target, report):
         """The local balanced probe already moved its first complete output."""
-        from .execution_selection import _MIXED_PUSH_ARM
+        from .execution_selection import _direct_counts_arm
 
-        if (key != _MIXED_PUSH_ARM or self.retained is None or self.retained[0] != key
+        if (not _direct_counts_arm(key) or self.retained is None or self.retained[0] != key
                 or self.retained[2] is not report or "external_trial" in report
                 or report.get("state_archive") is not None):
             return False

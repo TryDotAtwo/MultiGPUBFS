@@ -63,6 +63,37 @@ def test_authorize_only_direct_resident_archive_with_matching_native_capability(
         _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)
 
 
+def test_balanced_direct_probe_requires_the_live_certificate_and_respects_smaller_domains():
+    from time import monotonic
+    from multigpubfs import execution_selection as selection, memory_admission as ma
+
+    q = (1 << 25) + 32
+    graph = GraphDefinition.matrix(2, 1, [([2, bit, 0, 1], q) for bit in (0, 1)], [0, 1])
+    key = ma.MATRIX_RESIDUE_COORDINATES.candidate
+    recipe = ma.DENSE_COORDINATE_RECIPES[key].evidence()
+    certificate = compile_matrix_residue(graph).certificate()
+
+    class FirstProbe(Exception):
+        pass
+
+    def launch(name, *_):
+        raise FirstProbe(name)
+
+    def first(**kwargs):
+        with pytest.raises(FirstProbe) as probe:
+            selection._compare_execution(
+                graph, ("current", key), "balanced", monotonic() + 60, launch,
+                dense_domains={key: q}, dense_recipes={key: recipe}, capture_counts=object(),
+                reference_prefix=dict(layer_sizes=(1, 1, 2), stop="LIMIT"), **kwargs)
+        return probe.value.args[0]
+
+    assert first() == "current"
+    recipe["coordinate_certificate"] = certificate
+    assert first() == key
+    assert first(portfolio_domain_floor=q // 2) == "current"
+    assert first(first_probe="current") == "current"
+
+
 def test_closed_box_preserves_each_label_and_each_physical_column():
     graph = fixture()
     plan = compile_matrix_residue(graph)
