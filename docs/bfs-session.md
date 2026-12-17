@@ -321,15 +321,19 @@ capacity retry. An aborted communicator cannot be reused. Check
 `execution_selection.resident_hash_plan` for both queue sizes and the
 host budget. An admission decision alone provides no speed evidence.
 
-For automatic local `maxmemory` exports on a warm multi-GPU group, a
-separate pilot also needs space for its CUDA context and routing buffers.
-If a rank cannot cover the cold reserve or the space above it is less than
-one warm reserve (capped at 256 MiB), the selector can skip isolated trials.
+In an automatic local session on a warm multi-GPU group, a separate pilot
+needs space for its own CUDA context and routing buffers. Both presets can
+use an admitted direct plan of the requested preset on the current group
+when a rank cannot cover the cold reserve. For a `maxmemory` export, the
+selector can also skip isolated trials when the space above that reserve
+is less than one warm reserve (capped at 256 MiB).
 It first checks independent certified direct Push plans in order of their
 largest per-rank fraction of warm headroom used by the three rounded planes.
 See `execution_selection.resident_coordinate_plan` for the admitted domain
-and bytes per rank. If none qualifies, the existing hybrid and mapped hash
-checks still apply. `ISOLATED_ARCHIVE_LOW_HEADROOM` records the margin case.
+and bytes per rank. If none qualifies, `maxmemory` also evaluates hybrid
+and mapped hash. `ISOLATED_ARCHIVE_LOW_HEADROOM` records the margin case.
+This admission decision precedes the BFS. `balanced` still stops at a
+resource limit without trying a second execution plan.
 Native workspace and disk admission, prefix checks and archive verification
 still apply. Admission alone leaves speed `UNVERIFIED`.
 

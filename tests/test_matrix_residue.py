@@ -48,13 +48,22 @@ def test_authorize_only_direct_resident_archive_with_matching_native_capability(
     assert arm.recipe.certificate["move_deltas"] == [[0], [1]]
     assert arm.recipe.certificate["move_linear"] == [[[2]], [[2]]]
     key = arm.recipe.candidate
-    opts = dict(native="native", devices=[0, 1], prepare={key: lambda: {}},
+    opts = dict(native="native", devices=[0, 1], prepare={key: lambda: {}}, preset="maxmemory",
                 deadline=monotonic() + 60, save_all_states=True)
     monkeypatch.setattr(generic_session, "owner_pilot_selection", lambda *args: ("resident",))
     assert resident_coordinate_plan({key: arm}, {key: False}, ranks, **opts) is None
     proof = resident_coordinate_plan({key: arm}, {key: True}, ranks, **opts)[1]
     assert proof["plane_bytes_by_rank"] == [24 * ((q // 2 + 63) // 64)] * 2
     assert proof["speed_status"] == "UNVERIFIED"
+    opts["preset"] = "balanced"
+    assert resident_coordinate_plan({key: arm}, {key: True}, ranks, **opts) is None
+    direct = ma.automatic_affine_coordinates(
+        graph, "balanced", caps, {}, {}, lambda: ranks, adapter=codec.worker_value,
+        compact_allowed=True, save_all_states=True)
+    selected = resident_coordinate_plan({key: direct}, {key: True}, ranks, **opts)
+    assert selected[1]["preset"] == "balanced"
+    enough = [dict(row, free_bytes=(2 << 30) + (64 << 20)) for row in ranks]
+    assert resident_coordinate_plan({key: direct}, {key: True}, enough, **opts) is None
     receipts = [dict(bitmap_coordinate_codec=codec.receipt_codec, bitmap_domain=q,
                      bitmap_affine_coordinates=arm.recipe.certificate) for _ in ranks]
     _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)

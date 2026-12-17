@@ -1954,18 +1954,19 @@ class BfsSession:
                                 warm_reference = resident_reference(
                                     resident_inventory, native, devices, prepare["current"],
                                 )
-                            elif (saved is None and preset == "maxmemory" and automatic and self._tune == "auto"
+                            elif (saved is None and (preset == "maxmemory" or allow_selected_only)
+                                  and automatic and self._tune == "auto"
                                   and registry is None and not orbit_requests
                                   and warm_proposal is None and not selection_budget_expired(phase_limit)):
                                 from .production_selection import resident_coordinate_plan, resident_hash_plan
 
                                 dense_choice = resident_coordinate_plan(
                                     configurations, admitted, resident_inventory, native=native, devices=devices,
-                                    prepare=prepare, deadline=phase_limit, save_all_states=save_all_states,
+                                    prepare=prepare, deadline=phase_limit, save_all_states=save_all_states, preset=preset,
                                 )
                                 if dense_choice is not None:
                                     warm_reference, warm_coordinates = dense_choice
-                                else:
+                                elif preset == "maxmemory":
                                     proposal = resident_hash_plan(
                                         graph, configurations, admitted, resident_inventory,
                                         native=native, devices=devices, env=env, host_budget=host_budget,
@@ -1995,7 +1996,8 @@ class BfsSession:
                                     execution_selection["cpu_prefix"] = reference_prefix or startup_prefix(
                                         graph, phase_limit)
                                     execution_selection["resident_coordinate_plan"] = warm_coordinates
-                                    execution_selection["public_balanced_slowdown_status"] = "UNVERIFIED"
+                                    if preset == "maxmemory":
+                                        execution_selection["public_balanced_slowdown_status"] = "UNVERIFIED"
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,

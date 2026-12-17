@@ -333,7 +333,7 @@ def resident_reference(inventory, native, devices, prepare):
 
 
 def resident_coordinate_plan(configs, admitted, inventory, *, native, devices, prepare,
-                             deadline, save_all_states):
+                             deadline, save_all_states, preset):
     """Use an admitted direct coordinate plan when isolated pilots would lose NCCL.
 
     The box is a coverage bound only. Compare rounded per-owner storage among
@@ -348,7 +348,9 @@ def resident_coordinate_plan(configs, admitted, inventory, *, native, devices, p
     world = len(devices)
     if world < 2 or not inventory or len(inventory) != world or monotonic() >= deadline:
         return None
-    risk = _cold_restart_risk(inventory, isolated_archive=save_all_states)
+    # Balanced borrows the warm group only on a proven cold shortfall.
+    # The additional near-margin policy belongs to maxmemory exports.
+    risk = _cold_restart_risk(inventory, isolated_archive=save_all_states and preset == "maxmemory")
     if not risk:
         return None
     choices = []
@@ -359,7 +361,7 @@ def resident_coordinate_plan(configs, admitted, inventory, *, native, devices, p
                 or plan.candidate != name or plan.generation != "direct" or plan.expansion != "push"
                 or plan.frontier_bits != 3 or plan.color_control or not plan.certificate
                 or plan.control or plan.execution_control or plan.coordinate_control
-                or arm.preset != "maxmemory" or plan.route_geometry != "requested"
+                or arm.preset != preset or plan.route_geometry != "requested"
                 or arm.memory.backend != "permutation_bitmap" or not arm.rank_domain
                 or sorted(plan.logical_owners) != list(range(world))):
             continue
@@ -373,7 +375,7 @@ def resident_coordinate_plan(configs, admitted, inventory, *, native, devices, p
         if monotonic() >= deadline:
             break
         if owner_pilot_selection(native, devices, prepare[name](), inventory):
-            return risk, dict(candidate=name, rank_domain=domain, plane_bytes_by_rank=planes,
+            return risk, dict(candidate=name, preset=preset, rank_domain=domain, plane_bytes_by_rank=planes,
                               save_all_states=save_all_states, speed_status="UNVERIFIED")
     return None
 
