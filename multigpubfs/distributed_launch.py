@@ -459,7 +459,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
                                       choose_execution, execution_trial_bound)
-    from .external_pilots import ExternalTrialUnavailable, launch_trial, run_execution_trials
+    from .external_pilots import ExternalTrialUnavailable, ResidentTrials, launch_trial, run_execution_trials
     from .gpu_memory import sample_local_peak
     from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
                          _with_packet_job_token)
@@ -480,6 +480,16 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     geometry_by_arm = geometry_by_arm or {}
     depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
+    resident = None
+    # Rank placement, worker startup settings and the segmented communicator
+    # generation are checked independently by Cluster and by the native rank.
+    # Detached jobs remain necessary for different process families and I/O.
+    if (preset == 'balanced' and not save_all_states and local_probe is None
+            and soft_deadline_capable and len(candidates) > 1
+            and callable(getattr(cluster, 'launch_rank', None))
+            and all(environments.get(key, {}).get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1'
+                    for key in candidates)):
+        resident = ResidentTrials(cluster, native, inventory, cold)
     if save_all_states:
         archive_directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='execution-pilot-', dir=cluster.scratch) as temporary:
@@ -502,7 +512,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             if pin is not None:
                 shards, batch = pin['shards'], pin['batch']
             def query(count):
-                return _execution_graph_plan(native, env, definition, directory, cold, count, batch, raise_refusal=True)
+                available = resident.live if resident is not None else cold
+                return _execution_graph_plan(native, env, definition, directory, available, count, batch,
+                                             raise_refusal=True)
 
             with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
                 if shards is None:
@@ -545,9 +557,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
                                           native=native, definition=definition, env=env, rank=rank, world=world,
                                           device=device, native_seconds=0, soft_deadline=request['soft_deadline'],
-                                          preserve_admission_refusal=True)
+                                          preserve_admission_refusal=True,
+                                          **({"resident_launch": cluster.launch_rank} if resident is not None else {}))
             if report is not None:
                 report['_execution_memory'] = _rank_peak(sample)
+                if resident is not None:
+                    resident.snapshot(report, env, device, cutoff)
             return report
 
         def choose(end, probe):
@@ -693,11 +708,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
                     if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
-        signature = hashlib.sha256(json.dumps([save_all_states, context], sort_keys=True).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps([save_all_states, context, resident is not None],
+                                              sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
         return run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
                                     prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
-                                    rank_context=signature)
+                                    rank_context=signature, **({"resident": resident} if resident is not None else {}))
 
 
 def _live_hash_owner_plan(plan, *, archive=False):

@@ -1,4 +1,4 @@
-"""Coordinate optional segmented trials without borrowing resident workers."""
+"""Coordinate segmented trials and collectively retain only healthy rank generations."""
 
 import json
 import subprocess
@@ -28,6 +28,68 @@ class ExternalTrialUnavailable(ProfileBudgetExpired):
     def __init__(self, reason):
         super().__init__(f"EXTERNAL_EXECUTION_ARM_UNAVAILABLE: {reason}")
         self.trial_evidence = {"reason": reason}
+
+
+class ResidentTrials:
+    """Lifetime of a single, compatible segmented count portfolio.
+
+    Jobs have distinct bootstrap paths, phases and packet tokens. The native
+    all-rank generation agreement still owns communicator reuse. A rank that
+    returned a valid receipt may have peers that never launched.
+    """
+
+    def __init__(self, cluster, native, inventory, cold):
+        self.cluster = cluster
+        self.native = native
+        self.live = inventory
+        self.cold = cold
+
+    def snapshot(self, report, env, device, cutoff):
+        if (not report or _UNAVAILABLE in report or PILOT_ADMISSION_REFUSAL in report
+                or report.get("status") not in ("COMPLETE", "INCOMPLETE")):
+            return
+        remaining = cutoff - time.perf_counter()
+        if remaining < 0.05:
+            return
+        try:
+            # Query the same worker after the rank response. Its free_bytes
+            # accounts for parked buffers once and uses the live NCCL reserve.
+            report["_resident_inventory"] = self.cluster.inventory(self.native, env, device, timeout=remaining)
+        except (subprocess.TimeoutExpired, OSError):
+            # No inventory means the whole generation must be retired.
+            return
+
+    def commit(self, reports):
+        self.live = self.cold
+        snapshots = [(report or {}).pop("_resident_inventory", None) for report in reports]
+        if len(snapshots) != len(self.cold):
+            return False
+        for row, original in zip(snapshots, self.cold, strict=True):
+            if (not isinstance(row, dict) or row.get("device") != original.get("device")
+                    or row.get("nccl_warmed") is not True
+                    or type(row.get("free_bytes")) is not int or row["free_bytes"] <= 0
+                    or type(row.get("additional_reserve_bytes")) is not int
+                    or row["additional_reserve_bytes"] < 0):
+                return False
+        if len({row["additional_reserve_bytes"] for row in snapshots}) != 1:
+            return False
+        self.live = snapshots
+        return True
+
+    def retire(self, deadline):
+        # A peer may be gone, so a graceful NCCL destructor cannot be relied
+        # upon. Never acknowledge retirement until the worker process is gone.
+        worker = self.cluster.worker
+        if worker is None:
+            return
+        process = worker.process
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=max(0.0, min(_CHILD_KILL_GRACE_SECONDS, deadline - time.perf_counter())))
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("EXTERNAL_PROFILE_CHILD_CLEANUP_UNCONFIRMED_NO_RESTART") from error
+        self.cluster._close_worker()
 
 
 def _record_phase(row, proc, folder, rank, device, spawned):
@@ -70,7 +132,7 @@ def _preseed_admission_refusal(proc, folder, rank):
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
-                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False):
+                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None):
     from .host_memory import private_tmpfs_history, release_private_tmpfs_history
     from .launch import _job_phase, _receipt
 
@@ -131,7 +193,11 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 observation["spawn_seconds"] = time.perf_counter() - started
                 if time.perf_counter() >= deadline:
                     return stopped("LAUNCH_BUDGET_EXHAUSTED")
-                proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
+                if resident_launch is None:
+                    proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
+                else:
+                    proc = resident_launch(command, child_env, log)
+                    observation["resident_worker"] = dict(pid=proc.pid, sequence=proc.sequence)
             except OSError as error:
                 observation["errno"] = error.errno
                 return stopped("RANK_START_FAILED")
@@ -148,6 +214,8 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 time.sleep(max(0.0, min(0.01, deadline - time.perf_counter())))
             observation["exit_seconds"] = time.perf_counter() - started
             observation["returncode"] = proc.returncode
+            if resident_launch is not None and proc.response is not None:
+                observation["resident_worker"]["cache"] = proc.response.get("cache")
             if proc.returncode:
                 fault = _preseed_admission_refusal(proc, folder, rank) if preserve_admission_refusal else None
                 if fault:
@@ -197,7 +265,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
 
 
 def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
-                           *, prefix, max_trials, selector_deadlines=False, rank_context=True):
+                           *, prefix, max_trials, selector_deadlines=False, rank_context=True, resident=None):
     """Broadcast one coordinator decision after all trial children are reaped."""
     selection_key = f"{prefix}/selection"
     remaining = 5.0 if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
@@ -219,6 +287,12 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
             # Our conservative child cutoff can precede the coordinator's by
             # a round trip or more. Retry the immutable ACK while it can be read.
             store.put(f"{label}/reaped/{rank}", report, deadline=watchdog)
+            if resident is not None:
+                # A local success cannot keep its communicator if a peer failed.
+                keep = store.get(f"{label}/keep", deadline=watchdog)
+                if keep is not True:
+                    resident.retire(watchdog)
+                    store.put(f"{label}/retired/{rank}", True, deadline=watchdog)
         return store.get(selection_key, deadline=watchdog)
 
     end = time.perf_counter() + remaining
@@ -310,9 +384,9 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         request = {"config": config, "lease_seconds": trial_end - lease_reference}
         reaped = f"{label}/reaped/"
 
-        def collect(cutoff):
+        def collect(cutoff, key=reaped):
             while True:
-                values = store.try_get(reaped, ranks=world, deadline=cutoff)
+                values = store.try_get(key, ranks=world, deadline=cutoff)
                 if values is not None:
                     return values
                 time.sleep(max(0.0, min(0.02, cutoff - time.perf_counter())))
@@ -342,6 +416,16 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                 if not stop_sent:
                     store.put(f"{label}/stop", True, deadline=cleanup_end)
                 reports = collect(cleanup_end)
+            if resident is not None:
+                keep = resident.commit(reports)
+                store.put(f"{label}/keep", keep, deadline=cleanup_end)
+                if not keep:
+                    resident.retire(cleanup_end)
+                    retired = f"{label}/retired/"
+                    store.put(retired + "0", True, deadline=cleanup_end)
+                    if collect(cleanup_end, retired) != [True] * world:
+                        raise RuntimeError("EXTERNAL_PROFILE_RANK_CLEANUP_UNCONFIRMED_NO_RESTART")
+                trace["resident_action"] = "REUSE" if keep else "RETIRED"
         except TimeoutError as error:
             raise RuntimeError("EXTERNAL_PROFILE_RANK_CLEANUP_UNCONFIRMED_NO_RESTART") from error
         if selector_deadlines:
@@ -411,7 +495,8 @@ def run_owner_trials(store, rank, world, startup_deadline, launch, choose):
 
 
 def run_execution_trials(store, rank, world, startup_deadline, admit_cold, launch, choose, *, prefix, max_trials,
-                         rank_context):
+                         rank_context, resident=None):
     """Use the shared selector's per-arm deadline inside the collective startup deadline."""
     return _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
-                                  prefix=prefix, max_trials=max_trials, selector_deadlines=True, rank_context=rank_context)
+                                  prefix=prefix, max_trials=max_trials, selector_deadlines=True,
+                                  rank_context=rank_context, resident=resident)

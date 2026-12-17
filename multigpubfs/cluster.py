@@ -1220,9 +1220,9 @@ class Cluster:
                         record_pressure_replay(choice["evidence"], pressure_change)
                         execution_admission = reused
                     elif can_profile:
-                        # Standalone trials cannot borrow the resident workers'
-                        # cached buffers. Match local miss handling. The shared
-                        # inventory makes this a single all-rank decision.
+                        # Drop old traversal buffers once before a new portfolio.
+                        # Compatible count probes can retain a healthy generation
+                        # within the portfolio and report fresh inventory.
                         if not job.get("release_idle_traversal") and any(
                                 row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                 for row in inventory):
@@ -1280,7 +1280,7 @@ class Cluster:
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
                     if reused is None and (geometry is not None or balanced_dense_env is not None):
-                        # Candidate children have all retired before production admission.
+                        # Every probe ended. Account for any retained worker arenas.
                         live = load_inventory(refresh=True)
                         if rank == 0:
                             if balanced_dense_env is not None:
