@@ -4475,7 +4475,10 @@ def test_affine_layout_requires_actual_same_generation_canonical_measurement(iss
     # A single cheap observation or a mismatched pair cannot cut off the screen.
     full = {row["candidate"]: dict(row, scope="FULL_BFS", wall_seconds=100.) for row in rows}
     full["base"] = dict(scope="FULL_BFS", layer_sizes=sizes, native_seconds=12., wall_seconds=100.)
-    assert bool(selection._launch_dominated_layout(full, "base", changed, evidence, stamps)) == (issue is None)
+    cost = selection._launch_dominated_layout(full, "base", changed, evidence, stamps)
+    assert bool(cost) == (issue in (None, "contradictory-native"))
+    if cost:
+        assert cost["layout_timing_eligible"] == (issue is None)
     if issue is None:
         for field, value in (("scope", "MATCHED_PREFIX"), ("reused_full_pilot", True),
                              ("wall_seconds", 4.1), ("layer_sizes", sizes[:-1])):

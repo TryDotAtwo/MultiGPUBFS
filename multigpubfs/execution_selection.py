@@ -1327,15 +1327,11 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps):
     comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
     if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
         return None
-    # If the timings disagree, the normal selection rule keeps the
-    # canonical implementation. Do not shorten the search on that signal.
-    if not isinstance(comparison, dict):
-        left, right = stamps[key], stamps[control]
-        last = min(len(left), len(right)) - 1
-        if (changed["native_seconds"] < canonical["native_seconds"]
-                or left[last] - left[1] < right[last] - right[1]):
-            return None
+    # Conflicting timings disqualify the proposed layout in _choose_measured.
+    # The canonical traversal still provides the same upper bound on what
+    # another launch can save. Keep these two decisions independent.
     return dict(reference=base, canonical=control, layout=key,
+                layout_timing_eligible=isinstance(comparison, dict),
                 minimum_launch_seconds=overhead, slower_native_seconds=slower)
 
 
