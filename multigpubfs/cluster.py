@@ -1553,7 +1553,7 @@ class Cluster:
         from hashlib import sha256
         import shutil
         from .capacity_recovery import (
-            annotate_recovery, archive_restart_eligible, attempt_record, capacity_stop, check_overlap,
+            annotate_recovery, archive_restart_eligible, archive_retry_guard, attempt_record, capacity_stop, check_overlap,
             check_recovery_reference, counts_retry_evidence, preseed_attempt, preseed_candidates, recovery_portfolio,
             recovery_selection,
         )
@@ -1563,7 +1563,7 @@ class Cluster:
         rank, world = self.placement.rank, self.placement.world
         output = Path(output)
         selected = execution["selected"]
-        counts = output if archive is None or (rank == 0 and coordinate_scope.get() is not None) else None
+        evidence_output = output if archive is None or rank == 0 else None
         # Keep the reference distributed with the original choice even
         # after a longer partial restart replaces the selected storage.
         initial = execution
@@ -1628,9 +1628,12 @@ class Cluster:
         locator = archive.verify(output, report) if archive is not None and report is not None else None
         retry, blocked, _ = agree(base + "initial", selected, report, locator=locator,
                                   refusal=preseed_error.native_code if preseed_error is not None else None)
+        archive_guard = None
         if archive is not None and not archive_capable:
             blocked = "ARCHIVE_RANK_BUDGET_UNAVAILABLE"
         while retry:
+            if rank == 0 and archive is not None and report is not None and archive_guard is None:
+                archive_guard = archive_retry_guard(output, report, graph_digest, locator=locator)
             label = base + str(len(attempts))
             self._release_traversal_memory()
             live = load_inventory(refresh=True, receipt=f"capacity-inventory-{len(attempts)}",
@@ -1654,8 +1657,8 @@ class Cluster:
                             if report is None:
                                 refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=blocked))
                             continue
-                    with counts_retry_evidence(attempts + refusals, key, execution["selected"], report, counts,
-                                               stage="READMISSION"):
+                    with counts_retry_evidence(attempts + refusals, key, execution["selected"], report,
+                                               evidence_output, stage="READMISSION", archive_guard=archive_guard):
                         accepted, reason = admit(key, live, admission_end, quotas)
                     if not accepted:
                         refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=reason))
@@ -1680,7 +1683,8 @@ class Cluster:
             # including a failed rollback, for recovery and rank diagnostics.
             staging = Path(tempfile.mkdtemp(prefix=f"mgbfs-capacity-{proposal['token']}-r{rank}-", dir=output.parent))
             target = staging / "result"
-            with counts_retry_evidence(attempts, key, execution["selected"], report, counts, stage="RETRY"):
+            with counts_retry_evidence(attempts, key, execution["selected"], report, evidence_output,
+                                       stage="RETRY", archive_guard=archive_guard):
                 try:
                     trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
                 except NativeGraphAdmissionError as error:
@@ -1734,6 +1738,7 @@ class Cluster:
                             completed_through_depth=trial["state_archive"]["completed_through_depth"],
                         )
                     report, locator = trial, candidate
+                    archive_guard = None
                     execution = recovery_selection(execution, key, configs[key])
                     continue
                 previous = staging / "previous"

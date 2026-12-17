@@ -455,9 +455,65 @@ def annotate_recovery(report, attempts):
     return receipt
 
 
+def archive_retry_guard(output, report, graph_digest, *, locator=None):
+    """Bind error evidence to the retained files, never to a tentative retry.
+
+    Remote files have already participated in the vote on locator. Only
+    inspect the coordinator's own files in that case. Keep payload checksums
+    streaming at layer read time, without rereading the full graph on error.
+    """
+    from stat import S_ISREG
+    from .traversal_receipt import (
+        _ARCHIVE, _RANK_FILES, _RANK_MANIFEST, _checked_column_ranks, _verified_locator, _verify_rank_manifest,
+    )
+
+    if report is None:
+        return None
+
+    def snapshot(*, verify):
+        root = output.resolve()
+        archive = report["state_archive"]
+        digest = archive["manifest_sha256"]
+        if (archive["schema"] != 1 or report["status"] != "INCOMPLETE"
+                or graph_digest != report["graph_digest"] or locator is not None and digest != locator):
+            return None
+        paths = [(root / _ARCHIVE, None)]
+        manifests = []
+        for i, row in enumerate(archive["ranks"]):
+            if locator is not None and i:
+                continue
+            relative = Path(f"rank-{i}") / _RANK_MANIFEST
+            if locator is None and report["world"] == 1 and row["path"] == _RANK_MANIFEST:
+                relative = Path(_RANK_MANIFEST)
+            path = root / relative
+            if Path(row["path"]) != relative or path.resolve() != path:
+                return None
+            manifests.append((path, row))
+            paths.append((path, None))
+            paths.extend((path.parent / name, row[key]["bytes"]) for key, name in _RANK_FILES.items())
+        stamps = []
+        for path, expected in paths:
+            s = path.lstat()
+            if not S_ISREG(s.st_mode) or expected is not None and s.st_size != expected:
+                return None
+            stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+        if verify:
+            _verified_locator(root, archive)
+            _checked_column_ranks(root, archive, report)
+            for path, row in manifests:
+                _verify_rank_manifest(path, row)
+        return digest, tuple(stamps)
+
+    try:
+        held = snapshot(verify=False)
+    except Exception:
+        held = None
+    return lambda: held is not None and held == snapshot(verify=True)
+
+
 @contextmanager
-def counts_retry_evidence(attempts, candidate, selected, retained, output, *, stage):
-    """Keep the last verified counts generation visible on a fatal retry error.
+def counts_retry_evidence(attempts, candidate, selected, retained, output, *, stage, archive_guard=None):
+    """Keep the last verified generation visible on a fatal retry error.
 
     Never turn a broken launch or a disagreement into permission to continue.
     A tentative receipt appended before a collective vote is not a verified
@@ -475,7 +531,15 @@ def counts_retry_evidence(attempts, candidate, selected, retained, output, *, st
                       reason=getattr(error, "native_code", None) or type(error).__name__)
         error.capacity_attempts = [*attempts[:previous], failed]
         error.capacity_best_prefix = None
-        if retained is not None:
+        valid = retained is not None
+        if valid and archive_guard is not None:
+            try:
+                valid = archive_guard()
+            except Exception:
+                # A corrupt locator must neither replace the original error
+                # nor turn the failed attempt into evidence for publication.
+                valid = False
+        if valid:
             error.capacity_best_prefix = dict(
                 candidate=selected, output=str(output.absolute()), graph_digest=retained.get("graph_digest"),
                 states_sha256=retained.get("states_sha256"), completed_depth=len(retained["layer_sizes"]) - 1,
@@ -732,14 +796,12 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                    archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None,
                    preseed_error=None, world=None):
     """Only replace a sealed run after the replacement supplies at least as much coverage."""
-    from .execution_cache import coordinate_scope
     from .memory_admission import COLD_HISTORY_MEDIA, TMPFS_HISTORY_ARM
     from .process_control import NativeGraphAdmissionError
 
     key = execution["selected"]
     plan = execution
     output = Path(output)
-    counts = output if not save_all_states or coordinate_scope.get() is not None else None
     blocked = None
     if preseed_error is not None:
         if report is not None or readmit is None or not retired_preseed(output, preseed_error):
@@ -764,6 +826,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         before_disk = next((i for i, name in enumerate(pending) if name in COLD_HISTORY_MEDIA), len(pending))
         pending.insert(before_disk, TMPFS_HISTORY_ARM)
     split_refusal = None
+    archive_guard = None
     while pending:
         candidate = pending.pop(0)
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
@@ -786,11 +849,16 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             quota = _local_archive_limit(output, report, arm, archive_env, world=world, graph=archive_graph)
             if quota is None:
                 blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                attempts.append(dict(candidate=candidate, status="NOT_ADMITTED", reason=blocked))
                 continue
             launch_options["archive_budget"] = quota
+            if archive_guard is None and report is not None:
+                digest = archive_graph.digest() if archive_graph is not None else report.get("graph_digest")
+                archive_guard = archive_retry_guard(output, report, digest)
         blocked = None
         if readmit is not None:
-            with counts_retry_evidence(attempts, candidate, key, report, counts, stage="READMISSION"):
+            with counts_retry_evidence(attempts, candidate, key, report, output, stage="READMISSION",
+                                       archive_guard=archive_guard):
                 allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"))
             if not allowed:
                 attempts.append(dict(candidate=candidate, status="NOT_ADMITTED", reason=reason))
@@ -802,7 +870,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     break
         with tempfile.TemporaryDirectory(prefix=".mgbfs-recovery-", dir=output.parent) as directory:
             trial = Path(directory) / "trial"
-            with counts_retry_evidence(attempts, candidate, key, report, counts, stage="RETRY"):
+            with counts_retry_evidence(attempts, candidate, key, report, output, stage="RETRY",
+                                       archive_guard=archive_guard):
                 try:
                     result = launch(arm, trial, remaining, **launch_options)
                 except NativeGraphAdmissionError as exc:
@@ -852,6 +921,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     else:
                         old.rename(trial)
                 key, report = candidate, result
+                archive_guard = None
                 plan = recovery_selection(execution, key, arm)
             if not capacity_stop(result):
                 break

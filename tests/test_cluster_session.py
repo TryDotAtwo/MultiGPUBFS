@@ -720,6 +720,7 @@ def _external_rank_archive(root, graph, rank, report, *, wrong_start=False):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
+    "archive-disagree",
     "archive-preseed-complete", "archive-preseed-quota", "archive-preseed-root", "archive-preseed-unsealed",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
     "preseed-mapped-refused", "preseed-work-deadline",
@@ -940,7 +941,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             return dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers[:failed + 1],
                         state_archive_failed_depth=failed)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=layers,
-                    states_sha256=str(device) if case == "disagree" else "shared")
+                    states_sha256=str(device) if case in ("disagree", "archive-disagree") else "shared")
 
     sync = Barrier(2, timeout=5)
     manifests, locators, quotas = {}, {}, {}
@@ -1068,7 +1069,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     assert "CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH" in str(error)
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                     return
-                if case != "disagree":
+                if case not in ("disagree", "archive-disagree"):
                     raise
                 assert "CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH" in str(error)
                 assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
@@ -1079,8 +1080,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert error.capacity_best_prefix["output"] == str(target)
                 assert error.capacity_best_prefix["layer_sizes"] == layers[:3]
                 assert error.capacity_best_prefix["candidate"] == first
+                if archive:
+                    best = error.capacity_best_prefix
+                    assert best["archive_completed_through_depth"] == 2
+                    assert best["archive_manifest_sha256"] == locators[1]["manifest_sha256"]
+                    assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
-        assert case not in ("disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
+        assert case not in ("disagree", "archive-disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:
             initial = report["capacity_recovery"]["attempts"][0]
             if preseed:

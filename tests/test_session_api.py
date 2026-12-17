@@ -3008,6 +3008,10 @@ def test_local_archive_retry_reserves_existing_bytes_and_never_replaces_a_sealed
                                    dict.fromkeys(arms, True), interrupted, deadline=None, save_all_states=True,
                                    archive_env={STATE_ARCHIVE_DISK_ENV: str(reserve + extra)})
         assert result["capacity_recovery"]["blocked"] == reason
+        if extra == 300:
+            original_attempt, rejected = result["capacity_recovery"]["attempts"]
+            assert original_attempt["completed_depth"] == 1
+            assert rejected == dict(candidate="hash_index_mapped", status="NOT_ADMITTED", reason=reason)
         assert result["layer_sizes"] == [1, 2]
         assert (output / "states.bin").read_bytes() == b"sealed"
     assert calls == [reserve + 3000 - 166]

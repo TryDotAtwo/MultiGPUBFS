@@ -77,6 +77,56 @@ def test_archive_recovery_rejects_ambiguous_stops_and_inconsistent_boundaries(tm
         archive_restart_eligible(first, dict(second, state_archive=dict(second["state_archive"], rows=99)))
 
 
+@pytest.mark.parametrize("case", ["admission", "retry", "wrong-locator", "damaged-files"])
+def test_archive_retry_error_only_exposes_the_retained_generation(tmp_path, case):
+    output = tmp_path / "run"
+    first = _sealed_run(output, 1)
+    base = TraversalMemory("segmented24", "batch", "base", {})
+    arms = {"current": TraversalArm(base, "balanced")}
+    for key, vram in (("hash_index_mapped", "0"), ("hash_index_hybrid", None)):
+        workers = WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes=vram)
+        arms[key] = TraversalArm(replace(base, workers=workers), "maxmemory")
+    failure = OSError("retry error")
+    retained = []
+
+    def readmit(key, arm, quota):
+        assert quota > 0
+        if case == "admission":
+            raise failure
+        return True, None
+
+    def launch(arm, folder, seconds, *, archive_budget):
+        if not retained:
+            retained.append(_sealed_run(folder, 3))
+            return retained[0]
+        _sealed_run(folder, 6, complete=True)
+        if case == "wrong-locator":
+            (output / "state-archive.json").write_bytes((folder / "state-archive.json").read_bytes())
+        elif case == "damaged-files":
+            (output / "states-all" / "states.bin").write_bytes(b"truncated")
+        raise failure
+
+    with pytest.raises(OSError) as caught:
+        local_recovery(output, first, {"selected": "current"}, arms, dict.fromkeys(arms, True), launch,
+                       deadline=None, save_all_states=True, archive_env={}, readmit=readmit)
+    assert caught.value is failure
+    *previous, failed = failure.capacity_attempts
+    assert [a["archive_completed_through_depth"] for a in previous] == ([1] if not retained else [1, 3])
+    assert failed == dict(candidate="hash_index_mapped" if not retained else "hash_index_hybrid",
+                          stage="READMISSION" if not retained else "RETRY", status="ERROR", reason="OSError")
+    prefix = failure.capacity_best_prefix
+    if case in ("wrong-locator", "damaged-files"):
+        assert prefix is None
+        return
+    archive = (retained[0] if retained else first)["state_archive"]
+    assert prefix["output"] == str(output)
+    assert prefix["candidate"] == previous[-1]["candidate"]
+    assert prefix["archive_manifest_sha256"] == archive["manifest_sha256"]
+    depth = prefix["archive_completed_through_depth"]
+    assert depth == previous[-1]["completed_depth"]
+    assert list(iter_archived_states(output, archive, depth)) == [(depth, 1)]
+
+
 @pytest.mark.parametrize("case", ["complete", "missing-abi", "no-guard", "wrong-quota", "wrong-volume"])
 def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
     from multigpubfs import host_memory
