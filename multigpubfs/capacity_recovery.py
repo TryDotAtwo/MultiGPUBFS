@@ -499,6 +499,32 @@ class ExternalArchiveRecovery:
         self.history = preflight.get("cold_history_budgets")
         self.volume = volume
 
+    @staticmethod
+    def require_preseed(directory, error):
+        """Only an all-rank retirement before the archive opened can start a new generation."""
+        directory = Path(directory)
+        if (error.drained_rank_output != directory.absolute() or not retired_preseed(directory, error)
+                or any(directory.glob("rank-*/states-all")) or any(directory.glob("rank-*/states.json"))):
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PRESEED_UNVERIFIED") from error
+
+    def first_root_rows(self, directory, report, start):
+        """Check this rank's index and the first payload against the original graph."""
+        from hashlib import sha256
+        import struct
+        from .traversal_receipt import _RANK_MANIFEST, _read_rank_layer
+
+        row = report["state_archive"]["ranks"][self.rank]
+        path = Path(directory) / f"rank-{self.rank}" / _RANK_MANIFEST
+        layer = _read_rank_layer(path, row, 0)
+        if layer["rows"] > 1 or len(start) != self.width:
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ROOT_MISMATCH")
+        expected = struct.pack(f"<{self.width}q", *start) if layer["rows"] else b""
+        with (path.parent / row["states"]["file"]).open("rb") as stream:
+            data = stream.read(len(expected))
+        if data != expected or sha256(data).hexdigest() != layer["sha256"]:
+            raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ROOT_MISMATCH")
+        return layer["rows"]
+
     def verify(self, directory, report, quota=None):
         """Bind every vote to one global locator and this rank's own immutable files."""
         from hashlib import sha256
@@ -531,7 +557,7 @@ class ExternalArchiveRecovery:
                 raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PAYLOAD")
         if quota is not None:
             observed = report["segment_memory_by_rank"][self.rank].get("state_archive_disk_budget_bytes")
-            if (observed != quota or local["states"]["bytes"] + local["layers"]["bytes"]
+            if (type(observed) is not int or observed != quota or local["states"]["bytes"] + local["layers"]["bytes"]
                     + archive_finalization_reserve(self.width) > quota):
                 raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_QUOTA")
         manifest = {k: v for k, v in archive.items() if k not in ("manifest", "manifest_sha256")}
@@ -545,14 +571,16 @@ class ExternalArchiveRecovery:
         """Charge retained files to user limits. Live free space already excludes them."""
         history = self.history if arm.memory.workers.cold_history is not None else None
         world = len(self.initial)
-        if (not all(volumes) or not all(self.initial)
+        if (len(volumes) != world or not all(volumes) or not all(self.initial)
                 or any(old["identity"] != new["identity"] or old["limit"] != new["limit"]
                        for old, new in zip(self.initial, volumes))
-                or arm.memory.workers.cold_history is not None and (not history or len(history) != world)):
+                or arm.memory.workers.cold_history is not None and (
+                    not history or len(history) != world or any(
+                        type(row.get("archive_disk_bytes")) is not int for row in history))):
             return None
         return _archive_restart_limits(self.width, report, volumes, history)
 
-    def publish(self, staging, token, store, label):
+    def publish(self, staging, token, store, label, *, first_manifest=None):
         """Keep worker paths stable. Retire old files only after rank zero commits."""
         import shutil
 
@@ -565,6 +593,12 @@ class ExternalArchiveRecovery:
                 previous.rename(self.output)
                 raise
             try:
+                if first_manifest is not None:
+                    from hashlib import sha256
+                    from .traversal_receipt import _ARCHIVE
+
+                    if sha256((self.output / _ARCHIVE).read_bytes()).hexdigest() != first_manifest:
+                        raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PUBLISHED_DIGEST")
                 store.put(label, token)
                 for rank in range(1, len(self.initial)):
                     if store.get(label + f"/ack/{rank}") != token:
@@ -577,7 +611,11 @@ class ExternalArchiveRecovery:
             # An ambiguous transport error here leaves the new generation
             # published and the old files intact on any unacknowledged host.
             store.put(label + "/retire", token)
-            shutil.rmtree(staging)
+            if first_manifest is None:
+                shutil.rmtree(staging)
+            else:
+                # The old directory is failure evidence, not a retired archive.
+                return str(previous.relative_to(self.output.parent))
         else:
             if store.get(label) != token:
                 raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_PUBLISH_MISMATCH")
@@ -585,7 +623,10 @@ class ExternalArchiveRecovery:
             if store.get(label + "/retire") != token:
                 raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_RETIRE_MISMATCH")
             previous, self.retained = self.retained, staging
-            shutil.rmtree(previous)
+            if first_manifest is None:
+                shutil.rmtree(previous)
+            else:
+                return str(previous.relative_to(self.output.parent))
 
 
 def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):

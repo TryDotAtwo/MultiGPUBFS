@@ -683,7 +683,7 @@ def test_cluster_preseed_refusal_preserves_evidence_without_another_launch(
             store.close()
 
 
-def _external_rank_archive(root, graph, rank, report):
+def _external_rank_archive(root, graph, rank, report, *, wrong_start=False):
     """A real native-format rank archive for the four-symbol adjacent-swap test."""
     from hashlib import sha256
     from itertools import permutations
@@ -698,13 +698,15 @@ def _external_rank_archive(root, graph, rank, report):
         layer = [p for p in permutations(range(4)) if sum(a > b for i, a in enumerate(p) for b in p[i+1:]) == depth]
         assert len(layer) == size
         rows = layer[rank::2]
+        if wrong_start and depth == 0 and rank == 0:
+            rows = [(1, 0, 2, 3)]  # A valid archive and hashes, but the wrong graph root.
         payload = b"".join(struct.pack("<4q", *row) for row in rows)
         entry = dict(depth=depth, rows=len(rows), bytes=len(payload), byte_offset=len(binary),
                      sha256=sha256(payload).hexdigest())
         index.extend((json.dumps(entry) + "\n").encode())
         binary.extend(payload)
     item = dict(schema=1, world=2, rank=rank, state_width=4, state_encoding="signed_int64_le_vectors",
-                graph_digest=graph.digest(), archive_status=report["status"], completed_through_depth=len(sizes)-1,
+                graph_digest=graph.digest(), archive_status=report["status"], completed_through_depth=len(sizes)-1 if sizes else None,
                 rows=len(binary)//32)
     for field, name, data in (("states", "states.bin", binary), ("layers", "layers.jsonl", index)):
         (folder / name).write_bytes(data)
@@ -718,6 +720,7 @@ def _external_rank_archive(root, graph, rank, report):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
+    "archive-preseed-complete", "archive-preseed-quota", "archive-preseed-root", "archive-preseed-unsealed",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
     "preseed-mapped-refused", "preseed-work-deadline",
 ])
@@ -738,6 +741,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
     replay_mismatch = case == "mapped-reuse-mismatch"
     preseed = case.startswith("preseed-")
+    archive_preseed = case.startswith("archive-preseed-")
     world = 4 if preseed else 2
     initial_failures = {}
     mapped_reuse = case == "mapped-reuse" or replay_mismatch or preseed
@@ -765,6 +769,16 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     if archive:
         monkeypatch.setenv("MGBFS_ARTIFACT_ROOT", str(tmp_path))
         environment[STATE_ARCHIVE_DISK_ENV] = str(disk_cap)
+    if case == "archive-preseed-quota":
+        from multigpubfs.cluster import _archive_volume
+
+        def changed_volume(directory, env):
+            volume = _archive_volume(directory, env)
+            if initial_failures and directory != tmp_path:
+                volume["free"] = 1  # Only the remote writer loses its free space.
+            return volume
+
+        monkeypatch.setattr("multigpubfs.cluster._archive_volume", changed_volume)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", environment.copy()))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
@@ -861,11 +875,14 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert device == worker.rank % 2
             device = worker.rank
         launches[device].append(options)
-        if preseed and len(launches[device]) == 1:
+        if (preseed or archive_preseed) and len(launches[device]) == 1:
             from multigpubfs.process_control import NativeGraphAdmissionError
 
             assert options["_external_recover_preseed"] is True
-            assert "_external_attempt_token" not in options and not options.get("save_all_states")
+            if archive_preseed:
+                assert options["save_all_states"] and len(options["_external_attempt_token"]) == 32
+            else:
+                assert "_external_attempt_token" not in options and not options.get("save_all_states")
             (output / "failure-evidence").mkdir()
             (output / "failure-evidence" / "rank.txt").write_text(str(device))
             failure = NativeGraphAdmissionError("refused before seed", "SEGMENTED_BATCH_ROUTE_ADMISSION")
@@ -918,8 +935,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             raise error
         if case == "shallower":
             return dict(status="INCOMPLETE", reason="TIME_LIMIT", layer_sizes=layers[:2])
-        if case in ("archive-disk-stop", "archive-disk-longer"):
-            failed = 4 if case == "archive-disk-longer" else 3
+        if case in ("archive-disk-stop", "archive-disk-longer", "archive-preseed-unsealed"):
+            failed = {"archive-disk-stop": 3, "archive-disk-longer": 4, "archive-preseed-unsealed": 0}[case]
             return dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", layer_sizes=layers[:failed + 1],
                         state_archive_failed_depth=failed)
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=layers,
@@ -935,7 +952,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         assert options.get("save_all_states") is True
         attempt = len(launches[device])
         quotas[attempt, device] = int(options["_native_env"][STATE_ARCHIVE_DISK_ENV])
-        manifests[attempt, device] = _external_rank_archive(output, graph, device, result)
+        manifests[attempt, device] = _external_rank_archive(output, graph, device, result,
+                                                            wrong_start=case == "archive-preseed-root")
         sync.wait()
         result.update(world=2, graph_digest=graph.digest())
         result.setdefault("segment_memory_by_rank", [{}, {}])
@@ -1005,13 +1023,31 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
             except RuntimeError as error:
-                if case in ("preseed-mapped-refused", "preseed-work-deadline"):
+                if case == "archive-preseed-root":
+                    assert "CLUSTER_CAPACITY_ARCHIVE_ROOT_MISMATCH" in str(error)
+                    assert (target / "failure-evidence" / "rank.txt").read_text() == "0"
+                    assert not (target / "state-archive.json").exists()
+                    return
+                if case == "archive-preseed-unsealed":
+                    assert error is initial_failures[0]
+                    assert error.capacity_blocked == "ARCHIVE_RESTART_UNSEALED"
+                    before, trial = error.capacity_attempts
+                    assert before["stage"] == "PRE_SEED" and "completed_depth" not in before
+                    assert trial["reason"] == "STATE_ARCHIVE_DISK_BUDGET"
+                    assert trial["archive_completed_through_depth"] is None
+                    assert not (target / "state-archive.json").exists()
+                    return
+                if case in ("preseed-mapped-refused", "preseed-work-deadline", "archive-preseed-quota"):
                     expected = [dict(candidate=first, status="REFUSED", stage="PRE_SEED",
                                      reason="SEGMENTED_BATCH_ROUTE_ADMISSION")]
                     if case == "preseed-mapped-refused":
                         expected.append(dict(candidate="hash_index_mapped", status="NOT_ADMITTED",
                                              reason="SEGMENTED_NO_CAPACITY"))
                     blocked = "WORK_DEADLINE" if case == "preseed-work-deadline" else None
+                    if case == "archive-preseed-quota":
+                        blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                        expected.append(dict(candidate="ranked_dense", status="NOT_ADMITTED", reason=blocked))
+                        assert not (target / "state-archive.json").exists()
                     failures = [error, *(pending.exception(timeout=5) for pending in followers)]
                     for rank, failure in enumerate(failures):
                         assert failure is initial_failures[rank]
@@ -1085,7 +1121,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             tokens = [[step["_external_attempt_token"] for step in group[1:]] for group in launches]
             assert tokens[0] == tokens[1] and tokens[0][0] != tokens[0][1]
             return
-        done = case in ("complete", "archive-complete", "archive-registry", "counts-registry")
+        done = case in ("complete", "archive-complete", "archive-registry", "counts-registry", "archive-preseed-complete")
         longer = case == "archive-disk-longer"
         retained_retry = done or longer
         backend = dense.backend if retained_retry else hashed.backend
@@ -1107,6 +1143,27 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert locator["layer_sizes"] == expected
             for d, n in enumerate(expected):
                 assert len(set(iter_archived_states(target, locator, d))) == n
+            if archive_preseed:
+                assert case == "archive-preseed-complete"
+                refused = receipt["attempts"][0].copy()
+                evidence = target.parent / refused.pop("evidence_directory")
+                assert refused == dict(candidate=first, status="REFUSED", stage="PRE_SEED",
+                                       reason="SEGMENTED_BATCH_ROUTE_ADMISSION")
+                assert receipt["attempts"][1]["status"] == receipt["status"] == "COMPLETE"
+                assert list(iter_archived_states(target, locator, 0)) == [tuple(graph.start)]
+                proof = receipt["first_archive_publication"]
+                assert proof["manifest_sha256"] == locator["manifest_sha256"]
+                assert proof["root_rows_by_rank"] == [1, 0] and proof["completed_through_depth"] == 6
+                assert proof["quota_bytes_by_rank"] == [disk_cap] * world
+                assert [quotas[2, i] for i in range(world)] == [disk_cap] * world
+                tokens = [[step["_external_attempt_token"] for step in group] for group in launches]
+                assert tokens[0] == tokens[1] and tokens[0][0] != tokens[0][1]
+                assert tokens[1][1] in locator["ranks"][1]["path"]
+                assert (evidence / "failure-evidence" / "rank.txt").read_text() == "0"
+                remote = Path(manifests[2, 1]["path"]).parents[4] / "worker-1"
+                assert (remote / "failure-evidence" / "rank.txt").read_text() == "1"
+                assert admissions == [[8 << 30] * world, [6 << 30] * world]
+                return
             if case == "archive-quota":
                 assert receipt["blocked"] == "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
                 assert all(len(group) == 1 for group in launches)

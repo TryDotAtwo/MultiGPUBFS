@@ -1348,13 +1348,14 @@ class Cluster:
         from .process_control import NativeGraphAdmissionError
 
         # run_external can certify a unanimous pre-seed refusal after every
-        # previous rank process has exited. An initial archive has no sealed
-        # generation to protect, so this contract is counts-only.
-        recover_counts = (preset == "maxmemory" and automatic_execution and execution is not None
-                          and world > 1 and network and not save_all_states
-                          and memory.backend in {"segmented24", "permutation_bitmap"})
-        if recover_counts:
+        # previous rank process has exited. An archive needs an isolated
+        # control namespace even before the first generation is sealed.
+        recover_preseed = (preset == "maxmemory" and automatic_execution and execution is not None
+                           and world > 1 and network and memory.backend in {"segmented24", "permutation_bitmap"})
+        if recover_preseed:
             settings["_external_recover_preseed"] = True
+            if save_all_states:
+                settings["_external_attempt_token"] = job["state_archive_id"]
         preseed_error = None
         started = time.perf_counter()
         try:
@@ -1362,7 +1363,7 @@ class Cluster:
         except NativeGraphAdmissionError as error:
             from .execution_selection import EXECUTION_MEMORY_REFUSALS
 
-            if (not recover_counts or error.native_code not in EXECUTION_MEMORY_REFUSALS
+            if (not recover_preseed or error.native_code not in EXECUTION_MEMORY_REFUSALS
                     or error.drained_rank_output != Path(output).absolute()):
                 raise
             preseed_error, report = error, None
@@ -1419,7 +1420,7 @@ class Cluster:
                     load_inventory, admit_retry, run_retry, archive=archive,
                     archive_capable=capabilities.get("graph_state_archive_rank_budget_v1") is True,
                     generators=graph.generator_count, env=env, preseed_error=preseed_error,
-                    graph_digest=graph.digest(),
+                    graph_digest=graph.digest(), graph_start=graph.start,
                 )
                 memory = configs[execution["selected"]].memory
         if recipe is None and execution is None and excluded:
@@ -1500,7 +1501,7 @@ class Cluster:
 
     def _recover_capacity(self, output, prefix, report, execution, configs, admitted, started, seconds,
                           load_inventory, admit, launch, *, archive=None, archive_capable=False,
-                          generators=None, env=None, preseed_error=None, graph_digest=None):
+                          generators=None, env=None, preseed_error=None, graph_digest=None, graph_start=None):
         """Restart a drained, capacity-stopped external traversal on a fresh plan."""
         from hashlib import sha256
         import shutil
@@ -1522,7 +1523,11 @@ class Cluster:
             # synthetic traversal or size the next workspace from a failed plan.
             code = preseed_error.native_code
             attempts = [preseed_attempt(selected, code)]
-            pending = preseed_candidates(execution, configs, admitted, code)
+            if archive is not None:
+                archive.require_preseed(output, preseed_error)
+            pending = preseed_candidates(execution, configs, admitted, code, save_all_states=archive is not None)
+            if archive is not None and not archive_capable:
+                pending = []
             workspace = None
         else:
             check_recovery_reference(initial, report)
@@ -1539,7 +1544,7 @@ class Cluster:
         def remaining():
             return None if end is None else int(end - time.perf_counter())
 
-        def agree(label, key, result, *, refusal=None, locator=None):
+        def agree(label, key, result, *, refusal=None, locator=None, root_rows=None):
             # run_external returns a merged receipt after closing its store.
             # No rank can publish or reuse a worker before every peer has
             # validated that same result and retired the old native command.
@@ -1548,24 +1553,34 @@ class Cluster:
                 vote.extend([result["status"], result.get("reason"), capacity_stop(result),
                              result.get("states_sha256"), sha256(json.dumps(result["layer_sizes"]).encode()).hexdigest()])
             deadline = time.perf_counter() + 30
-            self.store.put(label + f"/{rank}", vote, deadline=deadline)
+            self.store.put(label + f"/{rank}", [vote, root_rows], deadline=deadline)
             if rank == 0:
-                if any(self.store.get(label + f"/{peer}", deadline=deadline) != vote for peer in range(world)):
+                votes = [self.store.get(label + f"/{peer}", deadline=deadline) for peer in range(world)]
+                if any(peer_vote != vote for peer_vote, _ in votes):
                     raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
+                roots = [rows for _, rows in votes]
+                if any(rows is not None for rows in roots):
+                    if any(type(rows) is not int or rows not in (0, 1) for rows in roots) or sum(roots) != 1:
+                        raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ROOT_MISMATCH")
+                else:
+                    roots = None
                 # A unanimous pre-seed memory refusal retires that generation
                 # only. Keep the last committed result and re-admit the next
                 # distinct storage plan under the same work deadline.
                 retry = bool(pending and (capacity_stop(result) or result is None and refusal is not None)
                              and (refusal is None or refusal in EXECUTION_MEMORY_REFUSALS))
                 expired = retry and end is not None and remaining() <= 0
-                self.store.put(label, [retry and not expired, "WORK_DEADLINE" if expired else None],
+                self.store.put(label, [retry and not expired, "WORK_DEADLINE" if expired else None, roots],
                                deadline=deadline)
             return self.store.get(label, deadline=deadline)
 
         base = prefix + "capacity-recovery/"
-        locator = archive.verify(output, report) if archive is not None else None
-        retry, blocked = agree(base + "initial", selected, report, locator=locator,
-                               refusal=preseed_error.native_code if preseed_error is not None else None)
+        first_publication = None
+        locator = archive.verify(output, report) if archive is not None and report is not None else None
+        retry, blocked, _ = agree(base + "initial", selected, report, locator=locator,
+                                  refusal=preseed_error.native_code if preseed_error is not None else None)
+        if archive is not None and not archive_capable:
+            blocked = "ARCHIVE_RANK_BUDGET_UNAVAILABLE"
         while retry:
             label = base + str(len(attempts))
             self._release_traversal_memory()
@@ -1587,6 +1602,8 @@ class Cluster:
                         quotas = archive.budgets(report, volumes, configs[key])
                         if quotas is None:
                             blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                            if report is None:
+                                refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=blocked))
                             continue
                     accepted, reason = admit(key, live, admission_end, quotas)
                     if not accepted:
@@ -1619,10 +1636,10 @@ class Cluster:
                 # store agreed on the same pre-seed refusal and drained every rank.
                 if error.native_code not in EXECUTION_MEMORY_REFUSALS or error.drained_rank_output != target.absolute():
                     raise
-                attempts.append(preseed_attempt(key, error.native_code))
-                retry, blocked = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
                 if archive is not None:
-                    shutil.rmtree(staging)
+                    archive.require_preseed(target, error)
+                attempts.append(preseed_attempt(key, error.native_code))
+                retry, blocked, _ = agree(label + "/committed", key, report, refusal=error.native_code, locator=locator)
                 continue
             if report is not None:
                 check_overlap(report, trial)
@@ -1636,13 +1653,19 @@ class Cluster:
                 # Its workspaces can now be resized using the observed cost.
                 pending, workspace = recovery_portfolio(
                     trial, recovery_selection(execution, key, configs[key]), configs, admitted,
-                    save_all_states=False, generators=generators, env=env,
+                    save_all_states=archive is not None, generators=generators, env=env,
                 )
                 tried = {attempt["candidate"] for attempt in attempts}
                 pending = [candidate for candidate in pending if candidate not in tried]
             candidate = archive.verify(target, trial, quota) if archive is not None else None
-            retry, blocked = agree(label + "/committed", key, trial, locator=candidate)
-            if archive is not None and not archive_restart_eligible(report, trial):
+            first = archive is not None and report is None
+            root_rows = (archive.first_root_rows(target, trial, graph_start)
+                         if first and trial["state_archive"]["layer_sizes"] else None)
+            retry, blocked, roots = agree(label + "/committed", key, trial, locator=candidate, root_rows=root_rows)
+            if first and roots is None:
+                blocked = "ARCHIVE_RESTART_UNSEALED"
+                break
+            if archive is not None and report is not None and not archive_restart_eligible(report, trial):
                 # The verified locator is shared. Every rank must retain or
                 # publish the same generation, including its sealed boundary.
                 blocked = "ARCHIVE_RESTART_UNSEALED"
@@ -1650,7 +1673,14 @@ class Cluster:
                 break
             if report is None or trial["status"] == "COMPLETE" or len(trial["layer_sizes"]) > len(report["layer_sizes"]):
                 if archive is not None:
-                    archive.publish(staging, proposal["token"], self.store, label + "/published")
+                    evidence_dir = archive.publish(staging, proposal["token"], self.store, label + "/published",
+                                                   first_manifest=candidate if first else None)
+                    if first:
+                        attempts[0]["evidence_directory"] = evidence_dir
+                        first_publication = dict(
+                            manifest_sha256=candidate, root_rows_by_rank=roots, quota_bytes_by_rank=proposal["quotas"],
+                            completed_through_depth=trial["state_archive"]["completed_through_depth"],
+                        )
                     report, locator = trial, candidate
                     execution = recovery_selection(execution, key, configs[key])
                     continue
@@ -1691,6 +1721,8 @@ class Cluster:
             raise preseed_error
         receipt = annotate_recovery(report, attempts)
         receipt["selected"] = execution["selected"]
+        if first_publication is not None:
+            receipt["first_archive_publication"] = first_publication
         if workspace:
             receipt["workspace"] = workspace
         if blocked:
