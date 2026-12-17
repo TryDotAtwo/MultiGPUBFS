@@ -444,7 +444,8 @@ def attempt_record(key, report):
     if isinstance(archive, dict) and "completed_through_depth" in archive:
         attempt["archive_completed_through_depth"] = archive["completed_through_depth"]
     fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
-              "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations")
+              "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations",
+              "packet_capacity_drained")
     rows = report.get("segment_memory_by_rank") or ()
     if rows and all(isinstance(row, dict) and "queues_allocated_bytes" in row for row in rows):
         attempt["workspace_by_rank"] = [{k: row[k] for k in fields if k in row} for row in rows]

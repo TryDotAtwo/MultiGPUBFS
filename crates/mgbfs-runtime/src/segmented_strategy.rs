@@ -191,6 +191,52 @@ fn compact_generation_feedback_rejects_fixed_cost_micro_samples() {
     assert_eq!(generation_rate_sample(0, MIN_GENERATION_TIMED_PARENTS), 0);
 }
 
+/// Bit 15 belongs to the stop portion in both ordinary and staged words.
+/// Only an agreed owner-capacity stop may discard a drained packet layer.
+pub(crate) const PACKET_DISCARD_RESOURCE: u64 = 1 << 15;
+
+pub(crate) fn packet_discard_stop(
+    words: &[u64],
+    stride: usize,
+    staged: bool,
+) -> Result<Option<u32>, String> {
+    if !words
+        .chunks_exact(stride)
+        .any(|rank| rank[1] & PACKET_DISCARD_RESOURCE != 0)
+    {
+        return Ok(None);
+    }
+    let mut stop = 0;
+    let mask = if staged {
+        u16::MAX as u64
+    } else {
+        u32::MAX as u64
+    };
+    for rank in words.chunks_exact(stride) {
+        match rank[1] & mask & !PACKET_DISCARD_RESOURCE {
+            0 | 3 => {} // A profile depth cap applies only to a committed layer.
+            1 => stop = stop.max(1),
+            2 => stop = 2,
+            _ => return Err("SEGMENTED_PACKET_CAPACITY_STOP".into()),
+        }
+    }
+    Ok(Some(stop))
+}
+
+#[test]
+fn packet_capacity_discards_before_counts_and_keeps_real_stops() {
+    let discarded = PACKET_DISCARD_RESOURCE;
+    let rate = encode_boundary_generation_rate(u32::MAX, false);
+    assert_eq!(packet_discard_stop(&[5, rate, 0, 3], 2, false), Ok(None));
+    let mut ranks = [5, rate, 0, discarded | 3];
+    assert_eq!(packet_discard_stop(&ranks, 2, false), Ok(Some(0)));
+    ranks[1] |= 1;
+    assert_eq!(packet_discard_stop(&ranks, 2, false), Ok(Some(1)));
+    let staged = [0, discarded | (31 << 16), 9, 0, 3, 2, 0, 1];
+    assert_eq!(packet_discard_stop(&staged, 4, true), Ok(Some(2)));
+    assert!(packet_discard_stop(&[0, discarded | 4], 2, false).is_err());
+}
+
 /// The second packet boundary word has a 32-bit status and a 32-bit rate.
 /// Parent delegation shares the upper half with its 16-bit locality sample.
 pub(crate) fn encode_boundary_generation_rate(rate: u32, staged: bool) -> u64 {

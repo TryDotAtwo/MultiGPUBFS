@@ -32,8 +32,7 @@ pub(crate) struct Buffer {
 }
 impl Buffer {
     pub(crate) fn new(bytes: usize, device: i32) -> Result<Self> {
-        crate::session_cache::generic_buffer_request(bytes)?;
-        let p = if let Some(cached) = crate::session_cache::buffer_take(bytes.max(1)) {
+        let p = if let Some(cached) = crate::session_cache::generic_buffer_take(bytes)? {
             cached
         } else if let Some(pooled) = crate::generic_pool::allocate(bytes.max(1))? {
             pooled

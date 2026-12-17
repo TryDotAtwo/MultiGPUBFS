@@ -4688,19 +4688,51 @@ impl SegmentedDistributedBfs {
         Ok(())
     }
 
+    fn packet_owner_status(&mut self, status: u32, config: PacketConfig) -> PacketResult<()> {
+        match status {
+            0 => return Ok(()),
+            10 if !config.is_local_rank()
+                && self.strategy == SegmentStrategy::Batch
+                && self.bitmap.is_none()
+                && self.nearest.is_none()
+                && self.window.is_none()
+                && self.ownership.is_none()
+                && self.cold_history.is_none() => {}
+            10 => return Err(PacketError::Terminal(10)),
+            other => return Err(format!("SEGMENTED_OWNER_{other}").into()),
+        }
+
+        // No more claims for this layer. An allocation can fail in a replay
+        // after earlier lanes read their spans. Retire all owner reads before
+        // complete_owner_wave returns the RX credits. Do not block the wire or
+        // route streams here: their peers still depend on packet progress.
+        crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+            cudaStreamSynchronize(self.base.stream.ptr)
+        })?;
+        for lane in &self.lanes {
+            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(lane.stream.ptr)
+            })?;
+        }
+        if crate::native_fault::failed() {
+            return Err("SEGMENT_PACKET_RESOURCE_OWNER_FAULT".into());
+        }
+        self.packet_resource = true;
+        Ok(())
+    }
+
     fn packet_owner(
         &mut self,
         shards: &[PacketOwnerShard],
         future: u32,
         config: PacketConfig,
     ) -> PacketResult<()> {
+        if self.packet_resource {
+            return Ok(());
+        }
         self.count_packet_owner_input(shards)?;
         let status = self.accept_input(OwnerInputs::Compact { shards, config }, future, None)?;
-        match status {
-            0 => Ok(()),
-            10 => Err(PacketError::Terminal(10)),
-            other => Err(format!("SEGMENTED_OWNER_{other}").into()),
-        }
+        self.packet_owner_status(status, config)
     }
 
     fn transfer_packet(
@@ -5254,7 +5286,7 @@ impl SegmentedDistributedBfs {
             None
         };
         let mut sequence = 0u64;
-        for (range_index, (range, received)) in imported
+        'ranges: for (range_index, (range, received)) in imported
             .filter(|_| parent_ready.is_none())
             .into_iter()
             .chain(work.iter().map(|range| (range, None)))
@@ -5281,6 +5313,12 @@ impl SegmentedDistributedBfs {
                 check_packet_stop(stop)?;
                 if !transport.config.is_local_rank() && !progress_during_route {
                     while self.service_source_grant(transport, future, &mut stats, stop)? {}
+                }
+                // No fresh work once our private layer is unusable. A pending
+                // route must still retire its metadata and source references.
+                // Delegation requires servicing the scheduled parent transfer.
+                if self.packet_resource && prefetched.is_none() && generation.is_none() {
+                    break 'ranges;
                 }
                 let previous_prefetch = prefetched.take();
                 // A borrowed hash row has the same route cost. A borrowed
@@ -5337,7 +5375,8 @@ impl SegmentedDistributedBfs {
                     self.copy_route_metadata(transport, slot, metadata[slot], metadata_words)?;
                 }
                 let next_slot = 1 - slot;
-                if eager_route && next_cursor < range.end {
+                let issue_next = next_cursor < range.end && !self.packet_resource;
+                if eager_route && issue_next {
                     // Both tiles read the immutable current frontier. Queue the alternate
                     // copy before the host consumes this tile. Its event covers only
                     // this tile's metadata.
@@ -5452,7 +5491,7 @@ impl SegmentedDistributedBfs {
                         .checked_add(u64::from(removed))
                         .ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                 }
-                if transport.route_lookahead && next_cursor < range.end {
+                if transport.route_lookahead && issue_next {
                     if !eager_route {
                         let next_timing = transport
                             .rank_prefilter_timing(next_probe_leg)

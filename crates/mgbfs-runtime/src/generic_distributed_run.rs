@@ -2186,14 +2186,31 @@ fn run_segmented(
         let identity = crate::segmented_host_ready::runtime_identity()?;
         let mut descriptor = serde_json::json!({"schema":1,"runtime":identity,"graph_digest":digest(g)?,"devices":launch.devices,"world":launch.plan.world,"shards":launch.plan.shards,"elements":launch.plan.elements,"state_bytes":launch.plan.state_bytes,"batch":launch.plan.batch,"queue_capacity":launch.plan.queue_capacity,"history_algorithm":launch.plan.history_algorithm,"history_layers":launch.plan.history_layers,"owner_cuts":launch.owner_cuts,"backend":backend,"external_reserve_bytes":if std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref()==Ok("1"){Some(crate::generic_memory::admission_reserve_bytes()?)}else{None}});
         descriptor["traversal_generators"] = traversal_graph.generator_count().into();
+        // Old readers do not understand a discard bit in the layer vote.
+        // Require the same boundary protocol before any rank posts traffic.
+        descriptor["packet_capacity_boundary"] = 1.into();
         if let Some(ends) = &launch.weighted_dense_owner_ends {
             descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
         }
-        crate::session_cache::begin(format!(
-            "{}:{}",
-            backend,
-            serde_json::to_string(&rank_plan).map_err(|e| e.to_string())?
-        ));
+        let pilot = (launch.profile_max_layers.is_some()
+            && launch.plan.world > 1
+            && !launch.save_all_states
+            && launch.path_targets.is_none()
+            && !nearest
+            && window.is_none())
+        .then_some(crate::session_cache::PilotRank {
+            device: launch.devices[rank as usize],
+            rank,
+            world: launch.plan.world,
+        });
+        crate::session_cache::begin_rank(
+            format!(
+                "{}:{}",
+                backend,
+                serde_json::to_string(&rank_plan).map_err(|e| e.to_string())?
+            ),
+            pilot,
+        );
         crate::generic_native::checked!(cudaSetDevice, unsafe {
             cudaSetDevice(launch.devices[rank as usize] as i32)
         })?;

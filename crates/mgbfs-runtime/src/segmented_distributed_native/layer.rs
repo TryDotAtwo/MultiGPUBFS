@@ -2,7 +2,10 @@
 
 use super::{packet::GenerationStaging, Range, SegmentedDistributedBfs};
 use crate::generic_distributed_native::DistributedAdvance;
-use crate::segmented_strategy::{decode_boundary_generation_rate, encode_boundary_generation_rate};
+use crate::segmented_strategy::{
+    decode_boundary_generation_rate, encode_boundary_generation_rate, packet_discard_stop,
+    PACKET_DISCARD_RESOURCE,
+};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{cudaMemcpyAsync, mgbfs_nccl_all_gather_pair_u64, mgbfs_nccl_all_gather_u64};
 use std::ffi::c_void;
@@ -33,10 +36,13 @@ impl SegmentedDistributedBfs {
         generation_rate: u32,
         generation_transfer_ns: u64,
         owner_pipeline_times: [u64; 2],
-    ) -> Result<CompletedLayer> {
+    ) -> Result<Option<CompletedLayer>> {
         let mut current = Vec::new();
         let mut local = 0u64;
         for (shard, bucket) in self.segments.iter().enumerate() {
+            if self.packet_resource {
+                break;
+            }
             for (segment, descriptor) in bucket.iter().enumerate() {
                 let end = descriptor.banks[bank as usize];
                 let begin = before
@@ -82,8 +88,8 @@ impl SegmentedDistributedBfs {
             nearest.check_layer_size(local)?;
         }
 
-        let (counts, owner_generation_rates, owner_pipeline_times) = if self.plan.world == 1 {
-            (vec![local], None, None)
+        let gathered = if self.plan.world == 1 {
+            Some((vec![local], None, None))
         } else {
             self.gather_layer_boundary(
                 local,
@@ -94,15 +100,19 @@ impl SegmentedDistributedBfs {
                 owner_pipeline_times,
             )?
         };
+        let Some((counts, owner_generation_rates, owner_pipeline_times)) = gathered else {
+            self.packet_resource = true;
+            return Ok(None);
+        };
         let global = total(&counts)?;
-        Ok(CompletedLayer {
+        Ok(Some(CompletedLayer {
             current,
             counts,
             owner_generation_rates,
             owner_pipeline_times,
             local,
             global,
-        })
+        }))
     }
 
     fn gather_layer_boundary(
@@ -113,7 +123,7 @@ impl SegmentedDistributedBfs {
         generation_rate: u32,
         generation_transfer_ns: u64,
         owner_pipeline_times: [u64; 2],
-    ) -> Result<(Vec<u64>, Option<Vec<u32>>, Option<Vec<[u64; 2]>>)> {
+    ) -> Result<Option<(Vec<u64>, Option<Vec<u32>>, Option<Vec<[u64; 2]>>)>> {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
@@ -133,7 +143,12 @@ impl SegmentedDistributedBfs {
                     .map_or(u64::from(stop), |staging| {
                         staging.boundary_sample(stop, generation_transfer_ns)
                     });
-                status | encode_boundary_generation_rate(generation_rate, staged)
+                let discard = if self.packet_resource {
+                    PACKET_DISCARD_RESOURCE
+                } else {
+                    0
+                };
+                status | discard | encode_boundary_generation_rate(generation_rate, staged)
             } else {
                 0
             },
@@ -214,6 +229,13 @@ impl SegmentedDistributedBfs {
                 .collect()
         });
         if packet {
+            // Hub Commit only certifies drained traffic. A failed owner
+            // invalidates the entire bank, including other ranks' counts
+            // and observations for this generation.
+            if let Some(stop) = packet_discard_stop(&counts, words, staged)? {
+                *next_stop = stop;
+                return Ok(None);
+            }
             if let Some(staging) = &mut self.generation_staging {
                 staging.record_committed_observations(self.rank, self.depth, &counts, words);
             }
@@ -236,7 +258,7 @@ impl SegmentedDistributedBfs {
             }
             counts.truncate(world);
         }
-        Ok((counts, owner_rates, owner_pipeline_times))
+        Ok(Some((counts, owner_rates, owner_pipeline_times)))
     }
 
     pub(super) fn publish_layer(

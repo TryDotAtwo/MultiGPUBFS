@@ -1994,6 +1994,9 @@ pub struct SegmentedDistributedBfs {
     bank_totals: [u64; 3],
     peak_live_rows: u64,
     last_resource: Option<serde_json::Value>,
+    // A Batch owner ran out of space. Drain the epoch before agreeing to
+    // discard its private bank. This traversal never advances after a stop.
+    packet_resource: bool,
     capacity_limit: Option<u64>,
     current: Vec<Range>,
     previous: Vec<Range>,
@@ -3108,7 +3111,7 @@ impl SegmentedDistributedBfs {
                 }
                 layer_had_work
             };
-            let ready = self.prepare_layer_commit(
+            let Some(ready) = self.prepare_layer_commit(
                 future,
                 &before,
                 &boundary_stop,
@@ -3116,7 +3119,10 @@ impl SegmentedDistributedBfs {
                 generation_rate,
                 generation_transfer_ns,
                 owner_pipeline_times,
-            )?;
+            )?
+            else {
+                return Ok(DistributedAdvance::Resource { fatal: 10 });
+            };
             let local = ready.local;
             let global = ready.global;
             record!(6);

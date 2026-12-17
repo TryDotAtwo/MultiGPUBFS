@@ -3499,6 +3499,7 @@ impl SegmentedDistributedBfs {
             bank_totals: [0; 3],
             peak_live_rows: 0,
             last_resource: None,
+            packet_resource: false,
             capacity_limit,
             current: vec![],
             previous: vec![],

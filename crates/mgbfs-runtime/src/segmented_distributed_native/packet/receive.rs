@@ -658,6 +658,13 @@ impl SegmentedDistributedBfs {
         if wave.is_empty() {
             return Ok(progress);
         }
+        if self.packet_resource {
+            // These leases have completed receive and unpack. The failed
+            // layer has no remaining owner readers, but each credit still
+            // belongs to its own slot until the last shard is retired.
+            transport.complete_owner_wave(wave)?;
+            return Ok(true);
+        }
         let ring = transport
             .receive
             .as_mut()
@@ -695,11 +702,7 @@ impl SegmentedDistributedBfs {
         if let Some(error) = pump_error {
             return Err(error);
         }
-        match status? {
-            0 => {}
-            10 => return Err(PacketError::Terminal(10)),
-            other => return Err(format!("SEGMENTED_OWNER_{other}").into()),
-        }
+        self.packet_owner_status(status?, config)?;
         if self.window.is_some() {
             for lease in &wave {
                 let source = transport.owner_source_rank(lease, self.rank)?;

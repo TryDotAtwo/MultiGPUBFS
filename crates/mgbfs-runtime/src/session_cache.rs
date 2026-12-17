@@ -69,9 +69,20 @@ pub(crate) fn csr_allocation_released(pointer: *mut c_void) {
         }
     });
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PilotRank {
+    pub device: u32,
+    pub rank: u32,
+    pub world: u32,
+}
+
 struct Cache {
     enabled: bool,
     shape: String,
+    pilot_rank: Option<PilotRank>,
+    pilot_handoff: bool,
+    pilot_buffer_hits: u64,
+    pilot_buffer_bytes: u64,
     generic_required: Option<std::collections::BTreeMap<usize, usize>>,
     generic_manifest: Vec<usize>,
     buffers: Vec<(*mut c_void, usize)>,
@@ -101,6 +112,10 @@ impl Default for Cache {
         Self {
             enabled: false,
             shape: String::new(),
+            pilot_rank: None,
+            pilot_handoff: false,
+            pilot_buffer_hits: 0,
+            pilot_buffer_bytes: 0,
             generic_required: None,
             generic_manifest: Vec::new(),
             buffers: Vec::new(),
@@ -124,6 +139,7 @@ impl Default for Cache {
 }
 impl Cache {
     fn release_storage(&mut self) {
+        self.pilot_handoff = false;
         for (ptr, _) in self.buffers.drain(..) {
             if !crate::generic_pool::release(ptr) {
                 unsafe {
@@ -137,6 +153,47 @@ impl Cache {
                 mgbfs_cuda::library_owner::mgbfs_library_pool_destroy_v1(ptr);
             }
         }
+    }
+
+    fn can_pass_pilot_buffers(&self, next: Option<PilotRank>) -> bool {
+        self.enabled
+            && next.is_some()
+            && next == self.pilot_rank
+            && self.segmented_certified
+            && self.permit_comm
+            && !self.comm.is_null()
+            && !self.buffers.is_empty()
+    }
+
+    fn take_generic(
+        &mut self,
+        bytes: usize,
+        clear: impl FnOnce(*mut c_void, usize) -> mgbfs_core::Result<()>,
+    ) -> mgbfs_core::Result<Option<*mut c_void>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let Some(index) = self.buffers.iter().position(|(_, n)| *n == bytes) else {
+            if self.pilot_handoff {
+                // Do not overlap surplus extents with a new allocation. A
+                // subsequent segment sizing query also drops unclaimed buffers
+                // and trims the pool before reading physical free memory.
+                self.release_storage();
+                crate::generic_pool::trim_idle()?;
+            }
+            return Ok(None);
+        };
+        if self.pilot_handoff {
+            // A different recipe may use the same extent for a different
+            // purpose. Keep ownership in the cache until the clear succeeds.
+            clear(self.buffers[index].0, bytes)?;
+            self.pilot_buffer_hits += 1;
+            self.pilot_buffer_bytes += bytes as u64;
+        }
+        self.buffer_hits += 1;
+        let ptr = self.buffers.swap_remove(index).0;
+        self.pilot_handoff &= !self.buffers.is_empty();
+        Ok(Some(ptr))
     }
 }
 impl Drop for Cache {
@@ -341,8 +398,26 @@ pub fn bootstrap_id(
     })
 }
 pub fn begin(shape: String) {
+    begin_rank(shape, None);
+}
+
+/// A segmented pilot can transfer raw storage across plan shapes only
+/// after the previous traversal drained and this rank agreed on the parked
+/// communicator with its peers. No graph data or layout is transferred.
+pub(crate) fn begin_rank(shape: String, pilot: Option<PilotRank>) {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        let handoff = c.shape != shape && c.can_pass_pilot_buffers(pilot);
+        if c.enabled && c.shape != shape {
+            if !handoff {
+                c.release_storage();
+            }
+            c.shape = shape;
+        }
+        c.pilot_rank = pilot;
+        c.pilot_handoff = handoff;
+        c.pilot_buffer_hits = 0;
+        c.pilot_buffer_bytes = 0;
         c.generic_required = None;
         c.generic_manifest.clear();
         c.buffer_hits = 0;
@@ -353,10 +428,6 @@ pub fn begin(shape: String) {
         c.permit_comm = false;
         c.permit_drained_buffers = false;
         c.segmented_certified = false;
-        if c.enabled && c.shape != shape {
-            c.release_storage();
-            c.shape = shape;
-        }
     });
 }
 /// Retain only exact raw allocation extents required by the incoming job.
@@ -402,6 +473,10 @@ pub fn begin_generic(shape: String, required: &[usize]) -> mgbfs_core::Result<()
         c.generic_manifest = required.iter().map(|&n| n.max(1)).collect();
         c.generic_manifest.sort_unstable();
         c.shape = format!("generic:{shape}");
+        c.pilot_rank = None;
+        c.pilot_handoff = false;
+        c.pilot_buffer_hits = 0;
+        c.pilot_buffer_bytes = 0;
         c.buffer_hits = 0;
         c.comm_hits = 0;
         c.pool_hits = 0;
@@ -413,19 +488,29 @@ pub fn begin_generic(shape: String, required: &[usize]) -> mgbfs_core::Result<()
         Ok(())
     })
 }
-pub fn generic_buffer_request(bytes: usize) -> mgbfs_core::Result<()> {
+pub(crate) fn generic_buffer_take(bytes: usize) -> mgbfs_core::Result<Option<*mut c_void>> {
     CACHE.with(|cell| {
         let mut c = cell.borrow_mut();
+        let bytes = bytes.max(1);
         if let Some(required) = c.generic_required.as_mut() {
             let n = required
-                .get_mut(&bytes.max(1))
+                .get_mut(&bytes)
                 .ok_or("GENERIC_REUSE_EXTENT_NOT_PLANNED")?;
             if *n == 0 {
                 return Err("GENERIC_REUSE_EXTENT_MULTIPLICITY".into());
             }
             *n -= 1;
         }
-        Ok(())
+        c.take_generic(bytes, |ptr, extent| {
+            let stream = std::ptr::null_mut();
+            crate::generic_native::checked!(cudaMemsetAsync, unsafe {
+                cudaMemsetAsync(ptr, 0, extent, stream)
+            })?;
+            // The first consumer may use a nonblocking stream.
+            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(stream)
+            })
+        })
     })
 }
 pub fn generic_requirements_consumed() -> mgbfs_core::Result<()> {
@@ -553,6 +638,7 @@ pub fn stats() -> serde_json::Value {
     CACHE.with(|c| { let c = c.borrow();let mut parked=c.buffers.iter().map(|(_,n)|*n).collect::<Vec<_>>();parked.sort_unstable();let owned=c.enabled&&c.permit_comm&&!c.comm.is_null()&&!c.generic_manifest.is_empty()&&parked==c.generic_manifest;let geometry=c.shape.strip_prefix("generic:").and_then(|shape|shape.rsplit_once(':'));let plan=geometry.and_then(|(plan,_)|serde_json::from_str::<serde_json::Value>(plan).ok());serde_json::json!({
         "owned_raw_complete":owned,"owned_raw_plan":plan,"owned_raw_generator":geometry.map(|(_,generator)|generator),
         "buffer_hits":c.buffer_hits,"comm_hits":c.comm_hits,"pool_hits":c.pool_hits,
+        "cross_plan_buffer_hits":c.pilot_buffer_hits,"cross_plan_buffer_bytes":c.pilot_buffer_bytes,
         "cached_buffers":c.buffers.len(),"stream_hits":c.stream_hits,"event_hits":c.event_hits,"cached_streams":c.streams.len(),"cached_events":c.events.len()
     }) })
 }
@@ -576,6 +662,48 @@ pub fn pool_put(ptr: *mut c_void) -> bool {
 #[cfg(test)]
 mod bootstrap_tests {
     use super::*;
+
+    #[test]
+    fn pilot_handoff_requires_the_same_healthy_rank_and_clears_before_transfer() {
+        let rank = PilotRank {
+            device: 1,
+            rank: 0,
+            world: 2,
+        };
+        let mut storage = [0xffu8; 8];
+        let ptr = storage.as_mut_ptr().cast::<c_void>();
+        let mut cache = Cache::default();
+        cache.enabled = true;
+        cache.pilot_rank = Some(rank);
+        cache.permit_comm = true;
+        cache.comm = ptr;
+        cache.buffers.push((ptr, storage.len()));
+        let uncertified = cache.can_pass_pilot_buffers(Some(rank));
+        cache.segmented_certified = true;
+        let other = cache.can_pass_pilot_buffers(Some(PilotRank { device: 0, ..rank }));
+        let ordinary = cache.can_pass_pilot_buffers(None);
+        cache.pilot_handoff = cache.can_pass_pilot_buffers(Some(rank));
+        cache.comm = std::ptr::null_mut();
+        let failed = cache.take_generic(8, |_, _| Err("clear".into()));
+        let held = (cache.pilot_buffer_hits, cache.buffers.len());
+        let result = cache.take_generic(8, |p, n| {
+            if p != ptr || n != storage.len() {
+                return Err("extent".into());
+            }
+            storage.fill(0);
+            Ok(())
+        });
+        // The test uses host addresses. Remove them before any assertion.
+        cache.buffers.clear();
+        assert!(!uncertified && !other && !ordinary);
+        assert_eq!(failed.unwrap_err(), "clear");
+        assert_eq!(held, (0, 1));
+        assert_eq!(result.unwrap(), Some(ptr));
+        assert_eq!(storage, [0; 8]);
+        assert_eq!((cache.pilot_buffer_hits, cache.pilot_buffer_bytes), (1, 8));
+        assert!(!cache.pilot_handoff);
+    }
+
     #[test]
     fn successive_queries_without_parked_comm_get_fresh_ids() {
         CACHE.with(|cache| {
@@ -635,6 +763,7 @@ pub fn release_idle_storage() {
             }
         }
         c.shape.clear();
+        c.pilot_rank = None;
         c.generic_required = None;
         c.generic_manifest.clear();
     });
