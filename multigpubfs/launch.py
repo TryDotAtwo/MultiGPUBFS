@@ -38,6 +38,7 @@ _PACKET_BIND = 'MGBFS_SEGMENT_PACKET_BIND_ADDR'
 _PACKET_RING = 'MGBFS_SEGMENT_PACKET_RING_SLOTS'
 _PACKET_RX = 'MGBFS_SEGMENT_PACKET_RX_SLOTS'
 _PACKET_ENV = (_PACKET_ADDR,_PACKET_BIND,_PACKET_RING,_PACKET_RX)
+_MAXMEMORY_QUEUE_ROWS = 2048
 _RANK_MEMORY_REFUSALS = frozenset((
  'SEGMENTED_BATCH_ROUTE_ADMISSION', 'SEGMENTED_LANE_ADMISSION_FAILED', 'BITMAP_DOMAIN_NO_VRAM',
  'DENSE_BITMAP_NO_VRAM', 'DENSE_BITMAP_PARENT_NO_VRAM',
@@ -136,7 +137,7 @@ def _apply_memory_preset(env,backend,preset):
   pack4_packets = (backend=='permutation_bitmap'
                    and env.get('MGBFS_SEGMENT_PACK4')=='1'
                    and 'MGBFS_SEGMENT_PACKET_CONTROL_ADDR' in env)
-  queue_default = '32768' if pack4_packets else '2048'
+  queue_default = '32768' if pack4_packets else str(_MAXMEMORY_QUEUE_ROWS)
   for key,value,marker in (
    ('MGBFS_SEGMENT_OWNER_LANES','1','_MGBFS_PRESET_IMPLICIT_LANES'),
    ('MGBFS_SEGMENT_QUEUE_CAP',queue_default,'_MGBFS_PRESET_IMPLICIT_QUEUE')):

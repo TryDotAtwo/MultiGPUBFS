@@ -1883,7 +1883,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      if check_index:
       from .path_capacity import preselect_path_index
       initial_index=preselect_path_index(inventory,native=native,env=phase_env,bidirectional=path_bidirectional,
-                                         remaining=path_remaining,rank=rank,world=world,store=store)
+                                         remaining=path_remaining,rank=rank,world=world,store=store,
+                                         generator_count=graph.generator_count)
       if initial_index is not None:phase_env.update(initial_index['env'])
      config=admit(label,inventory,count,requested,batch if label in ('production','path-replay') else None,
                   transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_placement=path_replay or initial_index)

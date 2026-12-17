@@ -1,4 +1,4 @@
-"""Choose a bounded RAM-backed path index before launch or on one exact restart."""
+"""Bound the path index and packet queues before launch or on one exact restart."""
 
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 _REPLAY = "mapped-index"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
+_QUEUE_CAP = "MGBFS_SEGMENT_QUEUE_CAP"
 _PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
            "MGBFS_SEGMENT_MAX_RANK_STATES", "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES")
 
@@ -39,8 +40,8 @@ def window_root(root, receipt):
     return root
 
 
-def _observation(native, env, output, window, remaining):
-    from .launch import _native_key_info
+def _observation(native, env, output, window, remaining, generator_count):
+    from .launch import _MAXMEMORY_QUEUE_ROWS, _native_key_info
 
     seconds = remaining()
     if seconds is not None and seconds <= 0:
@@ -52,7 +53,15 @@ def _observation(native, env, output, window, remaining):
     host = mapped_hash_inventory()
     if host is None:
         return {"blocked": "RAM_UNVERIFIED"}
-    row = {"host": host}
+    # Raw path packets keep original action labels, including duplicates
+    # and loops. Size for a whole parent even if every child has one owner.
+    # The native allocator applies min(admitted_rows, cap) before allocating
+    # the producer, TX/RX slots, route scratch and owner tile.
+    queue_cap = None
+    if (_QUEUE_CAP not in env and "MGBFS_SEGMENT_TEST_QUEUE_CAP" not in env
+            and type(generator_count) is int and 0 < generator_count < 0x7fff_ffff):
+        queue_cap = max(_MAXMEMORY_QUEUE_ROWS, generator_count)
+    row = {"host": host, "queue_cap": queue_cap}
     if window is not None:
         disk = cold_history_inventory(output)
         if not disk or disk["node"] != host[0]:
@@ -82,9 +91,23 @@ def _proposal(rows, window, first, bidirectional):
         if quota <= 0 or quota < reserved:
             return {"blocked": "LINEAGE_RESTART_BUDGET"}
         window = dict(window, disk_budget=quota)
-    return {"seconds": seconds, "window": window, "env": {
+    env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
-    }}
+    }
+    cap = rows[0]["queue_cap"]
+    if cap is not None and all(row["queue_cap"] == cap for row in rows):
+        env[_QUEUE_CAP] = str(cap)
+    return {"seconds": seconds, "window": window, "env": env}
+
+
+def _requested_limits(plan):
+    # Requests are observable even for a failed admission. Do not infer the
+    # allocated queue length or RAM actually touched by the worker.
+    env = plan["env"]
+    limits = {"requested_hash_host_bytes_per_arena": int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"])}
+    if _QUEUE_CAP in env:
+        limits["requested_queue_cap_rows"] = int(env[_QUEUE_CAP])
+    return limits
 
 
 def _attempt(result):
@@ -113,7 +136,8 @@ def _cold_restart_risk(inventory):
     return ranks if any(row["cold_reserve_shortfall_bytes"] for row in ranks) else None
 
 
-def preselect_path_index(inventory, *, native, env, bidirectional, remaining, world, rank=0, store=None):
+def preselect_path_index(inventory, *, native, env, bidirectional, remaining, world, generator_count=None,
+                         rank=0, store=None):
     """Agree on one initial placement before live graph admission, without retrying a cold job."""
     if store is None:
         risk = _cold_restart_risk(inventory)
@@ -125,7 +149,7 @@ def preselect_path_index(inventory, *, native, env, bidirectional, remaining, wo
         return None
     # A first launch has no retained CSR. Keep its original window contract,
     # including disk admission, and charge the bounded index to shared RAM.
-    observation = _observation(native, env, None, None, remaining)
+    observation = _observation(native, env, None, None, remaining, generator_count)
     if store is None:
         plan = _proposal([observation] * world, None, None, bidirectional)
     else:
@@ -142,8 +166,8 @@ def preselect_path_index(inventory, *, native, env, bidirectional, remaining, wo
 def record_initial_path_index(result, placement):
     """Report requested limits, not the number of snapshots the device actually created."""
     attempt = _attempt(result)
-    budget = int(placement["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
-    attempt["requested_hash_host_bytes_per_arena"] = budget
+    attempt.update(_requested_limits(placement))
+    budget = attempt["requested_hash_host_bytes_per_arena"]
     history = dict(mode="PRESELECT_MAPPED_INDEX", reason="COLD_RESTART_RESERVE_RISK",
                    ranks=placement["ranks"], requested_hash_host_bytes_per_rank=budget * placement["arenas_per_rank"],
                    attempts=[attempt], selected_attempt=0)
@@ -258,7 +282,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     # No earlier CSR, even at length zero, competes with a first launch
     # for space or output time. Keep the submitted window budget.
     retained_window = None if before_seed else window
-    observation = _observation(native, env, output, retained_window, remaining)
+    observation = _observation(native, env, output, retained_window, remaining, generator_count)
     if store is None:
         plan = _proposal([observation] * world, retained_window, first, bidirectional)
     else:
@@ -279,14 +303,13 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
         folder = Path(output) / _REPLAY
         history["replay_directory"] = _REPLAY
-    host_budget = int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+    requested_limits = _requested_limits(plan)
     replay = launch(folder, plan)
     if replay is None:
-        history["attempts"].append(dict(status="NOT_LAUNCHED", stop_reason="TIME_LIMIT",
-                                        requested_hash_host_bytes_per_arena=host_budget))
+        history["attempts"].append(dict(status="NOT_LAUNCHED", stop_reason="TIME_LIMIT", **requested_limits))
         return blocked("WORK_DEADLINE")
     attempt = _attempt(replay)
-    attempt["requested_hash_host_bytes_per_arena"] = host_budget
+    attempt.update(requested_limits)
     history["attempts"].append(attempt)
     if not nearest:
         attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
