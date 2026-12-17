@@ -1218,10 +1218,15 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   accepted=take_launch_admission(graph,native,native_env,devices,capacity,shards,_batch) if profile is not None and _profile_layers is None else None
   if _resident_owner_pilot is not None:
    archive_pilot=_resident_owner_pilot.save_all_states
+   # Only a sole, exhaustively bounded archive job can start on cold ranks.
+   # A timed comparison still requires every participant to be warm.
+   depth=getattr(_resident_owner_pilot,'enumerated_archive_depth',None)
+   bounded_cold=(_resident_owner_pilot.communicator_warm is False and type(depth) is int
+                 and depth==_profile_layers and depth>0 and memory_preset=='balanced')
    if (_profile_isolated or _profile_layers is None or _path_targets is not None
        or _profile_deadline is None or save_all_states!=archive_pilot
        or memory_backend!=('segmented24' if archive_pilot else 'permutation_bitmap')
-       or archive_pilot and (_resident_owner_pilot.communicator_warm is not True
+       or archive_pilot and ((_resident_owner_pilot.communicator_warm is not True and not bounded_cold)
                              or len(devices or ())<2 or native_env.get(_PACKET_ADDR)
                              or native_env.get('MGBFS_SEGMENT_EXACT_EXCHANGE')!='1')):
     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')

@@ -1997,6 +1997,33 @@ def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     assert evidence["cpu_prefix"]["layer_sizes"] == [1, 1]
 
 
+def test_enumerated_single_export_reuses_prefix_and_publishes_only_matching_work(monkeypatch):
+    from multigpubfs import execution_selection
+
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    prefix = dict(stop="EXHAUSTED", checked_edges=3, layer_sizes=[1, 1, 1])
+    monkeypatch.setattr(execution_selection, "_cpu_prefix", lambda *_: pytest.fail("second CPU pass"))
+    calls = []
+
+    def probe(key, target, depth, end):
+        calls.append((key, depth))
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1, 1], bfs_seconds=.001,
+                    state_archive=dict(archive_status="COMPLETE", layer_sizes=[1, 1, 1], completed_through_depth=2))
+
+    def select(edges):
+        return choose_execution(graph, ("current",), "balanced", monotonic()+30, probe,
+                                reference_prefix=dict(prefix, checked_edges=edges), direct_enumerated=True,
+                                save_all_states=True, capture_archive=lambda *_: True)
+
+    assert not select(0)[1]["attempts"]
+    assert not select(2)[1]["attempts"]
+    selected, proof = select(3)
+    assert calls == [("current", 3)]
+    assert selected == "current" and proof["status"] == "SMALL_NATIVE_COMPLETE"
+    assert proof["cpu_prefix"] == prefix and proof["speed_status"] == "UNVERIFIED"
+    assert proof["final_round_skipped"] == "STARTUP_EDGE_SET_EXHAUSTED"
+
+
 def test_exhausted_startup_enumeration_skips_timing_only_for_the_original_work(monkeypatch):
     from multigpubfs import execution_selection
 

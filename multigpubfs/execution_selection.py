@@ -342,6 +342,18 @@ def _cpu_prefix(graph, deadline):
     return receipt("DEPTH_LIMIT")
 
 
+def startup_prefix(graph, deadline):
+    """Charge a bounded traversal once, even when screening several cohorts."""
+    return _cpu_prefix(graph, min(deadline, monotonic() + _CPU_SECONDS))
+
+
+def fully_enumerated(graph, prefix):
+    """Analytic counts alone do not certify a small amount of edge work."""
+    return (prefix.get("stop") == "EXHAUSTED"
+            and prefix.get("checked_edges") == graph.generator_count * sum(prefix["layer_sizes"])
+            and 0 < prefix["checked_edges"] <= _CPU_EDGE_LIMIT)
+
+
 def _check_prefix(sizes, complete, known, known_complete):
     overlap = min(len(sizes), len(known))
     if (sizes[:overlap] != known[:overlap] or
@@ -2628,7 +2640,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None,
-                     direct_enumerated=False):
+                     direct_enumerated=False, reference_prefix=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -2746,15 +2758,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 
     if admitted_fallback:
         evidence.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
-    if len(candidates) < 2 or deadline <= started:
+    single_export = (candidates == ("current",) and preset == "balanced" and save_all_states
+                     and capture_archive is not None and direct_enumerated and not admitted_fallback
+                     and reference_prefix is not None and fully_enumerated(graph, reference_prefix))
+    if (len(candidates) < 2 and not single_export) or deadline <= started:
         return finish()
-    cpu = evidence["cpu_prefix"] = _cpu_prefix(graph, min(deadline, started + _CPU_SECONDS))
+    cpu = evidence["cpu_prefix"] = reference_prefix if reference_prefix is not None else startup_prefix(graph, deadline)
     known = tuple(cpu["layer_sizes"])
     cpu_full = cpu["stop"] == "EXHAUSTED"
-    if (direct_enumerated and preset == "balanced" and cpu_full and not admitted_fallback
+    if (direct_enumerated and not single_export and preset == "balanced" and not admitted_fallback
             and base == fallback == "current" and first_probe not in candidates
-            and cpu.get("checked_edges") == graph.generator_count * sum(known)
-            and 0 < cpu["checked_edges"] <= _CPU_EDGE_LIMIT):
+            and fully_enumerated(graph, cpu)):
         # The bounded startup traversal already exhausted the graph, including
         # the last frontier. Run the admitted reference once on the production
         # workers. An analytic layer formula alone says nothing about edge work.
@@ -2762,7 +2776,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         matched_layer_sizes=list(known), enumerated_reference=True,
                         scope="FULL_BFS", final_round_skipped="STARTUP_EDGE_SET_EXHAUSTED")
         return finish(base)
-    if cpu_full and sum(known) < _MIN_WORK:
+    if cpu_full and sum(known) < _MIN_WORK and not single_export:
         if not admitted_fallback:
             evidence["status"] = "SMALL_EXACT_GRAPH"
         return finish()
@@ -2863,8 +2877,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         if (save_all_states and capture_archive is not None and allow_small_completion
                                 and preset == "balanced" and index == 0 and candidate == base
                                 and report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
-                                and _small_completion_reason(sum(report["layer_sizes"]),
-                                                             _seconds(report.get("bfs_seconds")), monotonic() - now)):
+                                and (single_export or _small_completion_reason(sum(report["layer_sizes"]),
+                                                             _seconds(report.get("bfs_seconds")), monotonic() - now))):
                             held_archive = capture_archive(graph, candidate, Path(arm) / "result", report)
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
@@ -3184,8 +3198,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and (held_archive or (not save_all_states and report.get("state_archive") is None))
                     and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))
                     and not attempt.get("reused_full_pilot")):
-                small_stop = _small_completion_reason(
-                    states, _seconds(report.get("bfs_seconds")), attempt["wall_seconds"])
+                small_stop = ("STARTUP_EDGE_SET_EXHAUSTED" if single_export else _small_completion_reason(
+                    states, _seconds(report.get("bfs_seconds")), attempt["wall_seconds"]))
             if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
                 continue
             committed = report.get("layer_committed_seconds") or ()
@@ -3980,13 +3994,13 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
-                     capture_archive=None, direct_enumerated=False):
+                     capture_archive=None, direct_enumerated=False, reference_prefix=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
-                   direct_enumerated=direct_enumerated)
+                   direct_enumerated=direct_enumerated, reference_prefix=reference_prefix)
     started = monotonic()
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.

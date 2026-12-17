@@ -1522,10 +1522,42 @@ class BfsSession:
                                     else "ADMISSION_UNVERIFIED", "reason": str(error),
                                 }
                                 orbit = None
-                        admitted, generic_exclusions = preflight_execution_candidates(
-                            graph, native, prepare, load_inventory(), phase_limit,
-                            **({"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}),
-                        )
+                        # On cold workers, a separate NCCL calibration and rehearsal
+                        # can cost more than the entire small export. Admit the
+                        # reference alone only when every edge has been checked.
+                        reference_prefix = cold_selection = None
+                        single_export = False
+                        admitted, generic_exclusions = {}, {}
+                        remaining = prepare
+                        if (allow_selected_only and time_for_probe and save_all_states
+                                and max_seconds in (None, 0) and not self._execution_profiles
+                                and not certified and not rotations and orbit is None
+                                and "current" in prepare and baseline.backend == "segmented24"
+                                and len(devices) > 1 and len(prepare) > 1 and probe_inventory
+                                and all(row.get("nccl_warmed") is False for row in probe_inventory)
+                                and phase_limit - time.monotonic() >= 10):
+                            from .execution_selection import fully_enumerated, startup_prefix
+
+                            reference_prefix = startup_prefix(graph, phase_limit)
+                            if fully_enumerated(graph, reference_prefix):
+                                settings = prepare["current"]()
+                                if settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1" and not settings.get(_PACKET_ADDR):
+                                    cold_selection = generic_session.owner_pilot_selection(
+                                        native, devices, settings, load_inventory(), warmed=False,
+                                    )
+                                if cold_selection:
+                                    admitted, generic_exclusions = preflight_execution_candidates(
+                                        graph, native, {"current": prepare["current"]}, load_inventory(), phase_limit,
+                                    )
+                                    single_export = admitted.get("current") is True
+                                    remaining = {key: f for key, f in prepare.items() if key != "current"}
+                        if not single_export:
+                            other, rejections = preflight_execution_candidates(
+                                graph, native, remaining, load_inventory(), phase_limit,
+                                **({"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}),
+                            )
+                            admitted.update(other)
+                            generic_exclusions.update(rejections)
                         excluded.update(generic_exclusions)
 
                         candidates = [key for key in configurations if admitted.get(key)]
@@ -1549,7 +1581,7 @@ class BfsSession:
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
                         selected = fallback
                         compact_geometry = None
-                        if len(candidates) > 1 and time_for_probe and time.monotonic() < phase_limit:
+                        if (single_export or len(candidates) > 1) and time_for_probe and time.monotonic() < phase_limit:
                             pilot_attempted = True
                             compact_group = compact_hash_pilot_group(candidates)
                             if (preset == "balanced" and len(compact_group) > 1
@@ -1569,13 +1601,15 @@ class BfsSession:
                                     options['segment_rows'] = shared['segment_rows']
                                 return replace(memory, launch_options=options)
 
-                            if save_all_states:
+                            if single_export:
+                                resident_arms = ("current",)
+                            elif save_all_states:
                                 resident_arms = ("current", "hash_generator_reduced")
                                 varying_setting = "MGBFS_SEGMENT_REDUCE_GENERATORS"
                             else:
                                 resident_arms = (DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM)
                                 varying_setting = MIXED_INTERVAL_ENV
-                            pilot_selection = None
+                            pilot_selection = cold_selection if single_export else None
                             pilot_used = False
 
                             def resident_setup(key, end):
@@ -1621,7 +1655,8 @@ class BfsSession:
                                     pilot_selection, launch_env, end, release_storage=pilot_used,
                                 )
                                 warmed = fresh[0].get("nccl_warmed") if fresh else None
-                                if (type(warmed) is not bool or (pilot_used or save_all_states) and not warmed
+                                require_warm = pilot_used or (save_all_states and not single_export)
+                                if (type(warmed) is not bool or require_warm and not warmed or single_export and warmed
                                         or generic_session.owner_pilot_selection(
                                             native, devices, launch_env, fresh, warmed=warmed,
                                         ) != pilot_selection):
@@ -1629,6 +1664,7 @@ class BfsSession:
                                 return _ResidentOwnerPilot(
                                     None, pilot_selection, end - 0.40, phase_limit, communicator_warm=warmed,
                                     save_all_states=save_all_states,
+                                    enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
                                 ), fresh
 
                             first_archive = save_all_states and preset == "balanced" and self._tune == "auto"
@@ -1823,9 +1859,12 @@ class BfsSession:
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
+                                    reference_prefix=reference_prefix,
                                     adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )
+                                if single_export:
+                                    execution_selection["screening_deferred_candidates"] = list(remaining)
                             else:
                                 (execution_selection, execution_replay_geometry,
                                  execution_archive_budget) = replay_local_selection(
