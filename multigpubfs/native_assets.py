@@ -4,6 +4,7 @@ This module never patches a driver, invokes a compiler or retries a BFS.
 Only a native request prepares components; importing the library is offline.
 """
 import contextlib,hashlib,json,os,platform,re,shutil,subprocess,sys,tarfile,tempfile,time,urllib.error,urllib.request
+from http.client import IncompleteRead
 from pathlib import Path,PurePosixPath
 
 LAYOUT_SCHEMA=1
@@ -280,6 +281,46 @@ class AssetManager:
   if universal:
    raise AssetError('NATIVE_ASSET_CLUSTER_UNIVERSAL_UNAVAILABLE: the package has no pinned universal component')
   raise AssetError('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: no compatible published cubin/PTX component')
+ def _download(self,name,c,part,offset,deadline,events):
+  """Retry interrupted bodies under the component lock and original preparation deadline."""
+  size=c['size']
+  for attempt in range(3):
+   headers={'User-Agent':'MultiGPUBFS/native-components','Accept-Encoding':'identity'}
+   if offset:headers['Range']=f'bytes={offset}-'
+   request=urllib.request.Request(c['url'],headers=headers)
+   with self.opener(request,timeout=min(30,self._remaining(deadline))) as response:
+    status=getattr(response,'status',200)
+    headers=getattr(response,'headers',{})
+    if status==206 and offset:
+     if headers.get('Content-Range')!=f'bytes {offset}-{size-1}/{size}':
+      raise AssetError('NATIVE_ASSET_RANGE '+name)
+    elif status==200:
+     if headers.get('Content-Range') is not None:raise AssetError('NATIVE_ASSET_RANGE '+name)
+     offset=0  # A server ignoring Range sent a fresh body. Never append it.
+    else:raise AssetError('NATIVE_ASSET_HTTP '+str(status)+' '+name)
+    if headers.get('Content-Length') not in (None,str(size-offset)):
+     raise AssetError('NATIVE_ASSET_SIZE '+name)
+    with part.open('ab' if offset else 'wb') as out:
+     interrupted=False
+     while not interrupted:
+      self._remaining(deadline)
+      try:chunk=response.read(1<<20)
+      except IncompleteRead as error:
+       chunk=error.partial;interrupted=True
+      except OSError:
+       if attempt==2:raise
+       break
+      if not chunk:break
+      if out.tell()+len(chunk)>size:raise AssetError('NATIVE_ASSET_SIZE '+name)
+      out.write(chunk)
+     out.flush();os.fsync(out.fileno())
+     end=out.tell()
+    events.append({'component':name,'downloaded_bytes':end-offset,'resumed_from_bytes':offset,'sha256':c['sha256']})
+    self._remaining(deadline)
+    if end==size:return
+    # HTTPResponse.read(n) may signal a broken transfer with a short EOF.
+    offset=end
+  raise AssetError('NATIVE_ASSET_SIZE '+name)
  def _component(self,name,deadline,*,events=None):
   c=self.index['components'][name];folder=self.cache/'components'/c['sha256']
   with self._lock('component-'+c['sha256'],deadline):
@@ -293,25 +334,9 @@ class AssetManager:
    offset=part.stat().st_size if part.exists() else 0
    if offset>c['size']:part.unlink();offset=0
    if offset<c['size']:
-    request=urllib.request.Request(c['url'],headers={'User-Agent':'MultiGPUBFS/native-components','Accept-Encoding':'identity',**({'Range':'bytes='+str(offset)+'-'} if offset else {})})
     print('NATIVE ASSET download '+name+' ('+str(c['size'])+' bytes)',flush=True)
     try:
-     with self.opener(request,timeout=min(30,self._remaining(deadline))) as response:
-      status=getattr(response,'status',200)
-      if offset and status==206:
-       if not response.headers.get('Content-Range','').startswith('bytes '+str(offset)+'-'):raise AssetError('NATIVE_ASSET_RANGE '+name)
-      elif status==200:offset=0
-      else:raise AssetError('NATIVE_ASSET_HTTP '+str(status)+' '+name)
-      transferred=0
-      with part.open('ab' if offset else 'wb') as out:
-       while True:
-        self._remaining(deadline);chunk=response.read(1<<20)
-        if not chunk:break
-        if out.tell()+len(chunk)>c['size']:raise AssetError('NATIVE_ASSET_SIZE '+name)
-        out.write(chunk);transferred+=len(chunk)
-       out.flush();os.fsync(out.fileno())
-      (self.events if events is None else events).append({'component':name,'downloaded_bytes':transferred,'resumed_from_bytes':offset,'sha256':c['sha256']})
-    except AssetError:raise
+     self._download(name,c,part,offset,deadline,self.events if events is None else events)
     except (OSError,urllib.error.URLError) as error:raise AssetError('NATIVE_ASSET_DOWNLOAD '+name+': '+str(error)) from error
    if part.stat().st_size!=c['size']:raise AssetError('NATIVE_ASSET_SIZE '+name)
    if digest(part)!=c['sha256']:part.unlink();raise AssetError('NATIVE_ASSET_CHECKSUM '+name)

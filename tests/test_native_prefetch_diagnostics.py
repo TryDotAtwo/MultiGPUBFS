@@ -79,6 +79,32 @@ class Prefetch(unittest.TestCase):
  def test_prefetch_reuses_partial_download_with_hash_check(self):
   self.require_prefetch();c=self.index['components']['cuda-sm100'];d=self.cache/'downloads';d.mkdir(parents=True);(d/(c['sha256']+'.part')).write_bytes(self.payload['cuda-sm100.tar.gz'][:30])
   r=self.manager().prefetch([100]);self.assertEqual(r['status'],'PREFETCHED');self.assertIn(('cuda-sm100.tar.gz','bytes=30-'),self.calls)
+ def test_prefetch_resumes_short_common_body_in_one_call(self):
+  common=self.index['components']['common'];data=self.payload['common.tar.gz'];size=len(data)
+  for mode in ('resume','ignored','wrong-total'):
+   with self.subTest(mode=mode):
+    requests=[]
+    def opener(request,timeout):
+     if request.full_url!=common['url']:return io.BytesIO(self.payload['cuda-sm100.tar.gz'])
+     requests.append(request.get_header('Range'))
+     # The first response advertises the whole asset but silently ends at byte 30.
+     offset=30 if len(requests)>1 and mode!='ignored' else 0
+     body=io.BytesIO(data[:30] if len(requests)==1 else data[offset:])
+     body.status=206 if offset else 200
+     body.headers={'Content-Length':str(size-offset)}
+     if offset:body.headers['Content-Range']=f'bytes {offset}-{size-1}/{size+int(mode=="wrong-total")}'
+     return body
+    manager=self.module.AssetManager(self.index,self.cache/mode,opener=opener,timeout=15)
+    if mode=='wrong-total':
+     with self.assertRaisesRegex(self.module.AssetError,'NATIVE_ASSET_RANGE'):manager.prefetch([100])
+     self.assertEqual((manager.cache/'downloads'/(common['sha256']+'.part')).read_bytes(),data[:30])
+    else:
+     result=manager.prefetch([100])
+     self.assertEqual(result['status'],'PREFETCHED')
+     transfers=[t for t in result['transfers'] if t['component']=='common']
+     self.assertEqual([(t['resumed_from_bytes'],t['downloaded_bytes']) for t in transfers],
+                      [(0,30),(30,size-30) if mode=='resume' else (0,size)])
+    self.assertEqual(requests,[None,'bytes=30-'])
  def test_offline_missing_component_fails_without_network(self):
   self.require_prefetch()
   with patch.dict(os.environ,{'MGBFS_NATIVE_OFFLINE':'1'}):
