@@ -1,4 +1,4 @@
-"""The first external reference can already own the full public answer."""
+"""A full external pilot can already own the public answer."""
 
 import hashlib
 import json
@@ -43,13 +43,7 @@ def _trial(n=131101):
     return graph, admission, reports
 
 
-@pytest.mark.parametrize("preset,n,soft,resident", [
-    ("maxmemory", 131101, False, False),
-    ("balanced", 32797, False, False),
-    ("balanced", 32797, True, False),
-    ("balanced", 32797, True, True),
-])
-def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatch, preset, n, soft, resident):
+def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=False):
     graph, admission, reports = _trial(n)
     clock = SimpleNamespace(now=monotonic())
     clock.monotonic = clock.perf_counter = lambda: clock.now
@@ -74,6 +68,11 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
             plan, request = admit(variant, cutoff)
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
             clock.now += 0.5 if resident else 3
+            if compare:
+                duration = 0.3 if variant[0] == 'balanced_default' else 0.07
+                return plan, [dict(row, bfs_seconds=duration, _execution_counts=dict(
+                    row['_execution_counts'], pid=10 * len(launches) + rank))
+                              for rank, row in enumerate(reports)]
             return plan, reports
 
         selection = choose(end, probe)
@@ -84,8 +83,19 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     choice = distributed_launch.profile_external_execution(
         graph, 'native', envs, preset, 'balanced_default', inventory, cluster,
         clock.now + 110, dense_domains={}, counts_output=output, soft_deadline_capable=soft,
-        geometry_by_arm={'balanced_default': (1, 64)},
+        geometry_by_arm=dict.fromkeys(envs, (1, 64)),
     )
+    return graph, output, choice, launches, broadcast
+
+
+@pytest.mark.parametrize("preset,n,soft,resident", [
+    ("maxmemory", 131101, False, False),
+    ("balanced", 32797, False, False),
+    ("balanced", 32797, True, False),
+    ("balanced", 32797, True, True),
+])
+def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatch, preset, n, soft, resident):
+    graph, output, choice, launches, broadcast = _select_counts(tmp_path, monkeypatch, preset, n, soft, resident)
     assert launches == ['balanced_default']
     proof, held = choice['evidence'], choice['completed_counts']
     assert proof['status'] == 'SMALL_NATIVE_COMPLETE' and proof['selected_external_trial'] == 0
@@ -131,6 +141,43 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     assert sorted(states['current']) == [[x, 1] for x in range(n - 29, n)]
     assert states['previous_small'] == []
     assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_PILOT'
+    assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+
+
+def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch):
+    graph, output, choice, launches, broadcast = _select_counts(
+        tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=True)
+    assert launches == ['balanced_default', 'capacity_default']
+    proof, held = choice['evidence'], choice['completed_counts']
+    assert proof['status'] == 'MEASURED' and proof['scope'] == 'FULL_BFS'
+    assert proof['selected'] == 'capacity_default' and proof['selected_external_trial'] == 1
+    assert 'states_json' not in json.dumps(broadcast)
+    publish = distributed_launch.publish_external_counts
+    peer = tmp_path / 'peer'
+    publish(graph, peer, broadcast['evidence'], broadcast['completed_counts'], rank=1, preset='balanced')
+    assert not peer.exists()
+    for change in (dict(scope='MATCHED_PREFIX'), dict(selected_external_trial=0), dict(reused=True),
+                   dict(timing_basis='two_round_mean_native_seconds'), dict(selected_admitted_batches=[1, 1])):
+        with pytest.raises(NativeSelectionError):
+            publish(graph, output, dict(proof, **change), held, rank=0, preset='balanced')
+    for change in (dict(backend='different'), dict(states_json='{}'), dict(trial=0)):
+        with pytest.raises(NativeSelectionError):
+            publish(graph, output, proof, dict(held, **change), rank=0, preset='balanced')
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, proof, held, rank=0, preset='maxmemory')
+    with monkeypatch.context() as pressure:
+        available = len(held['states_json'].encode())
+        pressure.setattr('shutil.disk_usage', lambda _: SimpleNamespace(free=available))
+        with pytest.raises(RuntimeError, match='HOST_DISK_ADMISSION_FAILED'):
+            publish(graph, output, proof, held, rank=0, preset='balanced')
+    assert not output.exists()
+    report = publish(graph, output, proof, held, rank=0, preset='balanced')
+    assert report == _receipt(output, graph.digest())
+    assert report['rank_worker_pids'] == [20, 21] and report['bfs_seconds'] == 0.07
+    assert report['layer_sizes'] == proof['matched_layer_sizes']
+    assert sorted(json.loads((output / 'states.json').read_text())['current']) == [
+        [x, 1] for x in range(131072, 131101)]
+    assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_MEASURED_PILOT'
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
 
 

@@ -1306,8 +1306,11 @@ class Cluster:
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
                     if completed_counts is not None:
+                        measured_winner = (not save_all_states and preset == "balanced"
+                                           and execution.get("status") == "MEASURED"
+                                           and completed_counts.get("candidate") == selected)
                         if (reused is not None or selected != choice["selected"] or not geometry
-                                or selected != "balanced_default"
+                                or (selected != "balanced_default" and not measured_winner)
                                 or ("archive_output" if save_all_states else "counts_output") not in geometry_options):
                             raise RuntimeError("EXTERNAL_PILOT_PUBLICATION_MISMATCH")
                     elif reused is None and (geometry is not None or balanced_dense_env is not None):

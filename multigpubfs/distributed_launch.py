@@ -534,8 +534,38 @@ def _merge_external_counts(graph, plan, reports, *, archive_staging=None):
     return {'report': report, 'states_json': json.dumps(states)}
 
 
+def _measured_counts_trial(selection, key, index):
+    """A full native timing must identify the actual winning external launch."""
+    from .execution_selection import _seconds
+    from .preset_policy import _FULL_REASONS
+
+    compared = selection.get('compared_seconds', {})
+    if (selection.get('status') != 'MEASURED' or selection.get('scope') != 'FULL_BFS'
+            or selection.get('timing_basis') != 'native_seconds' or selection.get('reused')
+            or not key or type(index) is not int or index < 0
+            or selection.get('selected') != key or selection.get('balanced_reference') != key
+            or type(selection.get('selected_external_trial')) is not int or selection['selected_external_trial'] != index
+            or not isinstance(compared, dict) or len(compared) < 2 or not _seconds(compared.get(key))
+            or any(not selection.get(k) for k in ('selected_rank_geometry', 'selected_admitted_batches',
+                                                   'selected_admitted_queue_capacities'))):
+        return None
+    rows = [r for r in selection.get('attempts', ()) if r.get('external_trial') == index
+            and not r.get('reused_full_pilot')]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if (row.get('candidate') != key or row.get('scope') != 'FULL_BFS'
+            or row.get('comparison_excluded') or row.get('reason') not in _FULL_REASONS
+            or row.get('native_seconds') != compared[key]
+            or row.get('layer_sizes') != selection.get('matched_layer_sizes')
+            or any(row.get(k) != selection['selected_' + k] for k in (
+                'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
+        return None
+    return row
+
+
 def publish_external_counts(graph, output, selection, completed_counts, *, rank, preset='maxmemory'):
-    """Publish the selected first full result, without a second traversal or a speed claim."""
+    """Publish the completed reference or measured winner without another traversal."""
     from copy import deepcopy
     from .execution_selection import _seconds, confirms_execution
     from .production_selection import NativeSelectionError
@@ -543,15 +573,26 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
     report = completed_counts['report']
     # Older private handoffs only retained a maxmemory counts result.
     legacy = 'maxmemory' if selection.get('final_round_skipped') == 'CAPACITY_COUNTS_LAUNCH_DOMINATED' else None
-    if (selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('reused')
-            or selection.get('selected') != 'balanced_default' or selection.get('selected_external_trial') != 0
-            or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
+    measured = selection.get('status') == 'MEASURED'
+    if measured:
+        trial = _measured_counts_trial(selection, completed_counts.get('candidate'), completed_counts.get('trial'))
+        if (preset != 'balanced' or trial is None or report.get('status') != 'COMPLETE'
+                or report.get('reason') != trial['reason'] or report.get('layer_sizes') != trial['layer_sizes']
+                or report.get('backend') != completed_counts.get('backend')):
+            raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
+    else:
+        if (selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('selected') != 'balanced_default'
+                or selection.get('selected_external_trial') != 0 or not selection.get('attempts')
+                or 'trial' in completed_counts):
+            raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
+        trial = selection['attempts'][0]
+    if (selection.get('reused') or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
             or selection.get('requested_result_contract') != 'LAYER_COUNTS'
             or preset not in ('maxmemory', 'balanced') or selection.get('completed_pilot_preset', legacy) != preset
             or not selection.get('selected_rank_geometry')
-            or report.get('graph_digest') != graph.digest()
+            or report.get('graph_digest') != graph.digest() or report.get('state_archive') is not None
             or not confirms_execution(deepcopy(selection), report)
-            or selection['attempts'][0].get('native_seconds') != _seconds(report.get('bfs_seconds'))):
+            or trial.get('native_seconds') != _seconds(report.get('bfs_seconds'))):
         raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
     # Cluster.serve discards its local counts directory after each command.
     # Only the coordinator publishes files and consumes the merged snapshots.
@@ -563,13 +604,22 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
         if output.exists():
             raise FileExistsError(output)
         output.parent.mkdir(parents=True, exist_ok=True)
+        if measured:
+            import shutil
+
+            # Only rank zero writes these two small JSON files. The final
+            # public receipt also includes the completed selection evidence.
+            required = len(raw) + len(json.dumps(dict(report, execution_selection=selection), indent=2).encode())
+            if shutil.disk_usage(output.parent).free < required:
+                raise RuntimeError('HOST_DISK_ADMISSION_FAILED: measured external counts')
         with tempfile.TemporaryDirectory(dir=output.parent, prefix='.bfs-first-') as temporary:
             held = Path(temporary) / 'result'
             held.mkdir()
             (held / 'states.json').write_bytes(raw)
             (held / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
             held.rename(output)
-    selection.update(production_result_source='COMPLETED_EXTERNAL_PILOT', speed_status='UNVERIFIED',
+    source = 'COMPLETED_EXTERNAL_MEASURED_PILOT' if measured else 'COMPLETED_EXTERNAL_PILOT'
+    selection.update(production_result_source=source, speed_status='UNVERIFIED',
                      production_performance_status='UNVERIFIED')
     return report
 
@@ -607,6 +657,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     retain_counts = (preset in ('balanced', 'maxmemory') and retained_output is not None
                      and world > 1 and 'balanced_default' in environments
                      and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in environments['balanced_default'])
+    retain_winner = (retain_counts and preset == 'balanced' and not save_all_states
+                     and local_probe is None and not admitted_fallback)
     resident = None
     # Rank placement, worker startup settings and the segmented communicator
     # generation are checked independently by Cluster and by the native rank.
@@ -628,6 +680,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         compact_geometry = None
         coordinator_states = None
         held_archive = None
+        counts_label = None
 
         def admit_cold(variant, cutoff):
             key, depth, soft_deadline = variant
@@ -671,12 +724,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
             request = {'recipe': key, 'native_config': config, 'soft_deadline': soft_deadline}
-            if retain_counts and not trial_plans and key == 'balanced_default':
+            if ((retain_counts and not trial_plans and key == 'balanced_default')
+                    or (retain_winner and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in env)):
                 request['retain_counts'] = True
             return plan, request
 
         def launch(label, request, cutoff):
-            nonlocal held_archive
+            nonlocal held_archive, counts_label
             from contextlib import nullcontext
 
             # Never charge two archives against the same rank's disk quota.
@@ -688,13 +742,21 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             segment_rows = request['native_config'].get('segment_rows')
             if segment_rows is not None:
                 env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
-            storage = (tempfile.TemporaryDirectory(dir=archive_directory, prefix='archive-arm-')
-                       if save_all_states else nullcontext(directory))
+            # Reading states.json and the receipt completes before the rank
+            # ACK. Counts-only output need not occupy disk across candidates.
+            if save_all_states:
+                storage = tempfile.TemporaryDirectory(dir=archive_directory, prefix='archive-arm-')
+            elif retain_winner:
+                storage = tempfile.TemporaryDirectory(dir=directory, prefix='counts-arm-')
+            else:
+                storage = nullcontext(directory)
             trial_options = {'resident_launch': cluster.launch_rank} if resident is not None else {}
             if request.get('retain_counts'):
                 from .host_memory import admit
 
                 trial_options['counts_host_memory'] = admit(graph, world, True, retained_output)
+                if rank == 0 and retain_winner:
+                    counts_label = label
             with sample_local_peak((device,), env) as sample:
                 with storage as arm_directory:
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
@@ -722,7 +784,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
         def choose(end, probe):
             nonlocal compact_geometry, coordinator_states
-            first_counts = completed_counts = None
+            first_counts = completed_counts = fastest = None
             schedule = None
             if preset == 'balanced' and local_probe is None and certified_layers is None:
                 verify = (not save_all_states and fallback == 'balanced_default'
@@ -742,15 +804,20 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                              and certified_layers is None)
 
             def collect(key, target, depth, arm_end):
-                nonlocal first_counts
+                nonlocal first_counts, fastest, counts_label
                 if key not in environments and local_probe is not None:
                     return local_probe(key, target, depth, arm_end)
                 cutoff = time.perf_counter() + max(0.0, arm_end - time.monotonic())
                 cooperative = (soft_deadline and depth is not None
                                and environments[key].get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
+                counts_label = None
                 trial = probe((key, depth, cooperative), cutoff)
                 if trial is None:
                     raise ExternalTrialUnavailable('MISSING_RANK_REPORT')
+                if counts_label is not None:
+                    # Every rank's immutable ACK has been collected. Do not
+                    # retain the snapshots in the store for the whole portfolio.
+                    store.release_prefix(f'{counts_label}/reaped/')
                 plan, reports = trial
                 result = _execution_prefix(plan, reports)
                 if certified_layers:
@@ -786,8 +853,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset':
                     check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
                 result['external_trial'] = len(trial_plans)
+                first_counts = None
                 if retain_counts and not trial_plans and key == 'balanced_default' and result['status'] == 'COMPLETE':
                     first_counts = (plan, reports)
+                # One bounded full result, chosen only for retention. The
+                # selector still compares every admissible plan as usual.
+                seconds = result.get('bfs_seconds')
+                if (retain_winner and result['status'] == 'COMPLETE' and seconds is not None
+                        and (fastest is None or seconds < fastest[0])
+                        and all(r.get('_execution_counts') for r in reports)
+                        and len(json.dumps(reports)) <= 64 << 20):
+                    fastest = (seconds, key, result['external_trial'], reports)
                 # All ranks proved the same backend in _pilot_evidence. A
                 # bitmap launch also carries legacy HASH sizing in rank_plans.
                 trial_plans.append((plan, result.get('backend')))
@@ -884,12 +960,23 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 evidence['completed_pilot_preset'] = preset
                 coordinator_states = completed_counts['states_json']
                 choice['completed_counts'] = {'report': completed_counts['report']}
+            elif (fastest is not None and geometry and fastest[1:3] == (selected, selected_trial)
+                  and _measured_counts_trial(evidence, selected, selected_trial) is not None):
+                # Merge only this exact successful trial, using the original
+                # native plan (including its prelaunch owner map).
+                completed_counts = _merge_external_counts(graph, trial_plans[selected_trial][0], fastest[3])
+                evidence.update(completed_pilot_preset=preset, requested_result_contract='LAYER_COUNTS',
+                                pilot_result_contract='LAYER_COUNTS')
+                coordinator_states = completed_counts['states_json']
+                choice['completed_counts'] = dict(report=completed_counts['report'], candidate=selected,
+                                                  trial=selected_trial, backend=backend)
             return choice
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
                     if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
-        signature = hashlib.sha256(json.dumps([preset, save_all_states, context, resident is not None, retain_counts],
+        signature = hashlib.sha256(json.dumps([preset, save_all_states, context, resident is not None,
+                                               retain_counts, retain_winner],
                                               sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
         try:
