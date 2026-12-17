@@ -50,6 +50,10 @@ def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, 
     assert evidence["status"] == "INCONCLUSIVE" and result["geometry"] is None
     assert evidence["attempts"][0]["external_trial_failure"]["reason"] == "MISSING_RANK_REPORT"
     assert distributed_launch._external_launch_schedule([inventory[0]] * 2, candidates, domains, {}, None) is None
+    # A long control round trip does not rule out a cheaper ranked push.
+    remote = distributed_launch._external_launch_schedule(
+        inventory, candidates, domains, {}, None, control_seconds=0.18, admission_candidate=baseline)
+    assert remote["candidates"] == [baseline, sparse] and "admission_depth" not in remote
 
 
 @pytest.mark.parametrize("outcome", ["committed", "deadline", "wrong_prefix", "late"])

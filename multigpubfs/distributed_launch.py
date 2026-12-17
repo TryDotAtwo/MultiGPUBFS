@@ -427,15 +427,7 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
     if len(hosts) < 2 or len(candidates) < 2:
         return None
     reference = next((key for key in candidates if admission_only_execution_eligible(key)), None)
-    if (control_seconds >= SLOW_EXTERNAL_CONTROL_SECONDS and reference is not None
-            and reference == admission_candidate):
-        # Two fresh communicators can consume the entire selection budget
-        # before either produces a report. Verify the requested reference
-        # once, without treating a single expansion as a throughput sample.
-        return {"evidence_key": "external_launch_schedule", "candidates": [reference],
-                "node_count": len(hosts), "reason": "HIGH_LATENCY_PREFIX_ADMISSION",
-                "remote_control_seconds": control_seconds, "admission_depth": 1}
-    if reference is None or len(candidates) == 2:
+    if reference is None:
         return None
     controls = _comparison_controls(candidates, excluded=excluded)
     eligible = [key for key in candidates if key != reference and key not in controls
@@ -443,7 +435,17 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
     challenger = _balanced_coordinate_probe(eligible, dense_domains, dense_recipes, route_geometry="requested")
     if challenger is None:
         challenger = next((key for key in ("ranked_dense_product", "ranked_dense") if key in eligible), None)
-    if challenger is None:
+    # Remote control latency alone cannot price the traversal. A ranked
+    # challenger can finish much earlier than its segmented reference.
+    if (challenger is None and control_seconds >= SLOW_EXTERNAL_CONTROL_SECONDS
+            and reference == admission_candidate):
+        # Two fresh communicators can consume the entire selection budget
+        # before either produces a report. Verify the requested reference
+        # once, without treating a single expansion as a throughput sample.
+        return {"evidence_key": "external_launch_schedule", "candidates": [reference],
+                "node_count": len(hosts), "reason": "HIGH_LATENCY_PREFIX_ADMISSION",
+                "remote_control_seconds": control_seconds, "admission_depth": 1}
+    if challenger is None or len(candidates) == 2:
         return None
     return {"evidence_key": "external_launch_schedule", "candidates": [reference, challenger],
             "node_count": len(hosts), "reason": "COLD_MULTINODE_REFERENCE_AND_CERTIFIED_PUSH"}
