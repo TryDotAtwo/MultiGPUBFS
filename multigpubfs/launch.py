@@ -532,7 +532,7 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
          'csr_resident_workers':resident}
 
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -1325,6 +1325,14 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   def pilot_timeout_error():
    return PilotWallDeadline() if soft_profile else RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
   spawned_unix=[];soft_ms_by_rank=[]
+  if _path_targets is not None and _path_deadline is not None:
+   # Placement and fresh graph admission share the path query's deadline.
+   # Decline before creating a rank directory. Zero on the wire is unlimited.
+   seconds=int(_path_deadline-time.perf_counter())
+   if seconds<=0:
+    from .path_search import _path_preflight_stop
+    return _path_preflight_stop('WORK_DEADLINE',len(devices),_path_window,reason='TIME_LIMIT')
+   max_seconds=seconds if max_seconds is None else min(max_seconds,seconds)
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   history_root=None
   if _path_targets is not None:

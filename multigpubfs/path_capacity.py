@@ -7,6 +7,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 
 
 _REPLAY = "mapped-index"
+_PRESEED = "REPLAN_BEFORE_SEED"
 _PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
            "MGBFS_SEGMENT_MAX_RANK_STATES", "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES")
 
@@ -14,7 +15,10 @@ _PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES
 def window_root(root, receipt):
     # No rename/copy or partially replaced rank directory. Both generations
     # belong to the query's temporary directory until the writer is done.
-    if receipt.get("path_capacity_recovery", {}).get("selected_attempt") == 1:
+    history = receipt.get("path_capacity_recovery", {})
+    # Refused graph plans never created a directory. Their first real
+    # launch and the owner-file service both use the original location.
+    if history.get("selected_attempt") == 1 and history.get("mode") != _PRESEED:
         return Path(root) / _REPLAY
     return root
 
@@ -135,16 +139,27 @@ def _prefer_replay(first, second, window, target_count, generator_count):
 
     if second.get("native_path_admission"):
         return False
+    if first.get("native_path_admission"):
+        # There is no earlier rank layout, checked depth or witness. Only
+        # the requested segmented path contract constrains the first job.
+        expected = "SEGMENTED_BATCH_HASH" if window is None else "SEGMENTED_LAYER_BATCH_HASH"
+        if second.get("native_storage") != expected or second.get("native_exchange") != "COMPACT_PACKET":
+            raise RuntimeError("PATH_CAPACITY_REPLAY_CONTRACT")
+        if window is None:
+            _validate_native_nearest_receipt(second, target_count, generator_count)
+        elif len(second["ranks"]) != len(first["ranks"]):
+            raise RuntimeError("PATH_CAPACITY_REPLAY_RANKS")
+        return True
     for key in ("native_storage", "native_exchange", "native_state_bytes"):
         if second.get(key) != first.get(key):
             raise RuntimeError("PATH_CAPACITY_REPLAY_CONTRACT")
     if window is None:
         status, distance, _, _, _, depth = _validate_native_nearest_receipt(second, target_count, generator_count)
         confirmed = first["search_confirmed_through_depth"]
-        if distance is not None and distance <= confirmed:
+        if distance is not None and confirmed is not None and distance <= confirmed:
             raise RuntimeError("PATH_CAPACITY_REPLAY_DISTANCE")
         return status in ("COMPLETE", "UNREACHABLE") or distance is not None or (
-            depth is not None and depth > confirmed)
+            depth is not None and (confirmed is None or depth > confirmed))
 
     # The owner cuts can change at live admission. Compare global counts on
     # every overlapping layer, not rank-local row addresses or their order.
@@ -161,67 +176,95 @@ def _prefer_replay(first, second, window, target_count, generator_count):
         if old[:overlap] != new[:overlap]:
             raise RuntimeError("PATH_CAPACITY_REPLAY_LAYERS")
     depth = second["graph_completed_through_depth"]
-    return depth is not None and (depth > first["graph_completed_through_depth"]
-                                  or second["status"] == "COMPLETE" and depth == first["graph_completed_through_depth"])
+    confirmed = first["graph_completed_through_depth"]
+    return depth is not None and (confirmed is None or depth > confirmed
+                                  or second["status"] == "COMPLETE" and depth == confirmed)
 
 
 def recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
                  generator_count, remaining, launch, window_d_min=None, rank=0, store=None):
     """Return a single complete generation of search evidence, never a splice."""
-    from .path_search import _validate_native_nearest_receipt
+    from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
+    from .path_search import _PATH_MEMORY_REFUSALS, _path_preflight_stop, _validate_native_nearest_receipt
 
-    if (first.get("status") != "INCOMPLETE" or first.get("stop_reason") != "CUDA_MEMORY"
-            or first.get("native_path_admission")):
+    if first.get("status") != "INCOMPLETE" or first.get("stop_reason") != "CUDA_MEMORY":
         return first
-    history = {"mode": "RESTART_FROM_SEED", "attempts": [_attempt(first)], "selected_attempt": 0}
+    nearest = window is None
+    refusal = first.get("native_path_admission")
+    before_seed = refusal is not None
+    if before_seed:
+        # Locally the typed exception preceded creation of the job directory.
+        # Externally rank zero broadcast the same refusal before issuing any
+        # rank command. Never reinterpret an ordinary rank failure as either.
+        mode = _PATH_SEGMENTED_NEAREST if nearest else _PATH_SEGMENTED_WINDOW
+        code = refusal.get("native_code") if isinstance(refusal, dict) else None
+        if (world < 2 or env.get(mode) != "1" or not isinstance(code, str) or code not in _PATH_MEMORY_REFUSALS
+                or first != _path_preflight_stop(code, world, window)):
+            return first
+        if Path(output).exists():
+            raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
+    history = {"mode": _PRESEED if before_seed else "RESTART_FROM_SEED",
+               "attempts": [_attempt(first)], "selected_attempt": 0}
 
     def blocked(reason):
         return dict(first, path_capacity_recovery=dict(history, blocked=reason))
 
-    nearest = window is None
     expected = "SEGMENTED_BATCH_HASH" if nearest else "SEGMENTED_LAYER_BATCH_HASH"
-    if (first.get("native_storage") != expected or first.get("native_exchange") != "COMPACT_PACKET"
-            or world < 2):
+    if not before_seed and (first.get("native_storage") != expected
+                            or first.get("native_exchange") != "COMPACT_PACKET" or world < 2):
         return blocked("PATH_STORAGE_UNSUPPORTED")
-    if nearest:
-        _, distance, _, _, _, depth = _validate_native_nearest_receipt(first, target_count, generator_count)
-        if distance is not None or depth is None:
+    if nearest and not before_seed:
+        _, distance, *_ = _validate_native_nearest_receipt(first, target_count, generator_count)
+        # A successful collective can report RESOURCE during the first
+        # target lookup. Explicit null means no depth checked, even zero.
+        if distance is not None or "search_confirmed_through_depth" not in first:
             return blocked("NO_UNRESOLVED_COMMITTED_PREFIX")
-    else:
+    elif not before_seed:
         depth = first.get("graph_completed_through_depth")
-        if depth is None or len(first["ranks"]) != world:
+        if "graph_completed_through_depth" not in first or len(first["ranks"]) != world:
             return blocked("NO_COMMITTED_CSR")
         # Only the bidirectional CSR carries min_length on the native wire.
         # Before the nearest proof's d_min a forward CSR has no words to emit.
         # With no proof, keep the remaining time for the first generation.
         first_length = window.get("min_length", window_d_min)
-        if remaining() is not None and (
+        if depth is not None and remaining() is not None and (
             type(first_length) is not int or not depth < first_length <= window["max_length"]
         ):
             return blocked("PRESERVE_WINDOW_OUTPUT_DEADLINE")
-    observation = _observation(native, env, output, window, remaining)
+    # No earlier CSR, even at length zero, competes with a first launch
+    # for space or output time. Keep the submitted window budget.
+    retained_window = None if before_seed else window
+    observation = _observation(native, env, output, retained_window, remaining)
     if store is None:
-        plan = _proposal([observation] * world, window, first, bidirectional)
+        plan = _proposal([observation] * world, retained_window, first, bidirectional)
     else:
         # All ranks enter from the same merged receipt. One node's RAM or
         # disk refusal prevents every rank from entering the next collective.
         store.put(f"path-replan/observation/{rank}", observation)
         if rank == 0:
             rows = [store.get(f"path-replan/observation/{i}") for i in range(world)]
-            store.put("path-replan/plan", _proposal(rows, window, first, bidirectional))
+            store.put("path-replan/plan", _proposal(rows, retained_window, first, bidirectional))
         plan = store.get("path-replan/plan")
     if "blocked" in plan:
         return blocked(plan["blocked"])
-    replay = launch(Path(output) / _REPLAY, plan)
+    if before_seed:
+        plan = dict(plan, window=window)
+    folder = Path(output) if before_seed else Path(output) / _REPLAY
+    host_budget = int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+    replay = launch(folder, plan)
     if replay is None:
+        history["attempts"].append(dict(status="NOT_LAUNCHED", stop_reason="TIME_LIMIT",
+                                        requested_hash_host_bytes_per_arena=host_budget))
         return blocked("WORK_DEADLINE")
     attempt = _attempt(replay)
-    attempt["requested_hash_host_bytes_per_arena"] = int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+    attempt["requested_hash_host_bytes_per_arena"] = host_budget
     history["attempts"].append(attempt)
     if not nearest:
         attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
         history["lineage_peak_upper_bound_bytes"] = sum(
             sum(row["lineage_peak_bytes_by_rank"]) for row in history["attempts"])
+    if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
+        return blocked("WORK_DEADLINE")
     use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
     history["selected_attempt"] = int(use_replay)
     return dict(replay if use_replay else first, path_capacity_recovery=history)

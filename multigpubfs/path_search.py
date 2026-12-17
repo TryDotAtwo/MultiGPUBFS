@@ -152,13 +152,17 @@ def _empty_native_path_receipt(stop_reason=None):
                 stop_reason=stop_reason, d_min=None, target_index=None, generator_ids=[])
 
 
+_PATH_MEMORY_REFUSALS = frozenset((
+    "NATIVE_PATH_WORKSPACE_HEADROOM", "GENERIC_DISTRIBUTED_HEADROOM",
+    "GENERIC_DISTRIBUTED_NO_CAPACITY", "GENERIC_VRAM_HEADROOM", "GENERIC_VRAM_CAPACITY",
+))
+
+
 def _path_memory_refusal(error):
     # Only structured graph-plan failures before launch. Empty bounds, invalid
     # geometry, rank failures and teardown errors must remain errors.
-    return (error.native_code in (
-        "NATIVE_PATH_WORKSPACE_HEADROOM", "GENERIC_DISTRIBUTED_HEADROOM",
-        "GENERIC_DISTRIBUTED_NO_CAPACITY", "GENERIC_VRAM_HEADROOM", "GENERIC_VRAM_CAPACITY",
-    ) and error.retained_rank_output is None and error.drained_rank_output is None)
+    return (error.native_code in _PATH_MEMORY_REFUSALS
+            and error.retained_rank_output is None and error.drained_rank_output is None)
 
 
 def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
@@ -192,11 +196,15 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         try:
             return run_graph(graph, folder, **request)
         except NativeGraphAdmissionError as error:
-            if not _path_memory_refusal(error):
+            # A path rank does not issue a retirement certificate. Its
+            # launch directory rules out a clean graph-plan refusal even
+            # if a later error happens to carry the same memory code.
+            if not _path_memory_refusal(error) or (
+                    request["memory_preset"] == "maxmemory" and Path(folder).exists()):
                 raise
             return _path_preflight_stop(error.native_code, world, request.get("_path_window"))
 
-    if options["memory_preset"] != "maxmemory":
+    if options["memory_preset"] != "maxmemory" or options.get("capacity") is not None:
         return run(output, options)
 
     def remaining():
@@ -204,7 +212,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
 
     env = options["_native_env"]
     seconds = remaining()
-    if (world > 1 and (seconds is None or seconds > 0) and options.get("capacity") is None
+    if (world > 1 and (seconds is None or seconds > 0)
             and (env.get(_PATH_SEGMENTED_NEAREST) == "1" or env.get(_PATH_SEGMENTED_WINDOW) == "1")):
         inventory = resident_path_inventory(options["executable"], options["devices"], env,
                                             30 if seconds is None else min(30, seconds))
@@ -218,7 +226,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                 return _path_preflight_stop("WORK_DEADLINE", world, options.get("_path_window"), reason="TIME_LIMIT")
             options = dict(options, max_seconds=seconds)
             if initial is not None:
-                request = dict(options, _native_env=dict(env, **initial["env"]))
+                request = dict(options, _native_env=dict(env, **initial["env"]), _path_deadline=deadline)
                 return record_initial_path_index(run(output, request), initial)
 
     first = run(output, options)
@@ -227,7 +235,8 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         seconds = remaining()
         if seconds is not None and seconds <= 0:
             return None
-        request = dict(options, _native_env=dict(options["_native_env"], **plan["env"]), max_seconds=seconds)
+        request = dict(options, _native_env=dict(options["_native_env"], **plan["env"]),
+                       max_seconds=seconds, _path_deadline=deadline)
         if plan["window"] is not None:
             request["_path_window"] = plan["window"]
         return run(folder, request)

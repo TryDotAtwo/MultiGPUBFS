@@ -16,7 +16,8 @@ from multigpubfs.graph_definition import GraphDefinition
 
 @pytest.fixture
 def resources(monkeypatch):
-    info = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
+    info = dict(segmented24_v1=True, segmented32_v2=True, segmented_memory_presets_v1=True,
+                segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
                 graph_path_segmented_nearest_v1=True, graph_path_segmented_window_v1=True)
     monkeypatch.setattr(launch, "_native_key_info", lambda *args: info)
     monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 128 << 20))
@@ -32,7 +33,7 @@ def _nearest(*, found=False, reason="CUDA_MEMORY"):
                 d_min=1 if found else None, target_index=0 if found else None, generator_ids=[0] if found else [])
 
 
-@pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission"])
+@pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission", "unprobed"])
 def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch, resources, scenario):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -46,6 +47,8 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
         calls.append(options)
         if len(calls) == 1:
             output.mkdir()
+            if scenario == "unprobed":
+                return dict(_nearest(), search_confirmed_through_depth=None)
             return _nearest(reason="TIME_LIMIT" if scenario == "timeout" else "CUDA_MEMORY")
         assert options["_path_bidirectional"] and options["_path_targets"] == [(1, 0)]
         assert options["devices"] == (0, 1) and 0 < options["max_seconds"] <= calls[0]["max_seconds"]
@@ -59,13 +62,14 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
     result = path_search.solve(
         graph, targets=[[1, 0]], direction="bidirectional", output=tmp_path, max_seconds=60,
         preset="balanced" if scenario == "balanced" else "maxmemory", native=("mgbfs", resources, (0, 1), True))
-    assert len(calls) == (2 if scenario in {"replay", "admission"} else 1)
+    assert len(calls) == (2 if scenario in {"replay", "admission", "unprobed"} else 1)
     assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
-    if scenario == "replay":
+    if scenario in {"replay", "unprobed"}:
         assert result.status == "COMPLETE" and result.report["d_min"] == 1
         assert [row["generator_ids"] for row in result.iter_paths()] == [[0]]
         history = result.report["path_capacity_recovery"]["nearest"]
-        assert [a["search_confirmed_through_depth"] for a in history["attempts"]] == [0, 1]
+        assert [a["search_confirmed_through_depth"] for a in history["attempts"]] == [
+            None if scenario == "unprobed" else 0, 1]
     else:
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0
         if scenario == "admission":
@@ -118,10 +122,11 @@ def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset,
 
 def _window(output, depth, *, first_target=0):
     replies = []
+    layers = 0 if depth is None else depth + 1
     for rank in range(2):
         root = output / f"rank-{rank}"
         root.mkdir(parents=True)
-        for d in range(depth + 1):
+        for d in range(layers):
             hit = rank == 0 and d >= first_target
             (root / f"{d}.targets").write_bytes(pack("<QQ", 0, 0) if hit else b"")
             if d:
@@ -131,13 +136,138 @@ def _window(output, depth, *, first_target=0):
                 (csr / "edges").write_bytes(pack("<QIIQII", 0, 0, 0, 0, 0, 1) if rank == 0 else b"")
         replies.append(dict(
             native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET", native_state_bytes=8,
-            graph_completed_through_depth=depth, layer_rows=[1 - rank] * (depth + 1),
-            lineage_peak_bytes=512, lineage_csr_bytes=64 * depth,
+            graph_completed_through_depth=depth, layer_rows=[1 - rank] * layers,
+            lineage_peak_bytes=512, lineage_csr_bytes=64 * max(0, layers - 1),
             status="COMPLETE" if depth == 2 else "INCOMPLETE", stop_reason=None if depth == 2 else "CUDA_MEMORY"))
     return path_search._agree_window_receipts(replies, max_length=2)
 
 
-@pytest.mark.parametrize("scenario", ["complete", "shallower", "disk_limit", "deadline", "row_enospc", "footer_enospc"])
+@pytest.mark.parametrize("case", ["nearest", "window", "both-refused", "balanced"])
+def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, resources, case):
+    pytest.importorskip("pyarrow")
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    window = case == "window"
+    if window:
+        resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
+    graph = (GraphDefinition.permutation([[0], [0]], [7]) if window
+             else GraphDefinition.permutation([[1, 0], [1, 0]], [0, 1]))
+    calls = []
+
+    def run(graph, output, **options):
+        if window and options["_path_window"] is None:
+            return dict(status="COMPLETE", stop_reason=None, d_min=0, target_index=0, generator_ids=[])
+        assert not output.exists()
+        calls.append((output, options))
+        if len(calls) == 1:
+            raise NativeGraphAdmissionError("admission", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+        assert output == calls[0][0]
+        assert 0 < options["max_seconds"] <= calls[0][1]["max_seconds"]
+        assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        if case == "both-refused":
+            raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
+        if window:
+            assert options["_path_window"] == calls[0][1]["_path_window"] == dict(max_length=2, disk_budget=4096)
+            return _window(output, 2)
+        return dict(_nearest(found=True), generator_ids=[1])
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[[7]] if window else [[1, 0]], goal_mode="window" if window else "nearest",
+        extra_steps=2 if window else 0, output=tmp_path, max_seconds=60, max_lineage_bytes=8192,
+        preset="balanced" if case == "balanced" else "maxmemory", native=("mgbfs", resources, (0, 1), True))
+    report = result.report
+    if case == "balanced":
+        assert len(calls) == 1 and "path_capacity_recovery" not in report
+        assert result.status == "INCOMPLETE" and report["search_confirmed_through_depth"] is None
+        return
+    history = report["path_capacity_recovery"]["window" if window else "nearest"]
+    assert history["mode"] == "REPLAN_BEFORE_SEED" and len(calls) == len(history["attempts"]) == 2
+    refused, retry = history["attempts"]
+    assert refused["native_path_admission"]["launched"] is False
+    assert refused["graph_completed_through_depth" if window else "search_confirmed_through_depth"] is None
+    if case == "both-refused":
+        assert history["selected_attempt"] == 0
+        assert retry["native_path_admission"]["native_code"] == "GENERIC_DISTRIBUTED_HEADROOM"
+        assert result.status == "INCOMPLETE" and report["search_confirmed_through_depth"] is None
+        assert report["completed_through_length"] is report["d_min"] is None and not list(result.iter_paths())
+        return
+    assert history["selected_attempt"] == 1 and result.status == "COMPLETE"
+    assert report["completed_through_length"] == (2 if window else 1)
+    expected = [(), (0,), (1,), (0, 0), (0, 1), (1, 0), (1, 1)] if window else [(1,)]
+    assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
+
+
+@pytest.mark.parametrize("case", ["rank-directory", "retained", "drained", "transport"])
+def test_path_rank_failure_is_not_a_preseed_refusal(tmp_path, monkeypatch, resources, case):
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    calls = []
+
+    def run(graph, output, **options):
+        calls.append(output)
+        if case == "transport":
+            raise RuntimeError("NCCL_FAILED")
+        error = NativeGraphAdmissionError("rank failed", "GENERIC_DISTRIBUTED_HEADROOM")
+        if case == "rank-directory":
+            output.mkdir()
+        else:
+            setattr(error, case + "_rank_output", output)
+        raise error
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    with pytest.raises(RuntimeError, match="NCCL_FAILED|rank failed"):
+        path_search._launch_native_path(
+            GraphDefinition.permutation([[1, 0]], [0, 1]), tmp_path / "rank", deadline=None,
+            devices=(0, 1), executable="native", _native_env=resources, memory_preset="maxmemory",
+            _path_bidirectional=False, _path_targets=[(1, 0)], max_seconds=None)
+    assert calls == [tmp_path / "rank"]
+
+
+def test_path_preseed_retry_charges_the_second_local_admission(tmp_path, monkeypatch, resources):
+    from multigpubfs import generic_session, host_memory, nccl_preflight
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    output = tmp_path / "ranks"
+    now = 0.0
+    admissions = []
+
+    def query(command, env, **kwargs):
+        nonlocal now
+        assert command[1] == "graph-info"
+        admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
+        if len(admissions) == 1:
+            return subprocess.CompletedProcess(command, 1, "", json.dumps(
+                dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
+        # A positive budget before admission becomes less than one wire second.
+        now = 9.5
+        config = dict(graph_digest=graph.digest(), devices=[0, 1],
+                      plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
+        return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
+
+    monkeypatch.setattr(host_memory, "admit", lambda *args, **kwargs: {})
+    monkeypatch.setattr(launch, "native_runtime", lambda *args, **kwargs: ("native", {}))
+    monkeypatch.setattr(launch, "_fresh_loopback_packet_address", lambda: "127.0.0.1:12345")
+    monkeypatch.setattr(nccl_preflight, "prepare", lambda native, devices, env, *args: (env, None))
+    monkeypatch.setattr(launch, "native_query", query)
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, perf_counter=lambda: now))
+    monkeypatch.setattr(path_search, "perf_counter", lambda: now)
+    monkeypatch.setattr(generic_session, "launch_group_selection", lambda *args: pytest.fail("late rank launch"))
+    result = path_search._launch_native_path(
+        graph, output, devices=(0, 1), executable="native", _native_env=resources, memory_preset="maxmemory",
+        _path_bidirectional=False, _path_targets=[(1, 0)], backend="generic", autotune=False, shards=1,
+        deadline=10, max_seconds=10)
+    assert not output.exists() and admissions == [None, str(16 << 20)]
+    assert result["search_confirmed_through_depth"] is None
+    history = result["path_capacity_recovery"]
+    assert history["blocked"] == "WORK_DEADLINE" and history["selected_attempt"] == 0
+    assert history["attempts"][1]["stop_reason"] == "TIME_LIMIT"
+    assert history["attempts"][1]["native_path_admission"]["launched"] is False
+
+
+@pytest.mark.parametrize("scenario", [
+    "complete", "shallower", "disk_limit", "deadline", "row_enospc", "footer_enospc", "uncommitted",
+])
 def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, resources, scenario):
     pq = pytest.importorskip("pyarrow.parquet")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
@@ -145,7 +275,7 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
     calls = []
     faults = []
     fail_output = scenario.endswith("_enospc")
-    replay_complete = scenario == "complete" or fail_output
+    replay_complete = scenario in {"complete", "uncommitted"} or fail_output
     if fail_output:
         # Keep the default row-group cap. The failure is on the extension
         # of the recovered CSR, after both one-step labels were written.
@@ -172,8 +302,11 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
         if calls[-1] is None:
             return dict(status="COMPLETE", stop_reason=None, d_min=0, target_index=0, generator_ids=[])
         if len(calls) == 2:
-            return _window(output, 1)
-        assert (output.parent / "rank-0" / "1.csr" / "edges").is_file()
+            return _window(output, None if scenario == "uncommitted" else 1)
+        if scenario == "uncommitted":
+            assert output.name == "mapped-index" and (output.parent / "rank-0").is_dir()
+        else:
+            assert (output.parent / "rank-0" / "1.csr" / "edges").is_file()
         assert calls[-1]["disk_budget"] == 4096 - 512
         return _window(output, 2 if replay_complete else 0)
 
@@ -181,13 +314,15 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
     result = path_search.solve(
         graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
         native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if scenario == "disk_limit" else 8192,
-        max_seconds=60 if scenario == "deadline" else None)
+        max_seconds=60 if scenario in {"deadline", "uncommitted"} else None)
     assert len(calls) == (3 if replay_complete or scenario == "shallower" else 2)
     assert result.report["nearest_witness"] == dict(target_index=0, generator_ids=[])
     assert result.report["d_min"] == 0
-    assert result.report["completed_through_length"] == (2 if scenario == "complete" else 1)
+    assert result.report["completed_through_length"] == (2 if scenario in {"complete", "uncommitted"} else 1)
     recovery = result.report["path_capacity_recovery"]["window"]
     assert recovery["selected_attempt"] == int(replay_complete)
+    if scenario == "uncommitted":
+        assert recovery["attempts"][0]["graph_completed_through_depth"] is None
     if fail_output:
         assert faults == [2]
         assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "OUTPUT_LIMIT"
@@ -197,7 +332,7 @@ def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, res
         assert not list(tmp_path.glob(".*.tmp"))
     words = [tuple(row["generator_ids"]) for row in result.iter_paths()]
     expected = [(), (0,), (1,)]
-    if scenario == "complete":
+    if scenario in {"complete", "uncommitted"}:
         expected.extend([(0, 0), (0, 1), (1, 0), (1, 1)])
     assert sorted(words) == sorted(expected)
 
@@ -244,14 +379,15 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop",
-    "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof",
+    "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
-    window = scenario in {"forward_window", "window_without_proof"}
+    before_seed = scenario == "preseed_window"
+    window = before_seed or scenario in {"forward_window", "window_without_proof"}
 
     warm = dict(device=0, free_bytes=3 << 30, nccl_warmed=True,
                 additional_reserve_bytes=256 << 20, cold_additional_reserve_bytes=2 << 30)
@@ -271,6 +407,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert command[1] == "graph-plan"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(256 << 20)
+        if before_seed and len(admissions) == 1:
+            return subprocess.CompletedProcess(command, 1, "", json.dumps(
+                dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
         config = dict(graph_digest=graph.digest(), additional_reserve_bytes=256 << 20,
                       plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
         return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
@@ -284,8 +423,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         root.mkdir()
         if window:
             assert env["MGBFS_SEGMENT_WINDOW_V1"] == "1"
-            depth = len(jobs) - 1
-            assert config["path_window"] == dict(max_length=1, disk_budget=4096 - depth * 512)
+            depth = 1 if before_seed else len(jobs) - 1
+            assert config["path_window"] == dict(max_length=1, disk_budget=4096 - (len(jobs) - 1) * 512)
             receipt = dict(native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET",
                            native_state_bytes=8, graph_completed_through_depth=depth, layer_rows=[1] * (depth + 1),
                            lineage_peak_bytes=512, lineage_csr_bytes=64 * depth,
@@ -322,7 +461,13 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         path_window_d_min=1 if scenario == "forward_window" else None)
     if window:
         history = result["path_capacity_recovery"]
-        if scenario == "forward_window":
+        if before_seed:
+            assert history["mode"] == "REPLAN_BEFORE_SEED"
+            assert admissions == [None, str(16 << 20)] and jobs == admissions[1:]
+            assert "production/config" not in records and "path-replay/config" in records
+            assert history["selected_attempt"] == result["graph_completed_through_depth"] == 1
+            assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query"
+        elif scenario == "forward_window":
             assert records["identity/0"]["path_window_d_min"] == 1
             assert jobs == admissions == [None, str(16 << 20)]
             assert history["selected_attempt"] == result["graph_completed_through_depth"] == 1
