@@ -399,6 +399,7 @@ impl SegmentedDistributedBfs {
         out["hash_index_mapped_host_opt_in"] =
             (self.hash_index_placement.mapped_host_limit_bytes != 0).into();
         out["hash_snapshot_installations"] = self.hash_snapshot_installations.into();
+        out["hash_snapshot_suffix_rebuilds"] = self.hash_snapshot_suffix_rebuilds.into();
         out["hash_snapshot_storage_evictions"] = self.hash_snapshot_storage_evictions.into();
         out["hash_snapshot_rebuild_peak_bytes"] = self.hash_snapshot_rebuild_peak_bytes.into();
         out["hash_snapshot_mapped_peak_bytes"] = self.hash_snapshot_mapped_peak_bytes.into();

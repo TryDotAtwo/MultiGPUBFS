@@ -887,6 +887,37 @@ pub(crate) fn snapshot_rebuild_admission(
     }
 }
 
+const APPEND_SNAPSHOT_SLOTS: u32 = 3;
+
+/// At the directory limit, keep the older snapshots and extend only the
+/// newest one. Replacing one entry costs no additional lookup. The two
+/// candidate lengths include every run of the snapshot being replaced.
+pub(crate) fn append_suffix_candidates(
+    indexed: u32,
+    total: u32,
+    snapshots: u32,
+    newest: u32,
+    limit: u32,
+) -> Option<(u32, [Option<u32>; 2])> {
+    if snapshots != APPEND_SNAPSHOT_SLOTS || newest == 0 || indexed <= newest {
+        return None;
+    }
+    let first = indexed - newest;
+    let tail = total.checked_sub(indexed)?;
+    let allowed_tail = limit.checked_sub(snapshots)?;
+    if tail <= allowed_tail {
+        return None;
+    }
+    // All new runs for amortization, or as many as fit in a smaller
+    // rebuild while bringing searches back under the hard bound.
+    let largest = total - first;
+    let smaller = newest + (tail / 2).max(tail - allowed_tail);
+    Some((
+        first,
+        [Some(largest), (smaller < largest).then_some(smaller)],
+    ))
+}
+
 /// Two amortized rebuild sizes for the oldest uncovered append-only runs.
 /// Only spend a directory slot once the live lookup exceeds its bound.
 pub(crate) fn append_tail_snapshot_candidates(
@@ -895,10 +926,9 @@ pub(crate) fn append_tail_snapshot_candidates(
     snapshots: u32,
     limit: u32,
 ) -> [Option<u32>; 2] {
-    const SNAPSHOT_SLOTS: u32 = 3;
     let tail = total - indexed;
     let searched = tail + snapshots;
-    if searched <= limit || snapshots >= SNAPSHOT_SLOTS {
+    if searched <= limit || snapshots >= APPEND_SNAPSHOT_SLOTS {
         return [None, None];
     }
     let minimum = (searched - limit + 1).max(2);
@@ -955,4 +985,25 @@ fn append_tail_snapshot_keeps_the_existing_prefix_and_reduces_the_lookup_to_its_
     );
     assert_eq!(append_tail_snapshot_candidates(8, 14, 2, 8), [None, None]);
     assert_eq!(append_tail_snapshot_candidates(8, 15, 3, 8), [None, None]);
+}
+
+#[cfg(test)]
+#[test]
+fn append_suffix_preserves_every_run_and_the_search_limit() {
+    // Snapshots cover [0, 6), [6, 10), [10, 14). Both rebuilds leave
+    // the first two views intact and at most five raw runs after the third.
+    let (first, sizes) = append_suffix_candidates(14, 20, 3, 4, 8).unwrap();
+    assert_eq!((first, sizes), (10, [Some(10), Some(7)]));
+    for size in sizes.into_iter().flatten() {
+        assert!(first + size >= 14 && first + size <= 20);
+        assert!(3 + 20 - (first + size) <= 8);
+    }
+    assert_eq!(append_suffix_candidates(14, 19, 3, 4, 8), None);
+    assert_eq!(append_suffix_candidates(14, 20, 3, 4, 2), None);
+    assert_eq!(append_suffix_candidates(14, 20, 2, 4, 8), None);
+    assert_eq!(append_suffix_candidates(14, 13, 3, 4, 8), None);
+    assert_eq!(
+        append_suffix_candidates(u32::MAX - 1, u32::MAX, 3, 4, 3),
+        Some((u32::MAX - 5, [Some(5), None]))
+    );
 }

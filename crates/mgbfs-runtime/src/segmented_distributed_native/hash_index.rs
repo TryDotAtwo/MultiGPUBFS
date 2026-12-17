@@ -323,7 +323,9 @@ impl SegmentedDistributedBfs {
                 };
                 let replace_append_prefix = !rolling && snapshot.is_some();
                 let snapshot = if !rolling && snapshot.is_none() {
-                    self.build_append_tail_snapshot(shard)?
+                    let (snapshot, replace_newest) = self.build_append_tail_snapshot(shard)?;
+                    extend_last = replace_newest;
+                    snapshot
                 } else {
                     snapshot
                 };
@@ -353,6 +355,9 @@ impl SegmentedDistributedBfs {
                         .pop()
                         .ok_or("SEGMENTED_HASH_SERIES_BANK_ORDER")?;
                     self.remaining_bytes += previous.storage.device_bytes();
+                    if !rolling {
+                        self.hash_snapshot_suffix_rebuilds += 1;
+                    }
                 }
                 item.snapshots.push(snapshot);
                 item.snapshot_rebuild_seconds += started.elapsed().as_secs_f64();
@@ -400,20 +405,40 @@ impl SegmentedDistributedBfs {
     // budget or CUB's row limit even though the oldest uncovered runs still
     // fit. Adding one exact series preserves the indexed prefix and restores
     // the bound without paying for another copy of the indexed rows.
-    fn build_append_tail_snapshot(&mut self, shard: usize) -> Result<Option<HashSeriesSnapshot>> {
+    fn build_append_tail_snapshot(
+        &mut self,
+        shard: usize,
+    ) -> Result<(Option<HashSeriesSnapshot>, bool)> {
         let item = self.hash_shards[shard]
             .as_ref()
             .ok_or("SEGMENTED_HASH_DIRECTORY_MISSING")?;
         let limit = self
             .hash_lookup_limit
             .ok_or("SEGMENTED_HASH_SERIES_LIMIT")?;
-        let first = item.replaced_runs();
-        let runs = crate::segmented_history::append_tail_snapshot_candidates(
-            first,
+        let indexed = item.replaced_runs();
+        let slots = item.snapshots.len() as u32;
+        let newest = item.snapshots.last().map_or(0, |s| s.view.replaced_runs);
+        let suffix = crate::segmented_history::append_suffix_candidates(
+            indexed,
             item.host_count,
-            item.snapshots.len() as u32,
+            slots,
+            newest,
             limit,
         );
+        let (first, runs) = if let Some(range) = suffix {
+            if item.snapshots.last().map(|s| s.bank) != Some(0) {
+                return Err("SEGMENTED_HASH_SERIES_BANK_ORDER".into());
+            }
+            range
+        } else {
+            let counts = crate::segmented_history::append_tail_snapshot_candidates(
+                indexed,
+                item.host_count,
+                slots,
+                limit,
+            );
+            (indexed, counts)
+        };
         for count in runs.into_iter().flatten() {
             let (bank, covered, rows) = self.hash_prefix_summary(shard, first, count)?;
             if bank != 0 || covered != count {
@@ -422,13 +447,15 @@ impl SegmentedDistributedBfs {
             if rows == 0 || rows >= 0x7fffffff {
                 continue;
             }
+            // Never reclaim the old suffix here. The full lookup stays valid
+            // until the replacement's gather, sort and prefix writes drain.
             if let Some(snapshot) =
                 self.build_hash_series_snapshot(shard, rows as u32, first, count, bank, false)?
             {
-                return Ok(Some(snapshot));
+                return Ok((Some(snapshot), suffix.is_some()));
             }
         }
-        Ok(None)
+        Ok((None, false))
     }
 
     fn build_hash_series_snapshot(

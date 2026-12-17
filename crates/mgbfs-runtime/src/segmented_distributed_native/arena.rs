@@ -3557,6 +3557,7 @@ impl SegmentedDistributedBfs {
             hash_lookup_directory_runs: Default::default(),
             hash_snapshot_timed_lookups: 0,
             hash_snapshot_installations: 0,
+            hash_snapshot_suffix_rebuilds: 0,
             hash_snapshot_mapped_host_installations: 0,
             hash_snapshot_device_migrations: 0,
             hash_snapshot_migrated_device_bytes: 0,

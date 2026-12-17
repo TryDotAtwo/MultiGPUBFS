@@ -2051,6 +2051,7 @@ pub struct SegmentedDistributedBfs {
     hash_lookup_directory_runs: HashLookupDirectorySeries,
     hash_snapshot_timed_lookups: u64,
     hash_snapshot_installations: u64,
+    hash_snapshot_suffix_rebuilds: u64,
     hash_snapshot_mapped_host_installations: u64,
     hash_snapshot_device_migrations: u64,
     hash_snapshot_migrated_device_bytes: u64,
