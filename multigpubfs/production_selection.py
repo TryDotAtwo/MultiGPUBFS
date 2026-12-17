@@ -9,7 +9,18 @@ class NativeSelectionError(RuntimeError):
     def __init__(self, selection, reason):
         self.selection = selection
         self.reason = reason
-        super().__init__(f"NATIVE_SELECTION_REFUSED {selection.get('selected')!r}: {reason}")
+        selected = selection.get("selected")
+        detail = ""
+        if reason == "NOT_IN_ADMITTED_CATALOG":
+            # Keep the selector's reason separate from the original admission.
+            # Only a proved pilot refusal can trigger a maxmemory retry here.
+            exclusion = (selection.get("excluded") or {}).get(selected)
+            if isinstance(exclusion, dict):
+                detail = "".join(f" {key}={exclusion[key]}" for key in ("status", "native_code")
+                                 if exclusion.get(key))
+                if not exclusion.get("native_code") and exclusion.get("reason"):
+                    detail += f" admission={str(exclusion['reason']).splitlines()[0][:180]}"
+        super().__init__(f"NATIVE_SELECTION_REFUSED {selected!r}: {reason}{detail}")
 
 
 def require_native_selection(selection, admitted):

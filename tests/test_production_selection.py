@@ -62,6 +62,15 @@ def test_local_measured_owner_refusal_preserves_native_error(tmp_path, monkeypat
                                         tmp_path, "balanced", monotonic() + 5)
 
 
+def test_empty_catalog_explains_preflight_without_inventing_a_pilot():
+    exclusion = dict(status="NATIVE_ADMISSION_REFUSED", native_code="GENERIC_DISTRIBUTED_HEADROOM")
+    selection = dict(selected="current", candidates=[], attempts=[], excluded={"current": exclusion})
+    with pytest.raises(NativeSelectionError, match="native_code=GENERIC_DISTRIBUTED_HEADROOM") as refused:
+        require_native_selection(selection, {"current": False})
+    assert refused.value.reason == "NOT_IN_ADMITTED_CATALOG"
+    assert refused.value.selection is selection and not selection["attempts"]
+
+
 def test_failed_pilot_cannot_authorize_an_unobserved_plan():
     attempt = dict(candidate="current", reason="ExternalTrialUnavailable",
                    external_trial_failure=dict(index=0, reason="RANK_EXIT"))

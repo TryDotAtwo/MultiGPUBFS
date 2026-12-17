@@ -242,6 +242,12 @@ the API call for 131,101 states took 17.88 s with 18 pilots and 2.15 s
 with one. Physical peaks were unchanged. The retained native traversal took
 18.37 ms compared with 15.51 ms previously and sent more data.
 
+The [external-rank version on the same host](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/b87cfe493af95ab5820539071fae8dbee9d1456d/docs/acceptance/2026-12-17-external-counts-cost-3060)
+used two processes. It took 24.36 s with 18 trials and 2.64 s with one.
+For counts, only the coordinator publishes the merged terminal snapshots.
+The selection records `production_result_source="COMPLETED_EXTERNAL_PILOT"`.
+The two-rank measurement covers a single host.
+
 In a [warmed two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-maxmemory-archive-cost-3060),
 the API call for a 131,101-state archive took 60.71 s before this change
 and 7.06 s after it. The native traversal itself took 0.115 and 0.123 s.
@@ -265,6 +271,9 @@ exception exposes `capacity_attempts`. Archive retries check current output
 quotas. External archive publication also verifies every rank index and a
 single matching seed across the ranks. Explicit plans and `balanced`
 propagate the refusal immediately.
+When preflight excludes the requested reference, `NativeSelectionError`
+includes the admission status and native code if available. Inspect
+`error.selection["excluded"]` for the reasons for each excluded plan.
 In the [two-rank experiment](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6c1a5a904191acf9d07d3c956e6061cf97c7e0ac/docs/acceptance/2026-12-17-cluster-preseed-3060),
 both counts and archive jobs completed all 12 layers after the holder
 released memory. This establishes recovery under transient pressure.
