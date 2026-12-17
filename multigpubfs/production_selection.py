@@ -351,7 +351,7 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
             or mapped != replace(hybrid, memory=replace(
                 memory, workers=replace(memory.workers, hash_index_vram_bytes="0")))):
         return None
-    risk = _cold_restart_risk(inventory)
+    risk = _cold_restart_risk(inventory, isolated_archive=save_all_states)
     if not risk or any(type(row.get("physical_free_bytes")) is not int for row in inventory):
         return None
     # Use the weakest physical headroom even if a worker reports additional

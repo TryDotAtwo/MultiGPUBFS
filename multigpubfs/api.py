@@ -1946,7 +1946,9 @@ class BfsSession:
                                     status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED",
                                     selected=warm_hash["candidate"] if warm_hash else "current",
                                     candidates=candidates, excluded=excluded, attempts=[],
-                                    pilot_skip_reason="COLD_COMMUNICATOR_RESERVE_EXCEEDS_FREE_MEMORY",
+                                    pilot_skip_reason=("ISOLATED_ARCHIVE_LOW_HEADROOM"
+                                                       if "isolated_archive_margin_bytes" in warm_reference[0]
+                                                       else "COLD_COMMUNICATOR_RESERVE_EXCEEDS_FREE_MEMORY"),
                                     resident_admission_by_rank=warm_reference,
                                 )
                                 if warm_hash:

@@ -120,7 +120,7 @@ def _attempt(result):
     return attempt
 
 
-def _cold_restart_risk(inventory):
+def _cold_restart_risk(inventory, *, isolated_archive=False):
     """A stopped packet epoch may retire NCCL. Assess the cold reserve at today's free bytes."""
     ranks = []
     for rank, item in enumerate(inventory):
@@ -133,7 +133,18 @@ def _cold_restart_risk(inventory):
             return None
         ranks.append(dict(rank=rank, free_bytes=free, warm_reserve_bytes=warm, cold_reserve_bytes=cold,
                           warm_headroom_bytes=free - warm, cold_reserve_shortfall_bytes=max(0, cold - free)))
-    return ranks if any(row["cold_reserve_shortfall_bytes"] for row in ranks) else None
+    if any(row["cold_reserve_shortfall_bytes"] for row in ranks):
+        return ranks
+    if isolated_archive:
+        # An extra isolated CUDA context and route queues still need space
+        # above the communicator reserve. Use one bounded warm margin as a
+        # scheduling hint only. Never subtract it from production capacity.
+        for row in ranks:
+            row["isolated_archive_margin_bytes"] = min(256 << 20, row["warm_reserve_bytes"])
+            row["cold_headroom_bytes"] = row["free_bytes"] - row["cold_reserve_bytes"]
+        if any(r["cold_headroom_bytes"] < r["isolated_archive_margin_bytes"] for r in ranks):
+            return ranks
+    return None
 
 
 def _warm_queue_cap(risk, world, generators, elements, bidirectional, minimum):

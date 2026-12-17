@@ -62,6 +62,9 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
                       cold_additional_reserve_bytes=2048 << 20) for i in range(2)]
     if case == "narrow":
         inventory[1]["physical_free_bytes"] = 320 << 20
+    if archive:
+        for row in inventory:
+            row.update(free_bytes=2112 << 20, physical_free_bytes=2112 << 20)
 
     def prepare(arm):
         options, worker = arm.memory.compile_launch(env)
@@ -98,7 +101,12 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     assert plans == [("32768", None), ("2048", "0")]
     assert evidence["estimated_queue_bytes"] <= evidence["queue_budget_bytes"]
     assert evidence["queue_capacity"] == arm.memory.launch_options["queue_capacity"] == 32768
-    assert risk[0]["cold_reserve_shortfall_bytes"] == 256 << 20
+    if archive:
+        assert risk[0]["cold_reserve_shortfall_bytes"] == 0
+        assert risk[0]["cold_headroom_bytes"] == 64 << 20
+        assert risk[0]["isolated_archive_margin_bytes"] == 256 << 20
+    else:
+        assert risk[0]["cold_reserve_shortfall_bytes"] == 256 << 20
     assert control in recovery_candidates(selected, {**configs, selected: arm}, admitted, {},
                                           stop="SEGMENT_MEMORY_BUDGET")
     assert not configs[control].memory.launch_options
