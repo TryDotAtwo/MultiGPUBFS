@@ -1441,7 +1441,12 @@ class Cluster:
             if rank == 0:
                 if any(self.store.get(label + f"/{peer}", deadline=deadline) != vote for peer in range(world)):
                     raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
-                retry = bool(pending and not refusal and capacity_stop(result) and (end is None or remaining() > 0))
+                # A unanimous pre-seed memory refusal retires that generation
+                # only. Keep the last committed result and re-admit the next
+                # distinct storage plan under the same work deadline.
+                retry = bool(pending and capacity_stop(result)
+                             and (refusal is None or refusal in EXECUTION_MEMORY_REFUSALS)
+                             and (end is None or remaining() > 0))
                 self.store.put(label, retry, deadline=deadline)
             return self.store.get(label, deadline=deadline)
 

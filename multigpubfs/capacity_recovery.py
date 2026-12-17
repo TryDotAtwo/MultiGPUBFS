@@ -480,6 +480,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     for candidate in pending:
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
         if deadline is not None and remaining <= 0:
+            blocked = "WORK_DEADLINE"
             break
         arm = configs[candidate]
         launch_options = {}
@@ -514,6 +515,11 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                                        or (trial / "report.json").exists()):
                     raise
                 attempts.append(dict(candidate=candidate, status="REFUSED", reason=exc.native_code))
+                # The original committed stop still authorizes the remaining
+                # alternatives. Only a fully retired pre-seed generation can
+                # be followed by another live admission.
+                if exc.drained_rank_output == trial.absolute() and readmit is not None:
+                    continue
                 break
             check_overlap(report, result)
             attempts.append(attempt_record(candidate, result))

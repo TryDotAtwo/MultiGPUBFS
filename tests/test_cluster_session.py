@@ -716,7 +716,7 @@ def _external_rank_archive(root, graph, rank, report):
 
 
 @pytest.mark.parametrize("case", [
-    "complete", "shallower", "refused", "native-refusal", "balanced", "timeout", "disagree",
+    "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-rollback", "archive-stale-ack",
     "archive-registry", "counts-registry",
 ])
@@ -733,6 +733,11 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     first = "balanced_default" if preset == "balanced" else "capacity_default"
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
+    after_refusal = case == "native-refusal-next"
+    warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
+    available = {first, "ranked_dense"}
+    if after_refusal:
+        available.add("balanced_default")
     archive = case.startswith("archive-")
     if case.endswith("-registry"):
         from multigpubfs import profile_selection
@@ -762,7 +767,11 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
         "graph_state_archive_rank_budget_v1": archive,
     })
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *_: {"native": "bin", "cuda": "lib"})
-    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", lambda *_a, **_k: hashed)
+
+    def resolve(_graph, arm_preset, *_args, **_kwargs):
+        return warp if after_refusal and arm_preset == "balanced" else hashed
+
+    monkeypatch.setattr(memory_admission, "resolve_traversal_memory", resolve)
     monkeypatch.setattr(memory_admission, "automatic_dense", lambda *_a, **_k: (dense, (24, False)))
     launches = [[], []]
     admissions = []
@@ -770,19 +779,23 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     def preflight(_graph, _native, candidates, inventory, *_args, **_kwargs):
         admissions.append([row["free_bytes"] for row in inventory])
         if len(admissions) == 1:
-            assert {first, "ranked_dense"} <= candidates.keys()
-            return {k: k in (first, "ranked_dense") for k in candidates}, {}
+            assert available <= candidates.keys()
+            return {k: k in available for k in candidates}, {}
+        if after_refusal and len(admissions) == 3:
+            assert list(candidates) == ["balanced_default"]
+            return {"balanced_default": True}, {}
         assert list(candidates) == ["ranked_dense"]
         return {"ranked_dense": case != "refused"}, {}
 
     def profile(*_args, candidates, **_kwargs):
         assert not case.endswith("-registry")
-        assert set(candidates) == {first, "ranked_dense"}
+        assert set(candidates) == available
         return {"selected": first, "evidence": {"status": "MEASURED", "selected": first, "candidates": candidates,
                                                "cpu_prefix": {"layer_sizes": layers[:2]}}}
 
     def inventory(_cluster, _native, _env, rank, *, timeout=60):
-        return {"device": rank, "free_bytes": (6 if launches[rank] else 8) << 30, "physical_free_bytes": 8 << 30,
+        free = (8, 6, 5)[len(launches[rank])]
+        return {"device": rank, "free_bytes": free << 30, "physical_free_bytes": 8 << 30,
                 "additional_reserve_bytes": 0, "cold_additional_reserve_bytes": 0}
 
     def run(_graph, output, *, device, memory_backend, **options):
@@ -796,8 +809,11 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             detail = dict(reason="hash_lookup_series_limit", completed_depth=2, series=65, limit=64)
             return dict(status="INCOMPLETE", reason="TIME_LIMIT" if case == "timeout" else "RESOURCE_10",
                         layer_sizes=layers[:3], segment_memory_by_rank=[{"resource_detail": detail}, {}])
-        assert memory_backend == dense.backend
-        if case == "native-refusal":
+        if after_refusal and len(launches[device]) == 3:
+            assert (memory_backend, options["segment_strategy"]) == (warp.backend, "warp")
+        else:
+            assert memory_backend == dense.backend
+        if len(launches[device]) == 2 and (case == "native-refusal" or after_refusal):
             from multigpubfs.process_control import NativeGraphAdmissionError
 
             assert options["_external_recover_preseed"] is True
@@ -891,6 +907,21 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 return
         assert case not in ("disagree", "archive-rollback", "archive-stale-ack")
         assert not peers[0]._execution_profiles
+        if after_refusal:
+            recovery = report["capacity_recovery"]
+            assert [row["candidate"] for row in recovery["attempts"]] == [first, "ranked_dense", "balanced_default"]
+            assert recovery["attempts"][0]["capacity_stop"] == "HASH_SERIES_LIMIT"
+            assert recovery["attempts"][1] == dict(candidate="ranked_dense", status="REFUSED",
+                                                    reason="DENSE_BITMAP_NO_VRAM")
+            assert recovery["selected"] == report["execution_selection"]["selected"] == "balanced_default"
+            assert recovery["status"] == report["status"] == "COMPLETE" and report["layer_sizes"] == layers
+            assert admissions == [[free << 30] * 2 for free in (8, 6, 5)]
+            for group in launches:
+                assert [step["segment_strategy"] for step in group] == ["batch", "atomic", "warp"]
+                assert [gpu["free_bytes"] for gpu in group[2]["_external_inventory"]] == [5 << 30] * 2
+            tokens = [[step["_external_attempt_token"] for step in group[1:]] for group in launches]
+            assert tokens[0] == tokens[1] and tokens[0][0] != tokens[0][1]
+            return
         done = case in ("complete", "archive-complete", "archive-registry", "counts-registry")
         backend = dense.backend if done else hashed.backend
         assert report["layer_sizes"] == (layers if done else layers[:3])

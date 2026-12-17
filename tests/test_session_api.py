@@ -2791,7 +2791,8 @@ def test_analytic_discovery_expiry_never_substitutes_a_native_plan(tmp_path, mon
         assert "_xor_orbit" not in graph.__dict__  # Interrupted discovery is not a negative certificate.
 
 
-def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_output(tmp_path):
+@pytest.mark.parametrize("second_stop", ["shallower", "retired_preseed"])
+def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_output(tmp_path, second_stop):
     from dataclasses import replace
     from multigpubfs.capacity_recovery import capacity_stop, local_recovery, check_overlap
     from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
@@ -2826,12 +2827,26 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
         target.mkdir()
         (target / "states.json").write_text(str(len(calls)))
         if arm == arms["hash_index_hybrid"]:
+            if second_stop == "retired_preseed":
+                from multigpubfs.process_control import NativeGraphAdmissionError
+                failure = NativeGraphAdmissionError("live pressure changed", "SEGMENTED_NO_CAPACITY")
+                failure.drained_rank_output = target.absolute()
+                raise failure
             return dict(stop, layer_sizes=[1], segment_memory_by_rank=[
                 dict(resource_detail=dict(completed_depth=0, reason="hash_lookup_series_limit"))])
         return dict(stop, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 8, 17, 5])
 
+    admissions = []
+
+    def readmit(key, arm, quota):
+        admissions.append(key)
+        return True, None
+
     result, plan = local_recovery(output, stop, evidence, arms, dict.fromkeys(arms, True), launch,
-                                  deadline=None, save_all_states=False)
+                                  deadline=None, save_all_states=False, readmit=readmit)
+    assert admissions == ["hash_index_hybrid", "hash_index_mapped"]
+    if second_stop == "retired_preseed":
+        assert result["capacity_recovery"]["attempts"][1]["status"] == "REFUSED"
     assert calls == [arms["hash_index_hybrid"], arms["hash_index_mapped"]]
     assert plan["selected"] == "hash_index_mapped" and plan["speed_status"] == "UNVERIFIED"
     assert result["capacity_recovery"]["status"] == "COMPLETE"
