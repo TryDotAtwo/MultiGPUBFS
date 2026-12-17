@@ -1088,6 +1088,29 @@ def _external_owner_cache_path(graph, baseline, cold, topology, env):
     return None if path is None else path.with_name('external-' + path.name)
 
 
+def _readmit_external_owner(selection, baseline, inventory, shards, capacity, batch, env, graph_plan):
+    """Rank zero returns a plan or the same refusal for every rank."""
+    from .owner_layout import matching_owner_geometry, owner_layout_env
+
+    option = selection["chosen"]
+    pinned = option != "cyclic" or selection["status"] in {
+        "OWNER_LAYOUT_MEASURED_PREFIX_WINNER", "OWNER_LAYOUT_BASELINE_FASTER",
+        "OWNER_LAYOUT_REUSED_MEASURED_PREFIX",
+    }
+    try:
+        if not pinned:
+            return graph_plan("owner-layout-live-baseline", inventory, shards, capacity, batch, env)
+        response = graph_plan("owner-layout-live-alternative", inventory, shards, capacity,
+                              baseline["plan"]["batch"], owner_layout_env(env, option))
+        if "error" in response:
+            return response
+        if not response.get("value") or not matching_owner_geometry(baseline, response["value"]):
+            return {"error": "OWNER_LAYOUT_RESIDENT_GEOMETRY_CHANGED"}
+        return response
+    except (KeyError, TypeError, ValueError, RuntimeError, TimeoutError) as error:
+        return {"error": f"OWNER_LAYOUT_RESIDENT_READMISSION_FAILED {error}"}
+
+
 def _profile_external_owner_layout(graph, store, rank, world, inventory, baseline, startup_deadline,
                                    graph_plan, launch, env, *, native, artifacts, device):
     from .external_pilots import run_owner_trials
@@ -1703,7 +1726,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                                      admit_cold,admit_resident,run_trial,reuse=reuse_batch)
    if owner_auto:
     from .external_pilots import launch_trial
-    from .owner_layout import finalize_owner_layout, matching_owner_geometry, owner_layout_env
+    from .owner_layout import matching_owner_geometry
 
     if admitted_plan is None:
      inventory=inventories('owner-layout-initial')
@@ -1730,21 +1753,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     _checked_owner_environment(graph,native_env,owner_selection,world)
 
     # The profiling children have finished. Measure the normal resident ranks
-    # again before applying the choice. Only rank zero can change the choice.
+    # again before applying the choice. Readmission cannot change the winner.
     live_inventory=inventories('owner-layout-live',refresh=True)
     if rank==0:
-     option=owner_selection['chosen'];selected_plan=None
-     if option!='cyclic' or owner_selection['status']=='OWNER_LAYOUT_REUSED_MEASURED_PREFIX':
-      response=graph_plan('owner-layout-live-alternative',live_inventory,shards,capacity,admitted_plan['plan']['batch'],
-                          owner_layout_env(native_env,option))
-      alternative=response.get('value')
-      if alternative is not None and matching_owner_geometry(admitted_plan,alternative):
-       selected_plan=alternative
-      else:
-       owner_selection=finalize_owner_layout(graph,'cyclic',dict(owner_selection,
-                   status='OWNER_LAYOUT_RESIDENT_READMISSION_UNAVAILABLE'),world)
-     response=({'value':selected_plan} if selected_plan is not None else
-               graph_plan('owner-layout-live-baseline',live_inventory,shards,capacity,batch,native_env))
+     response=_readmit_external_owner(owner_selection,admitted_plan,live_inventory,shards,capacity,
+                                     batch,native_env,graph_plan)
      store.put('owner-layout-production',{'selection':owner_selection,**response})
     production=store.get('owner-layout-production')
     if 'error' in production:raise RuntimeError(production['error'])

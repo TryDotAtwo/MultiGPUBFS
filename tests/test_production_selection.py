@@ -8,6 +8,29 @@ import pytest
 from multigpubfs.production_selection import LocalPilotResult, NativeSelectionError, require_native_selection
 
 
+@pytest.mark.parametrize("admission", ["refused", "changed", "accepted"])
+def test_external_owner_readmission_never_replaces_winner(admission):
+    from multigpubfs.distributed_launch import _readmit_external_owner
+    from multigpubfs.memory_admission import BITMAP_OWNER_LAYOUT_ENV
+
+    requests = []
+    selected = dict(chosen="lex-rank-interval", status="OWNER_LAYOUT_MEASURED_PREFIX_WINNER")
+
+    def query(label, inventory, shards, capacity, batch, env):
+        requests.append((batch, env[BITMAP_OWNER_LAYOUT_ENV[-1]]))
+        if admission == "refused":
+            return dict(error="BITMAP_DOMAIN_NO_VRAM")
+        return dict(value=dict(plan=dict(batch=batch + (admission == "changed"))))
+
+    response = _readmit_external_owner(selected, dict(plan=dict(batch=8192)), [], 1, None, None, {}, query)
+    assert requests == [(8192, "0")] and selected["chosen"] == "lex-rank-interval"
+    if admission == "accepted":
+        assert response["value"]["plan"]["batch"] == 8192
+    else:
+        assert response == dict(error="BITMAP_DOMAIN_NO_VRAM" if admission == "refused"
+                                else "OWNER_LAYOUT_RESIDENT_GEOMETRY_CHANGED")
+
+
 def test_failed_pilot_cannot_authorize_an_unobserved_plan():
     attempt = dict(candidate="current", reason="ExternalTrialUnavailable",
                    external_trial_failure=dict(index=0, reason="RANK_EXIT"))
