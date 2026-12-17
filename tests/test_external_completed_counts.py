@@ -399,6 +399,15 @@ def test_external_quota_prefix_publishes_only_sealed_layers(tmp_path, monkeypatc
     assert report == _receipt(output, graph.digest())
     assert proof['production_result_source'] == 'QUOTA_LIMITED_EXTERNAL_ARCHIVE_PILOT'
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+    # A single saturated GPU cannot certify a partition-independent stop.
+    # With sufficient aggregate payload space we may still change ownership.
+    from multigpubfs.execution_selection import _archive_quota_prefix
+
+    ranks = list(report['segment_memory_by_rank'])
+    ranks[1] = dict(ranks[1], state_archive_disk_budget_bytes=budget + 16 * sum(report['layer_sizes']))
+    assert _archive_quota_prefix(dict(report, segment_memory_by_rank=ranks)) is None
+    ranks[1] = {}
+    assert _archive_quota_prefix(dict(report, segment_memory_by_rank=ranks)) is None
     assert report['status'] == 'INCOMPLETE' and report['layer_sizes'] == list(map(len, layers))
     archive = report['state_archive']
     assert archive['archive_status'] == 'INCOMPLETE' and archive['layer_sizes'] == report['layer_sizes'][:-1]

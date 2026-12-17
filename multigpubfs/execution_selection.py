@@ -3015,8 +3015,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
                         report = launch(candidate, Path(arm) / "result", depth, phase_end)
                         # This is the last point before the private pilot directory is
-                        # removed. Only retain an eligible small full reference. The
-                        # normal prefix, geometry and admission checks still follow.
+                        # removed. Retain a complete result or an archive at
+                        # the proven aggregate limit. Normal checks still follow.
                         capture = capture_archive if save_all_states else capture_counts
                         contract = "STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS"
                         if (capture is not None and allow_small_completion

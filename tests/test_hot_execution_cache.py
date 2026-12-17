@@ -114,8 +114,10 @@ def test_warm_complete_rechecks_only_selected_geometry_before_catalog(tmp_path, 
             assert options["shards"] == 1 and options["_batch"] == 128
             calls.append("production")
         output.mkdir()
-        (output / "states.json").write_text(json.dumps({"current": [[4096, 1]]}))
+        snapshot = json.dumps({"current": [[4096, 1]]}).encode()
+        (output / "states.json").write_bytes(snapshot)
         report = dict(plan(), status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                      states_sha256=sha256(snapshot).hexdigest(),
                       bfs_seconds=0.02, backend="EXPERIMENTAL_SEGMENTED24",
                       segment_memory_by_rank=[dict(segment_strategy="batch", resident_codec="unpacked-soa",
                                                    actual_queue_capacity=queue, admitted_batch=128) for _ in range(2)])
