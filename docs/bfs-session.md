@@ -229,6 +229,19 @@ a confirmed storage stop can trigger another admitted storage plan on the
 same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
+With local automatic `maxmemory` and `save_all_states=True`, a full first
+reference pilot can already supply the requested result. If measured time
+outside native BFS is at least 16 times the traversal time, the selector
+can publish the verified archive directly. Look for
+`final_round_skipped="CAPACITY_ARCHIVE_LAUNCH_DOMINATED"` and
+`production_result_source="COMPLETED_LOCAL_PILOT"`. The result carries no
+comparative speed claim.
+
+In a [warmed two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-maxmemory-archive-cost-3060),
+the API call for a 131,101-state archive took 60.71 s before this change
+and 7.06 s after it. The native traversal itself took 0.115 and 0.123 s.
+The faster call used 44 MiB more per GPU at peak.
+
 A confirmed pilot memory refusal can also trigger a fresh choice, recorded
 in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
 `pilot_stop` identifies the original pilot and its confirmed depth when
@@ -236,7 +249,18 @@ available. Mode `PILOT_REPLAN` means the job made a single production
 attempt. The `attempts` array excludes pilot time in both modes.
 A failed native load, a timeout or a failed output write never authorizes a change of plan.
 If live admission rejects the measured owner map or batch size, the ranks
-report the rejection together and stop before production.
+report the rejection together. A geometry mismatch alone never authorizes a retry.
+
+When production runs out of memory before committing even the start vertex,
+automatic `maxmemory` records a `PRE_SEED` refusal without a depth or state
+count. A retry requires a typed memory refusal before worker launch or
+confirmation that the previous workers have stopped. External count-only
+jobs require agreement across all ranks. If no plan starts, the original
+admission exception exposes `capacity_attempts`. Local archive retries also
+check the current output quota. Explicit plans and `balanced` propagate the
+refusal immediately.
+The [transient pressure experiment](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-preseed-3060)
+shows how to distinguish an admission refusal from a committed prefix.
 
 Each traversal retry starts at the original seed and shares the remaining production
 time. The engine keeps the deepest verified output until a replacement
@@ -248,7 +272,10 @@ does not establish a speed ratio against an incomplete traversal.
 
 For a Batch hash traversal the planner can reduce shards, batch and queue
 sizes, move the exact index to mapped host RAM, or combine both changes.
-Each retry needs a fresh admission on every rank.
+After a device allocation or segment budget stop it can also pair a certified
+packed affine key with a mapped index. Each retry needs a fresh admission
+on every rank. Profile reuse requires evidence for the exact key codec and
+actual host index installations. A mapped scratch buffer alone is insufficient.
 
 For automatic layer counts, a session can remember the recipe that finished
 after a memory stop. On the next identical request it checks the current
@@ -312,7 +339,12 @@ depth is below the proven `d_min`. Once the first generation can emit
 a requested length, the writer keeps the remaining time. Read `d_min`,
 `window_graph_completed_through_length` and `completed_through_length`
 separately to distinguish the shortest distance, available graph and
-committed words.
+committed words. In `maxmemory`, finishing a nonempty length closes its
+Parquet part before the writer begins a longer length. A later disk error
+can leave an incomplete search with valid shorter words. Use
+`completed_through_length` to determine which lengths are fully committed.
+See the [injected disk-full example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-window-enospc-3060)
+for a graph ready through length 19 with output committed through length 18.
 
 Use `compare_preset_runs(balanced, maxmemory)` for paired results on
 the same host, GPU order, graph, start, limits and output contract. It
