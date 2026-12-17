@@ -4402,6 +4402,36 @@ def test_joint_catalog_keeps_supported_direct_controls_and_explicit_settings(blo
         options, dict(settings, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1"))
 
 
+def test_joint_probe_needs_persistent_saturation_and_room_for_both_controls():
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.memory_admission import (
+        DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_CONTROL, DENSE_GENERATION_ARM,
+    )
+
+    group = [DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM]
+    finalists = ["current", "ranked_dense_product", "late"]
+    order = [*finalists, DENSE_GENERATION_ARM, *group]
+    controls = selection._comparison_controls(order)
+    attempt = dict(candidate=DENSE_GENERATION_ARM, scope="FULL_BFS", layer_sizes=[1, 2, 5000, 5000, 1],
+                   dense_generation_shape=[dict(layout="cyclic", action="mixed-radix")] * 2,
+                   generation_staging_rows_by_rank=[512, 1024])
+    screening = dict(attempts=[attempt], screening_deferred_candidates=["late", *group])
+
+    def probe(rows, slots=4, available=order):
+        attempt["generation_transfers"] = dict(limit=65, rows=rows)
+        return selection._joint_delegation_probe(screening, available, finalists, controls, set(finalists[:2]), slots)
+
+    rows = [[2, 0, 1, 512], [3, 0, 1, 512]]
+    scheduled, evidence = probe(rows)
+    assert scheduled == [*finalists[:2], *group, "late"]
+    assert evidence["source_depths"] == [2, 3] and evidence["model_status"] == "SCHEDULING_ONLY"
+    assert probe(rows, slots=3) is None
+    assert probe(rows, available=[k for k in order if k != DENSE_DIRECT_OWNER_CONTROL]) is None
+    assert probe([rows[0], [3, 1, 0, 512]]) is None
+    assert probe([rows[0], [3, 0, 1, 511]]) is None
+    assert probe([]) is None
+
+
 @pytest.mark.parametrize("proof", ["active", "dormant", "foreign-geometry", "wrong-decoder", "missing-peer",
                                    "missing-model", "incomplete", "forced", "producer-policy", "whole-loss"])
 def test_joint_public_selection_requires_actual_joint_work_and_matched_delegation(proof):

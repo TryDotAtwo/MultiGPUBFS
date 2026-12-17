@@ -3272,6 +3272,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         continue
                     attempt["generation_transfers"] = transfers
                     attempt["generation_parent_overlap"] = overlap
+                    if candidate == DENSE_GENERATION_ARM:
+                        attempt["generation_staging_rows_by_rank"] = [
+                            rank["generation_staging_rows"] for rank in report["segment_memory_by_rank"]
+                        ]
                 elif shape is not None and any("generation_parent_format" in rank
                                                for rank in report["segment_memory_by_rank"]):
                     shape = None
@@ -4032,6 +4036,47 @@ def _deferred_final_probe(final_order, finalists, deferred, winner, candidates, 
     return finalists, None
 
 
+def _joint_delegation_probe(screening, final_order, finalists, controls, reusable, slots):
+    """A full delegation buffer can justify measuring migration, never selecting it."""
+    if (DENSE_DIRECT_JOINT_ARM not in screening.get("screening_deferred_candidates", ())
+            or DENSE_DIRECT_JOINT_ARM in finalists):
+        return None
+    attempt = next((row for row in screening["attempts"] if row["candidate"] == DENSE_GENERATION_ARM), None)
+    if (not attempt or attempt.get("comparison_excluded") or attempt.get("reused_full_pilot")
+            or attempt.get("scope") not in ("FULL_BFS", "MATCHED_PREFIX")):
+        return None
+    shape = attempt.get("dense_generation_shape") or ()
+    limits = attempt.get("generation_staging_rows_by_rank") or ()
+    sizes = attempt.get("layer_sizes") or ()
+    heavy = _heavy_prefix_window(sizes)
+    if (not heavy or len(shape) != len(limits) or len(shape) < 2
+            or any(r["action"] != "mixed-radix" or r["layout"] != "cyclic" for r in shape)):
+        return None
+    # _generation_transfers has matched both peers at each committed source
+    # depth. The native pair limit is the smaller of their staging arenas.
+    transfers = _generation_window(attempt.get("generation_transfers"), *heavy)
+    full = {(depth, source, helper, rows) for depth, source, helper, rows in transfers or ()
+            if rows == min(limits[source], limits[helper]) and 2 * rows < sizes[depth]}
+    streak = next((row for row in sorted(full) if (row[0] + 1, *row[1:]) in full), None)
+    if streak is None:
+        return None
+    group = _comparison_group(DENSE_DIRECT_JOINT_ARM, controls)
+    if (not set(group).issubset(final_order)
+            or not {DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_JOINT_CONTROL}.issubset(group)):
+        return None
+    # A deferred arm still owns its unused screening launch. Spend it only
+    # when the complete matched set fits without dropping existing finalists.
+    deferred = set(screening["screening_deferred_candidates"])
+    cohort = list(dict.fromkeys([finalists[0], *(key for key in finalists if key not in deferred),
+                                 *group, *finalists]))
+    if len(set(cohort).difference(reusable)) > slots:
+        return None
+    depth, source, helper, rows = streak
+    return cohort, dict(reason="CONSECUTIVE_SATURATED_DELEGATION", candidates=list(group),
+                        source_depths=[depth, depth + 1], source=source, helper=helper,
+                        rows_per_transfer=rows, model_status="SCHEDULING_ONLY")
+
+
 def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
     """Prioritize one recipe per storage tier without reusable evidence."""
     represented = {COLD_HISTORY_MEDIA[key] for key in (*anchors, *reusable) if key in COLD_HISTORY_MEDIA}
@@ -4414,6 +4459,13 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         for control in _comparison_group(alternate, controls):
             if control in final_order and control not in finalists:
                 finalists.append(control)
+    if bounded_screen and preset == "balanced" and not save_all_states and not has_certified_extension:
+        reusable = {key for key, report in options["completed_pilots"].items()
+                    if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
+        probe = _joint_delegation_probe(screening, final_order, finalists, controls, reusable,
+                                        _cold_pilot_slots(deadline - monotonic()))
+        if probe:
+            finalists, screening["joint_delegation_probe"] = probe
     if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
             and screening.get("scope") == "MATCHED_PREFIX"):
         final_depth = _certified_final_depth(
