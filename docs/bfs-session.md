@@ -295,6 +295,16 @@ packed affine key with a mapped index. Each retry needs a fresh admission
 on every rank. Profile reuse requires evidence for the exact key codec and
 actual host index installations. A mapped scratch buffer alone is insufficient.
 
+A warm group can sometimes run with less free memory than a fresh
+communicator needs. If a pilot reports a headroom refusal and all ranks
+still have a usable warm group, automatic `maxmemory` can admit the
+combined packed key and host index before starting production. See
+`execution_selection.pilot_capacity_replan.warm_placement` for the reserve
+and shortfall by rank. This does not lower the cold reserve. The [fixed
+pressure comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a5d6e245383da4933f47cae46d29a43c66edf718/docs/acceptance/2026-12-17-packed-product-3060)
+reached depth 27 instead of 20 with this placement. Only the independently
+certified product plan completed that input.
+
 For automatic layer counts, a session can remember the recipe that finished
 after a memory stop. On the next identical request it checks the current
 catalog, memory and native launch geometry before running a new BFS.

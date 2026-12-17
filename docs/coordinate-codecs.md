@@ -36,6 +36,31 @@ carry between digits and is not integer addition modulo `p**r`. Coordinate
 tuples can remain exact beyond a scalar ID's range; that does not make an
 unsupported native scalar ABI executable.
 
+## Independent factors inside an affine hull
+
+For a matrix action the automatic planner first looks for independent
+physical blocks. If one block is too large or the coordinates conceal the
+product, `affine_product.py` tries a bounded change of basis. It takes
+independent columns from the shifts and the images of `M_g - I`. In the new
+coordinates it groups all variables read or changed by a single label.
+Every label must act inside one group and fix the other groups.
+
+Projecting a word to the groups gives a lower bound on its length. Joining
+the shortest local words realizes that bound. This proves that distances
+add and layer counts convolve, even for directed factors. The domain in
+the `analytic_matrix_block_product` report counts the reachable product.
+This path may avoid GPU traversal entirely. Use API time for its cost.
+
+The archive restores every row in the original matrix coordinates.
+For enumerated factors the writer can reuse the physical contributions
+of local rows within a bounded table. Each int64 coordinate is reduced
+separately after every addition. Other products use the same physical
+decoder that supplies terminal samples. Both paths share the layer
+commit and disk limit. Original labels remain distinct for path queries.
+
+See the [verified full archive](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/93cf5558e888b2a58c9c14f6476b2d773ff391d4/docs/acceptance/2026-12-17-projected-archive-3060)
+and [larger count-only example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a5d6e245383da4933f47cae46d29a43c66edf718/docs/acceptance/2026-12-17-packed-product-3060).
+
 ## Physical semantics
 
 External states must round-trip through the physical adapter and lie in the
@@ -45,8 +70,8 @@ Only actually reached states may be exported as graph vertices.
 Matrix adapters follow the graph's left multiplication and signed-integer
 wrapping contract before reduction. Prime-field reasoning for odd moduli
 requires proving that the physical multiplication cannot overflow. Composite
-moduli, incompatible local actions and exhausted compilation budgets retain an
-exact fallback. Binary parity is a separate supported case.
+moduli, incompatible local actions and exhausted compilation budgets exclude
+this field codec from selection. Binary parity is a separate supported case.
 
 Column factorization and constant-position masks can reduce ambient algebra
 and physical reconstruction work. They do not further reduce the dimension
