@@ -3012,7 +3012,8 @@ def test_native_maxmemory_preflight_does_not_guess_from_error_text(tmp_path, mon
     assert not (tmp_path / "report.json").exists()
 
 
-def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("peer_disk_refusal", [False, True])
+def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypatch, peer_disk_refusal):
     from multigpubfs import cluster, distributed_launch, host_memory
     from multigpubfs.path_window_files import _committed_files
 
@@ -3021,7 +3022,14 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
 
     def get(key):
         # The second rank has the same identity and hardware.
+        if key == "identity/1" and peer_disk_refusal:
+            return dict(records["identity/0"], window_host_refusal=host_memory.HostDiskAdmissionError.code)
         return records.get(key, records.get(key.removesuffix("/1") + "/0"))
+
+    def admit(*args):
+        if peer_disk_refusal and rank == 1:
+            raise host_memory.HostDiskAdmissionError("window reservation")
+        return {}
 
     def query(command, **options):
         plans.append(command[1])
@@ -3034,7 +3042,7 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
     monkeypatch.setattr(distributed_launch, "ControlStore", lambda *args: store)
     monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *args: {"cuda": "stub"})
     monkeypatch.setattr(distributed_launch, "native_query", query)
-    monkeypatch.setattr(host_memory, "admit", lambda *args: {})
+    monkeypatch.setattr(host_memory, "admit", admit)
     monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
     monkeypatch.setenv("MASTER_PORT", "9000")
     monkeypatch.setenv("WORLD_SIZE", "2")
@@ -3046,8 +3054,9 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
             native_env={"MGBFS_GENERIC_PATH_MAXMEMORY": "1"}, shards=1, capacity=None, max_seconds=None,
             path_targets=[(1, 0)], path_bidirectional=True,
             path_window={"min_length": 1, "max_length": 3, "disk_budget": 1000},
+            path_window_d_min=1,
         ))
-    assert plans == ["graph-plan"] and replies[0] == replies[1]
+    assert plans == ([] if peer_disk_refusal else ["graph-plan"]) and replies[0] == replies[1]
     assert not any(list(_committed_files(item)) for item in replies[0]["ranks"])
     nearest = dict(status="COMPLETE", stop_reason=None, d_min=1, target_index=0, generator_ids=[0])
     result = path_search.solve(
@@ -3055,8 +3064,17 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
         goal_mode="window", direction="bidirectional", extra_steps=2, devices=("rank:0", "rank:1"),
         _native_window_data=(nearest, replies[0], tmp_path, None),
     )
-    assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "CUDA_MEMORY"
-    assert result.report["native_path_admission"]["native_code"] == "GENERIC_DISTRIBUTED_NO_CAPACITY"
+    admission = result.report["native_path_admission"]
+    assert result.status == "INCOMPLETE"
+    if peer_disk_refusal:
+        assert result.report["stop_reason"] == admission["native_code"] == "HOST_DISK_ADMISSION_FAILED"
+        assert admission["host_refusals_by_rank"] == [None, "HOST_DISK_ADMISSION_FAILED"]
+        assert records["finished/0"] and records["finished/1"]
+        assert not admission["launched"]
+    else:
+        assert result.report["stop_reason"] == "CUDA_MEMORY"
+        assert admission["native_code"] == "GENERIC_DISTRIBUTED_NO_CAPACITY"
+    assert result.report["nearest_witness"] == dict(target_index=0, generator_ids=[0])
     assert result.report["d_min"] == 1 and result.report["completed_through_length"] is None
     assert list(result.iter_paths()) == []
 

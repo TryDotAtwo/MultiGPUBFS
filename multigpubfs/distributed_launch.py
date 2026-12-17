@@ -1739,11 +1739,23 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
   path_compact=path_targets is not None and (segmented_nearest or segmented_window or native_env.get(_PATH_COMPACT)=='1')
   if path_compact:
    native_env=_compact_path_env(native,native_env,world,path_bidirectional,external=True)
-  from .host_memory import admit as admit_host, private_tmpfs_history, release_private_tmpfs_history
-  host_memory=admit_host(graph,world,True,output)
-  store.put(f'host-memory/{rank}',host_memory)
-  with tempfile.TemporaryDirectory(prefix=f'mgbfs-rank-{rank}-',dir=output.parent) as directory:
-   temporary=Path(directory);definition=temporary/'graph.json';definition.write_text(graph.to_json())
+  from contextlib import ExitStack
+  from .host_memory import (HostDiskAdmissionError, HostMemoryAdmissionError,
+                            admit as admit_host, private_tmpfs_history, release_private_tmpfs_history)
+  keep_nearest=False
+  if (path_targets is not None and path_window is not None and cluster is not None
+      and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1'):
+   from .path_search import _window_after_nearest
+   keep_nearest=_window_after_nearest(path_window,path_window_d_min)
+  host_refusal=None
+  try:
+   host_memory=admit_host(graph,world,True,output)
+  except (HostDiskAdmissionError,HostMemoryAdmissionError) as error:
+   if not keep_nearest or output.exists():raise
+   host_refusal=error.code
+  else:
+   store.put(f'host-memory/{rank}',host_memory)
+  with ExitStack() as staging:
    artifacts=_native_artifact_hashes(native,native_env)
    if admitted_plan is not None:
     binding=admitted_plan
@@ -1784,13 +1796,37 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      identity['path_segmented_window']=True
    if segmented:
     identity['segmented']=_segmented_environment_identity(native_env,save_all_states=save_all_states)
-   store.put(f'identity/{rank}',identity)
+   # Piggyback the window control reservation on the existing identity
+   # rendezvous. No inventory, graph plan or launch before all ranks agree.
+   vote=dict(identity,window_host_refusal=host_refusal) if keep_nearest else identity
+   store.put(f'identity/{rank}',vote)
    if rank==0:
     peers=[store.get(f'identity/{i}') for i in range(world)]
+    refusals=[]
+    if keep_nearest:
+     if any(not isinstance(v,dict) or 'window_host_refusal' not in v for v in peers):
+      raise RuntimeError('EXTERNAL_WINDOW_HOST_ADMISSION_MISMATCH')
+     peers=[dict(v) for v in peers]
+     refusals=[v.pop('window_host_refusal') for v in peers]
     if any(v!=identity for v in peers):raise RuntimeError('EXTERNAL_GRAPH_NATIVE_OR_PARAMETERS_MISMATCH')
     if identity['cuda'] is None:raise RuntimeError('EXTERNAL_NATIVE_LIBRARY_IDENTITY_UNAVAILABLE')
-    store.put('identity-ready',True)
-   store.get('identity-ready')
+    store.put('identity-ready',refusals if any(code is not None for code in refusals) else True)
+   decision=store.get('identity-ready')
+   if keep_nearest and (decision is not True or host_refusal is not None):
+    if (not isinstance(decision,list) or len(decision)!=world
+        or not any(decision) or decision[rank]!=host_refusal
+        or any(code not in (None,HostDiskAdmissionError.code,HostMemoryAdmissionError.code) for code in decision)):
+     raise RuntimeError('EXTERNAL_WINDOW_HOST_ADMISSION_MISMATCH')
+    from .path_search import _path_preflight_stop
+    code=next(value for value in decision if value is not None)
+    result=_path_preflight_stop(code,world,path_window,reason=code)
+    result['native_path_admission']['host_refusals_by_rank']=decision
+    store.put(f'finished/{rank}',True)
+    if rank==0:
+     for i in range(world):store.get(f'finished/{i}')
+    return result
+   directory=staging.enter_context(tempfile.TemporaryDirectory(prefix=f'mgbfs-rank-{rank}-',dir=output.parent))
+   temporary=Path(directory);definition=temporary/'graph.json';definition.write_text(graph.to_json())
    def inventories(label,refresh=False):
     if inventory_snapshot is not None and not refresh:return inventory_snapshot
     if resident_admission:

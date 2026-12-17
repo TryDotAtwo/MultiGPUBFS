@@ -173,6 +173,12 @@ def _path_memory_refusal(error):
             and error.retained_rank_output is None and error.drained_rank_output is None)
 
 
+def _window_after_nearest(window, distance):
+    """The window phase follows an existing nearest proof for this request."""
+    return (isinstance(window, dict) and type(distance) is int
+            and 0 <= distance <= window["max_length"] and window.get("min_length", distance) == distance)
+
+
 def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
     """A refused phase has no committed layers, including the seed layer."""
     if window is None:
@@ -194,6 +200,7 @@ def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
 
 def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options):
     from .generic_session import resident_path_inventory
+    from .host_memory import HostDiskAdmissionError, HostMemoryAdmissionError
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, run_graph
     from .path_capacity import (
         DRAINED_PATH_CODES, drained_path_refusal, preselect_path_index, recover_path,
@@ -202,9 +209,15 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
 
     world = len(options["devices"])
 
-    def run(folder, request):
+    def run(folder, request, *, retain_proof=False):
         try:
             return run_graph(graph, folder, **request)
+        except (HostDiskAdmissionError, HostMemoryAdmissionError) as error:
+            # The first window reservation follows the completed nearest
+            # proof. A replay can also have a previous CSR to preserve.
+            if not retain_proof or Path(folder).exists():
+                raise
+            return _path_preflight_stop(error.code, world, request.get("_path_window"), reason=error.code)
         except NativeGraphAdmissionError as error:
             # A launched path needs its own unanimous retirement proof.
             # Generic cleanup or an empty rank directory alone is insufficient.
@@ -245,11 +258,10 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                 return _path_preflight_stop("WORK_DEADLINE", world, options.get("_path_window"), reason="TIME_LIMIT")
             options = dict(options, max_seconds=seconds)
     first_env = env if initial is None else dict(env, **initial["env"])
-    first = run(output, dict(options, _native_env=first_env, _path_deadline=deadline))
+    first = run(output, dict(options, _native_env=first_env, _path_deadline=deadline),
+                retain_proof=_window_after_nearest(options.get("_path_window"), window_d_min))
 
     def replay(folder, plan):
-        from .host_memory import HostDiskAdmissionError, HostMemoryAdmissionError
-
         seconds = remaining()
         if seconds is not None and seconds <= 0:
             return None
@@ -257,14 +269,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                        max_seconds=seconds, _path_deadline=deadline)
         if plan["window"] is not None:
             request["_path_window"] = plan["window"]
-        try:
-            return run(folder, request)
-        except (HostDiskAdmissionError, HostMemoryAdmissionError) as error:
-            # A fresh control/output reservation can fail while the first
-            # CSR is still on disk. Only the pre-launch refusal is safe.
-            if Path(folder).exists():
-                raise
-            return _path_preflight_stop(error.code, world, request.get("_path_window"), reason=error.code)
+        return run(folder, request, retain_proof=True)
 
     return recover_path(
         first, native=options["executable"], env=options["_native_env"], output=output,
