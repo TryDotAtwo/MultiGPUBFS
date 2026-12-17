@@ -31,9 +31,10 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-22.04
-    # Match the native components build. Compiling the universal CUDA library
-    # can take more than 45 minutes before wheel assembly and installation.
-    timeout-minutes: 100
+    # The full set of cubins plus PTX can take over 100 minutes, including
+    # more than an hour for the sorted and segmented hash translation units.
+    # Keep the shorter bound for single-SM and Python-only packaging.
+    timeout-minutes: ${{ inputs.target_arch == 'universal' && !inputs.reuse_package_run && !inputs.reuse_release && 165 || 100 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
