@@ -206,6 +206,19 @@ class LocalPilotResult:
         return report
 
 
+def resident_reference(inventory, native, devices, prepare):
+    """Can the admitted reference run here when isolated trials cannot start?"""
+    from .generic_session import owner_pilot_selection
+    from .path_capacity import _cold_restart_risk
+
+    if not inventory or len(devices) < 2 or len(inventory) != len(devices):
+        return None
+    risk = _cold_restart_risk(inventory)
+    if not risk or not owner_pilot_selection(native, devices, prepare(), inventory):
+        return None
+    return risk
+
+
 def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
     """Preflight one joint placement while the current NCCL group is still usable."""
     from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery

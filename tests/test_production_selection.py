@@ -8,6 +8,25 @@ import pytest
 from multigpubfs.production_selection import LocalPilotResult, NativeSelectionError, require_native_selection
 
 
+def test_resident_reference_needs_live_generation_and_a_proven_cold_shortfall(monkeypatch):
+    from multigpubfs import generic_session
+    from multigpubfs.production_selection import resident_reference
+
+    def choose(usable, rows):
+        monkeypatch.setattr(generic_session, "owner_pilot_selection",
+                            lambda native, devices, env, inventory: usable and env == {"current": "1"})
+        return resident_reference(rows, "native", [0, 1], lambda: {"current": "1"})
+
+    ok = dict(nccl_warmed=True, additional_reserve_bytes=256, cold_additional_reserve_bytes=2048,
+              free_bytes=2100)
+    low = dict(ok, free_bytes=1792)
+    assert choose(True, [ok, low])[1]["cold_reserve_shortfall_bytes"] == 256
+    assert choose(False, [ok, low]) is None
+    assert choose(True, [ok, ok]) is None
+    assert choose(True, [dict(ok, nccl_warmed=False), low]) is None
+    assert choose(True, [ok, dict(low, free_bytes=255)]) is None
+
+
 @pytest.mark.parametrize("admission", ["refused", "changed", "accepted"])
 def test_external_owner_readmission_never_replaces_winner(admission):
     from multigpubfs.distributed_launch import _readmit_external_owner

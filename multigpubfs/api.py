@@ -1898,12 +1898,37 @@ class BfsSession:
                             execution_cache_key = (None if save_all_states and archive_filesystem is None else identity)
                             saved = cached_execution(execution_cache_key)
                             execution_cache_pressure = execution_pressure(live)
+                            resident_inventory = live
                             if saved is None and not handoff:
                                 self._pool.release_memory()
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                        for row in live):
-                                    probe_inventory = _cold_profile_inventory(self._live_inventory(native, devices, env))
-                            if saved is None:
+                                    resident_inventory = self._live_inventory(native, devices, env)
+                                    probe_inventory = _cold_profile_inventory(resident_inventory)
+                            # Isolated hash trials reserve a fresh communicator. When
+                            # that alone exceeds free VRAM, run the very same admitted
+                            # reference on our warm workers, before attempting a trial.
+                            # Keep any hot profile and any resident comparison first.
+                            warm_reference = None
+                            if (saved is None and allow_selected_only and not save_all_states
+                                    and default == fallback == "current" and admitted.get("current") is True
+                                    and baseline.backend == "segmented24" and "current" in prepare
+                                    and not orbit_requests and not any(k in dense_domains for k in candidates)
+                                    and not selection_budget_expired(phase_limit)):
+                                from .production_selection import resident_reference
+
+                                warm_reference = resident_reference(
+                                    resident_inventory, native, devices, prepare["current"],
+                                )
+                            if warm_reference:
+                                execution_cache_key = None
+                                execution_selection = dict(
+                                    status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED",
+                                    selected="current", candidates=candidates, excluded=excluded, attempts=[],
+                                    pilot_skip_reason="COLD_COMMUNICATOR_RESERVE_EXCEEDS_FREE_MEMORY",
+                                    resident_admission_by_rank=warm_reference,
+                                )
+                            elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
                                     first_probe="dihedral_dense" if preset == "balanced" else None,
