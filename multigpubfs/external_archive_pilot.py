@@ -45,6 +45,7 @@ def _check_selection(graph, selection, preset, report):
             or selection.get("pilot_result_contract") != "STATE_ARCHIVE"
             or selection.get("requested_result_contract") != "STATE_ARCHIVE"
             or not selection.get("selected_rank_geometry")
+            or len(selection["selected_rank_geometry"]) != report.get("world")
             or report.get("graph_digest") != graph.digest() or not _digest(report.get("states_sha256"))
             or report.get("terminal_states_sha256") is not None
             or not confirms_execution(checked, report)
@@ -70,8 +71,9 @@ def _verify_local(graph, rank, output, staging, report):
         raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_SCOPE")
     manifest = {k: v for k, v in archive.items() if k not in ("manifest", "manifest_sha256")}
     raw = _JSON_ENCODER.encode(manifest).encode()
+    locator = staging / _ARCHIVE
     if (sha256(raw).hexdigest() != archive.get("manifest_sha256")
-            or rank == 0 and (staging / _ARCHIVE).read_bytes() != raw):
+            or rank == 0 and (locator.is_symlink() or locator.read_bytes() != raw)):
         raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_MANIFEST")
     item = archive["ranks"][rank]
     relative = Path(f"rank-{rank}") / _RANK_MANIFEST
@@ -119,17 +121,21 @@ def _write_new(path, data):
 
 
 def publish_external_archive(graph, output, selection, completed, *, rank, preset, store, prefix):
-    """A worker ACK certifies a final, durable location, never a temporary path."""
+    """A worker ACK certifies the final location of its checked files."""
     report = completed["report"]
     _check_selection(graph, selection, preset, report)
     output = Path(output)
     output = output.parent.resolve() / output.name
-    staging = Path(completed["staging"]).resolve(strict=True)
+    staging = Path(completed["staging"])
+    if staging.is_symlink():
+        raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_LOCATION")
+    staging = staging.resolve(strict=True)
     rows = _verify_local(graph, rank, output, staging, report)
     key = prefix + "external-archive-pilot/"
     # Bind the vote to one request, full locator, terminal samples and rank geometry.
-    identity = sha256(_JSON_ENCODER.encode([preset, report["state_archive"]["manifest_sha256"],
-                                         report["states_sha256"], selection["selected_rank_geometry"]]).encode()).hexdigest()
+    witness = [prefix, preset, report["state_archive"]["manifest_sha256"],
+               report["states_sha256"], selection["selected_rank_geometry"]]
+    identity = sha256(_JSON_ENCODER.encode(witness).encode()).hexdigest()
     if rank:
         _publish_directory(staging, output)
         store.put(key + str(rank), dict(rank=rank, identity=identity, rows=rows))
@@ -139,7 +145,8 @@ def publish_external_archive(graph, output, selection, completed, *, rank, prese
             raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         for peer in range(1, report["world"]):
             ack = store.get(key + str(peer))
-            if (not isinstance(ack, dict) or ack.get("identity") != identity or ack.get("rank") != peer
+            if (not isinstance(ack, dict) or ack.get("identity") != identity
+                    or type(ack.get("rank")) is not int or ack["rank"] != peer
                     or not isinstance(ack.get("rows"), list) or len(ack["rows"]) != len(rows)
                     or any(type(n) is not int or n < 0 for n in ack["rows"])):
                 raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_ACK_MISMATCH")
