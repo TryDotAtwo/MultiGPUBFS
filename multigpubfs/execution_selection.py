@@ -105,6 +105,7 @@ _COLD_PILOT_SLOT_SECONDS = 5.5
 # small traversals stop only when the observed launch dominates a full BFS.
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
 _LAUNCH_OVERHEAD_RATIO = 16
+_SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
 _MIXED_PULL_ARM = "ranked_dense_mixed_pull"
 _HASH_GENERATION_ARM = "hash_generation_adaptive"
@@ -1333,6 +1334,13 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             # every expansion would save less than this trial's setup and
             # coordination. No claim about the speed of future queries.
             return "EXTERNAL_SETUP_COVERS_SMALL_BFS"
+        # Rank count and generator cost can make a large traversal finish
+        # cheaply. Bound this shortcut by *measured* complete work. It needs
+        # a fresh publishable first trial and never certifies another query.
+        if (not reason and candidate == "balanced_default" and external_trial == 0
+                and contract == "LAYER_COUNTS" and native is not None and native <= 0.100
+                and _seconds(wall) and wall - native >= 4 * native):
+            return _SHORT_EXTERNAL_COUNTS
         return reason
     # A complete, retained result has already met the capacity objective.
     # Compare the cost of a new launch with the entire traversal it could
@@ -2446,11 +2454,12 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
-        retained_reference = capacity_result or "completed_pilot_preset" in selection
+        short_counts = selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
+        retained_reference = capacity_result or short_counts or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
-                or not capacity_result and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+                or not (capacity_result or short_counts) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
             if (requested_contract != pilot_contract or not isinstance(archive, dict)
