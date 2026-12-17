@@ -1488,8 +1488,9 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
         local = [dict(world=2, shards=shards, batch=rows, queue_capacity=rows * 2) for rows in (
             (batch, batch) if batch is not None else (32, peer_batch)
         )]
-        if hash_history:
-            local = [dict(row, history_algorithm='HASH') for row in local]
+        # The same legacy graph-plan sizes both native backends. On
+        # bitmap the HASH field and its cuts do not describe execution.
+        local = [dict(row, history_algorithm='HASH') for row in local]
         if arm == "mismatch":
             local[1]["shards"] += 1
         return dict(graph_digest=graph.digest(), devices=[0, 1], plan=local[0], rank_plans=local,
@@ -1500,6 +1501,7 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
             admission, request = admit((arm, 1, False), perf_counter() + 5)
             assert (admission["plan"]["shards"], admission["plan"]["batch"]) == expected
             assert request["native_config"]["rank_plans"] == admission["rank_plans"]
+            assert request["native_config"]["owner_cuts"] == (admission["owner_cuts"] if hash_history else None)
         assert admit(("mismatch", 1, False), perf_counter() + 5) is None
 
         def probe(variant, cutoff):
@@ -1531,6 +1533,9 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
 
     geometry = {"pinned": (1, None), "explicit": (4, 16), "mismatch": (1, None)}
     environments = {arm: {"arm": arm, "MGBFS_SEGMENT_MAX_ROWS": "32"} for arm in ("auto", *geometry)}
+    if not hash_history:
+        for env in environments.values():
+            env["MGBFS_EXPERIMENTAL_BITMAP"] = "1"
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", plan)
     monkeypatch.setattr(external_pilots, "run_execution_trials", trials)
     monkeypatch.setattr(execution_selection, "choose_execution", select)
@@ -1550,10 +1555,15 @@ def test_external_cold_pilots_honor_compiled_launch_geometry(tmp_path, monkeypat
     replay = profile["geometry"]
     assert replay["shards"] == 1 and replay["batch"] is None
     assert replay.get('live_hash_owner_map', False) is hash_history
+    assert replay["bitmap"] is not hash_history
+    assert replay["admission"][0] == ([0, 1 << 31, 1 << 32] if hash_history else None)
     live = distributed_launch.readmit_external_execution(
         graph, "mgbfs", environments["pinned"], inventory, cluster, replay,
     )
     assert [item["batch"] for item in live["rank_plans"]] == [32, 64]
+    assert live["owner_cuts"] == replay["admission"][0]
+    changed = dict(environments["pinned"], MGBFS_EXPERIMENTAL_BITMAP="1" if hash_history else "0")
+    assert distributed_launch.readmit_external_execution(graph, "mgbfs", changed, inventory, cluster, replay) is None
     peer_batch = 48
     assert distributed_launch.readmit_external_execution(
         graph, "mgbfs", environments["pinned"], inventory, cluster, replay,

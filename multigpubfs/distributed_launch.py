@@ -104,10 +104,10 @@ def _execution_prefix(admission, reports):
             raise NativeGraphAdmissionError(f'EXTERNAL_EXECUTION_ADMISSION_REFUSED: {refusals[0]}', refusals[0])
         raise ExternalTrialUnavailable('MIXED_ADMISSION')
 
-    sizes, committed, _, _, owner_cuts = _pilot_evidence(admission, reports)
+    sizes, committed, _, (backend, _), owner_cuts = _pilot_evidence(admission, reports)
     first = reports[0]
     timing = [report.get('bfs_seconds') for report in reports]
-    result = dict(status=first['status'], reason=first['reason'], layer_sizes=sizes, world=len(reports),
+    result = dict(backend=backend, status=first['status'], reason=first['reason'], layer_sizes=sizes, world=len(reports),
                   rank_plans=admission.get('rank_plans', [admission['plan']] * len(reports)),
                   layer_committed_seconds=[max(times) for times in zip(*committed)])
     if owner_cuts is not None:
@@ -614,7 +614,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset':
                     check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
                 result['external_trial'] = len(trial_plans)
-                trial_plans.append(plan)
+                # All ranks proved the same backend in _pilot_evidence. A
+                # bitmap launch also carries legacy HASH sizing in rank_plans.
+                trial_plans.append((plan, result.get('backend')))
                 return result
 
             # The cohort path returns unused budget to the rest of the catalog
@@ -637,7 +639,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             completion_fallback = evidence['status'] == 'COMPLETION_FALLBACK_UNVERIFIED'
             capacity_fallback = evidence['status'] == 'CAPACITY_FALLBACK_UNVERIFIED'
             selected_trial = evidence.get('selected_external_trial')
-            selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
+            selected_plan, backend = trial_plans[selected_trial] if selected_trial is not None else (None, None)
             if selected_plan is not None and (capacity_fallback or evidence.get("scope") == "EXTERNAL_ADMISSION_PREFIX"
                                               or evidence['status'] in {
                 'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN',
@@ -645,6 +647,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             }):
                 from .segmented_profile import batch_profile_geometry
 
+                bitmap = backend == 'EXPERIMENTAL_PERMUTATION_BITMAP'
+                if bitmap != (environments[selected].get('MGBFS_EXPERIMENTAL_BITMAP') == '1'):
+                    raise RuntimeError('EXTERNAL_PROFILE_BACKEND_MISMATCH')
+                if bitmap:
+                    # Same partition as _rank_launch_config. Never apply the
+                    # planner's hash cuts to ownership by exact rank.
+                    selected_plan = dict(selected_plan, owner_cuts=None)
                 weights = selected_plan.get('segmented_owner_weights')
                 pin_shape = evidence.get('selected_compact_hash_pin_shape') or {}
                 unverified_pin = (capacity_fallback and weights is not None
@@ -656,7 +665,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 # heterogeneous auto sizing with the per-rank receipt instead.
                 if not _execution_geometry_matches(selected_plan, (shards, batch), world):
                     batch = None
-                geometry = {'shards': shards, 'batch': batch, 'admission': admission}
+                geometry = {'shards': shards, 'batch': batch, 'admission': admission, 'bitmap': bitmap}
                 if 'segment_rows' in selected_plan:
                     geometry['segment_rows'] = selected_plan['segment_rows']
                 if unverified_pin:
@@ -664,7 +673,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     evidence['capacity_recovery_replay_status'] = 'PILOT_OWNER_PIN_UNVERIFIED'
                 elif weights is not None:
                     geometry['owner_weights'] = weights
-                elif not save_all_states and _live_hash_owner_plan(selected_plan):
+                elif (backend == 'EXPERIMENTAL_SEGMENTED24' and not save_all_states
+                      and _live_hash_owner_plan(selected_plan)):
                     # Preserve the selected kernel/packet recipe after fresh
                     # capacity admission; its measured owner map stays evidence.
                     geometry['live_hash_owner_map'] = True
@@ -923,6 +933,8 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
     from .launch import _pin_segmented_owner_weights
     from .segmented_profile import batch_profile_geometry
 
+    if 'bitmap' in geometry and geometry['bitmap'] != (env.get('MGBFS_EXPERIMENTAL_BITMAP') == '1'):
+        return None
     segment_rows = geometry.get('segment_rows')
     if segment_rows is not None:
         env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
@@ -931,6 +943,8 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
         plan = _execution_graph_plan(native, env, definition, directory, inventory, geometry['shards'], geometry['batch'])
+    if plan is not None and geometry.get('bitmap'):
+        plan = dict(plan, owner_cuts=None)
     if plan is not None and geometry.get('owner_weights') is not None:
         plan = _pin_segmented_owner_weights(plan, geometry['owner_weights'])
     if (plan is None or not _execution_geometry_matches(
