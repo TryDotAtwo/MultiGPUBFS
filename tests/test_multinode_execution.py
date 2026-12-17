@@ -9,6 +9,7 @@ import pytest
 from multigpubfs import distributed_launch, execution_selection, external_pilots
 from multigpubfs.graph_definition import GraphDefinition
 from multigpubfs.process_control import NativeGraphAdmissionError, ProfileBudgetExpired
+from multigpubfs.production_selection import NativeSelectionError, require_native_selection
 
 
 def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, monkeypatch):
@@ -49,6 +50,77 @@ def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, 
     assert evidence["status"] == "INCONCLUSIVE" and result["geometry"] is None
     assert evidence["attempts"][0]["external_trial_failure"]["reason"] == "MISSING_RANK_REPORT"
     assert distributed_launch._external_launch_schedule([inventory[0]] * 2, candidates, domains, {}, None) is None
+
+
+@pytest.mark.parametrize("outcome", ["committed", "deadline", "wrong_prefix", "late"])
+def test_slow_remote_control_verifies_one_real_prefix_or_refuses(tmp_path, monkeypatch, outcome):
+    # The observed cold setup and first commit took about 65 + 17 s.
+    # Keep the rank receipt checks real, substituting the external processes.
+    clock = SimpleNamespace(now=100.0, monotonic=lambda: clock.now, perf_counter=lambda: clock.now)
+    monkeypatch.setattr(distributed_launch, "time", clock)
+    monkeypatch.setattr(execution_selection, "monotonic", clock.monotonic)
+    graph = GraphDefinition.permutation([[1, 2, 3, 4, 5, 6, 7, 8, 0], [3, 2, 1, 0, 4, 5, 6, 7, 8]], list(range(9)))
+    baseline = "balanced_default"
+    envs = {baseline: {"MGBFS_EXPERIMENTAL_SEGMENTED24": "1"}, "ranked_dense": {}}
+    inventory = [dict(hostname=host, physical_free_bytes=1024, cold_additional_reserve_bytes=0)
+                 for host in ("node-a", "node-a", "node-b", "node-b")]
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=4), scratch=tmp_path,
+                              store=None, sequence=1, _local_device=lambda: 0)
+    plan = dict(world=4, shards=1, batch=64, capacity=2048, queue_capacity=128, state_bytes=8,
+                history_algorithm="HASH")
+    cuts = [i << 30 for i in range(5)]
+    admission = dict(graph_digest=graph.digest(), devices=[0, 1, 0, 1], owner_cuts=cuts, plan=plan,
+                     rank_plans=[plan] * 4)
+    memory = dict(admitted_batch=64, actual_queue_capacity=128, admitted_owner_cuts=cuts)
+    calls = []
+
+    def run_trials(_store, _rank, _world, end, _admit, _launch, choose, **_):
+        def probe(variant, cutoff):
+            calls.append(variant)
+            assert clock.now + 82 <= cutoff <= end
+            if outcome == "deadline":
+                clock.now = cutoff
+                raise external_pilots.ExternalTrialUnavailable("NATIVE_DEADLINE")
+            clock.now = end + 0.01 if outcome == "late" else clock.now + 82
+            sizes = [1, 3] if outcome == "wrong_prefix" else [1, 2]
+            reports = [dict(rank=i, world=4, device=i % 2, graph_digest=graph.digest(), plan=plan,
+                            status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT", layer_sizes=sizes,
+                            layer_committed_seconds=[0.0, 17.0], bfs_seconds=17.1,
+                            backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="warp", segment_memory=memory)
+                       for i in range(4)]
+            return admission, reports
+
+        return choose(end, probe)
+
+    monkeypatch.setattr(external_pilots, "run_execution_trials", run_trials)
+
+    def select():
+        return distributed_launch.profile_external_execution(
+            graph, "native", envs, "balanced", baseline, inventory, cluster, clock.now + 110,
+            dense_domains={}, soft_deadline_capable=True, remote_control_seconds=0.18,
+        )
+
+    if outcome == "wrong_prefix":
+        with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+            select()
+        return
+    result = select()
+    evidence = result["evidence"]
+    assert calls == [(baseline, 1, True)] and result["selected"] == baseline
+    if outcome != "committed":
+        assert result["geometry"] is None
+        with pytest.raises(NativeSelectionError, match="NATIVE_DEADLINE|EXTERNAL_ADMISSION_PREFIX_UNVERIFIED"):
+            require_native_selection(evidence, dict.fromkeys(envs, True))
+        return
+    require_native_selection(evidence, dict.fromkeys(envs, True))
+    assert result["geometry"]["admission"]
+    assert evidence["scope"] == "EXTERNAL_ADMISSION_PREFIX" and evidence["speed_status"] == "UNVERIFIED"
+    assert evidence["matched_layer_sizes"] == [1, 2] and evidence["selected_external_trial"] == 0
+    production = dict(world=4, rank_plans=admission["rank_plans"], segment_memory_by_rank=[memory] * 4,
+                      owner_cuts=cuts, status="INCOMPLETE", reason="DEADLINE", layer_sizes=[1, 2, 3])
+    assert execution_selection.confirms_execution(evidence, production)
+    production["segment_memory_by_rank"][-1] = dict(memory, admitted_batch=32)
+    assert not execution_selection.confirms_execution(evidence, production)
 
 
 @pytest.mark.parametrize("cause", [

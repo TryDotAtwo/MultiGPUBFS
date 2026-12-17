@@ -407,7 +407,14 @@ def _execution_pilot_bound(graph):
     return None, None, sizes
 
 
-def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded):
+# A scheduling hint, not an NCCL bandwidth or traversal speed estimate. At
+# 50 ms per control write even 20 serial round trips cost a second. Require
+# both independent writes on a remote rank to reach this threshold.
+SLOW_EXTERNAL_CONTROL_SECONDS = 0.050
+
+
+def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded,
+                              *, control_seconds=0.0, admission_candidate=None):
     """Amortize cold multi-node startup over one reference and a certified Push.
 
     Domain size and the compiled operator only affect order. All candidates
@@ -417,10 +424,18 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
                                       admission_only_execution_eligible)
 
     hosts = {row.get("hostname") for row in inventory if row.get("hostname")}
-    if len(hosts) < 2 or len(candidates) <= 2:
+    if len(hosts) < 2 or len(candidates) < 2:
         return None
     reference = next((key for key in candidates if admission_only_execution_eligible(key)), None)
-    if reference is None:
+    if (control_seconds >= SLOW_EXTERNAL_CONTROL_SECONDS and reference is not None
+            and reference == admission_candidate):
+        # Two fresh communicators can consume the entire selection budget
+        # before either produces a report. Verify the requested reference
+        # once, without treating a single expansion as a throughput sample.
+        return {"evidence_key": "external_launch_schedule", "candidates": [reference],
+                "node_count": len(hosts), "reason": "HIGH_LATENCY_PREFIX_ADMISSION",
+                "remote_control_seconds": control_seconds, "admission_depth": 1}
+    if reference is None or len(candidates) == 2:
         return None
     controls = _comparison_controls(candidates, excluded=excluded)
     eligible = [key for key in candidates if key != reference and key not in controls
@@ -437,7 +452,8 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
-                               geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False):
+                               geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
+                               remote_control_seconds=0.0):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
                                       choose_execution, execution_trial_bound)
@@ -534,8 +550,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
         def choose(end, probe):
             nonlocal compact_geometry
+            schedule = None
+            if preset == 'balanced' and local_probe is None and certified_layers is None:
+                verify = (not save_all_states and fallback == 'balanced_default'
+                          and environments.get(fallback, {}).get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
+                schedule = _external_launch_schedule(
+                    inventory, candidates, dense_domains or {}, dense_recipes or {}, excluded,
+                    control_seconds=remote_control_seconds, admission_candidate=fallback if verify else None,
+                )
+            admission_depth = (schedule or {}).get("admission_depth")
             group = compact_hash_pilot_group(tuple(key for key in candidates if key not in geometry_by_arm))
-            if preset == 'balanced' and owner_pin_capable and len(group) > 1:
+            if preset == 'balanced' and owner_pin_capable and len(group) > 1 and admission_depth is None:
                 compact_geometry = compact_hash_group_geometry(
                     graph, native, {key: environments[key] for key in group}, cold,
                     time.monotonic() + max(0.0, end - time.perf_counter()), scratch=directory,
@@ -590,10 +615,6 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 trial_plans.append(plan)
                 return result
 
-            schedule = None
-            if preset == 'balanced' and local_probe is None and certified_layers is None:
-                schedule = _external_launch_schedule(inventory, candidates, dense_domains or {}, dense_recipes or {},
-                                                     excluded)
             # The cohort path returns unused budget to the rest of the catalog
             # instead of splitting a cold startup into short screening rounds.
             compare = _compare_execution if schedule else choose_execution
@@ -603,17 +624,20 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
                 dense_domains=dense_domains, dense_recipes=dense_recipes, fallback=fallback,
-                pilot_depth=depth, excluded=excluded, admitted_fallback=admitted_fallback,
+                pilot_depth=admission_depth or depth, excluded=excluded, admitted_fallback=admitted_fallback,
                 save_all_states=save_all_states, **options,
             )
-            if depth is not None:
+            if admission_depth is not None:
+                evidence.update(pilot_bound='EXTERNAL_ADMISSION_DEPTH', pilot_target_depth=admission_depth)
+            elif depth is not None:
                 evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
             geometry = None
             completion_fallback = evidence['status'] == 'COMPLETION_FALLBACK_UNVERIFIED'
             capacity_fallback = evidence['status'] == 'CAPACITY_FALLBACK_UNVERIFIED'
             selected_trial = evidence.get('selected_external_trial')
             selected_plan = trial_plans[selected_trial] if selected_trial is not None else None
-            if selected_plan is not None and (capacity_fallback or evidence['status'] in {
+            if selected_plan is not None and (capacity_fallback or evidence.get("scope") == "EXTERNAL_ADMISSION_PREFIX"
+                                              or evidence['status'] in {
                 'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN',
                 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
             }):

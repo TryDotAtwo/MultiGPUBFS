@@ -681,9 +681,10 @@ class Cluster:
 
         inventory = None
         refused_rank_evidence = []
+        inventory_put_seconds = 0.0
 
         def load_inventory(refresh=False, *, receipt="post-pilot-inventory", deadline=None, admission_evidence=None):
-            nonlocal inventory
+            nonlocal inventory, inventory_put_seconds
             if inventory is not None and not refresh:
                 return inventory
             label = prefix + (receipt if refresh else "inventory")
@@ -698,7 +699,10 @@ class Cluster:
             local = dict(self.inventory(native, inventory_env, self._local_device(), **probe), hostname=socket.gethostname())
             if admission_evidence is not None:
                 local["admission_evidence"] = admission_evidence
+            before_put = time.perf_counter()
             self.store.put(label + f"/{rank}", local, **wait)
+            if not refresh:
+                inventory_put_seconds = time.perf_counter() - before_put
             if rank == 0:
                 records = [self.store.get(label + f"/{peer}", **wait) for peer in range(world)]
                 if admission_evidence is not None:
@@ -862,15 +866,27 @@ class Cluster:
                             dict(timeout=max(0, catalog_control_deadline - time.perf_counter()),
                                  deadline=catalog_control_deadline))
 
-                def agree_catalog(catalog, label):
-                    self.store.put(label + f"/{rank}", catalog.digest, deadline=catalog_control_deadline)
+                def agree_catalog(catalog, label, *, previous_put=None):
+                    # Only use measurements from existing nonblocking writes.
+                    # Waiting for a peer's inventory or compiler is not a network sample.
+                    vote = {"digest": catalog.digest}
+                    if previous_put is not None:
+                        vote["control_seconds"] = min(previous_put, inventory_put_seconds)
+                    before_put = time.perf_counter()
+                    self.store.put(label + f"/{rank}", vote, deadline=catalog_control_deadline)
+                    put_seconds = time.perf_counter() - before_put
+                    remote_seconds = 0.0
                     if rank == 0:
                         votes = [self.store.get(label + f"/{peer}", **catalog_wait()) for peer in range(world)]
-                        if any(vote != catalog.digest for vote in votes):
+                        if any(row["digest"] != catalog.digest for row in votes):
                             raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
+                        if previous_put is not None:
+                            remote_seconds = max((row["control_seconds"] for row, device in zip(votes, inventory)
+                                                  if device["hostname"] != inventory[0]["hostname"]), default=0.0)
                         self.store.put(label, catalog.digest, deadline=catalog_control_deadline)
                     if self.store.get(label, **catalog_wait()) != catalog.digest:
                         raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
+                    return put_seconds if previous_put is None else remote_seconds
 
                 # Compilers may resolve memory lazily. Gather every row before
                 # peers wait for the coordinator, rather than rendezvous inside it.
@@ -913,11 +929,12 @@ class Cluster:
                 catalog = TraversalCatalog.receive(self.store.get(catalog_label, **catalog_wait()), request,
                                                    context=catalog_context)
                 baseline, candidate, geometry, configs, catalog_excluded, portfolio = catalog.plans(resources)
-                agree_catalog(catalog, catalog_label + "-agreement")
+                catalog_put_seconds = agree_catalog(catalog, catalog_label + "-agreement")
                 excluded.update(catalog_excluded)
                 memory = candidate if geometry is not None and geometry[1] else baseline
                 if portfolio:
                     from .distributed_launch import (
+                        SLOW_EXTERNAL_CONTROL_SECONDS,
                         bind_hash_recipe_replay, cache_external_execution_geometry, execution_cache_owner_pin_status,
                         profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
@@ -1002,7 +1019,9 @@ class Cluster:
                         request, candidate, geometry, configs, excluded, baseline=baseline,
                         portfolio=True, resources=resources, context=catalog_context,
                     )
-                    agree_catalog(final_catalog, prefix + "execution-catalog-final-agreement")
+                    remote_control_seconds = agree_catalog(
+                        final_catalog, prefix + "execution-catalog-final-agreement", previous_put=catalog_put_seconds,
+                    )
                     geometry_by_arm = {
                         key: (options.get("shards"), options.get("_batch"))
                         for key, arm in configs.items()
@@ -1110,6 +1129,12 @@ class Cluster:
                             ], sort_keys=True)
                             saved = self._execution_profiles.get(execution_cache_key)
                             refusal = None
+                            if (saved is not None and saved["evidence"].get("scope") == "EXTERNAL_ADMISSION_PREFIX"
+                                    and remote_control_seconds < SLOW_EXTERNAL_CONTROL_SECONDS):
+                                # Compare normally once the link recovers. Full
+                                # measured profiles retain their usual lifetime.
+                                refusal = "REMOTE_CONTROL_RECOVERED"
+                                saved = None
                             if saved is not None and _cache_pressure_policy(
                                     saved.get("pressure"), pressure, preset) == "REFUSE":
                                 refusal = "MEMORY_PRESSURE_CHANGED"
@@ -1182,6 +1207,7 @@ class Cluster:
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
                             archive_directory=output.parent if save_all_states else None,
+                            remote_control_seconds=remote_control_seconds,
                             soft_deadline_capable=capabilities.get("graph_profile_soft_deadline_v1") is True,
                             owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
                             **geometry_options,
@@ -1378,7 +1404,8 @@ class Cluster:
                 archive_rank_bytes = completed_archive_rank_bytes(graph, output, report) if save_all_states else None
                 if save_all_states and archive_pilot_failed(execution):
                     execution["cache_store"] = {"status": "NOT_STORED", "reason": "ARCHIVE_PILOT_FAILED"}
-                elif (execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "SMALL_NATIVE_COMPLETE"}
+                elif ((execution["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "SMALL_NATIVE_COMPLETE"}
+                       or execution.get("scope") == "EXTERNAL_ADMISSION_PREFIX")
                         and report["status"] == "COMPLETE" and execution["production_prefix_confirmed"]
                         and (not save_all_states or (archive_rank_bytes and len(archive_rank_bytes) == world
                                                     and execution.get("production_archive_prefix_confirmed") is True))

@@ -2254,6 +2254,16 @@ def confirms_execution(selection, report):
                 or not selection.get("selected_admitted_queue_capacities")
                 or sum(expected) != coordinate_domain or requested_contract == "STATE_ARCHIVE"):
             return False
+    elif selection["status"] == "ADMISSION_ONLY_UNVERIFIED" and selection.get("scope") == "EXTERNAL_ADMISSION_PREFIX":
+        # A live witness can pin a replay after a complete traversal. It
+        # carries no timing comparison, even if the second request is warm.
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+        if (len(expected) != 2 or requested_contract == "STATE_ARCHIVE"
+                or pilot_contract == "STATE_ARCHIVE" or report.get("state_archive") is not None
+                or not selection.get("selected_rank_geometry")
+                or not selection.get("selected_admitted_batches")
+                or not selection.get("selected_admitted_queue_capacities")):
+            return False
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
@@ -2643,10 +2653,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     requested_depth = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
     depth = evidence["pilot_depth"] = min(len(known), requested_depth) if cpu_full else requested_depth
     order = candidates if first_probe not in candidates else (first_probe, *(c for c in candidates if c != first_probe))
+    external_admission = False
     if pull_cohort:
         priority = pull_cohort["candidates"]
         order = tuple(dict.fromkeys((*priority, *order)))
         evidence[pull_cohort.get("evidence_key", "binary_pull_schedule")] = pull_cohort
+        if (pull_cohort.get("evidence_key") == "external_launch_schedule"
+                and pull_cohort.get("admission_depth") == 1):
+            if preset != "balanced" or save_all_states or priority != [base] or base != fallback or depth != 1:
+                raise ValueError("INVALID_EXTERNAL_ADMISSION_SCHEDULE")
+            external_admission = True
+            evidence["screening_deferred_candidates"] = list(order[1:])
+            order = (base,)
     dense_domains = dense_domains or {}
     product_domains = {
         candidate: dense_domains[candidate]
@@ -3015,6 +3033,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            if external_admission:
+                # All rank identities, receipts and commits have passed the
+                # external validator. One expansion only verifies admission.
+                if (previous is not None or monotonic() >= phase_end or reason != "PROFILE_LAYER_LIMIT"
+                        or not capped or report.get("status") != "INCOMPLETE"
+                        or sizes != known[:2] or "external_trial" not in report or not geometry
+                        or not _covers_declared_ranks(report, len(geometry))
+                        or not attempt.get("admitted_batches") or not attempt.get("admitted_queue_capacities")):
+                    attempt["comparison_excluded"] = "EXTERNAL_ADMISSION_PREFIX_UNVERIFIED"
+                    return finish()
+                evidence.update(status="ADMISSION_ONLY_UNVERIFIED", scope="EXTERNAL_ADMISSION_PREFIX",
+                                speed_status="UNVERIFIED", matched_layer_sizes=list(sizes))
+                _bind_selected_pilot(evidence, attempt)
+                return finish(candidate)
             if not complete and max(sizes) * 64 < dense_domains.get(candidate, 0):
                 attempt["density_estimate"] = "SPARSE_PREFIX"
             # Only the first real reference launch can short-circuit the search.

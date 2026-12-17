@@ -98,7 +98,11 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
     configuration = folder / "launch.json"
     configuration.write_text(json.dumps(config), encoding="utf-8")
     bootstrap = folder / "nccl-id"
-    relay = AgreementRelay(store, label, bootstrap, rank, world)
+    # Publish the vote and collect all ranks in the same control request.
+    # Keep the separate stop-key poll, since a peer's trial cancellation is
+    # distinct from a fatal session error propagated by exchange_ranks.
+    relay = AgreementRelay(store, label, bootstrap, rank, world,
+                           combined=callable(getattr(store, "exchange_ranks", None)))
     output = folder / f"rank-{rank}"
     command = [str(native), "graph-rank", str(definition), str(configuration), str(rank), str(bootstrap),
                str(output), str(native_seconds)]
@@ -138,7 +142,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 if now >= next_stop_poll:
                     if store.try_get(stop_key, deadline=deadline):
                         return stopped("TRIAL_CANCELLED")
-                    next_stop_poll = now + 0.05
+                    next_stop_poll = time.perf_counter() + 0.05
                 phase = (_job_phase(proc, folder, rank) or {}).get("phase", "")
                 delivered = relay.bootstrap(bootstrap, phase, delivered, deadline=deadline)
                 time.sleep(max(0.0, min(0.01, deadline - time.perf_counter())))
