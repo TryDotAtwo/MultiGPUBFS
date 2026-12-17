@@ -1439,7 +1439,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if batch is not None:cmd.append(str(batch))
     options={} if resident else {'resident':False}
     p=native_query(cmd,env=admission_env,capture_output=True,text=True,**options)
-    if p.returncode and path_targets is not None and label=='production':
+    if p.returncode and path_targets is not None and label in ('production','path-replay'):
      from .process_control import check_graph_admission
      check_graph_admission(p)
     if p.returncode:return {'error':'EXTERNAL_GLOBAL_ADMISSION_FAILED '+p.stderr[-2000:]}
@@ -1449,8 +1449,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      check_admission(value,admission_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'])
     return {'value':value}
 
-   def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None):
+   def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None,path_replay=None):
     admission_env=_phase_environment(native_env,transport,order,history,lanes,generator)
+    if path_replay is not None:admission_env.update(path_replay['env'])
     if admission_env.get('MGBFS_GENERIC_HISTORY')=='sorted':
      target=batch or max(1,(1<<20)//max(1,len(graph.action['generators'])))
      def local_probe(stage,target):
@@ -1467,7 +1468,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      initial=local_probe('initial',target);common=min(v['plan']['batch'] for v in initial)
      if batch is not None and common!=batch:raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
      parts=local_probe('matched',common);return _merge_local_sorted_plans(parts,digest,requested)
-    if path_targets is not None and label=='production':
+    if path_targets is not None and label in ('production','path-replay'):
      result=_collective_path_plan(store,label+'/admitted',rank,
                lambda:graph_plan(label,inventory,count,requested,batch,admission_env))
      if 'path_capacity_refusal' in result:return result
@@ -1477,22 +1478,34 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      result=store.get(label+'/admitted')
     if 'error' in result:raise RuntimeError(result['error'])
     return result['value']
-   def phase(label,count,requested,batch_fraction,seconds,depth=None,transport=None,order=None,history=None,lanes=None,generator=None,prepared=None,owner_selection=None):
+   def phase(label,count,requested,batch_fraction,seconds,depth=None,transport=None,order=None,history=None,lanes=None,generator=None,prepared=None,owner_selection=None,path_replay=None):
     phase_env=_phase_environment(native_env,transport,order,history,lanes,generator)
+    phase_window=path_window
+    if path_replay is not None:
+     phase_env.update(path_replay['env'])
+     phase_window=path_replay['window']
     if owner_selection is not None:
      phase_env=_checked_owner_environment(graph,phase_env,owner_selection,world)
     config=prepared
     if config is None:
      inventory=inventories(label)
-     config=admit(label,inventory,count,requested,batch if label=='production' else None,transport=transport,order=order,history=history,lanes=lanes,generator=generator)
+     config=admit(label,inventory,count,requested,batch if label in ('production','path-replay') else None,
+                  transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_replay=path_replay)
      if path_targets is not None and 'path_capacity_refusal' in config:
       from .path_search import _path_preflight_stop
-      return _path_preflight_stop(config['path_capacity_refusal'],world,path_window)
+      return _path_preflight_stop(config['path_capacity_refusal'],world,phase_window)
      if batch_fraction!=1.0:config=admit(label+'-batch',inventory,count,requested,max(1,int(config['plan']['batch']*batch_fraction)),transport=transport,order=order,history=history,lanes=lanes,generator=generator)
+    if path_replay is not None and seconds is not None:
+     # Admission consumes the same query budget. Agree again before launching
+     # any rank; native wire seconds==0 would mean an unlimited traversal.
+     store.put(label+f'/remaining/{rank}',min(seconds,path_remaining()))
+     if rank==0:store.put(label+'/work',min(store.get(label+f'/remaining/{i}') for i in range(world)))
+     seconds=store.get(label+'/work')
+     if seconds<=0:return None
     if rank==0:
      config=_rank_launch_config(
       config,digest,bitmap=segmented and native_env.get('MGBFS_EXPERIMENTAL_BITMAP')=='1',depth=depth,
-      path_targets=path_targets,path_bidirectional=path_bidirectional,path_window=path_window,
+      path_targets=path_targets,path_bidirectional=path_bidirectional,path_window=phase_window,
       path_max_depth=path_max_depth,save_all_states=save_all_states and depth is None)
      config['max_seconds']=seconds
      if owner_selection is not None:config['owner_layout_selection']=owner_selection
@@ -1512,7 +1525,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      rotation_multiset=phase_env.get(WEIGHTED_ROTATION_MULTISET_ENV)=='1'
      if not weighted_rotation_admitted(config,world,graph,multiset=rotation_multiset):
       raise RuntimeError('BITMAP_WEIGHTED_ROTATION_ADMISSION_UNVERIFIED')
-    seconds=config['max_seconds'];folder=temporary/label if depth is not None else output;folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
+    seconds=config['max_seconds'];folder=temporary/label if depth is not None else output
+    if path_replay is not None:folder=path_replay['folder']
+    folder.mkdir();configuration=folder/'launch.json';configuration.write_text(json.dumps(config));bootstrap=folder/'nccl-id'
     if rank!=0 and not segmented:bootstrap.write_bytes(base64.b64decode(store.get(label+'/nccl-id')))
     if segmented:
      from .segmented_network import AgreementRelay
@@ -1798,6 +1813,19 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)
+   if path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
+    from .path_capacity import recover_path
+
+    def path_remaining():
+     return None if max_seconds is None else int(max_seconds-(time.monotonic()-started))
+
+    def replay_path(folder,plan):
+     return phase('path-replay',shards,capacity,1.0,plan['seconds'],path_replay=dict(plan,folder=folder))
+
+    result=recover_path(result,native=native,env=native_env,output=output,window=path_window,
+                        world=world,bidirectional=path_bidirectional,target_count=len(path_targets),
+                        generator_count=graph.generator_count,remaining=path_remaining,launch=replay_path,
+                        rank=rank,store=store)
    if profile:profile['online_size_tuning']=result.get('size_profile_count',0)>0;result['autotune']=profile;(output/'report.json').write_text(json.dumps(result,indent=2))
    if segmented_profile is not None:
     if profile_cache is not None:

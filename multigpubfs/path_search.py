@@ -180,16 +180,43 @@ def _path_preflight_stop(code, world, window):
     return receipt
 
 
-def _launch_native_path(graph, output, **options):
+def _launch_native_path(graph, output, *, deadline, **options):
     from .launch import run_graph
+    from .path_capacity import recover_path
     from .process_control import NativeGraphAdmissionError
 
-    try:
-        return run_graph(graph, output, **options)
-    except NativeGraphAdmissionError as error:
-        if not _path_memory_refusal(error):
-            raise
-        return _path_preflight_stop(error.native_code, len(options["devices"]), options.get("_path_window"))
+    world = len(options["devices"])
+
+    def run(folder, request):
+        try:
+            return run_graph(graph, folder, **request)
+        except NativeGraphAdmissionError as error:
+            if not _path_memory_refusal(error):
+                raise
+            return _path_preflight_stop(error.native_code, world, request.get("_path_window"))
+
+    first = run(output, options)
+    if options["memory_preset"] != "maxmemory":
+        return first
+
+    def remaining():
+        return None if deadline is None else int(deadline - perf_counter())
+
+    def replay(folder, plan):
+        seconds = remaining()
+        if seconds is not None and seconds <= 0:
+            return None
+        request = dict(options, _native_env=dict(options["_native_env"], **plan["env"]), max_seconds=seconds)
+        if plan["window"] is not None:
+            request["_path_window"] = plan["window"]
+        return run(folder, request)
+
+    return recover_path(
+        first, native=options["executable"], env=options["_native_env"], output=output,
+        window=options.get("_path_window"), world=world, bidirectional=options["_path_bidirectional"],
+        target_count=len(options["_path_targets"]), generator_count=graph.generator_count,
+        remaining=remaining, launch=replay,
+    )
 
 
 def _walks(history, rank, row, check, *, root_counts=None):
@@ -530,7 +557,7 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
             from math import ceil
 
             result = _launch_native_path(
-                graph, Path(directory) / "ranks", devices=device, executable=executable,
+                graph, Path(directory) / "ranks", deadline=deadline, devices=device, executable=executable,
                 backend="generic", autotune=False, shards=1, _native_env=environment,
                 max_seconds=None if deadline is None else max(1, ceil(deadline - perf_counter())),
                 _path_targets=native_targets, _path_bidirectional=bidirectional,
@@ -600,6 +627,8 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     status, distance, reason, target, labels, checked_depth = _validate_native_nearest_receipt(
         result, len(targets), graph.generator_count)
     report.update(status=status, stop_reason=reason, d_min=distance, max_length=distance)
+    if "path_capacity_recovery" in result:
+        report.setdefault("path_capacity_recovery", {})["nearest"] = result["path_capacity_recovery"]
     if "native_path_admission" in result:
         report["native_path_admission"] = result["native_path_admission"]
     if result.get("production_gpu_memory"):
@@ -793,6 +822,13 @@ def _read_native_bidirectional_window(root, receipt, distance, limit, target_ids
 
 def _read_native_window(root, receipt, distance, limit, target_ids, check, add, report, *,
                         flush=None, owner_files=None):
+    if "path_capacity_recovery" in receipt:
+        from .path_capacity import window_root
+
+        report.setdefault("path_capacity_recovery", {})["window"] = receipt["path_capacity_recovery"]
+        root = window_root(root, receipt)
+        if owner_files is not None:
+            owner_files.root = root
     reader = (_read_native_bidirectional_window if report["direction"] == "bidirectional"
               else _read_native_forward_window)
     if "native_workspace" in receipt:
@@ -836,7 +872,7 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
     def launch(root, config=None):
         check()
         return _launch_native_path(
-            graph, root, devices=devices, executable=executable, backend="generic",
+            graph, root, deadline=deadline, devices=devices, executable=executable, backend="generic",
             autotune=False, shards=_window_shards(environment), _native_env=environment, _path_targets=native_targets,
             _path_window=config, _path_bidirectional=bidirectional,
             memory_preset=report["preset"],

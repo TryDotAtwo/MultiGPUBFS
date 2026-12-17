@@ -1,0 +1,184 @@
+"""Path recovery before publication. Native rank execution is substituted."""
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+from struct import pack
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from multigpubfs import launch, path_capacity, path_search
+from multigpubfs.graph_definition import GraphDefinition
+
+
+@pytest.fixture
+def resources(monkeypatch):
+    info = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
+                graph_path_segmented_nearest_v1=True)
+    monkeypatch.setattr(launch, "_native_key_info", lambda *args: info)
+    monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 128 << 20))
+    monkeypatch.setattr(path_capacity, "cold_history_inventory", lambda path: dict(
+        node="host", disk_bytes=1 << 30))
+    return {"MGBFS_SEGMENT_NEAREST_V1": "1", "MGBFS_SEGMENT_WINDOW_V1": "1"}
+
+
+def _nearest(*, found=False, reason="CUDA_MEMORY"):
+    return dict(native_storage="SEGMENTED_BATCH_HASH", native_exchange="COMPACT_PACKET",
+                native_state_bytes=8, search_confirmed_through_depth=int(found),
+                status="COMPLETE" if found else "INCOMPLETE", stop_reason=None if found else reason,
+                d_min=1 if found else None, target_index=0 if found else None, generator_ids=[0] if found else [])
+
+
+@pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission"])
+def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch, resources, scenario):
+    pytest.importorskip("pyarrow")
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    if scenario == "limit":
+        resources["MGBFS_SEGMENT_MAX_RANK_STATES"] = "10"
+    calls = []
+
+    def run(graph, output, **options):
+        calls.append(options)
+        if len(calls) == 1:
+            output.mkdir()
+            return _nearest(reason="TIME_LIMIT" if scenario == "timeout" else "CUDA_MEMORY")
+        assert options["_path_bidirectional"] and options["_path_targets"] == [(1, 0)]
+        assert options["devices"] == (0, 1) and 0 < options["max_seconds"] <= calls[0]["max_seconds"]
+        assert options["_native_env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
+        assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        if scenario == "admission":
+            raise NativeGraphAdmissionError("refused", "GENERIC_DISTRIBUTED_HEADROOM")
+        return _nearest(found=True)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[[1, 0]], direction="bidirectional", output=tmp_path, max_seconds=60,
+        preset="balanced" if scenario == "balanced" else "maxmemory", native=("mgbfs", resources, (0, 1), True))
+    assert len(calls) == (2 if scenario in {"replay", "admission"} else 1)
+    assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
+    if scenario == "replay":
+        assert result.status == "COMPLETE" and result.report["d_min"] == 1
+        assert [row["generator_ids"] for row in result.iter_paths()] == [[0]]
+        history = result.report["path_capacity_recovery"]["nearest"]
+        assert [a["search_confirmed_through_depth"] for a in history["attempts"]] == [0, 1]
+    else:
+        assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0
+        if scenario == "admission":
+            history = result.report["path_capacity_recovery"]["nearest"]
+            assert history["selected_attempt"] == 0
+            assert history["attempts"][1]["native_path_admission"]["launched"] is False
+
+
+def _window(output, depth):
+    replies = []
+    for rank in range(2):
+        root = output / f"rank-{rank}"
+        root.mkdir(parents=True)
+        for d in range(depth + 1):
+            (root / f"{d}.targets").write_bytes(pack("<QQ", 0, 0) if rank == 0 else b"")
+            if d:
+                csr = root / f"{d}.csr"
+                csr.mkdir()
+                (csr / "offsets").write_bytes(pack("<QQ", 0, 2) if rank == 0 else pack("<Q", 0))
+                (csr / "edges").write_bytes(pack("<QIIQII", 0, 0, 0, 0, 0, 1) if rank == 0 else b"")
+        replies.append(dict(
+            native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET", native_state_bytes=8,
+            graph_completed_through_depth=depth, layer_rows=[1 - rank] * (depth + 1),
+            lineage_peak_bytes=512, lineage_csr_bytes=64 * depth,
+            status="COMPLETE" if depth == 2 else "INCOMPLETE", stop_reason=None if depth == 2 else "CUDA_MEMORY"))
+    return path_search._agree_window_receipts(replies, max_length=2)
+
+
+@pytest.mark.parametrize("scenario", ["complete", "shallower", "disk_limit", "deadline"])
+def test_window_selects_one_intact_csr_before_parquet(tmp_path, monkeypatch, resources, scenario):
+    pytest.importorskip("pyarrow")
+    graph = GraphDefinition.permutation([[0], [0]], [7])
+    calls = []
+
+    def run(graph, output, **options):
+        calls.append(options["_path_window"])
+        if calls[-1] is None:
+            return dict(status="COMPLETE", stop_reason=None, d_min=0, target_index=0, generator_ids=[])
+        if len(calls) == 2:
+            return _window(output, 1)
+        assert (output.parent / "rank-0" / "1.csr" / "edges").is_file()
+        assert calls[-1]["disk_budget"] == 4096 - 512
+        return _window(output, 2 if scenario == "complete" else 0)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
+        native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if scenario == "disk_limit" else 8192,
+        max_seconds=60 if scenario == "deadline" else None)
+    assert len(calls) == (3 if scenario in {"complete", "shallower"} else 2)
+    assert result.report["nearest_witness"] == dict(target_index=0, generator_ids=[])
+    assert result.report["d_min"] == 0
+    assert result.report["completed_through_length"] == (2 if scenario == "complete" else 1)
+    recovery = result.report["path_capacity_recovery"]["window"]
+    assert recovery["selected_attempt"] == int(scenario == "complete")
+    words = [tuple(row["generator_ids"]) for row in result.iter_paths()]
+    expected = [(), (0,), (1,)]
+    if scenario == "complete":
+        expected.extend([(0, 0), (0, 1), (1, 0), (1, 1)])
+    assert sorted(words) == sorted(expected)
+
+
+@pytest.mark.parametrize("scenario", ["complete", "no_ram", "expired_after_admission"])
+def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
+    from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    records, admissions, jobs = {}, [], []
+
+    def get(key):
+        if key == "path-replan/observation/1" and scenario == "no_ram":
+            return {"blocked": "RAM_UNVERIFIED"}
+        if key == "path-replay/remaining/1" and scenario == "expired_after_admission":
+            return 0
+        return records.get(key, records.get(key.removesuffix("/1") + "/0"))
+
+    def query(command, env, **options):
+        assert command[1] == "graph-plan"
+        admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
+        config = dict(graph_digest=graph.digest(), additional_reserve_bytes=0,
+                      plan=dict(world=2, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3))
+        return subprocess.CompletedProcess(command, 0, json.dumps(config), "")
+
+    def launch_rank(command, env, log):
+        config = json.loads(Path(command[3]).read_text())
+        assert config["max_seconds"] > 0
+        jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
+        assert jobs[-1] == admissions[-1]
+        root = Path(command[6])
+        root.mkdir()
+        (root / "path.json").write_text(json.dumps(_nearest(found=len(jobs) == 2)))
+        return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
+
+    store = SimpleNamespace(put=records.__setitem__, get=get, close=lambda: None, release_prefix=lambda key: None)
+    resident = SimpleNamespace(inventory=lambda *args: {"device": 0, "additional_reserve_bytes": 0},
+                               launch_rank=launch_rank)
+    monkeypatch.setattr(cluster, "current_cluster", lambda: resident)
+    monkeypatch.setattr(distributed_launch, "ControlStore", lambda *args: store)
+    monkeypatch.setattr(distributed_launch, "_native_artifact_hashes", lambda *args: {"cuda": "stub"})
+    monkeypatch.setattr(distributed_launch, "native_query", query)
+    monkeypatch.setattr(host_memory, "admit", lambda *args: {})
+    monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *args: nullcontext({}))
+    for name, value in dict(MASTER_ADDR="127.0.0.1", MASTER_PORT="9000", WORLD_SIZE="2", RANK="0").items():
+        monkeypatch.setenv(name, value)
+    env = dict(resources, MGBFS_SEGMENT_EXTERNAL_LINK="1", MGBFS_GENERIC_PATH_MAXMEMORY="1",
+               MGBFS_SEGMENT_PACKET_CONTROL_ADDR="127.0.0.1:12345")
+    result = distributed_launch.run_external(
+        graph, tmp_path / "query", devices=(0,), native="mgbfs", autotune=False, native_env=env,
+        shards=1, capacity=None, max_seconds=60, path_targets=[(1, 0)])
+    assert admissions == ([None] if scenario == "no_ram" else [None, str(16 << 20)])
+    if scenario == "complete":
+        assert jobs == admissions and result["d_min"] == 1
+        assert records["production/config"]["packet_job_token"] != records["path-replay/config"]["packet_job_token"]
+    else:
+        assert jobs == [None] and result["search_confirmed_through_depth"] == 0
+        assert result["path_capacity_recovery"]["blocked"] == (
+            "RAM_UNVERIFIED" if scenario == "no_ram" else "WORK_DEADLINE")

@@ -40,7 +40,9 @@ def _committed_files(receipt):
 
 def serve_window_files(store, prefix, root, rank, receipt):
     """Keep one rank's files readable until the coordinator closes this query."""
-    folder = root / f"rank-{rank}"
+    from .path_capacity import window_root
+
+    folder = window_root(root, receipt) / f"rank-{rank}"
     allowed = set(_committed_files(receipt["ranks"][rank]))
     peer_key = f"{prefix}{rank}/"
     for index in count():
