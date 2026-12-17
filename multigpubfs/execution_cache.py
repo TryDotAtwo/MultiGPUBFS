@@ -16,12 +16,19 @@ def local_request_identity(request, runtime, configuration, budget):
 
 def selected_only_eligible(selection, arm, geometry):
     """Only verified full in-device traversals can skip the rest of the catalog."""
+    contract = selection.get("requested_result_contract")
+    if contract == "STATE_ARCHIVE":
+        if (selection.get("pilot_result_contract") != contract
+                or selection.get("production_archive_prefix_confirmed") is not True
+                or not geometry["bitmap"] and not geometry.get("hash_archive_recipe")):
+            return False
+    elif contract != "LAYER_COUNTS":
+        return False
     workers = arm.memory.workers
     if (selection.get("status") not in {"SMALL_NATIVE_COMPLETE", "MEASURED"}
             or selection.get("scope") != "FULL_BFS"
             or selection.get("production_prefix_confirmed") is not True
             or selection.get("production_geometry_confirmed") is not True
-            or selection.get("requested_result_contract") != "LAYER_COUNTS"
             or arm.preset != "balanced"
             or not any(attempt.get("candidate") == selection["selected"]
                        and attempt.get("scope") == "FULL_BFS" and not attempt.get("comparison_excluded")
