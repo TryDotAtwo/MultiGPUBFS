@@ -888,12 +888,16 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     if not retired_preseed(trial, exc, private_trial=True):
                         raise
                     attempts.append(preseed_attempt(candidate, exc.native_code))
-                    # The original committed stop still authorizes the remaining
-                    # alternatives. Only a fully retired pre-seed generation can
-                    # be followed by another live admission.
-                    if readmit is not None and (preseed_error is not None or exc.drained_rank_output == trial.absolute()):
-                        continue
-                    break
+                    # Launch probes live memory again after readmission. A
+                    # rejected graph-plan starts no ranks and has no drain
+                    # marker. Require an untouched private directory in that
+                    # case, or the verified retirement above for launched jobs.
+                    if readmit is None:
+                        break
+                    if exc.drained_rank_output is None and any(trial.parent.iterdir()):
+                        blocked = "PRESEED_OUTPUT_UNVERIFIED"
+                        break
+                    continue
                 if report is not None:
                     check_overlap(report, result)
                 elif (not result.get("layer_sizes") or result["layer_sizes"][0] != 1

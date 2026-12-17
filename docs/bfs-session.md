@@ -757,6 +757,12 @@ counts-only recipes. Older entries remain eligible for counts only. A hit
 still requires live memory and archive admission. An automatic `maxmemory`
 request retains its recovery options even after a Registry hit.
 
+If a local retry passes the memory check but loses headroom before its
+first layer, `maxmemory` records the refusal and checks the next plan
+within the original deadline. It requires an untouched private output
+directory or evidence that all workers have retired. Unverified writes
+stop recovery and preserve the best committed prefix.
+
 From the source checkout, add `--registry-evidence` to the existing preset benchmark to generate a catalog from the same two runs.
 
 ```bash

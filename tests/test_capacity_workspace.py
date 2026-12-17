@@ -93,6 +93,71 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     assert attempts[-1]["status"] == ("COMPLETE" if admitted else "NOT_ADMITTED")
 
 
+@pytest.mark.parametrize("case", ["live_refusal", "expired", "unexpected_files", "unretired"])
+def test_committed_resource_stop_survives_retry_plan_refusal(tmp_path, monkeypatch, case):
+    from multigpubfs import capacity_recovery
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    arms, report = _workspace_case()
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "generation").write_text("current")
+    now = [100]
+    monkeypatch.setattr(capacity_recovery, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    checks = []
+
+    def readmit(key, arm, quota):
+        assert arm is arms[key] and quota is None
+        assert (output / "generation").read_text() == "current"
+        checks.append(key)
+        return True, None
+
+    def launch(arm, target, seconds):
+        assert arm is arms[checks[-1]]
+        if len(checks) == 1:
+            assert seconds == 10
+            now[0] += 10 if case == "expired" else 3
+            if case == "unexpected_files":
+                (target.parent / "unexpected").touch()
+            if case == "unretired":
+                target.mkdir()
+            raise NativeGraphAdmissionError("live graph-plan refused", "GENERIC_DISTRIBUTED_HEADROOM")
+        assert seconds == 7 and checks[-1] == "hash_index_mapped"
+        target.mkdir()
+        (target / "generation").write_text(checks[-1])
+        return dict(world=2, graph_digest="g", status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    layer_sizes=[1, 7, 9, 2])
+
+    def recover():
+        return local_recovery(output, report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                              launch, deadline=110, save_all_states=False, readmit=readmit, generators=8)
+
+    if case == "unretired":
+        with pytest.raises(NativeGraphAdmissionError) as exc:
+            recover()
+        assert checks == ["hash_capacity_geometry"]
+        assert exc.value.capacity_best_prefix["layer_sizes"] == [1, 7]
+        assert (output / "generation").read_text() == "current"
+        return
+
+    result, selection = recover()
+    recovery = result["capacity_recovery"]
+    attempts = recovery["attempts"]
+    assert attempts[0]["capacity_stop"] == "SEGMENT_MEMORY_BUDGET" and attempts[0]["completed_depth"] == 1
+    assert attempts[1] == dict(candidate="hash_capacity_geometry", status="REFUSED", stage="PRE_SEED",
+                               reason="GENERIC_DISTRIBUTED_HEADROOM")
+    assert (output / "generation").read_text() == recovery["selected"] == selection["selected"]
+    if case == "live_refusal":
+        assert checks == ["hash_capacity_geometry", "hash_index_mapped"]
+        assert result["status"] == "COMPLETE" and result["layer_sizes"] == [1, 7, 9, 2]
+        assert len(attempts) == 3 and attempts[2]["candidate"] == recovery["selected"] == "hash_index_mapped"
+        assert recovery["speed_status"] == "UNVERIFIED"
+    else:
+        assert checks == ["hash_capacity_geometry"] and len(attempts) == 2
+        assert result["status"] == "INCOMPLETE" and result["layer_sizes"] == [1, 7]
+        assert recovery["blocked"] == ("WORK_DEADLINE" if case == "expired" else "PRESEED_OUTPUT_UNVERIFIED")
+
+
 @pytest.mark.parametrize("mapped_admitted", [True, False])
 def test_local_preseed_recovery_records_refusals_without_a_committed_root(tmp_path, mapped_admitted):
     from multigpubfs.process_control import NativeGraphAdmissionError
