@@ -1461,10 +1461,11 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
-def _launch_dominated_layout(reports, base, key, evidence, stamps):
+def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_floor=None):
     """Stop a counts screen when a complete layout pair is cheaper than another launch.
 
-    Compare only fresh traversals, including a separate complete reference.
+    Compare two fresh traversals. A reference that timed out can only
+    establish a lower bound, never an extrapolated full traversal time.
     An untested plan could still win. This limits the tuning cost of a single
     request without transferring a speed claim to the deferred candidates.
     """
@@ -1475,21 +1476,45 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps):
         return None
     reference, canonical, changed = (reports[k] for k in (base, control, key))
     if any(row.get("scope") != "FULL_BFS" or row.get("reused_full_pilot")
-           or row.get("comparison_excluded") or row.get("layer_sizes") != reference.get("layer_sizes")
+           or row.get("comparison_excluded") or row.get("layer_sizes") != canonical.get("layer_sizes")
            or not _seconds(row.get("native_seconds")) or not _seconds(row.get("wall_seconds"))
-           for row in (reference, canonical, changed)):
+           for row in (canonical, changed)):
+        return None
+    if reference.get("reused_full_pilot") or reference.get("comparison_excluded"):
         return None
     slower = max(canonical["native_seconds"], changed["native_seconds"])
     overhead = min(row["wall_seconds"] - row["native_seconds"] for row in (canonical, changed))
-    if 2 * slower > reference["native_seconds"] or overhead < _LAUNCH_OVERHEAD_RATIO * slower:
+    timed = reference.get("scope") == "MATCHED_PREFIX" and reference.get("reason") in _TIME_REASONS
+    if timed:
+        # Require a decisive, directly paired improvement and no cheaper
+        # certified domain waiting in the portfolio. Even saving the whole
+        # winning traversal would not pay for the observed launch overhead.
+        elapsed = _seconds(reference.get("commit_seconds"))
+        prefix = reference.get("layer_sizes")
+        sizes = canonical.get("layer_sizes")
+        domains = evidence.get("coordinate_rank_domains") or {}
+        best = changed["native_seconds"]
+        if (elapsed is None or elapsed < 2 * slower or not prefix or not sizes
+                or sizes[:len(prefix)] != prefix or len(prefix) >= len(sizes)
+                or domain_floor is None or domains.get(key) != domain_floor
+                or domains.get(control) != domain_floor or overhead < best
+                or canonical["native_seconds"] < 2 * best
+                or any(row.get("scope") == "FULL_BFS" and (_seconds(row.get("native_seconds")) or 0) < best
+                       for row in reports.values())):
+            return None
+    elif (reference.get("scope") != "FULL_BFS" or not _seconds(reference.get("native_seconds"))
+          or not _seconds(reference.get("wall_seconds")) or reference.get("layer_sizes") != canonical.get("layer_sizes")
+          or 2 * slower > reference["native_seconds"] or overhead < _LAUNCH_OVERHEAD_RATIO * slower):
         return None
     comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
+    if timed and not isinstance(comparison, dict):
+        return None
     if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
         return None
     # Conflicting timings disqualify the proposed layout in _choose_measured.
     # The canonical traversal still provides the same upper bound on what
     # another launch can save. Keep these two decisions independent.
-    return dict(reference=base, canonical=control, layout=key,
+    return dict(reference=base, reference_scope=reference["scope"], canonical=control, layout=key,
                 layout_timing_eligible=isinstance(comparison, dict),
                 minimum_launch_seconds=overhead, slower_native_seconds=slower)
 
@@ -3659,7 +3684,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 continue
             reports[candidate] = attempt
             if adaptive_layout_screen and preset == "balanced" and not save_all_states and complete:
-                cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps)
+                cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps,
+                                                domain_floor=portfolio_domain_floor)
                 if cost is not None:
                     evidence["completed_layout_screen"] = cost
                     break

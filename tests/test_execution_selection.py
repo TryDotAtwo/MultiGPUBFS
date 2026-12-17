@@ -4703,6 +4703,21 @@ def test_affine_layout_requires_actual_same_generation_canonical_measurement(iss
                              ("wall_seconds", 4.1), ("layer_sizes", sizes[:-1])):
             bad = dict(full, **{canonical: dict(full[canonical], **{field: value})})
             assert selection._launch_dominated_layout(bad, "base", changed, evidence, stamps) is None
+    # An unfinished generic traversal can justify a bounded screen only
+    # after a complete independently timed layout pair wins decisively.
+    timed = dict(full, base=dict(scope="MATCHED_PREFIX", reason="DEADLINE",
+                                 layer_sizes=sizes[:-2], commit_seconds=9.))
+    dom = certificate["domain"]
+    screened = dict(evidence, coordinate_rank_domains={canonical: dom, changed: dom})
+    def stop(rows, floor=dom):
+        return selection._launch_dominated_layout(rows, "base", changed, screened, stamps, domain_floor=floor)
+
+    assert bool(stop(timed)) == (issue is None)
+    if issue is None:
+        assert not stop(timed, dom // 2)
+        assert not stop(dict(timed, base=dict(timed["base"], commit_seconds=None)))
+        assert not stop(dict(timed, base=dict(timed["base"], layer_sizes=[1, 99])))
+        assert not stop(dict(timed, **{changed: dict(timed[changed], wall_seconds=2.1)}))
     winner, result = selection._choose_measured("balanced", rows, evidence, stamps)
     assert winner == (changed if issue is None else rows[0]["candidate"])
     comparison = result["coordinate_layout_comparisons"][changed]

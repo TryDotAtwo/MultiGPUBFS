@@ -949,7 +949,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             # instead of splitting a cold startup into short screening rounds.
             compare = _compare_execution if schedule else choose_execution
             options = (dict(pull_cohort=schedule) if schedule else
-                       dict(pilot_layer_sizes=certified_layers if depth is not None else None))
+                       dict(pilot_layer_sizes=certified_layers if depth is not None else None,
+                            adaptive_layout_screen=retain_winner))
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
             selected, evidence = compare(
