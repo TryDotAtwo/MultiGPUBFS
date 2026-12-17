@@ -16,9 +16,11 @@ def window_root(root, receipt):
     # No rename/copy or partially replaced rank directory. Both generations
     # belong to the query's temporary directory until the writer is done.
     history = receipt.get("path_capacity_recovery", {})
-    # Refused graph plans never created a directory. Their first real
-    # launch and the owner-file service both use the original location.
-    if history.get("selected_attempt") == 1 and history.get("mode") != _PRESEED:
+    # A refused graph plan normally leaves the original location available.
+    # A local communication rehearsal may already have used its evidence path.
+    if history.get("selected_attempt") == 1 and (
+        history.get("mode") != _PRESEED or history.get("replay_directory") == _REPLAY
+    ):
         return Path(root) / _REPLAY
     return root
 
@@ -250,6 +252,12 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if before_seed:
         plan = dict(plan, window=window)
     folder = Path(output) if before_seed else Path(output) / _REPLAY
+    # Local NCCL preflight reserves a sibling directory exclusively, even
+    # on a prefix headroom refusal before the rank directory exists. Keep
+    # its evidence intact and give the second rehearsal its own namespace.
+    if before_seed and store is None and Path(str(output) + "-communication-evidence").exists():
+        folder = Path(output) / _REPLAY
+        history["replay_directory"] = _REPLAY
     host_budget = int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"])
     replay = launch(folder, plan)
     if replay is None:
