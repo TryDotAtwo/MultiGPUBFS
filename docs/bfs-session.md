@@ -229,13 +229,18 @@ a confirmed storage stop can trigger another admitted storage plan on the
 same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
-With local automatic `maxmemory` and `save_all_states=True`, a full first
-reference pilot can already supply the requested result. If measured time
-outside native BFS is at least 16 times the traversal time, the selector
-can publish the verified archive directly. Look for
-`final_round_skipped="CAPACITY_ARCHIVE_LAUNCH_DOMINATED"` and
-`production_result_source="COMPLETED_LOCAL_PILOT"`. The result carries no
-comparative speed claim.
+With local automatic `maxmemory`, the first admitted reference pilot may
+finish the entire request. If measured time outside native BFS is at least
+16 times the traversal time, the selector can publish this verified result
+directly. Look for `production_result_source="COMPLETED_LOCAL_PILOT"`.
+The value of `final_round_skipped` is `CAPACITY_COUNTS_LAUNCH_DOMINATED`
+for layer counts or `CAPACITY_ARCHIVE_LAUNCH_DOMINATED` for all states.
+Pilot time includes this traversal. Relative speed remains unverified.
+
+In a [warmed counts request on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40a3f9e88cd7c151bedb83b6bc46b3dcd909a752/docs/acceptance/2026-12-17-counts-cost-3060),
+the API call for 131,101 states took 17.88 s with 18 pilots and 2.15 s
+with one. Physical peaks were unchanged. The retained native traversal took
+18.37 ms compared with 15.51 ms previously and sent more data.
 
 In a [warmed two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-maxmemory-archive-cost-3060),
 the API call for a 131,101-state archive took 60.71 s before this change
@@ -254,11 +259,15 @@ report the rejection together. A geometry mismatch alone never authorizes a retr
 When production runs out of memory before committing even the start vertex,
 automatic `maxmemory` records a `PRE_SEED` refusal without a depth or state
 count. A retry requires a typed memory refusal before worker launch or
-confirmation that the previous workers have stopped. External count-only
-jobs require agreement across all ranks. If no plan starts, the original
-admission exception exposes `capacity_attempts`. Local archive retries also
-check the current output quota. Explicit plans and `balanced` propagate the
-refusal immediately.
+confirmation that the previous workers have stopped. External jobs require
+agreement across all ranks. If no plan starts, the original admission
+exception exposes `capacity_attempts`. Archive retries check current output
+quotas. External archive publication also verifies every rank index and a
+single matching seed across the ranks. Explicit plans and `balanced`
+propagate the refusal immediately.
+In the [two-rank experiment](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6c1a5a904191acf9d07d3c956e6061cf97c7e0ac/docs/acceptance/2026-12-17-cluster-preseed-3060),
+both counts and archive jobs completed all 12 layers after the holder
+released memory. This establishes recovery under transient pressure.
 The [transient pressure experiment](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/51e281b3c48e02a4d7eaa129b35676e006649f79/docs/acceptance/2026-12-17-preseed-3060)
 shows how to distinguish an admission refusal from a committed prefix.
 
@@ -317,11 +326,14 @@ native plan must still fit on each GPU. `PRESELECT_MAPPED_INDEX` records
 one attempt. Explicit index limits take precedence.
 
 When the first search uses a device index, `maxmemory` can retry a
-segmented Batch phase once after a `CUDA_MEMORY` stop with a confirmed
-search or CSR prefix. The retry starts from the original seed.
+segmented Batch phase once after a `CUDA_MEMORY` stop. The retry
+starts from the original seed.
 It keeps the original generator IDs and direction, asks for a bounded
 host-mapped hash index and passes a fresh admission check on every rank.
-A refusal before the first committed layer has no prefix to recover.
+A typed memory refusal at admission can prompt a fresh plan before any
+workers start (`REPLAN_BEFORE_SEED`). A worker result with explicit null
+coverage can also qualify. Neither case claims a confirmed layer zero.
+Admission and the retry share the remaining work deadline.
 See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
