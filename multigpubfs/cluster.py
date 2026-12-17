@@ -256,6 +256,7 @@ class Cluster:
         self.sequence = 0
         self.worker = None
         self.worker_settings = None
+        self._csr_resident_artifacts = None
         self._segmented_batch_profiles = {}
         self._execution_profiles = {}
         self.path_ran = False
@@ -284,6 +285,7 @@ class Cluster:
 
     def _close_worker(self):
         worker, self.worker = self.worker, None
+        self._csr_resident_artifacts = None
         if worker is not None:
             worker.close()
 
@@ -313,6 +315,11 @@ class Cluster:
             from ._external_csr import run_external_csr_job
 
             return run_external_csr_job(self, job, output)
+        # Inventory intentionally preserves a parked CSR shard. Release it
+        # before admitting a different workload, including a native solve.
+        released_csr = self._csr_resident_artifacts is not None
+        if released_csr:
+            self._release_traversal_memory()
         from .graph_definition import GraphDefinition
         graph = GraphDefinition.from_dict(job["graph"])
         if job["mode"] == "solve":
@@ -324,10 +331,8 @@ class Cluster:
                 return self._run_external_window(job, graph, output)
             if native_nearest:
                 return self._run_external_nearest(job, graph, output)
-            if self.worker is not None and not self.path_ran:
-                release = self.worker.submit("release-memory", [], {})
-                if release.wait(30):
-                    raise RuntimeError("CLUSTER_RESIDENT_MEMORY_HANDOFF_FAILED")
+            if self.worker is not None and not self.path_ran and not released_csr:
+                self._release_traversal_memory()
             placement = self.placement
             distributed = {"rank": placement.rank, "world_size": placement.world, "timeout_seconds": 120,
                            "init_method": f"tcp://{placement.host}:{placement.path_port}", "persistent": True}
@@ -345,7 +350,7 @@ class Cluster:
                      if self.placement.rank == 0 else time.monotonic() + startup["seconds"])
         selection_deadline = initial_selection_deadline(job["tune"], job["max_seconds"], deadline=inherited)
         self.close_path()
-        if job.get("release_idle_traversal"):
+        if job.get("release_idle_traversal") and not released_csr:
             # The coordinator made the same handoff request for every rank.
             # The regular inventory collective follows all release ACKs.
             self._release_traversal_memory()
@@ -1797,6 +1802,7 @@ class Cluster:
             release = self.worker.submit("release-memory", [], {})
             if release.wait(30):
                 raise RuntimeError("CLUSTER_RESIDENT_MEMORY_HANDOFF_FAILED")
+        self._csr_resident_artifacts = None
 
     def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution=None, *,
                                   admit=None):

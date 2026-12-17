@@ -108,7 +108,6 @@ def run_external_csr_job(cluster, job, output):
             raise ValueError("CSR_CLUSTER_ARCHIVE_REQUIRES_ABSOLUTE_OUTPUT")
         _check_archive_mount(store, prefix, output, world, setup_deadline)
     cluster.close_path()
-    cluster._release_traversal_memory()
     device = cluster._local_device()
     native, env = native_runtime(job["executable"], devices=(device,))
     capabilities = _native_key_info(native, env)
@@ -118,6 +117,15 @@ def run_external_csr_job(cluster, job, output):
     artifacts = _native_artifact_hashes(native, env)
     if not artifacts["native"] or not artifacts["cuda"]:
         raise RuntimeError(f"CSR_CLUSTER_NATIVE_ARTIFACT_IDENTITY_UNAVAILABLE rank={rank}")
+    resident = (capabilities.get("segmented_explicit_csr_resident_v1") is True
+                and env.get("MGBFS_CSR_RESIDENT", "1") != "0")
+    # Keep the previous snapshot through inventory only on a consecutive
+    # resident CSR job. The native rank reopens and verifies its shard, then
+    # checks the full storage key and live headroom before accepting reuse.
+    if not resident or cluster._csr_resident_artifacts is None:
+        cluster._release_traversal_memory()
+    elif cluster._csr_resident_artifacts != artifacts:
+        raise RuntimeError(f"CSR_CLUSTER_RESIDENT_ARTIFACT_CHANGED rank={rank}")
     if _PACKET_ADDR not in env:
         env[_PACKET_ADDR] = cluster._packet_address()
     if not env[_PACKET_ADDR]:
@@ -134,7 +142,7 @@ def run_external_csr_job(cluster, job, output):
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_INVALID rank={rank}")
     route_policy = _csr_route_policy(env, world, job.get("tune", "off"), capabilities)
     local = {"inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR],
-             "csr_route_policy": route_policy}
+             "csr_route_policy": route_policy, "resident": resident}
     store.put(prefix + f"preflight/{rank}", local, deadline=setup_deadline)
     if rank == 0:
         peers = [store.get(prefix + f"preflight/{peer}", deadline=setup_deadline) for peer in range(world)]
@@ -142,6 +150,8 @@ def run_external_csr_job(cluster, job, output):
             raise RuntimeError("CSR_CLUSTER_NATIVE_ARTIFACT_MISMATCH")
         if any(peer["packet_address"] != env[_PACKET_ADDR] for peer in peers):
             raise RuntimeError("CSR_CLUSTER_PACKET_ADDRESS_MISMATCH")
+        if any(peer.get("resident") is not resident for peer in peers):
+            raise RuntimeError("CSR_CLUSTER_RESIDENT_POLICY_MISMATCH")
         inventories = [peer["inventory"] for peer in peers]
         if any(peer.get("csr_route_policy") != route_policy for peer in peers):
             route_policy = "RANK_POLICY_MISMATCH"
@@ -153,17 +163,20 @@ def run_external_csr_job(cluster, job, output):
         )
         if archive is None:
             output.mkdir(parents=True, exist_ok=False)
-        store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories,
+        store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories, "resident": resident,
                                       "csr_route_policy": route_policy}, deadline=setup_deadline)
     agreed = store.get(prefix + "agreed", deadline=setup_deadline)
     if agreed["inventory"][rank] != inventory:
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_MISMATCH rank={rank}")
+    if agreed.get("resident") is not resident:
+        raise RuntimeError("CSR_CLUSTER_RESIDENT_POLICY_MISMATCH")
     route_policy = agreed.get("csr_route_policy", "TUNING_DISABLED")
     env = _csr_route_environment(env, route_policy)
 
     # Each native process receives identical manifest data at a private local path.
     manifest = agreed["manifest"]
     rank_output = output / f"rank-{rank}" if rank == 0 or archive is not None else output
+    worker = {}
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="csr-launch-", dir=cluster.scratch) as directory:
         configuration = Path(directory) / "launch.json"
@@ -172,18 +185,24 @@ def run_external_csr_job(cluster, job, output):
             store=store, sequence=sequence, device=device, executable=native, executable_env=env,
             manifest=configuration, shard=shard.path, output=rank_output, scratch=directory,
             combined_agreement=job.get("agreement_protocol") == 2,
+            resident_launch=cluster.launch_rank if resident else None, worker_receipt=worker,
         )
 
+    if resident:
+        cluster._csr_resident_artifacts = dict(artifacts)
     receipt_deadline = time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
     if rank:
         receipt = True if archive is not None else read_json(report)
         if archive is None and not isinstance(receipt, dict):
             raise RuntimeError(f"CSR_CLUSTER_RANK_REPORT_INVALID rank={rank}")
-        store.put(prefix + f"receipt/{rank}", receipt, deadline=receipt_deadline)
+        store.put(prefix + f"receipt/{rank}", {"report": receipt, "worker": worker}, deadline=receipt_deadline)
         return None
     reports = [report]
+    workers = [worker]
     for peer in range(1, world):
-        receipt = store.get(prefix + f"receipt/{peer}", deadline=receipt_deadline)
+        packet = store.get(prefix + f"receipt/{peer}", deadline=receipt_deadline)
+        workers.append(packet["worker"])
+        receipt = packet["report"]
         received = output / f"rank-{peer}" / "report.json"
         if archive is None:
             received.parent.mkdir()
@@ -194,7 +213,13 @@ def run_external_csr_job(cluster, job, output):
     result = collect_csr_result(dataset, job["root"], output, reports, archive_layers=archive is not None,
                                 devices=manifest["devices"])
     result.report.update(launch_wall_seconds=time.perf_counter() - started,
+                         csr_resident_workers=resident, rank_worker_pids=[item["pid"] for item in workers],
                          rank_inventory=agreed["inventory"], native_artifacts=artifacts)
+    if resident:
+        if any(not isinstance(row.get("csr_resident"), dict) for row in result.rank_reports):
+            raise RuntimeError("CSR_CLUSTER_RESIDENT_RECEIPT_MISSING")
+        result.report.update(rank_worker_sequences=[item["sequence"] for item in workers],
+                             rank_worker_cache=[item["cache"] for item in workers])
     _record_csr_route(result, route_policy)
     result._write_report()
     return result
@@ -213,8 +238,8 @@ def _check_phase_identity(phase, rank, device, sequence):
 
 def launch_external_csr_rank(*, store, sequence, device, executable, executable_env, manifest,
                              shard, output, scratch, deadline=None, setup_timeout=_CSR_SETUP_SECONDS,
-                             combined_agreement=False):
-    """Run one detached `csr-rank` and return its finalized local report path.
+                             combined_agreement=False, resident_launch=None, worker_receipt=None):
+    """Run one `csr-rank` and return its finalized local report path.
 
     Every rank must enter with the same control session, sequence and immutable
     manifest, its own staged shard and a private local scratch directory. The
@@ -274,14 +299,18 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
                    str(Path(shard).absolute()), str(bootstrap), str(output)]
         store.check_error(deadline=min(setup_deadline, time.perf_counter() + 10))
         with log_path.open("x") as log:
-            job = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            job = (subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                   if resident_launch is None else resident_launch(command, env, log))
+            # Inventory and other commands also consume worker sequence numbers.
+            # Store keys, relay and packet token remain scoped to the cluster job.
+            phase_sequence = sequence if resident_launch is None else job.sequence
             delivered = False
             next_error_poll = 0.0
             try:
                 while job.poll() is None:
                     now = time.perf_counter()
                     phase = _job_phase(job, output, rank, phase_path)
-                    _check_phase_identity(phase, rank, device, sequence)
+                    _check_phase_identity(phase, rank, device, phase_sequence)
                     if now >= hard_deadline or _rank_stage_expired(
                         phase, time.time(), seconds, now >= setup_deadline
                     ):
@@ -307,12 +336,22 @@ def launch_external_csr_rank(*, store, sequence, device, executable, executable_
 
                     raise _native_rank_failure("CSR_EXTERNAL_NATIVE_RANK_FAILED", rank, job, log_path)
                 phase = _job_phase(job, output, rank, phase_path)
-                _check_phase_identity(phase, rank, device, sequence)
+                _check_phase_identity(phase, rank, device, phase_sequence)
                 if (not delivered or bootstrap.stat().st_size != 128 or phase is None
                         or "retiring" not in phase["entered"]):
                     raise RuntimeError(f"CSR_EXTERNAL_RANK_PHASE_INCOMPLETE rank={rank} log={log_path}")
+                if resident_launch is not None:
+                    if job.response["result"]["pid"] != job.pid:
+                        raise RuntimeError(f"CSR_EXTERNAL_WORKER_PID_MISMATCH rank={rank}")
+                    if worker_receipt is not None:
+                        worker_receipt.update(sequence=phase_sequence, cache=job.response.get("cache"))
+                if worker_receipt is not None:
+                    worker_receipt["pid"] = job.pid
             except BaseException as error:
-                survivors = _stop_rank_jobs([job])
+                # A generic job can reply before its process exits. Retire the
+                # process itself on any failure. The outer cluster closes the
+                # generation and publishes the error to every peer.
+                survivors = _stop_rank_jobs([job if resident_launch is None else job.worker.process])
                 if survivors:
                     raise RuntimeError(f"CSR_EXTERNAL_RANK_CLEANUP_TIMEOUT rank={rank} log={log_path}") from error
                 raise
