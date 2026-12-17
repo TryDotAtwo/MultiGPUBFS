@@ -204,26 +204,32 @@ def test_external_counts_requires_every_rank_and_both_terminal_samples():
             merge(graph, plan, reports)
 
 
-def _private_archive(tmp_path, *, wrong_root=False):
-    """The first layer belongs to the remote rank. Its locator must survive both renames."""
+def _rank_archive(graph, directory, rank, rows, *, complete):
     from multigpubfs.traversal_receipt import write_analytic_state_archive
 
+    directory.mkdir(parents=True)
+    item, *_ = write_analytic_state_archive(
+        directory, graph, SimpleNamespace(iter_layer_states=rows.__getitem__),
+        list(map(len, rows)), None, count_complete=complete, sample_limit=1000)
+    manifest = directory / item['manifest']
+    raw = json.dumps(dict(json.loads(manifest.read_bytes()), rank=rank, world=2)).encode()
+    manifest.write_bytes(raw)
+    item.update(rank=rank, world=2, manifest_sha256=hashlib.sha256(raw).hexdigest())
+    return item
+
+
+def _private_archive(tmp_path, *, wrong_root=False):
+    """The first layer belongs to the remote rank. Its locator must survive both renames."""
     graph, plan, reports = _trial(5)
     stages = [tmp_path / 'private-0', tmp_path / 'private-1']
     outputs = [tmp_path / 'answer', tmp_path / 'worker-1']
     layers = [[(8 if wrong_root else 0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
     for rank, stage in enumerate(stages):
         directory = stage / f'rank-{rank}'
-        directory.mkdir(parents=True)
         rows = [layer[(rank if d else 1 - rank)::2] for d, layer in enumerate(layers)]
-        item, *_ = write_analytic_state_archive(
-            directory, graph, SimpleNamespace(iter_layer_states=rows.__getitem__),
-            list(map(len, rows)), None, count_complete=True, sample_limit=1000)
+        item = _rank_archive(graph, directory, rank, rows, complete=True)
         manifest = directory / item['manifest']
-        raw = json.dumps(dict(json.loads(manifest.read_bytes()), rank=rank, world=2)).encode()
-        manifest.write_bytes(raw)
         location = (outputs[rank] / directory.name / item['manifest']).resolve() if rank else manifest.resolve()
-        item.update(rank=rank, world=2, manifest_sha256=hashlib.sha256(raw).hexdigest())
         reports[rank].update(state_archive=item, _execution_archive=dict(item, path=str(location)))
     held = distributed_launch._merge_external_counts(graph, plan, reports, archive_staging=stages[0])
     report = held['report']
@@ -318,3 +324,87 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
         with pytest.raises(RuntimeError, match='EXTERNAL_ARCHIVE_PILOT_(ACK_MISMATCH|LAYER_COUNTS)'):
             publish(0, proof)
     assert not outputs[0].exists()
+
+
+@pytest.mark.parametrize('preset,failed', [('balanced', 0), ('maxmemory', 10)])
+def test_external_quota_prefix_publishes_only_sealed_layers(tmp_path, monkeypatch, preset, failed):
+    from contextlib import nullcontext
+    from multigpubfs import external_archive_pilot, gpu_memory, host_memory
+    from multigpubfs.traversal_receipt import iter_archived_states, read_rank_state_archive
+
+    graph, admission, reports = _trial()
+    layers = [[[0, 1]]] + [[[x, 1] for x in range(1 << i, 2 << i)] for i in range(failed)]
+    budget = host_memory.archive_finalization_reserve(2) + (7000 if failed else 0)
+    output, peer, remote = tmp_path / 'result', tmp_path / 'worker', tmp_path / 'private'
+
+    def write_rank(rank, stage):
+        directory = stage / f'rank-{rank}'
+        item = _rank_archive(graph, directory, rank, [rows[rank::2] for rows in layers[:-1]], complete=False)
+        sample = json.dumps(dict(schema=2, state_encoding='signed_int64_vectors', current=layers[-1][rank::2],
+                                 previous_small=layers[-2][rank::2] if failed else []))
+        report = reports[rank]
+        report['segment_memory']['state_archive_disk_budget_bytes'] = budget
+        report['_execution_counts']['states_json'] = sample
+        report.update(status='INCOMPLETE', reason='STATE_ARCHIVE_DISK_BUDGET', state_archive=item,
+                      state_archive_failed_depth=failed, layer_sizes=list(map(len, layers)),
+                      layer_seconds=report['layer_seconds'][:failed],
+                      layer_committed_seconds=report['layer_committed_seconds'][:failed + 1],
+                      states_sha256=hashlib.sha256(sample.encode()).hexdigest())
+        locator = read_rank_state_archive(directory, report, disk_budget=budget)
+        if rank:
+            locator['path'] = str((peer / directory.name / item['manifest']).resolve())
+        report['_execution_archive'] = locator
+        return report
+
+    def launch_trial(_store, label, config, cutoff, *, temporary, **kw):
+        assert config['save_all_states'] and 'counts_host_memory' in kw
+        return write_rank(0, temporary / label.rsplit('/', 1)[-1])
+
+    def trials(store, rank, world, end, admit, launch, choose, **kw):
+        def probe(variant, cutoff):
+            assert variant[0] == 'balanced_default'
+            plan, request = admit(variant, cutoff)
+            return plan, [launch('trial/0', request, cutoff), write_rank(1, remote)]
+        return choose(end, probe)
+
+    monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *a, **kw: admission)
+    monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
+    monkeypatch.setattr(external_pilots, 'launch_trial', launch_trial)
+    monkeypatch.setattr(host_memory, 'admit', lambda *a: {})
+    monkeypatch.setattr(gpu_memory, 'sample_local_peak', lambda *a: nullcontext({}))
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), scratch=tmp_path, store=None,
+                              sequence=2, _local_device=lambda: 0)
+    envs = dict.fromkeys(('balanced_default', 'capacity_default'),
+                         {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1', host_memory.STATE_ARCHIVE_DISK_ENV: str(budget)})
+    inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
+    choice = distributed_launch.profile_external_execution(
+        graph, 'native', envs, preset, 'balanced_default', inventory, cluster, monotonic() + 110,
+        dense_domains={}, archive_directory=tmp_path, archive_output=output,
+        geometry_by_arm=dict.fromkeys(envs, (1, 64)))
+    proof, held = choice['evidence'], choice['completed_counts']
+    votes = {}
+    store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
+    publish = external_archive_pilot.publish_external_archive
+    with held.pop('owner'):
+        assert proof['status'] == 'ARCHIVE_QUOTA_PREFIX' and len(proof['attempts']) == 1
+        assert proof['scope'] == 'COMMITTED_PREFIX' and choice['geometry']
+        part = dict(report=held['report'], staging=remote)
+        with pytest.raises(NativeSelectionError):
+            publish(graph, peer, dict(proof, archive_quota_prefix={}), part,
+                    rank=1, preset=preset, store=store, prefix='job/2/')
+        assert not votes and not peer.exists()
+        publish(graph, peer, dict(proof), part, rank=1, preset=preset, store=store, prefix='job/2/')
+        assert peer.is_dir() and not output.exists()
+        report = publish(graph, output, proof, held, rank=0, preset=preset, store=store, prefix='job/2/')
+    assert report == _receipt(output, graph.digest())
+    assert proof['production_result_source'] == 'QUOTA_LIMITED_EXTERNAL_ARCHIVE_PILOT'
+    assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+    assert report['status'] == 'INCOMPLETE' and report['layer_sizes'] == list(map(len, layers))
+    archive = report['state_archive']
+    assert archive['archive_status'] == 'INCOMPLETE' and archive['layer_sizes'] == report['layer_sizes'][:-1]
+    assert archive['completed_through_depth'] == (failed - 1 if failed else None)
+    assert sorted(json.loads((output / 'states.json').read_bytes())['current']) == layers[-1]
+    for d, layer in enumerate(layers[:-1]):
+        assert sorted(iter_archived_states(output, archive, d)) == list(map(tuple, layer))
+    with pytest.raises(IndexError, match='STATE_ARCHIVE_DEPTH_UNAVAILABLE'):
+        list(iter_archived_states(output, archive, failed))

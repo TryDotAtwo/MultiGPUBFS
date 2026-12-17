@@ -477,8 +477,9 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
             "node_count": len(hosts), "reason": "COLD_MULTINODE_REFERENCE_AND_CERTIFIED_PUSH"}
 
 
-def _merge_external_counts(graph, plan, reports, *, archive_staging=None):
+def _merge_external_counts(graph, plan, reports, *, archive_staging=None, quota_prefix=False):
     """Merge the bounded terminal snapshots, leaving full archives with their owners."""
+    from .external_pilots import quota_archive_receipt
     from .launch import _rank_launch_config
     from .preset_policy import _FULL_REASONS
     from .traversal_receipt import merge_rank_traversal
@@ -488,8 +489,9 @@ def _merge_external_counts(graph, plan, reports, *, archive_staging=None):
     archive = archive_staging is not None
     for receipt in reports:
         part = receipt.get('_execution_counts')
-        if (not part or receipt.get('graph_digest') != digest or receipt.get('status') != 'COMPLETE'
-                or receipt.get('reason') not in _FULL_REASONS
+        valid = (archive and quota_archive_receipt(receipt) if quota_prefix else
+                 receipt.get('status') == 'COMPLETE' and receipt.get('reason') in _FULL_REASONS)
+        if (not part or receipt.get('graph_digest') != digest or not valid
                 or (receipt.get('state_archive') is not None) != archive
                 or (receipt.get('_execution_archive') is not None) != archive
                 or receipt.get('terminal_states_sha256') is not None
@@ -528,6 +530,14 @@ def _merge_external_counts(graph, plan, reports, *, archive_staging=None):
                     for receipt, part in zip(reports, parts, strict=True)]
         write_state_archive(archive_staging, report, locators)
         report['scope'] = 'network external-rank exact path; completed archive pilot'
+        if quota_prefix:
+            from .execution_selection import _archive_quota_prefix
+
+            if (_archive_quota_prefix(report) is None
+                    or len(sizes) == 1 and states['current'] != [list(graph.start)]
+                    or len(sizes) == 2 and states['previous_small'] != [list(graph.start)]):
+                raise RuntimeError('EXTERNAL_ARCHIVE_PILOT_QUOTA_PREFIX')
+            report['scope'] = 'network external-rank exact path; quota-limited archive prefix'
     peak = _physical_peak_fields([receipt.get('_execution_memory') for receipt in reports])
     if peak:
         report['production_gpu_memory'] = peak
@@ -632,7 +642,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
                                       choose_execution, execution_trial_bound)
-    from .external_pilots import ExternalTrialUnavailable, ResidentTrials, launch_trial, run_execution_trials
+    from .external_pilots import (
+        ExternalTrialUnavailable, ResidentTrials, launch_trial, quota_archive_receipt, run_execution_trials,
+    )
     from .gpu_memory import sample_local_peak
     from .launch import (_check_weighted_bitmap_owner_receipt, _pin_segmented_owner_weights, _rank_launch_config,
                          _with_packet_job_token)
@@ -764,7 +776,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                           device=device, native_seconds=0, soft_deadline=request['soft_deadline'],
                                           preserve_admission_refusal=True, **trial_options)
                     if (save_all_states and request.get('retain_counts') and report is not None
-                            and report.get('status') == 'COMPLETE' and report.get('_execution_counts')):
+                            and report.get('_execution_counts')
+                            and (report.get('status') == 'COMPLETE' or quota_archive_receipt(report))):
                         from .traversal_receipt import _RANK_MANIFEST
 
                         source = Path(arm_directory) / label.rsplit('/', 1)[-1] / f'rank-{rank}'
@@ -854,7 +867,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
                 result['external_trial'] = len(trial_plans)
                 first_counts = None
-                if retain_counts and not trial_plans and key == 'balanced_default' and result['status'] == 'COMPLETE':
+                if (retain_counts and not trial_plans and key == 'balanced_default'
+                        and (result['status'] == 'COMPLETE'
+                             or save_all_states and all(quota_archive_receipt(row) for row in reports))):
                     first_counts = (plan, reports)
                 # One bounded full result, chosen only for retention. The
                 # selector still compares every admissible plan as usual.
@@ -876,7 +891,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if save_all_states and held_archive is None:
                     raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_MISSING')
                 staging = Path(held_archive.name).resolve() / 'result' if save_all_states else None
-                completed_counts = _merge_external_counts(graph, *first_counts, archive_staging=staging)
+                completed_counts = _merge_external_counts(
+                    graph, *first_counts, archive_staging=staging,
+                    quota_prefix=save_all_states and report['status'] == 'INCOMPLETE',
+                )
                 return True
 
             # The cohort path returns unused budget to the rest of the catalog
@@ -914,8 +932,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     completion_fallback = False
             if selected_plan is not None and (capacity_fallback or evidence.get("scope") == "EXTERNAL_ADMISSION_PREFIX"
                                               or evidence['status'] in {
-                'MEASURED', 'SMALL_NATIVE_COMPLETE', 'NO_ADMISSIBLE_MEMORY_GAIN', 'VERIFIED_FULL_PILOT',
-                'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
+                'MEASURED', 'SMALL_NATIVE_COMPLETE', 'ARCHIVE_QUOTA_PREFIX', 'NO_ADMISSIBLE_MEMORY_GAIN',
+                'VERIFIED_FULL_PILOT', 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
             }):
                 from .segmented_profile import batch_profile_geometry
 
@@ -951,7 +969,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     # capacity admission; its measured owner map stays evidence.
                     geometry['live_hash_owner_map'] = True
             choice = {'selected': selected, 'geometry': geometry, 'evidence': evidence}
-            if (evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
+            quota_prefix = evidence.get('status') == 'ARCHIVE_QUOTA_PREFIX'
+            if quota_prefix and (not save_all_states or evidence.get('pilot_result_contract') != 'STATE_ARCHIVE'):
+                raise RuntimeError('EXTERNAL_ARCHIVE_PILOT_QUOTA_PREFIX')
+            if (quota_prefix or evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
                     and evidence.get('pilot_result_contract') == ('STATE_ARCHIVE' if save_all_states else 'LAYER_COUNTS')):
                 if selected != 'balanced_default' or selected_trial != 0 or completed_counts is None:
                     raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')

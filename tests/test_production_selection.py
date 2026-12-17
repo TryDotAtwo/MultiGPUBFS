@@ -272,6 +272,109 @@ def test_small_archive_survives_pilot_cleanup_and_publication(tmp_path):
             for depth in (0, 1)] == [[(-7, 301)], [(301, -7)]]
 
 
+def _quota_archive(pilot, failed):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from multigpubfs import GraphDefinition
+    from multigpubfs.execution_selection import _archive_quota_prefix, _bind_selected_pilot
+    from multigpubfs.host_memory import archive_finalization_reserve
+    from multigpubfs.traversal_receipt import write_analytic_state_archive, write_state_archive
+
+    graph = GraphDefinition.matrix(2, 64, [([1, 1, 0, 1], 5)], [0] * 64 + [1] * 64)
+    sizes = [1] * (failed + 1)
+    orbit = SimpleNamespace(iter_layer_states=lambda d: [[d] * 64 + [1] * 64])
+    # Leave room for the first index entry, but not one more 1024-byte row.
+    budget = archive_finalization_reserve(graph.state_elements) + 1024 * failed + 192
+    rank_dir = pilot / "rank-0"
+    rank_dir.mkdir(parents=True)
+    rank, _, _, stopped = write_analytic_state_archive(
+        rank_dir, graph, orbit, sizes, None, count_complete=False, sample_limit=2, disk_budget=budget)
+    assert stopped and rank["rows"] == failed
+    snapshot = json.dumps(dict(current=orbit.iter_layer_states(failed),
+                               previous_small=[graph.start] if failed else [])).encode()
+    (pilot / "states.json").write_bytes(snapshot)
+    geometry = [dict(world=1, shards=1, batch=32, queue_capacity=32, capacity=128, state_bytes=1024)]
+    report = dict(status="INCOMPLETE", reason="STATE_ARCHIVE_DISK_BUDGET", world=1,
+                  state_archive_failed_depth=failed, graph_digest=graph.digest(), layer_sizes=sizes,
+                  rank_plans=geometry, segment_memory_by_rank=[dict(state_archive_disk_budget_bytes=budget)],
+                  states_sha256=sha256(snapshot).hexdigest(), bfs_seconds=0.1)
+    write_state_archive(pilot, report, [rank])
+    proof = _archive_quota_prefix(report)
+    assert proof and proof["failed_depth"] == failed
+    trial = dict(candidate="current", scope="COMMITTED_PREFIX", reason=report["reason"], archive_stop=report["reason"],
+                 last_depth=failed, layer_sizes=sizes, rank_geometry=geometry, native_seconds=0.1)
+    selection = dict(status="ARCHIVE_QUOTA_PREFIX", selected="current", attempts=[trial],
+                     scope="COMMITTED_PREFIX", speed_status="UNVERIFIED", completed_pilot_preset="maxmemory",
+                     matched_layer_sizes=sizes, archive_quota_prefix=proof,
+                     pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE")
+    _bind_selected_pilot(selection, trial)
+    return graph, report, selection
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_quota_publishes_only_sealed_layers_and_preserves_computed_frontier(tmp_path, failed):
+    from multigpubfs.traversal_receipt import iter_archived_states
+
+    pilot, output = tmp_path / "pilot", tmp_path / "published"
+    graph, report, selection = _quota_archive(pilot, failed)
+    require_native_selection(selection, {"current": True})
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, output)
+        assert result.capture_archive(graph, "current", pilot, report)
+        assert not result.capture_archive(graph, "current", pilot, report)
+        assert not output.exists()
+        assert result.publish(selection) is report
+        assert selection["production_result_source"] == "QUOTA_LIMITED_LOCAL_ARCHIVE_PILOT"
+        with pytest.raises(NativeSelectionError, match="OUTPUT_MISSING"):
+            result.publish(selection)
+    assert report["status"] == "INCOMPLETE"
+    assert len(report["layer_sizes"]) == failed + 1
+    assert json.loads((output / "states.json").read_text())["current"] == [[failed] * 64 + [1] * 64]
+    archive = report["state_archive"]
+    assert archive["layer_sizes"] == [1] * failed
+    if failed:
+        assert list(iter_archived_states(output, archive, 0)) == [tuple(graph.start)]
+    with pytest.raises(IndexError, match="DEPTH_UNAVAILABLE"):
+        list(iter_archived_states(output, archive, failed))
+
+
+@pytest.mark.parametrize("failed,path", [
+    (0, "rank-0/states-all/layers.jsonl"), (0, "rank-0/states-all/states.bin"),
+    (0, "rank-0/states-all/manifest.json"), (1, "states.json"), (1, "state-archive.json"),
+])
+def test_quota_refuses_lost_or_changed_output_instead_of_launching_again(tmp_path, failed, path):
+    graph, report, selection = _quota_archive(tmp_path / "pilot", failed)
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, tmp_path / "out")
+        with pytest.raises(NativeSelectionError, match="OUTPUT_MISSING"):
+            result.publish(selection)
+        assert result.capture_archive(graph, "current", tmp_path / "pilot", report)
+        altered = result.retained[1] / path
+        altered.write_bytes(altered.read_bytes() + b" ")
+        with pytest.raises(NativeSelectionError, match="ARCHIVE_QUOTA_OUTPUT_INVALID"):
+            result.publish(selection)
+        assert not result.output.exists()
+
+
+def test_quota_is_bound_to_one_partial_trial_and_external_trial_zero(tmp_path):
+    _, _, selection = _quota_archive(tmp_path / "pilot", 1)
+    trial, = selection["attempts"]
+    for overrides in (dict(attempts=[]), dict(attempts=[trial, trial]), dict(reused=True),
+                      dict(scope="FULL_BFS"), dict(requested_result_contract="LAYER_COUNTS"),
+                      dict(attempts=[dict(trial, archive_stop="STATE_ARCHIVE_WRITE_FAILED")]),
+                      dict(attempts=[dict(trial, last_depth=0)]), dict(matched_layer_sizes=[1])):
+        with pytest.raises(NativeSelectionError, match="ARCHIVE_QUOTA_TRIAL_MISMATCH"):
+            require_native_selection(dict(selection, **overrides), {"current": True})
+    external = dict(selection, selected="balanced_default", selected_external_trial=0,
+                    attempts=[dict(trial, candidate="balanced_default", external_trial=0)])
+    require_native_selection(external, {"balanced_default": True})
+    with pytest.raises(NativeSelectionError, match="ARCHIVE_QUOTA_TRIAL_MISMATCH"):
+        require_native_selection(dict(external, selected_external_trial=1), {"balanced_default": True})
+    with ExitStack() as stack, pytest.raises(NativeSelectionError, match="ARCHIVE_QUOTA_TRIAL_MISMATCH"):
+        LocalPilotResult(stack, tmp_path / "out").publish(external)
+
+
 @pytest.mark.parametrize("contract,reason", [
     ("STATE_ARCHIVE", "CAPACITY_ARCHIVE_LAUNCH_DOMINATED"),
     ("LAYER_COUNTS", "CAPACITY_COUNTS_LAUNCH_DOMINATED"),

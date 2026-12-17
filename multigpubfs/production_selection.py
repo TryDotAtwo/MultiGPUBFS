@@ -23,6 +23,38 @@ class NativeSelectionError(RuntimeError):
         super().__init__(f"NATIVE_SELECTION_REFUSED {selected!r}: {reason}{detail}")
 
 
+def _require_quota_trial(selection, *, local=False):
+    """The quota is a result of the first launch, never a reusable launch recipe."""
+    trials = selection.get("attempts")
+    trial = trials[0] if isinstance(trials, (list, tuple)) and len(trials) == 1 else None
+    sizes = selection.get("matched_layer_sizes")
+    proof = selection.get("archive_quota_prefix")
+    if (not isinstance(trial, dict) or selection.get("reused")
+            or selection.get("scope") != "COMMITTED_PREFIX" or selection.get("speed_status") != "UNVERIFIED"
+            or selection.get("completed_pilot_preset") not in ("balanced", "maxmemory")
+            or selection.get("requested_result_contract") != "STATE_ARCHIVE"
+            or selection.get("pilot_result_contract") != "STATE_ARCHIVE"
+            or not isinstance(sizes, list) or not sizes or sizes[0] != 1
+            or any(type(n) is not int or n <= 0 for n in sizes)
+            or not isinstance(proof, dict) or type(proof.get("failed_depth")) is not int
+            or proof["failed_depth"] != len(sizes) - 1
+            or trial.get("candidate") != selection.get("selected")
+            or trial.get("scope") != "COMMITTED_PREFIX" or not trial.get("rank_geometry")
+            or trial["rank_geometry"] != selection.get("selected_rank_geometry")
+            or trial.get("reason") != "STATE_ARCHIVE_DISK_BUDGET"
+            or trial.get("archive_stop") != trial["reason"]
+            or trial.get("layer_sizes") != sizes or type(trial.get("last_depth")) is not int
+            or trial["last_depth"] != proof["failed_depth"]
+            or any(trial.get(key) for key in ("admission", "comparison_excluded", "external_trial_failure",
+                                              "reused_full_pilot", "capacity_stop"))):
+        raise NativeSelectionError(selection, "ARCHIVE_QUOTA_TRIAL_MISMATCH")
+    if "external_trial" in trial or "selected_external_trial" in selection:
+        if (local or type(trial.get("external_trial")) is not int or trial["external_trial"] != 0
+                or type(selection.get("selected_external_trial")) is not int
+                or selection["selected_external_trial"] != 0):
+            raise NativeSelectionError(selection, "ARCHIVE_QUOTA_TRIAL_MISMATCH")
+
+
 def require_native_selection(selection, admitted):
     """Check the chosen plan without substituting another one.
 
@@ -39,6 +71,8 @@ def require_native_selection(selection, admitted):
     status = selection.get("status")
     if status in {"LIVE_ADMISSION_FALLBACK", "STRUCTURAL_FALLBACK_UNVERIFIED", "GENERIC_FALLBACK"}:
         raise NativeSelectionError(selection, "IMPLICIT_PLAN_CHANGE")
+    if status == "ARCHIVE_QUOTA_PREFIX":
+        _require_quota_trial(selection)
     trials = selection.get("attempts") or ()
     own = [trial for trial in trials if trial.get("candidate") == selected]
     # A rotation descriptor, unlike a dihedral plan, has no separate native
@@ -68,13 +102,14 @@ def require_native_selection(selection, admitted):
 
 
 class LocalPilotResult:
-    """Hold the completed first local result on the output volume until selection commits."""
+    """Hold the first local result on the output volume until selection commits."""
 
     def __init__(self, stack, output):
         self.stack = stack
         self.output = output
         self.started = False
         self.retained = None
+        self._quota_graph = None
         self.layouts = {}
 
     def capture(self, key, target, report, *, layout_graph=None):
@@ -113,31 +148,76 @@ class LocalPilotResult:
 
     def capture_archive(self, graph, key, target, report):
         """Only a self-contained local archive can survive the pilot directory cleanup."""
-        from .traversal_receipt import _RANK_MANIFEST, completed_archive_rank_bytes, iter_archived_states
-
         if self.started:
             return False
         self.started = True
-        archive = report.get("state_archive")
-        if (completed_archive_rank_bytes(graph, target, report) is None
-                or report.get("graph_digest") != graph.digest()
-                or archive.get("graph_digest") != report["graph_digest"]
-                or archive.get("world") != report.get("world")
-                or archive.get("rows") != sum(report["layer_sizes"])
-                or archive.get("completed_through_depth") != len(report["layer_sizes"]) - 1
-                or any(row["path"] != f"rank-{i}/{_RANK_MANIFEST}" for i, row in enumerate(archive["ranks"]))
-                or not (target / "states.json").is_file()):
+        if target.is_symlink() or "external_trial" in report:
             raise RuntimeError("COMPLETED_PILOT_ARCHIVE_INVALID")
-        self._retain(key, target, report)
-        # Verify the moved manifests, indices and root layer through the public reader.
-        # The remaining payload digests are checked when their layers are consumed.
+        held = self._hold(target)
+        self._check_archive(graph, held, report)
+        if report["status"] == "INCOMPLETE":
+            self._quota_graph = graph
+        self.retained = key, held, report
+        return True
+
+    @staticmethod
+    def _check_archive(graph, held, report):
+        from hashlib import sha256
+        from json import loads
+        from .traversal_receipt import (
+            _ARCHIVE, _RANK_MANIFEST, _STATE_ENCODING, _checked_column_ranks, _verified_locator,
+            _verify_rank_manifest, iter_archived_states,
+        )
+
+        archive = report.get("state_archive")
+        quota = report.get("status") == "INCOMPLETE"
+        if (not isinstance(archive, dict) or archive.get("schema") != 1
+                or archive.get("state_encoding") != _STATE_ENCODING
+                or report.get("graph_digest") != graph.digest()
+                or archive.get("state_width") != graph.state_elements
+                or quota and (report.get("reason") != "STATE_ARCHIVE_DISK_BUDGET"
+                              or report.get("state_archive_failed_depth") is None)):
+            raise RuntimeError("COMPLETED_PILOT_ARCHIVE_INVALID")
+        # Native schema 1 is the storage locator checked before column projection.
+        # Its prefix validator binds all ranks, including an empty sealed prefix.
         try:
-            root = list(iter_archived_states(self.retained[1], archive, 0))
+            if held.is_symlink() or (held / _ARCHIVE).is_symlink() or (held / "states.json").is_symlink():
+                raise ValueError("nonlocal archive")
+            held = held.resolve(strict=True)
+            snapshot = (held / "states.json").read_bytes()
+            if sha256(snapshot).hexdigest() != report.get("states_sha256"):
+                raise ValueError("terminal states digest")
+            if any(row["path"] != f"rank-{i}/{_RANK_MANIFEST}" for i, row in enumerate(archive["ranks"])):
+                raise ValueError("nonlocal rank")
+            ranks = _checked_column_ranks(held, archive, report)
+            if quota and report["state_archive_failed_depth"] <= 1:
+                field = "current" if not archive["layer_sizes"] else "previous_small"
+                if loads(snapshot)[field] != [list(graph.start)]:
+                    raise ValueError("terminal root")
+            for rank in ranks:
+                path = held / rank["path"]
+                if path.resolve(strict=True) != path or any(
+                        (path.parent / rank[part]["file"]).is_symlink() for part in ("layers", "states")):
+                    raise ValueError("nonlocal rank files")
+            if not archive["layer_sizes"]:
+                # No depth zero exists for the ordinary reader to open.
+                _verified_locator(held, archive)
+                for rank in ranks:
+                    path = held / rank["path"]
+                    _verify_rank_manifest(path, rank)
+                    for part in ("layers", "states"):
+                        payload = path.parent / rank[part]["file"]
+                        if (not payload.is_file() or payload.stat().st_size
+                                or rank[part]["sha256"] != sha256(b"").hexdigest()):
+                            raise ValueError("invalid empty rank payload")
+                return
+            # This checks the moved locator, manifests, full indices and root.
+            # Other payload digests are checked when their layers are consumed.
+            root = list(iter_archived_states(held, archive, 0))
         except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as error:
             raise RuntimeError("COMPLETED_PILOT_ARCHIVE_UNREADABLE") from error
         if root != [tuple(graph.start)]:
             raise RuntimeError("COMPLETED_PILOT_ARCHIVE_START")
-        return True
 
     def _retain(self, key, target, report):
         self.retained = (key, self._hold(target), report)
@@ -178,7 +258,10 @@ class LocalPilotResult:
         return key, held, report
 
     def publish(self, selection):
-        if selection is None or selection.get("reused"):
+        quota = selection is not None and selection.get("status") == "ARCHIVE_QUOTA_PREFIX"
+        if quota:
+            _require_quota_trial(selection, local=True)
+        elif selection is None or selection.get("reused"):
             return None
         from copy import deepcopy
         from .execution_selection import confirms_execution
@@ -188,21 +271,31 @@ class LocalPilotResult:
             winner = self._winner(selection)
             if winner is None:
                 return None
-        elif selection.get("status") == "SMALL_NATIVE_COMPLETE":
+        elif quota or selection.get("status") == "SMALL_NATIVE_COMPLETE":
             winner = self.retained
         else:
             return None
         if winner is None:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
         key, held, report = winner
+        if quota:
+            if self._quota_graph is None or report.get("status") != "INCOMPLETE":
+                raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
+            try:
+                self._check_archive(self._quota_graph, held, report)
+            except RuntimeError as error:
+                raise NativeSelectionError(selection, "ARCHIVE_QUOTA_OUTPUT_INVALID") from error
         if key != selection["selected"] or not confirms_execution(deepcopy(selection), report):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
         if self.output.exists():
             raise FileExistsError(self.output)
         held.rename(self.output)
         self.retained = None
+        self._quota_graph = None
         self.layouts.clear()
-        selection["production_result_source"] = "COMPLETED_MEASURED_PILOT" if measured else "COMPLETED_LOCAL_PILOT"
+        selection["production_result_source"] = (
+            "QUOTA_LIMITED_LOCAL_ARCHIVE_PILOT" if quota else
+            "COMPLETED_MEASURED_PILOT" if measured else "COMPLETED_LOCAL_PILOT")
         return report
 
 

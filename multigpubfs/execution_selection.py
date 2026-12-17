@@ -2207,6 +2207,51 @@ def _uncompared_coordinate_pull(selection, selected):
             and control.get("reason") in _PILOT_TIMEOUTS)
 
 
+def _archive_quota_prefix(report):
+    """Bound the best possible partition of the already computed layer.
+
+    All candidates write the same signed 64-bit vectors, including when
+    the invocation has reduced the graph before creating its catalog.
+    Ignore index bytes in the lower bound. A single saturated rank alone
+    cannot exclude another map with a larger committed archive.
+    """
+    from .host_memory import archive_finalization_reserve
+    from .traversal_receipt import _archive_prefix
+
+    archive = report.get("state_archive")
+    memory = report.get("segment_memory_by_rank")
+    world = report.get("world")
+    failed = report.get("state_archive_failed_depth")
+    if (report.get("status") != "INCOMPLETE" or report.get("reason") != "STATE_ARCHIVE_DISK_BUDGET"
+            or type(failed) is not int or failed < 0 or type(world) is not int or not 1 <= world <= 128
+            or not isinstance(memory, list) or len(memory) != world
+            or not isinstance(archive, dict) or archive.get("schema") != 1
+            or archive.get("state_encoding") != "signed_int64_le_vectors"
+            or archive.get("archive_status") != "INCOMPLETE" or archive.get("world") != world
+            or not report.get("graph_digest") or archive.get("graph_digest") != report["graph_digest"]):
+        return None
+    width = archive.get("state_width")
+    sealed = archive.get("completed_through_depth")
+    if type(width) is not int or not 0 < width < 1 << 32:
+        return None
+    sizes = _archive_prefix(report, sealed)
+    if (sizes != archive.get("layer_sizes") or sum(sizes) != archive.get("rows")
+            or not report["layer_sizes"] or report["layer_sizes"][0] != 1
+            or any(n <= 0 for n in report["layer_sizes"])):
+        return None
+    reserve = archive_finalization_reserve(width)
+    quotas = [r.get("state_archive_disk_budget_bytes") if isinstance(r, dict) else None for r in memory]
+    if any(type(q) is not int or not reserve <= q < 1 << 64 for q in quotas):
+        return None
+    available = sum(q - reserve for q in quotas)
+    required = sum(report["layer_sizes"]) * width * 8
+    if required <= available:
+        return None
+    return dict(failed_depth=failed, archived_through_depth=sealed, rows=sum(sizes),
+                required_payload_bytes=required, available_payload_bytes=available,
+                rank_budgets_bytes=quotas, state_width=width)
+
+
 def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
@@ -2456,6 +2501,16 @@ def confirms_execution(selection, report):
                 return False
         elif report.get("state_archive") is not None:
             return False
+    elif selection["status"] == "ARCHIVE_QUOTA_PREFIX":
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED",
+                         archive_performance_status="UNVERIFIED", production_archive_prefix_confirmed=False)
+        proof = _archive_quota_prefix(report)
+        if (proof is None or proof != selection.get("archive_quota_prefix")
+                or selection.get("reused") or selection.get("scope") != "COMMITTED_PREFIX"
+                or selected not in ("current", "balanced_default")
+                or pilot_contract != "STATE_ARCHIVE" or requested_contract != pilot_contract
+                or not selection.get("selected_rank_geometry") or actual != expected):
+            return False
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
@@ -2506,7 +2561,8 @@ def confirms_execution(selection, report):
     if pilot_contract == "STATE_ARCHIVE":
         archive = report.get("state_archive")
         archived = archive.get("layer_sizes") if isinstance(archive, dict) else None
-        covers_pilot = isinstance(archived, list) and tuple(archived[:len(expected)]) == expected
+        export = expected[:-1] if selection["status"] == "ARCHIVE_QUOTA_PREFIX" else expected
+        covers_pilot = isinstance(archived, list) and tuple(archived[:len(export)]) == export
         selection["production_archive_prefix_confirmed"] = covers_pilot
         if not covers_pilot:
             return False
@@ -2711,7 +2767,8 @@ def confirms_execution(selection, report):
         if not in_window:
             return False
     confirmed = len(actual) >= len(expected) and (not pilot_complete or complete)
-    if confirmed and pilot_contract == "STATE_ARCHIVE" and selection["status"] != "SMALL_NATIVE_COMPLETE":
+    if (confirmed and pilot_contract == "STATE_ARCHIVE"
+            and selection["status"] not in {"SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}):
         selection["archive_performance_status"] = selection["scope"]
     return confirmed
 
@@ -2830,7 +2887,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if selected in DENSE_COLOR_ARMS:
             result["dense_color_rank_domain"] = (dense_domains or {}).get(selected)
         if result["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", "COMPLETION_FALLBACK_UNVERIFIED",
-                                "SMALL_NATIVE_COMPLETE"}:
+                                "SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}:
             _bind_selected_pilot(result, reports.get(selected, {}))
         return selected, result
 
@@ -2917,6 +2974,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         for index, candidate in enumerate(order):
             now = monotonic()
             held_contract = None
+            held_quota = None
             attempt = {"candidate": candidate}
             evidence["attempts"].append(attempt)
             previous = reusable.get(candidate)
@@ -2970,6 +3028,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     report.get("external_trial")))
                                 and capture(graph, candidate, Path(arm) / "result", report)):
                             held_contract = contract
+                        elif (save_all_states and capture is not None and allow_small_completion
+                              and index == 0 and candidate == base and candidate in ("current", "balanced_default")
+                              and report.get("reason") == "STATE_ARCHIVE_DISK_BUDGET"
+                              and report.get("graph_digest") == graph.digest()
+                              and _rank_geometry(report) and _covers_declared_ranks(report, len(report["rank_plans"]))):
+                            proof = _archive_quota_prefix(report)
+                            if (proof is not None and proof["state_width"] == graph.state_elements
+                                    and capture(graph, candidate, Path(arm) / "result", report)):
+                                held_quota = proof
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
                     if isinstance(getattr(error, "trial_evidence", None), dict):
@@ -3270,6 +3337,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            if held_quota is not None:
+                attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), states=states,
+                               native_seconds=_seconds(report.get("bfs_seconds")))
+                reports[candidate] = attempt
+                evidence.update(status="ARCHIVE_QUOTA_PREFIX", scope="COMMITTED_PREFIX",
+                                speed_status="UNVERIFIED", archive_quota_prefix=held_quota,
+                                matched_layer_sizes=list(sizes), completed_pilot_preset=preset,
+                                pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE",
+                                final_round_skipped="AGGREGATE_ARCHIVE_QUOTA_EXCEEDED")
+                return finish(candidate)
             if external_admission:
                 # All rank identities, receipts and commits have passed the
                 # external validator. One expansion only verifies admission.
@@ -4171,7 +4248,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                             final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD")
     if bounded_screen:
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in screen_candidates]
-    if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE"}:
+    if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}:
         return winner, dict(screening, candidates=list(candidates))
     options["allow_small_completion"] = False
     if preset == "balanced" and screening.get("scope") == "FULL_BFS" and screening["status"] == "MEASURED":

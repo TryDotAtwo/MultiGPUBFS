@@ -131,6 +131,19 @@ def _preseed_admission_refusal(proc, folder, rank):
         return None
 
 
+def quota_archive_receipt(report):
+    """A local export stopped at its boundary. Global quota proof comes after the vote."""
+    if report.get("status") != "INCOMPLETE" or report.get("reason") != "STATE_ARCHIVE_DISK_BUDGET":
+        return False
+    archive = report.get("_execution_archive")
+    failed = report.get("state_archive_failed_depth")
+    budget = report.get("segment_memory", {}).get("state_archive_disk_budget_bytes")
+    return (isinstance(archive, dict) and archive.get("archive_status") == "INCOMPLETE"
+            and type(budget) is int and budget > 0 and type(failed) is int and failed >= 0
+            and len(report["layer_sizes"]) == failed + 1
+            and archive["completed_through_depth"] == (failed - 1 if failed else None))
+
+
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
                  native_seconds=1, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None,
                  counts_host_memory=None):
@@ -237,6 +250,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 observation.update({key: report[key] for key in ("setup_seconds", "bfs_seconds", "status", "reason")
                                     if key in report})
                 report[_OBSERVATION] = observation
+            retained = report["status"] == "COMPLETE"
             if config.get("save_all_states"):
                 from .host_memory import STATE_ARCHIVE_DISK_ENV
                 from .traversal_receipt import read_rank_state_archive
@@ -244,7 +258,8 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 report["_execution_archive"] = read_rank_state_archive(
                     output, report, disk_budget=child_env.get(STATE_ARCHIVE_DISK_ENV),
                 )
-            if counts_host_memory is not None and report["status"] == "COMPLETE":
+                retained = retained or (STATE_ARCHIVE_DISK_ENV in child_env and quota_archive_receipt(report))
+            if counts_host_memory is not None and retained:
                 import socket
 
                 # Keep the native bytes covered by _receipt. Neither temporary
