@@ -6,6 +6,7 @@ from multigpubfs.segmented_profile import select_batch_pilot
 @pytest.mark.parametrize("case", [
     "matched", "bitmap", "planned-cuts-changed", "live-cuts-changed",
     "rank-cuts-disagree", "invalid-cuts", "wrong-short-prefix",
+    "deadline-at-seed", "complete-at-seed",
 ])
 def test_external_batch_pilots_compare_commits_from_every_rank(case):
     exact = [1, 2, 12000, 12000, 12000, 12000]
@@ -28,6 +29,8 @@ def test_external_batch_pilots_compare_commits_from_every_rank(case):
         }
         reports = []
         for rank, stamps in enumerate(timings[batch]):
+            if case.endswith("-at-seed"):
+                stamps = [0]
             sizes = exact[:len(stamps)]
             if batch == 4 and case == "wrong-short-prefix":
                 sizes[-1] += 1
@@ -46,6 +49,10 @@ def test_external_batch_pilots_compare_commits_from_every_rank(case):
                             "segment_strategy": "warp", "segment_memory": memory,
                             "status": "INCOMPLETE", "reason": "PROFILE_LAYER_LIMIT",
                             "layer_sizes": sizes, "layer_committed_seconds": stamps})
+            if case == "deadline-at-seed":
+                reports[-1].update(reason="DEADLINE")
+            if case == "complete-at-seed":
+                reports[-1].update(status="COMPLETE", reason="FRONTIER_EXHAUSTED")
         return candidate, reports
 
     if case == "wrong-short-prefix":
@@ -61,6 +68,14 @@ def test_external_batch_pilots_compare_commits_from_every_rank(case):
 
     baseline = admission(64)
     selected, receipt = select_batch_pilot(baseline, probe)
+    if case.endswith("-at-seed"):
+        assert attempted == [64] and not receipt["measured"]
+        if case == "deadline-at-seed":
+            assert selected is None and receipt["selected_batch"] is None
+            assert receipt["status"] == "EXTERNAL_PROFILE_REFERENCE_UNAVAILABLE"
+        else:
+            assert selected is baseline and receipt["selected_batch"] == 64
+        return
     assert attempted == receipt["attempted_batches"] == [64, 16, 4]
     if case in ("planned-cuts-changed", "live-cuts-changed"):
         assert selected is baseline and not receipt["measured"]

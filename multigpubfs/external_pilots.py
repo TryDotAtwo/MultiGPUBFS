@@ -154,7 +154,10 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
             try:
                 report = _receipt(output, config["graph_digest"])
             except FileNotFoundError:
-                if not preserve_admission_refusal or (output / "report.json").exists():
+                # A missing batch report must still produce a reaped ACK. Do
+                # not mask missing state data from a report we did receive.
+                if ((output / "report.json").exists()
+                        or not (preserve_admission_refusal or label.startswith(f"{_PREFIX}/"))):
                     raise
                 return stopped("MISSING_RANK_REPORT")
             if preserve_admission_refusal:
@@ -379,18 +382,21 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
             selected, profile = cached
             return {"admission": selected, "profile": profile}
         selected, profile = select_batch_pilot(baseline, probe)
-        if selected is not baseline:
-            candidate = admit_resident(selected["plan"]["batch"], end - 0.125)
-            if candidate is None:
+        if selected is not None and selected is not baseline:
+            winner = selected["plan"]["batch"]
+            selected = admit_resident(winner, end - 0.125)
+            if selected is None:
                 profile = dict(profile, status="EXTERNAL_PROFILE_RESIDENT_READMISSION_UNAVAILABLE",
-                               selected_batch=baseline["plan"]["batch"])
-                selected = baseline
-            else:
-                selected = candidate
+                               measured_batch=winner, selected_batch=None, measured=False)
         return {"admission": selected, "profile": profile}
 
     result = _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
                                     prefix=_PREFIX, max_trials=3)
+    if result["admission"] is None:
+        profile = result["profile"]
+        error = RuntimeError(profile["status"])
+        error.trial_evidence = profile
+        raise error
     return result["admission"], result["profile"]
 
 

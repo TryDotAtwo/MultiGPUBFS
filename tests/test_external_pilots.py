@@ -87,8 +87,8 @@ def test_external_dense_pilot_keeps_verified_rank_exports_for_selection(tmp_path
         _attach_pilot_archive(tmp_path, digest, result, reports)
 
 
-@pytest.mark.parametrize("stall", [True, False], ids=["reap-expired-pilot", "use-faster-batch"])
-def test_cluster_reaps_pilots_and_admits_the_selected_batch(tmp_path, stall):
+@pytest.mark.parametrize("case", ["reap-expired-pilot", "use-faster-batch", "missing-report", "live-timeout"])
+def test_cluster_reaps_pilots_and_admits_the_selected_batch(tmp_path, case):
     native = tmp_path / "native_fixture.py"
     native.write_text(r'''
 import hashlib, json, math, os, sys, time
@@ -122,8 +122,11 @@ else:
     while not bootstrap.is_file():
         time.sleep(0.005)
 agree("entry")
-if trial and rank == 1 and batch < 16 and os.environ["PILOT_FIXTURE_STALL"] == "1":
-    time.sleep(20)
+if trial and rank == 1:
+    if batch < 16 and os.environ["PILOT_FIXTURE_CASE"] == "reap-expired-pilot":
+        time.sleep(20)
+    if os.environ["PILOT_FIXTURE_CASE"] == "missing-report":
+        sys.exit(0)
 output.mkdir()
 states = json.dumps({"current": [[1, 0] * 16] if rank == 0 and not trial else [], "previous_small": []}).encode()
 (output / "states.json").write_bytes(states)
@@ -144,6 +147,7 @@ from pathlib import Path
 from unittest.mock import patch
 from multigpubfs import GraphDefinition, external_pilots, launch
 from multigpubfs.cluster import Cluster, Placement, _active
+from multigpubfs.process_control import ProfileBudgetExpired
 
 rank = int(os.environ["RANK"])
 port = int(os.environ["MGBFS_CONTROL_PORT"])
@@ -155,7 +159,10 @@ for pair in range(16):
     permutation[2*pair:2*pair+2] = reversed(permutation[2*pair:2*pair+2])
     generators.append(permutation)
 graph = GraphDefinition.permutation(generators, [0,1]*16)
-stall = os.environ["PILOT_FIXTURE_STALL"] == "1"
+case = os.environ["PILOT_FIXTURE_CASE"]
+stall = case == "reap-expired-pilot"
+expected_error = {"live-timeout": "EXTERNAL_PROFILE_RESIDENT_READMISSION_UNAVAILABLE",
+                  "missing-report": "EXTERNAL_PROFILE_REFERENCE_UNAVAILABLE"}.get(case)
 inventory = {"device": 0, "free_bytes": 1<<30, "total_bytes": 2<<30, "additional_reserve_bytes": 1<<20,
     "physical_free_bytes": 1<<29, "cold_additional_reserve_bytes": 1<<21}
 worker.inventory = lambda *_: inventory
@@ -169,6 +176,7 @@ def spawn(args, **kwargs):
     return child
 
 def production(args, env, log):
+    assert expected_error is None
     assert len(children) >= 2 and all(child.poll() is not None for child in children)
     config = json.loads(Path(args[3]).read_text())
     assert config["plan"]["batch"] == (16 if stall else 4)
@@ -182,6 +190,8 @@ def query(args, env, **kwargs):
                                      else inventory["free_bytes"]) for row in rows)
     if reserve == inventory["additional_reserve_bytes"] and len(args) > 6:
         resident_readmissions.append((int(args[6]), reserve, [row["free_bytes"] for row in rows]))
+        if case == "live-timeout":
+            raise ProfileBudgetExpired("expired during resident readmission")
     plan = {"world": 2, "shards": int(args[4]), "batch": int(args[6]) if len(args) > 6 else 16,
             "history_layers": 3, "history_algorithm": "HASH", "state_bytes": 1, "queue_capacity": 128}
     result = {"graph_digest": graph.digest(), "devices": [0,0], "inventory": rows, "plan": plan, "rank_plans": [plan, plan],
@@ -198,8 +208,22 @@ with patch.object(external_pilots.subprocess, "Popen", spawn), \
      patch("multigpubfs.native_distribution.runtime_identity", return_value={}), \
      patch.object(launch, "native_runtime", return_value=(sys.executable, {})), \
      patch.object(launch, "_require_memory_backend", return_value={"segmented_network_agreement_v1": True}):
-    report = launch.run_graph(graph, output, device=0, executable=sys.executable, memory_backend="segmented24",
-                              _native_env=dict(os.environ), autotune=True)
+    try:
+        report = launch.run_graph(graph, output, device=0, executable=sys.executable, memory_backend="segmented24",
+                                  _native_env=dict(os.environ), autotune=True)
+    except RuntimeError as error:
+        assert expected_error and expected_error in str(error), error
+        assert children and all(child.poll() is not None for child in children)
+        if rank == 0:
+            refusal = error.trial_evidence
+            assert refusal["selected_batch"] is None and not refusal["measured"]
+            if case == "live-timeout":
+                assert refusal["measured_batch"] == 4 and refusal["common_depth"] == 9
+                assert resident_readmissions == [(4, 1<<20, [1<<30]*2)]
+            else:
+                assert refusal["attempted_batches"] == [16] and not resident_readmissions
+        sys.exit(0)
+    assert expected_error is None
     if not stall:
         children_before = len(children)
         inventory["free_bytes"] -= 1<<24
@@ -231,14 +255,18 @@ else:
         for rank in range(2):
             env = dict(os.environ, RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1",
                        MASTER_PORT=str(port - 1), MGBFS_CONTROL_PORT=str(port), MGBFS_RUN_ID="pilot-fixture",
-                       PILOT_FIXTURE_STALL=str(int(stall)), PILOT_FIXTURE_REPLAY_PORT=str(replay_port),
+                       PILOT_FIXTURE_CASE=case, PILOT_FIXTURE_REPLAY_PORT=str(replay_port),
                        PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", ""))))
             jobs.append(subprocess.Popen([sys.executable, str(runner), str(native), str(tmp_path / f"rank-{rank}")],
                                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
         for job in jobs:
             output, _ = job.communicate(timeout=15)
             assert job.returncode == 0, output.decode(errors="replace")
-        reports = [json.loads((tmp_path / f"rank-{rank}" / "report.json").read_text()) for rank in range(2)]
+        paths = [tmp_path / f"rank-{rank}" / "report.json" for rank in range(2)]
+        if case in ("live-timeout", "missing-report"):
+            assert not any(path.exists() for path in paths)
+            return
+        reports = [json.loads(path.read_text()) for path in paths]
         assert reports[0]["autotune"] == reports[1]["autotune"]
     finally:
         for job in jobs:

@@ -116,7 +116,7 @@ def _pilot_evidence(admission, reports, requested_batch=None):
 
 
 def select_batch_pilot(baseline, probe, max_attempts=3):
-    """Return the selected admission and evidence for up to three collective probes."""
+    """Return an admission or a collective refusal, plus evidence from the probes."""
     if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
         raise ValueError("EXTERNAL_PROFILE_ATTEMPT_LIMIT")
     batch = baseline["plan"]["batch"]
@@ -136,6 +136,11 @@ def select_batch_pilot(baseline, probe, max_attempts=3):
     if len(batches) < 2 or max_attempts == 1:
         return baseline, receipt
 
+    def no_reference():
+        # Return a decision first so peers waiting for another trial are released.
+        receipt.update(status="EXTERNAL_PROFILE_REFERENCE_UNAVAILABLE", selected_batch=None)
+        return None, receipt
+
     eligible = []
     reference, terminal_depth = [], None
     cold_anchor, engine, anchor_cuts = None, None, None
@@ -146,7 +151,7 @@ def select_batch_pilot(baseline, probe, max_attempts=3):
         result = probe(requested)
         if result is None:
             if requested == batch:
-                break
+                return no_reference()
             continue
         admission, reports = result
         if any(admission[key] != baseline[key] for key in ("graph_digest", "devices")):
@@ -177,14 +182,20 @@ def select_batch_pilot(baseline, probe, max_attempts=3):
                          or owner_cuts != anchor_cuts))):
             trial["comparison"] = "INCOMPARABLE_GEOMETRY"
             if requested == batch:
-                break
+                return no_reference()
             continue
         if cold_anchor is None:
             cold_anchor, engine, anchor_cuts = admission, backend, owner_cuts
 
-        if (len(sizes) - 1 < _MIN_DEPTH or sum(sizes[2:]) < _MIN_POST_WARMUP_STATES
-                or (status, reason) not in (("COMPLETE", "FRONTIER_EXHAUSTED"),
-                                            ("INCOMPLETE", "PROFILE_LAYER_LIMIT"), ("INCOMPLETE", "DEADLINE"))):
+        complete = (status, reason) == ("COMPLETE", "FRONTIER_EXHAUSTED")
+        committed_prefix = (len(sizes) > 1 and status == "INCOMPLETE"
+                            and reason in ("PROFILE_LAYER_LIMIT", "DEADLINE"))
+        if not (complete or committed_prefix):
+            trial["comparison"] = "NO_USABLE_REPORT"
+            if requested == batch:
+                return no_reference()
+            continue
+        if len(sizes) - 1 < _MIN_DEPTH or sum(sizes[2:]) < _MIN_POST_WARMUP_STATES:
             trial["comparison"] = "INSUFFICIENT_PREFIX"
             if requested == batch:
                 break

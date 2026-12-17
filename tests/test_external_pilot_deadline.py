@@ -324,9 +324,13 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(run, 1, peer)
-            selected, profile = run(0, coordinator)
-            assert pending.result(timeout=2) == (selected, profile)
-        assert selected is baseline
+            with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_REFERENCE_UNAVAILABLE") as local:
+                run(0, coordinator)
+            with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_REFERENCE_UNAVAILABLE") as remote:
+                pending.result(timeout=2)
+        profile = local.value.trial_evidence
+        assert remote.value.trial_evidence == profile
+        assert profile["selected_batch"] is None
         assert profile["attempted_batches"] == [64] and not profile["measured"]
         assert deadlines[1] <= deadlines[0]
     finally:
