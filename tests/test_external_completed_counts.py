@@ -1,4 +1,4 @@
-"""The first external maxmemory reference can already own the full public answer."""
+"""The first external reference can already own the full public answer."""
 
 import hashlib
 import json
@@ -43,25 +43,38 @@ def _trial(n=131101):
     return graph, admission, reports
 
 
-def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatch):
-    graph, admission, reports = _trial()
+@pytest.mark.parametrize("preset,n,soft,resident", [
+    ("maxmemory", 131101, False, False),
+    ("balanced", 32797, False, False),
+    ("balanced", 32797, True, False),
+    ("balanced", 32797, True, True),
+])
+def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatch, preset, n, soft, resident):
+    graph, admission, reports = _trial(n)
     clock = SimpleNamespace(now=monotonic())
     clock.monotonic = clock.perf_counter = lambda: clock.now
     monkeypatch.setattr(distributed_launch, 'time', clock)
+    monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *a, **kw: admission)
     monkeypatch.setattr(execution_selection, 'monotonic', clock.monotonic)
     output = tmp_path / 'result'
     placement = SimpleNamespace(rank=0, world=2)
     cluster = SimpleNamespace(placement=placement, scratch=tmp_path, store=None, sequence=2, _local_device=lambda: 0)
+    if resident:
+        cluster.launch_rank = lambda *args: pytest.fail("unexpected native launch")
     envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
     launches = []
     broadcast = {}
 
-    def trials(_store, _rank, _world, end, _admit, _launch, choose, **_):
+    def trials(_store, _rank, _world, end, admit, _launch, choose, **options):
+        assert isinstance(options.get("resident"), external_pilots.ResidentTrials) is resident
+
         def probe(variant, cutoff):
             launches.append(variant[0])
+            plan, request = admit(variant, cutoff)
+            assert request['retain_counts'] is True and request['soft_deadline'] is soft
             clock.now += 3
-            return admission, reports
+            return plan, reports
 
         selection = choose(end, probe)
         broadcast.update(json.loads(json.dumps(selection)))
@@ -69,32 +82,52 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
 
     monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
     choice = distributed_launch.profile_external_execution(
-        graph, 'native', envs, 'maxmemory', 'balanced_default', inventory, cluster,
-        clock.now + 110, dense_domains={}, counts_output=output,
+        graph, 'native', envs, preset, 'balanced_default', inventory, cluster,
+        clock.now + 110, dense_domains={}, counts_output=output, soft_deadline_capable=soft,
+        geometry_by_arm={'balanced_default': (1, 64)},
     )
     assert launches == ['balanced_default']
     proof, held = choice['evidence'], choice['completed_counts']
     assert proof['status'] == 'SMALL_NATIVE_COMPLETE' and proof['selected_external_trial'] == 0
-    assert proof['final_round_skipped'] == 'CAPACITY_COUNTS_LAUNCH_DOMINATED'
+    assert proof['completed_pilot_preset'] == preset
+    assert proof['final_round_skipped'] == ('CAPACITY_COUNTS_LAUNCH_DOMINATED' if preset == 'maxmemory'
+                                            else 'LAUNCH_DOMINATES_SMALL_BFS')
     assert 'states_json' not in json.dumps(broadcast)
     peer = tmp_path / 'private-peer-output'
+    if preset == 'maxmemory':
+        # The original maxmemory-only handoff predates the explicit request field.
+        broadcast['evidence'].pop('completed_pilot_preset')
     distributed_launch.publish_external_counts(graph, peer, broadcast['evidence'],
-                                               broadcast['completed_counts'], rank=1)
+                                               broadcast['completed_counts'], rank=1, preset=preset)
     assert not peer.exists()
     publish = distributed_launch.publish_external_counts
     with pytest.raises(NativeSelectionError):
-        publish(graph, output, proof, dict(held, states_json='{}'), rank=0)
+        publish(graph, output, proof, dict(held, states_json='{}'), rank=0, preset=preset)
     with pytest.raises(NativeSelectionError):
-        publish(graph, output, dict(proof, requested_result_contract='STATE_ARCHIVE'), held, rank=0)
+        publish(graph, output, dict(proof, requested_result_contract='STATE_ARCHIVE'), held, rank=0, preset=preset)
+    other = 'maxmemory' if preset == 'balanced' else 'balanced'
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, proof, held, rank=0, preset=other)
+    if preset == 'maxmemory':
+        # A large capacity result must not become a balanced shortcut by relabelling.
+        forged = dict(proof, completed_pilot_preset='balanced', final_round_skipped='LAUNCH_DOMINATES_SMALL_BFS')
+        with pytest.raises(NativeSelectionError):
+            publish(graph, output, forged, held, rank=0, preset='balanced')
+    else:
+        for change in (dict(wall_seconds=0.08), dict(external_trial=1), dict(reason='DEADLINE'),
+                       dict(scope='MATCHED_PREFIX'), dict(reused_full_pilot=True)):
+            forged = dict(proof, attempts=[dict(proof['attempts'][0], **change)])
+            with pytest.raises(NativeSelectionError):
+                publish(graph, output, forged, held, rank=0, preset=preset)
     assert not output.exists()
-    report = publish(graph, output, proof, held, rank=0)
+    report = publish(graph, output, proof, held, rank=0, preset=preset)
     assert report == _receipt(output, graph.digest())
     assert report['bfs_seconds'] == 0.07 and report['rank_worker_pids'] == [40, 41]
     assert report['production_gpu_memory']['physical_peak_bytes_by_rank'] == [128, 129]
     assert not any(key.startswith('_execution_') for key in report)
-    assert sum(report['layer_sizes']) == 131101
+    assert sum(report['layer_sizes']) == n
     states = json.loads((output / 'states.json').read_text())
-    assert sorted(states['current']) == [[x, 1] for x in range(131072, 131101)]
+    assert sorted(states['current']) == [[x, 1] for x in range(n - 29, n)]
     assert states['previous_small'] == []
     assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_PILOT'
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'

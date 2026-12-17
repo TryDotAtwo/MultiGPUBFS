@@ -1244,7 +1244,7 @@ class Cluster:
                             self._release_traversal_memory()
                             load_inventory(refresh=True, receipt="pre-pilot-released-inventory",
                                            deadline=catalog_control_deadline)
-                        if (preset == "maxmemory" and output_contract.allows_layer_count_pilots
+                        if (preset in ("balanced", "maxmemory") and world > 1 and output_contract.allows_layer_count_pilots
                                 and not save_all_states and automatic_execution and not safe_fallback
                                 and not prepare_registry_recovery and admitted.get("balanced_default") is True
                                 and "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" not in env):
@@ -1305,7 +1305,8 @@ class Cluster:
                             balanced_dense_env = balanced_env
                     if completed_counts is not None:
                         if (reused is not None or selected != choice["selected"] or not geometry
-                                or selected != "balanced_default" or save_all_states or preset != "maxmemory"):
+                                or selected != "balanced_default" or save_all_states
+                                or "counts_output" not in geometry_options):
                             raise RuntimeError("EXTERNAL_PILOT_PUBLICATION_MISMATCH")
                     elif reused is None and (geometry is not None or balanced_dense_env is not None):
                         # Every probe ended. Account for any retained worker arenas.
@@ -1390,7 +1391,7 @@ class Cluster:
             if completed_counts is not None:
                 from .distributed_launch import publish_external_counts
 
-                report = publish_external_counts(graph, output, execution, completed_counts, rank=rank)
+                report = publish_external_counts(graph, output, execution, completed_counts, rank=rank, preset=preset)
             else:
                 report = run_graph(graph, output, **settings)
         except NativeGraphAdmissionError as error:

@@ -522,21 +522,24 @@ def _merge_external_counts(graph, plan, reports):
     return {'report': report, 'states_json': json.dumps(states)}
 
 
-def publish_external_counts(graph, output, selection, completed_counts, *, rank):
+def publish_external_counts(graph, output, selection, completed_counts, *, rank, preset='maxmemory'):
     """Publish the selected first full result, without a second traversal or a speed claim."""
     from copy import deepcopy
-    from .execution_selection import confirms_execution
+    from .execution_selection import _seconds, confirms_execution
     from .production_selection import NativeSelectionError
 
     report = completed_counts['report']
+    # Older private handoffs only retained a maxmemory counts result.
+    legacy = 'maxmemory' if selection.get('final_round_skipped') == 'CAPACITY_COUNTS_LAUNCH_DOMINATED' else None
     if (selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('reused')
             or selection.get('selected') != 'balanced_default' or selection.get('selected_external_trial') != 0
             or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
             or selection.get('requested_result_contract') != 'LAYER_COUNTS'
-            or selection.get('final_round_skipped') != 'CAPACITY_COUNTS_LAUNCH_DOMINATED'
+            or preset not in ('maxmemory', 'balanced') or selection.get('completed_pilot_preset', legacy) != preset
             or not selection.get('selected_rank_geometry')
             or report.get('graph_digest') != graph.digest()
-            or not confirms_execution(deepcopy(selection), report)):
+            or not confirms_execution(deepcopy(selection), report)
+            or selection['attempts'][0].get('native_seconds') != _seconds(report.get('bfs_seconds'))):
         raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
     # Cluster.serve discards its local counts directory after each command.
     # Only the coordinator publishes files and consumes the merged snapshots.
@@ -588,7 +591,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     geometry_by_arm = geometry_by_arm or {}
     depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
-    retain_counts = (preset == 'maxmemory' and counts_output is not None and not save_all_states
+    retain_counts = (preset in ('balanced', 'maxmemory') and counts_output is not None and not save_all_states
                      and world > 1 and 'balanced_default' in environments
                      and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in environments['balanced_default'])
     resident = None
@@ -840,6 +843,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     and evidence.get('pilot_result_contract') == 'LAYER_COUNTS'):
                 if selected != 'balanced_default' or selected_trial != 0 or completed_counts is None:
                     raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
+                # Both public presets can execute this same native recipe.
+                # Bind the early-stop rule to the request, not the recipe.
+                evidence['completed_pilot_preset'] = preset
                 coordinator_states = completed_counts['states_json']
                 choice['completed_counts'] = {'report': completed_counts['report']}
             return choice
@@ -847,7 +853,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
                     if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
-        signature = hashlib.sha256(json.dumps([save_all_states, context, resident is not None, retain_counts],
+        signature = hashlib.sha256(json.dumps([preset, save_all_states, context, resident is not None, retain_counts],
                                               sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
         choice = run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,

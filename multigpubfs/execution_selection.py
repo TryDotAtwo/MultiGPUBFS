@@ -1336,23 +1336,27 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     return None
 
 
-def _completed_capacity_result(selection, expected):
+def _completed_reference_result(selection, expected):
+    # A maxmemory request can run the balanced reference. Its capacity
+    # policy cannot justify skipping a balanced comparison on a large graph.
+    preset = selection.get("completed_pilot_preset", "maxmemory")
     trials = selection.get("attempts", ())
     contract = selection.get("requested_result_contract")
     key = selection.get("selected")
-    if (contract not in _CAPACITY_COMPLETIONS
-            or selection.get("final_round_skipped") != _CAPACITY_COMPLETIONS[contract]
+    if (preset not in ("balanced", "maxmemory") or contract not in _CAPACITY_COMPLETIONS
+            or not selection.get("final_round_skipped")
             or selection.get("pilot_result_contract") != contract
             or len(trials) != 1):
         return False
     trial = trials[0]
+    wall = _seconds(trial.get("wall_seconds"))
     return (trial.get("candidate") == key and trial.get("scope") == "FULL_BFS"
             and trial.get("external_trial") == selection.get("selected_external_trial")
             and trial.get("reason") in _FULL_REASONS
             and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
             and tuple(trial.get("layer_sizes", ())) == expected
-            and _completion_reason("maxmemory", key, expected, _seconds(trial.get("native_seconds")),
-                                   trial.get("wall_seconds"), contract, trial.get("external_trial")) is not None)
+            and wall is not None and selection["final_round_skipped"] == _completion_reason(
+                preset, key, expected, _seconds(trial.get("native_seconds")), wall, contract, trial.get("external_trial")))
 
 
 def _launch_dominated_layout(reports, base, key, evidence, stamps):
@@ -2433,9 +2437,10 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
+        retained_reference = capacity_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
-                or capacity_result and not _completed_capacity_result(selection, expected)
+                or retained_reference and not _completed_reference_result(selection, expected)
                 or not capacity_result and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
         if requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE":
