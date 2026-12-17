@@ -75,6 +75,17 @@ class NativeBfsResult:
         return self._traversal.state_archive if self._traversal is not None else None
 
     @property
+    def archived_through_depth(self):
+        """Return the last fully written depth, independent of search coverage."""
+        archive = self.state_archive
+        return None if archive is None else archive.get("completed_through_depth")
+
+    @property
+    def execution_backend(self):
+        """The actual execution reported by the session, including analytic solvers."""
+        return self.report.get("backend")
+
+    @property
     def atlas_publication(self):
         return self._traversal.atlas_publication if self._traversal is not None else None
 

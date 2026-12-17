@@ -389,6 +389,11 @@ class TraversalResult:
         return self.report["layer_sizes"]
 
     @property
+    def execution_backend(self):
+        """The actual execution recorded in the traversal receipt."""
+        return self.report.get("backend")
+
+    @property
     def bfs_completed(self):
         return self.report["status"] == "COMPLETE"
 

@@ -35,8 +35,9 @@ print(result.bfs_completed, result.layer_sizes, result.output)
 assert result.bfs_completed and list(result.layer_sizes) == [1, 2, 2, 1]
 ```
 
-Use `gpus=1` on a single GPU. Choose `preset="maxmemory"` to look for
-lower memory use. With `save_all_states=True`, read any committed layer
+Use `gpus=1` on a single GPU. Choose `preset="maxmemory"` to search for
+another exact plan when the graph exceeds the available memory. Check
+`result.execution_backend` for the actual solver. With `save_all_states=True`, read any committed layer
 with `result.iter_states(depth)` even after the session closes. For a CayleyPy
 graph, use [the adapter](cayleypy-native-integration.md).
 

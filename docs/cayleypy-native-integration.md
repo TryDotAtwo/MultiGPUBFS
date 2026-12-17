@@ -15,7 +15,14 @@ enable_native()
 result = graph.bfs(gpus=2, preset="balanced", save_all_states=True)
 assert result.bfs_completed and result.num_vertices() == 5040
 print(result.layer_sizes, result.output)
+print(result.execution_backend, result.completed_depth, result.archived_through_depth)
 ```
+
+`result.backend` identifies the CayleyPy integration. The actual computation
+is recorded in `result.execution_backend`. A certified distance formula can
+produce all layers without launching GPU traversal. When an archive reaches
+its disk budget, only read through `result.archived_through_depth`. The
+property is `None` if no complete layer was saved.
 
 `enable_native()` explicitly installs a process-wide wrapper on `cayleypy.CayleyGraph.bfs`. Importing the package alone does not modify CayleyPy. The wrapper keeps the original method. A plain `graph.bfs()` uses the same automatic native session as `graph.bfs(preset="balanced")`. The session considers the graph, visible devices, available memory and requested output. Select `graph.bfs(preset="maxmemory")` to let the session seek a plan that can finish when memory is tight. See [capacity recovery](bfs-session.md#finishing-a-traversal-under-memory-pressure). An explicit `NativeOptions(memory_backend="legacy")` pins the direct launcher. `graph.bfs(backend="torch")` calls the original implementation; `disable_native()` restores it. Another integration replacing the method is detected rather than silently overwritten.
 

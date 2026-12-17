@@ -53,6 +53,20 @@ class IntegrationTests(unittest.TestCase):
         api.enable_native(); api.enable_native(); api.disable_native()
         self.assertIs(CayleyGraph.bfs, self.original)
 
+    def test_public_archive_reports_physical_rows_and_execution(self):
+        from cayleypy import CayleyGraphDef
+
+        graph = CayleyGraph(CayleyGraphDef.create(
+            [[1, 0, 2, 3], [0, 1, 3, 2]], central_state=[0, 1, 2, 3]),
+            device="cpu", bit_encoding_width=None)
+        api.enable_native()
+        result = graph.bfs(gpus=2, preset="maxmemory", output=self.root/"out", save_all_states=True)
+        self.assertEqual(result.backend, "native")
+        self.assertEqual(result.execution_backend, result.report["backend"])
+        self.assertTrue(result.execution_backend.startswith("analytic_"))
+        self.assertEqual(result.archived_through_depth, 2)
+        self.assertEqual(list(result.iter_states(2)), [(1, 0, 3, 2)])
+
     def test_one_shot_does_not_patch(self):
         with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal):
             api.bfs(self.graph, output=self.root/'one',

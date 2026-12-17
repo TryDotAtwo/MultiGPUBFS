@@ -61,6 +61,15 @@ commit and disk limit. Original labels remain distinct for path queries.
 See the [verified full archive](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/93cf5558e888b2a58c9c14f6476b2d773ff391d4/docs/acceptance/2026-12-17-projected-archive-3060)
 and [larger count-only example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a5d6e245383da4933f47cae46d29a43c66edf718/docs/acceptance/2026-12-17-packed-product-3060).
 
+For permutation actions with a common prime phase period, the same
+factorization can apply to the **complete** transition tables on phases.
+Each generator must agree with its affine action at every local phase.
+For example, a reflection fixing the start can still affect later layers.
+`analytic_affine_phase_product` reconstructs repeated words and fixed
+symbols using the phase tables before saving original states.
+The [rotation and reflection example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/f17f1666e566f50218daf73e9668905a8e164ad9/docs/acceptance/2026-12-17-affine-phase-product-3060)
+compares this solver with the previous public automatic choice.
+
 ## Physical semantics
 
 External states must round-trip through the physical adapter and lie in the
