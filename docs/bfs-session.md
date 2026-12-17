@@ -54,7 +54,7 @@ with open_session(gpus=2) as session:
             print(vertex_id)
 ```
 
-`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. Each call starts a bounded group of native rank processes. A single GPU takes one shard spanning the whole domain and delivers vertex IDs directly to its local bitmap. Multiple local GPUs use the native weighted Dense Push path and compact peer packets.
+`result.completed_through_depth` reports the last complete BFS layer and `result.archive_through_depth` reports the last complete layer on disk. Vertex IDs within each layer are unordered. Omitting `save_all_states` gives counts without writing vertex IDs. Compatible local calls can share the session's native rank processes. A single GPU takes one shard spanning the whole domain and delivers vertex IDs directly to its local bitmap. Multiple local GPUs use the native weighted Dense Push path and compact peer packets.
 
 To smoke-test the single-GPU path, run this with one visible CUDA device and a matching installed native bundle. The nonzero root has a row that spans several CSR tiles. The graph also includes duplicate edges, self-loops, a sink and an unreachable vertex.
 
@@ -130,7 +130,20 @@ reduced send calls from 385 to 87 with identical vertex payloads.
 
 A local session with `segmented_explicit_csr_resident_v1` keeps one verified device CSR and its locality certificate across sequential `traverse_csr()` calls. Each query validates the pinned input files again and starts fresh visited, frontiers, packet identity and output files. Changing the graph, device layout or working geometry retires the snapshot. Switching to another search mode releases it before admission. Rank reports expose actual reuse and upload bytes in `csr_resident`. `MGBFS_CSR_RESIDENT=0` selects the detached process path for comparison. Older native bundles use that path automatically.
 
-Before each resident query, the worker measures free VRAM and retains the snapshot only if the previous mandatory constructor's measured peak plus the current reserve still fits. Otherwise it releases the snapshot before constructing the next query; automatic adjacency admission can select bounded host-file reads. The receipt reports that decision under `csr_resident.admission`. This bound applies to the same plan and does not guarantee future allocations against concurrent external memory changes. A failed resident rank retires its complete worker generation. The pinned `599dfaf` two-RTX-3060 run verified repeated-query reuse with zero adjacency upload, exact cancellation and a complete next query on the same workers. Its pressure case correctly retained a snapshot that still fit after trimming; eviction and reload remain unverified.
+Before each resident query, the worker measures free VRAM and retains the
+snapshot only if the previous mandatory constructor's measured peak plus
+the current reserve still fits. Otherwise it releases the snapshot and
+reads free memory again. Automatic adjacency admission can then select
+bounded host-file reads. See `csr_resident.admission` for the decision.
+The bound applies to the same plan. Subsequent allocations still depend on
+concurrent memory use. A failed rank retires the whole worker generation.
+
+The `599dfaf` run on two RTX 3060 GPUs verified repeated queries with zero
+adjacency upload, cancellation and a complete next query on the same workers.
+In a [separate run under asymmetric memory pressure](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3437ad210915836e611c0057e5a6fda64bb59b92/docs/acceptance/2026-12-17-projected-archive-3060#resident-csr-under-asymmetric-pressure),
+rank zero evicted its snapshot, read from the host file and uploaded the
+shard again after pressure was removed. Rank one kept its snapshot.
+All three requests returned all 11 exact layer sets.
 
 For a preallocated cluster, use the [cluster launcher](#existing-gpu-allocations) with one rank per GPU and one shard descriptor per global rank in rank order. Stage each immutable MGCSR1 file at its descriptor's absolute path on the owning rank's node. A shared mount can supply these paths, or each node can hold just its assigned files. Construct `CsrDataset(vertex_count, shards)` from the prepared `CsrShard(path, source_begin, source_end, edge_count, sha256)` descriptors when only the owners have those files. The owning rank checks its file against the pinned SHA-256. Cluster CSR requires a matching native bundle on every rank and a reachable packet control address. For `save_all_states=True`, pass `output` on a writable filesystem mounted at the same absolute path on every node. Each rank writes its own files there and `iter_ids()` can read committed layers after session close. Counts-only runs transfer rank metadata and work with separate local disks.
 
@@ -237,15 +250,52 @@ a confirmed storage stop can trigger another admitted storage plan on the
 same devices. The goal is to complete a graph that exceeded the first
 plan's capacity. Saving bytes on two complete runs measures a separate effect.
 
-For automatic `maxmemory` counts, the coordinator can factor a matrix start
+In a warm local session an isolated pilot can need more VRAM than the
+running NCCL group. For automatic balanced counts, if the cold reserve
+alone exceeds free memory on a rank, the selector can launch the already
+admitted reference on the same compatible workers. The report includes
+`resident_admission_by_rank` and the pilot skip reason. Live production
+checks still apply and no speed comparison is cached.
+
+For automatic `maxmemory` traversal, the coordinator can factor a matrix start
 as `X = X[:, J] C`. Each generator multiplies on the left, so the same
 reconstruction applies at every depth when the arithmetic certificate holds.
 The native ranks store and exchange the selected columns. The coordinator
 restores the original graph and terminal samples before publishing the result,
 including a retained prefix after a failed retry. The report records the
 projection in `native_traversal_coordinates`. Rank receipts describe the
-actual compact graph. An explicit plan, a Registry profile or
-`save_all_states=True` keeps the original representation.
+actual compact graph. Explicit plans and Registry profiles keep the original
+representation.
+
+With `save_all_states=True`, a certified projection writes only the independent
+columns to each rank. The schema 2 locator in `state-archive.json` binds the
+original graph to the reconstruction certificate and a nested `storage`
+locator. Each rank retains its schema 1 files and checksums. Use
+`result.iter_states(depth)` to read full original tuples, including after
+the session closes. Exhaust the iterator to check the payload digest. Read
+only through `result.archived_through_depth`. A disk quota may leave the
+last computed layer outside that range. The coordinator reserves separate
+space for original-width terminal samples while the rank writers run.
+
+In the [two-GPU capacity comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1888d6509d9aa106f7e7448984dc360a33a95d5f/docs/acceptance/2026-12-17-continued-resident-3060),
+1,792 MiB of free VRAM per GPU allowed balanced to complete depth 21
+(2,097,152 states). Maxmemory stored one independent column out of 68,
+placed its hash index in host RAM and completed depth 24 (8,388,640
+states). Only maxmemory completed this graph under that pressure.
+
+With an existing healthy group and insufficient space for another cold
+communicator, automatic local maxmemory can admit a larger compact Batch
+queue and a hybrid hash index. The index uses available device memory
+first. A smaller queue and a host index require fresh admission on a
+capacity retry. An aborted communicator cannot be reused. Check
+`execution_selection.resident_hash_plan` for both queue sizes and the
+host budget. An admission decision alone provides no speed evidence.
+
+The [warm two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3437ad210915836e611c0057e5a6fda64bb59b92/docs/acceptance/2026-12-17-projected-archive-3060#completing-a-graph-under-pressure)
+reused the same device pair and pressure. With 32,768 queue entries
+and the hybrid index, maxmemory completed the same graph in 0.552 s of
+native traversal time, down from 6.801 s. Peak memory rose by 80 MiB on
+the busiest GPU. The index stayed in VRAM during this traversal.
 
 When a `maxmemory` window cannot reserve RAM or disk after proving the
 shortest distance, its result retains that distance and the witness.
@@ -293,7 +343,25 @@ writing another archive. Each worker verifies its files and commits them
 at its final location before acknowledging the common manifest. Rank zero
 checks the per-layer totals and publishes the coordinator directory last.
 Look for `production_result_source="COMPLETED_EXTERNAL_ARCHIVE_PILOT"`.
-Automatic `maxmemory` uses the 16× capacity rule for this contract too.
+For automatic `maxmemory`, the first external reference can supply the
+entire archive when the measured time outside traversal is at least the
+native traversal time. This shortcut requires a complete, verified export.
+It makes no claim about the relative speed of untried plans. If a pilot
+fails to write a layer (`STATE_ARCHIVE_LAYER`), selection reports the
+candidate and depth and stops. An explicit disk quota is a distinct
+resource stop (`STATE_ARCHIVE_DISK_BUDGET`).
+
+If every rank reports an archive quota, the selector can sum the usable
+bytes after finalization reserves. When the computed rows alone exceed
+that total even before index overhead, redistributing them cannot help
+at this encoding width. `ARCHIVE_QUOTA_PREFIX` returns the first verified
+partial export with status `INCOMPLETE` and records the bound in
+`execution_selection.archive_quota_prefix`. It skips a repeat traversal
+and stores no speed profile. A single full rank cannot establish this
+bound. In [both local and external requests](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3437ad210915836e611c0057e5a6fda64bb59b92/docs/acceptance/2026-12-17-projected-archive-3060#disk-quota-at-the-computed-frontier)
+the driver verified 65,536 archived rows through depth 16 and confirmed
+that computed depth 17 could not be read.
+
 A [single-host balanced export](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/813744d4c1e7bfa72e24de112b43a4807a199f0f/docs/acceptance/2026-12-17-external-balanced-archive-3060)
 took 22.43 s before and 2.62 s after publication changed. All 17 archived
 sets matched. The returned native traversals each took about 56 ms.
