@@ -82,7 +82,8 @@ def _balanced_interval_owner(rank, domain, world):
     return larger + (rank - boundary) // rows
 
 
-def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None) -> bool:
+def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None,
+                                check=None) -> bool:
     """Qualify interval ownership for a matched pilot over cyclic ownership.
 
     Compare raw cross-rank and cross-node edges on the same uniformly chosen
@@ -123,6 +124,8 @@ def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int,
 
     cyclic_cut = interval_cut = 0
     for parent in parents:
+        if check is not None:
+            check()
         cyclic_source = parent % world
         interval_source = _balanced_interval_owner(parent, domain, world)
         for generator in range(generators):

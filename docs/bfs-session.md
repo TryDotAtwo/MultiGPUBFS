@@ -690,6 +690,14 @@ The planner uses only earlier committed observations. When available,
 loads before transfer, the quoted cost and the actual transfer duration.
 For longer traversals use the cumulative counters for the full run.
 
+For counts on multiple GPUs, direct cyclic-phase Push can compare two
+owner maps over the compressed domain. The cyclic map assigns rank modulo
+the GPU count. The interval map assigns consecutive ranges of ranks.
+A bounded sample of the same transitions can schedule this comparison.
+The interval plan needs a matching measured cyclic control and an
+improvement in both native and post-start traversal time. Both maps
+retain each distinct phase and bind the start to physical rank zero.
+
 On supported cyclic Dense plans, a pair of devices can exchange ownership at a committed layer boundary. The old map stays active until both frontier banks and the visited plane are ready on the new owners. Direct XOR and mixed-radix Push also bind each receiver's rank decoder to the new logical owner at that boundary. Before considering another change, the planner waits for two expansions with the new map and for the projected number of layers needed to repay the observed transfer. Receipts include the ordered migration depths, cumulative bytes sent and peak staged allocation per rank. The selector requires a measured improvement over the same direct plan with migration disabled.
 
 On a single host with two GPUs, large adjacent-transposition permutation workloads using three-bank atomic Pack4 and exact exchange start with eight shards and no more than 98,304 candidate states per producer tile. The runtime still admits the batch and shard geometry against available VRAM. The receipt records this choice under `startup_geometry`. The starting geometry comes from the physical S13 comparison and leaves measured Registry recipes, explicit geometry and full tuning in control.

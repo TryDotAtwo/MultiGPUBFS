@@ -205,6 +205,7 @@ BITMAP_MIXED_WIDE_ABI = "bitmap_dense_mixed_wide_states_v1"
 BITMAP_CYCLIC_PHASE_ABI = "bitmap_dense_cyclic_phase_v1"
 DENSE_CYCLIC_PHASE_ENV = "MGBFS_DENSE_CYCLIC_PHASE"
 DENSE_CYCLIC_PHASE_ARM = "ranked_dense_cyclic_phase"
+DENSE_PHASE_INTERVAL_ARM = DENSE_CYCLIC_PHASE_ARM + "_interval"
 BITMAP_PRIME_PHASE_ABI = "bitmap_dense_prime_phase_span_v1"
 DENSE_PRIME_PHASE_ENV = "MGBFS_DENSE_PRIME_PHASE_SPAN"
 DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
@@ -282,6 +283,7 @@ class DenseTraversalRecipe:
     grouped_pull: bool = False
     pull_grouping: tuple[int, int, int] | None = None
     route_geometry: Literal["requested", "balanced"] = "requested"
+    owner_layout: Literal["cyclic", "mixed-rank-interval"] = "cyclic"
 
     def evidence(self):
         evidence = {
@@ -290,6 +292,9 @@ class DenseTraversalRecipe:
             "logical_owners": list(self.logical_owners),
             "route_geometry": self.route_geometry,
         }
+        if self.owner_layout == "mixed-rank-interval":
+            evidence.update(owner_layout=self.owner_layout, coordinate_plan=self.candidate,
+                            coordinate_control=self.coordinate_control, coordinate_proposal=self.proposal)
         if self.coordinates.certificate_field is not None:
             evidence.update(coordinate_certificate_field=self.coordinates.certificate_field,
                             coordinate_certificate=self.certificate)
@@ -333,6 +338,11 @@ class DenseTraversalRecipe:
         if self.frontier_bits == 2 or self.color_control:
             workers = replace(workers, dense_color_bits=str(self.frontier_bits), xor_pull="0",
                               dense_prefix="flat", dense_active_index="0")
+        if self.owner_layout == "mixed-rank-interval":
+            options = dict(memory.launch_options)
+            options.pop("bitmap_owner_layout", None)
+            memory = replace(memory, launch_options=options)
+            workers = replace(workers, dense_mixed_interval="1")
         return replace(memory, workers=workers)
 
 
@@ -426,6 +436,10 @@ def coordinate_dense_recipes(codec):
                 DenseTraversalRecipe(f"{base}_pull_grouped", codec, "direct", operator=operator,
                                      expansion="xor-pull-auto", execution_control=f"{base}_pull", grouped_pull=True),
             )
+    if codec == CYCLIC_PHASE_COORDINATES:
+        templates += (DenseTraversalRecipe(DENSE_PHASE_INTERVAL_ARM, codec, "direct",
+                                           coordinate_control=codec.candidate,
+                                           owner_layout="mixed-rank-interval"),)
     if codec.canonical_candidate is not None:
         templates = tuple(replace(
             recipe, control=None,
@@ -995,7 +1009,8 @@ def _coordinate_analysis_check(deadline, reason):
 
 
 def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inventory, *,
-                           compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None):
+                           compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None,
+                           rank_nodes=None):
     """Compile a closed phase/multiset product independently of ambient Dense.
 
     The certificate preserves each component under every original action. It
@@ -1062,6 +1077,7 @@ def automatic_cyclic_phase(graph, preset, capabilities, env, options, load_inven
     return _coordinate_dense_catalog(
         graph, preset, CYCLIC_PHASE_COORDINATES, coordinates, capabilities, env, ranks,
         direct=direct, save_all_states=save_all_states, diagnostics=diagnostics,
+        rank_nodes=rank_nodes, check=check,
         storage_refusal="CYCLIC_PHASE_PLANES_EXCEED_RANK_VRAM",
     )
 
@@ -1599,6 +1615,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             graph, preset, capabilities, env, options, load_inventory,
             compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
             deadline=deadline,
+            **({"rank_nodes": topology[1]} if topology and codec == CYCLIC_PHASE_COORDINATES else {}),
         )
         if diagnostics is not None:
             diagnostics[codec.candidate] = status
@@ -1690,7 +1707,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
 def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,
                               direct, save_all_states, diagnostics=None,
                               storage_refusal="COORDINATE_STORAGE_EXCEEDS_RANK_VRAM", certificate=None,
-                              request=None, proposal=None, metadata_bytes=0, compilation=None):
+                              request=None, proposal=None, metadata_bytes=0, compilation=None,
+                              rank_nodes=None, check=None):
     """Compose already certified/negotiated coordinates with executable native operators.
 
     This is not a recognizer: its caller must establish the exact coordinate
@@ -1747,6 +1765,27 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         legacy_allowed = False
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}
+    if (DENSE_PHASE_INTERVAL_ARM in templates and legacy_allowed and direct and not local
+            and not save_all_states and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True):
+        from .owner_layout_evidence import _balanced_interval_owner, mixed_rank_prefers_interval
+
+        # Sample transitions in the actual compressed rank space. An ambient
+        # multiset rank can require different owners and a much larger arena.
+        try:
+            prefer = mixed_rank_prefers_interval(coordinates, graph, world, rank_nodes=rank_nodes, check=check)
+        except _CoordinateAnalysisExpired:
+            prefer = False
+            unavailable[DENSE_PHASE_INTERVAL_ARM] = {
+                "status": "ANALYSIS_UNVERIFIED", "reason": "PHASE_OWNER_ANALYSIS_DEADLINE",
+            }
+        if prefer:
+            seed = _balanced_interval_owner(coordinates.encode(graph.start), coordinates.domain, world)
+            interval_owners = list(range(world))
+            interval_owners[0], interval_owners[seed] = interval_owners[seed], 0
+            interval = replace(templates[DENSE_PHASE_INTERVAL_ARM], logical_owners=tuple(interval_owners),
+                               proposal=dict(model_target="MIXED_RANK_OWNER_CUT",
+                                             actual_generation="MIXED_PHASE_PUSH"))
+            raw.append((interval, interval.lower(memory)))
     programs = {
         AFFINE_BINARY_GENERATION: (affine_binary_program(certificate)
                                   if _binary_generation_available(certificate, capabilities, env) else None),
@@ -1826,6 +1865,9 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                            for key, reason in tuple(unavailable.items()))
     plans, refused = [], unavailable
     for plan, candidate in raw:
+        # A different logical seed can place the extra rounded word on a
+        # different physical GPU. Charge it before live native admission.
+        owner_rows = [whole + (owner < extra) for owner in plan.logical_owners]
         # The binary program can fit when the full tagged program cannot. Its
         # own resident bytes still precede the color-index choice; optional
         # Remaining context/scratch are charged by mandatory live admission.
@@ -1848,7 +1890,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                            for rows in owner_rows]
                 minimum = [size + output for size, output in zip(minimum, archive_bytes)]
         else:
-            minimum = [size + output for size, output in zip(planes, archive_bytes)]
+            minimum = [24 * max(1, (rows + 63) // 64) + output
+                       for rows, output in zip(owner_rows, archive_bytes)]
         minimum = [size + fixed_bytes for size in minimum]
         if any(size > budget for size, budget in zip(minimum, budgets)) or plan.frontier_bits == 2 and floor is None:
             refused[plan.candidate] = {

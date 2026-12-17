@@ -679,6 +679,37 @@ def test_reduced_hash_can_use_the_other_exchange(preset, base_transport, kind):
         assert recipe.candidate not in plans(capabilities=dict(features, **{capability: False}))
 
 
+def test_phase_interval_uses_compressed_seed_and_respects_the_abi_and_output():
+    from multigpubfs import memory_admission as policy
+
+    # Rank 6 of 12 is even and in the upper half. The low bit always flips.
+    graph = GraphDefinition.permutation([
+        [0, 1, 2, 3, 4, 6, 5], [1, 0, 2, 3, 4, 6, 5], [0, 1, 3, 4, 2, 6, 5],
+    ], [1, 0, 2, 3, 4, 5, 6])
+    capabilities = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        policy.BITMAP_CYCLIC_PHASE_ABI, "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1",
+        "bitmap_dense_mixed_rank_v1", "bitmap_dense_product_archive_v1", policy.BITMAP_MIXED_INTERVAL_ABI,
+    ), True)
+
+    def compile_pair(archive=False):
+        arm = policy.automatic_cyclic_phase(
+            graph, "balanced", capabilities, {}, {}, lambda: [dict(free_bytes=1 << 30)] * 2,
+            compact_allowed=True, save_all_states=archive,
+        )
+        assert arm.rank_domain == 12 and arm.recipe.logical_owners == (0, 1)
+        return {a.recipe.candidate: a for a in arm.alternatives}
+
+    interval = compile_pair()[policy.DENSE_PHASE_INTERVAL_ARM]
+    assert interval.recipe.logical_owners == (1, 0)
+    options, env = interval.memory.compile_launch({})
+    assert "bitmap_owner_layout" not in options
+    assert env[policy.MIXED_INTERVAL_ENV] == env[policy.DENSE_CYCLIC_PHASE_ENV] == "1"
+    assert policy.DENSE_PHASE_INTERVAL_ARM not in compile_pair(archive=True)
+    del capabilities[policy.BITMAP_MIXED_INTERVAL_ABI]
+    assert policy.DENSE_PHASE_INTERVAL_ARM not in compile_pair()
+
+
 def test_cyclic_phase_compiles_when_ambient_dense_overflows_and_keeps_native_admission():
     from multigpubfs.memory_admission import (
         BITMAP_CYCLIC_PHASE_ABI, DENSE_CYCLIC_PHASE_ARM, DENSE_CYCLIC_PHASE_ENV,

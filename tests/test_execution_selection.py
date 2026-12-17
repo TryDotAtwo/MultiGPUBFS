@@ -3129,6 +3129,41 @@ def _mixed_pull_ranks(domain, *, installed=False, swapped=False, batch=512, move
     return ranks
 
 
+def test_phase_interval_matches_only_the_installed_owner_pair():
+    from dataclasses import replace
+    from multigpubfs.memory_admission import (
+        DENSE_CYCLIC_PHASE_ARM as control, DENSE_PHASE_INTERVAL_ARM as interval, DENSE_COORDINATE_RECIPES,
+    )
+
+    domain = 1 << 24
+    plans = {key: replace(DENSE_COORDINATE_RECIPES[key], generation="direct", logical_owners=order).evidence()
+             for key, order in ((control, (0, 1)), (interval, (1, 0)))}
+
+    def launch(key, _target, depth, _deadline):
+        changed = key == interval
+        ranks = _mixed_pull_ranks(domain, swapped=changed)
+        for r in ranks:
+            r.update(bitmap_coordinate_codec="cyclic-phase-product-v1", bitmap_storage_bits_per_state=3,
+                     bitmap_storage_bytes=24 * (domain // 128),
+                     bitmap_owner_layout="mixed-rank-interval" if changed else "cyclic")
+        sec = 1.0 if changed else 2.0
+        return dict(_prefix_report(depth, sec), world=2, segment_memory_by_rank=ranks,
+                    rank_plans=[dict(world=2, shards=1, batch=512, queue_capacity=16384,
+                                     capacity=domain, state_bytes=1)] * 2,
+                    layer_committed_seconds=[sec * i / depth for i in range(depth + 1)])
+
+    winner, evidence = choose_execution(
+        _binary_graph(), (control, interval), "balanced", monotonic() + 3, launch,
+        dense_domains={key: domain for key in plans}, dense_recipes=plans, pilot_depth=18,
+    )
+    assert winner == interval
+    assert evidence["coordinate_layout_comparisons"][interval]["control"] == control
+    report = launch(interval, None, 18, None)
+    assert confirms_execution(evidence, report)
+    report["segment_memory_by_rank"][1]["bitmap_owner_layout"] = "cyclic"
+    assert not confirms_execution(evidence, report)
+
+
 def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_program():
     from multigpubfs import execution_selection as selection
 

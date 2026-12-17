@@ -28,6 +28,7 @@ from .memory_admission import (
     affine_binary_pull_groups,
     dense_archive_layout,
     DENSE_CYCLIC_PHASE_ARM,
+    DENSE_PHASE_INTERVAL_ARM,
     DENSE_DIRECT_OWNER_ARM,
     DENSE_DIRECT_OWNER_CONTROL,
     DENSE_DIRECT_JOINT_ARM,
@@ -967,6 +968,19 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     recipe, reference = recipes.get(key, {}), recipes.get(reference_key, {})
     changed, canonical = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
     certificate = changed.get("certificate", {})
+    if DENSE_COORDINATE_RECIPES[key].owner_layout == "mixed-rank-interval":
+        # Moving the start's logical owner may also move a rounded-up row.
+        # Check both actual maps before normalizing those differences away.
+        other, base = changed.get("shape"), canonical.get("shape")
+        if (not other or not base or changed.get("generation") != "compact-mixed"
+                or any(row.get("layout") != "mixed-rank-interval" for row in other)
+                or any(row.get("layout") != "cyclic" for row in base)
+                or _interval_transport(other) != _interval_transport(base)):
+            return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
+    elif (recipe.get("logical_owners") != reference.get("logical_owners")
+          or changed.get("shape") != canonical.get("shape")
+          or certificate.get("layout", {}).get("canonical") != canonical.get("certificate")):
+        return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
     if (not _matched_rank_geometry(candidate, control) or control["candidate"] != reference_key
             or candidate.get("admitted_batches") is None
             or candidate["admitted_batches"] != control.get("admitted_batches")
@@ -974,10 +988,7 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
             or recipe.get("generation") != reference.get("generation")
             or recipe.get("expansion_policy", "push") != reference.get("expansion_policy", "push")
             or recipe.get("frontier_bits") != reference.get("frontier_bits")
-            or recipe.get("logical_owners") != reference.get("logical_owners")
-            or changed.get("generation") != canonical.get("generation")
-            or changed.get("shape") != canonical.get("shape")
-            or certificate.get("layout", {}).get("canonical") != canonical.get("certificate")):
+            or changed.get("generation") != canonical.get("generation")):
         return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
     left, right = (stamps or {}).get(key), (stamps or {}).get(control["candidate"])
     if not left or not right:
@@ -1877,10 +1888,14 @@ def _mixed_interval_shape(report, domain, candidate):
 
 
 def _mixed_interval_work_shape(attempt):
+    return _interval_transport(attempt["dense_mixed_interval_shape"])
+
+
+def _interval_transport(shape):
     # Reassigning the logical start owner can move the larger blocks to
     # different ranks. Transport, action and workspace policy still match.
     return [{key: value for key, value in rank.items() if key not in ("layout", "owner", "rows")}
-            for rank in attempt["dense_mixed_interval_shape"]]
+            for rank in shape]
 
 
 def _weighted_interval_geometry(report, domain):
@@ -2060,7 +2075,7 @@ def _local_direct_rank_evidence(report, domain):
 
 
 def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phase-product-v1",
-                               action="mixed-radix", allow_pull=False):
+                               action="mixed-radix", allow_pull=False, interval=False):
     """Bind the exact coordinate codec independently of its generation path."""
     world = report.get("world")
     ranks = report.get("segment_memory_by_rank")
@@ -2082,7 +2097,9 @@ def _cyclic_phase_rank_evidence(report, domain, *, coordinate_codec="cyclic-phas
             return None
         return {"domain": domain, "generation": "local-xor" if action == "xor" else "local-mixed",
                 "generators": generators[0]}
-    if action == "xor":
+    if interval:
+        shape = _mixed_interval_shape(report, domain, DENSE_MIXED_INTERVAL_ARM)
+    elif action == "xor":
         shape = _dense_generation_shape(report, domain, allow_pull=allow_pull)
         if (not shape or shape[0]["action"] != "xor" or any(
                 rank["packet_transport"].get("destination_rank_logical_owner") != row["owner"]
@@ -2127,7 +2144,7 @@ def _coordinate_xor_pull_evidence(report, grouping=None):
     return None if exchange is None else dict(action="xor", **exchange)
 
 
-def _coordinate_recipe_evidence(report, domain, recipe):
+def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
     """Verify the requested coordinates, generation and physical frontier independently."""
     codec = next((codec for codec in DENSE_COORDINATE_CODECS
                   if codec.receipt_codec == recipe.get("coordinate_codec")), None)
@@ -2143,6 +2160,15 @@ def _coordinate_recipe_evidence(report, domain, recipe):
                 or any(character not in "0123456789abcdef" for character in digest)):
             return None
     operator = recipe.get("generation_operator")
+    interval = recipe.get("owner_layout", "cyclic") == "mixed-rank-interval"
+    template = DENSE_COORDINATE_RECIPES.get(candidate)
+    if (recipe.get("owner_layout", "cyclic") != (template.owner_layout if template else "cyclic")
+            or interval and (recipe.get("coordinate_plan") != candidate
+                             or recipe.get("coordinate_control") != template.coordinate_control
+                             or codec != template.coordinates or recipe.get("generation") != "direct"
+                             or not recipe.get("logical_owners") or report.get("world") == 1
+                             or operator is not None or recipe["frontier_bits"] != 3)):
+        return None
     action, pull = "mixed-radix", recipe.get("expansion_policy", "push") == "xor-pull-auto"
     grouped = recipe.get("xor_pull_grouped", False)
     if (type(grouped) is not bool or grouped != (recipe.get("xor_pull_grouping") is not None)
@@ -2170,7 +2196,7 @@ def _coordinate_recipe_evidence(report, domain, recipe):
     if pull and (operator is None or action != "xor" or recipe["frontier_bits"] != 3):
         return None
     phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec,
-                                       action=action, allow_pull=pull)
+                                       action=action, allow_pull=pull, interval=interval)
     if phase is None:
         return None
     if operator is not None:
@@ -2498,7 +2524,7 @@ def confirms_execution(selection, report):
             recipe = DENSE_COORDINATE_RECIPES[selected].evidence()
         coordinate_domain = selection.get("coordinate_rank_domains", {}).get(
             selected, selection.get("product_rank_domains", {}).get(selected))
-        coordinate_phase = _coordinate_recipe_evidence(report, coordinate_domain, recipe)
+        coordinate_phase = _coordinate_recipe_evidence(report, coordinate_domain, recipe, candidate=selected)
         selected_phase = selection.get("selected_cyclic_phase_rank")
         confirmed = coordinate_phase is not None and (selected_phase is None or coordinate_phase == selected_phase)
         selection["production_cyclic_phase_rank_confirmed"] = confirmed
@@ -3345,7 +3371,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["dense_color_layout"] = layout
             weighted_arm = candidate in (DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM)
             if candidate in recipes:
-                phase = _coordinate_recipe_evidence(report, product_domain, recipes[candidate])
+                phase = _coordinate_recipe_evidence(report, product_domain, recipes[candidate], candidate=candidate)
                 if phase is None:
                     attempt["comparison_excluded"] = "CYCLIC_PHASE_RANK_PLAN_NOT_VERIFIED"
                     continue
@@ -4159,6 +4185,10 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                 if group.issubset(candidates) and len(group) <= slots < len(group | {placement}):
                     placement = None
                     break
+    if preset == "balanced" and DENSE_PHASE_INTERVAL_ARM in candidates:
+        # A sampled cut qualifies one matched pair. Neither timing nor
+        # reachability is inferred from the sampled positions.
+        order = (DENSE_PHASE_INTERVAL_ARM, *order)
     reserved = () if placement is None else (placement,)
     chosen = [candidates[0]]
     for arm in order:
