@@ -2811,10 +2811,22 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
     stop = dict(status="INCOMPLETE", reason="RESOURCE_10", graph_digest="g", layer_sizes=[1, 8, 17],
                 segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=2, reason="segment_budget"))])
     assert capacity_stop(stop) == "SEGMENT_MEMORY_BUDGET"
-    for native_reason in ("descriptor_budget", "descriptor_cuda_allocation", "cuda_allocation"):
+    for native_reason, expected in {
+        "descriptor_budget": "DESCRIPTOR_MEMORY_BUDGET",
+        "descriptor_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+        "cuda_allocation": "SEGMENT_CUDA_ALLOCATION",
+        "hash_directory_budget": "DESCRIPTOR_MEMORY_BUDGET",
+        "hash_directory_growth_budget": "DESCRIPTOR_MEMORY_BUDGET",
+        "hash_view_budget": "DESCRIPTOR_MEMORY_BUDGET",
+        "hash_directory_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+        "hash_directory_growth_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+        "hash_view_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+        "hash_view_cuda_allocation": None,
+        "user_capacity": None,
+    }.items():
         detail = dict(reason=native_reason, completed_depth=2)
         limited = dict(stop, segment_memory_by_rank=[dict(resource_detail=detail)])
-        assert capacity_stop(limited)
+        assert capacity_stop(limited) == expected
         assert capacity_stop(dict(limited, layer_sizes=[1, 8])) is None
         assert capacity_stop(dict(limited, reason="CANCELLED")) is None
     for reason in ("TIME_LIMIT", "CANCELLED", "STATE_ARCHIVE_LAYER", "STATE_ARCHIVE_DISK_BUDGET"):
@@ -2856,7 +2868,7 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
         check_overlap(stop, dict(stop, layer_sizes=[1, 9, 17]))
 
 
-@pytest.mark.parametrize("mode", ["complete", "readmission-refused", "registry-refused", "timeout"])
+@pytest.mark.parametrize("mode", ["complete", "directory-growth", "readmission-refused", "registry-refused", "timeout"])
 def test_registry_counts_replans_only_after_committed_hash_pressure(tmp_path, monkeypatch, mode):
     from multigpubfs import _topspin, distributed_launch, memory_admission, profile_selection
 
@@ -2903,13 +2915,14 @@ def test_registry_counts_replans_only_after_committed_hash_pressure(tmp_path, mo
             assert (options["shards"], options["_batch"], options["queue_capacity"]) == (2, 16, 128)
             assert 0 < options["max_seconds"] < 60
         (output / "states.json").write_text(json.dumps({"current": sorted(layers[-1])}))
+        resource = "hash_directory_growth_budget" if mode == "directory-growth" else "segment_budget"
         return dict(graph_digest=actual.digest(), world=1, layer_sizes=list(map(len, layers)),
                     status="INCOMPLETE" if initial else "COMPLETE",
                     reason=("TIME_LIMIT" if mode == "timeout" else "RESOURCE_10") if initial else "FRONTIER_EXHAUSTED",
                     rank_plans=[dict(shards=4 if initial else 2, batch=32 if initial else 16)],
                     segment_memory_by_rank=[dict(rank=0, admitted_batch=32 if initial else 16,
                         actual_queue_capacity=256 if initial else 128, queues_allocated_bytes=32768 if initial else 8192,
-                        resource_detail=dict(reason="segment_budget", completed_depth=1) if initial else None)])
+                        resource_detail=dict(reason=resource, completed_depth=1) if initial else None)])
 
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api, "run_graph", run_graph)
@@ -2927,6 +2940,9 @@ def test_registry_counts_replans_only_after_committed_hash_pressure(tmp_path, mo
     recovery = result.report["capacity_recovery"]
     assert admissions == [8 << 30, 6 << 30]
     assert [row["candidate"] for row in recovery["attempts"]] == ["registry_counts", "hash_capacity_geometry"]
+    if mode == "directory-growth":
+        assert recovery["attempts"][0]["capacity_stop"] == "DESCRIPTOR_MEMORY_BUDGET"
+        assert recovery["attempts"][0]["completed_depth"] == 1
     assert result.report["session_policy"]["profile_registry"]["runtime_geometry"] == "UNVERIFIED"
     if mode == "readmission-refused":
         assert len(launched) == 1 and recovery["selected"] == "registry_counts"

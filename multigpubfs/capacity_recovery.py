@@ -16,6 +16,14 @@ _ALLOCATION_STOPS = {
     "cuda_allocation": "SEGMENT_CUDA_ALLOCATION",
     "descriptor_budget": "DESCRIPTOR_MEMORY_BUDGET",
     "descriptor_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+    # Batch hash metadata uses storage_allocation's exact budget labels.
+    # Only a failed CUDA allocation appends the suffix to the entire label.
+    "hash_directory_budget": "DESCRIPTOR_MEMORY_BUDGET",
+    "hash_directory_growth_budget": "DESCRIPTOR_MEMORY_BUDGET",
+    "hash_view_budget": "DESCRIPTOR_MEMORY_BUDGET",
+    "hash_directory_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+    "hash_directory_growth_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
+    "hash_view_budget_cuda_allocation": "DESCRIPTOR_CUDA_ALLOCATION",
 }
 
 
