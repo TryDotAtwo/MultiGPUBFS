@@ -271,6 +271,30 @@ def check_overlap(previous, current):
         raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
 
 
+def archive_restart_eligible(previous, current):
+    """Compare verified generations after checking their common BFS prefix.
+
+    A structured disk limit can leave exactly one counted layer outside
+    the sealed archive. Keep the whole run only if the strictly longer
+    archive prefix is itself usable. Never splice counts and files.
+    """
+    from .traversal_receipt import _archive_prefix
+
+    archive = current.get("state_archive")
+    if not archive:
+        raise RuntimeError("CAPACITY_RECOVERY_MISSING_ARCHIVE")
+    if current.get("reason") != "STATE_ARCHIVE_DISK_BUDGET":
+        return archive["layer_sizes"] == current["layer_sizes"]
+    if current.get("state_archive_failed_depth") is None:
+        raise RuntimeError("CAPACITY_RECOVERY_DISK_PREFIX_UNVERIFIED")
+    sizes = _archive_prefix(current, archive.get("completed_through_depth"))
+    if (archive.get("archive_status") != "INCOMPLETE" or archive.get("layer_sizes") != sizes
+            or archive.get("rows") != sum(sizes) or archive.get("graph_digest") != current["graph_digest"]
+            or archive.get("state_width") != previous["state_archive"]["state_width"]):
+        raise RuntimeError("CAPACITY_RECOVERY_DISK_PREFIX_UNVERIFIED")
+    return len(sizes) > len(previous["state_archive"]["layer_sizes"])
+
+
 def recovery_selection(previous, key, arm):
     from .memory_admission import bind_traversal_recipe
 
@@ -290,6 +314,9 @@ def attempt_record(key, report):
     attempt = dict(candidate=key, status=report.get("status"), reason=report.get("reason"),
                    capacity_stop=capacity_stop(report), completed_depth=len(sizes)-1,
                    states=sum(sizes), native_seconds=report.get("bfs_seconds"))
+    archive = report.get("state_archive")
+    if isinstance(archive, dict) and "completed_through_depth" in archive:
+        attempt["archive_completed_through_depth"] = archive["completed_through_depth"]
     fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
               "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations")
     rows = report.get("segment_memory_by_rank") or ()
@@ -303,6 +330,9 @@ def annotate_recovery(report, attempts):
     receipt = dict(status="COMPLETE" if report["status"] == "COMPLETE" else "INCOMPLETE",
                    mode="RESTART_FROM_SEED", attempts=list(attempts), speed_status="UNVERIFIED",
                    completed_depth=len(report["layer_sizes"]) - 1)
+    archive = report.get("state_archive")
+    if isinstance(archive, dict) and "completed_through_depth" in archive:
+        receipt["archive_completed_through_depth"] = archive["completed_through_depth"]
     report["capacity_recovery"] = receipt
     return receipt
 
@@ -523,14 +553,9 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 break
             check_overlap(report, result)
             attempts.append(attempt_record(candidate, result))
-            if save_all_states:
-                archive = result.get("state_archive")
-                if not archive:
-                    raise RuntimeError("CAPACITY_RECOVERY_MISSING_ARCHIVE")
-                if archive["layer_sizes"] != result["layer_sizes"]:
-                    # Counts can lead the writer on an interrupted layer.
-                    blocked = "ARCHIVE_RESTART_UNSEALED"
-                    break
+            if save_all_states and not archive_restart_eligible(report, result):
+                blocked = "ARCHIVE_RESTART_UNSEALED"
+                break
             if len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 old = output.with_name(trial.parent.name + "-previous")
                 output.rename(old)
