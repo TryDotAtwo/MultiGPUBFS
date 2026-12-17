@@ -375,6 +375,14 @@ After a series limit, recovery prioritizes a different exact lookup strategy
 over relocating the same index. A segment or descriptor allocation failure
 can also trigger recovery. A change in storage never relaxes key equality.
 
+For matrix actions, each generator left-multiplies every column by the
+same matrix. Native `nearest` and `window` keep one copy of equal starting
+columns when all targets have the same equalities. This works even with
+signed wrapping and distinct moduli. Otherwise the original width is used.
+`native_path_coordinates` records both graph digests and the column map.
+The public start, targets, generator IDs, path words and witness check
+retain the submitted coordinates.
+
 For automatic multi-GPU `nearest` and `window`, `maxmemory` considers the
 cost of restarting the exchange. A memory stop can retire a working NCCL
 communicator. If every rank has a warm communicator but any rank lacks

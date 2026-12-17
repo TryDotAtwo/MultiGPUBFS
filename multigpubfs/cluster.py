@@ -1829,7 +1829,7 @@ class Cluster:
         from time import perf_counter
         from .launch import _require_memory_backend, _segmented_nearest_capability, run_graph
         from .path_search import (
-            _active_path_targets, _deadline, _empty_native_path_receipt, _graph_and_targets, solve,
+            _active_path_targets, _deadline, _empty_native_path_receipt, _graph_and_targets, _native_path_inputs, solve,
         )
 
         started = job.get("path_started") if self.placement.rank == 0 else None
@@ -1850,7 +1850,8 @@ class Cluster:
         if capabilities.get(capability) is not True:
             raise RuntimeError("CLUSTER_NATIVE_DISTRIBUTED_NEAREST_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
-        roots = [state for _, state in _active_path_targets(graph, targets, direction)]
+        native_graph, roots, coordinates = _native_path_inputs(
+            graph, targets, _active_path_targets(graph, targets, direction))
         deadline = _deadline(options.get("max_seconds"), started)
         key = f"job/{self.sequence}/nearest-budget"
         if self.placement.rank == 0:
@@ -1863,11 +1864,13 @@ class Cluster:
         else:
             with tempfile.TemporaryDirectory(prefix="nearest-ranks-", dir=self.scratch) as directory:
                 receipt = run_graph(
-                    graph, Path(directory) / "result", device=self._local_device(), executable=native,
+                    native_graph, Path(directory) / "result", device=self._local_device(), executable=native,
                     backend="generic", autotune=False, shards=1, _native_env=env,
                     max_seconds=None if seconds is None else ceil(seconds), _path_targets=roots,
                     _path_bidirectional=bidirectional, memory_preset=options.get("preset", "balanced"),
                 )
+                if coordinates is not None:
+                    receipt = dict(receipt, native_path_coordinates=coordinates)
         if self.placement.rank != 0:
             return None
         devices = tuple(f"rank:{rank}" for rank in range(self.placement.world))
@@ -1897,7 +1900,7 @@ class Cluster:
         from .launch import _require_memory_backend, _require_segmented_path_capabilities, _window_shards, run_graph
         from .path_search import (
             _NATIVE_WINDOW_MAX_LENGTH, _active_path_targets, _deadline, _empty_native_path_receipt,
-            _graph_and_targets, solve,
+            _graph_and_targets, _native_path_inputs, solve,
         )
         from .path_window_files import WindowOwnerFiles, serve_window_files
 
@@ -1915,7 +1918,8 @@ class Cluster:
         elif capabilities.get(f"graph_path_window_{direction}_v1") is not True:
             raise RuntimeError("CLUSTER_NATIVE_WINDOW_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
-        roots = [state for _, state in _active_path_targets(graph, targets, direction)]
+        native_graph, roots, coordinates = _native_path_inputs(
+            graph, targets, _active_path_targets(graph, targets, direction))
         deadline = _deadline(options.get("max_seconds"), started)
         prefix = f"job/{self.sequence}/window/"
 
@@ -1925,7 +1929,7 @@ class Cluster:
 
             def launch(folder, config, seconds, *, window_d_min=None):
                 return run_graph(
-                    graph, root / folder, device=self._local_device(), executable=native,
+                    native_graph, root / folder, device=self._local_device(), executable=native,
                     backend="generic", autotune=False, shards=_window_shards(env), _native_env=env,
                     max_seconds=seconds, _path_targets=roots, _path_window=config,
                     _path_window_d_min=window_d_min,
@@ -1943,6 +1947,8 @@ class Cluster:
                 nearest = _empty_native_path_receipt()
             else:
                 nearest = launch("nearest", None, None if first_budget is None else ceil(first_budget))
+                if coordinates is not None:
+                    nearest = dict(nearest, native_path_coordinates=coordinates)
             receipt = None
             stop_reason = None
             if nearest["status"] == "COMPLETE":

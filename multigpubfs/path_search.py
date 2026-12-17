@@ -147,6 +147,14 @@ def _active_path_targets(graph, targets, direction):
     return list(enumerate(targets))
 
 
+def _native_path_inputs(graph, states, active):
+    """Keep the public order and target IDs while lowering the native problem."""
+    from .path_coordinates import compile_path_coordinates
+
+    native_graph, native_states, evidence = compile_path_coordinates(graph, states)
+    return native_graph, [native_states[index] for index, _ in active], evidence
+
+
 def _empty_native_path_receipt(stop_reason=None):
     return dict(status="UNREACHABLE" if stop_reason is None else "INCOMPLETE",
                 stop_reason=stop_reason, d_min=None, target_index=None, generator_ids=[])
@@ -595,12 +603,14 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
     from .gpu_memory import sample_local_peak
 
     executable, environment, device, *options = native
-    native_targets = [state for _, state in targets]
     check()
+    native_graph, native_targets, coordinates = _native_path_inputs(graph, report["targets"], targets)
+    if coordinates is not None:
+        report["native_path_coordinates"] = coordinates
     with TemporaryDirectory(prefix=".pq-", dir=output) as directory:
         query = Path(directory) / "query.json"
         request = {
-            "graph": graph.to_dict(),
+            "graph": native_graph.to_dict(),
             "targets": native_targets,
             "device": device,
             "max_seconds": None if deadline is None else max(0.0, deadline - perf_counter()),
@@ -613,7 +623,7 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
             from math import ceil
 
             result = _launch_native_path(
-                graph, Path(directory) / "ranks", deadline=deadline, devices=device, executable=executable,
+                native_graph, Path(directory) / "ranks", deadline=deadline, devices=device, executable=executable,
                 backend="generic", autotune=False, shards=1, _native_env=environment,
                 max_seconds=None if deadline is None else max(1, ceil(deadline - perf_counter())),
                 _path_targets=native_targets, _path_bidirectional=bidirectional,
@@ -683,6 +693,8 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     status, distance, reason, target, labels, checked_depth = _validate_native_nearest_receipt(
         result, len(targets), graph.generator_count)
     report.update(status=status, stop_reason=reason, d_min=distance, max_length=distance)
+    if "native_path_coordinates" in result:
+        report["native_path_coordinates"] = result["native_path_coordinates"]
     if "path_capacity_recovery" in result:
         report.setdefault("path_capacity_recovery", {})["nearest"] = result["path_capacity_recovery"]
     if "native_path_admission" in result:
@@ -923,12 +935,14 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
     executable, environment, devices, *_ = native
     bidirectional = report["direction"] == "bidirectional"
     target_ids = tuple(index for index, _ in targets)
-    native_targets = [state for _, state in targets]
+    native_graph, native_targets, coordinates = _native_path_inputs(graph, report["targets"], targets)
+    if coordinates is not None:
+        report["native_path_coordinates"] = coordinates
 
     def launch(root, config=None, *, window_d_min=None):
         check()
         return _launch_native_path(
-            graph, root, deadline=deadline, devices=devices, executable=executable, backend="generic",
+            native_graph, root, deadline=deadline, devices=devices, executable=executable, backend="generic",
             autotune=False, shards=_window_shards(environment), _native_env=environment, _path_targets=native_targets,
             _path_window=config, _path_bidirectional=bidirectional, window_d_min=window_d_min,
             memory_preset=report["preset"],
