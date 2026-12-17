@@ -1072,6 +1072,13 @@ pub fn agree_owner_page_geometry(
     {
         return Err("BITMAP_MATRIX_RESIDUE_RANK_MISMATCH");
     }
+    if bitmap != 0
+        && advertisements
+            .iter()
+            .any(|v| (v >> 31) & 1 != (first >> 31) & 1)
+    {
+        return Err("BITMAP_MATRIX_RESIDUE_SPAN_RANK_MISMATCH");
+    }
     if advertisements.iter().any(|v| (v >> 11) & 0x3f != code) {
         return Err("BITMAP_OWNER_PAGE_RANK_MISMATCH");
     }
@@ -1900,6 +1907,11 @@ pub fn bitmap_dense_matrix_residue_abi_ready() -> bool {
     bitmap_dense_affine_coordinates_abi_ready() && bitmap_dense_mixed_rank_abi_ready()
 }
 
+/// Independent host certificate, same direct push and i64 decoder.
+pub fn bitmap_dense_matrix_residue_span_abi_ready() -> bool {
+    bitmap_dense_matrix_residue_abi_ready()
+}
+
 pub fn bitmap_dense_matrix_structural_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -2483,6 +2495,11 @@ mod bitmap_owner_page_agreement_tests {
     #[test]
     fn owner_page_requires_identical_bitmap_mode_mapping_and_native_capability() {
         let v2 = 1 << 21;
+        let residue = ad(8, 1, 0, 1) | (1 << 24) | (1 << 30);
+        assert_eq!(
+            agree_owner_page_geometry(&[residue | (1 << 31), residue]),
+            Err("BITMAP_MATRIX_RESIDUE_SPAN_RANK_MISMATCH")
+        );
         assert_eq!(
             agree_owner_page_geometry(&[ad(8, 1, 0, 1) | (1 << 30), ad(8, 1, 0, 1)]),
             Err("BITMAP_MATRIX_RESIDUE_RANK_MISMATCH")

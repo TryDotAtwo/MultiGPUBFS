@@ -136,6 +136,51 @@ def test_closed_box_preserves_each_label_and_each_physical_column():
     assert not frontier
 
 
+def test_free_residue_span_uses_only_units_and_orders_pivots_with_their_rows():
+    def translate(a, b, c):
+        return ([1, 0, 0, a, 0, 1, 0, b, 0, 0, 1, c, 0, 0, 0, 1], 6)
+
+    graph = GraphDefinition.matrix(4, 1, [translate(2, 5, 1), translate(1, 0, 0)], [0, 0, 0, 1])
+    plan = compile_matrix_residue(graph, span=True)
+    assert plan.pivot_columns == (0, 1)
+    assert plan.basis == ((1, 0, 0, 0), (0, 1, 5, 0))
+    assert plan.move_deltas == ((2, 5), (1, 0))
+    assert plan.domain == 36 and not plan.full_orbit
+    assert plan.certificate()["domain_kind"] == "closed-free-submodule"
+    for rank in range(plan.domain):
+        state = plan.decode(rank)
+        assert plan.encode(state) == rank
+        for g in range(graph.generator_count):
+            assert list(plan.decode(plan.step(rank, g))) == graph.successor(list(state), g)
+    with pytest.raises(ValueError, match="OUTSIDE_MATRIX_RESIDUE_BOX"):
+        plan.encode([0, 0, 1, 1])
+    # A nonzero nonunit remainder must never be dropped from the proof.
+    blocked = GraphDefinition.matrix(4, 1, [translate(2, 4, 0)], [0, 0, 0, 1])
+    assert compile_matrix_residue(blocked, span=True) is None
+    assert compile_matrix_residue(blocked).domain == 36
+
+
+def test_free_residue_closes_seed_fixing_actions_before_applying_the_domain_limit():
+    q = 6
+    rotate = ([0, 1, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 1], q)
+    shift = ([1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1], q)
+    graph = GraphDefinition.matrix(4, 1, [rotate, shift, shift], [0, 0, 0, 1])
+    plan = compile_matrix_residue(graph, span=True)
+    assert plan.basis == ((1, 0, 1, 0), (0, 1, 2, 0))
+    assert plan.labels == tuple(graph.generator_names)
+    assert plan.step(0, 0) == 0 and plan.step(1, 0) == 6
+    for rank in range(plan.domain):
+        for g in range(graph.generator_count):
+            assert list(plan.decode(plan.step(rank, g))) == graph.successor(list(plan.decode(rank)), g)
+
+    # The rectangular box exceeds u64. The actual submodule is one digit.
+    q = 1 << 24
+    graph = GraphDefinition.matrix(4, 1, [(shift[0][:7] + [3] + shift[0][8:], q)], [0, 0, 0, 1])
+    assert compile_matrix_residue(graph) is None
+    compact = compile_matrix_residue(graph, span=True)
+    assert compact.domain == q and compact.decode(q-1) == (q-1, q-3, q-1, 1)
+
+
 def test_zero_dimensional_box_and_external_validation():
     plan = compile_matrix_residue(GraphDefinition.matrix(1, 1, [([4], 9)], [3]))
     assert plan.domain == 1 and plan.step(0, 0) == 0 and plan.decode(0) == (3,)

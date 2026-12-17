@@ -2,7 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
-from math import isqrt
+from math import gcd, isqrt
 
 from .affine_coordinates import _Budget, _vector
 from .graph_definition import GraphDefinition, I64_MAX
@@ -25,12 +25,13 @@ class MatrixResidueCoordinates:
     move_deltas: tuple
     domain: int
     adapter_kind = "matrix-residue"
+    domain_kind = "closed-modular-box"
     full_orbit = False
 
     def certificate(self):
         return {
             "adapter": self.adapter_kind,
-            "domain_kind": "closed-modular-box",
+            "domain_kind": self.domain_kind,
             "modulus": self.modulus,
             "origin": list(self.origin),
             "pivot_columns": list(self.pivot_columns),
@@ -92,7 +93,94 @@ class MatrixResidueCoordinates:
         return self.rank(self.step_digits(self.digits(rank), generator))
 
 
-def compile_matrix_residue(graph, *, deadline=None, check=None):
+class MatrixResidueSpan(MatrixResidueCoordinates):
+    """A free invariant submodule with projection onto the ordered pivots."""
+
+    adapter_kind = "matrix-residue-span"
+    domain_kind = "closed-free-submodule"
+
+    def decode_digits(self, digits):
+        z = _vector(digits, len(self.pivot_columns), self.modulus)
+        return tuple((base + sum(d * row[j] for d, row in zip(z, self.basis))) % self.modulus
+                     for j, base in enumerate(self.origin))
+
+
+def _free_span(q, origin, names, moves, biases, n, m, variable_count, budget):
+    """Close seed displacements under left multiplication, dividing only by units.
+
+    A nonzero residual without a unit cannot be projected by this method.
+    It is never discarded as dependent. The independent box stays available.
+    """
+    width = len(origin)
+    basis, pivots = [], []
+
+    def subtract(v, row, a):
+        return tuple((x - a * y) % q for x, y in zip(v, row))
+
+    def insert(v):
+        budget.charge(width * (len(basis) + 1))
+        for i, row in zip(pivots, basis):
+            if v[i]:
+                v = subtract(v, row, v[i])
+        if not any(v):
+            return True
+        pivot = next((i for i, x in enumerate(v) if gcd(x, q) == 1), None)
+        r = len(basis) + 1
+        if (pivot is None or r >= variable_count or q**r >= 1 << 64
+                or 4 + len(moves) * r * (r + 1) > 8192):
+            return False
+        inv = pow(v[pivot], -1, q)
+        basis.append(tuple(x * inv % q for x in v))
+        pivots.append(pivot)
+        return True
+
+    def image(g, v):
+        budget.charge(width * n)
+        a = g["matrix"]
+        return tuple(sum(a[i*n+k] * v[k*m+j] for k in range(n)) % q
+                     for i in range(n) for j in range(m))
+
+    if variable_count < 2 or not all(insert(v) for v in biases):
+        return None
+    # Each queued vector is immutable until closure. Left multiplication is
+    # linear, so checking this generating set suffices for every next step.
+    head = 0
+    while head < len(basis):
+        row = basis[head]
+        head += 1
+        for g in moves:
+            if not insert(image(g, row)):
+                return None
+
+    r = len(basis)
+    if not r:
+        return None
+    budget.charge(width * r * r)
+    for j in reversed(range(r)):
+        for i in range(j):
+            basis[i] = subtract(basis[i], basis[j], basis[i][pivots[j]])
+    # The device decoder reads physical pivots in increasing order. Only
+    # permute the reduced pairs together, before projecting any generator.
+    pivots, basis = zip(*sorted(zip(pivots, basis)))
+    if any(row[col] != int(i == j) for i, row in enumerate(basis) for j, col in enumerate(pivots)):
+        raise ValueError("MATRIX_RESIDUE_PIVOT_INVERSE")
+
+    def project(v):
+        budget.charge(width * r)
+        digits = tuple(v[i] for i in pivots)
+        # Check both lifted seed deltas and lifted columns of each reduced
+        # operator in the original coordinates, including every omitted row.
+        if any(sum(d * row[j] for d, row in zip(digits, basis)) % q != x for j, x in enumerate(v)):
+            raise ValueError("MATRIX_RESIDUE_SUBMODULE_NOT_CLOSED")
+        return digits
+
+    offsets = tuple(project(v) for v in biases)
+    maps = tuple(tuple(zip(*(project(image(g, row)) for row in basis))) for g in moves)
+    budget.charge()
+    return MatrixResidueSpan(q, origin, tuple(names), tuple(pivots), tuple(basis), maps, offsets, q**r)
+
+
+def compile_matrix_residue(graph, *, deadline=None, check=None, span=False):
     """Return a checked native-sized coordinate plan or None for unsupported inputs.
 
     Work or deadline exhaustion raises AffineBudgetExceeded before publishing
@@ -164,6 +252,8 @@ def compile_matrix_residue(graph, *, deadline=None, check=None):
                 pending.append(pos)
     pivots = tuple(sorted(variable))
     r = len(pivots)
+    if span:
+        return _free_span(q, origin, graph.generator_names, moves, displacements, n, m, r, budget)
     domain = q**r
     # Native AffineRank stores the size itself in u64. Its tagged transition
     # program has four header words and one bias and square map per label.

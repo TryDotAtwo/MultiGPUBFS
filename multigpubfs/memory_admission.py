@@ -362,7 +362,13 @@ MATRIX_RESIDUE_COORDINATES = DenseCoordinateCodec(
     "affine_coordinates", "matrix-residue-v1", "CERTIFIED_MODULAR_COORDINATE_BOX",
     "bitmap_affine_coordinates", "matrix-residue",
 )
-AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES, MATRIX_RESIDUE_COORDINATES)
+MATRIX_RESIDUE_SPAN = DenseCoordinateCodec(
+    "ranked_dense_matrix_residue_span", "bitmap_dense_matrix_residue_span_v1", DENSE_AFFINE_ENV,
+    "affine_coordinates", "matrix-residue-span-v1", "CERTIFIED_FREE_MODULAR_SUBMODULE",
+    "bitmap_affine_coordinates", "matrix-residue-span",
+)
+RESIDUE_COORDINATES = (MATRIX_RESIDUE_COORDINATES, MATRIX_RESIDUE_SPAN)
+AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES, *RESIDUE_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
@@ -396,7 +402,7 @@ def _normal_geometry_recipe(recipe):
 
 def coordinate_dense_recipes(codec):
     """Finite executable generation/frontier products for a negotiated exact codec."""
-    if codec is MATRIX_RESIDUE_COORDINATES:
+    if codec in RESIDUE_COORDINATES:
         direct = DenseTraversalRecipe(codec.candidate, codec, "direct")
         return {plan.candidate: plan for plan in (direct, _normal_geometry_recipe(direct))}
     templates = (
@@ -1332,10 +1338,10 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
             coordinates = None if bridge is None else bridge.coordinates
         elif adapter == "matrix":
             coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
-        elif adapter == "matrix-residue":
+        elif adapter in ("matrix-residue", "matrix-residue-span"):
             from .matrix_residue import compile_matrix_residue
 
-            coordinates = compile_matrix_residue(graph, deadline=deadline)
+            coordinates = compile_matrix_residue(graph, deadline=deadline, span=adapter == "matrix-residue-span")
         elif adapter == "cyclic":
             coordinates = compile_cyclic_phase_coordinates(graph, **limits)
         else:
@@ -1367,7 +1373,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             or _explicit_dense_coordinate_action(env)):
         return reject("EXPLICIT_CONFIGURATION")
     structural = codec is MATRIX_STRUCTURAL_COORDINATES
-    residue = codec is MATRIX_RESIDUE_COORDINATES
+    residue = codec in RESIDUE_COORDINATES
     expected_kind = "matrix" if adapter == "matrix" or structural or residue else "permutation"
     if graph.action["kind"] != expected_kind:
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
@@ -1391,6 +1397,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("MATRIX_STRUCTURAL_CERTIFICATE_REFUSED", detail=str(error))
     if (coordinates is None or not 1 < coordinates.domain < 1 << 64
             or not 1 <= len(coordinates.basis) <= 63):
+        if codec is MATRIX_RESIDUE_SPAN:
+            return reject("NO_SMALLER_CERTIFIED_FREE_SUBMODULE")
         return reject("NO_CLOSED_MODULAR_BOX" if residue else "NO_NATIVE_AFFINE_HULL_CERTIFICATE")
     ranks = load_inventory()
     world = len(ranks)
@@ -1430,7 +1438,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         if not direct or any(env.get(key) == "1" for key in (DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)):
             return reject("MODULAR_BOX_DIRECT_ABI_REQUIRED")
         if diagnostics is not None:
-            diagnostics.update(reachability="CLOSED_BOX_NOT_FULL_ORBIT_CERTIFICATE",
+            diagnostics.update(reachability=("CLOSED_SUBMODULE_NOT_FULL_ORBIT_CERTIFICATE"
+                                             if codec is MATRIX_RESIDUE_SPAN else "CLOSED_BOX_NOT_FULL_ORBIT_CERTIFICATE"),
                                native_coordinate_certificate=certificate)
         width, digits = len(coordinates.origin), len(coordinates.basis)
         # One canonical symbol, source metadata and the complete tagged
@@ -1606,7 +1615,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-        if codec is MATRIX_RESIDUE_COORDINATES:
+        if codec in RESIDUE_COORDINATES:
             continue
         status = {}
         packed = automatic_packed_affine_hash(
@@ -2865,7 +2874,8 @@ class WorkerPlan:
     adjacent_rank: Literal["0", "1"] | None = None
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
-    affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue"] | None = None
+    affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural",
+                                "matrix-residue", "matrix-residue-span"] | None = None
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None

@@ -260,12 +260,12 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
   if bridge is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
   expected=bridge.certificate()
   codec='matrix-structural-affine-v1'
- elif adapter=='matrix-residue':
+ elif adapter in ('matrix-residue','matrix-residue-span'):
   from .matrix_residue import compile_matrix_residue
-  coordinates=compile_matrix_residue(graph)
+  coordinates=compile_matrix_residue(graph,span=adapter=='matrix-residue-span')
   if coordinates is None:raise RuntimeError('BITMAP_MATRIX_RESIDUE_CERTIFICATE_UNAVAILABLE')
   expected=coordinates.certificate()
-  codec='matrix-residue-v1'
+  codec=adapter+'-v1'
  else:
   coordinates=compile_matrix_coordinates(graph,precompress=False)
   if coordinates is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
@@ -773,7 +773,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    from .permutation_coordinates import BINARY_MATRIX_RANK_MAX_WIDTH
 
    adapter=strategy_source.get(DENSE_AFFINE_ENV,'0')
-   if adapter not in ('0','matrix','matrix-structural','matrix-residue'):
+   if adapter not in ('0','matrix','matrix-structural','matrix-residue','matrix-residue-span'):
     raise ValueError('BITMAP_AFFINE_MATRIX_ADAPTER_MISMATCH')
    if adapter!='0':
     affine_matrix_adapter=adapter
@@ -1001,6 +1001,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if (affine_matrix_adapter=='matrix-residue'
        and capabilities.get('bitmap_dense_matrix_residue_v1') is not True):
     raise RuntimeError('BITMAP_MATRIX_RESIDUE_NATIVE_ABI_MISSING')
+   if (affine_matrix_adapter=='matrix-residue-span'
+       and capabilities.get('bitmap_dense_matrix_residue_span_v1') is not True):
+    raise RuntimeError('BITMAP_MATRIX_RESIDUE_SPAN_NATIVE_ABI_MISSING')
   layout_request=native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0')
   if layout_request not in ('','0'):
    if capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True:

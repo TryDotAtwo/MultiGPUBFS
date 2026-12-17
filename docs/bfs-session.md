@@ -206,6 +206,18 @@ cyclic ownership and three bitmap planes. It decodes the full matrix for
 output. A separate column projection retains its own reconstruction
 certificate when present.
 
+If the variable entries move together, `matrix-residue-span-v1` can
+reduce the domain further. For example, from `(0,0,1)` the moves
+`(x,y,1) → (2x+b,2y+3b,1) mod q` keep `y = 3x mod q`. The projected rank
+has one digit and the decoder reconstructs the second entry. The compiler
+closes all seed displacements under all generator matrices and uses only
+pivots coprime to the modulus. It verifies the lifted shifts and linear
+maps before offering the smaller direct Push plan. A nonzero remainder
+without a unit pivot excludes this candidate. The box is evaluated
+independently. The new plan needs `bitmap_dense_matrix_residue_span_v1`
+on every rank. Its `closed-free-submodule` certificate bounds the domain
+even when the reachable set is smaller.
+
 Compatible segmented `balanced` count pilots in an external session use the
 same rank processes. Each launch has its own request, output and packet
 identity. Before another pilot, the coordinator collects live memory and

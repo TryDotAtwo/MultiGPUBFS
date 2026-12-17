@@ -181,7 +181,7 @@ impl AffineRank {
         }
     }
     pub(crate) fn with_layout(mut self, json: &str, world: u32) -> Result<Self, &'static str> {
-        if matches!(self.physical, super::Physical::Residue) {
+        if matches!(self.physical, super::Physical::Residue | super::Physical::ResidueSpan) {
             return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH");
         }
         if json.len() > MAX_JSON_BYTES {

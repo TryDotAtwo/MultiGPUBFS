@@ -138,6 +138,10 @@ impl SegmentedDistributedBfs {
             {
                 "matrix-residue-v1"
             } else if affine.get("adapter").and_then(serde_json::Value::as_str)
+                == Some("matrix-residue-span")
+            {
+                "matrix-residue-span-v1"
+            } else if affine.get("adapter").and_then(serde_json::Value::as_str)
                 == Some("matrix-structural")
             {
                 "matrix-structural-affine-v1"

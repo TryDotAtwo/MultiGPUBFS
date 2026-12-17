@@ -12,6 +12,8 @@ mod binary;
 mod layout;
 #[path = "affine_packed.rs"]
 mod packed;
+#[path = "matrix_residue_span.rs"]
+mod residue_span;
 #[path = "affine_sparse.rs"]
 mod sparse;
 #[path = "matrix_structural.rs"]
@@ -27,6 +29,7 @@ enum Physical {
     Canonical,
     // Same physical i64 layout, but no field or orbit certificate.
     Residue,
+    ResidueSpan,
     Structural(structural::MatrixStructure),
     Alphabet(Vec<i64>),
     Phases {
@@ -255,6 +258,7 @@ impl AffineRank {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
             Ok("matrix") => Ok(Some("matrix")),
             Ok("matrix-residue") => Ok(Some("matrix-residue")),
+            Ok("matrix-residue-span") => Ok(Some("matrix-residue-span")),
             Ok("matrix-structural") => Ok(Some("matrix-structural")),
             Ok("cyclic") => Ok(Some("cyclic")),
             Ok("permutation") => Ok(Some("permutation")),
@@ -267,8 +271,10 @@ impl AffineRank {
         if graph.start.len() > MAX_WIDTH {
             return Err("BITMAP_AFFINE_PHYSICAL_WIDTH_LIMIT");
         }
-        if adapter == "matrix-residue" {
-            return Self::from_coordinates(AffineCoordinates::residue_box(graph)?);
+        if matches!(adapter, "matrix-residue" | "matrix-residue-span") {
+            let coordinates =
+                AffineCoordinates::residue_coordinates(graph, adapter == "matrix-residue-span")?;
+            return Self::from_coordinates(coordinates);
         }
         Self::from_coordinates(AffineCoordinates::compile(graph, adapter)?)
     }
@@ -288,9 +294,9 @@ impl AffineRank {
 }
 
 impl AffineCoordinates {
-    /// A closed coordinate box over Z/qZ. Only the dense direct push ABI
+    /// A closed box or free submodule over Z/qZ. Only the dense direct push ABI
     /// calls this constructor. Never send a composite modulus to field reduction.
-    fn residue_box(graph: &GraphDefinitionV2) -> Result<Self, &'static str> {
+    fn residue_coordinates(graph: &GraphDefinitionV2, span: bool) -> Result<Self, &'static str> {
         let GraphAction::Matrix {
             rows,
             cols,
@@ -359,6 +365,18 @@ impl AffineCoordinates {
             pending &= pending - 1;
             pending |= dependents[src] & !variable;
             variable |= dependents[src];
+        }
+        // The closed box itself need not fit a scalar rank or program. Its
+        // smaller invariant submodule has independent ABI and size checks.
+        if span {
+            return residue_span::compile(
+                generators,
+                cols,
+                origin,
+                biases,
+                variable.count_ones() as usize,
+                &mut budget,
+            );
         }
         let pivot_columns: Vec<_> = (0..width)
             .filter(|&i| variable & (1u64 << i) != 0)
@@ -747,7 +765,7 @@ impl AffineCoordinates {
         })
     }
     pub(crate) fn full_orbit(&self) -> bool {
-        if matches!(self.physical, Physical::Residue) {
+        if matches!(self.physical, Physical::Residue | Physical::ResidueSpan) {
             return false;
         }
         self.move_linear.iter().all(|m| {
@@ -760,6 +778,7 @@ impl AffineCoordinates {
         match self.physical {
             Physical::Canonical => "matrix-left-gx",
             Physical::Residue => "matrix-residue",
+            Physical::ResidueSpan => "matrix-residue-span",
             Physical::Structural(_) => "matrix-structural",
             Physical::Alphabet(_) => "permutation-symbols",
             Physical::Phases { .. } => "cyclic-complete-local-tables",
@@ -780,7 +799,9 @@ impl AffineCoordinates {
     pub(crate) fn decode_digits(&self, digits: &[u32]) -> Result<Vec<i64>, &'static str> {
         let x = self.ambient_digits(digits)?;
         match &self.physical {
-            Physical::Canonical | Physical::Residue => Ok(x.into_iter().map(i64::from).collect()),
+            Physical::Canonical | Physical::Residue | Physical::ResidueSpan => {
+                Ok(x.into_iter().map(i64::from).collect())
+            }
             Physical::Structural(model) => model.decode(&x, self.prime),
             Physical::Alphabet(symbols) => x
                 .into_iter()
@@ -806,7 +827,7 @@ impl AffineCoordinates {
     fn physical_coordinates(&self, state: &[i64]) -> Result<Vec<u32>, &'static str> {
         let x: Vec<u32> = match &self.physical {
             Physical::Structural(model) => model.encode(state, self.prime)?,
-            Physical::Canonical | Physical::Residue => state
+            Physical::Canonical | Physical::Residue | Physical::ResidueSpan => state
                 .iter()
                 .map(|&v| {
                     if v >= 0 && v < i64::from(self.prime) {
@@ -944,7 +965,7 @@ impl AffineRank {
 impl AffineCoordinates {
     fn source_device_layout(&self, layout: Option<&layout::Layout>) -> (Vec<i64>, Vec<u32>, u32) {
         let (kind, k, symbols) = match &self.physical {
-            Physical::Canonical | Physical::Residue => (0, 0, vec![0]),
+            Physical::Canonical | Physical::Residue | Physical::ResidueSpan => (0, 0, vec![0]),
             Physical::Structural(model) => (3, model.physical_width() as u32, vec![0]),
             Physical::Alphabet(symbols) => (1, symbols.len() as u32, symbols.clone()),
             Physical::Phases { start, .. } => (2, start.len() as u32, start.clone()),
@@ -997,9 +1018,13 @@ impl AffineRank {
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
         let mut value = serde_json::json!({"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"full_reachable_orbit_certified":self.full_orbit()});
-        if matches!(self.physical, Physical::Residue) {
+        if matches!(self.physical, Physical::Residue | Physical::ResidueSpan) {
             value["modulus"] = self.prime.into();
-            value["domain_kind"] = "closed-modular-box".into();
+            value["domain_kind"] = if matches!(self.physical, Physical::ResidueSpan) {
+                "closed-free-submodule".into()
+            } else {
+                "closed-modular-box".into()
+            };
         } else {
             value["prime"] = self.prime.into();
             value["domain_kind"] = "invariant-affine-hull".into();
@@ -1020,6 +1045,8 @@ impl AffineRank {
             "matrix-structural-affine-v1"
         } else if matches!(self.physical, Physical::Residue) {
             "matrix-residue-v1"
+        } else if matches!(self.physical, Physical::ResidueSpan) {
+            "matrix-residue-span-v1"
         } else {
             "affine-coordinates-v1"
         }
@@ -1642,6 +1669,147 @@ mod tests {
             assert!(plan.rank(&outside).is_err());
         }
     }
+    #[test]
+    fn residue_span_binds_the_rank_and_decodes_full_output_before_box_size_checks() {
+        let q = (1u32 << 21) + 32;
+        // Simultaneous x -> 2x+b, y -> 2y+3b. The extra two coordinates
+        // in the second case take the ambient box beyond u64.
+        for weights in [vec![1, 3], vec![1, 3, 5, 7]] {
+            let n = weights.len() + 1;
+            let mut start = vec![0; n];
+            start[n - 1] = 1;
+            let mut generators = Vec::new();
+            for b in 0..2 {
+                let mut matrix = vec![0; n * n];
+                for (i, &w) in weights.iter().enumerate() {
+                    matrix[i * n + i] = 2;
+                    matrix[i * n + n - 1] = i64::from(w) * b;
+                }
+                matrix[n * n - 1] = 1;
+                generators.push(MatrixGeneratorV2 { matrix, modulo: q });
+            }
+            let graph = make_graph(
+                start,
+                GraphAction::Matrix {
+                    rows: n as u32,
+                    cols: 1,
+                    generators,
+                },
+            );
+            graph.validate().unwrap();
+            let plan = AffineRank::compile(&graph, "matrix-residue-span").unwrap();
+            let mut row = weights;
+            row.push(0);
+            assert_eq!(plan.codec_name(), "matrix-residue-span-v1");
+            assert_eq!(
+                plan.describe(),
+                serde_json::json!({
+                    "adapter": "matrix-residue-span", "modulus": q, "origin": graph.start,
+                    "domain_kind": "closed-free-submodule", "domain": q,
+                    "pivot_columns": [0], "basis": [row],
+                    "move_deltas": [[0],[1]], "move_linear": [[[2]],[[2]]],
+                    "full_reachable_orbit_certified": false,
+                })
+            );
+            let box_plan = AffineRank::compile(&graph, "matrix-residue");
+            if n == 3 {
+                assert_eq!(box_plan.unwrap().size(), u64::from(q).pow(2));
+            } else {
+                assert_eq!(box_plan.unwrap_err(), "BITMAP_AFFINE_DOMAIN_OVERFLOW");
+            }
+            let program = plan.transition_program().unwrap();
+            let domain = u64::from(q);
+            assert_eq!(program, vec![u64::MAX, domain, 1, 2, 0, 2, 1, 2]);
+            for id in [0, 1, domain / 2, domain - 1] {
+                let state = decode_flat(&plan, id).unwrap();
+                assert_eq!(state[0], id as i64);
+                assert_eq!(state[1], (3 * id % domain) as i64);
+                assert_eq!(state[n - 1], 1);
+                assert_eq!(rank_flat(&plan, &state).unwrap(), id);
+                for label in 0..graph.generator_count() {
+                    let child = graph.successor(&state, label).unwrap();
+                    assert_eq!(
+                        decode_flat(&plan, step(&program, label, id)).unwrap(),
+                        child
+                    );
+                }
+            }
+            let mut invalid = graph.start.clone();
+            invalid[1] = 1;
+            assert!(plan.rank(&invalid).is_err());
+            assert!(plan.sparse_program().is_err());
+            assert!(plan.binary_program().is_err());
+            assert!(plan.with_layout("{}", 2).is_err());
+            assert!(PackedAffine::compile(&graph, "matrix-residue-span").is_err());
+        }
+    }
+
+    #[test]
+    fn residue_span_closes_before_canonical_pivot_order_and_preserves_original_labels() {
+        let graph_with = |moves: Vec<Vec<i64>>| {
+            make_graph(
+                vec![0, 0, 0, 1],
+                GraphAction::Matrix {
+                    rows: 4,
+                    cols: 1,
+                    generators: moves
+                        .into_iter()
+                        .map(|matrix| MatrixGeneratorV2 { matrix, modulo: 6 })
+                        .collect(),
+                },
+            )
+        };
+        let shift = |a, b, c| vec![1, 0, 0, a, 0, 1, 0, b, 0, 0, 1, c, 0, 0, 0, 1];
+        // First pivot is 1 (2 is not a unit). Inverting 5 gives [4,1,5,0].
+        // The second pivot is 0. Back substitution must clear the 4 before
+        // the pivot pairs are sorted for the existing device rank decoder.
+        let shifts = graph_with(vec![shift(2, 5, 1), shift(1, 0, 0)]);
+        let plan = AffineRank::compile(&shifts, "matrix-residue-span").unwrap();
+        assert_eq!(plan.pivot_columns, vec![0, 1]);
+        assert_eq!(plan.basis, vec![vec![1, 0, 0, 0], vec![0, 1, 5, 0]]);
+        assert_eq!(plan.move_deltas, vec![vec![2, 5], vec![1, 0]]);
+        assert!(!plan.full_orbit());
+        // Seed-fixing x += y generates a second direction after shifting y,z.
+        let shear = vec![1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        let coupled = graph_with(vec![shear, shift(0, 1, 1), shift(0, 1, 1)]);
+        let plan = AffineRank::compile(&coupled, "matrix-residue-span").unwrap();
+        assert_eq!(plan.basis, vec![vec![1, 0, 0, 0], vec![0, 1, 1, 0]]);
+        assert_eq!(plan.move_linear[0], vec![vec![1, 1], vec![0, 1]]);
+        for graph in [&shifts, &coupled] {
+            graph.validate().unwrap();
+            let plan = AffineRank::compile(graph, "matrix-residue-span").unwrap();
+            assert_eq!(plan.size(), 36);
+            let program = plan.transition_program().unwrap();
+            for id in 0..plan.size() {
+                let state = decode_flat(&plan, id).unwrap();
+                assert_eq!(plan.rank(&state).unwrap(), id);
+                assert_eq!(rank_flat(&plan, &state).unwrap(), id);
+                for label in 0..graph.generator_count() {
+                    let child = graph.successor(&state, label).unwrap();
+                    assert_eq!(plan.unrank(step(&program, label, id)).unwrap(), child);
+                }
+            }
+        }
+        // A nonzero non-unit residual after a successful first insertion is
+        // not a dependency. Refuse this proposal without disabling the box.
+        let torsion = graph_with(vec![shift(1, 0, 0), shift(1, 2, 4)]);
+        assert_eq!(
+            AffineRank::compile(&torsion, "matrix-residue-span").unwrap_err(),
+            "BITMAP_MATRIX_RESIDUE_SPAN_NO_UNIT_PIVOT"
+        );
+        assert_eq!(
+            AffineRank::compile(&torsion, "matrix-residue")
+                .unwrap()
+                .size(),
+            216
+        );
+        let full = graph_with(vec![shift(1, 0, 0), shift(0, 1, 0)]);
+        assert_eq!(
+            AffineRank::compile(&full, "matrix-residue-span").unwrap_err(),
+            "BITMAP_MATRIX_RESIDUE_SPAN_NOT_SMALLER"
+        );
+    }
+
     #[test]
     fn matrix_residue_push_has_the_exact_i64_archive_codec_and_label_order() {
         let q = (1u32 << 25) + 32;

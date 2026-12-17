@@ -463,8 +463,14 @@ impl SegmentedDistributedBfs {
             let affine_layout = AffineRank::requested_layout()?;
             let affine_binary = AffineRank::binary_requested()?;
             let affine_sparse = AffineRank::sparse_requested()?;
-            let residue = affine_adapter == Some("matrix-residue");
+            let residue_span = affine_adapter == Some("matrix-residue-span");
+            let residue = affine_adapter == Some("matrix-residue") || residue_span;
             if residue {
+                if residue_span
+                    && !crate::segmented_strategy::bitmap_dense_matrix_residue_span_abi_ready()
+                {
+                    return Err("BITMAP_MATRIX_RESIDUE_SPAN_NATIVE_ABI_MISSING".into());
+                }
                 if !crate::segmented_strategy::bitmap_dense_matrix_residue_abi_ready() {
                     return Err("BITMAP_MATRIX_RESIDUE_NATIVE_ABI_MISSING".into());
                 }
@@ -505,7 +511,7 @@ impl SegmentedDistributedBfs {
             }
             let affine_code = match affine_adapter {
                 None => 0u64,
-                Some("matrix" | "matrix-residue") => 1,
+                Some("matrix" | "matrix-residue" | "matrix-residue-span") => 1,
                 Some("matrix-structural") => 1,
                 Some("cyclic") => 2,
                 Some("permutation") => 3,
@@ -529,7 +535,8 @@ impl SegmentedDistributedBfs {
                 | (u64::from(affine_adapter == Some("matrix-structural")) << 27)
                 | (u64::from(affine_binary) << 28)
                 | (u64::from(affine_sparse) << 29)
-                | (u64::from(residue) << 30);
+                | (u64::from(residue) << 30)
+                | (u64::from(residue_span) << 31);
             let compact_positions =
                 !bitmap_mode && std::env::var("MGBFS_SEGMENT_COMPACT_POS").as_deref() == Ok("1");
             let dense_fns = match (
@@ -611,7 +618,7 @@ impl SegmentedDistributedBfs {
                 {
                     return Err("BITMAP_MATRIX_STRUCTURAL_NATIVE_ABI_MISSING".into());
                 }
-                if matches!(adapter, "matrix" | "matrix-structural" | "matrix-residue")
+                if (residue || matches!(adapter, "matrix" | "matrix-structural"))
                     && !p.compact_transport
                     && !local_rank
                 {
