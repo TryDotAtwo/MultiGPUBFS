@@ -203,7 +203,7 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
 _WORKSPACE_FIELDS = ("shards", "_batch", "queue_capacity")
 
 
-def retired_preseed(output, error):
+def retired_preseed(output, error, *, private_trial=False):
     """Allow a refused admission or a generation whose workers are all retired."""
     from .execution_selection import EXECUTION_MEMORY_REFUSALS
     from .process_control import NativeGraphAdmissionError
@@ -214,8 +214,12 @@ def retired_preseed(output, error):
     output = Path(output)
     if not output.exists():
         return error.drained_rank_output is None
+    # A discarded private retry can contain a provisional terminal buffer.
+    # Only a sealed report or archive commits it. Never displace a user's
+    # existing terminal file when no earlier report has been retained.
     return (error.drained_rank_output == output.absolute() and output.is_dir()
-            and not any((output / name).exists() for name in ("report.json", "states.json", "state-archive.json"))
+            and (private_trial or not (output / "states.json").exists())
+            and not any((output / name).exists() for name in ("report.json", "state-archive.json"))
             and not any(output.glob("rank-*/report.json")))
 
 
@@ -722,7 +726,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             try:
                 result = launch(arm, trial, remaining, **launch_options)
             except NativeGraphAdmissionError as exc:
-                if not retired_preseed(trial, exc):
+                if not retired_preseed(trial, exc, private_trial=True):
                     raise
                 attempts.append(preseed_attempt(candidate, exc.native_code))
                 # The original committed stop still authorizes the remaining
