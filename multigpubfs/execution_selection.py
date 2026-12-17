@@ -1338,7 +1338,7 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # Compare the cost of a new launch with the entire traversal it could
     # save. This works across codecs with very different widths and degrees.
     reference = (candidate == "current" and external_trial is None
-                 or candidate == "balanced_default" and contract == "LAYER_COUNTS" and external_trial == 0)
+                 or candidate == "balanced_default" and contract in _CAPACITY_COMPLETIONS and external_trial == 0)
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
         return _CAPACITY_COMPLETIONS[contract]

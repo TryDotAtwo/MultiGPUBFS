@@ -244,7 +244,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 report["_execution_archive"] = read_rank_state_archive(
                     output, report, disk_budget=child_env.get(STATE_ARCHIVE_DISK_ENV),
                 )
-            elif counts_host_memory is not None and report["status"] == "COMPLETE":
+            if counts_host_memory is not None and report["status"] == "COMPLETE":
                 import socket
 
                 # Keep the native bytes covered by _receipt. Neither temporary

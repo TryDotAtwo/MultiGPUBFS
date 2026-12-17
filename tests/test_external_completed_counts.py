@@ -153,3 +153,108 @@ def test_external_counts_requires_every_rank_and_both_terminal_samples():
         reports[1]['states_sha256'] = hashlib.sha256(encoded.encode()).hexdigest()
         with pytest.raises(RuntimeError, match='TERMINAL_MISMATCH'):
             merge(graph, plan, reports)
+
+
+def _private_archive(tmp_path, *, wrong_root=False):
+    """The first layer belongs to the remote rank. Its locator must survive both renames."""
+    from multigpubfs.traversal_receipt import write_analytic_state_archive, write_state_archive
+
+    graph, plan, reports = _trial(5)
+    held = distributed_launch._merge_external_counts(graph, plan, reports)
+    report = held['report']
+    stages = [tmp_path / 'private-0', tmp_path / 'private-1']
+    outputs = [tmp_path / 'answer', tmp_path / 'worker-1']
+    layers = [[(8 if wrong_root else 0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
+    parts = []
+    for rank, stage in enumerate(stages):
+        directory = stage / f'rank-{rank}'
+        directory.mkdir(parents=True)
+        rows = [layer[(rank if d else 1 - rank)::2] for d, layer in enumerate(layers)]
+        item, *_ = write_analytic_state_archive(
+            directory, graph, SimpleNamespace(iter_layer_states=rows.__getitem__),
+            list(map(len, rows)), None, count_complete=True, sample_limit=1000)
+        manifest = directory / item['manifest']
+        raw = json.dumps(dict(json.loads(manifest.read_bytes()), rank=rank, world=2)).encode()
+        manifest.write_bytes(raw)
+        location = (outputs[rank] / directory.name / item['manifest']).resolve() if rank else manifest.resolve()
+        parts.append(dict(item, rank=rank, world=2, manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                          path=str(location)))
+    write_state_archive(stages[0], report, parts)
+    trial = dict(candidate='balanced_default', external_trial=0, scope='FULL_BFS', reason=report['reason'],
+                 layer_sizes=report['layer_sizes'], native_seconds=report['bfs_seconds'], wall_seconds=3.0,
+                 rank_geometry=execution_selection._rank_geometry(report),
+                 admitted_batches=[64, 64], admitted_queue_capacities=[128, 128])
+    proof = dict(status='SMALL_NATIVE_COMPLETE', selected='balanced_default', scope='FULL_BFS',
+                 completed_candidate='balanced_default', completed_pilot_preset='balanced',
+                 requested_result_contract='STATE_ARCHIVE', pilot_result_contract='STATE_ARCHIVE',
+                 final_round_skipped='BELOW_MINIMUM_WORK', matched_layer_sizes=report['layer_sizes'],
+                 completed_candidate_layer_sizes=report['layer_sizes'], attempts=[trial])
+    execution_selection._bind_selected_pilot(proof, trial)
+    return graph, outputs, stages, held, proof
+
+
+@pytest.mark.parametrize("case", ["complete", "wrong-root", "corrupt", "stale", "counts", "occupied", "write-error"])
+def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch):
+    from multigpubfs import external_archive_pilot
+    from multigpubfs.traversal_receipt import iter_archived_states
+
+    graph, outputs, stages, held, proof = _private_archive(tmp_path, wrong_root=case == 'wrong-root')
+    votes = {}
+    store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
+
+    def publish(rank, choice, preset='balanced'):
+        part = dict(report=held['report'], staging=stages[rank])
+        if not rank:
+            part['states_json'] = held['states_json']
+        return external_archive_pilot.publish_external_archive(
+            graph, outputs[rank], choice, part, rank=rank, preset=preset, store=store, prefix='job/4/')
+
+    if case == 'complete':
+        for override in (dict(reused=True), dict(selected_external_trial=1),
+                         dict(requested_result_contract='LAYER_COUNTS'), dict(completed_pilot_preset='maxmemory'),
+                         dict(selected_rank_geometry=[{}]), dict(final_round_skipped='LAUNCH_DOMINATES_SMALL_BFS')):
+            with pytest.raises(NativeSelectionError):
+                publish(1, dict(proof, **override))
+        assert not votes and not outputs[1].exists()
+    if case in ('wrong-root', 'corrupt'):
+        if case == 'corrupt':
+            path = stages[1] / 'rank-1' / 'states-all' / 'states.bin'
+            payload = path.read_bytes()
+            path.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+        with pytest.raises(RuntimeError, match='EXTERNAL_ARCHIVE_PILOT_(ROOT|LAYER_DIGEST)'):
+            publish(1, dict(proof))
+        assert not votes and not any(p.exists() for p in outputs)
+        return
+
+    publish(1, dict(proof))
+    assert len(votes) == 1 and outputs[1].is_dir() and not outputs[0].exists()
+    if case == 'complete':
+        report = publish(0, proof)
+        assert report == _receipt(outputs[0], graph.digest())
+        assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_ARCHIVE_PILOT'
+        assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+        assert [list(iter_archived_states(outputs[0], report['state_archive'], d)) for d in range(4)] == [
+            [(0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
+        return
+    if case == 'occupied':
+        outputs[0].mkdir()
+        with pytest.raises(FileExistsError):
+            publish(0, proof)
+        assert not any(outputs[0].iterdir())
+        return
+    if case == 'write-error':
+        def fail(path, data):
+            raise OSError('metadata full')
+
+        monkeypatch.setattr(external_archive_pilot, '_write_new', fail)
+        with pytest.raises(OSError, match='metadata full'):
+            publish(0, proof)
+    else:
+        ack = next(iter(votes.values()))
+        if case == 'stale':
+            ack['identity'] = 'old'
+        else:
+            ack['rows'][0] = 0
+        with pytest.raises(RuntimeError, match='EXTERNAL_ARCHIVE_PILOT_(ACK_MISMATCH|LAYER_COUNTS)'):
+            publish(0, proof)
+    assert not outputs[0].exists()

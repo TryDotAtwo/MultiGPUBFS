@@ -477,18 +477,21 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
             "node_count": len(hosts), "reason": "COLD_MULTINODE_REFERENCE_AND_CERTIFIED_PUSH"}
 
 
-def _merge_external_counts(graph, plan, reports):
-    """Use ordinary production merge rules on a collectively completed counts pilot."""
+def _merge_external_counts(graph, plan, reports, *, archive_staging=None):
+    """Merge the bounded terminal snapshots, leaving full archives with their owners."""
     from .launch import _rank_launch_config
     from .preset_policy import _FULL_REASONS
     from .traversal_receipt import merge_rank_traversal
 
     parts, snapshots, receipts = [], [], []
     digest = graph.digest()
+    archive = archive_staging is not None
     for receipt in reports:
         part = receipt.get('_execution_counts')
         if (not part or receipt.get('graph_digest') != digest or receipt.get('status') != 'COMPLETE'
-                or receipt.get('reason') not in _FULL_REASONS or receipt.get('state_archive') is not None
+                or receipt.get('reason') not in _FULL_REASONS
+                or (receipt.get('state_archive') is not None) != archive
+                or (receipt.get('_execution_archive') is not None) != archive
                 or receipt.get('terminal_states_sha256') is not None
                 or hashlib.sha256(part['states_json'].encode()).hexdigest() != receipt.get('states_sha256')):
             raise RuntimeError('EXTERNAL_COMPLETED_PILOT_COUNTS_INVALID')
@@ -501,7 +504,7 @@ def _merge_external_counts(graph, plan, reports):
         receipts.append({k: v for k, v in receipt.items() if not k.startswith('_execution_')})
 
     bitmap = receipts[0]['backend'] == 'EXPERIMENTAL_PERMUTATION_BITMAP'
-    config = _rank_launch_config(plan, digest, bitmap=bitmap)
+    config = _rank_launch_config(plan, digest, bitmap=bitmap, save_all_states=archive)
     report, states = merge_rank_traversal(receipts, snapshots, config, error_prefix='EXTERNAL',
                                           segmented=True, bitmap=bitmap, require_admitted_cuts=True)
     sizes = report['layer_sizes']
@@ -516,6 +519,15 @@ def _merge_external_counts(graph, plan, reports):
                   rank_worker_pids=[part['pid'] for part in parts],
                   rank_hostnames=[part['hostname'] for part in parts],
                   scope='network external-rank exact path; completed counts pilot')
+    if archive:
+        from .traversal_receipt import write_state_archive
+
+        # Each rank has already checked its local file. Rank zero moves
+        # together with its locator, while workers commit at absolute paths.
+        locators = [dict(receipt['_execution_archive'], hostname=part['hostname'])
+                    for receipt, part in zip(reports, parts, strict=True)]
+        write_state_archive(archive_staging, report, locators)
+        report['scope'] = 'network external-rank exact path; completed archive pilot'
     peak = _physical_peak_fields([receipt.get('_execution_memory') for receipt in reports])
     if peak:
         report['production_gpu_memory'] = peak
@@ -566,7 +578,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
-                               remote_control_seconds=0.0, counts_output=None):
+                               remote_control_seconds=0.0, counts_output=None, archive_output=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
                                       choose_execution, execution_trial_bound)
@@ -591,7 +603,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     geometry_by_arm = geometry_by_arm or {}
     depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
-    retain_counts = (preset in ('balanced', 'maxmemory') and counts_output is not None and not save_all_states
+    retained_output = archive_output if save_all_states else counts_output
+    retain_counts = (preset in ('balanced', 'maxmemory') and retained_output is not None
                      and world > 1 and 'balanced_default' in environments
                      and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in environments['balanced_default'])
     resident = None
@@ -614,6 +627,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         trial_plans = []
         compact_geometry = None
         coordinator_states = None
+        held_archive = None
 
         def admit_cold(variant, cutoff):
             key, depth, soft_deadline = variant
@@ -662,8 +676,14 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return plan, request
 
         def launch(label, request, cutoff):
+            nonlocal held_archive
             from contextlib import nullcontext
 
+            # Never charge two archives against the same rank's disk quota.
+            # A new launch retires the previous private generation first.
+            if held_archive is not None:
+                held_archive.cleanup()
+                held_archive = None
             env = environments[request['recipe']]
             segment_rows = request['native_config'].get('segment_rows')
             if segment_rows is not None:
@@ -674,13 +694,26 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             if request.get('retain_counts'):
                 from .host_memory import admit
 
-                trial_options['counts_host_memory'] = admit(graph, world, True, counts_output)
+                trial_options['counts_host_memory'] = admit(graph, world, True, retained_output)
             with sample_local_peak((device,), env) as sample:
                 with storage as arm_directory:
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
                                           native=native, definition=definition, env=env, rank=rank, world=world,
                                           device=device, native_seconds=0, soft_deadline=request['soft_deadline'],
                                           preserve_admission_refusal=True, **trial_options)
+                    if (save_all_states and request.get('retain_counts') and report is not None
+                            and report.get('status') == 'COMPLETE' and report.get('_execution_counts')):
+                        from .traversal_receipt import _RANK_MANIFEST
+
+                        source = Path(arm_directory) / label.rsplit('/', 1)[-1] / f'rank-{rank}'
+                        if report['_execution_archive']['path'] != str(source.resolve() / _RANK_MANIFEST):
+                            raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_LOCATION')
+                        held_archive = tempfile.TemporaryDirectory(dir=archive_directory, prefix='.bfs-first-')
+                        staging = Path(held_archive.name).resolve() / 'result'
+                        staging.mkdir()
+                        source.rename(staging / source.name)
+                        dest = staging if rank == 0 else archive_output.parent.resolve() / archive_output.name
+                        report['_execution_archive']['path'] = str(dest / source.name / _RANK_MANIFEST)
             if report is not None:
                 _record_trial_memory(report, sample)
                 if resident is not None:
@@ -764,7 +797,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 nonlocal completed_counts
                 if key != 'balanced_default' or report.get('external_trial') != 0 or first_counts is None:
                     return False
-                completed_counts = _merge_external_counts(graph, *first_counts)
+                if save_all_states and held_archive is None:
+                    raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_MISSING')
+                staging = Path(held_archive.name).resolve() / 'result' if save_all_states else None
+                completed_counts = _merge_external_counts(graph, *first_counts, archive_staging=staging)
                 return True
 
             # The cohort path returns unused budget to the rest of the catalog
@@ -773,7 +809,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             options = (dict(pull_cohort=schedule) if schedule else
                        dict(pilot_layer_sizes=certified_layers if depth is not None else None))
             if retain_counts:
-                options['capture_counts'] = capture_counts
+                options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
             selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
@@ -840,7 +876,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     geometry['live_hash_owner_map'] = True
             choice = {'selected': selected, 'geometry': geometry, 'evidence': evidence}
             if (evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
-                    and evidence.get('pilot_result_contract') == 'LAYER_COUNTS'):
+                    and evidence.get('pilot_result_contract') == ('STATE_ARCHIVE' if save_all_states else 'LAYER_COUNTS')):
                 if selected != 'balanced_default' or selected_trial != 0 or completed_counts is None:
                     raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
                 # Both public presets can execute this same native recipe.
@@ -856,12 +892,25 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         signature = hashlib.sha256(json.dumps([preset, save_all_states, context, resident is not None, retain_counts],
                                               sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
-        choice = run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
-                                      prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
-                                      rank_context=signature, **({"resident": resident} if resident is not None else {}))
-        if coordinator_states is not None:
-            choice = dict(choice, completed_counts=dict(choice['completed_counts'], states_json=coordinator_states))
-        return choice
+        try:
+            choice = run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
+                                          prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
+                                          rank_context=signature, **({"resident": resident} if resident is not None else {}))
+            if coordinator_states is not None:
+                choice = dict(choice, completed_counts=dict(choice['completed_counts'], states_json=coordinator_states))
+            if save_all_states and choice.get('completed_counts') is not None:
+                if held_archive is None:
+                    raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_MISSING')
+                # Add private ownership only after the collective. No folder
+                # handle or payload is serialized into the execution cache.
+                choice = dict(choice, completed_counts=dict(
+                    choice['completed_counts'], staging=Path(held_archive.name).resolve() / 'result',
+                    owner=held_archive))
+                held_archive = None
+            return choice
+        finally:
+            if held_archive is not None:
+                held_archive.cleanup()
 
 
 def _live_hash_owner_plan(plan, *, archive=False):

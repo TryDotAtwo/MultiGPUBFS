@@ -1244,11 +1244,13 @@ class Cluster:
                             self._release_traversal_memory()
                             load_inventory(refresh=True, receipt="pre-pilot-released-inventory",
                                            deadline=catalog_control_deadline)
-                        if (preset in ("balanced", "maxmemory") and world > 1 and output_contract.allows_layer_count_pilots
-                                and not save_all_states and automatic_execution and not safe_fallback
+                        if (preset in ("balanced", "maxmemory") and world > 1
+                                and (save_all_states or output_contract.allows_layer_count_pilots)
+                                and automatic_execution and not safe_fallback
                                 and not prepare_registry_recovery and admitted.get("balanced_default") is True
                                 and "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" not in env):
-                            geometry_options = dict(geometry_options, counts_output=output)
+                            geometry_options = dict(geometry_options)
+                            geometry_options["archive_output" if save_all_states else "counts_output"] = output
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
@@ -1305,8 +1307,8 @@ class Cluster:
                             balanced_dense_env = balanced_env
                     if completed_counts is not None:
                         if (reused is not None or selected != choice["selected"] or not geometry
-                                or selected != "balanced_default" or save_all_states
-                                or "counts_output" not in geometry_options):
+                                or selected != "balanced_default"
+                                or ("archive_output" if save_all_states else "counts_output") not in geometry_options):
                             raise RuntimeError("EXTERNAL_PILOT_PUBLICATION_MISMATCH")
                     elif reused is None and (geometry is not None or balanced_dense_env is not None):
                         # Every probe ended. Account for any retained worker arenas.
@@ -1388,7 +1390,15 @@ class Cluster:
         preseed_error = None
         started = time.perf_counter()
         try:
-            if completed_counts is not None:
+            if completed_counts is not None and save_all_states:
+                from .external_archive_pilot import publish_external_archive
+
+                with completed_counts.pop("owner"):
+                    report = publish_external_archive(
+                        graph, output, execution, completed_counts, rank=rank, preset=preset,
+                        store=self.store, prefix=prefix + "first-archive/",
+                    )
+            elif completed_counts is not None:
                 from .distributed_launch import publish_external_counts
 
                 report = publish_external_counts(graph, output, execution, completed_counts, rank=rank, preset=preset)
