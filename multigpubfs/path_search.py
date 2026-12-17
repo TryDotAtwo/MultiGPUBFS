@@ -181,8 +181,9 @@ def _path_preflight_stop(code, world, window, *, reason="CUDA_MEMORY"):
 
 
 def _launch_native_path(graph, output, *, deadline, **options):
-    from .launch import run_graph
-    from .path_capacity import recover_path
+    from .generic_session import resident_path_inventory
+    from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW, run_graph
+    from .path_capacity import preselect_path_index, record_initial_path_index, recover_path
     from .process_control import NativeGraphAdmissionError
 
     world = len(options["devices"])
@@ -195,12 +196,32 @@ def _launch_native_path(graph, output, *, deadline, **options):
                 raise
             return _path_preflight_stop(error.native_code, world, request.get("_path_window"))
 
-    first = run(output, options)
     if options["memory_preset"] != "maxmemory":
-        return first
+        return run(output, options)
 
     def remaining():
         return None if deadline is None else int(deadline - perf_counter())
+
+    env = options["_native_env"]
+    seconds = remaining()
+    if (world > 1 and (seconds is None or seconds > 0) and options.get("capacity") is None
+            and (env.get(_PATH_SEGMENTED_NEAREST) == "1" or env.get(_PATH_SEGMENTED_WINDOW) == "1")):
+        inventory = resident_path_inventory(options["executable"], options["devices"], env,
+                                            30 if seconds is None else min(30, seconds))
+        if inventory is not None:
+            initial = preselect_path_index(
+                inventory, native=options["executable"], env=env, world=world,
+                bidirectional=options["_path_bidirectional"], remaining=remaining,
+            )
+            seconds = remaining()
+            if seconds is not None and seconds <= 0:
+                return _path_preflight_stop("WORK_DEADLINE", world, options.get("_path_window"), reason="TIME_LIMIT")
+            options = dict(options, max_seconds=seconds)
+            if initial is not None:
+                request = dict(options, _native_env=dict(env, **initial["env"]))
+                return record_initial_path_index(run(output, request), initial)
+
+    first = run(output, options)
 
     def replay(folder, plan):
         seconds = remaining()

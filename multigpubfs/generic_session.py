@@ -330,6 +330,19 @@ def launch_group_selection(native,devices,env):
  _active.select(native,devices,env)
  return (_active,_active.generation,tuple(_active.workers),str(native),tuple(devices))
 
+def resident_path_inventory(native, devices, env, seconds):
+ """Inspect an existing segmented path group without creating or replacing it."""
+ pool=_active
+ if (pool is None or pool.active_kind!='generic' or pool.nearest_active
+     or pool.poisoned or not pool.workers or len(pool.workers)!=len(devices)):
+  return None
+ # The public path request does not carry the internal family flag until
+ # run_graph normalizes it. Only use observations from the same generation.
+ segmented=dict(env,MGBFS_EXPERIMENTAL_SEGMENTED24='1')
+ if pool.identity!=pool.worker_identity(native,devices,segmented):return None
+ return pool.inventory(native,devices,segmented,seconds)
+
+
 def owner_pilot_selection(native, devices, env, inventory, *, warmed=True):
  """Pin an idle group with uniform communicator state, without replacing it."""
  pool=_active

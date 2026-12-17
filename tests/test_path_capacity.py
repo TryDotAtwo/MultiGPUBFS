@@ -73,6 +73,48 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
             assert history["attempts"][1]["native_path_admission"]["launched"] is False
 
 
+@pytest.mark.parametrize("preset, pinned", [("maxmemory", False), ("maxmemory", True), ("balanced", False)])
+def test_local_resident_path_placement(tmp_path, monkeypatch, resources, preset, pinned):
+    from multigpubfs import generic_session
+
+    if pinned:
+        resources["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] = "1048576"
+    probes, jobs = [], []
+
+    def inventory(native, devices, env, seconds):
+        assert env["MGBFS_EXPERIMENTAL_SEGMENTED24"] == "1"
+        probes.append(devices)
+        return [dict(device=i, free_bytes=n << 20, nccl_warmed=True, additional_reserve_bytes=256 << 20,
+                     cold_additional_reserve_bytes=2 << 30) for i, n in enumerate((3072, 1088))]
+
+    pool = SimpleNamespace(active_kind="generic", nearest_active=False, poisoned=False, workers=(0, 1),
+                           identity="same", worker_identity=lambda *_: "same", inventory=inventory)
+    monkeypatch.setattr(generic_session, "_active", pool)
+
+    def run(graph, folder, **options):
+        jobs.append(options["_native_env"])
+        return _nearest(found=True)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search._launch_native_path(
+        GraphDefinition.permutation([[1, 0]], [0, 1]), tmp_path, deadline=None,
+        devices=(0, 1), executable="native", _native_env=resources, memory_preset=preset,
+        _path_bidirectional=True, _path_targets=[(1, 0)], max_seconds=None,
+    )
+    assert len(jobs) == 1 and "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
+    if preset == "balanced" or pinned:
+        assert jobs[0] == resources and "path_capacity_recovery" not in result
+        if preset == "balanced":
+            assert not probes
+    else:
+        history = result["path_capacity_recovery"]
+        assert probes == [(0, 1)] and history["mode"] == "PRESELECT_MAPPED_INDEX"
+        assert history["ranks"][1]["cold_reserve_shortfall_bytes"] == (2048 - 1088) << 20
+        assert len(history["attempts"]) == 1 and history["selected_attempt"] == 0
+        assert history["requested_hash_host_bytes_per_rank"] == 16 << 20
+        assert jobs[0]["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
+
+
 def _window(output, depth):
     replies = []
     for rank in range(2):

@@ -93,21 +93,27 @@ def _cold_restart_risk(inventory):
     return ranks if any(row["cold_reserve_shortfall_bytes"] for row in ranks) else None
 
 
-def preselect_path_index(inventory, *, native, env, bidirectional, remaining, rank, world, store):
+def preselect_path_index(inventory, *, native, env, bidirectional, remaining, world, rank=0, store=None):
     """Agree on one initial placement before live graph admission, without retrying a cold job."""
-    if rank == 0:
-        store.put("path-initial/risk", _cold_restart_risk(inventory))
-    risk = store.get("path-initial/risk")
+    if store is None:
+        risk = _cold_restart_risk(inventory)
+    else:
+        if rank == 0:
+            store.put("path-initial/risk", _cold_restart_risk(inventory))
+        risk = store.get("path-initial/risk")
     if risk is None:
         return None
     # A first launch has no retained CSR. Keep its original window contract,
     # including disk admission, and charge the bounded index to shared RAM.
     observation = _observation(native, env, None, None, remaining)
-    store.put(f"path-initial/observation/{rank}", observation)
-    if rank == 0:
-        rows = [store.get(f"path-initial/observation/{i}") for i in range(world)]
-        store.put("path-initial/plan", _proposal(rows, None, None, bidirectional))
-    plan = store.get("path-initial/plan")
+    if store is None:
+        plan = _proposal([observation] * world, None, None, bidirectional)
+    else:
+        store.put(f"path-initial/observation/{rank}", observation)
+        if rank == 0:
+            rows = [store.get(f"path-initial/observation/{i}") for i in range(world)]
+            store.put("path-initial/plan", _proposal(rows, None, None, bidirectional))
+        plan = store.get("path-initial/plan")
     if "blocked" in plan:
         return None
     return dict(plan, ranks=risk, arenas_per_rank=2 if bidirectional else 1)
