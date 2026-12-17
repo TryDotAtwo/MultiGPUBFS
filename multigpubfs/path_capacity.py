@@ -179,9 +179,9 @@ def _cold_restart_risk(inventory, *, isolated_archive=False):
     return None
 
 
-def _warm_queue_cap(risk, world, generators, elements, bidirectional, minimum):
+def _warm_queue_cap(risk, world, generators, elements, bidirectional, automatic_cap):
     """Limit wide packet buffers when losing the warm communicator risks a cold refusal."""
-    if minimum is None or type(elements) is not int or elements <= 0 or not risk:
+    if automatic_cap is None or type(elements) is not int or elements <= 0 or not risk:
         return None
     # Estimate the full-width compact path charge in generic_distributed_memory.
     # TX3, RX3 and two extra decoded receive windows are shared across sides.
@@ -192,10 +192,12 @@ def _warm_queue_cap(risk, world, generators, elements, bidirectional, minimum):
     # The regular maxmemory path already limits parents to 8192. Keep its
     # batch intact if it fits. Live admission still charges scratch and history.
     normal = max(generators, (8192 * generators + world - 1) // world)
-    if normal <= minimum or normal * row_bytes <= budget:
+    if normal <= generators or normal * row_bytes <= budget:
         return None
     rows = max(1, budget // row_bytes)
-    return max(minimum, 1 << (rows.bit_length() - 1))
+    # A cold restart cannot use these warm bytes. Charge the actual width
+    # now, even below the usual replay cap. Preserve all labels of a parent.
+    return max(generators, 1 << (rows.bit_length() - 1))
 
 
 def preselect_path_index(inventory, *, native, env, bidirectional, remaining, world, generator_count=None,

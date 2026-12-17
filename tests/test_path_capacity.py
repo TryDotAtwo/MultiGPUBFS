@@ -282,6 +282,10 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     risk[1]["warm_headroom_bytes"] = 448 << 20
     assert cap(risk, 2, 4, 136, False, 2048) == 8192
     assert cap(risk, 2, 4, 136, False, None) is None
+    risk[1]["warm_headroom_bytes"] = 116 << 20
+    assert cap(risk, 2, 2, 512, False, 2048) == 512
+    assert cap(risk, 2, 2, 1024, False, 2048) == 256
+    assert cap(risk, 2, 523, 512, False, 2048) == 523
 
 
 @pytest.mark.parametrize("case,world,generators,batch,expected", [
@@ -299,7 +303,7 @@ def test_preselected_queue_retry_uses_real_packet_bound(
 
     if case == "explicit":
         resources["MGBFS_SEGMENT_QUEUE_CAP"] = "2048"
-    inventory = [dict(free_bytes=384 << 20, nccl_warmed=True, additional_reserve_bytes=256 << 20,
+    inventory = [dict(free_bytes=640 << 20, nccl_warmed=True, additional_reserve_bytes=256 << 20,
                       cold_additional_reserve_bytes=2 << 30) for _ in range(world)]
     monkeypatch.setattr(generic_session, "resident_path_inventory", lambda *args: inventory)
     start = list(range(512))

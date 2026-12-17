@@ -1064,6 +1064,65 @@ impl GenericDistributedMemoryPlan {
             HistoryMemory::one_history(extra_row_bytes),
         )
     }
+    /// Bound the automatic parent batch before sizing history. A compact
+    /// path packet holds max(G, ceil(B*G/P)) rows for one recipient (all
+    /// shards). Invert that bound instead of editing a validated queue size.
+    /// Thus producers, TX/RX, both histories and worker validation all use
+    /// the same geometry. Explicit batch requests retain their own admission.
+    fn path_batch_ceiling(
+        &self,
+        ceiling: u32,
+        generators: u32,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<u32> {
+        if !self.compact_transport
+            || self.world < 2
+            || self.compact_packet_slots != 3
+            || self.compact_receive_slots != 3
+            || self.history_layers != 1
+            || self.history_algorithm != "HASH"
+            || self.generator_backend != "cuda"
+            || self.parent_transport
+            || self.sort_candidates
+            || self.packed_candidates()
+        {
+            return Ok(ceiling);
+        }
+        let Some(value) = get("MGBFS_SEGMENT_QUEUE_CAP") else {
+            return Ok(ceiling);
+        };
+        let enabled = |name: &str| get(name).as_deref() == Some("1");
+        let mode = if enabled("MGBFS_GENERIC_PATH_WINDOW") {
+            "MGBFS_SEGMENT_WINDOW_V1"
+        } else {
+            "MGBFS_SEGMENT_NEAREST_V1"
+        };
+        if !enabled("MGBFS_GENERIC_PATH_MAXMEMORY")
+            || !enabled(mode)
+            || !enabled("MGBFS_EXPERIMENTAL_SEGMENTED24")
+            || get("MGBFS_SEGMENT_STRATEGY").as_deref() != Some("batch")
+            || get("MGBFS_SEGMENT_HASH_SERIES").as_deref() == Some("0")
+            || enabled("MGBFS_EXPERIMENTAL_BITMAP")
+            || enabled("MGBFS_SEGMENT_RESIDENT_ALPHABET8")
+            || enabled("MGBFS_SEGMENT_EXACT_EXCHANGE")
+            || enabled("MGBFS_GENERIC_PATH_COMPACT")
+            || get("MGBFS_SEGMENT_TEST_QUEUE_CAP").is_some()
+        {
+            return Ok(ceiling);
+        }
+        let cap = value.parse::<u32>().map_err(|_| "SEGMENTED_QUEUE_CAP")?;
+        if cap == 0 {
+            return Err("SEGMENTED_QUEUE_CAP".into());
+        }
+        // A sub-parent explicit limit cannot certify this reduction. Keep
+        // full admission for it and leave the original runtime guard intact.
+        if generators == 0 || cap < generators {
+            return Ok(ceiling);
+        }
+        let parents = u64::from(cap) * u64::from(self.world) / u64::from(generators);
+        Ok(parents.min(u64::from(ceiling)) as u32)
+    }
+
     pub(crate) fn automatic_storage_with_history_memory(
         elements: u32,
         world: u32,
@@ -1119,7 +1178,8 @@ impl GenericDistributedMemoryPlan {
         let queue_budget =
             (budget / if memory.shared_path_queues { 8 } else { 4 }).max(minimum.transport_bytes());
         let mut lo = 1;
-        let mut hi = ceiling_batch;
+        let mut hi =
+            minimum.path_batch_ceiling(ceiling_batch, generators, |key| std::env::var(key).ok())?;
         while lo < hi {
             let mid = lo + (hi - lo + 1) / 2;
             let p = Self::with_storage_history(
@@ -1806,6 +1866,73 @@ mod packet_plan_tests {
             .unwrap();
             assert!(duplicate.capacity < plan.capacity);
         }
+    }
+
+    #[test]
+    fn segmented_path_cap_bounds_automatic_batch_before_history_admission() {
+        let path_env = |key: &str| match key {
+            "MGBFS_GENERIC_PATH_MAXMEMORY"
+            | "MGBFS_EXPERIMENTAL_SEGMENTED24"
+            | "MGBFS_SEGMENT_NEAREST_V1" => Some("1".to_owned()),
+            "MGBFS_SEGMENT_STRATEGY" => Some("batch".to_owned()),
+            "MGBFS_SEGMENT_QUEUE_CAP" => Some("512".to_owned()),
+            _ => None,
+        };
+        let plan = |batch| {
+            Plan::with_storage_layout(512, 2, 1, 16384, batch, 2, 4096, 8, true, false)
+                .unwrap()
+                .with_compact_packet_slots(3)
+                .unwrap()
+                .with_compact_receive_slots(3)
+                .unwrap()
+        };
+        let old = plan(8192);
+        let batch = old.path_batch_ceiling(8192, 2, path_env).unwrap();
+        let new = plan(batch);
+        assert_eq!((batch, new.queue_capacity), (512, 512));
+        new.validate(2).unwrap();
+        // TX3, RX3 and two conservative decode windows are shared. Each
+        // direction allocates its own bounded two-packet producer.
+        for shared_path_queues in [false, true] {
+            let memory = HistoryMemory {
+                extra_row_bytes: 16,
+                shared_path_queues,
+            };
+            let copies: u64 = if shared_path_queues { 12 } else { 10 };
+            assert_eq!(
+                memory.required_bytes(&old).unwrap() - memory.required_bytes(&new).unwrap(),
+                copies * (8192 - 512) * (32 + 512 * 8)
+            );
+        }
+        // A smaller live bound stays smaller. The queue is per recipient,
+        // not per shard. Floor parent count before rounding packet rows up.
+        assert_eq!(old.path_batch_ceiling(64, 2, path_env).unwrap(), 64);
+        let window_env = |key: &str| match key {
+            "MGBFS_GENERIC_PATH_WINDOW" | "MGBFS_SEGMENT_WINDOW_V1" => Some("1".to_owned()),
+            "MGBFS_SEGMENT_NEAREST_V1" => None,
+            _ => path_env(key),
+        };
+        let window = Plan::with_storage_layout(40, 3, 8, 8192, 1, 5, 0, 1, true, false)
+            .unwrap()
+            .with_compact_packet_slots(3)
+            .unwrap()
+            .with_compact_receive_slots(3)
+            .unwrap();
+        assert_eq!(window.path_batch_ceiling(8192, 5, window_env).unwrap(), 307);
+        for ignored in [
+            "MGBFS_GENERIC_PATH_MAXMEMORY",
+            "MGBFS_SEGMENT_NEAREST_V1",
+            "MGBFS_SEGMENT_STRATEGY",
+        ] {
+            let get = |key: &str| if key == ignored { None } else { path_env(key) };
+            assert_eq!(old.path_batch_ceiling(8192, 2, get).unwrap(), 8192);
+        }
+        let explicit = |key: &str| match key {
+            "MGBFS_SEGMENT_TEST_QUEUE_CAP" => Some("64".to_owned()),
+            _ => path_env(key),
+        };
+        assert_eq!(old.path_batch_ceiling(8192, 2, explicit).unwrap(), 8192);
+        assert_eq!(old.path_batch_ceiling(8192, 513, path_env).unwrap(), 8192);
     }
 
     #[test]
