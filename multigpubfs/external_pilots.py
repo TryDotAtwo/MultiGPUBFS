@@ -132,7 +132,8 @@ def _preseed_admission_refusal(proc, folder, rank):
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
-                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None):
+                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None,
+                 counts_host_memory=None):
     from .host_memory import private_tmpfs_history, release_private_tmpfs_history
     from .launch import _job_phase, _receipt
 
@@ -243,6 +244,15 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 report["_execution_archive"] = read_rank_state_archive(
                     output, report, disk_budget=child_env.get(STATE_ARCHIVE_DISK_ENV),
                 )
+            elif counts_host_memory is not None and report["status"] == "COMPLETE":
+                import socket
+
+                # Keep the native bytes covered by _receipt. Neither temporary
+                # paths nor a second terminal-state request survive rank exit.
+                report["_execution_counts"] = {
+                    "states_json": (output / "states.json").read_bytes().decode("utf-8"),
+                    "pid": proc.pid, "hostname": socket.gethostname(), "host_memory": counts_host_memory,
+                }
             return report
         except TimeoutError:
             return stopped("CONTROL_TIMEOUT")

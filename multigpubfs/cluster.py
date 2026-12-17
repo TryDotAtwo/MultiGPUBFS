@@ -801,6 +801,7 @@ class Cluster:
                                             archive=save_all_states)
         launch_preset = preset
         execution = execution_admission = None
+        completed_counts = None
         execution_cache_key = None
         def resolve(arm_preset):
             return resolve_traversal_memory(
@@ -1229,6 +1230,11 @@ class Cluster:
                             self._release_traversal_memory()
                             load_inventory(refresh=True, receipt="pre-pilot-released-inventory",
                                            deadline=catalog_control_deadline)
+                        if (preset == "maxmemory" and output_contract.allows_layer_count_pilots
+                                and not save_all_states and automatic_execution and not safe_fallback
+                                and not prepare_registry_recovery and admitted.get("balanced_default") is True
+                                and "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" not in env):
+                            geometry_options = dict(geometry_options, counts_output=output)
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
@@ -1251,6 +1257,7 @@ class Cluster:
                         elif len(candidates) > 1 and cold_inventory is None:
                             choice["evidence"]["pilot_skip_reason"] = "COLD_INVENTORY_UNAVAILABLE"
                     execution = choice["evidence"]
+                    completed_counts = choice.get("completed_counts")
                     if cache_decision is not None:
                         execution["cache_decision"] = cache_decision
                     execution["catalog_digest"] = final_catalog.digest
@@ -1279,7 +1286,11 @@ class Cluster:
                         balanced_env = prepare_arm(configs[selected], "balanced")
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
-                    if reused is None and (geometry is not None or balanced_dense_env is not None):
+                    if completed_counts is not None:
+                        if (reused is not None or selected != choice["selected"] or not geometry
+                                or selected != "balanced_default" or save_all_states or preset != "maxmemory"):
+                            raise RuntimeError("EXTERNAL_PILOT_PUBLICATION_MISMATCH")
+                    elif reused is None and (geometry is not None or balanced_dense_env is not None):
                         # Every probe ended. Account for any retained worker arenas.
                         live = load_inventory(refresh=True)
                         if rank == 0:
@@ -1359,7 +1370,12 @@ class Cluster:
         preseed_error = None
         started = time.perf_counter()
         try:
-            report = run_graph(graph, output, **settings)
+            if completed_counts is not None:
+                from .distributed_launch import publish_external_counts
+
+                report = publish_external_counts(graph, output, execution, completed_counts, rank=rank)
+            else:
+                report = run_graph(graph, output, **settings)
         except NativeGraphAdmissionError as error:
             from .execution_selection import EXECUTION_MEMORY_REFUSALS
 

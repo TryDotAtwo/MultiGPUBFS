@@ -1,0 +1,121 @@
+"""The first external maxmemory reference can already own the full public answer."""
+
+import hashlib
+import json
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+
+from multigpubfs import GraphDefinition, distributed_launch, execution_selection, external_pilots
+from multigpubfs.launch import _receipt
+from multigpubfs.production_selection import NativeSelectionError
+
+
+def _trial(n=131101):
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
+    plan = dict(world=2, shards=1, batch=64, queue_capacity=128, capacity=n, state_bytes=16,
+                history_algorithm='HASH')
+    cuts = [0, 1 << 31, 1 << 32]
+    admission = dict(graph_digest=graph.digest(), devices=[0, 1], plan=plan, rank_plans=[plan] * 2,
+                     owner_cuts=cuts)
+    layers = [[[0, 1]]]
+    while (begin := 1 << (len(layers) - 1)) < n:
+        layers.append([[x, 1] for x in range(begin, min(2 * begin, n))])
+    sizes = list(map(len, layers))
+    previous = layers[-2] if sizes[-2] < 1000 else []
+    reports = []
+    for rank in range(2):
+        snapshot = json.dumps(dict(schema=2, state_encoding='signed_int64_vectors',
+                                   current=layers[-1][rank::2], previous_small=previous[rank::2]))
+        reports.append(dict(
+            status='COMPLETE', reason='FRONTIER_EXHAUSTED', graph_digest=graph.digest(), plan=plan,
+            backend='EXPERIMENTAL_SEGMENTED24', segment_strategy='warp', world=2, rank=rank, device=rank,
+            segment_memory=dict(admitted_batch=64, actual_queue_capacity=128, admitted_owner_cuts=cuts),
+            layer_sizes=sizes, layer_seconds=[0.0] + [0.002] * (len(sizes) - 1),
+            layer_committed_seconds=[i * 0.002 for i in range(len(sizes))],
+            setup_seconds=1.0, bfs_seconds=0.06 if not rank else 0.07,
+            states_sha256=hashlib.sha256(snapshot.encode()).hexdigest(),
+            _execution_counts=dict(states_json=snapshot, pid=40 + rank, hostname='node', host_memory={}),
+            _execution_observation=dict(rank=rank),
+            _execution_memory=dict(device=f'node:{rank}', scope='gpu', peak=128 + rank, baseline=32),
+        ))
+    return graph, admission, reports
+
+
+def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatch):
+    graph, admission, reports = _trial()
+    clock = SimpleNamespace(now=monotonic())
+    clock.monotonic = clock.perf_counter = lambda: clock.now
+    monkeypatch.setattr(distributed_launch, 'time', clock)
+    monkeypatch.setattr(execution_selection, 'monotonic', clock.monotonic)
+    output = tmp_path / 'result'
+    placement = SimpleNamespace(rank=0, world=2)
+    cluster = SimpleNamespace(placement=placement, scratch=tmp_path, store=None, sequence=2, _local_device=lambda: 0)
+    envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
+    inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
+    launches = []
+    broadcast = {}
+
+    def trials(_store, _rank, _world, end, _admit, _launch, choose, **_):
+        def probe(variant, cutoff):
+            launches.append(variant[0])
+            clock.now += 3
+            return admission, reports
+
+        selection = choose(end, probe)
+        broadcast.update(json.loads(json.dumps(selection)))
+        return selection
+
+    monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
+    choice = distributed_launch.profile_external_execution(
+        graph, 'native', envs, 'maxmemory', 'balanced_default', inventory, cluster,
+        clock.now + 110, dense_domains={}, counts_output=output,
+    )
+    assert launches == ['balanced_default']
+    proof, held = choice['evidence'], choice['completed_counts']
+    assert proof['status'] == 'SMALL_NATIVE_COMPLETE' and proof['selected_external_trial'] == 0
+    assert proof['final_round_skipped'] == 'CAPACITY_COUNTS_LAUNCH_DOMINATED'
+    assert 'states_json' not in json.dumps(broadcast)
+    peer = tmp_path / 'private-peer-output'
+    distributed_launch.publish_external_counts(graph, peer, broadcast['evidence'],
+                                               broadcast['completed_counts'], rank=1)
+    assert not peer.exists()
+    publish = distributed_launch.publish_external_counts
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, proof, dict(held, states_json='{}'), rank=0)
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, dict(proof, requested_result_contract='STATE_ARCHIVE'), held, rank=0)
+    assert not output.exists()
+    report = publish(graph, output, proof, held, rank=0)
+    assert report == _receipt(output, graph.digest())
+    assert report['bfs_seconds'] == 0.07 and report['rank_worker_pids'] == [40, 41]
+    assert report['production_gpu_memory']['physical_peak_bytes_by_rank'] == [128, 129]
+    assert not any(key.startswith('_execution_') for key in report)
+    assert sum(report['layer_sizes']) == 131101
+    states = json.loads((output / 'states.json').read_text())
+    assert sorted(states['current']) == [[x, 1] for x in range(131072, 131101)]
+    assert states['previous_small'] == []
+    assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_PILOT'
+    assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+
+
+def test_external_counts_requires_every_rank_and_both_terminal_samples():
+    graph, plan, reports = _trial(5)
+    merge = distributed_launch._merge_external_counts
+    states = json.loads(merge(graph, plan, reports)['states_json'])
+    assert states['current'] == [[4, 1]] and states['previous_small'] == [[2, 1], [3, 1]]
+    with pytest.raises(RuntimeError, match='RANK_GEOMETRY_MISMATCH'):
+        merge(graph, plan, reports[:1])
+    for change in (dict(status='INCOMPLETE'), dict(states_sha256='f' * 64), dict(graph_digest='other')):
+        with pytest.raises(RuntimeError, match='COUNTS_INVALID'):
+            merge(graph, plan, [reports[0], dict(reports[1], **change)])
+    with pytest.raises(RuntimeError, match='LAYER_CONSENSUS_MISMATCH'):
+        merge(graph, plan, [reports[0], dict(reports[1], layer_sizes=[1, 1, 1, 1])])
+    snapshot = json.loads(reports[1]['_execution_counts']['states_json'])
+    for bad in ([], [[2, 1]], [[4, 1]], [[3]]):
+        encoded = json.dumps(dict(snapshot, previous_small=bad))
+        reports[1]['_execution_counts']['states_json'] = encoded
+        reports[1]['states_sha256'] = hashlib.sha256(encoded.encode()).hexdigest()
+        with pytest.raises(RuntimeError, match='TERMINAL_MISMATCH'):
+            merge(graph, plan, reports)

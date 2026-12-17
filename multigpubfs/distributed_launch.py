@@ -477,11 +477,93 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
             "node_count": len(hosts), "reason": "COLD_MULTINODE_REFERENCE_AND_CERTIFIED_PUSH"}
 
 
+def _merge_external_counts(graph, plan, reports):
+    """Use ordinary production merge rules on a collectively completed counts pilot."""
+    from .launch import _rank_launch_config
+    from .preset_policy import _FULL_REASONS
+    from .traversal_receipt import merge_rank_traversal
+
+    parts, snapshots, receipts = [], [], []
+    digest = graph.digest()
+    for receipt in reports:
+        part = receipt.get('_execution_counts')
+        if (not part or receipt.get('graph_digest') != digest or receipt.get('status') != 'COMPLETE'
+                or receipt.get('reason') not in _FULL_REASONS or receipt.get('state_archive') is not None
+                or receipt.get('terminal_states_sha256') is not None
+                or hashlib.sha256(part['states_json'].encode()).hexdigest() != receipt.get('states_sha256')):
+            raise RuntimeError('EXTERNAL_COMPLETED_PILOT_COUNTS_INVALID')
+        snapshot = json.loads(part['states_json'])
+        if (snapshot.get('schema') != 2 or snapshot.get('state_encoding') != 'signed_int64_vectors'
+                or not all(isinstance(snapshot.get(k), list) for k in ('current', 'previous_small'))):
+            raise RuntimeError('EXTERNAL_COMPLETED_PILOT_STATES_INVALID')
+        parts.append(part)
+        snapshots.append(snapshot)
+        receipts.append({k: v for k, v in receipt.items() if not k.startswith('_execution_')})
+
+    bitmap = receipts[0]['backend'] == 'EXPERIMENTAL_PERMUTATION_BITMAP'
+    config = _rank_launch_config(plan, digest, bitmap=bitmap)
+    report, states = merge_rank_traversal(receipts, snapshots, config, error_prefix='EXTERNAL',
+                                          segmented=True, bitmap=bitmap, require_admitted_cuts=True)
+    sizes = report['layer_sizes']
+    previous = sizes[-2] if len(sizes) > 1 and sizes[-2] < 1000 else 0
+    rows = states['current'] + states['previous_small']
+    if (len(states['current']) != min(sizes[-1], 1000) or len(states['previous_small']) != previous
+            or any(not isinstance(row, list) or len(row) != graph.state_elements
+                   or any(type(x) is not int or not -(1 << 63) <= x < 1 << 63 for x in row) for row in rows)
+            or len({tuple(row) for row in rows}) != len(rows)):
+        raise RuntimeError('EXTERNAL_COMPLETED_PILOT_TERMINAL_MISMATCH')
+    report.update(host_memory=[part['host_memory'] for part in parts],
+                  rank_worker_pids=[part['pid'] for part in parts],
+                  rank_hostnames=[part['hostname'] for part in parts],
+                  scope='network external-rank exact path; completed counts pilot')
+    peak = _physical_peak_fields([receipt.get('_execution_memory') for receipt in reports])
+    if peak:
+        report['production_gpu_memory'] = peak
+    return {'report': report, 'states_json': json.dumps(states)}
+
+
+def publish_external_counts(graph, output, selection, completed_counts, *, rank):
+    """Publish the selected first full result, without a second traversal or a speed claim."""
+    from copy import deepcopy
+    from .execution_selection import confirms_execution
+    from .production_selection import NativeSelectionError
+
+    report = completed_counts['report']
+    if (selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('reused')
+            or selection.get('selected') != 'balanced_default' or selection.get('selected_external_trial') != 0
+            or selection.get('pilot_result_contract') != 'LAYER_COUNTS'
+            or selection.get('requested_result_contract') != 'LAYER_COUNTS'
+            or selection.get('final_round_skipped') != 'CAPACITY_COUNTS_LAUNCH_DOMINATED'
+            or not selection.get('selected_rank_geometry')
+            or report.get('graph_digest') != graph.digest()
+            or not confirms_execution(deepcopy(selection), report)):
+        raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
+    # Cluster.serve discards its local counts directory after each command.
+    # Only the coordinator publishes files and consumes the merged snapshots.
+    if rank == 0:
+        raw = completed_counts['states_json'].encode()
+        if report.get('states_sha256') != hashlib.sha256(raw).hexdigest():
+            raise NativeSelectionError(selection, 'COMPLETED_PILOT_COUNTS_INVALID')
+        output = Path(output).absolute()
+        if output.exists():
+            raise FileExistsError(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix='.bfs-first-') as temporary:
+            held = Path(temporary) / 'result'
+            held.mkdir()
+            (held / 'states.json').write_bytes(raw)
+            (held / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+            held.rename(output)
+    selection.update(production_result_source='COMPLETED_EXTERNAL_PILOT', speed_status='UNVERIFIED',
+                     production_performance_status='UNVERIFIED')
+    return report
+
+
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
-                               remote_control_seconds=0.0):
+                               remote_control_seconds=0.0, counts_output=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, check_hash_dedup_receipt,
                                       choose_execution, execution_trial_bound)
@@ -506,6 +588,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     geometry_by_arm = geometry_by_arm or {}
     depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
+    retain_counts = (preset == 'maxmemory' and counts_output is not None and not save_all_states
+                     and world > 1 and 'balanced_default' in environments
+                     and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in environments['balanced_default'])
     resident = None
     # Rank placement, worker startup settings and the segmented communicator
     # generation are checked independently by Cluster and by the native rank.
@@ -525,6 +610,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         digest = graph.digest()
         trial_plans = []
         compact_geometry = None
+        coordinator_states = None
 
         def admit_cold(variant, cutoff):
             key, depth, soft_deadline = variant
@@ -567,7 +653,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             config = _with_packet_job_token(
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
-            return plan, {'recipe': key, 'native_config': config, 'soft_deadline': soft_deadline}
+            request = {'recipe': key, 'native_config': config, 'soft_deadline': soft_deadline}
+            if retain_counts and not trial_plans and key == 'balanced_default':
+                request['retain_counts'] = True
+            return plan, request
 
         def launch(label, request, cutoff):
             from contextlib import nullcontext
@@ -578,13 +667,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 env = dict(env, MGBFS_SEGMENT_MAX_ROWS=str(segment_rows))
             storage = (tempfile.TemporaryDirectory(dir=archive_directory, prefix='archive-arm-')
                        if save_all_states else nullcontext(directory))
+            trial_options = {'resident_launch': cluster.launch_rank} if resident is not None else {}
+            if request.get('retain_counts'):
+                from .host_memory import admit
+
+                trial_options['counts_host_memory'] = admit(graph, world, True, counts_output)
             with sample_local_peak((device,), env) as sample:
                 with storage as arm_directory:
                     report = launch_trial(store, label, request['native_config'], cutoff, temporary=Path(arm_directory),
                                           native=native, definition=definition, env=env, rank=rank, world=world,
                                           device=device, native_seconds=0, soft_deadline=request['soft_deadline'],
-                                          preserve_admission_refusal=True,
-                                          **({"resident_launch": cluster.launch_rank} if resident is not None else {}))
+                                          preserve_admission_refusal=True, **trial_options)
             if report is not None:
                 _record_trial_memory(report, sample)
                 if resident is not None:
@@ -592,7 +685,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             return report
 
         def choose(end, probe):
-            nonlocal compact_geometry
+            nonlocal compact_geometry, coordinator_states
+            first_counts = completed_counts = None
             schedule = None
             if preset == 'balanced' and local_probe is None and certified_layers is None:
                 verify = (not save_all_states and fallback == 'balanced_default'
@@ -612,6 +706,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                              and certified_layers is None)
 
             def collect(key, target, depth, arm_end):
+                nonlocal first_counts
                 if key not in environments and local_probe is not None:
                     return local_probe(key, target, depth, arm_end)
                 cutoff = time.perf_counter() + max(0.0, arm_end - time.monotonic())
@@ -655,16 +750,27 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if suffix is not None and bitmap_owner_interval_kind(graph) == 'multiset':
                     check_multiset_interval_receipts(graph, result.get('segment_memory_by_rank'), int(suffix))
                 result['external_trial'] = len(trial_plans)
+                if retain_counts and not trial_plans and key == 'balanced_default' and result['status'] == 'COMPLETE':
+                    first_counts = (plan, reports)
                 # All ranks proved the same backend in _pilot_evidence. A
                 # bitmap launch also carries legacy HASH sizing in rank_plans.
                 trial_plans.append((plan, result.get('backend')))
                 return result
+
+            def capture_counts(graph, key, target, report):
+                nonlocal completed_counts
+                if key != 'balanced_default' or report.get('external_trial') != 0 or first_counts is None:
+                    return False
+                completed_counts = _merge_external_counts(graph, *first_counts)
+                return True
 
             # The cohort path returns unused budget to the rest of the catalog
             # instead of splitting a cold startup into short screening rounds.
             compare = _compare_execution if schedule else choose_execution
             options = (dict(pull_cohort=schedule) if schedule else
                        dict(pilot_layer_sizes=certified_layers if depth is not None else None))
+            if retain_counts:
+                options['capture_counts'] = capture_counts
             selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
@@ -729,17 +835,27 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     # Preserve the selected kernel/packet recipe after fresh
                     # capacity admission; its measured owner map stays evidence.
                     geometry['live_hash_owner_map'] = True
-            return {'selected': selected, 'geometry': geometry, 'evidence': evidence}
+            choice = {'selected': selected, 'geometry': geometry, 'evidence': evidence}
+            if (evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
+                    and evidence.get('pilot_result_contract') == 'LAYER_COUNTS'):
+                if selected != 'balanced_default' or selected_trial != 0 or completed_counts is None:
+                    raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
+                coordinator_states = completed_counts['states_json']
+                choice['completed_counts'] = {'report': completed_counts['report']}
+            return choice
 
         context = [(key, _segmented_environment_identity(environments[key], save_all_states=save_all_states)
                     if key in environments else None, geometry_by_arm.get(key))
                    for key in candidates]
-        signature = hashlib.sha256(json.dumps([save_all_states, context, resident is not None],
+        signature = hashlib.sha256(json.dumps([save_all_states, context, resident is not None, retain_counts],
                                               sort_keys=True).encode()).hexdigest()
         max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
-        return run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
-                                    prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
-                                    rank_context=signature, **({"resident": resident} if resident is not None else {}))
+        choice = run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
+                                      prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
+                                      rank_context=signature, **({"resident": resident} if resident is not None else {}))
+        if coordinator_states is not None:
+            choice = dict(choice, completed_counts=dict(choice['completed_counts'], states_json=coordinator_states))
+        return choice
 
 
 def _live_hash_owner_plan(plan, *, archive=False):

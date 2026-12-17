@@ -1322,13 +1322,15 @@ _CAPACITY_COMPLETIONS = {
 }
 
 
-def _completion_reason(preset, candidate, sizes, native, wall, contract):
+def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None):
     if preset == "balanced":
         return _small_completion_reason(sum(sizes), native, wall)
     # A complete, retained result has already met the capacity objective.
     # Compare the cost of a new launch with the entire traversal it could
     # save. This works across codecs with very different widths and degrees.
-    if (preset == "maxmemory" and candidate == "current" and native is not None
+    reference = (candidate == "current" and external_trial is None
+                 or candidate == "balanced_default" and contract == "LAYER_COUNTS" and external_trial == 0)
+    if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
         return _CAPACITY_COMPLETIONS[contract]
     return None
@@ -1337,18 +1339,20 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract):
 def _completed_capacity_result(selection, expected):
     trials = selection.get("attempts", ())
     contract = selection.get("requested_result_contract")
+    key = selection.get("selected")
     if (contract not in _CAPACITY_COMPLETIONS
             or selection.get("final_round_skipped") != _CAPACITY_COMPLETIONS[contract]
             or selection.get("pilot_result_contract") != contract
-            or selection.get("selected") != "current" or len(trials) != 1):
+            or len(trials) != 1):
         return False
     trial = trials[0]
-    return (trial.get("candidate") == "current" and trial.get("scope") == "FULL_BFS"
+    return (trial.get("candidate") == key and trial.get("scope") == "FULL_BFS"
+            and trial.get("external_trial") == selection.get("selected_external_trial")
             and trial.get("reason") in _FULL_REASONS
             and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
             and tuple(trial.get("layer_sizes", ())) == expected
-            and _completion_reason("maxmemory", "current", expected, _seconds(trial.get("native_seconds")),
-                                   trial.get("wall_seconds"), contract) is not None)
+            and _completion_reason("maxmemory", key, expected, _seconds(trial.get("native_seconds")),
+                                   trial.get("wall_seconds"), contract, trial.get("external_trial")) is not None)
 
 
 def _launch_dominated_layout(reports, base, key, evidence, stamps):
@@ -2933,7 +2937,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 and report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
                                 and (single_export or _completion_reason(
                                     preset, candidate, report["layer_sizes"],
-                                    _seconds(report.get("bfs_seconds")), monotonic() - now, contract))
+                                    _seconds(report.get("bfs_seconds")), monotonic() - now, contract,
+                                    report.get("external_trial")))
                                 and capture(graph, candidate, Path(arm) / "result", report)):
                             held_contract = contract
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
@@ -3259,7 +3264,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if single_export:
                     small_stop = "STARTUP_EDGE_SET_EXHAUSTED"
                 elif held_contract:
-                    small_stop = _completion_reason(preset, candidate, sizes, native, attempt["wall_seconds"], held_contract)
+                    small_stop = _completion_reason(preset, candidate, sizes, native, attempt["wall_seconds"],
+                                                    held_contract, report.get("external_trial"))
                 else:
                     small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
             if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
