@@ -200,8 +200,48 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
     return result
 
 
+_WORKSPACE_FIELDS = ("shards", "_batch", "queue_capacity")
+
+
+def _workspace_key(configs, admitted, key, arm):
+    """Reuse an admitted equivalent or register a new proposal for live admission."""
+    # A Registry hit can pin the same geometry as a catalog entry. Never
+    # promote a timeout or a previous refusal to a positive admission.
+    for name, candidate in configs.items():
+        if (_storage(name, candidate) == _storage(key, arm) and all(
+                candidate.memory.launch_options.get(field) == arm.memory.launch_options[field]
+                for field in _WORKSPACE_FIELDS)):
+            return name if admitted.get(name) is True else None
+    if key in configs:
+        return None
+    configs[key] = arm
+    return key
+
+
+def _mapped_workspace(choices, configs, admitted, smaller):
+    """Combine the admitted Batch host budget with the smaller queue limits once."""
+    mapped = "hash_index_mapped"
+    if mapped not in choices or smaller.memory.strategy != "batch":
+        return None
+    base = configs[mapped]
+    memory = base.memory
+    workers = memory.workers
+    limits = {k: smaller.memory.launch_options[k] for k in _WORKSPACE_FIELDS}
+    if (base.preset != "maxmemory" or memory.backend != "segmented24" or memory.strategy != "batch"
+            or workers.hash_index_vram_bytes != "0" or workers.hash_index_host_bytes in (None, "0")
+            or workers.cold_history is not None or any(k in memory.launch_options for k in limits)
+            or limits["shards"] < (memory.launch_options.get("owner_lanes") or 1)):
+        return None
+    # Inherit only the queue geometry from the stopped plan. In particular
+    # never overlay a Registry worker's VRAM-only settings on the mapped index.
+    combined = replace(memory, reason="SMALLER_MAPPED_HASH_WORKSPACE",
+                       launch_options=dict(memory.launch_options, **limits))
+    return _workspace_key(configs, admitted, "hash_index_mapped_geometry",
+                          replace(base, memory=combined, alternatives=()))
+
+
 def recovery_portfolio(report, execution, configs, admitted, *, save_all_states, generators=None, env=None):
-    """List distinct storage plans and one smaller geometry for live admission."""
+    """List distinct storage plans and bounded workspace combinations for live admission."""
     first = execution["selected"]
     stop = capacity_stop(report)
     if not stop or first not in configs:
@@ -212,19 +252,9 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
     arm, geometry = smaller_hash_geometry(report, configs[first], generators, env or {})
     if arm is None:
         return choices, geometry
-    key = "hash_capacity_geometry"
-    # A Registry hit can pin the same geometry as a catalog entry. Never
-    # promote a timeout or a previous refusal to a positive admission.
-    for name, candidate in configs.items():
-        if (_storage(name, candidate) == _storage(key, arm) and all(
-                candidate.memory.launch_options.get(field) == arm.memory.launch_options[field]
-                for field in ("shards", "_batch", "queue_capacity"))):
-            if admitted.get(name) is not True:
-                return choices, dict(geometry, reason="GEOMETRY_NOT_ADMITTED")
-            key = name
-            break
-    else:
-        configs[key] = arm
+    key = _workspace_key(configs, admitted, "hash_capacity_geometry", arm)
+    if key is None:
+        return choices, dict(geometry, reason="GEOMETRY_NOT_ADMITTED")
     if key not in choices:
         # Prefer a resident queue reduction to moving the index off the GPU
         # only if it saves more than the entire observed index on every rank.
@@ -244,6 +274,13 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
                 index = i
                 break
         choices.insert(index, key)
+    combined = _mapped_workspace(choices, configs, admitted, arm)
+    if combined is not None and combined not in choices:
+        # Preserve the order of the two independent changes. The composite
+        # must pass its own live admission and archive quota in either launcher.
+        index = max(choices.index(key), choices.index("hash_index_mapped")) + 1
+        choices.insert(index, combined)
+        geometry["mapped_candidate"] = combined
     return choices, dict(geometry, candidate=key)
 
 

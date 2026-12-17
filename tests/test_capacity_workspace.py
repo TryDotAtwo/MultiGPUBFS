@@ -1,7 +1,27 @@
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 
-from multigpubfs.capacity_recovery import recovery_portfolio
+from multigpubfs.capacity_recovery import (
+    local_recovery, recovery_environment, recovery_geometry_options, recovery_portfolio,
+)
 from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
+
+
+def _workspace_case():
+    base = TraversalMemory("segmented24", "batch", "default", {})
+    mapped = TraversalMemory("segmented24", "batch", "mapped", {},
+                             WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes="0"))
+    arms = {"current": TraversalArm(base, "balanced"), "hash_index_mapped": TraversalArm(mapped, "maxmemory")}
+    rows = [
+        dict(rank=i, admitted_batch=128, actual_queue_capacity=1024, segment_index_allocated_bytes=40000,
+             queues_allocated_bytes=6 * (4 + 1024 * 480)) for i in range(2)
+    ]
+    rows[0]["resource_detail"] = dict(reason="segment_budget", completed_depth=1)
+    report = dict(world=2, status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=[1, 7], graph_digest="g",
+                  rank_plans=[dict(shards=1, batch=128)] * 2, segment_memory_by_rank=rows)
+    return arms, report
 
 
 @pytest.mark.parametrize("case,first", [
@@ -12,28 +32,79 @@ from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPl
     ("full-pilot", "hash_index_mapped"),
 ])
 def test_queue_must_beat_resident_index_on_every_rank_before_preferring_it(case, first):
-    base = TraversalMemory("segmented24", "batch", "default", {})
-    mapped = TraversalMemory("segmented24", "batch", "mapped", {},
-                             WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes="0"))
-    arms = {"current": TraversalArm(base, "balanced"), "hash_index_mapped": TraversalArm(mapped, "maxmemory")}
-    rows = [
-        dict(rank=i, admitted_batch=128, actual_queue_capacity=1024, segment_index_allocated_bytes=40000,
-             queues_allocated_bytes=6 * (4 + 1024 * 480)) for i in range(2)
-    ]
-    rows[0]["resource_detail"] = dict(reason="segment_budget", completed_depth=1)
+    arms, report = _workspace_case()
+    rows = report["segment_memory_by_rank"]
     if case == "one-small-queue":
         rows[1]["segment_index_allocated_bytes"] = 2_000_000
     if case == "unknown-layout":
         rows[1]["queues_allocated_bytes"] -= 1
-    report = dict(world=2, status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=[1, 7],
-                  rank_plans=[dict(shards=1, batch=128, compact_transport=case == "compact")] * 2,
-                  segment_memory_by_rank=rows)
+    report["rank_plans"][0]["compact_transport"] = case == "compact"
     execution = {"selected": "current"}
     if case == "full-pilot":
         execution["attempts"] = [dict(candidate="hash_index_mapped", scope="FULL_BFS", native_seconds=1)]
     pending, geometry = recovery_portfolio(report, execution, arms, dict.fromkeys(arms, True),
                                            save_all_states=False, generators=8)
     assert pending[0] == first
-    assert len(pending) == len(set(pending)) == 2
+    assert set(pending[:2]) == {"hash_capacity_geometry", "hash_index_mapped"}
+    assert pending[2:] == [geometry["mapped_candidate"]] == ["hash_index_mapped_geometry"]
     if case == "rectangular":
         assert [row["estimated_queue_savings"] for row in geometry["estimates_by_rank"]] == [6 * 512 * 480] * 2
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitted):
+    arms, report = _workspace_case()
+    output = tmp_path / "out"
+    output.mkdir()
+    combined = "hash_index_mapped_geometry"
+    checks, runs = [], []
+    registry = SimpleNamespace(settings={"MGBFS_SEGMENT_HASH_HOST_BYTES": "0", "MGBFS_SEGMENT_QUEUE_CAP": "1024"})
+
+    def readmit(key, arm, quota):
+        checks.append(key)
+        if key != combined:
+            return True, None
+        assert recovery_geometry_options(key, arm) == {"geometry_by_arm": {key: (1, 64)}}
+        options, env = arm.memory.compile_launch(recovery_environment({}, registry, arm.memory))
+        assert options == {"shards": 1, "_batch": 64, "queue_capacity": 512}
+        assert env == {"MGBFS_SEGMENT_HASH_HOST_BYTES": "1000000", "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0"}
+        return admitted, "NO_HEADROOM"
+
+    def launch(arm, target, seconds):
+        key = checks[-1]
+        assert arm is arms[key] and (key != combined or admitted)
+        runs.append(key)
+        target.mkdir()
+        (target / "winner").write_text(key)
+        if key == combined:
+            return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 7, 9, 2])
+        if key == "hash_index_mapped":
+            return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=[
+                dict(rank=0, resource_detail=dict(reason="segment_budget", completed_depth=2)), dict(rank=1)])
+        return report
+
+    result, plan = local_recovery(output, report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                                  launch, deadline=None, save_all_states=False, readmit=readmit, generators=8)
+    assert checks == ["hash_capacity_geometry", "hash_index_mapped", combined]
+    assert runs == (checks if admitted else checks[:-1])
+    assert (output / "winner").read_text() == plan["selected"] == runs[-1]
+    attempts = result["capacity_recovery"]["attempts"]
+    assert [row.get("completed_depth") for row in attempts] == [1, 1, 2, 3 if admitted else None]
+    assert attempts[-1]["status"] == ("COMPLETE" if admitted else "NOT_ADMITTED")
+
+
+@pytest.mark.parametrize("case", ["mapped-refused", "equivalent-refused", "pinned", "explicit"])
+def test_mapped_workspace_respects_refusals_and_pins(case):
+    arms, report = _workspace_case()
+    key = "hash_index_mapped"
+    mapped = arms[key]
+    if case in ("equivalent-refused", "pinned"):
+        options = {"queue_capacity": 512, "shards": 1, "_batch": 64}
+        arms["prior" if case == "equivalent-refused" else key] = replace(
+            mapped, memory=replace(mapped.memory, launch_options=options))
+    pending, _ = recovery_portfolio(
+        report, {"selected": "current"}, arms, {"current": True, key: case != "mapped-refused", "prior": False},
+        save_all_states=False, generators=8, env={"MGBFS_SEGMENT_QUEUE_CAP": "1024"} if case == "explicit" else {},
+    )
+    assert "hash_index_mapped_geometry" not in arms
+    assert "prior" not in pending
