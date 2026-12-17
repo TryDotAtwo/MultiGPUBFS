@@ -70,6 +70,13 @@ def test_pilot_recovery_replays_exact_counts_without_stale_attempts_or_speed():
     assert confirm_recovery_profile(warm, report)
     assert warm["production_recovery_confirmed"] and warm["speed_status"] == "UNVERIFIED"
     assert warm["production_hash_owner_cuts_confirmed"] and warm["production_geometry_confirmed"]
+    from multigpubfs.api import _record_execution_scope
+
+    policy = {"preset": "maxmemory"}
+    warm["live_admission"] = {"status": "HASH_RECIPE_READMITTED", "comparison_scope": "ORIGINAL_PILOT_ONLY"}
+    _record_execution_scope(policy, {"execution_selection": warm})
+    assert policy["execution_comparison_scope"] == warm["live_admission"]["comparison_scope"] == "UNVERIFIED"
+    assert warm["pilot_selection_seconds_this_call"] == 0
     assert _save(report, warm, configs)["evidence"] == profile["evidence"]
     assert not confirm_recovery_profile(warm, _report(stopped=True))
     assert not warm["production_recovery_confirmed"]

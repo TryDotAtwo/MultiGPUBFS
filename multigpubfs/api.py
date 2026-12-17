@@ -120,7 +120,13 @@ def _record_execution_scope(policy, report):
     live = execution.get("live_admission") or {}
     changed = (live.get("pressure_changed") or live.get("geometry_changed")
                or execution.get("cache_pressure_change"))
-    if reused or changed:
+    if execution.get("recovery_profile") is not None:
+        # Completion under pressure is evidence of capacity. There was
+        # never a comparable timing pilot for this learned recipe.
+        policy["execution_comparison_scope"] = "UNVERIFIED"
+        if live:
+            live["comparison_scope"] = "UNVERIFIED"
+    elif reused or changed:
         policy["execution_comparison_scope"] = "ORIGINAL_PILOT_ONLY"
     elif execution.get("scope"):
         policy["execution_comparison_scope"] = execution["scope"]
