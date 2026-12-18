@@ -649,6 +649,21 @@ a resource stop can make a cold restart impossible. This estimate guides
 batching. Every rank must still pass live memory admission.
 Explicit index and queue limits take precedence.
 
+Automatic `nearest` and `window` can return `UNREACHABLE` before traversal
+when every target violates a certified invariant. See `domain_exclusion`
+in the report. Permutations preserve the multiset of labels in each
+position component. Where the labels are distinct, the component signs
+must also form a vector in the binary span of the generator signs.
+For example, a move that always swaps two blocks internally at once
+cannot by itself change the parity of just one block. Within a bounded
+work budget the selector also applies each generator to ordered pairs
+of positions. Each orbit of pairs preserves its joint histogram of
+labels, including repeated labels. This can rule out a change in just
+one synchronized block even when both signs agree. Matrix actions
+can exclude targets outside a certified affine or residue domain.
+Membership alone does not prove reachability. If any target survives,
+the search still considers the original targets.
+
 For automatic `nearest` queries on permutations, the selector tracks one
 occurrence through the directed position graph, retaining the original
 move IDs. Every solution must move it to some matching position. For a
