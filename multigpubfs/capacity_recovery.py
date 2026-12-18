@@ -381,6 +381,19 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
         index = next((i for i, k in enumerate(pending)
                       if k in configs and configs[k].memory.workers.cold_history is not None), len(pending))
         pending.insert(index, name)
+    # A bitmap or pre-seed refusal may have supplied no queue geometry.
+    # Give this late observation the same RAM-index option as the initial
+    # portfolio. Never requeue a refused plan or duplicate a mapped resize.
+    mapped = "hash_index_mapped"
+    mapped_stopped = any(row["candidate"] == mapped and row.get("capacity_stop") for row in attempts)
+    if ((mapped in pending or mapped_stopped) and admitted.get(mapped) is True
+            and _storage(name, arm) != _storage(mapped, configs[mapped])):
+        combined = _mapped_workspace([mapped], configs, admitted, arm)
+        if combined is not None and not any(row["candidate"] == combined for row in attempts):
+            if combined not in pending:
+                last = max(i for i, k in enumerate(pending) if k in (name, mapped))
+                pending.insert(last + 1, combined)
+            geometry["mapped_candidate"] = combined
     return dict(geometry, candidate=name, observed_on=key)
 
 

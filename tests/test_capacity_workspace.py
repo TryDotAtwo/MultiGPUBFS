@@ -24,6 +24,25 @@ def _workspace_case():
     return arms, report
 
 
+@pytest.mark.parametrize("mapped_stopped", [False, True])
+def test_late_hash_observation_can_combine_ram_index_and_smaller_queues(mapped_stopped):
+    from multigpubfs.capacity_recovery import extend_hash_workspace
+
+    arms, report = _workspace_case()
+    pending = ["hash_index_mapped"]
+    attempts = [{"candidate": "current", "status": "INCOMPLETE"}]
+    if mapped_stopped:
+        attempts.insert(0, dict(candidate=pending.pop(), capacity_stop="SEGMENT_MEMORY_BUDGET"))
+    scheduled = pending.copy()
+    geometry = extend_hash_workspace(None, pending, attempts, report, "current", arms,
+                                     dict.fromkeys(arms, True), 8, {})
+    assert pending == scheduled + ["hash_capacity_geometry", "hash_index_mapped_geometry"]
+    combined = arms[geometry["mapped_candidate"]].memory
+    assert combined.workers == arms["hash_index_mapped"].memory.workers
+    assert combined.launch_options == arms[geometry["candidate"]].memory.launch_options
+    assert combined.launch_options["queue_capacity"] == 512
+
+
 @pytest.mark.parametrize("source", ["registry_counts", "registry_archive", "current"])
 def test_only_direct_registry_resize_inherits_settings(source):
     arms, report = _workspace_case()
