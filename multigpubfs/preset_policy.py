@@ -122,8 +122,14 @@ def _production_observation(result, preset, *, coverage_only=False):
             or type(seconds) not in (int, float) or seconds <= 0 or not isfinite(seconds)
             or any(not identity.get(k) for k in ("native_sha256", "python_runtime_sha256", "cuda_library_sha256"))):
         return None
+    recovery = report.get("capacity_recovery")
+    ranks = report.get("segment_memory_by_rank")
     if not coverage_only and (
-            choice.get("production_prefix_confirmed") is not True
+            (isinstance(recovery, dict) and recovery.get("mode") == "ARCHIVE_CHECKPOINT")
+            or (isinstance(ranks, (list, tuple)) and any(
+                isinstance(row, dict) and row.get("archive_restored_through_depth") is not None
+                for row in ranks))
+            or choice.get("production_prefix_confirmed") is not True
             or choice.get("production_geometry_confirmed") is not True
             or report.get("status") != "COMPLETE" or report.get("reason") not in _FULL_REASONS):
         return None
@@ -204,6 +210,18 @@ def _coverage_environment(report, preset):
             return None
         final = recovery["attempts"][-1]
         pilot_only = recovery.get("mode") == "PILOT_REPLAN"
+        checkpoint = recovery.get("mode") == "ARCHIVE_CHECKPOINT"
+        if checkpoint:
+            # Imported layers establish coverage, never fresh generation speed.
+            depth = recovery.get("archive_restored_through_depth")
+            if (archive is None or type(depth) is not int or not 0 < depth < len(sizes)
+                    or not isinstance(final, dict) or final.get("archive_restored_through_depth") != depth
+                    or not rows or any(row.get("archive_restored_through_depth") != depth for row in rows)
+                    or not any(isinstance(old, dict) and old.get("status") == "INCOMPLETE"
+                               and old.get("capacity_stop") and old.get("archive_completed_through_depth") == depth
+                               and old.get("completed_depth") == depth and old.get("states") == sum(sizes[:depth + 1])
+                               for old in recovery["attempts"][:-1])):
+                return None
         if pilot_only:
             stop = recovery.get("pilot_stop")
             if (not isinstance(stop, dict) or stop != choice.get("pilot_capacity_replan")
@@ -211,7 +229,7 @@ def _coverage_environment(report, preset):
                     or stop.get("selected") != sample["selected"] or len(recovery["attempts"]) != 1):
                 return None
         if (preset != "maxmemory" or recovery.get("status") != "COMPLETE"
-                or not pilot_only and recovery.get("mode") != "RESTART_FROM_SEED"
+                or not pilot_only and not checkpoint and recovery.get("mode") != "RESTART_FROM_SEED"
                 or recovery.get("completed_depth") != len(sizes) - 1
                 or recovery.get("selected", sample["selected"]) != sample["selected"]
                 or not isinstance(final, dict) or final.get("candidate") != sample["selected"]

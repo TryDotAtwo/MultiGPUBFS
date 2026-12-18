@@ -41,6 +41,25 @@ def _production(preset):
     return report
 
 
+def test_checkpoint_confirms_capacity_only_with_recovered_prefix_on_all_ranks():
+    old, new = _production("balanced"), _production("maxmemory")
+    for r in (old, new):
+        r["execution_selection"]["requested_result_contract"] = "STATE_ARCHIVE"
+        r["state_archive"] = dict(graph_digest=r["graph_digest"], world=2, layer_sizes=r["layer_sizes"],
+                                  archive_status=r["status"], completed_through_depth=len(r["layer_sizes"]) - 1)
+    rec = new["capacity_recovery"]
+    rec.update(mode="ARCHIVE_CHECKPOINT", archive_restored_through_depth=2)
+    rec["attempts"][0].update(archive_completed_through_depth=2, states=37)
+    rec["attempts"][1]["archive_restored_through_depth"] = 2
+    for row in new["segment_memory_by_rank"]:
+        row["archive_restored_through_depth"] = 2
+    comparison = compare_preset_runs(old, new)
+    assert comparison["status"] == "CONFIRMED_CAPACITY_COMPLETION"
+    assert comparison["speed_status"] == "UNVERIFIED"
+    new["segment_memory_by_rank"][1]["archive_restored_through_depth"] = 1
+    assert compare_preset_runs(old, new)["status"] == "UNVERIFIED"
+
+
 @pytest.mark.parametrize("series_limit", [False, True])
 def test_public_completion_keeps_search_limit_separate_from_vram(series_limit):
     old, new = _production("balanced"), _production("maxmemory")

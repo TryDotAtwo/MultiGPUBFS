@@ -437,7 +437,7 @@ memory check on every rank. Inspect `capacity_recovery.workspace.observed_on`
 for the source attempt and `mapped_candidate` for the proposed combination.
 Only the attempt history and selected result establish what ran.
 
-With `save_all_states=True`, local multi-GPU maxmemory can rebuild an
+With `save_all_states=True`, local and external multi-GPU maxmemory can rebuild an
 append-only Batch hash index from the retained rank archives. It needs
 the same graph, ownership intervals, native row representation and a
 sealed archive covering every completed layer. The new plan can change
@@ -450,8 +450,10 @@ written again, so the disk budget must allow both generations.
 `capacity_recovery.mode = ARCHIVE_CHECKPOINT` and
 `archive_restored_through_depth` identify a selected restored attempt.
 Its time includes import and cannot certify a fresh traversal rate.
-Counts-only runs, different ownership, rolling history and external
-ranks still restart from the seed. This recovery is scoped to a live
+External ranks read their own retained directories. All ranks must agree
+on the original ownership intervals after live memory admission.
+Counts-only runs, different ownership and rolling history still restart
+from the seed. This recovery is scoped to a live
 request and does not load arbitrary user-supplied archives.
 
 In the [two-GPU import comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6b74276e3b8b9c88af0f3b760dff56f796502a2b/docs/acceptance/2026-12-18-hash-restore),
