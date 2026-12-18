@@ -59,7 +59,7 @@ def test_local_path_replay_requires_unanimous_drained_memory_vote(tmp_path, monk
         root.mkdir()
         if len(admissions) > 1:
             assert root.parent == output / "mapped-index"
-            assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
+            assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "1024"
             reply = _nearest(found=True) if not window else dict(
                 status="COMPLETE", stop_reason=None, graph_completed_through_depth=1,
                 lineage_peak_bytes=8, lineage_csr_bytes=8, layer_rows=[1 - rank, rank],
@@ -136,11 +136,14 @@ def test_local_path_replay_requires_unanimous_drained_memory_vote(tmp_path, monk
     assert admissions == [None, str(16 << 20)]
     assert result["status"] == "COMPLETE" and history["selected_attempt"] == 1
     assert "requested_queue_cap_rows" not in first
-    assert history["attempts"][1]["requested_queue_cap_rows"] == 2048
+    assert first["admitted_queue_rows"] == 2048
+    assert history["attempts"][1]["requested_queue_cap_rows"] == 1024
     assert "path_packet_plan" not in first
     geometry = history["attempts"][1]["path_packet_plan"]
-    assert geometry["planned_batch_parents"] == geometry["producer_capacity_rows"] == 4096
-    assert geometry["planned_queue_rows"] == geometry["admitted_queue_rows"] == 2048
+    assert geometry["planned_batch_parents"] == 4096
+    assert geometry["producer_capacity_rows"] == 2048
+    assert geometry["planned_queue_rows"] == 2048
+    assert geometry["admitted_queue_rows"] == 1024
     if window:
         assert path_capacity.window_root(output, result) == output / "mapped-index"
     else:
