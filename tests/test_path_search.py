@@ -26,6 +26,40 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("pyarrow")
 
 
+@pytest.mark.parametrize("mode", ["nearest", "window"])
+def test_joint_sign_exclusion_before_gpu_launch(tmp_path, mode):
+    # Each block can realize either sign, but no word changes just one sign.
+    start = list(range(16))
+    cycle = [*range(1, 8), 0, *range(9, 16), 8]
+    swap = [1, 0, *range(2, 8), 9, 8, *range(10, 16)]
+    graph = GraphDefinition.permutation([cycle, swap, start], start)
+    odd = [1, 0, *range(2, 16)]
+    crossed = [8, *range(1, 8), 0, *range(9, 16)]
+    with open_session(gpus=2) as session:
+        result = session.solve(graph, targets=[odd, crossed], output=tmp_path / mode, goal_mode=mode)
+    assert result.status == "UNREACHABLE" and not list(result.iter_paths())
+    assert result.report["domain_exclusion"] == dict(
+        kind="component_multisets_and_signs", blocks=2, signed_blocks=2,
+        sign_rank=1, multiset_mismatches=1, excluded_targets=2)
+    assert result.report["d_min"] is None
+    from multigpubfs.path_invariants import outside_path_domain
+    assert outside_path_domain(graph, [odd, swap], lambda: None) is None
+    repeated = GraphDefinition.permutation([cycle, swap], start[:8]+[9]*8)
+    assert outside_path_domain(repeated, [odd[:8]+[9]*8], lambda: None) is None
+
+
+@pytest.mark.parametrize("q", [7, 8])
+def test_matrix_invariant_excludes_only_outside_targets(q):
+    from multigpubfs.path_invariants import outside_path_domain
+
+    # A common translation and scaling preserve equality of the two entries.
+    moves = [([1,0,1, 0,1,1, 0,0,1],q), ([2,0,0, 0,2,0, 0,0,1],q)]
+    graph = GraphDefinition.matrix(3, 1, moves, [0,0,1])
+    proof = outside_path_domain(graph, [(1,2,1), (q,q,1)], lambda: None)
+    assert proof["dimension"] == 1 and proof["excluded_targets"] == 2
+    assert outside_path_domain(graph, [(1,2,1), (2,2,1)], lambda: None) is None
+
+
 def _fixture():
     return GraphDefinition.permutation([[1, 2, 0], [1, 0, 2], [1, 2, 0]], [0, -1, -1])
 

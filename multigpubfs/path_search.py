@@ -1028,6 +1028,20 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count)
+    if not options and targets:
+        from .path_invariants import outside_path_domain
+
+        def check():
+            if deadline is not None and perf_counter() >= deadline:
+                raise _Stopped("TIME_LIMIT")
+
+        try:
+            exclusion = outside_path_domain(graph, targets, check)
+            check()
+        except _Stopped:
+            return deadline, {"_selection_timed_out": True}
+        if exclusion is not None:
+            options = {"_domain_exclusion": exclusion}
     if not options and mode == "nearest" and targets and (deadline is None or perf_counter() < deadline):
         from .marker_path import marker_path
 
@@ -1480,6 +1494,7 @@ def solve(
     lineage_cache_bytes=8 << 20, native=None, _native_receipt=None, _started=None, _native_window_data=None,
     _native_window_files=None, _output_reserved=False, _analytic_xor=None, _analytic_swap=False,
     _analytic_product=None, _analytic_stars=None, _selection_timed_out=False, _marker_distance=None,
+    _domain_exclusion=None,
 ):
     """Search exact states with NVIDIA CUDA and write a streamed path artifact.
 
@@ -1510,6 +1525,7 @@ def solve(
         "analytic_swap_path" if _analytic_swap else
         "analytic_star_transpositions" if _analytic_stars is not None else
         _analytic_product.backend if _analytic_product is not None else
+        "analytic_domain_exclusion" if _domain_exclusion is not None else
         "execution_selection" if _selection_timed_out else None
     )
     # Analytic solvers use the certified start orbit directly. In particular,
@@ -1611,6 +1627,9 @@ def solve(
             try:
                 if _selection_timed_out:
                     raise _Stopped("TIME_LIMIT")
+                elif _domain_exclusion is not None:
+                    check()
+                    report.update(status="UNREACHABLE", domain_exclusion=_domain_exclusion)
                 elif _analytic_xor is not None:
                     _run_analytic_xor(_analytic_xor, graph, active_targets, check, report, writer)
                 elif _analytic_swap:
