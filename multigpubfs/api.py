@@ -1667,6 +1667,28 @@ class BfsSession:
                             def resident_setup(key, end):
                                 nonlocal pilot_selection
 
+                                # A complete first archive may become the public result.
+                                # Use the session's idle ranks so the next request inherits
+                                # their communicator. A domain bound is not a depth proof.
+                                if (first_probe_pending and not single_export and key == "current"
+                                        and allow_selected_only and save_all_states and not safe_fallback
+                                        and len(devices) > 1 and admitted.get(key) is True
+                                        and configurations[key].memory.backend == "segmented24"
+                                        and resident_inventory and end - time.monotonic() >= 10):
+                                    from .execution_selection import _small_action_screen
+
+                                    settings = prepare[key]()
+                                    warmed = resident_inventory[0].get("nccl_warmed")
+                                    if (warmed is False and not settings.get(_PACKET_ADDR)
+                                            and settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"
+                                            and _small_action_screen(graph, archive=True)):
+                                        group = generic_session.owner_pilot_selection(
+                                            native, devices, settings, resident_inventory, warmed=warmed)
+                                        if group:
+                                            pilot, fresh = resident_inventory_for(
+                                                group, settings, end, require_warm=warmed)
+                                            return replace(pilot, bounded_archive=True), fresh
+
                                 # A stand-alone first probe can return the complete
                                 # result. Borrow the existing communicator without
                                 # replacing the pinned selection for later cohorts.

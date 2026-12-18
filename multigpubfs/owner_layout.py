@@ -448,6 +448,7 @@ class _ResidentOwnerPilot:
     save_all_states: bool = False
     enumerated_archive_depth: int | None = None
     direct_archive: bool = False
+    bounded_archive: bool = False
 
 
 def select_local_owner(graph, native, env, baseline, command, directory, preset, deadline, *, relative_order=False):
