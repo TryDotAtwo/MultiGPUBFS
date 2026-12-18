@@ -27,7 +27,7 @@ def test_synchronized_terminal_evidence(tmp_path):
     restored = restore_traversal_result(graph, native, tmp_path, report, proof)
     actual = read_terminal_evidence(tmp_path, restored)
     assert actual["graph_digest"] == graph.digest()
-    assert [sorted(map(tuple, actual[k])) for k in ("previous_small", "current")] == graph.exact_layers(6)[-2:]
+    assert [sorted(actual[k]) for k in ("previous_small", "current")] == graph.exact_layers(6)[-2:]
 
 
 def _graph(modulo=6, columns=(1, 2, 3)):
