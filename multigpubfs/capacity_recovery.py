@@ -829,8 +829,12 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         )
     # Keep this candidate out of startup pilots and external ranks. Probe
     # live resources only if the resident alternatives have not finished.
+    # A retired pre-seed refusal has no rank report yet. Use the requested
+    # geometry until the first sealed attempt supplies the actual world.
+    split_world = world if report is None else report.get("world")
     split = (save_all_states and archive_env is not None and archive_graph is not None
-             and readmit is not None and capacity_stop(report)
+             and readmit is not None and split_world
+             and (preseed_error is not None or capacity_stop(report))
              and TMPFS_HISTORY_ARM not in configs)
     if split:
         before_disk = next((i for i, name in enumerate(pending) if name in COLD_HISTORY_MEDIA), len(pending))
@@ -845,7 +849,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             break
         if split and candidate == TMPFS_HISTORY_ARM:
             arm, split_refusal = _split_archive_arm(
-                archive_graph, capabilities or {}, archive_env, output.parent, report["world"],
+                archive_graph, capabilities or {}, archive_env, output.parent, split_world,
             )
             if arm is None:
                 continue
