@@ -437,6 +437,23 @@ memory check on every rank. Inspect `capacity_recovery.workspace.observed_on`
 for the source attempt and `mapped_candidate` for the proposed combination.
 Only the attempt history and selected result establish what ran.
 
+With `save_all_states=True`, local multi-GPU maxmemory can rebuild an
+append-only Batch hash index from the retained rank archives. It needs
+the same graph, ownership intervals, native row representation and a
+sealed archive covering every completed layer. The new plan can change
+queue sizes and local shards. Each rank checks the source manifest,
+index, payload digests and ownership, and imports each layer into a
+private attempt. The ranks agree on counts before publishing a frontier.
+Generation resumes from the last imported frontier. Archive output is
+written again, so the disk budget must allow both generations.
+
+`capacity_recovery.mode = ARCHIVE_CHECKPOINT` and
+`archive_restored_through_depth` identify a selected restored attempt.
+Its time includes import and cannot certify a fresh traversal rate.
+Counts-only runs, different ownership, rolling history and external
+ranks still restart from the seed. This recovery is scoped to a live
+request and does not load arbitrary user-supplied archives.
+
 In an automatic local session on a warm multi-GPU group, a separate pilot
 needs space for its own CUDA context and routing buffers. Both presets can
 use an admitted direct plan of the requested preset on the current group
