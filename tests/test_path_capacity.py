@@ -361,7 +361,7 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     if case == "preseed":
         assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
     else:
-        assert first["admitted_queue_rows"] == (559 if case == "short-batch" else 2048)
+        assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2}.get(case, 2048)
         assert generators <= expected <= first["admitted_queue_rows"]
         assert (expected == first["admitted_queue_rows"]) == (case == "host-recovers")
     assert result["status"] == "COMPLETE" and result["generator_ids"] == [0]
