@@ -264,6 +264,14 @@ cache hits. A failed generation requires retirement acknowledgements from
 every rank before another launch. A retained worker alone does not prove
 that its communicator or allocation was reused.
 
+After a successful collective inventory refresh, rank zero can also run
+the next `graph-plan` in its idle worker. The planner receives the ordered
+inventory from every rank, including remote devices with repeated local
+ordinals. The first trial and trials after retirement use standalone
+admission. In `external_trials`, compare `admission_worker_pid` with the
+previous rank-zero worker and inspect `admission_seconds` separately from
+the BFS time. A resident planner timeout aborts the generation.
+
 Each sampled pilot rank also records `nvml` in `external_trials[].ranks[]`.
 It includes the device baseline, highest polled usage in bytes, sample
 count and status. A worker may reuse memory already present at the start
