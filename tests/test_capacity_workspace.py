@@ -36,6 +36,18 @@ def test_archive_checkpoint_only_binds_verified_compatible_trial(tmp_path):
         report["segment_memory_by_rank"][1]["archive_restored_through_depth"] = 1
         assert attempt_record("retry", report)["archive_restored_through_depth"] == 1
     assert "archive_checkpoint" not in config()
+    remote = tmp_path / "worker-1" / "retained" / "result"
+    report["state_archive"]["ranks"][1]["path"] = str(remote / "rank-1/states-all/manifest.json")
+    with _archive_retry_source(tmp_path, report, lambda: True, arms["current"], {}, external=True):
+        # Live device capacities determine final external cuts after the planner.
+        shared = config(owner_cuts=[0, 2, 1 << 32])
+        assert "archive_checkpoint" not in shared
+        source = shared["external_archive_checkpoint"]
+        assert source["root"] == [str(tmp_path.resolve()), str(remote)]
+        assert source["owner_cuts"] == cuts
+        report["state_archive"]["ranks"][1]["path"] = str(remote / "rank-0/states-all/manifest.json")
+        with pytest.raises(RuntimeError, match="ARCHIVE_LOCATION"):
+            config()
 
 
 def _workspace_case():

@@ -1622,7 +1622,7 @@ class Cluster:
         from .capacity_recovery import (
             annotate_recovery, archive_restart_eligible, archive_retry_guard, attempt_record, capacity_stop, check_overlap,
             check_recovery_reference, counts_retry_evidence, preseed_attempt, preseed_candidates, recovery_portfolio,
-            extend_hash_workspace,
+            extend_hash_workspace, _archive_retry_source,
             recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
@@ -1759,7 +1759,9 @@ class Cluster:
             with counts_retry_evidence(attempts, key, execution["selected"], report, evidence_output,
                                        stage="RETRY", archive_guard=archive_guard):
                 try:
-                    trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
+                    # Only rank zero builds the shared native launch document.
+                    with _archive_retry_source(output, report, archive_guard, configs[key], env, external=True):
+                        trial = launch(key, target, live, proposal["token"], proposal["seconds"], quota)
                 except NativeGraphAdmissionError as error:
                     # A race with live pressure is recoverable only when the native
                     # store agreed on the same pre-seed refusal and drained every rank.
@@ -1852,8 +1854,7 @@ class Cluster:
                 if str(error) != f"DISTRIBUTED_PEER_ERROR: {preseed_error}":
                     raise
             raise preseed_error
-        receipt = annotate_recovery(report, attempts)
-        receipt["selected"] = execution["selected"]
+        receipt = annotate_recovery(report, attempts, selected=execution["selected"])
         if first_publication is not None:
             receipt["first_archive_publication"] = first_publication
         if workspace:

@@ -1319,8 +1319,14 @@ struct WindowRequest {
     disk_budget: u64,
 }
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum ArchiveRoots {
+    Local(std::path::PathBuf),
+    External(Vec<std::path::PathBuf>),
+}
+#[derive(serde::Deserialize, serde::Serialize)]
 struct ArchiveCheckpoint {
-    root: std::path::PathBuf,
+    root: ArchiveRoots,
     graph_digest: String,
     layer_sizes: Vec<u64>,
     manifests: Vec<String>,
@@ -1328,7 +1334,7 @@ struct ArchiveCheckpoint {
 }
 #[derive(serde::Deserialize)]
 struct Launch {
-    #[serde(default)]
+    #[serde(default, alias = "external_archive_checkpoint")]
     archive_checkpoint: Option<ArchiveCheckpoint>,
     #[serde(default)]
     online_size_tuning: bool,
@@ -2403,20 +2409,29 @@ fn run_segmented(
     let mut checkpoint = None;
     if let Some(source) = &launch.archive_checkpoint {
         // All ranks agree before staging any part of the retained generation.
-        let eligible = archive.is_some()
+        let root = match &source.root {
+            ArchiveRoots::Local(root) => Some(root),
+            ArchiveRoots::External(roots) if roots.len() == rank_plan.world as usize => {
+                roots.get(rank as usize)
+            }
+            _ => None,
+        };
+        let eligible = root.is_some_and(|path| path.is_absolute())
+            && archive.is_some()
             && launch.profile_max_layers.is_none()
-            && launch.segmented_owner_weights.is_none()
             && alphabet.is_none()
             && hash_bits == 64
             && source.graph_digest == launch.graph_digest
             && source.manifests.len() == rank_plan.world as usize
             && source.layer_sizes.len() > 1
-            && launch.owner_cuts.as_ref() == Some(&source.owner_cuts)
+            && bfs.checkpoint_cuts_match(launch.owner_cuts.as_deref(), &source.owner_cuts)
             && bfs.supports_hash_restore();
         if bfs.collective_stop(u32::from(!eligible))? == 0 {
             let opened = (|| -> Result<_> {
                 let mut reader = crate::state_archive::checkpoint::Reader::open(
-                    &source.root.join(format!("rank-{rank}")),
+                    &root
+                        .ok_or("STATE_ARCHIVE_CHECKPOINT_ROOT")?
+                        .join(format!("rank-{rank}")),
                     &source.manifests[rank as usize],
                     &launch.graph_digest,
                     rank,

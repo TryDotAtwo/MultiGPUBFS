@@ -497,7 +497,7 @@ def attempt_record(key, report):
     return attempt
 
 
-def annotate_recovery(report, attempts):
+def annotate_recovery(report, attempts, *, selected=None):
     """Keep the public capacity result separate from timing and pilot evidence."""
     receipt = dict(status="COMPLETE" if report["status"] == "COMPLETE" else "INCOMPLETE",
                    mode="RESTART_FROM_SEED", attempts=list(attempts), speed_status="UNVERIFIED",
@@ -505,6 +505,12 @@ def annotate_recovery(report, attempts):
     archive = report.get("state_archive")
     if isinstance(archive, dict) and "completed_through_depth" in archive:
         receipt["archive_completed_through_depth"] = archive["completed_through_depth"]
+    if selected is not None:
+        receipt["selected"] = selected
+        winning = next((row for row in attempts if row["candidate"] == selected), {})
+        if "archive_restored_through_depth" in winning:
+            receipt.update(mode="ARCHIVE_CHECKPOINT",
+                           archive_restored_through_depth=winning["archive_restored_through_depth"])
     report["capacity_recovery"] = receipt
     return receipt
 
@@ -513,13 +519,13 @@ _archive_source = ContextVar("archive_source", default=None)
 
 
 @contextmanager
-def _archive_retry_source(output, report, guard, arm, env):
+def _archive_retry_source(output, report, guard, arm, env, *, external=False):
     """Expose one sealed generation only inside this synchronous local trial."""
     source = None
     if (guard is not None and report is not None and arm.memory.backend == "segmented24"
             and arm.memory.strategy == "batch" and not arm.memory.workers.affine_packed
             and arm.memory.workers.cold_history is None and "MGBFS_SEGMENT_TEST_HASH_BITS" not in (env or {})):
-        source = (output, report, guard)
+        source = (output, report, guard, external)
     token = _archive_source.set(source)
     try:
         yield
@@ -532,7 +538,7 @@ def bind_archive_checkpoint(config):
     source = _archive_source.get()
     if source is None:
         return
-    output, report, guard = source
+    output, report, guard, external = source
     world = report.get("world")
     cuts = report.get("owner_cuts")
     memory = report.get("segment_memory_by_rank")
@@ -545,18 +551,34 @@ def bind_archive_checkpoint(config):
             or archive.get("archive_status") != "INCOMPLETE"
             or not isinstance(sizes, list) or len(sizes) < 2 or sizes != report.get("layer_sizes")
             or not isinstance(ranks, list) or len(ranks) != world
-            or not isinstance(cuts, list) or len(cuts) != world + 1 or cuts != config.get("owner_cuts")
+            or not isinstance(cuts, list) or len(cuts) != world + 1 or not config.get("owner_cuts")
+            or not external and cuts != config["owner_cuts"]
             or any(type(c) is not int for c in cuts) or cuts[0] != 0 or cuts[-1] != 1 << 32
             or any(a >= b for a, b in zip(cuts, cuts[1:]))
             or not isinstance(memory, list) or len(memory) != world
-              or any(row.get("rank") != i or row.get("resident_codec") != "unpacked-soa"
+            or any(row.get("rank") != i or row.get("resident_codec") != "unpacked-soa"
                    or row.get("admitted_owner_cuts", cuts) != cuts for i, row in enumerate(memory))):
         return
     if not guard():
         raise RuntimeError("CAPACITY_RECOVERY_CHECKPOINT_CHANGED")
-    config["archive_checkpoint"] = dict(root=str(Path(output).resolve()), graph_digest=config["graph_digest"],
-                                        layer_sizes=list(sizes), manifests=[r["manifest_sha256"] for r in ranks],
-                                        owner_cuts=list(cuts))
+    root = str(Path(output).resolve())
+    field = "archive_checkpoint"
+    if external:
+        # The publication protocol relocates rank zero only. Other ranks
+        # retain their own immutable generation, possibly on another host.
+        from .traversal_receipt import _RANK_MANIFEST, _rank_location
+
+        roots = [root]
+        for i, row in enumerate(ranks[1:], 1):
+            manifest = _rank_location(Path(root), row["path"])
+            if (not manifest.is_absolute() or ".." in manifest.parts
+                    or manifest.parts[-3:] != (f"rank-{i}", *Path(_RANK_MANIFEST).parts)):
+                raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_LOCATION")
+            roots.append(str(manifest.parents[2]))
+        root = roots
+        field = "external_archive_checkpoint"
+    config[field] = dict(root=root, graph_digest=config["graph_digest"], layer_sizes=list(sizes),
+                         manifests=[r["manifest_sha256"] for r in ranks], owner_cuts=list(cuts))
 
 
 def archive_retry_guard(output, report, graph_digest, *, locator=None):
@@ -1051,12 +1073,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         if blocked:
             preseed_error.capacity_blocked = blocked
         raise preseed_error
-    receipt = annotate_recovery(report, attempts)
-    receipt["selected"] = key
-    winning = next((row for row in attempts if row["candidate"] == key), {})
-    if "archive_restored_through_depth" in winning:
-        receipt.update(mode="ARCHIVE_CHECKPOINT",
-                       archive_restored_through_depth=winning["archive_restored_through_depth"])
+    receipt = annotate_recovery(report, attempts, selected=key)
     if workspace:
         receipt["workspace"] = workspace
     if blocked:

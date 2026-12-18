@@ -2,6 +2,12 @@
 use super::*;
 
 impl SegmentedDistributedBfs {
+    // External workers may replace the planner's cuts after exchanging
+    // actual device capacities. Compare the map installed by the arena.
+    pub(crate) fn checkpoint_cuts_match(&self, requested: Option<&[u64]>, prior: &[u64]) -> bool {
+        requested.is_some() && self.admitted_owner_cuts.as_deref().or(requested) == Some(prior)
+    }
+
     pub(crate) fn supports_hash_restore(&self) -> bool {
         self.strategy == SegmentStrategy::Batch
             && self.layout.banks == 1
