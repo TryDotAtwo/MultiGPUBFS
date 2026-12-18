@@ -12,6 +12,48 @@ from multigpubfs.network_control import ControlStore
 from multigpubfs.process_control import ProfileBudgetExpired
 
 
+def test_collective_planner_preserves_remote_inventory_and_retires_on_timeout(tmp_path):
+    import json
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    rows = [dict(device=0, free_bytes=n, nccl_warmed=True, additional_reserve_bytes=4096)
+            for n in (4000000, 2000000)]
+    calls = []
+
+    def submit(command, args, env):
+        assert command == "graph-plan"
+        assert json.loads(Path(args[1]).read_text()) == rows
+        assert args[2:] == ["3", "auto", "512"]
+        assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == "4096"
+        calls.append(command)
+
+        def wait(seconds):
+            if len(calls) > 1:
+                raise subprocess.TimeoutExpired("generic resident job", seconds)
+            return 0
+
+        return SimpleNamespace(wait=wait, response={"result": {"batch": 512}})
+
+    process = SimpleNamespace(poll=lambda: None, kill=lambda: calls.append("kill"), wait=lambda **kw: 0)
+    cluster = SimpleNamespace(worker=SimpleNamespace(submit=submit, process=process),
+                              _close_worker=lambda: calls.append("closed"))
+    trials = external_pilots.ResidentTrials(cluster, "native", rows, rows)
+    assert trials.planner is None
+    assert trials.commit([dict(_resident_inventory=row) for row in rows])
+
+    def query():
+        return distributed_launch._execution_graph_plan(
+            "native", {}, tmp_path / "graph.json", tmp_path, trials.live, 3, 512,
+            raise_refusal=True, collective_query=trials.graph_plan)
+
+    assert query() == {"batch": 512}
+    with pytest.raises(RuntimeError, match="EXTERNAL_RESIDENT_PLAN_TIMEOUT_NO_RESTART"):
+        query()
+    assert trials.planner is None and calls == ["graph-plan", "graph-plan", "kill", "closed"]
+
+
 def test_peer_timeout_retires_both_resident_workers_before_next_launch():
     retired = "resident/trial-1/retired/"
     waiting_for_peer = Event()

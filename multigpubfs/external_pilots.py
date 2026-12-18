@@ -43,6 +43,30 @@ class ResidentTrials:
         self.native = native
         self.live = inventory
         self.cold = cold
+        self.planner = None
+
+    def graph_plan(self, command, env):
+        """Submit the collective inventory unchanged, including remote ordinals."""
+        from .generic_session import _expected_plan_rejection
+        from .process_control import profile_timeout, startup_timeout
+
+        worker = self.planner
+        if worker is None or worker is not self.cluster.worker:
+            raise RuntimeError("EXTERNAL_PLAN_GENERATION_CHANGED")
+        timeout = profile_timeout(startup_timeout(env))
+        job = worker.submit("graph-plan", command[2:], env)
+        try:
+            code = job.wait(timeout)
+        except subprocess.TimeoutExpired as error:
+            # An outstanding plan still owns the inventory file. Abort the
+            # group instead of letting the next trial overwrite that file.
+            self.retire(time.perf_counter() + _CHILD_KILL_GRACE_SECONDS)
+            raise RuntimeError("EXTERNAL_RESIDENT_PLAN_TIMEOUT_NO_RESTART") from error
+        if code:
+            if _expected_plan_rejection(job):
+                raise NativeGraphAdmissionError("EXTERNAL_RESIDENT_PLAN_REFUSED", job.response["error"])
+            raise RuntimeError(f"EXTERNAL_RESIDENT_PLAN_FAILED: {job.response!r}")
+        return subprocess.CompletedProcess(command, 0, json.dumps(job.response["result"]), "")
 
     def snapshot(self, report, env, device, cutoff):
         if (not report or _UNAVAILABLE in report or PILOT_ADMISSION_REFUSAL in report
@@ -60,6 +84,7 @@ class ResidentTrials:
             return
 
     def commit(self, reports):
+        self.planner = None
         self.live = self.cold
         snapshots = [(report or {}).pop("_resident_inventory", None) for report in reports]
         if len(snapshots) != len(self.cold):
@@ -74,9 +99,11 @@ class ResidentTrials:
         if len({row["additional_reserve_bytes"] for row in snapshots}) != 1:
             return False
         self.live = snapshots
+        self.planner = getattr(self.cluster, "worker", None)
         return True
 
     def retire(self, deadline):
+        self.planner = None
         # A peer may be gone, so a graceful NCCL destructor cannot be relied
         # upon. Never acknowledge retirement until the worker process is gone.
         worker = self.cluster.worker
@@ -373,6 +400,9 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         lease_reference = time.perf_counter()
         try:
             candidate = admit_cold(variant, planning_end)
+            planner = getattr(resident, "planner", None)
+            if planner is not None:
+                trace["admission_worker_pid"] = planner.process.pid
         except NativeGraphAdmissionError as error:
             trace["admission"] = error.native_code
             if not selector_deadlines:

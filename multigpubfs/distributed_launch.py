@@ -199,15 +199,19 @@ def _with_local_path_peak(receipt, sample, world):
     return dict(receipt, production_gpu_memory=peak) if peak else receipt
 
 
-def _execution_graph_plan(native, env, graph_path, directory, inventory, shards, batch=None, *, raise_refusal=False):
+def _execution_graph_plan(native, env, graph_path, directory, inventory, shards, batch=None, *,
+                          raise_refusal=False, collective_query=None):
     inventory_path = directory / 'execution-inventory.json'
     inventory_path.write_text(json.dumps(inventory), encoding='utf-8')
     command = [str(native), 'graph-plan', str(graph_path), str(inventory_path), str(shards), 'auto']
     if batch is not None:
         command.append(str(batch))
     try:
-        query = native_query(command, env=_match_resident_reserve(env, inventory),
-                             capture_output=True, text=True, resident=False)
+        matched = _match_resident_reserve(env, inventory)
+        if collective_query is None:
+            query = native_query(command, env=matched, capture_output=True, text=True, resident=False)
+        else:
+            query = collective_query(command, matched)
     except RuntimeError as error:
         if not str(error).startswith('NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated'):
             raise
@@ -745,8 +749,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 shards, batch = pin['shards'], pin['batch']
             def query(count):
                 available = resident.live if resident is not None else cold
+                options = {}
+                if resident is not None and resident.planner is not None:
+                    options['collective_query'] = resident.graph_plan
                 return _execution_graph_plan(native, env, definition, directory, available, count, batch,
-                                             raise_refusal=True)
+                                             raise_refusal=True, **options)
 
             with profile_budget(time.monotonic() + max(0.0, cutoff - time.perf_counter())):
                 if shards is None:
