@@ -1430,12 +1430,11 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # that answer. Capture and publication still verify all rank manifests.
     held_external_archive = (contract == "STATE_ARCHIVE" and candidate == "balanced_default"
                              and type(external_trial) is int and external_trial == 0)
-    # A complete local archive also satisfies the capacity request. For
-    # small answers, skip further probes when setup alone costs another
-    # full traversal. The capture callback must still verify every rank.
-    small_local_archive = (contract == "STATE_ARCHIVE" and external_trial is None
-                           and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
-    ratio = 1 if held_external_archive or small_local_archive else _LAUNCH_OVERHEAD_RATIO
+    # Both result contracts can retain a small, complete first answer.
+    # The capture callback still verifies the archive or terminal states.
+    small_local = (contract in _CAPACITY_COMPLETIONS and external_trial is None
+                   and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
+    ratio = 1 if held_external_archive or small_local else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
@@ -4582,21 +4581,47 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
                 selected=min(means, key=means.get), repeat=repeat)
 
 
-def _small_permutation_screen(graph):
-    """Bound emitted work by the full multiset, without assuming reachability."""
+def _small_action_screen(graph):
+    """Bound candidate work without assuming the entire domain is reachable."""
     from collections import Counter
     from math import comb
 
-    if (graph.state_elements > 256 or graph.generator_count > 256
-            or graph.action["kind"] != "permutation"):
+    if graph.state_elements > 256 or graph.generator_count > 256:
+        return False
+    limit = min(_SMALL_COMPLETE_STATE_LIMIT, 4 * _SMALL_COMPLETE_STATE_LIMIT // graph.generator_count)
+    if graph.action_kind == "matrix":
+        # Limit the copy and inspection of square generator matrices.
+        if graph.state_elements ** 2 * graph.generator_count > 1 << 18:
+            return False
+        action, seed = graph.action, graph.start
+        moves = action["generators"]
+        rows, cols = action["rows"], action["cols"]
+        modulus = max(g["modulo"] for g in moves)
+        states, outside = 1, False
+        for i in range(rows):
+            unit = [int(j == i) for j in range(rows)]
+            unchanged = all(g["matrix"][i*rows:(i+1)*rows] == unit for g in moves)
+            for x in seed[i*cols:(i+1)*cols]:
+                if unchanged and all(not g["modulo"] or x % g["modulo"] == x for g in moves):
+                    continue
+                # After any modular step every varying entry is in
+                # [0,max_mod), even if multiplication wrapped first.
+                if any(not g["modulo"] for g in moves):
+                    return False
+                states *= modulus
+                outside |= not 0 <= x < modulus
+                if states > limit:
+                    return False
+        return states + int(outside) <= limit
+    if graph.action_kind != "permutation":
         return False
     states, width = 1, 0
     for count in Counter(graph.start).values():
         width += count
         states *= comb(width, count)
-        if states > _SMALL_COMPLETE_STATE_LIMIT:
+        if states > limit:
             return False
-    return states * graph.generator_count <= 4 * _SMALL_COMPLETE_STATE_LIMIT
+    return True
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -4665,7 +4690,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # layer 32. Never extend a requested depth or the screening deadline.
     if (preset == "maxmemory" and not has_certified_extension
             and (capture_archive if save_all_states else capture_counts) is not None
-            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_permutation_screen(graph)):
+            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     screen_candidates = (
         _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe,

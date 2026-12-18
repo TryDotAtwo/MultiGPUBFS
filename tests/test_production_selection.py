@@ -416,16 +416,32 @@ def test_maxmemory_complete_result_needs_a_fresh_launch_cost_witness(contract, r
         assert policy["execution_comparison_scope"] == "UNVERIFIED"
 
 
-def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp_path, monkeypatch):
+def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
+    from multigpubfs import GraphDefinition
+    from multigpubfs.execution_selection import _small_action_screen
+
+    def fits(start, moduli):
+        moves = [([1, 1, 0, 1], m) for m in moduli]
+        return _small_action_screen(GraphDefinition.matrix(2, 1, moves, start))
+
+    assert fits([0, 1], [65536, 7])
+    assert not fits([-1, 1], [65536, 7])
+    assert not fits([0, 7], [65536, 7])
+    assert not fits([0, 1], [65536, 0])
+    assert not fits([0, 1], [65536] * 5)
+
+
+@pytest.mark.parametrize("n,wall", [(131101, 3.0), (32797, 0.2)])
+def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp_path, monkeypatch, n, wall):
     from hashlib import sha256
     from time import monotonic
     from multigpubfs import GraphDefinition, execution_selection
 
-    n = 131101
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
     # Zero is the root. Only one one-bit integer is new at depth one.
-    sizes = [1] + [1 << i for i in range(17)] + [29]
-    snapshot = json.dumps({"current": [[x, 1] for x in range(131072, n)]}).encode()
+    bits = n.bit_length() - 1
+    sizes = [1] + [1 << i for i in range(bits)] + [29]
+    snapshot = json.dumps({"current": [[x, 1] for x in range(1 << bits, n)]}).encode()
     clock = [monotonic()]
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
     calls = []
@@ -434,7 +450,7 @@ def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp
         calls.append(key)
         directory.mkdir()
         (directory / "states.json").write_bytes(snapshot)
-        clock[0] += 3.0
+        clock[0] += wall
         return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
                     graph_digest=graph.digest(), states_sha256=sha256(snapshot).hexdigest(), bfs_seconds=0.07)
 

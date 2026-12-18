@@ -33,6 +33,8 @@ class GraphDefinition:
  @property
  def start(self):return copy.deepcopy(self._data['start'])
  @property
+ def action_kind(self):return self._data['action']['kind']
+ @property
  def action(self):return copy.deepcopy(self._data['action'])
  @property
  def generator_names(self):return list(self._data['generator_names'])
