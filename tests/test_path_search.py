@@ -3057,8 +3057,10 @@ def test_native_maxmemory_preflight_does_not_guess_from_error_text(tmp_path, mon
     assert not (tmp_path / "report.json").exists()
 
 
-@pytest.mark.parametrize("peer_disk_refusal", [False, True])
-def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypatch, peer_disk_refusal):
+@pytest.mark.parametrize("preset,peer_disk_refusal", [
+    ("maxmemory", False), ("maxmemory", True), ("balanced", True),
+])
+def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypatch, preset, peer_disk_refusal):
     from multigpubfs import cluster, distributed_launch, host_memory
     from multigpubfs.path_window_files import _committed_files
 
@@ -3096,7 +3098,8 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
         monkeypatch.setenv("RANK", str(rank))
         replies.append(distributed_launch.run_external(
             graph, tmp_path / f"rank-{rank}", devices=(0,), native="mgbfs", autotune=False,
-            native_env={"MGBFS_GENERIC_PATH_MAXMEMORY": "1"}, shards=1, capacity=None, max_seconds=None,
+            native_env={"MGBFS_GENERIC_PATH_MAXMEMORY": "1"} if preset == "maxmemory" else {},
+            shards=1, capacity=None, max_seconds=None,
             path_targets=[(1, 0)], path_bidirectional=True,
             path_window={"min_length": 1, "max_length": 3, "disk_budget": 1000},
             path_window_d_min=1,
@@ -3105,7 +3108,7 @@ def test_external_window_preflight_broadcasts_empty_coverage(tmp_path, monkeypat
     assert not any(list(_committed_files(item)) for item in replies[0]["ranks"])
     nearest = dict(status="COMPLETE", stop_reason=None, d_min=1, target_index=0, generator_ids=[0])
     result = path_search.solve(
-        graph, targets=[[1, 0]], output=tmp_path / "result", preset="maxmemory",
+        graph, targets=[[1, 0]], output=tmp_path / "result", preset=preset,
         goal_mode="window", direction="bidirectional", extra_steps=2, devices=("rank:0", "rank:1"),
         _native_window_data=(nearest, replies[0], tmp_path, None),
     )

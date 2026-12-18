@@ -583,8 +583,11 @@ def test_path_preseed_retry_charges_the_second_local_admission(tmp_path, monkeyp
     assert history["attempts"][1]["native_path_admission"]["launched"] is False
 
 
-@pytest.mark.parametrize("scenario", ["memory", "disk", "existing_generation"])
-def test_first_window_host_refusal_keeps_recovered_nearest(tmp_path, monkeypatch, resources, scenario):
+@pytest.mark.parametrize("preset,scenario", [
+    ("maxmemory", "memory"), ("maxmemory", "disk"), ("maxmemory", "existing_generation"),
+    ("balanced", "disk"),
+])
+def test_first_window_host_refusal_keeps_recovered_nearest(tmp_path, monkeypatch, resources, preset, scenario):
     pytest.importorskip("pyarrow")
     from multigpubfs import host_memory
 
@@ -596,6 +599,8 @@ def test_first_window_host_refusal_keeps_recovered_nearest(tmp_path, monkeypatch
         calls.append(options["_path_window"])
         if calls[-1] is None:
             output.mkdir()
+            if preset == "balanced":
+                return dict(_nearest(found=True), generator_ids=[1])
             if len(calls) == 1:
                 return _nearest()
             assert output.name == "mapped-index"
@@ -613,7 +618,7 @@ def test_first_window_host_refusal_keeps_recovered_nearest(tmp_path, monkeypatch
 
     def solve():
         return path_search.solve(
-            graph, targets=[[1, 0]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
+            graph, targets=[[1, 0]], goal_mode="window", extra_steps=2, preset=preset, output=tmp_path,
             native=("mgbfs", resources, (0, 1), True))
 
     if scenario == "existing_generation":
@@ -621,15 +626,18 @@ def test_first_window_host_refusal_keeps_recovered_nearest(tmp_path, monkeypatch
             solve()
         return
     result = solve()
-    assert len(calls) == 3 and calls[-1]["max_length"] == 3
+    assert len(calls) == (3 if preset == "maxmemory" else 2) and calls[-1]["max_length"] == 3
     report = result.report
     code = "HOST_MEMORY_ADMISSION_FAILED" if scenario == "memory" else "HOST_DISK_ADMISSION_FAILED"
     assert result.status == "INCOMPLETE" and report["stop_reason"] == code
     assert report["native_path_admission"] == dict(phase="window", launched=False, native_code=code)
     assert report["nearest_witness"] == dict(target_index=0, generator_ids=[1])
     assert report["search_confirmed_through_depth"] == report["d_min"] == 1 and report["max_length"] == 3
-    recovery = report["path_capacity_recovery"]["nearest"]
-    assert recovery["selected_attempt"] == 1 and len(recovery["attempts"]) == 2
+    if preset == "maxmemory":
+        recovery = report["path_capacity_recovery"]["nearest"]
+        assert recovery["selected_attempt"] == 1 and len(recovery["attempts"]) == 2
+    else:
+        assert not report.get("path_capacity_recovery")
     assert report["window_lineage_available_through_length"] is report["completed_through_length"] is None
     assert list(result.iter_paths()) == []
 

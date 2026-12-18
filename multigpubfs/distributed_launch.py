@@ -1855,8 +1855,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
   from .host_memory import (HostDiskAdmissionError, HostMemoryAdmissionError,
                             admit as admit_host, private_tmpfs_history, release_private_tmpfs_history)
   keep_nearest=False
-  if (path_targets is not None and path_window is not None and cluster is not None
-      and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1'):
+  # Preserving the completed nearest phase requires no retry or plan change.
+  if path_targets is not None and path_window is not None and cluster is not None:
    from .path_search import _window_after_nearest
    keep_nearest=_window_after_nearest(path_window,path_window_d_min)
   host_refusal=None

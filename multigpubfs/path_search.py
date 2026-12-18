@@ -238,8 +238,9 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                 raise
             return _path_preflight_stop(error.native_code, world, request.get("_path_window"))
 
+    keep_nearest = _window_after_nearest(options.get("_path_window"), window_d_min)
     if options["memory_preset"] != "maxmemory" or options.get("capacity") is not None:
-        return run(output, options)
+        return run(output, options, retain_proof=keep_nearest)
 
     def remaining():
         return None if deadline is None else int(deadline - perf_counter())
@@ -263,7 +264,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
             options = dict(options, max_seconds=seconds)
     first_env = env if initial is None else dict(env, **initial["env"])
     first = run(output, dict(options, _native_env=first_env, _path_deadline=deadline),
-                retain_proof=_window_after_nearest(options.get("_path_window"), window_d_min))
+                retain_proof=keep_nearest)
 
     def replay(folder, plan):
         seconds = remaining()
