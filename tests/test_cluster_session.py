@@ -1375,7 +1375,19 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(native_distribution, "native_runtime", lambda *_a, **_k: ("native", {}))
+    history_features = {}
+    if live_accepts is True:
+        from multigpubfs import host_memory
+        history_features = {"segmented_exact_cold_history_rank_budget_v1": True,
+                            "segmented_exact_cold_history_v1": True,
+                            "segmented_strategies_v1": {"batch": True, "warp": True}}
+        # The unrelated disk quota changes with the second inventory. The
+        # winning VRAM plan still needs live readmission on both ranks.
+        monkeypatch.setattr(host_memory, "cold_history_inventory", lambda *_a, **_k: {"node": "test"})
+        monkeypatch.setattr(host_memory, "cold_history_budgets", lambda rows, **_k: tuple(
+            host_memory.ColdHistoryBudget(str(tmp_path), 64 << 20, physical_free) for _ in rows))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *_: {
+        **history_features,
         "segmented_network_agreement_v1": True, "segmented_exact_exchange_v1": True,
         "graph_save_all_states_v1": archive, "graph_profile_state_archive_v1": archive,
         "graph_state_archive_rank_budget_v1": archive,

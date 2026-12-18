@@ -41,6 +41,14 @@ def _execution_hardware_key(inventory):
     return [tuple(row.get(field) for field in fields) for row in inventory]
 
 
+def _history_cache_identity(rows, separate_limits):
+    """Keep placement and capability changes in the key even for GPU winners."""
+    if not rows or not separate_limits:
+        return rows
+    limits = {"ram_bytes", "disk_bytes", "tmpfs_bytes"}
+    return [{key: value for key, value in row.items() if key not in limits} for row in rows]
+
+
 def _archive_volume(directory, env):
     """Observe this rank's output mount, without treating a job name as its identity."""
     from shutil import disk_usage
@@ -1118,9 +1126,17 @@ class Cluster:
                         label = prefix + "execution-reuse"
                         if rank == 0:
                             recipes = []
+                            # Automatic quotas fluctuate with unrelated writes. A GPU
+                            # winner does not consume them. Bind a history winner to
+                            # every rank's exact limits separately at lookup.
+                            separate_limits = (preset == "balanced" and auto_history
+                                               and not save_all_states and not tmpfs_requested)
                             for key in candidates:
                                 arm = configs[key]
                                 arm_env = arm_envs[key]
+                                if separate_limits and arm.memory.workers.cold_history is not None:
+                                    arm_env = {k: v for k, v in arm_env.items()
+                                               if k not in (*_COLD_HISTORY_ENV[1:], HISTORY_TMPFS_ENV)}
                                 if save_all_states and arm.memory.workers.cold_history is not None:
                                     # The auto SSD directory can contain the job nonce.
                                     # Do not invalidate an in-memory plan when an unselected
@@ -1135,6 +1151,7 @@ class Cluster:
                             hardware = _execution_hardware_key(inventory)
                             pressure = execution_pressure(inventory)
                             history = preflight.get("cold_history_budgets")
+                            tmpfs_history = preflight.get("tmpfs_history_budgets")
                             if volumes and history:
                                 history = [{k: v for k, v in row.items() if k != "directory"} for row in history]
                             execution_cache_key = json.dumps([
@@ -1143,13 +1160,19 @@ class Cluster:
                                 output_contract.value, [row["identity"] for row in volumes] if volumes else None,
                                 sorted(preflight["features"]), sorted(preflight["strategies"]),
                                 preflight["execution_environments"], rank_nodes,
-                                preflight.get("mapped_hash_index_budget"), bool(history) if volumes else history,
-                                preflight.get("tmpfs_history_budgets"),
+                                preflight.get("mapped_hash_index_budget"),
+                                bool(history) if volumes else _history_cache_identity(history, separate_limits),
+                                _history_cache_identity(tmpfs_history, separate_limits),
                                 preflight.get("tmpfs_history_groups"),
                                 hardware,
                             ], sort_keys=True)
                             saved = self._execution_profiles.get(execution_cache_key)
                             refusal = None
+                            if (saved is not None and separate_limits
+                                    and configs[saved["selected"]].memory.workers.cold_history is not None
+                                    and saved.get("history_limits") != (history, tmpfs_history)):
+                                refusal = "HISTORY_BUDGET_CHANGED"
+                                saved = None
                             if (saved is not None and saved["evidence"].get("scope") == "EXTERNAL_ADMISSION_PREFIX"
                                     and remote_control_seconds < SLOW_EXTERNAL_CONTROL_SECONDS):
                                 # Compare normally once the link recovers. Full
@@ -1550,6 +1573,8 @@ class Cluster:
                         "pressure": pressure,
                         "archive_rank_bytes": archive_rank_bytes,
                         "history": history if save_all_states and memory.workers.cold_history is not None else None,
+                        "history_limits": (history, tmpfs_history) if separate_limits and
+                                          configs[execution["selected"]].memory.workers.cold_history is not None else None,
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]
