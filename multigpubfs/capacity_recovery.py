@@ -836,9 +836,11 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
              and readmit is not None and split_world
              and (preseed_error is not None or capacity_stop(report))
              and TMPFS_HISTORY_ARM not in configs)
-    if split:
+    def schedule_split(pending):
         before_disk = next((i for i, name in enumerate(pending) if name in COLD_HISTORY_MEDIA), len(pending))
         pending.insert(before_disk, TMPFS_HISTORY_ARM)
+    if split:
+        schedule_split(pending)
     split_refusal = None
     archive_guard = None
     while pending:
@@ -917,12 +919,15 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 break
             if report is None and capacity_stop(result):
                 # Only now do we have actual queue and batch geometry to resize.
+                split_pending = split and TMPFS_HISTORY_ARM in pending
                 pending, workspace = recovery_portfolio(
                     result, recovery_selection(execution, candidate, arm), configs, admitted,
                     save_all_states=save_all_states, generators=generators, env=env,
                 )
                 tried = {a["candidate"] for a in attempts}
                 pending = [k for k in pending if k not in tried]
+                if split_pending:
+                    schedule_split(pending)
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 old = output.with_name(trial.parent.name + "-previous")
                 if output.exists():

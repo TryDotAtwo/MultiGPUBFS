@@ -127,7 +127,7 @@ def test_archive_retry_error_only_exposes_the_retained_generation(tmp_path, case
     assert list(iter_archived_states(output, archive, depth)) == [(depth, 1)]
 
 
-@pytest.mark.parametrize("case", ["complete", "preseed", "missing-abi", "no-guard", "wrong-quota", "wrong-volume"])
+@pytest.mark.parametrize("case", ["complete", "preseed", "replan", "missing-abi", "no-guard", "wrong-quota", "wrong-volume"])
 def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
     from multigpubfs import host_memory
     from multigpubfs.execution_selection import confirms_execution
@@ -139,7 +139,7 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
     output = tmp_path / "run"
     cap = 4 << 20
     refusal = None
-    if case == "preseed":
+    if case in {"preseed", "replan"}:
         from multigpubfs.process_control import NativeGraphAdmissionError
         refusal = NativeGraphAdmissionError("no arena", "SEGMENTED_NO_CAPACITY")
         first, expected = None, cap
@@ -158,6 +158,10 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
     arms = {"current": TraversalArm(TraversalMemory("segmented24", "batch", "base", {}), "balanced")}
     checked = []
 
+    if case == "replan":
+        dense = TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
+        arms["ranked_dense"] = TraversalArm(dense, "maxmemory", 7)
+
     def inventory(path, *, medium):
         assert case != "missing-abi"
         common = dict(directory=str(path), ram_bytes=256 << 20, node="local")
@@ -169,6 +173,9 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
                     tmpfs_grouped_cgroup_identity=None if case == "no-guard" else "a" * 64)
 
     def readmit(key, arm, quota):
+        if key == "ranked_dense":
+            assert quota == cap
+            return True, None
         assert key == TMPFS_HISTORY_ARM and quota == expected
         options, env = arm.memory.compile_launch({})
         assert options["transport"] == "exact" and arm.memory.strategy == "batch"
@@ -179,6 +186,12 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
         return True, None
 
     def restart(arm, folder, seconds, *, archive_budget):
+        nonlocal first, expected
+        if arm is arms.get("ranked_dense"):
+            first = _sealed_run(folder, 1)
+            retained = first["state_archive"]["ranks"][0]
+            expected = cap - retained["states"]["bytes"] - retained["layers"]["bytes"]
+            return first
         assert checked == [TMPFS_HISTORY_ARM] and archive_budget == expected
         if first is not None:
             assert list(iter_archived_states(output, first["state_archive"], 1)) == [(1, 1)]
@@ -199,7 +212,7 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
 
     def recover():
         return local_recovery(
-            output, first, {"selected": "current"}, arms, {"current": True}, restart,
+            output, first, {"selected": "current"}, arms, dict.fromkeys(arms, True), restart,
             deadline=None, save_all_states=True, archive_graph=graph, capabilities=features,
             preseed_error=refusal, world=1,
             archive_env={host_memory.STATE_ARCHIVE_DISK_ENV: str(cap)}, readmit=readmit,
@@ -211,7 +224,7 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
         assert list(iter_archived_states(output, first["state_archive"], 1)) == [(1, 1)]
         return
     result, selection = recover()
-    if case not in {"complete", "preseed"}:
+    if case not in {"complete", "preseed", "replan"}:
         assert not checked and result["status"] == "INCOMPLETE"
         assert result["capacity_recovery"]["split_archive_excluded"] == (
             "SPLIT_ARCHIVE_UNSUPPORTED" if case == "missing-abi" else "SPLIT_ARCHIVE_STORAGE_UNVERIFIED")
@@ -220,7 +233,8 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
     attempts = result["capacity_recovery"]["attempts"]
     if refusal:
         assert attempts[0]["stage"] == "PRE_SEED"
-    assert [row.get("archive_completed_through_depth") for row in attempts] == [None if refusal else 1, 6]
+    depths = ([None] if refusal else []) + ([1] if first else []) + [6]
+    assert [row.get("archive_completed_through_depth") for row in attempts] == depths
     assert [list(iter_archived_states(output, result["state_archive"], d)) for d in range(7)] == [
         [(d, 1)] for d in range(7)]
     confirms_execution(selection, result)
