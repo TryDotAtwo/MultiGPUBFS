@@ -651,8 +651,11 @@ This is a host-side certificate. It gives no GPU traversal rate.
 
 The selector tries at most 16 positions with a 100 ms planning allowance
 inside the query deadline. Failure to lift a word proves no impossibility.
-The ordinary search remains eligible. Explicit native requests and
-`window` enumeration keep their existing behavior.
+The ordinary search remains eligible. With automatic `maxmemory`, a
+`window` query can reuse this proof for its distance phase. In that case
+`distance_backend` identifies the proof. The native CSR phase still
+processes every original label, and only the writer can mark a length
+complete. Explicit native requests retain both native phases.
 
 For permutation paths wider than 24 positions, `maxmemory` can number the
 symbols in the start and ordered targets and split each number into bytes.

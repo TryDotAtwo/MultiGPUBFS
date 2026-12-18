@@ -2305,6 +2305,11 @@ class BfsSession:
                 self._path_ran = True
             else:
                 options["native"] = native
+                if goal_mode == "window" and target_count is not None and preset in ("maxmemory", "max_capacity"):
+                    from .marker_path import marker_path
+                    proof = marker_path(graph, targets, deadline)
+                    if proof is not None:
+                        options["_marker_distance"] = proof.window_distance(graph, targets)
                 self._release_path_memory()
                 if isinstance(native[2], tuple):
                     self._pool.release_nearest_memory()

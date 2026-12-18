@@ -2020,6 +2020,10 @@ class Cluster:
                 nearest = _empty_native_path_receipt("TIME_LIMIT")
             elif not roots:
                 nearest = _empty_native_path_receipt()
+            elif "marker_distance" in job:
+                nearest = job["marker_distance"]
+                if coordinates is not None:
+                    nearest = dict(nearest, native_path_coordinates=coordinates)
             else:
                 nearest = launch("nearest", None, None if first_budget is None else ceil(first_budget))
                 if coordinates is not None:
@@ -2056,6 +2060,7 @@ class Cluster:
             with files as owner_files:
                 return solve(graph, output=output, devices=devices, _started=started,
                              _native_window_data=(nearest, receipt, window_root, stop_reason),
+                             _marker_distance=nearest if "marker_distance" in job and first_budget != 0 and roots else None,
                              _native_window_files=owner_files,
                              _output_reserved=job.get("window_output_reserved", False), **options)
 
@@ -2240,6 +2245,12 @@ class Cluster:
         job = {"mode": "solve", "graph": graph.to_dict(), "options": options,
                "native_nearest": use_native, "native_window": use_window,
                "window_output_reserved": use_window, "executable": executable}
+        if (use_window and session._tune == "auto" and options.get("preset") in ("maxmemory", "max_capacity")
+                and path_setting is None and setting != "1" and not compact):
+            from .marker_path import marker_path
+            proof = marker_path(graph, targets, deadline)
+            if proof is not None:
+                job["marker_distance"] = proof.window_distance(graph, targets)
         if started is not None:
             # Only rank 0's process can interpret its monotonic timestamp.
             job["path_started"] = started

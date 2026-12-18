@@ -2925,6 +2925,14 @@ def test_native_forward_window_streams_csr_and_tracks_partial_length(tmp_path, m
     assert partial.report["stop_reason"] == "PATH_LIMIT"
     assert _records(partial) == {(0, (0,)): 1}
     assert len(calls) == 4
+    from multigpubfs.marker_path import marker_path
+
+    proof = marker_path(graph, targets, None).window_distance(graph, targets)
+    projected = path_search.solve(graph, output=tmp_path / "projected", _marker_distance=proof, **options)
+    assert calls[4:] == [{"max_length": 1, "disk_budget": 4096}]
+    assert projected.report["distance_backend"] == "analytic_marker_path"
+    assert projected.report["completed_through_length"] == 1
+    assert _records(projected) == _records(full)
 
 def test_native_window_consensus_rejects_missing_cut_layers():
     rank = dict(status="COMPLETE", stop_reason=None, graph_completed_through_depth=4,

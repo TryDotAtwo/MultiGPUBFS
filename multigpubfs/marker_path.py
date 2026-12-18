@@ -20,6 +20,18 @@ class MarkerPath:
             raise RuntimeError("MARKER_TARGET_MISMATCH")
         return len(self.labels), self.index, self.target, self.labels
 
+    def window_distance(self, graph, targets):
+        """Certify only the lower endpoint. No word has been emitted yet."""
+        state = graph.start
+        for label in self.labels:
+            state = graph.successor(state, label)
+        if tuple(state) != self.target or tuple(targets[self.index]) != self.target:
+            raise RuntimeError("MARKER_TARGET_MISMATCH")
+        return dict(status="COMPLETE", d_min=len(self.labels),
+                    distance_backend=self.backend, marker_start_position=self.marker_position,
+                    marker_end_position=self.marker_destination,
+                    nearest_witness=dict(target_index=self.index, generator_ids=list(self.labels)))
+
 
 def marker_path(graph, targets, deadline):
     """Track an occurrence by its original index, even for repeated values.

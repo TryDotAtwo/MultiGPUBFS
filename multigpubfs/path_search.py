@@ -938,7 +938,15 @@ def _read_native_window(root, receipt, distance, limit, target_ids, check, add, 
                           lineage_remote_read_bytes=owner_files.bytes_read)
 
 
-def _run_native_window(native, graph, targets, directory, deadline, check, add, report, flush):
+def _record_window_distance(nearest, graph, targets, check, report, marker_distance):
+    if marker_distance is not None:
+        report.update(marker_distance)
+    else:
+        _record_native_nearest(nearest, graph, targets, check, None, report)
+
+
+def _run_native_window(native, graph, targets, directory, deadline, check, add, report, flush,
+                       marker_distance=None):
     from math import ceil
     from .generic_session import nearest_receipt_generation
     from .launch import _window_shards
@@ -964,9 +972,9 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
 
     with TemporaryDirectory(prefix=".pw-", dir=directory) as temporary:
         root = Path(temporary)
-        nearest = launch(root / "nearest")
+        nearest = marker_distance or launch(root / "nearest")
         with nearest_receipt_generation(distributed=True):
-            _record_native_nearest(nearest, graph, targets, check, None, report)
+            _record_window_distance(nearest, graph, targets, check, report, marker_distance)
         distance = report["d_min"]
         if distance is not None:
             report["max_length"] = distance + report["k"]
@@ -1471,7 +1479,7 @@ def solve(
     max_output_bytes=None, distributed=None, lineage_dir=None, max_lineage_bytes=None,
     lineage_cache_bytes=8 << 20, native=None, _native_receipt=None, _started=None, _native_window_data=None,
     _native_window_files=None, _output_reserved=False, _analytic_xor=None, _analytic_swap=False,
-    _analytic_product=None, _analytic_stars=None, _selection_timed_out=False,
+    _analytic_product=None, _analytic_stars=None, _selection_timed_out=False, _marker_distance=None,
 ):
     """Search exact states with NVIDIA CUDA and write a streamed path artifact.
 
@@ -1615,7 +1623,7 @@ def solve(
                     _record_native_nearest(_native_receipt, graph, active_targets, check, add, report)
                 elif _native_window_data is not None:
                     nearest, receipt, root, window_stop_reason = _native_window_data
-                    _record_native_nearest(nearest, graph, active_targets, check, None, report)
+                    _record_window_distance(nearest, graph, active_targets, check, report, _marker_distance)
                     distance = report["d_min"]
                     if distance is not None:
                         report["max_length"] = distance + extra
@@ -1631,7 +1639,7 @@ def solve(
                     report["status"] = "UNREACHABLE"
                 elif native_window:
                     _run_native_window(native, graph, active_targets, window_lineage or output,
-                                       deadline, check, add, report, writer.flush)
+                                       deadline, check, add, report, writer.flush, _marker_distance)
                 elif native is not None:
                     _run_native_nearest(native, graph, active_targets, output, deadline, check, add, report,
                                         bidirectional=direction == "bidirectional")
