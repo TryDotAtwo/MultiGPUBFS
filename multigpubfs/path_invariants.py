@@ -22,6 +22,29 @@ def _odd(image):
     return parity
 
 
+def _pair_orbits(seed, moves, target_count, check):
+    # Every word permutes ordered pairs within these components, so even
+    # repeated labels have an invariant joint histogram on each component.
+    n = len(seed)
+    if n*n*(len(moves) + target_count + 1) > 100_000:
+        return ()
+
+    def induced():
+        for move in moves:
+            check()
+            yield [n*i + j for i in move for j in move]
+
+    orbits = position_components(n*n, induced(), check=check)
+    result = []
+    for orbit in orbits:
+        if len(orbit) < 2 or orbit[0] % n == orbit[0] // n:
+            continue
+        check()
+        pairs = [divmod(k, n) for k in orbit]
+        result.append((pairs, Counter((seed[i], seed[j]) for i, j in pairs)))
+    return result
+
+
 def _permutation(graph, targets, check):
     moves = graph.action["generators"]
     seed = graph.start
@@ -44,6 +67,8 @@ def _permutation(graph, targets, check):
         if residual:
             basis[residual.bit_length()] = residual
     mismatches = 0
+    pairs = None
+    pair_mismatches = 0
     for target in targets:
         check()
         if any(Counter(target[i] for i in block) != counts for block, counts in zip(blocks, labels)):
@@ -51,8 +76,18 @@ def _permutation(graph, targets, check):
             continue
         sign = sum(_odd({i: index[target[i]] for i in block}) << j
                    for j, (block, index) in enumerate(signed))
-        if not reduce_sign(sign):
+        if reduce_sign(sign):
+            continue
+        if pairs is None:
+            pairs = _pair_orbits(seed, moves, len(targets), check)
+        if not any(Counter((target[i], target[j]) for i, j in orbit) != counts
+                   for orbit, counts in pairs):
             return None
+        pair_mismatches += 1
+    if pair_mismatches:
+        return dict(kind="component_multisets_signs_and_pair_orbits", blocks=len(blocks),
+                    signed_blocks=len(signed), sign_rank=len(basis), multiset_mismatches=mismatches,
+                    pair_mismatches=pair_mismatches, excluded_targets=len(targets))
     return dict(kind="component_multisets_and_signs", blocks=len(blocks), signed_blocks=len(signed),
                 sign_rank=len(basis), multiset_mismatches=mismatches, excluded_targets=len(targets))
 

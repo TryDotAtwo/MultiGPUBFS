@@ -44,6 +44,9 @@ def test_joint_sign_exclusion_before_gpu_launch(tmp_path, mode):
     assert result.report["d_min"] is None
     from multigpubfs.path_invariants import outside_path_domain
     assert outside_path_domain(graph, [odd, swap], lambda: None) is None
+    even = [1, 2, 0, *range(3, 16)]
+    assert outside_path_domain(graph, [odd, even], lambda: None)["pair_mismatches"] == 1
+    assert outside_path_domain(graph, [even, cycle], lambda: None) is None
     repeated = GraphDefinition.permutation([cycle, swap], start[:8]+[9]*8)
     assert outside_path_domain(repeated, [odd[:8]+[9]*8], lambda: None) is None
 
