@@ -421,6 +421,14 @@ capacity retry. An aborted communicator cannot be reused. Check
 `execution_selection.resident_hash_plan` for both queue sizes and the
 host budget. An admission decision alone provides no speed evidence.
 
+If the first run stops before reporting usable hash queue sizes, local
+and cluster maxmemory can derive smaller queues from a later attempt.
+An admitted RAM index can be paired with those queues even when its
+original queues exhausted capacity. The combined plan needs a fresh
+memory check on every rank. Inspect `capacity_recovery.workspace.observed_on`
+for the source attempt and `mapped_candidate` for the proposed combination.
+Only the attempt history and selected result establish what ran.
+
 In an automatic local session on a warm multi-GPU group, a separate pilot
 needs space for its own CUDA context and routing buffers. Both presets can
 use an admitted direct plan of the requested preset on the current group
