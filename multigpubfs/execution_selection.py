@@ -4577,6 +4577,23 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
                 selected=min(means, key=means.get), repeat=repeat)
 
 
+def _small_permutation_screen(graph):
+    """Bound emitted work by the full multiset, without assuming reachability."""
+    from collections import Counter
+    from math import comb
+
+    if (graph.state_elements > 256 or graph.generator_count > 256
+            or graph.action["kind"] != "permutation"):
+        return False
+    states, width = 1, 0
+    for count in Counter(graph.start).values():
+        width += count
+        states *= comb(width, count)
+        if states > _SMALL_COMPLETE_STATE_LIMIT:
+            return False
+    return states * graph.generator_count <= 4 * _SMALL_COMPLETE_STATE_LIMIT
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
@@ -4638,6 +4655,13 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
+    # Keep one common depth for all screened plans. A reusable result can
+    # avoid the whole final round when the small traversal ends just past
+    # layer 32. Never extend a requested depth or the screening deadline.
+    if (preset == "maxmemory" and not has_certified_extension
+            and (capture_archive if save_all_states else capture_counts) is not None
+            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_permutation_screen(graph)):
+        screen_depth = pilot_depth or _PILOT_DEPTH
     screen_candidates = (
         _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe,
                           dense_recipes=dense_recipes)
