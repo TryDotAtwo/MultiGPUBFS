@@ -4684,14 +4684,6 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                                 pilot_depth=pilot_depth, **options)
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
-    screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
-    # Keep one common depth for all screened plans. A reusable result can
-    # avoid the whole final round when the small traversal ends just past
-    # layer 32. Never extend a requested depth or the screening deadline.
-    if (preset == "maxmemory" and not has_certified_extension
-            and (capture_archive if save_all_states else capture_counts) is not None
-            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph)):
-        screen_depth = pilot_depth or _PILOT_DEPTH
     screen_candidates = (
         _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe,
                           dense_recipes=dense_recipes)
@@ -4703,6 +4695,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if (bounded_screen and adaptive_layout_screen and preset == "balanced" and not save_all_states
             and not has_certified_extension and first_probe not in candidates and capture_counts is not None):
         product_screen = _product_screen_order(candidates, screen_candidates, dense_domains or {}, excluded)
+    screen_depth = min(pilot_depth or _PILOT_DEPTH, 32)
+    # Keep one common depth for all screened plans. A reusable result can
+    # avoid the whole final round when the small traversal ends just past
+    # layer 32. Never extend a requested depth or the screening deadline.
+    if (not has_certified_extension
+            and (preset == "maxmemory" or preset == "balanced" and not product_screen)
+            and (capture_archive if save_all_states else capture_counts) is not None
+            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph)):
+        screen_depth = pilot_depth or _PILOT_DEPTH
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
         pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(
