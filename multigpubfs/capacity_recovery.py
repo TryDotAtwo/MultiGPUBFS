@@ -1,6 +1,7 @@
 """Bounded exact retries after live memory refusal or a committed capacity stop."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -479,6 +480,13 @@ def attempt_record(key, report):
     archive = report.get("state_archive")
     if isinstance(archive, dict) and "completed_through_depth" in archive:
         attempt["archive_completed_through_depth"] = archive["completed_through_depth"]
+        restored = [row.get("archive_restored_through_depth") for row in report.get("segment_memory_by_rank", ())]
+        if any(depth is not None for depth in restored):
+            if (len(restored) != report.get("world") or any(type(depth) is not int or depth != restored[0]
+                                                           or depth < 0 or depth >= len(sizes) for depth in restored)):
+                raise RuntimeError("CAPACITY_RECOVERY_CHECKPOINT_DEPTH")
+            if restored[0] > 0:
+                attempt["archive_restored_through_depth"] = restored[0]
     fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
               "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations",
               "hash_snapshot_reused_prefix_rows", "hash_snapshot_reused_prefix_rebuilds",
@@ -499,6 +507,56 @@ def annotate_recovery(report, attempts):
         receipt["archive_completed_through_depth"] = archive["completed_through_depth"]
     report["capacity_recovery"] = receipt
     return receipt
+
+
+_archive_source = ContextVar("archive_source", default=None)
+
+
+@contextmanager
+def _archive_retry_source(output, report, guard, arm, env):
+    """Expose one sealed generation only inside this synchronous local trial."""
+    source = None
+    if (guard is not None and report is not None and arm.memory.backend == "segmented24"
+            and arm.memory.strategy == "batch" and not arm.memory.workers.affine_packed
+            and arm.memory.workers.cold_history is None and "MGBFS_SEGMENT_TEST_HASH_BITS" not in (env or {})):
+        source = (output, report, guard)
+    token = _archive_source.set(source)
+    try:
+        yield
+    finally:
+        _archive_source.reset(token)
+
+
+def bind_archive_checkpoint(config):
+    """The high hash bits choose a rank. The lower bits may be resharded locally."""
+    source = _archive_source.get()
+    if source is None:
+        return
+    output, report, guard = source
+    world = report.get("world")
+    cuts = report.get("owner_cuts")
+    memory = report.get("segment_memory_by_rank")
+    archive = report.get("state_archive") or {}
+    sizes = archive.get("layer_sizes")
+    ranks = archive.get("ranks")
+    if (type(world) is not int or world < 2 or len(config.get("devices", ())) != world
+            or report.get("graph_digest") != config["graph_digest"]
+            or archive.get("graph_digest") != config["graph_digest"]
+            or archive.get("archive_status") != "INCOMPLETE"
+            or not isinstance(sizes, list) or len(sizes) < 2 or sizes != report.get("layer_sizes")
+            or not isinstance(ranks, list) or len(ranks) != world
+            or not isinstance(cuts, list) or len(cuts) != world + 1 or cuts != config.get("owner_cuts")
+            or any(type(c) is not int for c in cuts) or cuts[0] != 0 or cuts[-1] != 1 << 32
+            or any(a >= b for a, b in zip(cuts, cuts[1:]))
+            or not isinstance(memory, list) or len(memory) != world
+            or any(row.get("rank") != i or row.get("resident_codec") is not None
+                   or row.get("admitted_owner_cuts", cuts) != cuts for i, row in enumerate(memory))):
+        return
+    if not guard():
+        raise RuntimeError("CAPACITY_RECOVERY_CHECKPOINT_CHANGED")
+    config["archive_checkpoint"] = dict(root=str(Path(output).resolve()), graph_digest=config["graph_digest"],
+                                        layer_sizes=list(sizes), manifests=[r["manifest_sha256"] for r in ranks],
+                                        owner_cuts=list(cuts))
 
 
 def archive_retry_guard(output, report, graph_digest, *, locator=None):
@@ -925,7 +983,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             with counts_retry_evidence(attempts, candidate, key, report, output, stage="RETRY",
                                        archive_guard=archive_guard):
                 try:
-                    result = launch(arm, trial, remaining, **launch_options)
+                    with _archive_retry_source(output, report, archive_guard, arm, env):
+                        result = launch(arm, trial, remaining, **launch_options)
                 except NativeGraphAdmissionError as exc:
                     if not retired_preseed(trial, exc, private_trial=True):
                         raise
@@ -994,6 +1053,10 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         raise preseed_error
     receipt = annotate_recovery(report, attempts)
     receipt["selected"] = key
+    winning = next((row for row in attempts if row["candidate"] == key), {})
+    if "archive_restored_through_depth" in winning:
+        receipt.update(mode="ARCHIVE_CHECKPOINT",
+                       archive_restored_through_depth=winning["archive_restored_through_depth"])
     if workspace:
         receipt["workspace"] = workspace
     if blocked:

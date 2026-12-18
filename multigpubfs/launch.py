@@ -78,6 +78,9 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
  if path_window is not None:config['path_window']=path_window
  if path_max_depth is not None:config['path_max_depth']=path_max_depth
  if save_all_states:config['save_all_states']=True
+ if save_all_states and not bitmap and path_targets is None and depth is None:
+  from .capacity_recovery import bind_archive_checkpoint
+  bind_archive_checkpoint(config)
  return config
 
 def _check_weighted_bitmap_owner_receipt(report, admitted_ends, *, action, admitted_rotation=None,

@@ -29,6 +29,7 @@ use std::{
 };
 mod affine_packed;
 mod arena;
+mod checkpoint;
 mod cold_history;
 mod csr_output;
 mod dense;

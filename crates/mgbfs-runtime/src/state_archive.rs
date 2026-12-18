@@ -1,4 +1,5 @@
 //! Stream exact rank-local distance layers to a seekable disk archive.
+pub(crate) mod checkpoint;
 mod payload;
 
 use mgbfs_core::Result;
@@ -391,6 +392,22 @@ mod tests {
             let descriptor = writer.finish("INCOMPLETE")?;
             assert_eq!(descriptor["completed_through_depth"], 1);
             assert_eq!(descriptor["rows"], 1);
+            let mut reader = checkpoint::Reader::open(
+                root,
+                descriptor["manifest_sha256"].as_str().unwrap(),
+                "graph",
+                1,
+                2,
+                2,
+                &[1, 1],
+            )?;
+            assert_eq!(reader.rows(), 1);
+            reader.read_layer(|rows| {
+                assert_eq!(rows, &[vec![42, i64::MIN]]);
+                Ok(())
+            })?;
+            assert_eq!(reader.rows(), 0);
+            reader.read_layer(|_| panic!("empty rank"))?;
             let archive = root.join(DIRECTORY);
             let states = fs::read(archive.join(STATES)).unwrap();
             assert_eq!(

@@ -2721,7 +2721,7 @@ struct TransmitCarousel {
 }
 
 pub(super) struct PacketRuntime {
-    config: PacketConfig,
+    pub(super) config: PacketConfig,
     identity: [u8; 128],
     epoch: u64,
     pub(super) client: Option<PacketClient>,

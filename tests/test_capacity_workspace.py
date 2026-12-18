@@ -9,6 +9,33 @@ from multigpubfs.capacity_recovery import (
 from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
 
 
+def test_archive_checkpoint_only_binds_verified_compatible_trial(tmp_path):
+    from multigpubfs.capacity_recovery import _archive_retry_source, attempt_record
+    from multigpubfs.launch import _rank_launch_config
+
+    arms, report = _workspace_case()
+    cuts = [0, 1 << 31, 1 << 32]
+    admission = dict(graph_digest="g", devices=[0, 1], owner_cuts=cuts)
+    report.update(owner_cuts=cuts, state_archive=dict(
+        graph_digest="g", archive_status="INCOMPLETE", layer_sizes=[1, 7], completed_through_depth=1,
+        ranks=[dict(manifest_sha256=c * 64) for c in "ab"]))
+    def config(**changes):
+        return _rank_launch_config(dict(admission, **changes), "g", save_all_states=True)
+
+    with _archive_retry_source(tmp_path, report, lambda: True, arms["hash_index_mapped"], {}):
+        assert "archive_checkpoint" not in config(owner_cuts=[0, 2, 1 << 32])
+        checkpoint = config()["archive_checkpoint"]
+        assert checkpoint["manifests"] == ["a" * 64, "b" * 64]
+        assert checkpoint["root"] == str(tmp_path.resolve())
+        assert "archive_restored_through_depth" not in attempt_record("retry", report)
+        report["segment_memory_by_rank"][0]["archive_restored_through_depth"] = 1
+        with pytest.raises(RuntimeError, match="CHECKPOINT_DEPTH"):
+            attempt_record("retry", report)
+        report["segment_memory_by_rank"][1]["archive_restored_through_depth"] = 1
+        assert attempt_record("retry", report)["archive_restored_through_depth"] == 1
+    assert "archive_checkpoint" not in config()
+
+
 def _workspace_case():
     base = TraversalMemory("segmented24", "batch", "default", {})
     mapped = TraversalMemory("segmented24", "batch", "mapped", {},

@@ -1318,8 +1318,18 @@ struct WindowRequest {
     max_length: u32,
     disk_budget: u64,
 }
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ArchiveCheckpoint {
+    root: std::path::PathBuf,
+    graph_digest: String,
+    layer_sizes: Vec<u64>,
+    manifests: Vec<String>,
+    owner_cuts: Vec<u64>,
+}
 #[derive(serde::Deserialize)]
 struct Launch {
+    #[serde(default)]
+    archive_checkpoint: Option<ArchiveCheckpoint>,
     #[serde(default)]
     online_size_tuning: bool,
     #[serde(default)]
@@ -2189,6 +2199,11 @@ fn run_segmented(
         // Old readers do not understand a discard bit in the layer vote.
         // Require the same boundary protocol before any rank posts traffic.
         descriptor["packet_capacity_boundary"] = 1.into();
+        if let Some(source) = &launch.archive_checkpoint {
+            use sha2::{Digest, Sha256};
+            let bytes = serde_json::to_vec(source).map_err(|e| e.to_string())?;
+            descriptor["archive_checkpoint"] = format!("{:x}", Sha256::digest(bytes)).into();
+        }
         if let Some(ends) = &launch.weighted_dense_owner_ends {
             descriptor["weighted_dense_owner_ends"] = serde_json::json!(ends);
         }
@@ -2384,6 +2399,46 @@ fn run_segmented(
     };
     let mut archive_retirement = Ok(());
     let start = Instant::now();
+    let mut restored = 0usize;
+    let mut checkpoint = None;
+    if let Some(source) = &launch.archive_checkpoint {
+        // All ranks agree before staging any part of the retained generation.
+        let eligible = archive.is_some()
+            && launch.profile_max_layers.is_none()
+            && launch.segmented_owner_weights.is_none()
+            && alphabet.is_none()
+            && hash_bits == 64
+            && source.graph_digest == launch.graph_digest
+            && source.manifests.len() == rank_plan.world as usize
+            && source.layer_sizes.len() > 1
+            && launch.owner_cuts.as_ref() == Some(&source.owner_cuts)
+            && bfs.supports_hash_restore();
+        if bfs.collective_stop(u32::from(!eligible))? == 0 {
+            let opened = (|| -> Result<_> {
+                let mut reader = crate::state_archive::checkpoint::Reader::open(
+                    &source.root.join(format!("rank-{rank}")),
+                    &source.manifests[rank as usize],
+                    &launch.graph_digest,
+                    rank,
+                    rank_plan.world,
+                    rank_plan.source_elements(),
+                    &source.layer_sizes,
+                )?;
+                if reader.rows() != bfs.archive_local_count() {
+                    return Err("STATE_ARCHIVE_CHECKPOINT_SEED_OWNER".into());
+                }
+                reader.read_layer(|rows| {
+                    if rows.len() != 1 || rows[0] != g.start {
+                        return Err("STATE_ARCHIVE_CHECKPOINT_SEED".into());
+                    }
+                    Ok(())
+                })?;
+                Ok(reader)
+            })();
+            ready.agree("checkpoint-open", &opened, None)?;
+            checkpoint = Some((opened?, &source.layer_sizes));
+        }
+    }
     let mut sizes = vec![1u64];
     let mut times = vec![];
     let mut committed = vec![0.0];
@@ -2535,7 +2590,33 @@ fn run_segmented(
                 break ("INCOMPLETE", boundary_stop_reason(stop));
             }
         }
-        match bfs.advance_with_stop(|| stop_reason(sizes.len() + 1), &mut next_stop)? {
+        let advance = if let Some((reader, prefix)) =
+            checkpoint.as_mut().filter(|(_, p)| sizes.len() < p.len())
+        {
+            let count = reader.rows();
+            let imported = bfs.restore_hash_layer(
+                &mut |emit| {
+                    reader.read_layer(|rows| {
+                        for row in rows {
+                            emit(row)?;
+                        }
+                        Ok(())
+                    })
+                },
+                count,
+                prefix[sizes.len()],
+            );
+            if imported.is_err() {
+                bfs.signal_packet_failure();
+            }
+            if matches!(&imported, Ok(DistributedAdvance::Layer { .. })) {
+                restored = sizes.len();
+            }
+            imported?
+        } else {
+            bfs.advance_with_stop(|| stop_reason(sizes.len() + 1), &mut next_stop)?
+        };
+        match advance {
             DistributedAdvance::Layer { global, .. } => {
                 let commit = Instant::now();
                 visited_count = visited_count
@@ -2607,6 +2688,9 @@ fn run_segmented(
         std::fs::write(output.join("states.json.tmp"), state_bytes)
             .map_err(|e| format!("SEGMENTED_FINISH_STATES rank={rank} {e}"))?;
         let mut memory = bfs.memory_geometry();
+        if restored > 0 {
+            memory["archive_restored_through_depth"] = restored.into();
+        }
         if dense_rank_domain.is_some() {
             memory["dense_rank_domain_exhausted"] = exhausted_rank_domain.into();
         }
