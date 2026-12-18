@@ -196,7 +196,7 @@ jobs:
           tests/test_host_memory.py tests/test_external_pilots.py tests/test_external_pilot_deadline.py
           tests/test_external_completed_counts.py
           tests/test_resident_external_trials.py tests/test_production_selection.py tests/test_capacity_workspace.py
-          tests/test_hot_execution_cache.py
+          tests/test_capacity_archive_prefix.py tests/test_hot_execution_cache.py
           tests/test_selective_build_diagnostics.py tests/test_fatbinary_inventory.py
           tests/test_native_assets_diagnostics.py tests/test_universal_architecture_diagnostics.py
       - name: Check focused public consumers
