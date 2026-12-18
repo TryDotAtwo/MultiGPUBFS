@@ -4569,7 +4569,8 @@ def test_joint_catalog_keeps_supported_direct_controls_and_explicit_settings(blo
         options, dict(settings, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1"))
 
 
-@pytest.mark.parametrize("case", ["clear", "saturated", "close", "unmatched-queue", "no-removal"])
+@pytest.mark.parametrize("case", ["clear", "saturated", "whole-loss", "gain-elsewhere",
+                                   "close", "unmatched-queue", "no-removal"])
 def test_external_product_screen_preserves_filter_and_saturated_delegation_controls(monkeypatch, case):
     from multigpubfs import execution_selection as es
     from multigpubfs.distributed_launch import _measured_counts_trial
@@ -4580,7 +4581,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
     joint = [es.DENSE_DIRECT_OWNER_CONTROL, es.DENSE_DIRECT_JOINT_CONTROL, es.DENSE_DIRECT_JOINT_ARM]
     candidates = [default, plain, control, delegation, filtered, push, pull, *joint]
     domains = dict.fromkeys(candidates[1:], 3 ** 11)
-    times = {push: 4.14, control: 4.16, delegation: 4.07, pull: 4.13,
+    times = {push: 4.14, control: 4.16, delegation: 4.17 if case == "whole-loss" else 4.07, pull: 4.13,
              filtered: 4.06 if case == "close" else 3.67}
     calls = []
     clock = [0.]
@@ -4598,6 +4599,9 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
         report = _joint_dense_report(es.DENSE_DIRECT_JOINT_CONTROL if key == delegation else key, proof="dormant")
         report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED", bfs_seconds=seconds,
                       external_trial=len(calls) - 1, layer_committed_seconds=[seconds * i / 16 for i in range(17)])
+        if key == delegation and case == "gain-elsewhere":
+            # The full run is faster, but both saturated layers are slower.
+            report["layer_committed_seconds"][14:16] = [seconds - 0.60, seconds - 0.30]
         for owner, rank in enumerate(report["segment_memory_by_rank"]):
             rank["actual_queue_capacity"] = 16384
             if key == filtered:
@@ -4608,7 +4612,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
                     rank_prefilter_policy="auto", rank_prefilter_removed_remote_rows=removed,
                     rank_prefilter_auto=dict(first_committed_policy_depth=6, committed_policy_removed_rows=removed,
                                              first_committed_policy_removal_depth=7 if removed else None))
-            if key == delegation and case == "saturated":
+            if key == delegation and case in ("saturated", "whole-loss", "gain-elsewhere"):
                 sent, received = (32, 0) if not owner else (0, 32)
                 rank.update(generation_first_delegated_depth=14 if owner else None,
                             generation_delegated_parents_sent=sent, generation_delegated_parents_received=received,
@@ -4621,7 +4625,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
                                 dense_domains=domains, adaptive_layout_screen=True, capture_counts=lambda *_: False)
 
     group = [push, control, delegation, pull, filtered]
-    if case not in ("clear", "saturated"):
+    if case not in ("clear", "saturated", "whole-loss", "gain-elsewhere"):
         with pytest.raises(OrdinaryReference):
             choose()
         assert calls == [*group, default]
@@ -4637,6 +4641,12 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
     else:
         assert calls == group and evidence["final_round_skipped"] == "COMPLETE_DIRECT_FILTER_LEAD"
         assert evidence["screening_deferred_candidates"] == [default, plain, *joint]
+        if case != "clear":
+            deferred = evidence["joint_delegation_deferred"]
+            assert deferred["reason"] == ("MATCHED_CONTROL_FASTER_OR_EQUAL" if case == "whole-loss"
+                                          else "DELEGATION_LAYER_GAIN_UNVERIFIED")
+            assert deferred["trigger"]["source_depths"] == [14, 15]
+            assert "joint_delegation_probe" not in evidence
 
 
 def test_joint_probe_needs_persistent_saturation_and_room_for_both_controls():

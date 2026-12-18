@@ -4854,6 +4854,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
         probe = _joint_delegation_probe(screening, final_order, finalists, controls, reusable,
                                         _cold_pilot_slots(deadline - monotonic()))
+        # A saturated transfer buffer alone also occurs on balanced ranks.
+        # Spend three more traversals only when the completed product screen
+        # leaves a reason to test migration. Preserve ordinary prefix probes.
+        gain = screening.get("dense_generation_comparison")
+        if (probe and screening.get("completed_product_screen") and screening["status"] == "MEASURED"
+                and screening.get("scope") == "FULL_BFS" and winner == "ranked_dense_product_prefilter"
+                and gain in ("MATCHED_CONTROL_FASTER_OR_EQUAL", "DELEGATION_LAYER_GAIN_UNVERIFIED")):
+            screening["joint_delegation_deferred"] = dict(reason=gain, trigger=probe[1])
+            probe = None
         if probe:
             finalists, screening["joint_delegation_probe"] = probe
         elif screening.get("completed_product_screen"):
