@@ -3,6 +3,15 @@
 For a clean environment, use the [pinned GitHub install](../README.md#run).
 All nodes in a cluster should use the same revision.
 
+If only MultiGPUBFS needs CUDA, install CPU PyTorch **before** the GitHub
+command to avoid downloading PyTorch's GPU libraries. This combination
+[ran CayleyPy on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/13dc71d393bf1b6879aed731dfaa5598ba73160e/docs/acceptance/2026-12-18-small-maxmemory)
+with Python 3.11 and a CPU CayleyPy graph.
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
+```
+
 ## Update an existing environment
 
 Several development revisions share a version number. To update the selector
@@ -10,7 +19,7 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@ebb5afe63e8be97ba1565185efa3b17b2b7ed87e"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@58e0453e4bf30d51484da37d28e248576e3c5fa4"
 python -m pip install "multigpubfs[cayleypy]==0.2.0.dev45"
 ```
 
@@ -25,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The command above pins `ebb5afe`. For a different source revision,
+The command above pins `58e0453`. For a different source revision,
 use its full commit ID in the Git URL or install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
