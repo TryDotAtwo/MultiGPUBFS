@@ -1,4 +1,4 @@
-"""Column projection must preserve endpoints for the original ordered labels."""
+"""Native path coordinates must preserve endpoints for the original ordered labels."""
 
 import json
 
@@ -35,15 +35,38 @@ def test_maxmemory_symbol_digits_preserve_labels_targets_and_inverse(alphabet):
     assert compile_path_coordinates(graph, targets, byte_planes=True, maximum_work=n)[0] is graph
 
 
-def test_symbol_planes_include_unseen_reverse_roots_and_preserve_public_indices():
+def test_wide_generator_table_has_input_sized_default_but_honors_explicit_limits():
     from multigpubfs.path_search import _native_path_inputs
 
-    start = [I64_MAX] * 25
-    graph = GraphDefinition.permutation([list(range(25))], start)
-    targets = [start, [-1] * 25, [-2] * 25]
+    start = list(range(512))
+    shift = start[1:] + [0]
+    graph = GraphDefinition.permutation([start] * 255 + [shift], start)
+    targets = [tuple(shift)]
+    native, encoded, proof = _native_path_inputs(graph, targets, [(0, targets[0])], preset="maxmemory")
+    assert native.state_elements == 1024 and native.generator_names == graph.generator_names
+    assert native.successor(native.start, 254) == native.start
+    assert tuple(native.successor(native.start, 255)) == encoded[0]
+    assert restore_path_state(encoded[0], proof) == shift
+    for limit in ({"maximum_work": 250_000}, {"deadline": 0.0}):
+        original, roots, evidence = compile_path_coordinates(graph, targets, byte_planes=True, **limit)
+        assert original is graph and roots is targets and evidence is None
+
+
+@pytest.mark.parametrize("start,planes", [([I64_MAX] * 25, 1), ([0] * 25, 1), (list(range(256)), 2)])
+def test_symbol_planes_include_unseen_reverse_roots_and_preserve_public_indices(start, planes):
+    from multigpubfs.path_search import _native_path_inputs
+
+    n = len(start)
+    graph = GraphDefinition.permutation([list(range(n))], start)
+    targets = [start, [-1] * n, [-2] * n]
+    active = [(2, targets[2]), (1, targets[1])]
+    if start[0] == 0:
+        assert _native_path_inputs(graph, targets, active, preset="maxmemory")[0] is graph
     native, encoded, proof = _native_path_inputs(
-        graph, targets, [(2, targets[2]), (1, targets[1])], preset="maxmemory")
-    assert native.start == [0] * 25
+        graph, targets, active, preset="maxmemory", bidirectional=True)
+    assert proof["planes"] == planes and native.state_elements == n * planes
+    assert restore_path_state(native.start, proof) == start
+    assert all(0 <= x <= 255 for row in encoded for x in row)
     assert [restore_path_state(row, proof) for row in encoded] == targets[:0:-1]
 
 

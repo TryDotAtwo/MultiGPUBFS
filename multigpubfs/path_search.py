@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 from struct import Struct
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from .graph_definition import GraphDefinition, I64_MAX, _flatten, _normalize_graph
 from .path_gpu import GpuLayers, Layer, SearchStopped as _Stopped, inverse_action
@@ -147,12 +147,15 @@ def _active_path_targets(graph, targets, direction):
     return list(enumerate(targets))
 
 
-def _native_path_inputs(graph, states, active, *, preset="balanced"):
+def _native_path_inputs(graph, states, active, *, preset="balanced", bidirectional=False, deadline=None):
     """Keep the public order and target IDs while lowering the native problem."""
     from .path_coordinates import compile_path_coordinates
 
+    # Path deadlines use perf_counter, the coordinate budget uses monotonic.
+    budget_end = None if deadline is None else monotonic() + max(0.0, deadline - perf_counter())
     native_graph, native_states, evidence = compile_path_coordinates(
-        graph, states, byte_planes=preset in ("maxmemory", "max_capacity"))
+        graph, states, byte_planes=preset in ("maxmemory", "max_capacity"),
+        bidirectional=bidirectional, deadline=budget_end)
     return native_graph, [native_states[index] for index, _ in active], evidence
 
 
@@ -611,7 +614,8 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
     executable, environment, device, *options = native
     check()
     native_graph, native_targets, coordinates = _native_path_inputs(
-        graph, report["targets"], targets, preset=report["preset"])
+        graph, report["targets"], targets, preset=report["preset"],
+        bidirectional=bidirectional, deadline=deadline)
     if coordinates is not None:
         report["native_path_coordinates"] = coordinates
     with TemporaryDirectory(prefix=".pq-", dir=output) as directory:
@@ -943,7 +947,8 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
     bidirectional = report["direction"] == "bidirectional"
     target_ids = tuple(index for index, _ in targets)
     native_graph, native_targets, coordinates = _native_path_inputs(
-        graph, report["targets"], targets, preset=report["preset"])
+        graph, report["targets"], targets, preset=report["preset"],
+        bidirectional=bidirectional, deadline=deadline)
     if coordinates is not None:
         report["native_path_coordinates"] = coordinates
 
