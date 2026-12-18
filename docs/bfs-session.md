@@ -272,6 +272,17 @@ admission. In `external_trials`, compare `admission_worker_pid` with the
 previous rank-zero worker and inspect `admission_seconds` separately from
 the BFS time. A resident planner timeout aborts the generation.
 
+When a complete external `balanced` counts comparison favors the product
+prefilter, saturated transfers alone need not trigger three additional
+ownership trials. The selector records `joint_delegation_deferred` for
+an unfavorable transfer comparison or an unconfirmed gain on the busy
+layers. With a positive result it may still defer those trials when
+twice the measured saving is below the gap to the winner. Inspect
+`joint_probe_cost` for the three measured times. This scheduling heuristic
+leaves the speed of the skipped plans unknown.
+[Two-rank measurements](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6f143b33f6d0a9d04e48d69072da2bd10e71a6ca/docs/acceptance/2026-12-18-resident-coordinator)
+include both the skewed and even workloads.
+
 Each sampled pilot rank also records `nvml` in `external_trials[].ranks[]`.
 It includes the device baseline, highest polled usage in bytes, sample
 count and status. A worker may reuse memory already present at the start
