@@ -1,5 +1,33 @@
 # Install MultiGPUBFS on Linux
 
+For a clean environment, use the [pinned GitHub install](../README.md#run).
+All nodes in a cluster should use the same revision.
+
+## Update an existing environment
+
+Several development revisions share a version number. To update the selector
+without reinstalling PyTorch or other existing dependencies, run the following
+from outside any checkout in the environment used by your job.
+
+```bash
+python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@ebb5afe63e8be97ba1565185efa3b17b2b7ed87e"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev45"
+```
+
+Restart the Python process or notebook kernel. To check the installed Python
+revision independently of the CUDA build, run
+
+```python
+from importlib.resources import files
+import json
+
+info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text())
+print(info["source_commit"])
+```
+
+The command above pins `ebb5afe`. For a different source revision,
+use its full commit ID in the Git URL or install a checkout as shown below.
+
 ## Run the current checkout with prebuilt GPU components
 
 On Linux x86_64 with a compatible NVIDIA driver, run this from the repository
@@ -103,6 +131,9 @@ time-limited cluster run. All ranks must agree on the native components. A succe
 no execution evidence for another architecture or a multi-node deployment.
 
 ## Install the pinned dev44 release
+
+Use this historical version only to reproduce dev44 experiments. It predates
+the current automatic recovery policy. For a new job, use the [current installation](../README.md#run).
 
 This is an experimental release for Linux x86_64 NVIDIA GPU jobs. The same
 command works on a login host and a GPU worker; no target-host compilation is

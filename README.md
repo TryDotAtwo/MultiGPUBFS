@@ -4,6 +4,17 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
+On Linux x86_64, install from GitHub in a fresh Python 3.10+ environment
+with Git available. This pins the Python selector and the GPU component index
+to the same revision. The first native call downloads the GPU binaries.
+
+```bash
+python -m pip install "multigpubfs[cayleypy] @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@ebb5afe63e8be97ba1565185efa3b17b2b7ed87e"
+```
+
+For an existing environment, follow the [update instructions](docs/install-native-package.md#update-an-existing-environment).
+Then run the [two-GPU CayleyPy example](docs/cayleypy-native-integration.md).
+
 Select `preset="balanced"` for a fast traversal. On a storage limit it returns
 the completed layers. With automatic selection, `preset="maxmemory"` can
 restart with another exact storage plan to finish a graph that did not fit.
@@ -16,7 +27,6 @@ its limits](docs/bfs-session.md#finishing-a-traversal-under-memory-pressure).
 - [Use the CayleyPy adapter](docs/cayleypy-native-integration.md)
 - [Understand exact coordinates and execution proofs](docs/coordinate-codecs.md)
 - [Reuse verified profiles and publish committed results to BFS Atlas](docs/bfs-session.md#profile-registry-and-atlas)
-- [Read the segmented backend setup and reproducible examples](docs/experimental-segmented.md)
 
 ## Code
 
