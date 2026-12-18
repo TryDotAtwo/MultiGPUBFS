@@ -50,6 +50,27 @@ def test_archive_checkpoint_only_binds_verified_compatible_trial(tmp_path):
             config()
 
 
+@pytest.mark.parametrize("second_queue,keep", [(2048, False), (8192, True)])
+def test_mapped_resize_uses_actual_limits_of_each_retry_rank(second_queue, keep):
+    from multigpubfs.capacity_recovery import extend_hash_workspace
+
+    arms, report = _workspace_case()
+    for row in report["segment_memory_by_rank"]:
+        row.update(admitted_batch=8192, actual_queue_capacity=8192)
+    report["rank_plans"] = [dict(shards=1, batch=8192)] * 2
+    admitted = dict.fromkeys(arms, True)
+    pending, workspace = recovery_portfolio(report, {"selected": "current"}, arms, admitted,
+                                             save_all_states=True, generators=2, env={})
+    for row, capacity in zip(report["segment_memory_by_rank"], (2048, second_queue)):
+        row.update(admitted_batch=2048, actual_queue_capacity=capacity)
+    name = workspace["mapped_candidate"]
+    assert name in pending
+    updated = extend_hash_workspace(workspace, pending, [], report, "hash_index_mapped",
+                                    arms, admitted, 2, {})
+    assert (name in pending) == keep
+    assert updated.get("mapped_skip_reason") == (None if keep else "NO_SMALLER_LIVE_WORKSPACE")
+
+
 def _workspace_case():
     base = TraversalMemory("segmented24", "batch", "default", {})
     mapped = TraversalMemory("segmented24", "batch", "mapped", {},

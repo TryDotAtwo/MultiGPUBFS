@@ -368,6 +368,28 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
 
 def extend_hash_workspace(workspace, pending, attempts, report, key, configs, admitted, generators, env):
     """Use the first actionable queue observation, even if it comes from a retry."""
+    # The initial resize came from a different index placement. By the time
+    # the mapped arm runs, live admission may already have tightened every
+    # queue at least as far. Never discard a change of sharding or a saving
+    # on even one rank. Only prune our own derived proposal.
+    if key == "hash_index_mapped" and workspace:
+        name = workspace.get("mapped_candidate")
+        if (name == "hash_index_mapped_geometry" and name in pending and name in configs
+                and configs[name].memory.reason == "SMALLER_MAPPED_HASH_WORKSPACE"):
+            limits = configs[name].memory.launch_options
+            rows = report.get("segment_memory_by_rank")
+            plans = report.get("rank_plans")
+            if (isinstance(rows, list) and isinstance(plans, list)
+                    and len(rows) == len(plans) == report.get("world") and rows
+                    and all(isinstance(plan, dict) and isinstance(row, dict)
+                            and row.get("rank") == i and plan.get("shards") == limits["shards"]
+                            and type(row.get("admitted_batch")) is int
+                            and 0 < row["admitted_batch"] <= limits["_batch"]
+                            and type(row.get("actual_queue_capacity")) is int
+                            and 0 < row["actual_queue_capacity"] <= limits["queue_capacity"]
+                            for i, (plan, row) in enumerate(zip(plans, rows)))):
+                pending.remove(name)
+                workspace = dict(workspace, mapped_skip_reason="NO_SMALLER_LIVE_WORKSPACE")
     if generators is None or (workspace or {}).get("candidate") is not None:
         return workspace
     arm, geometry = smaller_hash_geometry(report, configs[key], generators, env or {})
