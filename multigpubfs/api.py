@@ -1665,7 +1665,7 @@ class BfsSession:
                             first_probe_pending = True
 
                             def resident_setup(key, end):
-                                nonlocal pilot_selection
+                                nonlocal pilot_selection, resident_inventory
 
                                 # A complete first archive may become the public result.
                                 # Use the session's idle ranks so the next request inherits
@@ -1696,11 +1696,12 @@ class BfsSession:
                                                           "MGBFS_SEGMENT_HASH_HOST_BYTES",
                                                           "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES"):
                                                 probe_settings.pop(limit, None)
-                                            _, proof = preflight(native, devices, probe_settings, str(output) + "-pilot", graph,
-                                                                 end=end - 1)
+                                            _, proof = preflight(native, devices, probe_settings,
+                                                                 str(public_output) + "-pilot", graph, end=end - 1)
                                             pilot, fresh = resident_inventory_for(
                                                 group, settings, end, require_warm=True)
                                             bind_communication_group(self._pool)
+                                            resident_inventory = fresh
                                             return replace(pilot, archive_preflight=proof), fresh
 
                                 # A stand-alone first probe can return the complete
@@ -1744,7 +1745,7 @@ class BfsSession:
                                     else:
                                         compatible = bool(scoped[0].get(_PACKET_ADDR))
                                     if scoped[0] == scoped[1] and compatible:
-                                        live = load_inventory()
+                                        live = resident_inventory if pilot_used else load_inventory()
                                         warmed = live[0].get("nccl_warmed") if live else None
                                         if type(warmed) is bool and (warmed or not save_all_states):
                                             pilot_selection = generic_session.owner_pilot_selection(

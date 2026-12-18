@@ -365,6 +365,16 @@ admitted reference on the same compatible workers. The report includes
 `resident_admission_by_rank` and the pilot skip reason. Live production
 checks still apply and no speed comparison is cached.
 
+For a bounded local `balanced` archive, the first segmented probe can
+use the idle session workers. The all-peer NCCL check and the graph
+prefix run before the archive arena is retained. Reuse requires the
+same healthy group and compatible settings. The next request still
+checks memory and archive space. Inspect `rank_worker_pids` and
+`communication_preflight.cache_hit` separately from profile reuse.
+In a [two-GPU archive session](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/bac08c033c55444a4160ccede9bffdd740ded9dc/docs/acceptance/2026-12-18-resident-archive)
+the repeat took 1.03 s instead of 5.30 s and the first request took
+9.26 s instead of 8.81 s.
+
 For automatic permutation traversals, both presets check whether a position
 component follows another one under every generator. The coordinator
 checks a bijection of positions that commutes with each labelled move
