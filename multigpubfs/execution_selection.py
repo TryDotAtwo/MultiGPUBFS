@@ -108,6 +108,7 @@ _COLD_PILOT_SLOT_SECONDS = 5.5
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
 _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
+_SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
@@ -1405,6 +1406,12 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return None
         states = sum(sizes)
         reason = _small_completion_reason(states, native, wall)
+        if (not reason and contract == "STATE_ARCHIVE" and states <= 1 << 19
+                and ((candidate == "current" and external_trial is None)
+                     or (candidate == "balanced_default" and external_trial == 0))
+                and native is not None and native <= 1 and _seconds(wall)
+                and wall - native >= 2 * native):
+            return _SHORT_ARCHIVE
         if (not reason and candidate == "balanced_default" and external_trial == 0
                 and contract in _CAPACITY_COMPLETIONS and states <= _SMALL_COMPLETE_STATE_LIMIT
                 and native is not None and _seconds(wall) and wall - native >= native):
@@ -2741,7 +2748,7 @@ def confirms_execution(selection, report):
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
-        short_result = short_direct or selection.get("final_round_skipped") == _SHORT_EXTERNAL_COUNTS
+        short_result = short_direct or selection.get("final_round_skipped") in (_SHORT_EXTERNAL_COUNTS, _SHORT_ARCHIVE)
         retained_reference = capacity_result or short_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
@@ -4581,7 +4588,7 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
                 selected=min(means, key=means.get), repeat=repeat)
 
 
-def _small_action_screen(graph, domain_floor=None):
+def _small_action_screen(graph, domain_floor=None, *, archive=False):
     """Bound candidate work without assuming the entire domain is reachable."""
     from collections import Counter
     from .permutation_coordinates import multiset_domain, position_components
@@ -4589,6 +4596,11 @@ def _small_action_screen(graph, domain_floor=None):
     if graph.state_elements > 256 or graph.generator_count > 256:
         return False
     limit = min(_SMALL_COMPLETE_STATE_LIMIT, 4 * _SMALL_COMPLETE_STATE_LIMIT // graph.generator_count)
+    if archive:
+        # Bound the extra depth by both emitted work and physical i64
+        # output. Promotion still needs a verified, launch-dominated BFS.
+        limit = max(limit, min(1 << 19, (1 << 20) // graph.generator_count,
+                               (64 << 20) // (8 * graph.state_elements)))
     # The smallest admitted rank box bounds reachable states even when the
     # first probe uses hash storage. Never substitute a user size estimate.
     if type(domain_floor) is int and 0 < domain_floor <= limit:
@@ -4710,7 +4722,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if (not has_certified_extension
             and (preset == "maxmemory" or preset == "balanced" and not product_screen)
             and (capture_archive if save_all_states else capture_counts) is not None
-            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph, domain_floor)):
+            and (pilot_depth or _PILOT_DEPTH) > screen_depth
+            and _small_action_screen(graph, domain_floor, archive=save_all_states)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,

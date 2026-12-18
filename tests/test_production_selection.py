@@ -431,6 +431,19 @@ def test_small_screen_bounds_synchronized_components_and_compiled_ranks():
     assert _small_action_screen(GraphDefinition.permutation([move[:30]], [1, 0, 0]*10))
 
 
+def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial():
+    from multigpubfs import GraphDefinition
+    from multigpubfs.execution_selection import _small_action_screen, _completion_reason
+
+    cycle = list(range(1, 9)) + [0]
+    swap = [1, 0] + list(range(2, 9))
+    graph = GraphDefinition.permutation([cycle, swap], list(range(9)))
+    assert _small_action_screen(graph, archive=True) and not _small_action_screen(graph)
+    assert not _small_action_screen(GraphDefinition.permutation([cycle, swap, swap], list(range(9))), archive=True)
+    assert _completion_reason("balanced", "current", [1, 362879], .6, 4, "STATE_ARCHIVE") == "ARCHIVE_SETUP_DOMINATES"
+    assert not _completion_reason("balanced", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
+
+
 def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
     from multigpubfs import GraphDefinition
     from multigpubfs.execution_selection import _small_action_screen
