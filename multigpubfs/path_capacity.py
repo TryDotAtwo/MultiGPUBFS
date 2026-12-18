@@ -268,15 +268,15 @@ def _cold_restart_risk(inventory, *, isolated_archive=False):
     return None
 
 
-def _warm_queue_cap(risk, world, generators, elements, bidirectional, automatic_cap):
+def _warm_queue_cap(risk, world, generators, elements, bidirectional, automatic_cap, state_bytes=8):
     """Limit wide packet buffers when losing the warm communicator risks a cold refusal."""
     if automatic_cap is None or type(elements) is not int or elements <= 0 or not risk:
         return None
     # Estimate the full-width compact path charge in generic_distributed_memory.
     # TX3, RX3 and two extra decoded receive windows are shared across sides.
-    # Each side keeps its own producers. Use raw i64 width conservatively.
+    # Each side keeps its own producers. Unknown widths use raw i64.
     copies = 8 + min(4, max(2, world)) * (2 if bidirectional else 1)
-    row_bytes = copies * (32 + 8 * elements)
+    row_bytes = copies * (32 + state_bytes * elements)
     budget = min(row["warm_headroom_bytes"] for row in risk) // 4
     # The regular maxmemory path already limits parents to 8192. Keep its
     # batch intact if it fits. Live admission still charges scratch and history.
@@ -290,7 +290,7 @@ def _warm_queue_cap(risk, world, generators, elements, bidirectional, automatic_
 
 
 def preselect_path_index(inventory, *, native, env, bidirectional, remaining, world, generator_count=None,
-                         state_elements=None,
+                         state_elements=None, graph=None,
                          rank=0, store=None):
     """Agree on one initial placement before live graph admission, without retrying a cold job."""
     if store is None:
@@ -305,12 +305,19 @@ def preselect_path_index(inventory, *, native, env, bidirectional, remaining, wo
     # including disk admission, and charge the bounded index to shared RAM.
     observation = _observation(native, env, None, None, remaining, generator_count)
     if "blocked" not in observation:
+        automatic_cap = observation["queue_cap"]
         observation["queue_cap"] = _warm_queue_cap(
-            risk, world, generator_count, state_elements, bidirectional, observation["queue_cap"])
+            risk, world, generator_count, state_elements, bidirectional, automatic_cap)
         # The warm packet bound depends on VRAM alone. Offer it on every
         # rank in case any node cannot admit a host index.
-        if observation["queue_cap"] is not None:
-            observation["queue_only"] = {"cap": observation["queue_cap"]}
+        device_cap = observation["queue_cap"]
+        if graph is not None and graph.action["kind"] == "permutation":
+            from .memory_admission import permutation_state_bytes
+            device_cap = _warm_queue_cap(
+                risk, world, generator_count, state_elements, bidirectional, automatic_cap,
+                permutation_state_bytes(graph))
+        if device_cap is not None:
+            observation["queue_only"] = {"cap": device_cap}
     if store is None:
         plan = _proposal([observation] * world, None, None, bidirectional)
     else:

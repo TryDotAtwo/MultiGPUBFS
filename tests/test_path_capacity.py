@@ -289,6 +289,7 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     risk[1]["warm_headroom_bytes"] = 116 << 20
     assert cap(risk, 2, 2, 512, False, 2048) == 512
     assert cap(risk, 2, 2, 1024, False, 2048) == 256
+    assert cap(risk, 2, 2, 1024, False, 2048, state_bytes=1) == 2048
     assert cap(risk, 2, 523, 512, False, 2048) == 523
 
 

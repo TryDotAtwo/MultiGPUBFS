@@ -647,6 +647,13 @@ moves. See `native_path_coordinates` for the inverse mapping. The compiler
 also accounts for reverse roots in bidirectional queries. A forward search
 with an already byte-sized start needs no extra planes.
 
+When a warm session has too little headroom for a cold restart and the
+automatic packet is too large, `maxmemory` can reduce the queue before
+the first attempt. If the host index is unavailable, look for
+`PRESELECT_QUEUE_ONLY` and `mapped_index_blocked` in the capacity report.
+The index stays on the GPU. The requested cap is an upper bound, so the
+actual allocation can be smaller for a short frontier.
+
 After a confirmed `CUDA_MEMORY` stop, `maxmemory` can retry a segmented
 Batch phase once from the original seed. If the host index cannot be
 admitted, `replay_plan=QUEUE_ONLY` can retain the device index and lower
