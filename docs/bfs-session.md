@@ -365,6 +365,18 @@ admitted reference on the same compatible workers. The report includes
 `resident_admission_by_rank` and the pilot skip reason. Live production
 checks still apply and no speed comparison is cached.
 
+For automatic permutation traversals, both presets check whether a position
+component follows another one under every generator. The coordinator
+checks a bijection of positions that commutes with each labelled move
+and a fixed mapping of the retained start symbols to the removed symbols.
+These two checks imply reconstruction after every word, even when several
+distinct retained symbols map to the same output label. Local and external
+workers receive the reduced graph. The public graph, samples and archived
+rows keep their original coordinates. The proof appears under
+`native_traversal_coordinates` with kind `synchronized_permutation`.
+With `save_all_states=True`, use `iter_states(depth)` to decode schema 2
+archives. The raw rank files hold only the retained coordinates.
+
 For automatic `maxmemory` traversal, the coordinator can factor a matrix start
 as `X = X[:, J] C`. Each generator multiplies on the left, so the same
 reconstruction applies at every depth when the arithmetic certificate holds.
