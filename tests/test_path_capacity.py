@@ -455,13 +455,18 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
     assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
 
 
-@pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent"])
-def test_window_queue_only_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):
+@pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent",
+                                  "mapped", "mapped-floor"])
+def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     if case == "pinned":
         resources["MGBFS_SEGMENT_QUEUE_CAP"] = "512"
-    monkeypatch.setattr(launch, "_native_key_info", lambda *args: {})
+    mapped = case.startswith("mapped")
+    extend = case == "extend" or mapped
+    floor = case in ("one-parent", "mapped-floor")
+    if not mapped:
+        monkeypatch.setattr(launch, "_native_key_info", lambda *args: {})
     graph = GraphDefinition.permutation([[0], [0]], [7])
     calls = []
 
@@ -472,32 +477,38 @@ def test_window_queue_only_keeps_one_verified_generation(tmp_path, monkeypatch, 
         calls.append(output)
         env = options["_native_env"]
         if len(calls) == 1:
-            plan = _compact_plan(2, 1 if case == "one-parent" else 512, graph.generator_count)
+            plan = _compact_plan(2, 1 if floor else 512, graph.generator_count)
             return path_capacity.with_path_packet_geometry(
                 _window(output, 1), {"plan": plan}, dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"),
                 graph.generator_count)
-        assert output == calls[0] / "queue-only" and config["disk_budget"] == 4096 - 512
-        assert env == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="256")
-        return _window(output, 2 if case == "extend" else 0)
+        assert output == calls[0] / ("mapped-index" if mapped else "queue-only")
+        assert config["disk_budget"] == 4096 - 512
+        if mapped:
+            assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+            assert env["MGBFS_SEGMENT_QUEUE_CAP"] == ("2" if floor else "256")
+        else:
+            assert env == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="256")
+        return _window(output, 2 if extend else 0)
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
         graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
         native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if case == "disk-limit" else 8192)
     history = result.report["path_capacity_recovery"]["window"]
-    assert len(calls) == len(history["attempts"]) == (2 if case in ("extend", "shallower") else 1)
+    assert len(calls) == len(history["attempts"]) == (2 if extend or case == "shallower" else 1)
     if len(calls) == 2:
-        assert history["replay_plan"] == "QUEUE_ONLY"
-        assert history["mapped_index_blocked"] == "MAPPED_INDEX_UNAVAILABLE"
-        assert history["attempts"][0]["admitted_queue_rows"] == 512
-        assert history["attempts"][1]["requested_queue_cap_rows"] == 256
+        if not mapped:
+            assert history["replay_plan"] == "QUEUE_ONLY"
+            assert history["mapped_index_blocked"] == "MAPPED_INDEX_UNAVAILABLE"
+        assert history["attempts"][0]["admitted_queue_rows"] == (2 if floor else 512)
+        assert history["attempts"][1]["requested_queue_cap_rows"] == (2 if floor else 256)
     else:
         assert history["blocked"] == {"disk-limit": "LINEAGE_RESTART_BUDGET", "pinned": "MAPPED_INDEX_UNAVAILABLE",
                                       "one-parent": "NO_DISTINCT_PACKET_PLAN"}[case]
-    assert history["selected_attempt"] == int(case == "extend")
-    assert result.report["completed_through_length"] == (2 if case == "extend" else 1)
+    assert history["selected_attempt"] == int(extend)
+    assert result.report["completed_through_length"] == (2 if extend else 1)
     expected = [(), (0,), (1,)]
-    if case == "extend":
+    if extend:
         expected.extend([(0, 0), (0, 1), (1, 0), (1, 1)])
     assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
 

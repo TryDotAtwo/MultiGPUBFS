@@ -164,7 +164,7 @@ def _queue_only_retry(output, env, world, generators, first, cap):
     if previous is None:
         return {"blocked": "PACKET_PLAN_UNVERIFIED"}
     if previous <= generators:
-        return {"blocked": "NO_DISTINCT_PACKET_PLAN"}
+        return {"blocked": "NO_DISTINCT_PACKET_PLAN", "previous_queue_rows": previous}
     if cap >= previous:
         cap = max(generators, previous // 2)
     return {"cap": cap, "previous_queue_rows": previous}
@@ -464,6 +464,14 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         # available. Only the collective plan decides whether to use it.
         observation["queue_only"] = _queue_only_retry(
             output, env, world, generator_count, first, observation["queue_cap"])
+        # A mapped index can change admission and enlarge the producer batch.
+        # Carry the observed packet ceiling into that plan too. At the
+        # one-parent floor only the index placement can change.
+        packet = observation["queue_only"]
+        previous = packet.get("previous_queue_rows")
+        if previous is not None and previous >= generator_count:
+            observation["previous_queue_rows"] = previous
+            observation["queue_cap"] = packet.get("cap", previous)
         observation["remaining"] = remaining()
     elif initial is not None and observation.get("queue_cap") is not None:
         # The first plan may already have limited packets. A smaller requested cap alone
