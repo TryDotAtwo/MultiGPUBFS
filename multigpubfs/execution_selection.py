@@ -3831,7 +3831,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop in _SHORT_DIRECT_RESULTS:
+                if small_stop in _SHORT_DIRECT_RESULTS or small_stop in (_SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
