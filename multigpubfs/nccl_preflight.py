@@ -223,16 +223,17 @@ def _stop_at_mandatory_reserve(root, env, reserve, failure, reports, *, cached=F
         f'NCCL_PREFLIGHT_BFS_PREFIX_HEADROOM: {reserve_field}={reserve}; evidence={root}',
         _PREFIX_HEADROOM)
 
-def _cached_prefix(root, native, devices, env, patch, report, graph, memory_backend):
+def _cached_prefix(root, native, devices, env, patch, report, graph, memory_backend, *, end=None):
     # Reuse the already measured all-rank transport and NCCL reserve, but
     # rehearse this graph with the requested backend.  A cache hit is not
     # evidence that an unrelated graph prefix was run.
     attempt = root / 'cached-transport'
     attempt.mkdir()
-    return _rehearse_prefix(attempt, native, devices, env, patch, report['policy'], graph, memory_backend)
+    return _rehearse_prefix(attempt, native, devices, env, patch, report['policy'], graph, memory_backend,
+                            **({} if end is None else {'end': end}))
 
 
-def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend):
+def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend, *, end=None):
     candidate = dict(env, **patch)
     capacity = _rehearsal_capacity(candidate)
     candidate['MGBFS_EXECUTABLE'] = str(native)
@@ -256,7 +257,7 @@ def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory
                                   autotune=False, backend='generic',
                                   memory_backend=memory_backend, executable=str(native),
                                   _native_env=dict(env, **patch), _profile_layers=_PREFIX_LAYERS,
-                                  _profile_deadline=time.monotonic() + 120)
+                                  _profile_deadline=end if end is not None else time.monotonic() + 120)
             evidence = _prefix_evidence(rehearsal, devices, capacity)
             _write(attempt / 'prefix-execution.json', {'mode': 'resident', 'status': 'VERIFIED'})
             return evidence
@@ -279,6 +280,8 @@ def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory
             if isinstance(error, subprocess.TimeoutExpired):
                 raise TimeoutError('NCCL_PREFLIGHT_PREFIX_STARTUP_TIMEOUT') from error
             raise
+    if end is not None:
+        raise RuntimeError('NCCL_PREFLIGHT_RESIDENT_GROUP_LOST')
     own_groups = candidate.get('MGBFS_DIAGNOSTIC_SUPERVISED') != '1'
     process = None
     try:
@@ -309,7 +312,7 @@ def _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory
                 process.wait(timeout=3)
 
 
-def prepare(native, devices, env, output, graph=None):
+def prepare(native, devices, env, output, graph=None, *, end=None):
     if len(devices) < 2:
         return dict(env), {'status': 'SINGLE_GPU'}
     root = Path(str(output) + '-communication-evidence').absolute()
@@ -346,7 +349,7 @@ def prepare(native, devices, env, output, graph=None):
         started = time.monotonic()
         try:
             prefix = _cached_prefix(root, native, devices, env, patch, old_report,
-                                    graph, memory_backend)
+                                    graph, memory_backend, **({} if end is None else {'end': end}))
             report = dict(old_report, cache_hit=True, transport_cache_hit=True,
                           cache_source_graph=old_report.get('rehearsal_graph'),
                           rehearsal_graph=graph.digest(), rehearsal_backend=memory_backend,
@@ -390,7 +393,7 @@ def prepare(native, devices, env, output, graph=None):
                     [sys.executable, '-u', '-m', 'multigpubfs.nccl_preflight',
                      str(attempt), str(rank)], env=candidate, stdout=log,
                     stderr=subprocess.STDOUT, start_new_session=own_groups))
-            deadline = started + 90
+            deadline = min(started + 90, end) if end is not None else started + 90
             while any(p.poll() is None for p in processes):
                 if any(p.poll() not in (None, 0) for p in processes):
                     raise RuntimeError('NCCL_PREFLIGHT_RANK_FAILED')
@@ -414,7 +417,8 @@ def prepare(native, devices, env, output, graph=None):
             if graph is not None:
                 # Exercise the graph kernels plus the same NCCL exchange sequence
                 # that reported CUDA999. A communication-only pass is insufficient.
-                rehearsal = _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend)
+                rehearsal = _rehearse_prefix(attempt, native, devices, env, patch, policy, graph, memory_backend,
+                                             **({} if end is None else {'end': end}))
             report = {'status': 'VERIFIED', 'selected': name, 'policy': policy,
                       'reserve_bytes': reserve, 'ranks': ranks,
                       'rehearsal_graph': graph.digest() if graph is not None else None,

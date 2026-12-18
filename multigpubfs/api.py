@@ -1685,9 +1685,23 @@ class BfsSession:
                                         group = generic_session.owner_pilot_selection(
                                             native, devices, settings, resident_inventory, warmed=warmed)
                                         if group:
+                                            from .nccl_preflight import prepare as preflight
+                                            from .nccl_preflight import bind_communication_group
+
+                                            # Calibrate before this group holds a large arena.
+                                            # The prefix is a real graph launch on these ranks.
+                                            probe_settings = dict(settings)
+                                            for limit in ("MGBFS_SEGMENT_MAX_RANK_STATES",
+                                                          "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES",
+                                                          "MGBFS_SEGMENT_HASH_HOST_BYTES",
+                                                          "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES"):
+                                                probe_settings.pop(limit, None)
+                                            _, proof = preflight(native, devices, probe_settings, str(output) + "-pilot", graph,
+                                                                 end=end - 1)
                                             pilot, fresh = resident_inventory_for(
-                                                group, settings, end, require_warm=warmed)
-                                            return replace(pilot, bounded_archive=True), fresh
+                                                group, settings, end, require_warm=True)
+                                            bind_communication_group(self._pool)
+                                            return replace(pilot, archive_preflight=proof), fresh
 
                                 # A stand-alone first probe can return the complete
                                 # result. Borrow the existing communicator without
@@ -1809,6 +1823,8 @@ class BfsSession:
                                                     pilot_selection = ()
                                             raise
                                         pilot_used = pilot_used or resident is not None
+                                        if resident is not None and getattr(resident, "archive_preflight", None):
+                                            actual["communication_preflight"] = resident.archive_preflight
                                         requested = geometry_by_arm.get(key)
                                         if requested is not None and not _execution_geometry_matches(
                                             actual, requested, len(devices),

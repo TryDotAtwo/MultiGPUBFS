@@ -1302,19 +1302,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   accepted=take_launch_admission(graph,native,native_env,devices,capacity,shards,_batch) if profile is not None and _profile_layers is None else None
   if _resident_owner_pilot is not None:
    archive_pilot=_resident_owner_pilot.save_all_states
-   # An enumerated job has an exact depth. A small domain permits a
-   # bounded first probe only, with the usual complete-output checks.
+   # Only a fully enumerated archive can start without a warmed communicator.
    depth=getattr(_resident_owner_pilot,'enumerated_archive_depth',None)
    bounded_cold=(_resident_owner_pilot.communicator_warm is False and type(depth) is int
                  and depth==_profile_layers and depth>0 and memory_preset=='balanced')
-   if getattr(_resident_owner_pilot,'bounded_archive',False):
-    from .execution_selection import _small_action_screen
-    if (not archive_pilot or depth is not None or memory_preset!='balanced'
-        or _resident_owner_pilot.communicator_warm is not False
-        or type(_profile_layers) is not int or _profile_layers<1
-        or not _small_action_screen(graph,archive=True)):
-     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
-    bounded_cold=_resident_owner_pilot.communicator_warm is False
    direct_archive=getattr(_resident_owner_pilot,'direct_archive',False)
    if direct_archive and (not archive_pilot or depth is not None or memory_preset!='balanced'
                           or _resident_owner_pilot.communicator_warm is not True or len(devices or ())<2
