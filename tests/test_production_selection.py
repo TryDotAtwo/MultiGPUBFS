@@ -416,6 +416,21 @@ def test_maxmemory_complete_result_needs_a_fresh_launch_cost_witness(contract, r
         assert policy["execution_comparison_scope"] == "UNVERIFIED"
 
 
+def test_small_screen_bounds_synchronized_components_and_compiled_ranks():
+    from multigpubfs import GraphDefinition
+    from multigpubfs.execution_selection import _small_action_screen
+
+    # Twelve triples, one marker per triple. One move rotates all at once.
+    # The product is 3**12 but an exact shared phase has only three values.
+    move = [3*i + (j+1)%3 for i in range(12) for j in range(3)]
+    graph = GraphDefinition.permutation([move], [1, 0, 0]*12, expected_max_unique_states=3)
+    assert not _small_action_screen(graph)
+    assert _small_action_screen(graph, 3)
+    assert not _small_action_screen(graph, 3**12)
+    # Ten such triples fit by component multisets alone, unlike C(30,10).
+    assert _small_action_screen(GraphDefinition.permutation([move[:30]], [1, 0, 0]*10))
+
+
 def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
     from multigpubfs import GraphDefinition
     from multigpubfs.execution_selection import _small_action_screen

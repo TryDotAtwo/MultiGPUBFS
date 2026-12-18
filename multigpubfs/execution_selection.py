@@ -4581,14 +4581,18 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
                 selected=min(means, key=means.get), repeat=repeat)
 
 
-def _small_action_screen(graph):
+def _small_action_screen(graph, domain_floor=None):
     """Bound candidate work without assuming the entire domain is reachable."""
     from collections import Counter
-    from math import comb
+    from .permutation_coordinates import multiset_domain, position_components
 
     if graph.state_elements > 256 or graph.generator_count > 256:
         return False
     limit = min(_SMALL_COMPLETE_STATE_LIMIT, 4 * _SMALL_COMPLETE_STATE_LIMIT // graph.generator_count)
+    # The smallest admitted rank box bounds reachable states even when the
+    # first probe uses hash storage. Never substitute a user size estimate.
+    if type(domain_floor) is int and 0 < domain_floor <= limit:
+        return True
     if graph.action_kind == "matrix":
         # Limit the copy and inspection of square generator matrices.
         if graph.state_elements ** 2 * graph.generator_count > 1 << 18:
@@ -4615,10 +4619,14 @@ def _small_action_screen(graph):
         return states + int(outside) <= limit
     if graph.action_kind != "permutation":
         return False
-    states, width = 1, 0
-    for count in Counter(graph.start).values():
-        width += count
-        states *= comb(width, count)
+    # A permutation preserves each position orbit's multiset independently.
+    # Different orbits may move together, so this product is only a bound.
+    seed = graph.start
+    if multiset_domain(Counter(seed).values()) <= limit:
+        return True
+    states = 1
+    for block in position_components(len(seed), graph.action["generators"]):
+        states *= multiset_domain(Counter(seed[i] for i in block).values())
         if states > limit:
             return False
     return True
@@ -4702,7 +4710,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     if (not has_certified_extension
             and (preset == "maxmemory" or preset == "balanced" and not product_screen)
             and (capture_archive if save_all_states else capture_counts) is not None
-            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph)):
+            and (pilot_depth or _PILOT_DEPTH) > screen_depth and _small_action_screen(graph, domain_floor)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,

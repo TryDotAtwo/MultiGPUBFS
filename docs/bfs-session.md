@@ -507,8 +507,10 @@ The faster call used 44 MiB more per GPU at peak.
 
 For small permutation or modular matrix actions, the selector can give
 the first screening round up to 64 layers within the existing deadline.
-It bounds the work using symbol counts or modular ranges with fixed entries
-removed. The bound controls scheduling only. A completed result can be
+It can use the smallest admitted rank domain, separate symbol counts for
+each group of positions connected by moves, or modular ranges with fixed
+entries removed. Groups that move together may have fewer reachable
+combinations than this bound. It controls scheduling only. A completed result can be
 retained after checking the requested output. On a [65,536-state example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/e27582e8f1d2548db5a734c3b8ff14a439a58f75/docs/acceptance/2026-12-18-matrix-small)
 both presets finished in one pilot. This reduces selection overhead without
 establishing which untried plan would run fastest.
