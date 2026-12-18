@@ -8,6 +8,32 @@ from multigpubfs.graph_definition import GraphDefinition, I64_MAX, I64_MIN
 from multigpubfs.path_coordinates import compile_path_coordinates, restore_path_state
 
 
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_synchronized_path_roots_keep_public_ids_and_all_labeled_moves(preset):
+    from multigpubfs.path_search import _native_path_inputs
+
+    n = 27
+    seed = list(range(900, 900 + n)) + [i % 3 for i in range(n)]
+    cycle = [base + (i + 1) % n for base in (0, n) for i in range(n)]
+    identity = list(range(2 * n))
+    graph = GraphDefinition.permutation([cycle, identity, cycle], seed)
+    roots = [seed, graph.successor(seed, 0)]
+    active = [(1, roots[1]), (0, seed)]
+    native, rows, proof = _native_path_inputs(graph, roots, active, preset=preset, bidirectional=True)
+    proof = json.loads(json.dumps(proof))
+    assert native.state_elements == n and native.generator_names == graph.generator_names
+    assert ("storage_coordinates" in proof) == (preset == "maxmemory")
+    assert proof["native_graph_sha256"] == native.digest()
+    for row, (_, root) in zip(rows, active, strict=True):
+        assert restore_path_state(row, proof) == root
+        for label in range(3):
+            assert restore_path_state(native.successor(list(row), label), proof) == graph.successor(root, label)
+    incompatible = roots[1][:n] + seed[n:]
+    original, unchanged, evidence = _native_path_inputs(
+        graph, [seed, incompatible], [(1, incompatible)], bidirectional=True)
+    assert original is graph and unchanged == [incompatible] and evidence is None
+
+
 @pytest.mark.parametrize("alphabet", [256, 257])
 def test_maxmemory_symbol_digits_preserve_labels_targets_and_inverse(alphabet):
     from multigpubfs.path_search import _native_path_inputs

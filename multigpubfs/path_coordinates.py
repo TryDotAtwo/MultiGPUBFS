@@ -1,10 +1,12 @@
 """Exact column and byte coordinates for labeled native path searches."""
 
 from math import gcd
+from time import monotonic
 
 from .affine_coordinates import AffineBudgetExceeded, _Budget, _matrix_field
 from .graph_definition import GraphDefinition, I64_MAX, I64_MIN, wrap_i64
 from .matrix_coordinates import MAX_MATRIX_SOURCE_ELEMENTS, _Unmetered, _factor_columns, _product
+from .synchronized_coordinates import compile_synchronized, restore_synchronized
 
 
 def _select(state, width, columns):
@@ -79,6 +81,9 @@ def restore_path_state(state, evidence):
     """Expand a native state in the submitted coordinate order."""
     if evidence is None:
         return list(state)
+    if evidence.get("kind") == "synchronized_permutation":
+        row = restore_path_state(state, evidence.get("storage_coordinates"))
+        return restore_synchronized(row, evidence)
     if evidence.get("kind") == "permutation_byte_planes":
         n, digits, symbols = evidence["original_state_elements"], evidence["planes"], evidence["alphabet"]
         if (evidence["schema"] != 1 or type(n) is not int or n <= 0
@@ -210,6 +215,37 @@ def _linear_projection(graph, targets, action, start, distinct, budget):
         projected.append(tuple(compact))
     budget.charge(0)
     return list(selected), projected, dict(layout, coefficients=[list(row) for row in coefficients])
+
+
+def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bidirectional):
+    """Only project when every root lies in the same equivariant image.
+
+    A gather commutes with the copy maps, as does its inverse. Checking
+    just the seed could alias an incompatible target to a reachable one.
+    """
+    options = dict(deadline=deadline, byte_planes=byte_planes, bidirectional=bidirectional)
+    if graph.action_kind == "permutation" and len(targets) * graph.state_elements <= 500_000:
+        reduced, proof = compile_synchronized(graph, deadline)
+        if proof is not None:
+            projected = []
+            for target in targets:
+                if deadline is not None and monotonic() >= deadline:
+                    return graph, targets, None
+                row = tuple(target[i] for i in proof["representative_positions"])
+                try:
+                    if restore_synchronized(row, proof) != list(target):
+                        break
+                except ValueError:
+                    break
+                projected.append(row)
+            else:
+                native, roots, storage = compile_path_coordinates(reduced, projected, **options)
+                if storage is not None:
+                    proof.update(storage_coordinates=storage,
+                                 native_graph_sha256=storage["native_graph_sha256"],
+                                 native_state_elements=native.state_elements)
+                return native, roots, proof
+    return compile_path_coordinates(graph, targets, **options)
 
 
 def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None, byte_planes=False,

@@ -149,11 +149,11 @@ def _active_path_targets(graph, targets, direction):
 
 def _native_path_inputs(graph, states, active, *, preset="balanced", bidirectional=False, deadline=None):
     """Keep the public order and target IDs while lowering the native problem."""
-    from .path_coordinates import compile_path_coordinates
+    from .path_coordinates import compile_native_path_coordinates
 
     # Path deadlines use perf_counter, the coordinate budget uses monotonic.
     budget_end = None if deadline is None else monotonic() + max(0.0, deadline - perf_counter())
-    native_graph, native_states, evidence = compile_path_coordinates(
+    native_graph, native_states, evidence = compile_native_path_coordinates(
         graph, states, byte_planes=preset in ("maxmemory", "max_capacity"),
         bidirectional=bidirectional, deadline=budget_end)
     return native_graph, [native_states[index] for index, _ in active], evidence
