@@ -49,6 +49,27 @@ def _history_cache_identity(rows, separate_limits):
     return [{key: value for key, value in row.items() if key not in limits} for row in rows]
 
 
+def _history_group_identity(manifest, separate_limits):
+    if not manifest or not separate_limits:
+        return manifest
+    groups = json.loads(manifest)
+    groups["groups"] = _history_cache_identity(groups["groups"], True)
+    return groups
+
+
+def _profile_miss_fields(profiles, key):
+    """Report changed dimensions without exposing paths or environment values."""
+    fields = ("graph", "expected_states", "coordinates", "preset", "deadline", "default",
+              "artifacts", "recipes", "output", "volumes", "features", "strategies",
+              "environment", "rank_nodes", "mapped_budget", "disk", "tmpfs", "groups", "hardware")
+    current = json.loads(key)
+    for previous in reversed(profiles):
+        old = json.loads(previous)
+        if old[0] == current[0] and len(old) == len(current) == len(fields):
+            return [name for name, a, b in zip(fields, old, current) if a != b]
+    return []
+
+
 def _archive_volume(directory, env):
     """Observe this rank's output mount, without treating a job name as its identity."""
     from shutil import disk_usage
@@ -367,7 +388,8 @@ class Cluster:
         from .autotune import _configuration_digest
         from .distributed_launch import _native_artifact_hashes, _owner_node_boot_id
         from .host_memory import (
-            ColdHistoryBudget, HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, STATE_ARCHIVE_DISK_ENV,
+            ColdHistoryBudget, HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV,
+            STATE_ARCHIVE_DISK_ENV,
             cold_history_budgets, cold_history_inventory, grouped_tmpfs_history, parse_archive_disk_budget,
             tmpfs_history_budgets,
         )
@@ -1136,7 +1158,8 @@ class Cluster:
                                 arm_env = arm_envs[key]
                                 if separate_limits and arm.memory.workers.cold_history is not None:
                                     arm_env = {k: v for k, v in arm_env.items()
-                                               if k not in (*_COLD_HISTORY_ENV[1:], HISTORY_TMPFS_ENV)}
+                                               if k not in (*_COLD_HISTORY_ENV[1:], HISTORY_TMPFS_ENV,
+                                                            HISTORY_TMPFS_GROUPS_ENV)}
                                 if save_all_states and arm.memory.workers.cold_history is not None:
                                     # The auto SSD directory can contain the job nonce.
                                     # Do not invalidate an in-memory plan when an unselected
@@ -1163,7 +1186,7 @@ class Cluster:
                                 preflight.get("mapped_hash_index_budget"),
                                 bool(history) if volumes else _history_cache_identity(history, separate_limits),
                                 _history_cache_identity(tmpfs_history, separate_limits),
-                                preflight.get("tmpfs_history_groups"),
+                                _history_group_identity(preflight.get("tmpfs_history_groups"), separate_limits),
                                 hardware,
                             ], sort_keys=True)
                             saved = self._execution_profiles.get(execution_cache_key)
@@ -1199,10 +1222,14 @@ class Cluster:
                                                               (history or []) if cold else None):
                                     refusal = "ARCHIVE_DISK_RESERVE_REFUSED"
                                     saved = None
-                            self.store.put(label, {"saved": saved, "refusal": refusal})
+                            changed = (_profile_miss_fields(self._execution_profiles, execution_cache_key)
+                                       if saved is None and not refusal else [])
+                            self.store.put(label, {"saved": saved, "refusal": refusal, "changed": changed})
                         lookup = self.store.get(label)
                         saved = lookup["saved"]
                         cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
+                        if lookup.get("changed"):
+                            cache_decision["changed_fields"] = lookup["changed"]
                         if saved is not None:
                             # Reconstruct an optional smaller workspace against the
                             # same agreed catalog on every rank. Do not expose it to
