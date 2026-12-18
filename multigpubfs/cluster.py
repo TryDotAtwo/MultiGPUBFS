@@ -1179,8 +1179,7 @@ class Cluster:
                             self.store.put(label, {"saved": saved, "refusal": refusal})
                         lookup = self.store.get(label)
                         saved = lookup["saved"]
-                        if save_all_states:
-                            cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
+                        cache_decision = dict(status="MISS", reason=lookup["refusal"] or "REQUEST_IDENTITY_NOT_FOUND")
                         if saved is not None:
                             # Reconstruct an optional smaller workspace against the
                             # same agreed catalog on every rank. Do not expose it to
@@ -1201,8 +1200,10 @@ class Cluster:
 
                                 plan = None
                                 pressure = execution_pressure(live)
-                                compatible_hardware = (hardware == _execution_hardware_key(live)
-                                                       and pressure_change != "REFUSE")
+                                same_devices = hardware == _execution_hardware_key(live)
+                                compatible_hardware = same_devices and pressure_change != "REFUSE"
+                                refusal = None if compatible_hardware else (
+                                    "MEMORY_PRESSURE_CHANGED" if same_devices else "HARDWARE_CHANGED")
                                 if compatible_hardware:
                                     try:
                                         with profile_budget(deadline):
@@ -1212,7 +1213,7 @@ class Cluster:
                                                 live, self, saved["geometry"],
                                             )
                                     except ProfileBudgetExpired:
-                                        pass
+                                        refusal = "READMISSION_TIMEOUT"
                                 if plan is None:
                                     self._execution_profiles.pop(execution_cache_key, None)
                                 if not compatible_hardware:
@@ -1220,6 +1221,11 @@ class Cluster:
                                     execution_cache_key = None
                                 self.store.put(label + "-admission", plan)
                             reused = self.store.get(label + "-admission")
+                            # Rank zero owns the cache and publishes the detailed reason.
+                            miss_reason = refusal if rank == 0 else None
+                            cache_decision = (dict(status="HIT", reason="LIVE_GEOMETRY_READMITTED")
+                                              if reused is not None else
+                                              dict(status="MISS", reason=miss_reason or "LIVE_GEOMETRY_REFUSED"))
                             if restored_arm is not None:
                                 if reused is not None:
                                     configs[saved["selected"]] = restored_arm
@@ -1227,10 +1233,8 @@ class Cluster:
                                     cache_decision = dict(status="HIT", reason="RECOVERY_RECIPE_READMITTED")
                                 else:
                                     cache_decision = dict(status="MISS", reason="RECOVERY_GEOMETRY_REFUSED")
-                            if save_all_states:
-                                cache_decision = (dict(status="HIT", reason="ARCHIVE_AND_GEOMETRY_READMITTED")
-                                                  if reused is not None else
-                                                  dict(status="MISS", reason="LIVE_GEOMETRY_REFUSED"))
+                            if save_all_states and reused is not None:
+                                cache_decision = dict(status="HIT", reason="ARCHIVE_AND_GEOMETRY_READMITTED")
                             if reused is None:
                                 cold_inventory = _cold_profile_inventory(live)
                                 can_profile = cold_inventory is not None
