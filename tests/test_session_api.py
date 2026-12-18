@@ -7,6 +7,26 @@ import multigpubfs.api as api
 from multigpubfs import GraphDefinition, open_session
 
 
+def test_nearest_singleton_bound_and_full_word(tmp_path):
+    from multigpubfs.marker_path import marker_path
+
+    start = list(range(512))
+    shift = start[1:] + start[:1]
+    swap = [1, 0, *start[2:]]
+    graph = GraphDefinition.permutation([shift, swap], start)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=iter([start[29:] + start[:29], start[23:] + start[:23]]),
+                               preset="maxmemory", direction="forward")
+        assert result.report["backend"] == "analytic_marker_path"
+        assert result.status == "COMPLETE" and result.report["d_min"] == 23
+        assert list(result.iter_paths()) == [
+            {"target_index": 1, "length": 23, "generator_ids": [0] * 23}]
+    # Each projected position has a short witness, but none transports
+    # both pairs of tokens. Do not certify the partial solution.
+    graph = GraphDefinition.permutation([[1, 0, 2, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
+    assert marker_path(graph, [(1, 0, 3, 2)], None) is None
+
+
 @pytest.mark.parametrize(
     ("tune", "world", "overrides", "worker_statuses", "requested"),
     [

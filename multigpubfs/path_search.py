@@ -1012,13 +1012,20 @@ def _path_options(
     return extra, preset, max_paths, max_output_bytes, max_lineage_bytes, lineage_cache_bytes
 
 
-def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None):
+def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
+                          targets=None):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}
     deadline = _deadline(max_seconds, started)
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count)
+    if not options and mode == "nearest" and targets and (deadline is None or perf_counter() < deadline):
+        from .marker_path import marker_path
+
+        witness = marker_path(graph, targets, deadline)
+        if witness is not None:
+            options = {"_analytic_product": witness}
     if not options and deadline is not None and perf_counter() >= deadline:
         options = {"_selection_timed_out": True}
     return deadline, options
@@ -1199,6 +1206,8 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
+    if product.backend == "analytic_marker_path":
+        report["marker_start_position"] = product.marker_position
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
         if not projected:
