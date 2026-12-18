@@ -8,6 +8,45 @@ from multigpubfs.graph_definition import GraphDefinition, I64_MAX, I64_MIN
 from multigpubfs.path_coordinates import compile_path_coordinates, restore_path_state
 
 
+@pytest.mark.parametrize("alphabet", [256, 257])
+def test_maxmemory_symbol_digits_preserve_labels_targets_and_inverse(alphabet):
+    from multigpubfs.path_search import _native_path_inputs
+
+    start = [I64_MIN, I64_MAX, *range(alphabet - 2), I64_MIN]
+    n = len(start)
+    identity = list(range(n))
+    shift = identity[1:] + [0]
+    graph = GraphDefinition.permutation([shift, identity, shift], start)
+    targets = [tuple(start), tuple(graph.successor(start, 0))]
+    active = list(enumerate(targets))
+    assert _native_path_inputs(graph, targets, active)[0] is graph
+    native, encoded, proof = _native_path_inputs(graph, targets, active, preset="maxmemory")
+    assert proof["planes"] == (1 if alphabet == 256 else 2)
+    assert native.state_elements == n * proof["planes"]
+    assert native.generator_names == graph.generator_names
+    for source, row in zip(targets, encoded):
+        assert all(0 <= x <= 255 for x in row)
+        assert restore_path_state(row, proof) == list(source)
+        for label in range(graph.generator_count):
+            child = native.successor(list(row), label)
+            assert restore_path_state(child, proof) == graph.successor(list(source), label)
+    with pytest.raises(ValueError, match="PATH_SYMBOL_LAYOUT"):
+        restore_path_state([255] * native.state_elements if alphabet == 257 else [-1] * n, proof)
+    assert compile_path_coordinates(graph, targets, byte_planes=True, maximum_work=n)[0] is graph
+
+
+def test_symbol_planes_include_unseen_reverse_roots_and_preserve_public_indices():
+    from multigpubfs.path_search import _native_path_inputs
+
+    start = [I64_MAX] * 25
+    graph = GraphDefinition.permutation([list(range(25))], start)
+    targets = [start, [-1] * 25, [-2] * 25]
+    native, encoded, proof = _native_path_inputs(
+        graph, targets, [(2, targets[2]), (1, targets[1])], preset="maxmemory")
+    assert native.start == [0] * 25
+    assert [restore_path_state(row, proof) for row in encoded] == targets[:0:-1]
+
+
 def test_equal_columns_commute_with_each_labeled_step_in_actual_i64_arithmetic():
     # -1 and -2 have the same Python integer hash. The last row distinguishes
     # the two column classes and the first row overflows on the first move.

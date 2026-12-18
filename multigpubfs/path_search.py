@@ -147,11 +147,12 @@ def _active_path_targets(graph, targets, direction):
     return list(enumerate(targets))
 
 
-def _native_path_inputs(graph, states, active):
+def _native_path_inputs(graph, states, active, *, preset="balanced"):
     """Keep the public order and target IDs while lowering the native problem."""
     from .path_coordinates import compile_path_coordinates
 
-    native_graph, native_states, evidence = compile_path_coordinates(graph, states)
+    native_graph, native_states, evidence = compile_path_coordinates(
+        graph, states, byte_planes=preset in ("maxmemory", "max_capacity"))
     return native_graph, [native_states[index] for index, _ in active], evidence
 
 
@@ -609,7 +610,8 @@ def _run_native_nearest(native, graph, targets, output, deadline, check, add, re
 
     executable, environment, device, *options = native
     check()
-    native_graph, native_targets, coordinates = _native_path_inputs(graph, report["targets"], targets)
+    native_graph, native_targets, coordinates = _native_path_inputs(
+        graph, report["targets"], targets, preset=report["preset"])
     if coordinates is not None:
         report["native_path_coordinates"] = coordinates
     with TemporaryDirectory(prefix=".pq-", dir=output) as directory:
@@ -940,7 +942,8 @@ def _run_native_window(native, graph, targets, directory, deadline, check, add, 
     executable, environment, devices, *_ = native
     bidirectional = report["direction"] == "bidirectional"
     target_ids = tuple(index for index, _ in targets)
-    native_graph, native_targets, coordinates = _native_path_inputs(graph, report["targets"], targets)
+    native_graph, native_targets, coordinates = _native_path_inputs(
+        graph, report["targets"], targets, preset=report["preset"])
     if coordinates is not None:
         report["native_path_coordinates"] = coordinates
 

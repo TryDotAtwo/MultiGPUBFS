@@ -1,4 +1,4 @@
-"""Lossless column coordinates for labeled matrix path searches."""
+"""Exact column and byte coordinates for labeled native path searches."""
 
 from math import gcd
 
@@ -26,10 +26,56 @@ def _expand(state, coefficients, modulo, budget):
     return [value for row in matrix for value in row]
 
 
+def _symbol_planes(definition, targets, budget):
+    """The same gather in each digit plane commutes with every labeled move."""
+    start = definition["start"]
+    n = len(start)
+    # Up to 24 elements use the raw path ABI even for a byte alphabet.
+    if n <= 24 or all(0 <= x <= 255 for x in start):
+        return None
+    action = definition["action"]
+    budget.charge(n * (len(targets) + 1))
+    # Use stable first occurrence. Include targets outside the start alphabet
+    # so a reverse search also has an injective representation of its roots.
+    codes = dict.fromkeys(start)
+    for state in targets:
+        if len(state) != n or any(not _canonical(x, 0) for x in state):
+            return None
+        codes.update(dict.fromkeys(state))
+    digits = max(1, ((len(codes) - 1).bit_length() + 7) // 8)
+    if digits >= 8 or n * digits >= 1 << 32:
+        return None
+    budget.charge(n * digits * (1 + len(targets) + len(action["generators"])))
+    alphabet = list(codes)
+    codes = {x: i for i, x in enumerate(alphabet)}
+
+    def encode(state):
+        return [(codes[x] >> (8 * j)) & 255 for j in range(digits) for x in state]
+
+    definition["start"] = encode(start)
+    action["degree"] = n * digits
+    action["generators"] = [[j*n + i for j in range(digits) for i in g]
+                            for g in action["generators"]]
+    return (GraphDefinition.from_dict(definition), [tuple(encode(t)) for t in targets],
+            dict(kind="permutation_byte_planes", alphabet=alphabet, planes=digits))
+
+
 def restore_path_state(state, evidence):
-    """Expand a native row-major state in the submitted column order."""
+    """Expand a native state in the submitted coordinate order."""
     if evidence is None:
         return list(state)
+    if evidence.get("kind") == "permutation_byte_planes":
+        n, digits, symbols = evidence["original_state_elements"], evidence["planes"], evidence["alphabet"]
+        if (evidence["schema"] != 1 or type(n) is not int or n <= 0
+                or type(digits) is not int or not 1 <= digits < 8 or len(state) != n * digits
+                or evidence["native_state_elements"] != len(state)
+                or any(not _canonical(x, 256) for x in state)
+                or any(not _canonical(x, 0) for x in symbols) or len(set(symbols)) != len(symbols)):
+            raise ValueError("PATH_SYMBOL_LAYOUT")
+        codes = [sum(state[j*n + i] << (8*j) for j in range(digits)) for i in range(n)]
+        if any(i >= len(symbols) for i in codes):
+            raise ValueError("PATH_SYMBOL_LAYOUT")
+        return [symbols[i] for i in codes]
     width, original = evidence["native_columns"], evidence["original_columns"]
     if evidence["schema"] != 1 or width < 1 or len(state) != evidence["rows"] * width:
         raise ValueError("PATH_COLUMN_LAYOUT")
@@ -151,7 +197,7 @@ def _linear_projection(graph, targets, action, start, distinct, budget):
     return list(selected), projected, dict(layout, coefficients=[list(row) for row in coefficients])
 
 
-def compile_path_coordinates(graph, targets, *, maximum_work=250_000, deadline=None):
+def compile_path_coordinates(graph, targets, *, maximum_work=250_000, deadline=None, byte_planes=False):
     """Project a normalized graph and its entire ordered list of flat targets.
 
     Left multiplication applies the same dot product independently to each
@@ -166,6 +212,18 @@ def compile_path_coordinates(graph, targets, *, maximum_work=250_000, deadline=N
     """
     definition = graph.to_dict()
     action, start = definition["action"], definition["start"]
+    if byte_planes and action["kind"] == "permutation" and maximum_work:
+        try:
+            result = _symbol_planes(definition, targets, _Budget(maximum_work, deadline, None))
+        except AffineBudgetExceeded:
+            result = None
+        if result is not None:
+            native, encoded, layout = result
+            return native, encoded, dict(
+                schema=1, **layout, original_graph_sha256=graph.digest(), native_graph_sha256=native.digest(),
+                original_state_elements=graph.state_elements, native_state_elements=native.state_elements,
+            )
+        return graph, targets, None
     if action["kind"] != "matrix" or action["cols"] == 1:
         return graph, targets, None
 
