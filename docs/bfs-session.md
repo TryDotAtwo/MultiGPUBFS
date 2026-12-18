@@ -639,12 +639,14 @@ a resource stop can make a cold restart impossible. This estimate guides
 batching. Every rank must still pass live memory admission.
 Explicit index and queue limits take precedence.
 
-For automatic `nearest` queries on permutations, a symbol occurring once
-can certify a shortest word. The selector searches its directed position
-graph, retaining the original move IDs. Every solution must place that
-symbol at a goal position. If a shortest projected word also reaches the
+For automatic `nearest` queries on permutations, the selector tracks one
+occurrence through the directed position graph, retaining the original
+move IDs. Every solution must move it to some matching position. For a
+repeated symbol, every copy at every compatible target is eligible.
+If a shortest projected word also reaches the
 entire corresponding target, it attains the lower bound over all targets.
-The result reports `analytic_marker_path` and `marker_start_position`.
+The result reports `analytic_marker_path`, `marker_start_position` and
+`marker_end_position`.
 This is a host-side certificate. It gives no GPU traversal rate.
 
 The selector tries at most 16 positions with a 100 ms planning allowance

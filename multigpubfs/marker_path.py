@@ -1,4 +1,4 @@
-"""Certify a shortest labeled word by projecting onto singleton positions."""
+"""Certify shortest words by tracking one occurrence through directed moves."""
 
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -11,6 +11,7 @@ class MarkerPath:
     target: tuple
     labels: tuple
     marker_position: int
+    marker_destination: int
     backend = "analytic_marker_path"
 
     def nearest(self, targets, check):
@@ -21,7 +22,7 @@ class MarkerPath:
 
 
 def marker_path(graph, targets, deadline):
-    """Every full word moves a singleton along the same directed walk.
+    """Track an occurrence by its original index, even for repeated values.
 
     A shortest projected word that solves its entire target attains the
     lower bound for all targets. A failed lift says nothing about reachability.
@@ -37,9 +38,13 @@ def marker_path(graph, targets, deadline):
         return None
     start = graph.start
     counts = Counter(start)
-    roots = [i for i, value in enumerate(start) if counts[value] == 1]
-    if not roots:
-        return None
+    # Preserve the singleton order, then try other occurrences within the
+    # same total budget. Distinct copies are not distinguished at a goal.
+    singles = [i for i, value in enumerate(start) if counts[value] == 1]
+    roots = []
+    for group in (singles, [i for i, value in enumerate(start) if counts[value] > 1]):
+        samples = min(16 - len(roots), len(group))
+        roots.extend(group[i * len(group) // samples] for i in range(samples))
     # Invert the gather once. Edges retain the original generator IDs.
     moves = []
     for gather in action["generators"]:
@@ -49,39 +54,52 @@ def marker_path(graph, targets, deadline):
         for dst, src in enumerate(gather):
             move[src] = dst
         moves.append(move)
-    positions = []
+    compatible = []
     for index, target in enumerate(targets):
         if perf_counter() >= end:
             return None
         if Counter(target) == counts:
-            positions.append((index, target, {v: i for i, v in enumerate(target)}))
-    if not positions:
+            compatible.append((index, target))
+    if not compatible:
         return None
     tried = set()
-    for j in range(min(16, len(roots))):
+    for root in roots:
         if perf_counter() >= end:
             return None
-        root = roots[j * len(roots) // min(16, len(roots))]
-        parent = {root: None}
-        queue = deque([root])
-        while queue:
+        # A particular occurrence can end at ANY matching position. Picking
+        # just one would overestimate the true distance and invalidate the proof.
+        goals = {}
+        for index, target in compatible:
             if perf_counter() >= end:
                 return None
-            src = queue.popleft()
-            for label, move in enumerate(moves):
-                dst = move[src]
-                if dst not in parent:
-                    parent[dst] = src, label
-                    queue.append(dst)
-        depth = {root: 0}
-        for dst, edge in parent.items():
-            if edge is not None:
-                depth[dst] = depth[edge[0]] + 1
-        best = min(((depth[pos[start[root]]], i, target, pos[start[root]])
-                    for i, target, pos in positions if pos[start[root]] in depth), default=None)
+            for dst, value in enumerate(target):
+                if value == start[root]:
+                    goals.setdefault(dst, (index, target))
+        parent = {root: None}
+        queue = deque([root])
+        best = None
+        while queue and best is None:
+            if perf_counter() >= end:
+                return None
+            # Finish the projected layer to respect the earliest target ID.
+            for _ in range(len(queue)):
+                if perf_counter() >= end:
+                    return None
+                src = queue.popleft()
+                if src in goals:
+                    index, target = goals[src]
+                    if best is None or index < best[0]:
+                        best = index, target, src
+                if best is None:
+                    for label, move in enumerate(moves):
+                        dst = move[src]
+                        if dst not in parent:
+                            parent[dst] = src, label
+                            queue.append(dst)
         if best is None:
             return None
-        _, index, target, dst = best
+        index, target, destination = best
+        dst = destination
         reverse = []
         while dst != root:
             dst, label = parent[dst]
@@ -96,5 +114,5 @@ def marker_path(graph, targets, deadline):
                 return None
             state = [state[k] for k in action["generators"][label]]
         if tuple(state) == target:
-            return MarkerPath(index, target, labels, root)
+            return MarkerPath(index, target, labels, root, destination)
     return None
