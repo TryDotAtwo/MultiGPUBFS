@@ -505,6 +505,14 @@ the API call for a 131,101-state archive took 60.71 s before this change
 and 7.06 s after it. The native traversal itself took 0.115 and 0.123 s.
 The faster call used 44 MiB more per GPU at peak.
 
+For small permutation or modular matrix actions, the selector can give
+the first screening round up to 64 layers within the existing deadline.
+It bounds the work using symbol counts or modular ranges with fixed entries
+removed. The bound controls scheduling only. A completed result can be
+retained after checking the requested output. On a [65,536-state example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/e27582e8f1d2548db5a734c3b8ff14a439a58f75/docs/acceptance/2026-12-18-matrix-small)
+both presets finished in one pilot. This reduces selection overhead without
+establishing which untried plan would run fastest.
+
 A confirmed pilot memory refusal can also trigger a fresh choice, recorded
 in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
 `pilot_stop` identifies the original pilot and its confirmed depth when
