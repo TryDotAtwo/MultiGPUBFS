@@ -4858,9 +4858,24 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         # Spend three more traversals only when the completed product screen
         # leaves a reason to test migration. Preserve ordinary prefix probes.
         gain = screening.get("dense_generation_comparison")
+        # A positive transfer pilot can still trail the finished winner by
+        # much more than it saved. Budget two more such gains as headroom
+        # for migration. This is a scheduling heuristic, never a speed proof.
+        if probe and isinstance(gain, dict) and screening.get("completed_product_screen"):
+            whole = gain.get("whole_work_comparison") or {}
+            best = next((a["native_seconds"] for a in screening["attempts"]
+                         if a.get("candidate") == winner and a.get("scope") == "FULL_BFS"
+                         and a.get("comparison_excluded") is None), None)
+            adaptive = whole.get("adaptive_seconds")
+            control = whole.get("control_seconds")
+            if (whole.get("timing_basis") == "native_seconds" and best and adaptive and control
+                    and 0 < control - adaptive < (adaptive - best) / 2):
+                screening["joint_probe_cost"] = dict(winner_seconds=best, adaptive_seconds=adaptive,
+                                                     control_seconds=control)
+                gain = "DELEGATION_GAIN_BELOW_WINNER_GAP"
         if (probe and screening.get("completed_product_screen") and screening["status"] == "MEASURED"
                 and screening.get("scope") == "FULL_BFS" and winner == "ranked_dense_product_prefilter"
-                and gain in ("MATCHED_CONTROL_FASTER_OR_EQUAL", "DELEGATION_LAYER_GAIN_UNVERIFIED")):
+                and gain in ("MATCHED_CONTROL_FASTER_OR_EQUAL", "DELEGATION_LAYER_GAIN_UNVERIFIED", "DELEGATION_GAIN_BELOW_WINNER_GAP")):
             screening["joint_delegation_deferred"] = dict(reason=gain, trigger=probe[1])
             probe = None
         if probe:
