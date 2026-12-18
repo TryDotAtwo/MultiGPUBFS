@@ -720,7 +720,7 @@ def _external_rank_archive(root, graph, rank, report, *, wrong_start=False):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
-    "archive-disagree",
+    "archive-disagree", "next-admission-window",
     "archive-preseed-complete", "archive-preseed-quota", "archive-preseed-root", "archive-preseed-unsealed",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
     "preseed-mapped-refused", "preseed-work-deadline",
@@ -738,7 +738,17 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     first = "balanced_default" if preset == "balanced" else "capacity_default"
     dense = memory_admission.TraversalMemory("permutation_bitmap", "atomic", "DENSE", {"bitmap_frontier": "dense"})
     hashed = memory_admission.TraversalMemory("segmented24", "batch", "HASH", {})
-    after_refusal = case == "native-refusal-next"
+    next_window = case == "next-admission-window"
+    after_refusal = case == "native-refusal-next" or next_window
+    if next_window:
+        import time
+        from types import SimpleNamespace
+        from multigpubfs import cluster as cluster_module
+
+        elapsed = [0]
+        monkeypatch.setattr(cluster_module, "time", SimpleNamespace(
+            monotonic=lambda: time.monotonic() + elapsed[0], sleep=time.sleep,
+            perf_counter=lambda: time.perf_counter() + elapsed[0]))
     warp = memory_admission.TraversalMemory("segmented24", "warp", "HASH_WARP", {})
     replay_mismatch = case == "mapped-reuse-mismatch"
     preseed = case.startswith("preseed-")
@@ -843,6 +853,9 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             assert list(candidates) == ["balanced_default"]
             return {"balanced_default": True}, {}
         assert list(candidates) == ["ranked_dense"]
+        if next_window:
+            elapsed[0] += 31
+            return {"ranked_dense": False}, {"ranked_dense": {"reason": "DENSE_BITMAP_NO_VRAM"}}
         return {"ranked_dense": case != "refused"}, {}
 
     def profile(*_args, candidates, **_kwargs):
@@ -923,11 +936,11 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                                    hash_snapshot_mapped_host_installations=i+1) for i in range(world)])
             completed[device].append(result)
             return result
-        if after_refusal and len(launches[device]) == 3:
+        if next_window or after_refusal and len(launches[device]) == 3:
             assert (memory_backend, options["segment_strategy"]) == (warp.backend, "warp")
         else:
             assert memory_backend == dense.backend
-        if len(launches[device]) == 2 and (case == "native-refusal" or after_refusal):
+        if len(launches[device]) == 2 and case in {"native-refusal", "native-refusal-next"}:
             from multigpubfs.process_control import NativeGraphAdmissionError
 
             assert options["_external_recover_preseed"] is True
@@ -1123,6 +1136,14 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             recovery = report["capacity_recovery"]
             assert [row["candidate"] for row in recovery["attempts"]] == [first, "ranked_dense", "balanced_default"]
             assert recovery["attempts"][0]["capacity_stop"] == "HASH_SERIES_LIMIT"
+            if next_window:
+                assert recovery["attempts"][1] == dict(candidate="ranked_dense", status="NOT_ADMITTED",
+                                                        reason="DENSE_BITMAP_NO_VRAM")
+                assert admissions == [[free << 30] * 2 for free in (8, 6, 6)]
+                assert recovery["selected"] == "balanced_default"
+                assert report["status"] == "COMPLETE" and report["layer_sizes"] == layers
+                assert all([step["segment_strategy"] for step in group] == ["batch", "warp"] for group in launches)
+                return
             assert recovery["attempts"][1] == dict(candidate="ranked_dense", status="REFUSED",
                                                     stage="PRE_SEED", reason="DENSE_BITMAP_NO_VRAM")
             assert recovery["selected"] == report["execution_selection"]["selected"] == "balanced_default"
@@ -1179,6 +1200,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 return
             if case == "archive-quota":
                 assert receipt["blocked"] == "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+                assert receipt["attempts"][-1] == dict(candidate="ranked_dense", status="NOT_ADMITTED",
+                                                      reason=receipt["blocked"])
                 assert all(len(group) == 1 for group in launches)
                 return
             for i in range(2):

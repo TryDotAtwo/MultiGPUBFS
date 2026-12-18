@@ -1721,8 +1721,7 @@ class Cluster:
                         quotas = archive.budgets(report, volumes, configs[key])
                         if quotas is None:
                             blocked = "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
-                            if report is None:
-                                refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=blocked))
+                            refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=blocked))
                             continue
                     with counts_retry_evidence(attempts + refusals, key, execution["selected"], report,
                                                evidence_output, stage="READMISSION", archive_guard=archive_guard):
@@ -1743,6 +1742,12 @@ class Cluster:
             attempts.extend(proposal["refusals"])
             blocked = proposal.get("blocked")
             if "key" not in proposal:
+                # The coordinator exhausted one live inventory window, not
+                # the traversal deadline. Each recorded refusal consumes a
+                # distinct plan and advances the collective store keys.
+                if blocked == "ADMISSION_DEADLINE" and proposal["refusals"]:
+                    blocked = None
+                    continue
                 break
             key = proposal["key"]
             quota = proposal["quotas"][rank] if archive is not None else None
