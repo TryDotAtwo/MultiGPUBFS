@@ -295,6 +295,8 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
 @pytest.mark.parametrize("case,world,generators,batch,expected", [
     ("preseed", 2, 2, None, 1024),
     ("at-cap", 2, 2, 8192, 1024),
+    ("device-only", 2, 2, 8192, 1024),
+    ("host-recovers", 2, 2, 1, 2),
     ("short-batch", 3, 5, 335, 279),  # ceil(335 * 5 / 3) = 559 rows, not 2048
     ("one-parent", 2, 2, 1, None),
     ("missing-plan", 2, 2, None, None),
@@ -314,10 +316,17 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     shift = start[1:] + [0]
     graph = GraphDefinition.permutation([shift] + [[1, 0, *start[2:]]] * (generators - 1), start)
     jobs = []
+    device_first = case in ("device-only", "host-recovers")
+    if device_first:
+        monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
+                            lambda: ("host", 128 << 20) if jobs and case == "host-recovers" else None)
 
     def run(graph, folder, **options):
         env = options["_native_env"]
-        assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        if device_first and (not jobs or case == "device-only"):
+            assert not {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES"} & env.keys()
+        else:
+            assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
         jobs.append(int(env["MGBFS_SEGMENT_QUEUE_CAP"]))
         if len(jobs) == 2:
             assert not folder.exists()
@@ -343,12 +352,18 @@ def test_preselected_queue_retry_uses_real_packet_bound(
                                       else "NO_DISTINCT_PACKET_PLAN")
         return
     assert jobs == [2048, expected] and history["selected_attempt"] == 1
+    if device_first:
+        assert history["initial_mode"] == "PRESELECT_QUEUE_ONLY"
+        assert "requested_hash_host_bytes_per_arena" not in first
+        assert ("requested_hash_host_bytes_per_arena" in history["attempts"][1]) == (case == "host-recovers")
+        assert (history.get("replay_plan") == "QUEUE_ONLY") == (case == "device-only")
     assert [a["requested_queue_cap_rows"] for a in history["attempts"]] == jobs
     if case == "preseed":
         assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
     else:
         assert first["admitted_queue_rows"] == (559 if case == "short-batch" else 2048)
-        assert generators <= expected < first["admitted_queue_rows"]
+        assert generators <= expected <= first["admitted_queue_rows"]
+        assert (expected == first["admitted_queue_rows"]) == (case == "host-recovers")
     assert result["status"] == "COMPLETE" and result["generator_ids"] == [0]
 
 

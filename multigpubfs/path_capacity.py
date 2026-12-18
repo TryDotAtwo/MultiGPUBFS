@@ -307,6 +307,10 @@ def preselect_path_index(inventory, *, native, env, bidirectional, remaining, wo
     if "blocked" not in observation:
         observation["queue_cap"] = _warm_queue_cap(
             risk, world, generator_count, state_elements, bidirectional, observation["queue_cap"])
+        # The warm packet bound depends on VRAM alone. Offer it on every
+        # rank in case any node cannot admit a host index.
+        if observation["queue_cap"] is not None:
+            observation["queue_only"] = {"cap": observation["queue_cap"]}
     if store is None:
         plan = _proposal([observation] * world, None, None, bidirectional)
     else:
@@ -324,10 +328,14 @@ def record_initial_path_index(result, placement):
     """Report requested limits, not the number of snapshots the device actually created."""
     attempt = _attempt(result)
     attempt.update(_requested_limits(placement))
-    budget = attempt["requested_hash_host_bytes_per_arena"]
-    history = dict(mode="PRESELECT_MAPPED_INDEX", reason="COLD_RESTART_RESERVE_RISK",
-                   ranks=placement["ranks"], requested_hash_host_bytes_per_rank=budget * placement["arenas_per_rank"],
+    history = dict(reason="COLD_RESTART_RESERVE_RISK", ranks=placement["ranks"],
                    attempts=[attempt], selected_attempt=0)
+    if placement.get("replay_plan") == "QUEUE_ONLY":
+        history.update(mode="PRESELECT_QUEUE_ONLY", mapped_index_blocked=placement["mapped_index_blocked"])
+    else:
+        budget = attempt["requested_hash_host_bytes_per_arena"]
+        history.update(mode="PRESELECT_MAPPED_INDEX",
+                       requested_hash_host_bytes_per_rank=budget * placement["arenas_per_rank"])
     return dict(result, path_capacity_recovery=history)
 
 
@@ -412,8 +420,8 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     history = {"mode": _PRESEED if before_seed else "RESTART_FROM_SEED",
                "attempts": [_attempt(first)], "selected_attempt": 0}
     if initial is not None:
-        history.update(original["path_capacity_recovery"], mode=history["mode"],
-                       initial_mode="PRESELECT_MAPPED_INDEX")
+        previous_history = original["path_capacity_recovery"]
+        history.update(previous_history, mode=history["mode"], initial_mode=previous_history["mode"])
 
     def blocked(reason):
         return dict(first, path_capacity_recovery=dict(history, blocked=reason))
@@ -451,7 +459,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
             output, env, world, generator_count, first, observation["queue_cap"])
         observation["remaining"] = remaining()
     elif initial is not None and observation.get("queue_cap") is not None:
-        # The mapped index is already in use. A smaller requested cap alone
+        # The first plan may already have limited packets. A smaller requested cap alone
         # need not shrink the packet if live admission reduced the batch.
         if before_seed and not drained:
             # Graph admission failed before any worker ran. There is no
@@ -467,6 +475,9 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
                 observation["remaining"] = remaining()
         if previous is not None and observation["queue_cap"] >= previous:
             observation["queue_cap"] = max(generator_count, previous // 2)
+        if previous is not None and initial.get("replay_plan") == "QUEUE_ONLY":
+            observation["queue_only"] = dict(cap=observation["queue_cap"],
+                                             previous_queue_rows=observation.get("previous_queue_rows"))
     if store is None:
         plan = _proposal([observation] * world, retained_window, first, bidirectional)
     else:
@@ -484,7 +495,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     queue_only = plan.get("replay_plan") == "QUEUE_ONLY"
     if queue_only:
         history["replay_plan"] = "QUEUE_ONLY"
-    if initial is not None:
+    if initial is not None and (queue_only or initial.get("replay_plan") != "QUEUE_ONLY"):
         old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
         new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
