@@ -422,8 +422,14 @@ all 131,079 original matrices in 19 layers. Relative speed is unverified.
 The capacity log treats a failure to grow the exact hash directory or
 allocate its device view as a metadata capacity stop only when the native
 report identifies the last committed depth. Maxmemory can then readmit
-a smaller workspace. A cancellation or an I/O error cannot trigger that
-retry.
+a smaller workspace. If the first run had no usable hash queue sizes,
+the first retry with complete per-rank measurements can supply them.
+The `workspace.observed_on` field in `capacity_recovery` identifies that
+attempt. A shorter prefix can inform sizing without replacing the longer
+result. The scheduler proposes at most one such resize under the original
+deadline and checks live resources again. Only a direct resize of the
+Registry plan inherits its worker settings. Cancellation and I/O errors
+cannot trigger this retry.
 
 The [warm two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3437ad210915836e611c0057e5a6fda64bb59b92/docs/acceptance/2026-12-17-projected-archive-3060#completing-a-graph-under-pressure)
 reused the same device pair and pressure. With 32,768 queue entries
