@@ -456,6 +456,11 @@ Counts-only runs, different ownership and rolling history still restart
 from the seed. This recovery is scoped to a live
 request and does not load arbitrary user-supplied archives.
 
+In the [external rank comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/5f2ba6413119dcf225c093d2ec5a5ac7d8062d1c/docs/acceptance/2026-12-18-external-restore),
+two workers on one host restored depth 18 and completed depth 20 after
+the rank limit was raised. All 524291 archived states matched the oracle.
+This test exercised import with explicitly configured plans.
+
 In the [two-GPU import comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6b74276e3b8b9c88af0f3b760dff56f796502a2b/docs/acceptance/2026-12-18-hash-restore),
 both ranks restored depth 18 and completed the same 524,291-state
 archive. Native time including export fell from 0.5995 to 0.5119 s
