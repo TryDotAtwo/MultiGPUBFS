@@ -19,7 +19,7 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@7f84d2892b35f045613d59ecb597c4658dab9195"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@130f6d4a2261f6f5d67d932b30080d58d2f44eff"
 python -m pip install "multigpubfs[cayleypy]==0.2.0.dev45"
 ```
 
@@ -34,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The command above pins `7f84d28`. For a different source revision,
+The command above pins `130f6d4`. For a different source revision,
 use its full commit ID in the Git URL or install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components

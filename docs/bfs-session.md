@@ -692,6 +692,17 @@ can exclude targets outside a certified affine or residue domain.
 Membership alone does not prove reachability. If any target survives,
 the search still considers the original targets.
 
+For native `nearest` and `window`, synchronized position components
+can share a single representative when every labeled generator acts
+identically under a fixed position map and the seed determines the
+copied symbols. The same map commutes with inverse moves. The coordinator
+reconstructs every submitted target before accepting the projection.
+One mismatch disables projection for the whole request. Target indices,
+duplicate move IDs and loops retain their original meaning.
+`native_path_coordinates.kind = synchronized_permutation` records this
+choice. If `maxmemory` also encodes the remaining symbols into byte
+planes, `storage_coordinates` describes that inner encoding.
+
 For automatic `nearest` queries on permutations, the selector tracks one
 occurrence through the directed position graph, retaining the original
 move IDs. Every solution must move it to some matching position. For a
