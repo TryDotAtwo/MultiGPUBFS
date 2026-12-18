@@ -15,6 +15,7 @@ _ARCHIVE = "state-archive.json"
 _RANK_MANIFEST = "states-all/manifest.json"
 _STATE_ENCODING = "signed_int64_le_vectors"
 _COLUMN_ENCODING = "matrix_columns_i64_le_v1"
+_SYNC_ENCODING = "synchronized_permutation_i64_le_v1"
 _RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
 _STATUSES = ("COMPLETE", "INCOMPLETE")
 _CHUNK_BYTES = 128 * 1024
@@ -448,11 +449,18 @@ def _verified_locator(output, state_archive):
 
 def _column_graph(original, manifest):
     """Certify the decoder once per layer, independent of the number of rows."""
-    from .path_coordinates import compile_path_coordinates
+    if original.action_kind == "permutation":
+        from .synchronized_coordinates import compile_synchronized
 
-    native, _, proof = compile_path_coordinates(original, ())
+        native, proof = compile_synchronized(original)
+        encoding = _SYNC_ENCODING
+    else:
+        from .path_coordinates import compile_path_coordinates
+
+        native, _, proof = compile_path_coordinates(original, ())
+        encoding = _COLUMN_ENCODING
     if (proof is None or type(manifest.get("schema")) is not int or manifest["schema"] != 2
-            or manifest.get("state_encoding") != _COLUMN_ENCODING or "ranks" in manifest
+            or manifest.get("state_encoding") != encoding or "ranks" in manifest
             or manifest.get("graph_digest") != original.digest()
             or not _count(manifest.get("state_width")) or manifest["state_width"] != original.state_elements
             or _JSON_ENCODER.encode(proof) != _JSON_ENCODER.encode(manifest.get("coordinates"))):
@@ -504,8 +512,9 @@ def wrap_projected_archive(output, original, native, report, proof):
     output = Path(output).resolve()
     storage = report.get("state_archive")
     _verified_locator(output, storage)
+    encoding = _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
-                    state_encoding=_COLUMN_ENCODING, coordinates=proof, storage=storage)
+                    state_encoding=encoding, coordinates=proof, storage=storage)
     for field in ("world", "archive_status", "rows", "completed_through_depth", "layer_sizes"):
         manifest[field] = storage.get(field)
     projected = _column_graph(original, manifest)
@@ -522,6 +531,11 @@ def wrap_projected_archive(output, original, native, report, proof):
 def _column_decoder(proof):
     """Lower the certified column map once, keeping one physical row live."""
     from .graph_definition import wrap_i64
+
+    if proof["kind"] == "synchronized_permutation":
+        from .synchronized_coordinates import restore_synchronized
+
+        return lambda row: tuple(restore_synchronized(row, proof))
 
     width = proof["native_columns"]
     if proof["kind"] == "matrix_equal_columns":

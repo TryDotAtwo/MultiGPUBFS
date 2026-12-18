@@ -2053,7 +2053,11 @@ class BfsSession:
                             if report is None:
                                 report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
                             record_execution(report)
-                            return self._topspin_result(graph, output, preset, report, "EXACT_EXECUTION_SELECTION")
+                            policy = dict(preset=preset, memory_backend=report["backend"],
+                                          selection_reason="EXACT_EXECUTION_SELECTION")
+                            if preset == "maxmemory":
+                                _record_capacity_policy(policy, report)
+                            return finish(report, policy)
                         arm = configurations[selected]
                         execution_preset = arm.preset
                         memory = _selected_launch_memory(arm, selected, execution_selection, len(devices))

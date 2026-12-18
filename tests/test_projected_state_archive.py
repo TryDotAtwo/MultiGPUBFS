@@ -1,4 +1,4 @@
-"""Schema 2 binds an original matrix to an unchanged, compact rank archive."""
+"""Schema 2 binds the original action to an unchanged, compact rank archive."""
 
 from hashlib import sha256
 import json
@@ -32,7 +32,12 @@ def _rewrite_locator(folder, locator):
 
 
 def _native_run(folder, graph=RING, *, failed=None):
-    native, _, proof = compile_path_coordinates(graph, ())
+    if graph.action_kind == "permutation":
+        from multigpubfs.synchronized_coordinates import compile_synchronized
+
+        native, proof = compile_synchronized(graph)
+    else:
+        native, _, proof = compile_path_coordinates(graph, ())
     layers = native.exact_layers(256)
     sizes = list(map(len, layers))
     complete = failed is None
@@ -68,13 +73,28 @@ def _publish(folder, graph=RING, *, failed=None):
     before = locator.read_bytes()
     archive, raw = wrap_projected_archive(folder, graph, native, report, proof)
     assert locator.read_bytes() == before and archive["storage"] == report["state_archive"]
-    assert archive["schema"] == 2 and archive["state_encoding"] == "matrix_columns_i64_le_v1"
+    expected = "synchronized_permutation_i64_le_v1" if graph.action_kind == "permutation" else "matrix_columns_i64_le_v1"
+    assert archive["schema"] == 2 and archive["state_encoding"] == expected
     assert archive["graph_digest"] == graph.digest() and archive["state_width"] == graph.state_elements
     assert archive["coordinates"] == proof and "ranks" not in archive
     assert sha256(raw).hexdigest() == archive["manifest_sha256"]
     locator.write_bytes(raw)
     (folder / "graph.json").write_text(graph.to_json(), encoding="utf-8")
     return native, dict(report, graph_digest=graph.digest(), state_archive=archive)
+
+
+def test_synchronized_archive_restores_labels_and_rejects_rebound_proof(tmp_path):
+    graph = GraphDefinition.permutation(
+        [[1, 2, 0, 4, 5, 3], [1, 0, 2, 4, 3, 5]], [1, 2, 3, -7, -7, 9])
+    native, report = _publish(tmp_path, graph)
+    archive = report["state_archive"]
+    assert native.state_elements == 3
+    for depth, rows in enumerate(graph.exact_layers(256)):
+        assert sorted(iter_archived_states(tmp_path, archive, depth)) == sorted(map(tuple, rows))
+    archive["coordinates"]["representative_positions"].reverse()
+    _rewrite_locator(tmp_path, archive)
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
+        list(iter_archived_states(tmp_path, archive, 0))
 
 
 def test_failed_capacity_retry_keeps_archived_and_computed_depths_separate(tmp_path):

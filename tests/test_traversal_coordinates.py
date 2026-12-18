@@ -14,6 +14,22 @@ from multigpubfs.traversal_coordinates import (
 )
 
 
+def test_synchronized_terminal_evidence(tmp_path):
+    from multigpubfs.traversal_receipt import read_terminal_evidence, merge_terminal_evidence, write_terminal_evidence
+
+    graph = GraphDefinition.permutation([[1, 2, 0, 4, 5, 3], [1, 0, 2, 4, 3, 5]], list(range(6)))
+    native, proof = compile_traversal_coordinates(graph, preset="balanced", env={})
+    assert native.state_elements == 3
+    layers = native.exact_layers(6)
+    report = _write_native(tmp_path, native, list(map(len, layers)), layers[-1], layers[-2])
+    rows = dict(current=layers[-1], previous_small=layers[-2])
+    write_terminal_evidence(tmp_path, merge_terminal_evidence(report, [rows]))
+    restored = restore_traversal_result(graph, native, tmp_path, report, proof)
+    actual = read_terminal_evidence(tmp_path, restored)
+    assert actual["graph_digest"] == graph.digest()
+    assert [sorted(map(tuple, actual[k])) for k in ("previous_small", "current")] == graph.exact_layers(6)[-2:]
+
+
 def _graph(modulo=6, columns=(1, 2, 3)):
     return GraphDefinition.matrix(
         2, len(columns), [([2, 0, 0, 1], modulo), ([2, 1, 0, 1], modulo)],

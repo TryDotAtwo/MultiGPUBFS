@@ -1,4 +1,4 @@
-"""Lossless matrix columns for native traversals, archives and retained prefixes."""
+"""Lossless coordinates for native traversals, archives and retained prefixes."""
 
 from contextlib import contextmanager
 import errno
@@ -15,6 +15,7 @@ from .execution_cache import coordinate_scope
 from .graph_definition import I64_MAX, I64_MIN
 from .memory_admission import TraversalOutput, explicit_frontier_environment
 from .path_coordinates import compile_path_coordinates, restore_path_state
+from .synchronized_coordinates import compile_synchronized, restore_synchronized
 
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
@@ -22,15 +23,19 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                                   output=None):
     """Lower before device planning. The coordinator alone publishes decoded rows."""
     env = os.environ if env is None else env
-    if (preset != "maxmemory" or tune != "auto" or native_options
+    if (preset not in ("balanced", "maxmemory") or tune != "auto" or native_options
             or registry is not None or "MGBFS_PROFILE_REGISTRY" in env
             or explicit_frontier_environment(env)
             or any(k.startswith("MGBFS_DENSE_") for k in env)
             or "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" in env
-            or deadline is not None and monotonic() >= deadline
-            or graph.action["kind"] != "matrix"):
+            or deadline is not None and monotonic() >= deadline):
         return graph, None
-    native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
+    if graph.action_kind == "permutation":
+        native, proof = compile_synchronized(graph, deadline=deadline)
+    elif preset == "maxmemory" and graph.action_kind == "matrix":
+        native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
+    else:
+        return graph, None
     if proof is None or deadline is not None and monotonic() >= deadline:
         return graph, None
     if output is not None:
@@ -54,8 +59,13 @@ def _decode_samples(original, native, proof, raw, sizes):
             or any(type(size) is not int or size < 1 for size in sizes)):
         raise RuntimeError("TRAVERSAL_COORDINATES_SNAPSHOT")
     previous = sizes[-2] if len(sizes) > 1 and sizes[-2] < 1000 else 0
-    width = proof["original_columns"]
-    columns = proof["representative_columns"]
+    if original.action_kind == "permutation":
+        positions = proof["representative_positions"]
+        decode = restore_synchronized
+    else:
+        positions = [i + j for i in range(0, original.state_elements, proof["original_columns"])
+                     for j in proof["representative_columns"]]
+        decode = restore_path_state
     seed, original_seed = native.start, original.start
     seen = set()
     for field, expected, depth in (("current", min(1000, sizes[-1]), len(sizes) - 1),
@@ -70,9 +80,9 @@ def _decode_samples(original, native, proof, raw, sizes):
                     or tuple(row) in seen):
                 raise RuntimeError("TRAVERSAL_COORDINATES_SAMPLE")
             seen.add(tuple(row))
-            full = restore_path_state(row, proof)
+            full = decode(row, proof)
             if (len(full) != original.state_elements
-                    or [full[i + j] for i in range(0, len(full), width) for j in columns] != row
+                    or [full[i] for i in positions] != row
                     or depth == 0 and full != original_seed
                     or depth > 0 and row == seed):
                 raise RuntimeError("TRAVERSAL_COORDINATES_ROUND_TRIP")
@@ -86,7 +96,8 @@ def _replace_files(output, payloads):
     with TemporaryDirectory(prefix=".columns-", dir=output) as temp:
         staging = Path(temp)
         for name, data in payloads.items():
-            (staging / name).write_bytes(data)
+            if data is not None:
+                (staging / name).write_bytes(data)
         changed = []
         try:
             for name in payloads:
@@ -94,7 +105,8 @@ def _replace_files(output, payloads):
                 if dest.exists():
                     dest.rename(previous)
                 changed.append((dest, previous))
-                (staging / name).replace(dest)
+                if payloads[name] is not None:
+                    (staging / name).replace(dest)
         except BaseException:
             for dest, previous in reversed(changed):
                 if previous.exists():
@@ -108,7 +120,12 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     original_digest, native_digest = original.digest(), native.digest()
     original_action, native_action = original.action, native.action
     columns = proof.get("representative_columns")
-    if (proof.get("original_graph_sha256") != original_digest or proof.get("native_graph_sha256") != native_digest
+    synchronized = original.action_kind == "permutation"
+    if synchronized:
+        lowered, expected = compile_synchronized(original)
+        if expected is None or expected != proof or lowered.digest() != native_digest:
+            raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
+    elif (proof.get("original_graph_sha256") != original_digest or proof.get("native_graph_sha256") != native_digest
             or proof.get("original_state_elements") != original.state_elements
             or proof.get("native_state_elements") != native.state_elements
             or proof.get("rows") != original_action["rows"]
@@ -125,7 +142,7 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     if (report.get("graph_digest") != native_digest or report.get("status") not in ("COMPLETE", "INCOMPLETE")
             or (report.get("state_archive") is not None) != save_all_states
             or report.get("save_all_states", save_all_states) is not save_all_states
-            or report.get("terminal_states_sha256") is not None or report.get("path_targets") is not None
+            or (not synchronized and report.get("terminal_states_sha256") is not None) or report.get("path_targets") is not None
             or report.get("path_window") is not None or (output / "state-archive.json").exists() != save_all_states):
         raise RuntimeError("TRAVERSAL_COORDINATES_CONTRACT")
     graph_file = output / "graph.json"
@@ -142,6 +159,18 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     restored = dict(report, graph_digest=original_digest, states_sha256=sha256(states).hexdigest(),
                     native_traversal_coordinates=evidence)
     files = {"graph.json": original.to_json().encode(), "states.json": states}
+    if report.get("terminal_states_sha256") is not None:
+        from .traversal_receipt import read_terminal_evidence, merge_terminal_evidence
+
+        terminal = read_terminal_evidence(output, report)
+        for field in ("current", "previous_small"):
+            terminal[field] = [restore_synchronized(row, proof) for row in terminal[field]]
+        data = merge_terminal_evidence(restored, [terminal]).encode()
+        # Optional full evidence has a 1 MiB reader limit even after expansion.
+        if len(data) > 1 << 20:
+            restored.pop("terminal_states_sha256")
+            data = None
+        files["terminal_states.json"] = data
     if save_all_states:
         from .traversal_receipt import wrap_projected_archive
 
@@ -221,7 +250,7 @@ def _publication_space(root, original, native, proof, archive):
         except OSError as exc:
             if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
                 raise
-            raise host_memory.HostDiskAdmissionError("Insufficient space for original matrix snapshots") from exc
+            raise host_memory.HostDiskAdmissionError("Insufficient space for original snapshots") from exc
         yield space.close
 
 
