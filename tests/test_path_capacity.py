@@ -374,12 +374,14 @@ def _window(output, depth, *, first_target=0):
     return path_search._agree_window_receipts(replies, max_length=2)
 
 
-@pytest.mark.parametrize("case", ["nearest", "window", "both-refused", "balanced"])
+@pytest.mark.parametrize("case", ["nearest", "window", "queue-window", "both-refused", "balanced"])
 def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
 
-    window = case == "window"
+    window = case in ("window", "queue-window")
+    if case == "queue-window":
+        monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: None)
     if window:
         resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     graph = (GraphDefinition.permutation([[0], [0]], [7]) if window
@@ -395,7 +397,10 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
             raise NativeGraphAdmissionError("admission", "GENERIC_DISTRIBUTED_NO_CAPACITY")
         assert output == calls[0][0]
         assert 0 < options["max_seconds"] <= calls[0][1]["max_seconds"]
-        assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
+        if case == "queue-window":
+            assert options["_native_env"] == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="2048")
+        else:
+            assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
         if case == "both-refused":
             raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
         if window:
@@ -416,6 +421,10 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
     history = report["path_capacity_recovery"]["window" if window else "nearest"]
     assert history["mode"] == "REPLAN_BEFORE_SEED" and len(calls) == len(history["attempts"]) == 2
     refused, retry = history["attempts"]
+    if case == "queue-window":
+        assert history["replay_plan"] == "QUEUE_ONLY" and history["mapped_index_blocked"] == "RAM_UNVERIFIED"
+        assert "admitted_queue_rows" not in refused and "requested_hash_host_bytes_per_arena" not in retry
+        assert retry["requested_queue_cap_rows"] == 2048
     assert refused["native_path_admission"]["launched"] is False
     assert refused["graph_completed_through_depth" if window else "search_confirmed_through_depth"] is None
     if case == "both-refused":
@@ -427,6 +436,53 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
     assert history["selected_attempt"] == 1 and result.status == "COMPLETE"
     assert report["completed_through_length"] == (2 if window else 1)
     expected = [(), (0,), (1,), (0, 0), (0, 1), (1, 0), (1, 1)] if window else [(1,)]
+    assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
+
+
+@pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent"])
+def test_window_queue_only_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):
+    pytest.importorskip("pyarrow")
+    resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
+    if case == "pinned":
+        resources["MGBFS_SEGMENT_QUEUE_CAP"] = "512"
+    monkeypatch.setattr(launch, "_native_key_info", lambda *args: {})
+    graph = GraphDefinition.permutation([[0], [0]], [7])
+    calls = []
+
+    def run(graph, output, **options):
+        config = options["_path_window"]
+        if config is None:
+            return dict(status="COMPLETE", stop_reason=None, d_min=0, target_index=0, generator_ids=[])
+        calls.append(output)
+        env = options["_native_env"]
+        if len(calls) == 1:
+            plan = _compact_plan(2, 1 if case == "one-parent" else 512, graph.generator_count)
+            return path_capacity.with_path_packet_geometry(
+                _window(output, 1), {"plan": plan}, dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"),
+                graph.generator_count)
+        assert output == calls[0] / "queue-only" and config["disk_budget"] == 4096 - 512
+        assert env == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="256")
+        return _window(output, 2 if case == "extend" else 0)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
+        native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if case == "disk-limit" else 8192)
+    history = result.report["path_capacity_recovery"]["window"]
+    assert len(calls) == len(history["attempts"]) == (2 if case in ("extend", "shallower") else 1)
+    if len(calls) == 2:
+        assert history["replay_plan"] == "QUEUE_ONLY"
+        assert history["mapped_index_blocked"] == "MAPPED_INDEX_UNAVAILABLE"
+        assert history["attempts"][0]["admitted_queue_rows"] == 512
+        assert history["attempts"][1]["requested_queue_cap_rows"] == 256
+    else:
+        assert history["blocked"] == {"disk-limit": "LINEAGE_RESTART_BUDGET", "pinned": "MAPPED_INDEX_UNAVAILABLE",
+                                      "one-parent": "NO_DISTINCT_PACKET_PLAN"}[case]
+    assert history["selected_attempt"] == int(case == "extend")
+    assert result.report["completed_through_length"] == (2 if case == "extend" else 1)
+    expected = [(), (0,), (1,)]
+    if case == "extend":
+        expected.extend([(0, 0), (0, 1), (1, 0), (1, 1)])
     assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
 
 
@@ -704,7 +760,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
                 and scenario not in {"complete", "expired_after_admission"}):
             return dict(warm, device=1, free_bytes=1088 << 20)
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
-            return {"blocked": "RAM_UNVERIFIED"}
+            return dict(records[key[:-1] + "0"], host=None, mapped_index_blocked="RAM_UNVERIFIED")
         if key == "path-replan/observation/1" and scenario == "cold_risk_drift":
             return dict(records["path-replan/observation/0"], previous_queue_rows=3072)
         if key == "production/remaining/1" and scenario == "cold_risk_expired":
@@ -716,6 +772,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def query(command, env, **options):
         assert command[1] == "graph-plan"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
+        if scenario == "no_ram" and len(admissions) == 2:
+            assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
+            assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
         reserve = (2 << 30) if rank_refusal and len(admissions) > 1 else (256 << 20)
         assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(reserve)
         if before_seed and len(admissions) == 1:
@@ -881,11 +940,17 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert admissions == jobs == [None]
         assert "path-initial/observation/0" not in records or scenario == "pinned"
         return
-    assert admissions == ([None] if scenario == "no_ram" else [None, str(16 << 20)])
-    if scenario == "complete":
+    assert admissions == ([None, None] if scenario == "no_ram" else [None, str(16 << 20)])
+    if scenario in ("complete", "no_ram"):
         assert jobs == admissions and result["d_min"] == 1
         assert records["production/config"]["packet_job_token"] != records["path-replay/config"]["packet_job_token"]
+        if scenario == "no_ram":
+            history = result["path_capacity_recovery"]
+            assert history["replay_plan"] == "QUEUE_ONLY" and history["mapped_index_blocked"] == "RAM_UNVERIFIED"
+            assert history["selected_attempt"] == 1 and history["attempts"][0]["admitted_queue_rows"] == 4096
+            retry = history["attempts"][1]
+            assert retry["path_packet_plan"]["admitted_queue_rows"] == retry["requested_queue_cap_rows"] == 2048
+            assert "requested_hash_host_bytes_per_arena" not in retry
     else:
         assert jobs == [None] and result["search_confirmed_through_depth"] == 0
-        assert result["path_capacity_recovery"]["blocked"] == (
-            "RAM_UNVERIFIED" if scenario == "no_ram" else "WORK_DEADLINE")
+        assert result["path_capacity_recovery"]["blocked"] == "WORK_DEADLINE"

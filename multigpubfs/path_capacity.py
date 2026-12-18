@@ -7,6 +7,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 
 
 _REPLAY = "mapped-index"
+_QUEUE_REPLAY = "queue-only"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
 _QUEUE_CAP = "MGBFS_SEGMENT_QUEUE_CAP"
@@ -33,10 +34,10 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") == 1 and (
-        history.get("mode") != _PRESEED or history.get("replay_directory") == _REPLAY
-    ):
-        return Path(root) / _REPLAY
+    if history.get("selected_attempt") == 1:
+        directory = _QUEUE_REPLAY if history.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
+        if history.get("mode") != _PRESEED or history.get("replay_directory") == directory:
+            return Path(root) / directory
     return root
 
 
@@ -48,11 +49,15 @@ def _observation(native, env, output, window, remaining, generator_count):
         return {"blocked": "WORK_DEADLINE"}
     if any(key in env for key in _PINNED):
         return {"blocked": "EXPLICIT_PATH_LIMIT"}
+    # Missing host evidence rules out a mapped index. The unchanged device
+    # index can still use a strictly smaller packet after a resource stop.
+    row = {}
     if not mapped_hash_index_available(_native_key_info(native, env), env, save_all_states=False):
-        return {"blocked": "MAPPED_INDEX_UNAVAILABLE"}
-    host = mapped_hash_inventory()
-    if host is None:
-        return {"blocked": "RAM_UNVERIFIED"}
+        row["mapped_index_blocked"] = "MAPPED_INDEX_UNAVAILABLE"
+    else:
+        row["host"] = mapped_hash_inventory()
+        if row["host"] is None:
+            row["mapped_index_blocked"] = "RAM_UNVERIFIED"
     # Raw path packets keep original action labels, including duplicates
     # and loops. Size for a whole parent even if every child has one owner.
     # The native allocator applies min(admitted_rows, cap) before allocating
@@ -61,10 +66,10 @@ def _observation(native, env, output, window, remaining, generator_count):
     if (_QUEUE_CAP not in env and "MGBFS_SEGMENT_TEST_QUEUE_CAP" not in env
             and type(generator_count) is int and 0 < generator_count < 0x7fff_ffff):
         queue_cap = max(_MAXMEMORY_QUEUE_ROWS, generator_count)
-    row = {"host": host, "queue_cap": queue_cap}
+    row["queue_cap"] = queue_cap
     if window is not None:
         disk = cold_history_inventory(output)
-        if not disk or disk["node"] != host[0]:
+        if not disk or (row.get("host") is not None and disk["node"] != row["host"][0]):
             return {"blocked": "LINEAGE_VOLUME_UNVERIFIED"}
         row["disk_bytes"] = disk["disk_bytes"]
     row["remaining"] = remaining()
@@ -126,7 +131,7 @@ def with_path_packet_geometry(receipt, config, env, generators):
     return receipt if geometry is None else dict(receipt, path_packet_plan=geometry)
 
 
-def _admitted_packet_rows(output, initial, world, generators, first):
+def _admitted_packet_rows(output, env, world, generators, first):
     """A drained worker may have reached queue setup without a path receipt."""
     from .metadata_io import read_json
 
@@ -136,23 +141,56 @@ def _admitted_packet_rows(output, initial, world, generators, first):
             config = read_json(Path(output) / "launch.json")
         except (OSError, ValueError):
             return None
-        geometry = _packet_geometry(config, initial["env"], world, generators)
-    if not geometry or geometry["world"] != world or geometry["generators"] != generators:
+        geometry = _packet_geometry(config, env, world, generators)
+    if (not isinstance(geometry, dict) or geometry.get("world") != world
+            or geometry.get("generators") != generators or type(geometry.get("admitted_queue_rows")) is not int):
         return None
     return geometry["admitted_queue_rows"]
+
+
+def _normal_packet_rows(world, generators):
+    # The automatic maxmemory path caps parents at 8192 before live admission.
+    return max(generators, (8192 * generators + world - 1) // world)
+
+
+def _queue_only_retry(output, env, world, generators, first, cap):
+    refusal = first.get("native_path_admission")
+    if refusal and refusal.get("launched") is False:
+        # No workers ran. Tighten the automatic ceiling without claiming
+        # that the original request allocated any particular packet.
+        ceiling = _normal_packet_rows(world, generators)
+        return {"cap": min(cap, max(generators, ceiling // 2))}
+    previous = _admitted_packet_rows(output, env, world, generators, first)
+    if previous is None:
+        return {"blocked": "PACKET_PLAN_UNVERIFIED"}
+    if previous <= generators:
+        return {"blocked": "NO_DISTINCT_PACKET_PLAN"}
+    if cap >= previous:
+        cap = max(generators, previous // 2)
+    return {"cap": cap, "previous_queue_rows": previous}
 
 
 def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
             return {"blocked": row["blocked"]}
-    # One limit per arena. A bidirectional query keeps both sides live.
-    budget = mapped_hash_index_budget([row["host"] for row in rows]) // (2 if bidirectional else 1)
-    if not budget:
-        return {"blocked": "RAM_BUDGET"}
     seconds = min((row["remaining"] for row in rows if row["remaining"] is not None), default=None)
     if seconds is not None and seconds <= 0:
         return {"blocked": "WORK_DEADLINE"}
+    # One limit per arena. A bidirectional query keeps both sides live.
+    mapped_reason = next((row["mapped_index_blocked"] for row in rows if row.get("mapped_index_blocked")), None)
+    if not mapped_reason:
+        budget = mapped_hash_index_budget([row["host"] for row in rows]) // (2 if bidirectional else 1)
+        if not budget:
+            mapped_reason = "RAM_BUDGET"
+    if mapped_reason:
+        fallback = rows[0].get("queue_only")
+        if any(row.get("queue_only") != fallback for row in rows):
+            return {"blocked": "PACKET_PLAN_UNVERIFIED", "mapped_index_blocked": mapped_reason}
+        if not fallback:
+            return {"blocked": mapped_reason}
+        if "blocked" in fallback:
+            return {"blocked": fallback["blocked"], "mapped_index_blocked": mapped_reason}
     if window is not None:
         # Even distinct mounts may share one volume. The first CSR stays
         # readable throughout the retry. Leave half the observed space free.
@@ -162,6 +200,10 @@ def _proposal(rows, window, first, bidirectional):
         if quota <= 0 or quota < reserved:
             return {"blocked": "LINEAGE_RESTART_BUDGET"}
         window = dict(window, disk_budget=quota)
+    if mapped_reason:
+        return dict(seconds=seconds, window=window, env={_QUEUE_CAP: str(fallback["cap"])},
+                    replay_plan="QUEUE_ONLY", mapped_index_blocked=mapped_reason,
+                    previous_queue_rows=fallback.get("previous_queue_rows"))
     env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
@@ -181,7 +223,9 @@ def _requested_limits(plan):
     # Requests are observable even for a failed admission. Do not infer the
     # allocated queue length or RAM actually touched by the worker.
     env = plan["env"]
-    limits = {"requested_hash_host_bytes_per_arena": int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"])}
+    limits = {}
+    if "MGBFS_SEGMENT_HASH_HOST_BYTES" in env:
+        limits["requested_hash_host_bytes_per_arena"] = int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
     if _QUEUE_CAP in env:
         limits["requested_queue_cap_rows"] = int(env[_QUEUE_CAP])
     return limits
@@ -236,7 +280,7 @@ def _warm_queue_cap(risk, world, generators, elements, bidirectional, automatic_
     budget = min(row["warm_headroom_bytes"] for row in risk) // 4
     # The regular maxmemory path already limits parents to 8192. Keep its
     # batch intact if it fits. Live admission still charges scratch and history.
-    normal = max(generators, (8192 * generators + world - 1) // world)
+    normal = _normal_packet_rows(world, generators)
     if normal <= generators or normal * row_bytes <= budget:
         return None
     rows = max(1, budget // row_bytes)
@@ -359,7 +403,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
                     or first != drained_path_refusal(code, world, window)):
                 return original
             drained = True
-            if not Path(output).is_dir() or (Path(output) / _REPLAY).exists():
+            if not Path(output).is_dir() or any((Path(output) / d).exists() for d in (_REPLAY, _QUEUE_REPLAY)):
                 raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
             return original
@@ -400,7 +444,13 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     # for space or output time. Keep the submitted window budget.
     retained_window = None if before_seed else window
     observation = _observation(native, env, output, retained_window, remaining, generator_count)
-    if initial is not None and observation.get("queue_cap") is not None:
+    if initial is None and observation.get("queue_cap") is not None:
+        # Each peer offers its fallback even when its own mapped budget is
+        # available. Only the collective plan decides whether to use it.
+        observation["queue_only"] = _queue_only_retry(
+            output, env, world, generator_count, first, observation["queue_cap"])
+        observation["remaining"] = remaining()
+    elif initial is not None and observation.get("queue_cap") is not None:
         # The mapped index is already in use. A smaller requested cap alone
         # need not shrink the packet if live admission reduced the batch.
         if before_seed and not drained:
@@ -409,7 +459,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
             requested = initial["env"].get(_QUEUE_CAP)
             previous = int(requested) if requested is not None else None
         else:
-            previous = _admitted_packet_rows(output, initial, world, generator_count, first)
+            previous = _admitted_packet_rows(output, initial["env"], world, generator_count, first)
             if previous is None:
                 observation = {"blocked": "PACKET_PLAN_UNVERIFIED"}
             else:
@@ -420,30 +470,36 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if store is None:
         plan = _proposal([observation] * world, retained_window, first, bidirectional)
     else:
-        # All ranks enter from the same merged receipt. One node's RAM or
-        # disk refusal prevents every rank from entering the next collective.
+        # All ranks enter from the same merged receipt and agree on both
+        # index placement and packet limits before the next admission.
         store.put(f"path-replan/observation/{rank}", observation)
         if rank == 0:
             rows = [store.get(f"path-replan/observation/{i}") for i in range(world)]
             store.put("path-replan/plan", _proposal(rows, retained_window, first, bidirectional))
         plan = store.get("path-replan/plan")
+    if "mapped_index_blocked" in plan:
+        history["mapped_index_blocked"] = plan["mapped_index_blocked"]
     if "blocked" in plan:
         return blocked(plan["blocked"])
+    queue_only = plan.get("replay_plan") == "QUEUE_ONLY"
+    if queue_only:
+        history["replay_plan"] = "QUEUE_ONLY"
     if initial is not None:
         old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
         new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
             return blocked("NO_DISTINCT_PACKET_PLAN")
-        if "previous_queue_rows" in plan:
-            history["attempts"][0]["admitted_queue_rows"] = plan["previous_queue_rows"]
+    if plan.get("previous_queue_rows") is not None:
+        history["attempts"][0]["admitted_queue_rows"] = plan["previous_queue_rows"]
     if before_seed:
         plan = dict(plan, window=window)
-    folder = Path(output) if before_seed else Path(output) / _REPLAY
+    directory = _QUEUE_REPLAY if queue_only else _REPLAY
+    folder = Path(output) if before_seed else Path(output) / directory
     # Preserve a drained generation and its per-rank evidence. Local NCCL
     # preflight can also have reserved a sibling directory before launch.
     if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
-        folder = Path(output) / _REPLAY
-        history["replay_directory"] = _REPLAY
+        folder = Path(output) / directory
+        history["replay_directory"] = directory
     requested_limits = _requested_limits(plan)
     replay = launch(folder, plan)
     if replay is None:
@@ -459,7 +515,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:
-        return blocked("MAPPED_INDEX_RANK_MEMORY_REFUSAL")
+        return blocked("QUEUE_ONLY_RANK_MEMORY_REFUSAL" if queue_only else "MAPPED_INDEX_RANK_MEMORY_REFUSAL")
     use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
     history["selected_attempt"] = int(use_replay)
     return dict(replay if use_replay else first, path_capacity_recovery=history)
