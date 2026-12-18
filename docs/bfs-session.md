@@ -36,6 +36,14 @@ python -m multigpubfs run graph.json results/paths --gpus 2 \
   --targets '[[1,0,2],[2,1,0]]' --direction bidirectional --goal-mode window --extra-steps 2
 ```
 
+If the native window phase cannot reserve host RAM or disk before
+creating its output, both presets preserve the completed nearest proof.
+Inspect `d_min` and `nearest_witness` for the distance and one shortest
+word. The window is `INCOMPLETE`, with `completed_through_length` set
+to null. A witness alone does not certify that all shortest words were
+written. For a cluster, `native_path_admission.host_refusals_by_rank`
+identifies which ranks refused the reservation.
+
 ## Explicit CSR graphs
 
 Use `traverse_csr()` for a directed graph stored in outgoing CSR shards. The native CSR path takes one SHA-256-pinned MGCSR1 file per selected GPU. The contiguous shard intervals cover vertex IDs `0` through `vertex_count - 1` and determine GPU ownership. Each rank validates and streams its own shard.
