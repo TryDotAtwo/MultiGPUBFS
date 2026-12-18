@@ -361,6 +361,25 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
     return choices, dict(geometry, candidate=key)
 
 
+def extend_hash_workspace(workspace, pending, attempts, report, key, configs, admitted, generators, env):
+    """Use the first actionable queue observation, even if it comes from a retry."""
+    if generators is None or (workspace or {}).get("candidate") is not None:
+        return workspace
+    arm, geometry = smaller_hash_geometry(report, configs[key], generators, env or {})
+    if arm is None:
+        return workspace
+    name = _workspace_key(configs, admitted, "hash_capacity_geometry", arm)
+    if name is None or any(row["candidate"] == name for row in attempts):
+        return workspace
+    if name not in pending:
+        # Keep already scheduled resident alternatives ahead of this new
+        # proposal. Admission still runs on every rank before publication.
+        index = next((i for i, k in enumerate(pending)
+                      if k in configs and configs[k].memory.workers.cold_history is not None), len(pending))
+        pending.insert(index, name)
+    return dict(geometry, candidate=name, observed_on=key)
+
+
 def recovery_geometry_options(key, arm):
     options = arm.memory.launch_options
     shape = options.get("shards"), options.get("_batch")
@@ -928,6 +947,9 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 pending = [k for k in pending if k not in tried]
                 if split_pending:
                     schedule_split(pending)
+            elif readmit is not None and capacity_stop(result):
+                workspace = extend_hash_workspace(
+                    workspace, pending, attempts, result, candidate, configs, admitted, generators, env)
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 old = output.with_name(trial.parent.name + "-previous")
                 if output.exists():

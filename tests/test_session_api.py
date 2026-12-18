@@ -2976,6 +2976,38 @@ def test_registry_counts_replans_only_after_committed_hash_pressure(tmp_path, mo
         assert len(launched) == 2 and recovery["selected"] == "hash_capacity_geometry"
 
 
+def test_recovery_uses_geometry_from_shallower_hash_retry(tmp_path):
+    from multigpubfs.capacity_recovery import local_recovery
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory
+
+    arms = dict(current=TraversalArm(TraversalMemory("permutation_bitmap", "batch", "first", {}), "balanced"),
+                hash_index_mapped=TraversalArm(TraversalMemory("segmented24", "batch", "retry", {}), "maxmemory"))
+    output = tmp_path / "out"
+    output.mkdir()
+    first = dict(status="INCOMPLETE", reason="RESOURCE_10", world=1, graph_digest="g", layer_sizes=[1, 4, 2],
+                 segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=2, reason="segment_budget"))])
+    admissions = []
+
+    def readmit(key, arm, quota):
+        admissions.append(key)
+        return True, None
+
+    def launch(arm, folder, seconds):
+        folder.mkdir()
+        if len(admissions) == 1:
+            return dict(first, layer_sizes=[1, 4], rank_plans=[dict(shards=4, batch=128)],
+                        segment_memory_by_rank=[dict(rank=0, queues_allocated_bytes=65536, admitted_batch=32,
+                            actual_queue_capacity=256, resource_detail=dict(reason="segment_budget", completed_depth=1))])
+        assert arm.memory.launch_options == dict(shards=2, _batch=16, queue_capacity=128)
+        return dict(status="COMPLETE", world=1, graph_digest="g", layer_sizes=[1, 4, 2, 1])
+
+    result, plan = local_recovery(output, first, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                                  launch, deadline=None, save_all_states=False, generators=4, readmit=readmit)
+    assert admissions == ["hash_index_mapped", "hash_capacity_geometry"]
+    assert result["status"] == "COMPLETE" and plan["selected"] == admissions[-1]
+    assert result["capacity_recovery"]["workspace"]["observed_on"] == admissions[0]
+
+
 def test_hash_workspace_proposal_requires_smaller_live_queues_on_every_rank():
     from multigpubfs.capacity_recovery import smaller_hash_geometry
     from multigpubfs.memory_admission import TraversalArm, TraversalMemory

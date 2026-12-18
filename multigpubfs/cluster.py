@@ -1622,6 +1622,7 @@ class Cluster:
         from .capacity_recovery import (
             annotate_recovery, archive_restart_eligible, archive_retry_guard, attempt_record, capacity_stop, check_overlap,
             check_recovery_reference, counts_retry_evidence, preseed_attempt, preseed_candidates, recovery_portfolio,
+            extend_hash_workspace,
             recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
@@ -1785,6 +1786,9 @@ class Cluster:
                     )
                     tried = {attempt["candidate"] for attempt in attempts}
                     pending = [candidate for candidate in pending if candidate not in tried]
+                elif capacity_stop(trial):
+                    workspace = extend_hash_workspace(
+                        workspace, pending, attempts, trial, key, configs, admitted, generators, env)
                 candidate = archive.verify(target, trial, quota) if archive is not None else None
                 first = archive is not None and report is None
                 root_rows = (archive.first_root_rows(target, trial, graph_start)
