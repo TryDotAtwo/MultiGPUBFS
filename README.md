@@ -9,7 +9,7 @@ with Git available. This pins the Python selector and the GPU component index
 to the same revision. The first native call downloads the GPU binaries.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@8f37ca3135ba5e104b04cf6d41a29696e5ea7e5f"
+python -m pip install "multigpubfs[cayleypy] @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@2b1102f2d362c1ea7820b935726997dcde2f7ab1"
 ```
 
 For an existing environment, follow the [update instructions](docs/install-native-package.md#update-an-existing-environment).

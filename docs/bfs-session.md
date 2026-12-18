@@ -454,6 +454,12 @@ Counts-only runs, different ownership, rolling history and external
 ranks still restart from the seed. This recovery is scoped to a live
 request and does not load arbitrary user-supplied archives.
 
+In the [two-GPU import comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6b74276e3b8b9c88af0f3b760dff56f796502a2b/docs/acceptance/2026-12-18-hash-restore),
+both ranks restored depth 18 and completed the same 524,291-state
+archive. Native time including export fell from 0.5995 to 0.5119 s
+at the same peak VRAM. The fixture imposed a depth stop and selected
+Batch explicitly. It did not test automatic recovery under VRAM pressure.
+
 In an automatic local session on a warm multi-GPU group, a separate pilot
 needs space for its own CUDA context and routing buffers. Both presets can
 use an admitted direct plan of the requested preset on the current group
