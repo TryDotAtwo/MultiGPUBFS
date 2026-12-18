@@ -16,6 +16,8 @@ def test_archive_checkpoint_only_binds_verified_compatible_trial(tmp_path):
     arms, report = _workspace_case()
     cuts = [0, 1 << 31, 1 << 32]
     admission = dict(graph_digest="g", devices=[0, 1], owner_cuts=cuts)
+    for row in report["segment_memory_by_rank"]:
+        row["resident_codec"] = "unpacked-soa"
     report.update(owner_cuts=cuts, state_archive=dict(
         graph_digest="g", archive_status="INCOMPLETE", layer_sizes=[1, 7], completed_through_depth=1,
         ranks=[dict(manifest_sha256=c * 64) for c in "ab"]))

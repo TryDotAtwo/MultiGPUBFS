@@ -549,7 +549,7 @@ def bind_archive_checkpoint(config):
             or any(type(c) is not int for c in cuts) or cuts[0] != 0 or cuts[-1] != 1 << 32
             or any(a >= b for a, b in zip(cuts, cuts[1:]))
             or not isinstance(memory, list) or len(memory) != world
-            or any(row.get("rank") != i or row.get("resident_codec") is not None
+              or any(row.get("rank") != i or row.get("resident_codec") != "unpacked-soa"
                    or row.get("admitted_owner_cuts", cuts) != cuts for i, row in enumerate(memory))):
         return
     if not guard():
