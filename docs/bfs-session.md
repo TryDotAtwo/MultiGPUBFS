@@ -639,6 +639,19 @@ a resource stop can make a cold restart impossible. This estimate guides
 batching. Every rank must still pass live memory admission.
 Explicit index and queue limits take precedence.
 
+For automatic `nearest` queries on permutations, a symbol occurring once
+can certify a shortest word. The selector searches its directed position
+graph, retaining the original move IDs. Every solution must place that
+symbol at a goal position. If a shortest projected word also reaches the
+entire corresponding target, it attains the lower bound over all targets.
+The result reports `analytic_marker_path` and `marker_start_position`.
+This is a host-side certificate. It gives no GPU traversal rate.
+
+The selector tries at most 16 positions with a 100 ms planning allowance
+inside the query deadline. Failure to lift a word proves no impossibility.
+The ordinary search remains eligible. Explicit native requests and
+`window` enumeration keep their existing behavior.
+
 For permutation paths wider than 24 positions, `maxmemory` can number the
 symbols in the start and ordered targets and split each number into bytes.
 Each original move permutes every byte plane identically. The native search
