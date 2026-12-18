@@ -750,9 +750,12 @@ When a session reuses a plan, `execution_selection.seconds` and `attempts` descr
 
 For layer counts, the same selector can use `/dev/shm` when all ranks share a verified Linux tmpfs mount and cgroup. This applies to both local and single-node cluster sessions. The planner budgets file pages and index scratch from the same available RAM. Each launch gets private rank scratch directories.
 
-After a confirmed storage stop, a local `maxmemory` traversal with
-`save_all_states=True` can also retry with exact history in `/dev/shm` and
-the state archive on a separate local disk. This requires a verified
+After a verified `PRE_SEED` memory refusal or a confirmed storage stop,
+local `maxmemory` with `save_all_states=True` can retry with exact history
+in `/dev/shm` and the state archive on a separate local disk. If another
+attempt first commits a prefix and runs out of memory, the pending RAM
+option stays available with the retained archive charged against the quota.
+This requires a verified
 zero-swap cgroup and a disk filesystem identifiable by the native writer.
 Overlay mounts and external ranks are ineligible. The disk quota still
 includes the previous archive. For a selected `hash_tmpfs_history` retry,
