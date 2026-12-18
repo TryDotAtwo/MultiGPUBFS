@@ -121,6 +121,11 @@ support and enough memory on each rank. Inspect `admitted_batch` and
 [98,305-vertex mixed CSR graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/7e578591053ea1eff5226ebe4fed71fce46207bd/docs/acceptance/2026-12-17-public-bfs-3060/README.md#automatic-csr-windows-for-one-remote-peer)
 it reduced submissions from 3,028 to 385 on two RTX 3060 GPUs.
 
+When the entire resident shard has verified local destinations, the GPU can
+claim those edges directly. Inspect `csr_local_direct_edges` and
+`rank_route_candidates` separately. A mixed shard still needs routing.
+[Observed timings and workload](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/da4067f0485f59e348a17ddf267b9b27129c983c/docs/acceptance/2026-12-17-complete-product-and-local-3060).
+
 With automatic tuning, a compatible two-rank route can also combine
 small remote windows into one packet after observing the savings on a
 committed layer. See `csr_packet_batching_selection` for the number of
@@ -615,8 +620,19 @@ a resource stop can make a cold restart impossible. This estimate guides
 batching. Every rank must still pass live memory admission.
 Explicit index and queue limits take precedence.
 
+For permutation paths wider than 24 positions, `maxmemory` can number the
+symbols in the start and ordered targets and split each number into bytes.
+Each original move permutes every byte plane identically. The native search
+compares all bytes and keeps original labels, including loops and duplicate
+moves. See `native_path_coordinates` for the inverse mapping. The compiler
+also accounts for reverse roots in bidirectional queries. A forward search
+with an already byte-sized start needs no extra planes.
+
 After a confirmed `CUDA_MEMORY` stop, `maxmemory` can retry a segmented
-Batch phase once from the original seed. The new plan can tighten the
+Batch phase once from the original seed. If the host index cannot be
+admitted, `replay_plan=QUEUE_ONLY` can retain the device index and lower
+the automatic queue limit. The ranks still check the remaining time,
+live device memory and any required space for retained CSR data. The new plan can tighten the
 packet cap even if the index was already mapped. The initial automatic cap
 is at least 2,048 rows. A retry can go lower but must still hold every
 original label of one parent. For a launched job the workers must agree on
