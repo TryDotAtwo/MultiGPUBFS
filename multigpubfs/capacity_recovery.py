@@ -329,6 +329,10 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
     arm, geometry = smaller_hash_geometry(report, configs[first], generators, env or {})
     if arm is None:
         return choices, geometry
+    if first in {"registry_counts", "registry_archive"}:
+        # Only a direct resize of the original Registry run may inherit
+        # its process settings. Later retries have independent worker ABIs.
+        arm = replace(arm, memory=replace(arm.memory, reason="SMALLER_REGISTRY_WORKSPACE"))
     key = _workspace_key(configs, admitted, "hash_capacity_geometry", arm)
     if key is None:
         return choices, dict(geometry, reason="GEOMETRY_NOT_ADMITTED")
@@ -388,7 +392,7 @@ def recovery_geometry_options(key, arm):
 
 def recovery_environment(env, registry, memory):
     """Only the narrower version of a Registry plan retains its worker ABI."""
-    if registry is None or memory.reason != "SMALLER_HASH_WORKSPACE":
+    if registry is None or memory.reason != "SMALLER_REGISTRY_WORKSPACE":
         return env
     settings = dict(registry.settings)
     settings["MGBFS_SEGMENT_QUEUE_CAP"] = str(memory.launch_options["queue_capacity"])

@@ -24,6 +24,17 @@ def _workspace_case():
     return arms, report
 
 
+@pytest.mark.parametrize("source", ["registry_counts", "registry_archive", "current"])
+def test_only_direct_registry_resize_inherits_settings(source):
+    arms, report = _workspace_case()
+    arms[source] = arms.pop("current")
+    registry = SimpleNamespace(settings={"MGBFS_SEGMENT_HASH_HOST_BYTES": "0", "MGBFS_SEGMENT_QUEUE_CAP": "1024"})
+    _, proposal = recovery_portfolio(report, {"selected": source}, arms, dict.fromkeys(arms, True),
+                                     save_all_states=source == "registry_archive", generators=8)
+    env = recovery_environment({}, registry, arms[proposal["candidate"]].memory)
+    assert env == ({} if source == "current" else dict(registry.settings, MGBFS_SEGMENT_QUEUE_CAP="512"))
+
+
 @pytest.mark.parametrize("case,first", [
     ("rectangular", "hash_capacity_geometry"),
     ("one-small-queue", "hash_index_mapped"),
