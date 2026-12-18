@@ -1430,7 +1430,12 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # that answer. Capture and publication still verify all rank manifests.
     held_external_archive = (contract == "STATE_ARCHIVE" and candidate == "balanced_default"
                              and type(external_trial) is int and external_trial == 0)
-    ratio = 1 if held_external_archive else _LAUNCH_OVERHEAD_RATIO
+    # A complete local archive also satisfies the capacity request. For
+    # small answers, skip further probes when setup alone costs another
+    # full traversal. The capture callback must still verify every rank.
+    small_local_archive = (contract == "STATE_ARCHIVE" and external_trial is None
+                           and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
+    ratio = 1 if held_external_archive or small_local_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
