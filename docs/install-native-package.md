@@ -19,8 +19,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev49-8841fe1/multigpubfs-0.2.0.dev49-py3-none-any.whl#sha256=cea1a08ee4ff02cb375ff28b8ef7b22f588d129c524ff201426910ce67289b35"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev49"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev50-41b9a64/multigpubfs-0.2.0.dev50-py3-none-any.whl#sha256=4d2d3b5fd95c7ad78535c5154a6d2f32887051c96809c15acd9c279496fbff9e"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev50"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -34,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `8841fe1c9b66232c65e0b0b2dc75e17a273cd656`.
+The wheel pins Python revision `41b9a64c9b66232c65e0b0b2dc75e17a273cd656`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
@@ -125,7 +125,7 @@ built without Pack4 is not a replacement for the complete production bundle.
 An ordinary source installation resolves the installed component index for the
 allocated GPUs. Each target can pin its own matching CLI/CUDA pair. The package
 reuses shared CUDA/NCCL runtime files only when their checksums match.
-The universal build serves external ranks and can also supply local targets
+The universal build serves unmanaged external ranks and can also supply local targets
 that have a native image in that build and lack a dedicated pair. An update
 to the universal build preserves separately pinned target pairs.
 The installed package metadata and resolved native manifest
