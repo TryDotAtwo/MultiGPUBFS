@@ -116,8 +116,10 @@ def _queue_deficit_limits(report, generators, shards):
                 or any(type(detail.get(k)) is not int or detail[k] < 0 for k in (
                     "requested_bytes", "remaining_budget_bytes", "device_free_bytes", "reserve_bytes"))):
             continue
+        # Unlike the native allocation check, keep negative headroom here.
+        # A retry must restore the reserve before it can fit a new segment.
         available = min(detail["remaining_budget_bytes"],
-                        max(0, detail["device_free_bytes"] - detail["reserve_bytes"]))
+                        detail["device_free_bytes"] - detail["reserve_bytes"])
         gap = detail["requested_bytes"] - available
         if gap <= 0:
             continue

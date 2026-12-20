@@ -95,12 +95,14 @@ def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
             row.update(packet_transport=dict(producer_layout="compact_tile", producer_slots=2,
                                              producer_rows=1024, producer_queue_allocated_bytes=size),
                        queues_allocated_bytes=2 * size + 8)
-        # Rank zero hits the plan budget. Rank one has only 100 bytes
-        # beyond the device reserve and must release 768 rows per slot.
+        # Rank zero hits the plan budget. Rank one is already 256 KiB
+        # below reserve and must release 768 rows per slot.
         gap = (2 if compact else 6) * 480 * (512 if not i else 767) + 1
         row["resource_detail"] = dict(reason="segment_budget", completed_depth=1,
-                                      requested_bytes=gap + 100, remaining_budget_bytes=100 if not i else gap + 100,
-                                      device_free_bytes=200 if i else gap + 200, reserve_bytes=100)
+                                      requested_bytes=gap - 262144 if i else gap + 100,
+                                      remaining_budget_bytes=100 if not i else gap + 100,
+                                      device_free_bytes=268173312 if i else gap + 268435556,
+                                      reserve_bytes=268435456)
     _, geometry = recovery_portfolio(report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
                                      save_all_states=False, generators=8)
     assert geometry["queue_capacity"] == (512 if compact else 256)
