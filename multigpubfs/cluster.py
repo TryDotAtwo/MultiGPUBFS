@@ -340,10 +340,36 @@ class Cluster:
     def _local_device(self):
         return _local_cuda_device(self.placement.local_rank, os.environ)
 
+    def _prepare_delivery(self, executable):
+        if (not getattr(self, "_managed_delivery", False) or self.placement.world == 1
+                or hasattr(self, "_delivery_universal") or executable or os.environ.get("MGBFS_EXECUTABLE")):
+            return
+        from .native_assets import index_path
+
+        if index_path().is_file() and not (index_path().parent / "_native/bin/mgbfs").is_file():
+            self._dispatch({"mode": "native-delivery"}, None)
+
+    def _agree_delivery(self, proposal):
+        key = f"job/{self.sequence}/delivery/"
+        self.store.put(key + str(self.placement.rank), proposal)
+        if self.placement.rank == 0:
+            votes = [self.store.get(key + str(i)) for i in range(self.placement.world)]
+            if any(v["index"] != proposal["index"] for v in votes):
+                raise RuntimeError("NATIVE_CLUSTER_ASSET_INDEX_MISMATCH")
+            self.store.put(key + "choice", {"component": proposal["component"]
+                           if all(v == proposal for v in votes) else None})
+        return self.store.get(key + "choice")["component"]
+
     def _packet_address(self):
         return f"{socket.gethostbyname(self.placement.host)}:{self.placement.packet_port}"
 
     def _run(self, job, output):
+        if job["mode"] == "native-delivery":
+            from .native_assets import index_path, prepare_cluster_runtime
+
+            self._delivery_universal = prepare_cluster_runtime(
+                index_path(), self._local_device(), self._agree_delivery)
+            return
         if job["mode"] == "csr":
             from ._external_csr import run_external_csr_job
 
@@ -2183,6 +2209,7 @@ class Cluster:
                 # Workers remain parked on the same command while the
                 # coordinator writes the normal path artifact.
                 return solve(graph, output=output, _started=selection_started, **analytic, **options)
+        self._prepare_delivery(executable)
         segmented_nearest = mode == "nearest" and path_setting == "1"
         if segmented_nearest:
             _require_segmented_nearest_world(self.placement.world)
@@ -2302,6 +2329,8 @@ class Cluster:
 
     def _dispatch(self, job, output):
         self._check_generation()
+        if job["mode"] != "native-delivery":
+            self._prepare_delivery(job.get("executable"))
         key = f"job/{self.sequence}/"
         try:
             self.store.put(key + "command", job)
@@ -2378,6 +2407,7 @@ def _cluster_scope(placement, idle_timeout):
             store = ControlStore(placement.host, placement.coordinator_port, placement.rank,
                                  placement.session_id, idle_timeout, os.environ.get("MGBFS_CONTROL_TOKEN", ""))
             cluster = Cluster(placement, store, scratch)
+            cluster._managed_delivery = True
             token = _active.set(cluster)
             try:
                 yield cluster

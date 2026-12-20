@@ -548,6 +548,31 @@ def ensure_runtime(path=None,*,universal=False,devices=None):
  driver_env=loader_with_driver(os.environ,_SYSTEM_DRIVER_DIR if _SYSTEM_DRIVER_DIR.is_dir() else None)
  hardware,driver=compatible_driver(lambda data:manager.select(data,universal=universal,devices=devices),driver_env,toolkit)
  root=manager.prepare(hardware,universal=universal,devices=devices);_roots[key]=(root,manager,hardware,driver,driver_library_stamp(driver));return root
+
+def prepare_cluster_runtime(path,device,agree):
+ """Agree on a published pair before downloading any component."""
+ if _probe_blocked:raise AssetError('OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED')
+ devices=(device,)
+ path=Path(path)
+ key=_key(path,False,devices)
+ previous=_prepared(key)
+ if previous:
+  _,manager,hardware,driver,_=previous
+ else:
+  manager=AssetManager(json.loads(path.read_text()),cache_path())
+  driver_env=loader_with_driver(os.environ,_SYSTEM_DRIVER_DIR if _SYSTEM_DRIVER_DIR.is_dir() else None)
+  hardware,driver=compatible_driver(lambda data:manager.select(data,devices=devices),driver_env,
+                                    manager.index['native_metadata'].get('cuda_toolkit'))
+ selected=manager.select(hardware,devices=devices)
+ common=agree(dict(index=manager.identity,component=selected))
+ if common is None or selected==manager.index['production'].get('universal'):
+  ensure_runtime(path,universal=True,devices=devices)
+  return True
+ if common!=selected:raise AssetError('NATIVE_CLUSTER_COMPONENT_MISMATCH')
+ if not previous:
+  root=manager.prepare(hardware,devices=devices)
+  _roots[key]=(root,manager,hardware,driver,driver_library_stamp(driver))
+ return False
 def ensure_variant(root,identifier,*,deadline=None):
  root=Path(root).resolve()
  for prepared,manager,_,_,_ in _roots.values():

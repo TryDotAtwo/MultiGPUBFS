@@ -203,6 +203,52 @@ class Assets(unittest.TestCase):
    binary,env=d.native_runtime();self.assertEqual(Path(binary),expected/"bin/mgbfs");self.assertEqual(env["LD_LIBRARY_PATH"].split(":")[0],str(expected/"lib"))
    self.assertEqual(d.native_runtime("/explicit/native")[0],"/explicit/native")
 
+ def test_managed_delivery_agrees_before_fetch_and_reuses_specialized_pair(self):
+  from types import SimpleNamespace
+  from multigpubfs import cluster, native_distribution as distribution
+  package=Path(self.tmp.name)/"package"
+  package.mkdir()
+  index=package/"native_assets.json"
+  index.write_text(json.dumps(dict(self.index,diagnostics={})))
+  manager=self.module.AssetManager
+  for peer in ("cuda-sm86","cuda-sm103","different-index"):
+   class Store(dict):
+    def put(self,key,value):
+     self[key]=value
+     if key.endswith("/delivery/0"):
+      self[key[:-1]+"1"]=dict(value,component=peer)
+      if peer=="different-index":self[key[:-1]+"1"]["index"]="f"*64
+    def release_prefix(self,key):pass
+   store=Store({"job/0/done/1":True})
+   group=cluster.Cluster(SimpleNamespace(rank=0,world=2,local_rank=0),store,package)
+   group._managed_delivery=True
+   cache_lock=(patch.object(manager,"_lock",side_effect=lambda *_:contextlib.nullcontext())
+               if os.name!="posix" else contextlib.nullcontext())
+   with (cache_lock,patch.object(cluster,"current_cluster",return_value=group),
+         patch.object(self.module,"index_path",return_value=index),
+         patch.object(distribution,"__file__",str(package/"native_distribution.py")),
+         patch.object(self.module.platform,"system",return_value="Linux"),
+         patch.object(self.module.platform,"machine",return_value="x86_64"),
+         patch.object(self.module,"AssetManager",side_effect=lambda idx,cache:
+                      manager(idx,cache,opener=self.opener,timeout=15)),
+         patch.object(self.module,"run_hardware_probe",return_value=hardware(86)),
+         patch.dict(self.module._roots,{},clear=True),
+         patch.dict(os.environ,{"WORLD_SIZE":"2","MGBFS_NATIVE_CACHE":str(package/peer)},clear=True)):
+    self.calls.clear()
+    group._prepare_delivery("/explicit")
+    self.assertEqual(group.sequence,0)
+    if peer=="different-index":
+     with self.assertRaisesRegex(RuntimeError,"ASSET_INDEX_MISMATCH"):group._prepare_delivery(None)
+     self.assertFalse(self.calls)
+     continue
+    group._prepare_delivery(None)
+    group._prepare_delivery(None)
+    self.assertEqual(group.sequence,1)
+    binary,_=distribution.native_runtime(devices=(0,))
+    lib=Path(binary).parent.parent/"lib/libmgbfs_cuda.so"
+    self.assertEqual(lib.read_bytes(),b"cuda 86" if peer=="cuda-sm86" else b"universal")
+    self.assertEqual(len(self.calls),2)
+
  def test_external_native_runtime_uses_the_same_pinned_library_on_different_sm_ranks(self):
   from multigpubfs import native_distribution as distribution
 

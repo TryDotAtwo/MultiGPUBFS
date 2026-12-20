@@ -138,10 +138,14 @@ and pilot reuse. Check the rank reports for the codec actually executed.
 
 `python -m multigpubfs prefetch --sm 86` prepares the components selected by that
 installed index. This checks files and hashes; successful GPU execution must be
-confirmed separately. External ranks use the universal component even on a
-single host with identical GPUs. Prepare it on each node with
-`python -m multigpubfs prefetch --sm universal --timeout 1200` before a
-time-limited cluster run. All ranks must agree on the native components. A successful local SM86 run provides
+confirmed separately. The managed cluster launcher compares the installed
+index digest and each rank's compatible component before downloading files.
+Matching ranks can use the same dedicated pair as a local run. Different
+index digests stop preparation. Different component choices on the same
+index require the universal build, as do external ranks outside the managed
+launcher. For these jobs prepare each node with
+`python -m multigpubfs prefetch --sm universal --timeout 1200`.
+A successful local SM86 run provides
 no execution evidence for another architecture or a multi-node deployment.
 
 ## Install the pinned dev44 release

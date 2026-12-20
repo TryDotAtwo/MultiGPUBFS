@@ -39,6 +39,10 @@ def _file_digest(path,*,publish_as=None):
   return _verified_stream(path,stream,_stat_identity(stream.fileno()),publish_as=publish_as)
 
 def _external_ranks():
+ from .cluster import current_cluster
+ cluster=current_cluster()
+ if cluster is not None and hasattr(cluster,'_delivery_universal'):
+  return cluster._delivery_universal
  # The cluster launcher exports WORLD_SIZE for both torchrun and SLURM.
  world=os.environ.get('WORLD_SIZE','1')
  return world.isdecimal() and int(world)>1
@@ -56,6 +60,13 @@ def native_root(*,prepare=False,devices=None):
 
 def prepare_for_activation(devices=None):
  """Prefetch outside the first BFS budget, when a GPU node is present."""
+ from .cluster import current_cluster
+ cluster=current_cluster()
+ if cluster is not None and getattr(cluster,'_managed_delivery',False):
+  # The coordinator cannot use a remote rank's ordinal for local probing.
+  if cluster.placement.rank==0 and cluster.placement.world>1:
+   cluster._prepare_delivery(None)
+   return
  package=Path(__file__).resolve().parent;index=package/"native_assets.json"
  if os.environ.get("MGBFS_EXECUTABLE") or (package/"_native/bin/mgbfs").is_file() or not index.is_file() or not os.path.exists("/dev/nvidiactl"):return
  from .native_assets import current_root
