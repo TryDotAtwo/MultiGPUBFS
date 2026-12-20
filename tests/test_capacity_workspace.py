@@ -273,7 +273,7 @@ def test_queue_must_beat_resident_index_on_every_rank_before_preferring_it(case,
         assert [row["estimated_queue_savings"] for row in geometry["estimates_by_rank"]] == [6 * 512 * 480] * 2
 
 
-@pytest.mark.parametrize("admitted,reprice", [(True, False), (False, False), (True, True), (False, True)])
+@pytest.mark.parametrize("admitted,reprice", [(True, False), (False, False), (True, True), (False, True), (True, 'partial')])
 def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitted, reprice):
     arms, report = _workspace_case()
     output = tmp_path / "out"
@@ -303,11 +303,12 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
             return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 7, 9, 2])
         if key == "hash_index_mapped":
             if reprice:
-                rows = [dict(rank=i, actual_queue_capacity=256, admitted_batch=32,
-                             queues_allocated_bytes=6 * (4 + 256 * 480)) for i in range(2)]
+                capacity = 1024 if reprice == "partial" else 256
+                rows = [dict(rank=i, actual_queue_capacity=capacity, admitted_batch=capacity // 8,
+                             queues_allocated_bytes=6 * (4 + capacity * 480)) for i in range(2)]
                 rows[0]["resource_detail"] = dict(reason="segment_budget", completed_depth=2,
                     requested_bytes=1024, remaining_budget_bytes=1024, reserve_bytes=1 << 28,
-                    device_free_bytes=(1 << 28) + 1024 - 192 * 6 * 480)
+                    device_free_bytes=(1 << 28) + 1024 - (capacity - 64) * 6 * 480)
                 return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=rows)
             return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=[
                 dict(rank=0, resource_detail=dict(reason="segment_budget", completed_depth=2)), dict(rank=1)])
@@ -323,7 +324,7 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     attempts = result["capacity_recovery"]["attempts"]
     if reprice:
         resize = result["capacity_recovery"]["workspace"]["mapped_resize"]
-        assert attempts[2]["workspace_by_rank"][0]["segment_deficit_bytes"] == 192 * 6 * 480
+        assert attempts[2]["workspace_by_rank"][0]["segment_deficit_bytes"] == (960 if reprice == "partial" else 192) * 6 * 480
         assert (resize["observed_on"], resize["candidate"], resize["queue_capacity"]) == (
             "hash_index_mapped", combined, 64)
     assert [row.get("completed_depth") for row in attempts] == [1, 1, 2, 3 if admitted else None]
