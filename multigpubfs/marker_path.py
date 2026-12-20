@@ -6,6 +6,97 @@ from time import perf_counter
 
 
 @dataclass(frozen=True)
+class MarkerWindow:
+    proof: object
+    roots: tuple
+    edges: dict
+    count: int
+    backend = "analytic_marker_window"
+
+    def words(self, length, check):
+        # The same suffix may be reached by many distinctly labelled prefixes.
+        word = []
+        def visit(positions, left):
+            check()
+            if not left:
+                yield tuple(word)
+                return
+            for label, child in self.edges[left, positions]:
+                word.append(label)
+                yield from visit(child, left - 1)
+                word.pop()
+        if length == 0 or self.edges[length, self.roots]:
+            yield from visit(self.roots, length)
+
+
+def marker_window(graph, targets, proof, extra, deadline):
+    """Compile a bounded superset of labelled words using exact suffix lengths."""
+    minimum = len(proof.labels)
+    maximum = minimum + extra
+    if maximum > 128 or graph.state_elements * graph.generator_count > 262144:
+        return None
+    roots = (proof.marker_position, *proof.extra_positions)
+    symbols = tuple(graph.start[i] for i in roots)
+    moves = []
+    for gather in graph.action["generators"]:
+        if perf_counter() >= deadline:
+            return None
+        move = [0] * len(gather)
+        for dst, src in enumerate(gather):
+            move[src] = dst
+        moves.append(move)
+
+    # Bound the number of full-state gathers even if almost every projected
+    # word turns out to be a false positive. No partial DAG can certify output.
+    limit = max(1, 4_000_000 // (graph.state_elements * max(1, maximum)))
+    counts, edges = {}, {}
+    visits = 0
+
+    class TooLarge(Exception):
+        pass
+
+    def build(left, positions):
+        nonlocal visits
+        key = left, positions
+        if key in counts:
+            return counts[key]
+        if len(counts) >= 16384 or perf_counter() >= deadline:
+            raise TooLarge
+        count = 0
+        if left == 0:
+            for target in targets:
+                if perf_counter() >= deadline:
+                    raise TooLarge
+                if all(target[pos] == symbol for pos, symbol in zip(positions, symbols)):
+                    count = 1
+                    break
+        else:
+            valid = []
+            for label, move in enumerate(moves):
+                visits += 1
+                if visits > 65536 or perf_counter() >= deadline:
+                    raise TooLarge
+                child = tuple(move[pos] for pos in positions)
+                suffixes = build(left - 1, child)
+                if suffixes:
+                    valid.append((label, child))
+                    count += suffixes
+                    if count > limit:
+                        raise TooLarge
+            edges[key] = valid
+        counts[key] = count
+        return count
+
+    try:
+        total = sum(build(length, roots) for length in range(minimum, maximum + 1))
+    except TooLarge:
+        return None
+    if not total or total > limit or perf_counter() >= deadline:
+        return None
+    return MarkerWindow(proof, roots, edges, total)
+
+
+@dataclass(frozen=True)
 class MarkerPath:
     index: int
     target: tuple

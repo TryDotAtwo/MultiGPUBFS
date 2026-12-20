@@ -2336,6 +2336,7 @@ class BfsSession:
                 target_count = len(targets)
             deadline, analytic = _select_analytic_path(
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
+                extra_steps=extra_steps,
                 native_requested=native_requested, target_count=target_count,
                 targets=targets if target_count is not None else None,
             )

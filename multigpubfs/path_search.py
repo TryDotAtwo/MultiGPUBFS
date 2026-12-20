@@ -1022,7 +1022,7 @@ def _path_options(
 
 
 def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
-                          targets=None):
+                          targets=None, extra_steps=0):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}
     deadline = _deadline(max_seconds, started)
@@ -1043,10 +1043,15 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
             return deadline, {"_selection_timed_out": True}
         if exclusion is not None:
             options = {"_domain_exclusion": exclusion}
-    if not options and mode == "nearest" and targets and (deadline is None or perf_counter() < deadline):
-        from .marker_path import marker_path
+    if not options and targets and (deadline is None or perf_counter() < deadline):
+        from .marker_path import marker_path, marker_window
 
-        witness = marker_path(graph, targets, deadline)
+        end = perf_counter() + 0.1
+        if deadline is not None:
+            end = min(end, deadline)
+        witness = marker_path(graph, targets, end)
+        if witness is not None and mode == "window":
+            witness = marker_window(graph, targets, witness, operator.index(extra_steps), end)
         if witness is not None:
             options = {"_analytic_product": witness}
     if not options and deadline is not None and perf_counter() >= deadline:
@@ -1229,6 +1234,26 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
+    if product.backend == "analytic_marker_window":
+        proof = product.proof
+        distance, _, _, _ = proof.nearest(targets, check)
+        report.update(proof.evidence(), projected_word_count=product.count,
+                      distance_backend=proof.backend)
+        _prepare_analytic_path_output(distance, report, writer)
+        ids = {target: index for index, target in targets}
+        for length in range(distance, report["max_length"] + 1):
+            check()
+            for word in product.words(length, check):
+                state = graph.start
+                for label in word:
+                    check()
+                    state = graph.successor(state, label)
+                index = ids.get(tuple(state))
+                if index is not None:
+                    writer.add(index, word)
+            writer.flush()
+            report["completed_through_length"] = length
+        return
     if product.backend == "analytic_marker_path":
         report.update(product.evidence())
     if report["goal_mode"] == "window":

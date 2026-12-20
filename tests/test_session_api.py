@@ -31,6 +31,39 @@ def test_nearest_marker_bound_and_full_word(tmp_path, copies):
     assert proof.labels == (0, 1) and proof.extra_positions == (2,)
 
 
+@pytest.mark.parametrize("direction", ["forward", "bidirectional"])
+def test_marker_window_public_labelled_output(tmp_path, direction):
+    from itertools import product
+
+    start = list(range(12))
+    shift = start[1:] + start[:1]
+    swap = [1, 0, *start[2:]]
+    moves = [shift, swap, swap, start]
+    graph = GraphDefinition.permutation(moves, start)
+    target = start[3:] + start[:3]
+    target[0], target[1] = target[1], target[0]
+    goals = [target, start[5:] + start[:5]]
+    expected = []
+    for length in range(6):
+        for labels in product(range(4), repeat=length):
+            state = start
+            for label in labels:
+                state = [state[i] for i in moves[label]]
+            if state in goals:
+                expected.append((goals.index(state), labels))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        def run(limit):
+            return session.solve(graph, targets=iter(goals), direction=direction, goal_mode="window",
+                                 extra_steps=1, max_paths=limit, preset="maxmemory")
+        full = run(None)
+        assert full.report["backend"] == "analytic_marker_window"
+        assert full.report["d_min"] == 4 and full.report["completed_through_length"] == 5
+        assert sorted((p["target_index"], tuple(p["generator_ids"])) for p in full.iter_paths()) == sorted(expected)
+        partial = run(3)
+        assert partial.status == "INCOMPLETE" and partial.report["completed_through_length"] == 4
+        assert len(list(partial.iter_paths())) == 3
+
+
 def test_joint_marker_repeated_symbols_ties_and_bad_lift():
     from multigpubfs.marker_path import marker_path
 
