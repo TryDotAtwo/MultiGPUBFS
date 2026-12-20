@@ -3,6 +3,23 @@ from types import SimpleNamespace
 import pytest
 from multigpubfs import generic_session as m
 
+
+def test_collective_profile_requires_two_timed_prefixes():
+    from multigpubfs.distributed_launch import _external_profile_choice as choose
+
+    base = dict(generator_backend="cuda", shards=1, batch_fraction=1, transport="direct",
+                candidate_order="hash", history_algorithm="hash", owner_lanes=0,
+                layer_sizes=[1, 40, 400, 4000, 40000], layer_seconds=[1, 2, 2, 2],
+                status="INCOMPLETE")
+    faster = dict(base, shards=2, layer_seconds=[1, 1, 1, 1])
+    assert choose([], {}, 50000) is None
+    assert choose([base], {}, 50000)["status"] == "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE"
+    assert choose([base, faster], {}, 50000)["shards"] == 2
+    short = dict(base, layer_sizes=[1, 40], layer_seconds=[1])
+    assert choose([base, short], {}, 50000)["shards"] == 1
+    with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_PREFIX_MISMATCH"):
+        choose([base, short, dict(faster, layer_sizes=[1, 40, 401])], {}, 50000)
+
 def test_group_selection_validates_once_and_binds_generation(monkeypatch):
  calls=[];pool=SimpleNamespace(generation=4,workers=[],select=lambda *a:calls.append(a))
  monkeypatch.setattr(m,'_active',pool)

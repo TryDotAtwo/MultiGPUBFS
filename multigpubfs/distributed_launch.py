@@ -5,6 +5,35 @@ from .process_control import NativeGraphAdmissionError, query as native_query
 from .network_control import ControlStore, _deadline_remaining
 from .autotune import _dependency_identity,_transport_variants
 
+def _external_profile_choice(pilots, hardware_policy, capacity):
+    if not pilots:
+        return None
+    longest = max(pilots, key=lambda p: len(p["layer_sizes"]))["layer_sizes"]
+    for pilot in pilots:
+        sizes = pilot["layer_sizes"]
+        if (not sizes or sizes[0] != 1 or sizes != longest[:len(sizes)]
+                or pilot["status"] == "COMPLETE" and len(sizes) != len(longest)):
+            raise RuntimeError("EXTERNAL_PROFILE_PREFIX_MISMATCH")
+    depth = min(min(len(p["layer_seconds"]), len(p["layer_sizes"]) - 1) for p in pilots)
+    samples = [p["layer_seconds"][1:depth] for p in pilots]
+    if any(type(t) not in (int, float) or not 0 <= t < float("inf") for times in samples for t in times):
+        raise RuntimeError("EXTERNAL_PROFILE_INVALID_COMMIT_TIME")
+    scores = [sum(times) for times in samples]
+    comparable = (len(pilots) >= 2 and depth >= 4 and sum(longest[2:depth+1]) >= 32768
+                  and all(0 < score < float("inf") for score in scores))
+    winner = min(range(len(scores)), key=scores.__getitem__) if comparable else 0
+    if scores[winner] >= scores[0] * .95:
+        winner = 0
+    fields = ("generator_backend", "shards", "batch_fraction", "transport",
+              "candidate_order", "history_algorithm", "owner_lanes")
+    return dict(**{key: pilots[winner][key] for key in fields},
+                status=("MEASURED_EQUAL_PREFIX_EXTERNAL_PROFILE" if comparable else
+                        "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE"),
+                pilots=pilots, common_depth=depth, scores_seconds=scores,
+                hardware_policy=hardware_policy, pilot_capacity_per_rank=capacity,
+                scope="bounded hardware-derived collective prefix, no global optimum claim")
+
+
 def _external_variants(graph,env,allow_gemm=False,hardware_shards=None):
  history=env.get('MGBFS_GENERIC_HISTORY')
  base=[v+(history or 'hash',int(env.get('MGBFS_GENERIC_OWNER_LANES','1')) if history=='sorted' else 0) for v in _transport_variants(graph,env,hardware_shards)]
@@ -2347,14 +2376,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if proposal['run']:
      pilots=[]
      for i,(count,fraction,transport,order,history,lanes,generator) in enumerate(proposal['variants']):
-      if rank==0:store.put('profile-go-'+str(i),i==0 or (60 if max_seconds is None else min(60,max_seconds))-(time.monotonic()-started)>=3)
+      if rank==0:store.put('profile-go-'+str(i),(60 if max_seconds is None else min(60,max_seconds))-(time.monotonic()-started)>=3)
       if not store.get('profile-go-'+str(i)):break
       v=phase('pilot-'+str(i),count,proposal['capacity'],fraction,1,128,transport=transport,order=order,history=history,lanes=lanes,generator=generator);pilots.append({'generator_backend':v['plan'].get('generator_backend','cuda'),'history_algorithm':v['plan']['history_algorithm'],'owner_lanes':v['plan'].get('owner_lanes',0),'candidate_order':order,'transport':transport,'shards':count,'batch_fraction':fraction,'layer_sizes':v['layer_sizes'],'layer_seconds':v['layer_seconds'],'status':v['status']})
-     depth=min(len(p['layer_seconds']) for p in pilots);sizes=pilots[0]['layer_sizes'][:depth+1]
-     if any(p['layer_sizes'][:depth+1]!=sizes for p in pilots):raise RuntimeError('EXTERNAL_PROFILE_PREFIX_MISMATCH')
-     scores=[sum(p['layer_seconds'][1:depth]) for p in pilots];winner=min(range(len(pilots)),key=lambda i:scores[i]) if depth>=4 and sum(sizes[2:])>=32768 else 0
-     if scores[winner]>=scores[0]*.95:winner=0
-     profile={'status':'MEASURED_EQUAL_PREFIX_EXTERNAL_PROFILE' if depth>=4 and sum(sizes[2:])>=32768 else 'INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE','generator_backend':pilots[winner].get('generator_backend','cuda'),'shards':pilots[winner]['shards'],'batch_fraction':pilots[winner]['batch_fraction'],'transport':pilots[winner]['transport'],'candidate_order':pilots[winner]['candidate_order'],'history_algorithm':pilots[winner]['history_algorithm'],'owner_lanes':pilots[winner]['owner_lanes'],'pilots':pilots,'common_depth':depth,'scores_seconds':scores,'hardware_policy':hardware_policy,'pilot_capacity_per_rank':common,'scope':'bounded hardware-derived collective prefix, no global optimum claim'}
+     profile=_external_profile_choice(pilots,hardware_policy,proposal['capacity'])
    if profile:
     from .generation import gemm_supported
     pinned=native_env.get('MGBFS_GENERIC_GENERATOR')
