@@ -2,7 +2,8 @@ name: Build bounded native discovery checkpoints
 on:
   workflow_dispatch:
   push:
-    paths: ['.github/workflows/build-count-trace-cli.yml']
+    branches: ['**']
+    paths: ['.github/workflows/build-count-trace-cli.yml', 'scripts/build_count_trace_cli.py']
 permissions:
   contents: read
 jobs:
