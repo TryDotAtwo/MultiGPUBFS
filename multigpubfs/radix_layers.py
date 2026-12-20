@@ -15,6 +15,7 @@ class RadixLayers:
     differences: tuple
     projection: tuple
     digit_labels: tuple
+    resets: tuple = ()
     backend = "analytic_matrix_radix"
 
     def path_targets(self, targets, check):
@@ -37,6 +38,23 @@ class RadixLayers:
             yield distance, index, target, value
 
     def words(self, value, length, check):
+        yield from self._digit_words(value, length, check)
+        if not self.resets:
+            return
+        # Partition by the last reset. Earlier letters are unrestricted,
+        # including further resets. Only the suffix determines the target.
+        alphabet = self.resets + sum(self.digit_labels, ())
+        for suffix_length in range(length - 1, -1, -1):
+            check()
+            if value >= len(self.labels) ** suffix_length:
+                break
+            for suffix in self._digit_words(value, suffix_length, check):
+                for prefix in product(alphabet, repeat=length - suffix_length - 1):
+                    for reset in self.resets:
+                        check()
+                        yield prefix + (reset,) + suffix
+
+    def _digit_words(self, value, length, check):
         # Length fixes leading zeros. Distinct values and choices of
         # original labels produce disjoint words, including after a wrap.
         b = len(self.labels)
@@ -190,6 +208,19 @@ def compile_radix_layers(graph, check):
             labels = tuple(offsets.get(step*j % q) for j in range(b))
             if None in labels or (labels, period) in tried:
                 continue
+            # At rank one a genuine zero digit maps to rank b. When
+            # period == b it already acts as a reset on the whole orbit.
+            # This probe only proposes a split; prove both classes below.
+            resets = ()
+            if period > b and len(groups[origin]) > 1:
+                one = graph.successor(list(origin), labels[1])
+                resets = tuple(label for label in groups[origin]
+                               if tuple(graph.successor(list(one), label)) == origin)
+                reset_ids = set(resets)
+                zeros = tuple(label for label in groups[origin] if label not in reset_ids)
+                if not zeros:
+                    continue
+                labels = (zeros[0],) + labels[1:]
             # Interpolation proposes a decoder only. Prove the identities
             # below for the entire sequence before trusting a single count.
             if labels != last_labels:
@@ -212,7 +243,9 @@ def compile_radix_layers(graph, check):
             # depend solely on digit order and period. Use the shared deadline.
             tried.add((labels, period))
             aliases = {ids[0]: tuple(ids) for ids in groups.values()}
-            orbit = RadixLayers(q, period, labels, tuple(diff), projection, tuple(aliases[i] for i in labels))
+            if resets:
+                aliases[labels[0]] = zeros
+            orbit = RadixLayers(q, period, labels, tuple(diff), projection, tuple(aliases[i] for i in labels), resets)
             # Both sides are integer-valued polynomials of degree <= d.
             # Equality mod q at d+1 consecutive integers implies equality
             # everywhere by forward differences, even over composite rings.
@@ -220,6 +253,8 @@ def compile_radix_layers(graph, check):
                 check()
                 state = orbit.decode(z)
                 if orbit.decode(z+period) != state:
+                    break
+                if any(tuple(graph.successor(list(state), label)) != origin for label in resets):
                     break
                 expected = [orbit.decode(b*z+digit) for digit in range(b)]
                 if any(tuple(graph.successor(list(state), label)) != expected[digit]

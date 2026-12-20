@@ -112,6 +112,32 @@ def test_radix_aliases_require_agreement_beyond_the_seed():
     assert compile_with(3) is None
 
 
+def test_radix_reset_first_and_repeated_labels_preserve_every_word():
+    from itertools import product
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    reset = ([0]*8 + [1], 7)
+    digits = [([2,0,h, 4*h,4,h, 0,0,1], 7) for h in (0, 1)]
+    moves = [reset, *digits, reset, digits[1]]
+    graph = GraphDefinition.matrix(3, 1, moves, [0, 0, 1])
+    plan = compile_radix_layers(graph, lambda: None)
+    assert plan.resets == (0, 3) and plan.layer_sizes() == (1, 1, 2, 3)
+    for length in range(5):
+        observed = []
+        for value in range(7):
+            for word in plan.words(value, length, lambda: None):
+                state = list(graph.start)
+                for label in word:
+                    state = graph.successor(state, label)
+                assert tuple(state) == plan.decode(value)
+                observed.append(word)
+        assert sorted(observed) == list(product(range(len(moves)), repeat=length))
+    # x^2 - x vanishes at ranks zero and one but is not constant.
+    moves[0] = ([-1,1,0, 0,0,0, 0,0,1], 7)
+    graph = GraphDefinition.matrix(3, 1, moves, [0, 0, 1])
+    assert compile_radix_layers(graph, lambda: None) is None
+
+
 def test_radix_projection_must_recover_hidden_state_at_wrap():
     from multigpubfs.radix_layers import compile_radix_layers
 
