@@ -22,6 +22,20 @@ for path in paths.iter_paths():
     print(path["target_index"], path["generator_ids"])
 ```
 
+For repeated traversals, keep the same `open_session` context and give each
+query its own output directory. With automatic tuning and
+`save_all_states=False`, both presets can run the first local hash probe on
+existing exact-exchange workers when every rank has a warm communicator
+and passes live admission. A short probe that completes the graph can supply
+the final result directly. A resource stop still triggers the usual
+`maxmemory` recovery policy.
+
+Inspect `full.report.get("execution_selection", {}).get("attempts", [])`
+for `pilot_launch_mode` and `pilot_communicator_reused_by_rank` when present.
+Compare end-to-end call time separately from `full.report["bfs_seconds"]`.
+Worker reuse saves process startup time and can leave traversal time unchanged
+or increase it.
+
 Call `paths.verify_paths(cayley_graph)` to replay each saved word with the original CayleyPy graph and compare the endpoint with the reported target. Verification consumes Parquet in batches and returns the number of saved paths checked.
 
 Large path results use numbered Parquet files in `path-parts/`, with up to 1,024 row groups per file. The report records `path_parts`, the combined Parquet byte count, and the SHA-256 of the ordered binary part digests. Small results retain `paths.parquet`. `iter_paths()` and Atlas read both layouts in order.
