@@ -4709,7 +4709,12 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                           dense_recipes=dense_recipes)
         if bounded_screen else candidates
     )
-    if bounded_screen:
+    # Even a small portfolio can have just one finished traversal while
+    # the other arms exhaust their screening shares. Keep that reference
+    # within this request so only unfinished finalists need fresh launches.
+    reuse_single = (not bounded_screen and preset == "balanced" and not save_all_states
+                    and not has_certified_extension)
+    if bounded_screen or reuse_single:
         options["completed_pilots"] = {}
     product_screen = ()
     if (bounded_screen and adaptive_layout_screen and preset == "balanced" and not save_all_states
@@ -4731,6 +4736,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
+    if reuse_single:
+        # Preserve independent second samples for close full-run races.
+        cached = options["completed_pilots"]
+        if len(cached) != 1 or not any(
+                row["candidate"] in cached and row.get("scope") == "FULL_BFS"
+                and row.get("native_seconds") is not None and not row.get("comparison_excluded")
+                for row in screening["attempts"]):
+            options.pop("completed_pilots")
     if (screening.get("completed_layout_screen") and screening["status"] == "MEASURED"
             and screening.get("scope") == "FULL_BFS" and winner in (
                 screening["completed_layout_screen"]["canonical"], screening["completed_layout_screen"]["layout"])):

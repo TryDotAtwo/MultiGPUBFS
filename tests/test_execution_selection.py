@@ -3023,6 +3023,26 @@ def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
     assert "low_peak" in evidence["final_round"]["compared_candidates"]
     assert selected == "low_peak"
 
+def test_balanced_single_finished_screen_keeps_trial_and_gives_others_the_final_budget():
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        if depth == 32 and candidate != "baseline":
+            raise ProfileBudgetExpired("pilot deadline")
+        return dict(_prefix_report(20, 1.0 if candidate == "baseline" else 2.0),
+                    status="COMPLETE", reason="FRONTIER_EXHAUSTED", external_trial=len(calls) - 1)
+
+    winner, evidence = choose_execution(
+        _binary_graph(20), ("baseline", "second", "third", "fourth"),
+        "balanced", monotonic() + 30, launch, pilot_depth=48)
+    assert winner == "baseline" and calls.count(winner) == 1
+    assert evidence["selected_external_trial"] == calls.index(winner)
+    assert evidence["scope"] == "FULL_BFS" and len(evidence["compared_seconds"]) > 1
+    assert [r["candidate"] for r in evidence["final_round"]["attempts"]
+            if r.get("reused_full_pilot")] == [winner]
+
+
 @pytest.mark.parametrize("changed_context", [None, "geometry", "communicator"])
 def test_balanced_full_bfs_finalists_use_both_samples(changed_context):
     candidates = ("baseline", "late_fast", "steady", "other")
