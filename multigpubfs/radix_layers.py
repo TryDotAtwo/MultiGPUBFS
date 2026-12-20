@@ -1,6 +1,7 @@
 """Certified matrix orbits indexed by the value of a radix word."""
 
 from dataclasses import dataclass
+from itertools import product
 from math import comb, gcd
 
 from .graph_definition import I64_MAX
@@ -12,7 +13,49 @@ class RadixLayers:
     domain: int
     labels: tuple
     differences: tuple
+    pivot: int
+    digit_labels: tuple
     backend = "analytic_matrix_radix"
+
+    def path_targets(self, targets, check):
+        origin = self.differences[0][self.pivot]
+        step = self.differences[1][self.pivot]
+        divisor = gcd(step, self.modulus)
+        inverse = pow(step // divisor, -1, self.domain)
+        for index, target in targets:
+            check()
+            offset = (target[self.pivot] - origin) % self.modulus
+            if offset % divisor:
+                continue
+            value = (offset // divisor) * inverse % self.domain
+            if self.decode(value) != tuple(target):
+                continue
+            distance, remaining = 0, value
+            while remaining:
+                remaining //= len(self.labels)
+                distance += 1
+            yield distance, index, target, value
+
+    def words(self, value, length, check):
+        # Length fixes leading zeros. Distinct values and choices of
+        # original labels produce disjoint words, including after a wrap.
+        b = len(self.labels)
+        for code in range(value, b**length, self.domain):
+            check()
+            choices = []
+            for _ in range(length):
+                code, digit = divmod(code, b)
+                choices.append(self.digit_labels[digit])
+            for word in product(*reversed(choices)):
+                check()
+                yield word
+
+    def nearest(self, targets, check):
+        best = min(self.path_targets(targets, check), key=lambda x: x[:2], default=None)
+        if best is None:
+            return None
+        distance, index, target, value = best
+        return distance, index, target, next(self.words(value, distance, check))
 
     def decode(self, value, order=0):
         weights = [comb(value, k) % self.modulus for k in range(len(self.differences)-order)]
@@ -68,8 +111,16 @@ def compile_radix_layers(graph, check):
         return None
     action = graph._data["action"]
     moves, n = action["generators"], action["rows"]
-    b, width = len(moves), graph.state_elements
-    if not 2 <= b <= 32 or width > 64 or b*n*width > 32768:
+    width = graph.state_elements
+    if width > 64 or len(moves)*n*width > 32768:
+        return None
+    groups = {}
+    for label, move in enumerate(moves):
+        check()
+        groups.setdefault((move["modulo"], tuple(move["matrix"])), []).append(label)
+    representatives = tuple(ids[0] for ids in groups.values())
+    b = len(representatives)
+    if not 2 <= b <= 32:
         return None
     q = moves[0]["modulo"]
     origin = tuple(graph.start)
@@ -81,12 +132,12 @@ def compile_radix_layers(graph, check):
         if move["modulo"] != q or any(sum(map(abs, matrix[i:i+n]))*(q-1) > I64_MAX
                                      for i in range(0, n*n, n)):
             return None
-    images = [tuple(graph.successor(list(origin), i)) for i in range(b)]
+    images = [tuple(graph.successor(list(origin), i)) for i in representatives]
     if origin not in images:
         return None
     tried = set()
     for pivot in range(width):
-        offsets = {(x[pivot]-origin[pivot]) % q: label for label, x in enumerate(images)}
+        offsets = {(x[pivot]-origin[pivot]) % q: label for label, x in zip(representatives, images)}
         if len(offsets) != b:
             continue
         for step in offsets:
@@ -95,11 +146,11 @@ def compile_radix_layers(graph, check):
             if period < b:
                 continue
             labels = tuple(offsets.get(step*j % q) for j in range(b))
-            if None in labels or (labels, period) in tried:
+            if None in labels or (pivot, labels, period) in tried:
                 continue
             if len(tried) >= 8:
                 return None
-            tried.add((labels, period))
+            tried.add((pivot, labels, period))
             # Interpolation proposes a decoder only. Prove the identities
             # below for the entire sequence before trusting a single count.
             samples = [origin]
@@ -115,7 +166,8 @@ def compile_radix_layers(graph, check):
                 diff.pop()
             if len(diff) < 2 or diff[1][pivot] != step or any(v[pivot] for v in diff[2:]):
                 continue
-            orbit = RadixLayers(q, period, labels, tuple(diff))
+            aliases = {ids[0]: tuple(ids) for ids in groups.values()}
+            orbit = RadixLayers(q, period, labels, tuple(diff), pivot, tuple(aliases[i] for i in labels))
             # Both sides are integer-valued polynomials of degree <= d.
             # Equality mod q at d+1 consecutive integers implies equality
             # everywhere by forward differences, even over composite rings.

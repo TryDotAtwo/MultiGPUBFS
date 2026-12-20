@@ -1108,6 +1108,10 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
                     return {"_analytic_xor": xor_plan}
             product = MatrixTranslationProductLayers.compile(graph, check=deadline_check)
             if product is None:
+                from .radix_layers import compile_radix_layers
+
+                product = compile_radix_layers(graph, check)
+            if product is None:
                 product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
             if product is None:
                 from .affine_product import compile_affine_phase_product
@@ -1291,6 +1295,19 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
 
 
 def _write_product_window(product, targets, check, report, writer):
+    if product.backend == "analytic_matrix_radix":
+        for length in range(report["d_min"], report["max_length"] + 1):
+            # The nearest target has a zero-padded witness at every length.
+            writer.require_space(length)
+            for distance, index, _, value in targets:
+                if distance > length:
+                    break
+                for word in product.words(value, length, check):
+                    writer.add(index, word)
+            writer.flush()
+            report["completed_through_length"] = length
+        return
+
     @lru_cache(maxsize=16)
     def reverse_distances(component, target):
         return product.window_reverse_distances(component, target, check)

@@ -7,6 +7,40 @@ from multigpubfs.affine_coordinates import AffineBudgetExceeded
 from multigpubfs.matrix_residue import MatrixResidueCoordinates, compile_matrix_residue
 
 
+def test_radix_paths_preserve_nonunit_stride_aliases_wraps_and_length_commit(tmp_path):
+    from itertools import product
+    from multigpubfs import open_session
+
+    graph = GraphDefinition.matrix(3, 1, [
+        ([2,0,h, 4*h,4,h*h, 0,0,1], 14) for h in (2, 0, 2)
+    ], [0, 0, 1])
+    # First target has the right pivot but wrong square. The last has
+    # a pivot outside the subgroup. Compare every word to original actions.
+    goals = [[2, 5, 1], [4, 2, 1], [6, 8, 1], [1, 1, 1]]
+    expected = set()
+    for length in range(6):
+        for word in product(range(3), repeat=length):
+            state = graph.start
+            for label in word:
+                state = graph.successor(state, label)
+            if state in goals:
+                expected.add((goals.index(state), word))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        nearest = session.solve(graph, targets=goals, goal_mode="nearest")
+        assert nearest.report["backend"] == "analytic_matrix_radix"
+        assert list(nearest.iter_paths()) == [{"target_index": 1, "length": 2, "generator_ids": [0, 1]}]
+        full = session.solve(graph, targets=goals, goal_mode="window", extra_steps=3)
+        actual = [(r["target_index"], tuple(r["generator_ids"])) for r in full.iter_paths()]
+        assert full.status == "COMPLETE" and full.report["completed_through_length"] == 5
+        assert len(actual) == len(expected) and set(actual) == expected
+        limit = sum(len(word) == 2 for _, word in expected) + 1
+        partial = session.solve(graph, targets=goals, goal_mode="window", extra_steps=3, max_paths=limit)
+        assert partial.status == "INCOMPLETE" and partial.report["completed_through_length"] == 2
+        assert len(list(partial.iter_paths())) == limit
+        unreachable = session.solve(graph, targets=goals[::3], goal_mode="nearest")
+        assert unreachable.status == "UNREACHABLE"
+
+
 def test_public_radix_archive_exact_across_blocks(tmp_path):
     from multigpubfs import open_session
 
