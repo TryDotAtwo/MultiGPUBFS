@@ -247,6 +247,14 @@ class AssetManager:
     build=components[name].get('build',{})
     if build.get('cuda_kernel_source_sha256')!=fingerprint or 'libmgbfs_cuda.so' not in components[name]['files']:raise AssetError('NATIVE_ASSET_RUNTIME_PROFILE_KERNEL_MISMATCH')
   self.identity=hashlib.sha256(canonical(index)).hexdigest()
+ def _cached_inputs(self,selected):
+  # Only a proposal hint. prepare() still verifies every selected file.
+  if self._bundle(selected).is_dir():return True
+  names=(self.index['common'],selected,self._executable(selected))
+  return all((self.cache/'components'/self.index['components'][n]['sha256']).is_dir()
+             for n in names if n)
+ def _bundle(self,selected):
+  return self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
  def _executable(self,selected):
   return self.profiles.get(selected,{}).get('executable',self.index.get('executable'))
  def _controls(self,selected):
@@ -475,7 +483,7 @@ class AssetManager:
   try:os.link(source,destination)
   except OSError:shutil.copyfile(source,destination);destination.chmod(source.stat().st_mode&0o777)
  def prepare(self,hardware,*,universal=False,devices=None):
-  selected=self.select(hardware,universal=universal,devices=devices);deadline=time.monotonic()+self.timeout;root=self.cache/'bundles'/(self.identity+'-v'+str(LAYOUT_SCHEMA)+'-'+selected)
+  selected=self.select(hardware,universal=universal,devices=devices);deadline=time.monotonic()+self.timeout;root=self._bundle(selected)
   # Publication is an atomic rename. Once published, ranks can verify
   # independently without serializing full reads under the writer lock.
   if not root.exists():
@@ -564,6 +572,9 @@ def prepare_cluster_runtime(path,device,agree):
   hardware,driver=compatible_driver(lambda data:manager.select(data,devices=devices),driver_env,
                                     manager.index['native_metadata'].get('cuda_toolkit'))
  selected=manager.select(hardware,devices=devices)
+ if os.environ.get('MGBFS_NATIVE_OFFLINE')=='1' and not previous and not manager._cached_inputs(selected):
+  universal=manager.index['production'].get('universal')
+  if universal and manager._cached_inputs(universal):selected=universal
  common=agree(dict(index=manager.identity,component=selected))
  if common is None or selected==manager.index['production'].get('universal'):
   ensure_runtime(path,universal=True,devices=devices)

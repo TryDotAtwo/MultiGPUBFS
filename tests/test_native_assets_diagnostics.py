@@ -211,12 +211,12 @@ class Assets(unittest.TestCase):
   index=package/"native_assets.json"
   index.write_text(json.dumps(dict(self.index,diagnostics={})))
   manager=self.module.AssetManager
-  for peer in ("cuda-sm86","cuda-sm103","different-index"):
+  for peer in ("cuda-sm86","cuda-sm103","different-index","offline-universal"):
    class Store(dict):
     def put(self,key,value):
      self[key]=value
      if key.endswith("/delivery/0"):
-      self[key[:-1]+"1"]=dict(value,component=peer)
+      self[key[:-1]+"1"]=dict(value,component=value["component"] if peer=="offline-universal" else peer)
       if peer=="different-index":self[key[:-1]+"1"]["index"]="f"*64
     def release_prefix(self,key):pass
    store=Store({"job/0/done/1":True})
@@ -235,6 +235,9 @@ class Assets(unittest.TestCase):
          patch.dict(self.module._roots,{},clear=True),
          patch.dict(os.environ,{"WORLD_SIZE":"2","MGBFS_NATIVE_CACHE":str(package/peer)},clear=True)):
     self.calls.clear()
+    if peer=="offline-universal":
+     manager(json.loads(index.read_text()),package/peer,opener=self.opener,timeout=15).prepare(hardware(86),universal=True)
+     os.environ["MGBFS_NATIVE_OFFLINE"]="1"
     group._prepare_delivery("/explicit")
     self.assertEqual(group.sequence,0)
     if peer=="different-index":
