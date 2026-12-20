@@ -409,7 +409,7 @@ def _window(output, depth, *, first_target=0):
     return path_search._agree_window_receipts(replies, max_length=2)
 
 
-@pytest.mark.parametrize("case", ["nearest", "window", "queue-window", "both-refused", "balanced"])
+@pytest.mark.parametrize("case", ["nearest", "window", "queue-window", "both-refused", "balanced", "floor"])
 def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -438,6 +438,10 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
             assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
         if case == "both-refused":
             raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
+        if case == "floor":
+            if len(calls) == 2:
+                raise NativeGraphAdmissionError("capacity", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+            assert options["_native_env"]["MGBFS_SEGMENT_QUEUE_CAP"] == "2"
         if window:
             assert options["_path_window"] == calls[0][1]["_path_window"] == dict(max_length=2, disk_budget=4096)
             return _window(output, 2)
@@ -454,6 +458,12 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
         assert result.status == "INCOMPLETE" and report["search_confirmed_through_depth"] is None
         return
     history = report["path_capacity_recovery"]["window" if window else "nearest"]
+    if case == "floor":
+        assert len(calls) == len(history["attempts"]) == 3
+        assert history["selected_attempt"] == 2 and result.status == "COMPLETE"
+        assert [a.get("requested_queue_cap_rows") for a in history["attempts"]] == [None, 2048, 2]
+        assert [tuple(row["generator_ids"]) for row in result.iter_paths()] == [(1,)]
+        return
     assert history["mode"] == "REPLAN_BEFORE_SEED" and len(calls) == len(history["attempts"]) == 2
     refused, retry = history["attempts"]
     if case == "queue-window":
@@ -803,14 +813,14 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
-    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced",
+    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
-    before_seed = scenario == "preseed_window"
+    before_seed = scenario in ("preseed_window", "floor_window")
     window = before_seed or scenario in {"forward_window", "window_without_proof", "rank_window"}
     rank_refusal = scenario.startswith("rank_")
     code = "SEGMENTED_LANE_ADMISSION_FAILED" if window else "SEGMENTED_BATCH_ROUTE_ADMISSION"
@@ -840,7 +850,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
         reserve = (2 << 30) if rank_refusal and len(admissions) > 1 else (256 << 20)
         assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(reserve)
-        if before_seed and len(admissions) == 1:
+        if before_seed and (len(admissions) == 1 or scenario == "floor_window" and len(admissions) == 2):
             return subprocess.CompletedProcess(command, 1, "", json.dumps(
                 dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
         config = dict(graph_digest=graph.digest(), additional_reserve_bytes=reserve,
@@ -872,7 +882,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert config["max_seconds"] > 0
         jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert jobs[-1] == admissions[-1]
-        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == ("2048" if len(admissions) > 1 else None)
+        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1")[len(admissions)-1]
         root = Path(command[6])
         root.mkdir()
         if rank_refusal:
@@ -961,6 +971,12 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         history = result["path_capacity_recovery"]
         if before_seed:
             assert history["mode"] == "REPLAN_BEFORE_SEED"
+            if scenario == "floor_window":
+                assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[2:]
+                assert "path-replay/config" not in records and "path-floor/config" in records
+                assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
+                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query"
+                return
             assert admissions == [None, str(16 << 20)] and jobs == admissions[1:]
             assert "production/config" not in records and "path-replay/config" in records
             assert history["selected_attempt"] == result["graph_completed_through_depth"] == 1

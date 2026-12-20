@@ -34,7 +34,7 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") == 1:
+    if history.get("selected_attempt") in (1, 2):
         directory = _QUEUE_REPLAY if history.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
         if history.get("mode") != _PRESEED or history.get("replay_directory") == directory:
             return Path(root) / directory
@@ -582,14 +582,34 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
         folder = Path(output) / directory
         history["replay_directory"] = directory
-    requested_limits = _requested_limits(plan)
-    replay = launch(folder, plan)
-    if replay is None:
-        history["attempts"].append(dict(status="NOT_LAUNCHED", stop_reason="TIME_LIMIT", **requested_limits))
-        return blocked("WORK_DEADLINE")
-    attempt = _attempt(replay)
-    attempt.update(requested_limits)
-    history["attempts"].append(attempt)
+    # A graph-plan refusal leaves no worker or CSR in this folder. Only
+    # then can we reuse it for one final admission at the full-parent floor.
+    for trial in range(2):
+        requested_limits = _requested_limits(plan)
+        replay = launch(folder, plan)
+        if replay is None:
+            history["attempts"].append(dict(status="NOT_LAUNCHED", stop_reason="TIME_LIMIT", **requested_limits))
+            return blocked("WORK_DEADLINE")
+        attempt = _attempt(replay)
+        attempt.update(requested_limits)
+        history["attempts"].append(attempt)
+        code = replay.get("native_path_admission", {}).get("native_code")
+        if (trial or code not in ("GENERIC_DISTRIBUTED_NO_CAPACITY", "GENERIC_VRAM_CAPACITY")
+                or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count
+                or replay != _path_preflight_stop(code, world, plan["window"])):
+            break
+        seconds = remaining()
+        if store is not None:
+            key = "path-replan/floor"
+            store.put(f"{key}/{rank}", {"seconds": seconds})
+            if rank == 0:
+                limits = [store.get(f"{key}/{i}")["seconds"] for i in range(world)]
+                store.put(f"{key}/budget", {"seconds": min((s for s in limits if s is not None), default=None)})
+            seconds = store.get(f"{key}/budget")["seconds"]
+        if seconds is not None and seconds <= 0:
+            return blocked("WORK_DEADLINE")
+        plan = dict(plan, seconds=seconds, packet_floor=True,
+                    env={**plan["env"], _QUEUE_CAP: str(generator_count)})
     if not nearest:
         attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
         previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
@@ -602,5 +622,5 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if replay.get("native_path_admission", {}).get("launched") is True:
         return blocked("QUEUE_ONLY_RANK_MEMORY_REFUSAL" if queue_only else "MAPPED_INDEX_RANK_MEMORY_REFUSAL")
     use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
-    history["selected_attempt"] = int(use_replay)
+    history["selected_attempt"] = len(history["attempts"]) - 1 if use_replay else 0
     return dict(replay if use_replay else first, path_capacity_recovery=history)
