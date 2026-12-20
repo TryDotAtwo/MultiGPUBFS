@@ -888,7 +888,9 @@ These runs establish a capacity difference for this task. They do not
 measure relative speed on a completed search.
 
 A window retry keeps the first CSR intact and charges both generations
-against the disk budget. Only one generation supplies the output writer.
+against the disk budget. Each owner counts the retained file lengths, including
+leftover spill, after the first worker finishes. Missing or inconsistent storage
+evidence keeps the original peak reservation. Only one generation supplies the output writer.
 With a finite deadline, a forward window can retry while its committed
 depth is below the proven `d_min`. Once the first generation can emit
 a requested length, the writer keeps the remaining time. Read `d_min`,

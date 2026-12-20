@@ -170,6 +170,37 @@ def _queue_only_retry(output, env, world, generators, first, cap):
     return {"cap": cap, "previous_queue_rows": previous}
 
 
+def _retained_lineage(root, receipt):
+    """Charge committed files and any unremoved spill after the worker retired."""
+    import os
+
+    peak = receipt["lineage_peak_bytes"]
+    committed = receipt.get("lineage_bytes")
+    if type(committed) is not int or not receipt["lineage_csr_bytes"] <= committed <= peak:
+        return peak
+    # Native rank output is flat except for per-layer CSR directories.
+    # Count logical file lengths, as in native Lineage. Never read the edges.
+    total = 0
+    pending = [root]
+    try:
+        if root.is_symlink():
+            return peak
+        while pending:
+            path = pending.pop()
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        if path != root or entry.name != "path.json":
+                            total += entry.stat(follow_symlinks=False).st_size
+                    elif path == root and entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    else:
+                        return peak
+    except OSError:
+        return peak
+    return total if committed <= total <= peak else peak
+
+
 def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
@@ -201,10 +232,14 @@ def _proposal(rows, window, first, bidirectional):
             return {"blocked": mapped_reason}
         if "blocked" in fallback:
             return {"blocked": fallback["blocked"], "mapped_index_blocked": mapped_reason}
+    retained = {}
     if window is not None:
         # Even distinct mounts may share one volume. The first CSR stays
         # readable throughout the retry. Leave half the observed space free.
-        reserved = max(item["lineage_peak_bytes"] for item in first["ranks"])
+        charges = [row.get("retained_lineage_bytes", item["lineage_peak_bytes"])
+                   for row, item in zip(rows, first["ranks"], strict=True)]
+        reserved = max(charges)
+        retained["retained_lineage_bytes_by_rank"] = charges
         disk = min(row["disk_bytes"] for row in rows) // (2 * len(rows))
         quota = min(disk, window["disk_budget"] - reserved)
         if quota <= 0 or quota < reserved:
@@ -213,7 +248,7 @@ def _proposal(rows, window, first, bidirectional):
     if mapped_reason:
         return dict(seconds=seconds, window=window, env={_QUEUE_CAP: str(fallback["cap"])},
                     replay_plan="QUEUE_ONLY", mapped_index_blocked=mapped_reason,
-                    previous_queue_rows=fallback.get("previous_queue_rows"))
+                    previous_queue_rows=fallback.get("previous_queue_rows"), **retained)
     env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
@@ -225,7 +260,7 @@ def _proposal(rows, window, first, bidirectional):
         if any(type(cap) is not int or cap <= 0 for cap in caps):
             return {"blocked": "PACKET_PLAN_UNVERIFIED"}
         env[_QUEUE_CAP] = str(min(caps))
-    plan = {"seconds": seconds, "window": window, "env": env}
+    plan = {"seconds": seconds, "window": window, "env": env, **retained}
     if previous is not None:
         plan["previous_queue_rows"] = previous
     return plan
@@ -508,12 +543,18 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         if previous is not None and initial.get("replay_plan") == "QUEUE_ONLY":
             observation["queue_only"] = dict(cap=observation["queue_cap"],
                                              previous_queue_rows=observation.get("previous_queue_rows"))
+    def owner_observation(i):
+        if retained_window is None or "blocked" in observation:
+            return observation
+        charge = _retained_lineage(Path(output) / f"rank-{i}", first["ranks"][i])
+        return dict(observation, retained_lineage_bytes=charge, remaining=remaining())
+
     if store is None:
-        plan = _proposal([observation] * world, retained_window, first, bidirectional)
+        plan = _proposal([owner_observation(i) for i in range(world)], retained_window, first, bidirectional)
     else:
         # All ranks enter from the same merged receipt and agree on both
         # index placement and packet limits before the next admission.
-        store.put(f"path-replan/observation/{rank}", observation)
+        store.put(f"path-replan/observation/{rank}", owner_observation(rank))
         if rank == 0:
             rows = [store.get(f"path-replan/observation/{i}") for i in range(world)]
             store.put("path-replan/plan", _proposal(rows, retained_window, first, bidirectional))
@@ -551,8 +592,11 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     history["attempts"].append(attempt)
     if not nearest:
         attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
-        history["lineage_peak_upper_bound_bytes"] = sum(
-            sum(row["lineage_peak_bytes_by_rank"]) for row in history["attempts"])
+        previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
+        retained = plan.get("retained_lineage_bytes_by_rank", previous)
+        history["attempts"][0]["retained_lineage_bytes_by_rank"] = retained
+        history["lineage_peak_upper_bound_bytes"] = max(
+            sum(previous), sum(retained) + sum(attempt["lineage_peak_bytes_by_rank"]))
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:

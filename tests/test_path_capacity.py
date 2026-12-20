@@ -475,14 +475,14 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
 
 
 @pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent",
-                                  "mapped", "mapped-floor"])
+                                  "mapped", "mapped-floor", "retired-spill"])
 def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
     if case == "pinned":
         resources["MGBFS_SEGMENT_QUEUE_CAP"] = "512"
     mapped = case.startswith("mapped")
-    extend = case == "extend" or mapped
+    extend = case in ("extend", "retired-spill") or mapped
     floor = case in ("one-parent", "mapped-floor")
     if not mapped:
         monkeypatch.setattr(launch, "_native_key_info", lambda *args: {})
@@ -497,11 +497,16 @@ def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatc
         env = options["_native_env"]
         if len(calls) == 1:
             plan = _compact_plan(2, 1 if floor else 512, graph.generator_count)
+            first = _window(output, 1)
+            if case == "retired-spill":
+                for row, csr, size in zip(first["ranks"], (48, 8), (80, 8)):
+                    row.update(lineage_csr_bytes=csr, lineage_bytes=size)
+                (output / "rank-1" / "spill.tmp").write_bytes(bytes(96))
             return path_capacity.with_path_packet_geometry(
-                _window(output, 1), {"plan": plan}, dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"),
+                first, {"plan": plan}, dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"),
                 graph.generator_count)
         assert output == calls[0] / ("mapped-index" if mapped else "queue-only")
-        assert config["disk_budget"] == 4096 - 512
+        assert config["disk_budget"] == (768 - 104 if case == "retired-spill" else 4096 - 512)
         if mapped:
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == ("2" if floor else "256")
@@ -512,8 +517,12 @@ def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatc
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
         graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
-        native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=1024 if case == "disk-limit" else 8192)
+        native=("mgbfs", resources, (0, 1), True),
+        max_lineage_bytes={"disk-limit": 1024, "retired-spill": 1536}.get(case, 8192))
     history = result.report["path_capacity_recovery"]["window"]
+    if case == "retired-spill":
+        assert history["attempts"][0]["retained_lineage_bytes_by_rank"] == [80, 104]
+        assert history["lineage_peak_upper_bound_bytes"] == 80 + 104 + 2 * 512
     assert len(calls) == len(history["attempts"]) == (2 if extend or case == "shallower" else 1)
     if len(calls) == 2:
         if not mapped:
