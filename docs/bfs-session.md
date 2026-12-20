@@ -883,12 +883,18 @@ and `retired_ranks` in the first attempt. The new attempt uses a separate
 can also qualify. These cases preserve an unconfirmed depth zero.
 If all retry workers retire before the seed with a confirmed memory
 refusal and their admitted queue exceeded one parent, automatic selection
-can make one final admission request in a separate directory with
-space for exactly one parent's generator labels in the queue. This keeps
+can try a smaller queue. It halves the admitted limit once if the result
+still fits at least 32 complete sets of generator labels. A final attempt
+can reduce the queue to one parent's labels, either directly or after
+another unanimous retirement. Each attempt uses its own directory and keeps
 the retry's index placement and CSR budget. Each external rank refreshes
 its inventory and agrees on the remaining time before launch. An explicit
 queue limit disables this step. A failed admission has no committed layer
 and cannot replace the earlier result. All attempts share the work deadline.
+In a [two-rank test on one host](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40aca9b/docs/acceptance/2026-12-20-path-floor),
+both nearest and window completed after two transient allocation failures.
+The intermediate queue reduced nearest API time from 40.24 to 5.52 seconds.
+Window returned all 12 labelled words with similar times for both queue sizes.
 See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
