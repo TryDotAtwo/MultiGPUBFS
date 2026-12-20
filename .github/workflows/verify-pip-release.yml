@@ -25,6 +25,14 @@ jobs:
       WHEEL_DISTRIBUTION: ${{ inputs.distribution }}
       PIP_NO_CACHE_DIR: '1'
     steps:
+      - uses: actions/checkout@v4
+        if: inputs.distribution == 'thin'
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /README.md
+            /docs/install-native-package.md
+          sparse-checkout-cone-mode: false
       - name: Verify the public wheel and install it in a clean environment
         run: |
           python3 - <<'PY'
@@ -47,6 +55,20 @@ jobs:
           assert re.fullmatch('[0-9a-f]{64}', sha)
           filename = Path(urlsplit(url).path).name
           assert filename.startswith('multigpubfs-') and filename.endswith('.whl')
+          if mode == 'thin':
+              # A candidate may be checked before it replaces the documented release.
+              # Always validate both public pins, then use the advertised one when applicable.
+              def pin(file, prefix):
+                  line = next(s for s in Path(file).read_text().splitlines() if s.startswith(prefix))
+                  value = line.removeprefix(prefix).removesuffix('"')
+                  assert re.fullmatch(r'https://github\.com/TryDotAtwo/MultiGPUBFS/releases/download/[^/]+/multigpubfs-[^/]+\.whl#sha256=[0-9a-f]{64}', value), line
+                  return value
+              public = pin('README.md', 'python -m pip install "multigpubfs[cayleypy] @ ')
+              assert public == pin('docs/install-native-package.md',
+                                   'python -m pip install --force-reinstall --no-deps "multigpubfs @ ')
+              if Path(urlsplit(public).path).name == filename:
+                  assert public == url + '#sha256=' + sha
+                  print('Checking documented install', public)
           check = """
           import importlib.metadata
           import json
