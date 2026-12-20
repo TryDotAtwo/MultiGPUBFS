@@ -730,6 +730,12 @@ does not establish a speed ratio against an incomplete traversal.
 
 For a Batch hash traversal the planner can reduce shards, batch and queue
 sizes, move the exact index to mapped host RAM, or combine both changes.
+A full-history device hash retry must fit the already verified prefix.
+The local and cluster planners sum optimistic whole-row capacities from
+the fresh rank plans and live free memory. If even perfect distribution
+cannot fit that prefix, the attempt records `RESIDENT_PREFIX_EXCEEDS_CAPACITY`.
+Passing this check does not predict the next layer. Rolling history,
+offloaded history and packed affine keys have separate storage contracts.
 After a device allocation or segment budget stop it can also pair a certified
 packed affine key with a mapped index. Each retry needs a fresh admission
 on every rank. Profile reuse requires evidence for the exact key codec and

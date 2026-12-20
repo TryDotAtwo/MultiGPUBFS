@@ -2181,7 +2181,7 @@ class BfsSession:
 
                     retry_pressure = {}
 
-                    def readmit(key, arm, quota):
+                    def readmit(key, arm, quota, retained):
                         self._pool.release_memory()
                         live = self._live_inventory(native, devices, env)
                         budget = 30 if production_end is None else min(30, production_end - time.perf_counter())
@@ -2200,7 +2200,7 @@ class BfsSession:
 
                         accepted, refused = preflight_execution_candidates(
                             graph, native, {key: prepare_retry}, live, time.monotonic() + budget,
-                            **recovery_geometry_options(key, arm),
+                            **recovery_geometry_options(key, arm, retained),
                         )
                         if accepted.get(key) is True:
                             retry_pressure[key] = execution_pressure(live)

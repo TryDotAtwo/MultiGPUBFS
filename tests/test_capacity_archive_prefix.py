@@ -89,7 +89,7 @@ def test_archive_retry_error_only_exposes_the_retained_generation(tmp_path, case
     failure = OSError("retry error")
     retained = []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         assert quota > 0
         if case == "admission":
             raise failure
@@ -172,7 +172,7 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
         return dict(common, tmpfs_device="0:42", tmpfs_bytes=64 << 20,
                     tmpfs_grouped_cgroup_identity=None if case == "no-guard" else "a" * 64)
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         if key == "ranked_dense":
             assert quota == cap
             return True, None

@@ -399,8 +399,9 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
 
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
-                                   geometry_by_arm=None):
+                                   geometry_by_arm=None, resident_prefix_rows=None):
     """Check native launch plans before spending a pilot slot."""
+    from .capacity_recovery import resident_prefix_refusal
     from .execution_selection import native_execution_admission
     from .memory_admission import (
         DENSE_WEIGHTED_INTERVAL_ARM, DENSE_WEIGHTED_ROTATION_ARM,
@@ -420,8 +421,9 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                 requested += (batch,)
             try:
                 with profile_budget(deadline):
+                    prepared = prepare()
                     plan = _execution_graph_plan(
-                        native, prepare(), definition, directory, inventory, *requested, raise_refusal=True,
+                        native, prepared, definition, directory, inventory, *requested, raise_refusal=True,
                     )
                     if plan is None:
                         admitted[name] = None
@@ -430,6 +432,10 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                           and not _execution_geometry_matches(plan, (shards, batch), len(inventory))):
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "REQUESTED_GEOMETRY_MISMATCH"}
+                    elif resident_prefix_rows and (refusal := resident_prefix_refusal(
+                            plan, inventory, prepared, resident_prefix_rows)):
+                        admitted[name] = False
+                        excluded[name] = refusal
                     elif (name == DENSE_WEIGHTED_INTERVAL_ARM and "ranked_dense" in candidates
                             and not weighted_reduces_weak_rank_planes(plan, inventory)):
                         admitted[name] = None

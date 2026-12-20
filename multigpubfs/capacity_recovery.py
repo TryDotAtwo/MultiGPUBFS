@@ -546,10 +546,46 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
     return dict(geometry, candidate=name, observed_on=key)
 
 
-def recovery_geometry_options(key, arm):
+def recovery_geometry_options(key, arm, retained=None):
     options = arm.memory.launch_options
     shape = options.get("shards"), options.get("_batch")
-    return {} if shape == (None, None) else {"geometry_by_arm": {key: shape}}
+    result = {} if shape == (None, None) else {"geometry_by_arm": {key: shape}}
+    workers = arm.memory.workers
+    if (retained and arm.memory.backend == "segmented24" and workers.cold_history is None
+            and not workers.affine_packed):
+        result["resident_prefix_rows"] = sum(retained["layer_sizes"])
+    return result
+
+
+def resident_prefix_refusal(plan, inventory, env, rows):
+    """Optimistic upper bound for v1 full-history device hash segments."""
+    ranks = plan.get("rank_plans") or ()
+    if (not rows or not inventory or len(ranks) != len(inventory)
+            or env.get("MGBFS_EXPERIMENTAL_BITMAP") == "1"
+            or env.get("MGBFS_SEGMENT_HISTORY_DIRECTORY")
+            or env.get("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED")):
+        return None
+    ceiling = 0
+    for rank, device in zip(ranks, inventory):
+        if not isinstance(rank, dict) or not isinstance(device, dict):
+            return None
+        width, item = rank.get("elements"), rank.get("state_bytes")
+        free, reserve = device.get("free_bytes"), device.get("additional_reserve_bytes")
+        if (rank.get("history_algorithm") != "HASH" or rank.get("history_layers") != 1
+                or rank.get("world") != len(inventory) or rank.get("resident_state") is not None
+                or type(width) is not int or width <= 0 or type(item) is not int or item not in (1, 8)
+                or type(free) is not int or free < 0 or type(reserve) is not int or reserve < 0):
+            return None
+        # SegmentLayout::sorted has 8-byte keys and 4-byte positions.
+        # Unsorted hash uses at least two 8-byte slots per row. The optional
+        # mapped lookup index is separate from this resident allocation.
+        # Credit every reusable byte and assume perfect owner balance, no
+        # queue/scratch costs and at most the warm communicator reserve.
+        ceiling += max(0, free - min(reserve, 256 << 20)) // (width * item + 12)
+    if ceiling < rows:
+        return dict(status="NATIVE_ADMISSION_REFUSED", reason="RESIDENT_PREFIX_EXCEEDS_CAPACITY",
+                    minimum_rows=rows, optimistic_rows=ceiling)
+    return None
 
 
 def recovery_environment(env, registry, memory):
@@ -1167,7 +1203,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         if readmit is not None:
             with counts_retry_evidence(attempts, candidate, key, report, output, stage="READMISSION",
                                        archive_guard=archive_guard):
-                allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"))
+                allowed, reason = readmit(candidate, arm, launch_options.get("archive_budget"), report)
             if not allowed:
                 attempts.append(dict(candidate=candidate, status="NOT_ADMITTED", reason=reason))
                 continue

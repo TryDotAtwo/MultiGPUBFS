@@ -2957,7 +2957,7 @@ def test_maxmemory_restarts_from_seed_and_publishes_only_the_best_committed_outp
 
     admissions = []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         admissions.append(key)
         return True, None
 
@@ -3071,7 +3071,7 @@ def test_recovery_uses_geometry_from_shallower_hash_retry(tmp_path):
                  segment_memory_by_rank=[dict(resource_detail=dict(completed_depth=2, reason="segment_budget"))])
     admissions = []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         admissions.append(key)
         return True, None
 

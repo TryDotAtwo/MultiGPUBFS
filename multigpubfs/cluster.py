@@ -186,7 +186,7 @@ def _same_host_orbit_devices(peers):
 
 def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orbit, devices, scratch, deadline,
                                     *, dihedral_v2=False, memory_preset="balanced", dihedral_modes=0,
-                                    geometry_by_arm=None):
+                                    geometry_by_arm=None, resident_prefix_rows=None):
     from ._topspin import FrontierUnavailable, admit_frontier
     from .distributed_launch import preflight_execution_candidates
     from .process_control import ProfileBudgetExpired
@@ -208,6 +208,8 @@ def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orb
         orbit = None
     prepare = {name: (lambda arm_env=arm_env: arm_env) for name, arm_env in arm_envs.items()}
     geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
+    if resident_prefix_rows:
+        geometry_options["resident_prefix_rows"] = resident_prefix_rows
     admitted, generic_exclusions = preflight_execution_candidates(
         graph, native, prepare, inventory, deadline, scratch=scratch, **geometry_options,
     )
@@ -1498,7 +1500,7 @@ class Cluster:
                         output, rank, graph.state_elements, preflight, lambda: _archive_volume(output.parent, env),
                     )
 
-                def admit_retry(key, live, end, quotas):
+                def admit_retry(key, live, end, quotas, retained):
                     arm = configs[key]
                     retry_env = recovery_environment(env, recipe, arm.memory)
                     prepared = {key: run_graph(
@@ -1509,7 +1511,7 @@ class Cluster:
                         prepared[key] = dict(prepared[key], **{STATE_ARCHIVE_DISK_ENV: str(quotas[rank])})
                     result = _preflight_execution_candidates(
                         graph, native, env, prepared, live, None, (), self.scratch, end,
-                        memory_preset=configs[key].preset, **recovery_geometry_options(key, configs[key]),
+                        memory_preset=configs[key].preset, **recovery_geometry_options(key, configs[key], retained),
                     )
                     reason = result["excluded"].get(key, {}).get("reason", "LIVE_ADMISSION_UNVERIFIED")
                     return result["generic"].get(key) is True, reason
@@ -1726,7 +1728,7 @@ class Cluster:
                             continue
                     with counts_retry_evidence(attempts + refusals, key, execution["selected"], report,
                                                evidence_output, stage="READMISSION", archive_guard=archive_guard):
-                        accepted, reason = admit(key, live, admission_end, quotas)
+                        accepted, reason = admit(key, live, admission_end, quotas, report)
                     if not accepted:
                         refusals.append(dict(candidate=key, status="NOT_ADMITTED", reason=reason))
                         continue

@@ -86,6 +86,43 @@ def _workspace_case():
     return arms, report
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
+    import time
+    from multigpubfs import cluster, distributed_launch
+
+    arms, report = _workspace_case()
+    key = "hash_index_mapped"
+    options = recovery_geometry_options(key, arms[key], report)
+    assert options == {"resident_prefix_rows": 8}
+    ranks = [dict(history_algorithm="HASH", history_layers=1, state_bytes=8, elements=4, world=2)
+             for _ in range(2)]
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan",
+                        lambda *args, **kw: {"rank_plans": ranks})
+    graph = SimpleNamespace(to_json=lambda: "{}")
+    deadline = time.monotonic() + 30
+    reserve = 256 << 20
+    live = [dict(free_bytes=reserve + 44 * n, additional_reserve_bytes=reserve) for n in (3, 5)]
+
+    def admit():
+        if external:
+            response = cluster._preflight_execution_candidates(
+                graph, None, {}, {key: {}}, live, None, (), None, deadline, **options)
+            return response["generic"][key], response["excluded"].get(key)
+        allowed, refused = distributed_launch.preflight_execution_candidates(
+            graph, None, {key: dict}, live, deadline, **options)
+        return allowed[key], refused.get(key)
+
+    assert admit() == (True, None)
+    live[1]["free_bytes"] -= 1
+    assert admit() == (False, dict(status="NATIVE_ADMISSION_REFUSED",
+                                   reason="RESIDENT_PREFIX_EXCEEDS_CAPACITY",
+                                   minimum_rows=8, optimistic_rows=7))
+    for rank in ranks:
+        rank["history_layers"] = 3
+    assert admit() == (True, None)
+
+
 @pytest.mark.parametrize("extra_byte", [0, 1])
 def test_one_parent_queue_can_release_a_shard_on_every_constrained_rank(extra_byte):
     from multigpubfs.capacity_recovery import smaller_hash_geometry
@@ -208,7 +245,7 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     checks, runs = [], []
     registry = SimpleNamespace(settings={"MGBFS_SEGMENT_HASH_HOST_BYTES": "0", "MGBFS_SEGMENT_QUEUE_CAP": "1024"})
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         checks.append(key)
         if key != combined:
             return True, None
@@ -270,7 +307,7 @@ def test_committed_resource_stop_survives_retry_plan_refusal(tmp_path, monkeypat
     monkeypatch.setattr(capacity_recovery, "time", SimpleNamespace(perf_counter=lambda: now[0]))
     checks = []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         assert arm is arms[key] and quota is None
         assert (output / "generation").read_text() == "current"
         checks.append(key)
@@ -338,7 +375,7 @@ def test_local_preseed_recovery_records_refusals_without_a_committed_root(tmp_pa
     initial.drained_rank_output = output.absolute()
     checks, runs = [], []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         assert arm is arms[key] and quota is None
         checks.append(key)
         if key == "hash_index_mapped" and not mapped_admitted:
@@ -397,7 +434,7 @@ def test_fatal_counts_retry_keeps_history_and_last_verified_generation(tmp_path,
     error = OSError("retry failed")
     runs = []
 
-    def readmit(key, arm, quota):
+    def readmit(key, arm, quota, best):
         if failure == "readmission":
             raise error
         return True, None
