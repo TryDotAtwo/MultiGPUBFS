@@ -174,6 +174,27 @@ jobs:
         run: |
           python -m multigpubfs --help
           python -c 'from multigpubfs import open_session; s = open_session(tune="off"); assert s.bfs == s.traverse'
+          python - <<'PY'
+          import json
+          from multigpubfs.native_assets import AssetManager, cache_path, index_path
+          from multigpubfs.prefetch import prefetch_native
+
+          index = json.loads(index_path().read_bytes())
+          manager = AssetManager(index, cache_path())
+          # Resolve the installed release without downloading payloads. The
+          # same SM86 device uses the universal pair in an external session.
+          for target, component in index["production"].items():
+              external = target == "universal"
+              sm = 86 if external else int(target)
+              inventory = dict(driver_api=13020, devices=[
+                  dict(logical_id=0, compute_capability=list(divmod(sm, 10)))])
+              selected = manager.select(inventory, universal=external)
+              plan = prefetch_native(target, dry_run=True)
+              assert selected == component, (target, selected, component)
+              assert {entry["component"] for entry in plan["components"]} == {
+                  index["common"], manager._executable(selected), selected
+              }, target
+          PY
       - name: Check public sessions, exact routes, Registry, Atlas, and segmented admission
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
         run: >-
