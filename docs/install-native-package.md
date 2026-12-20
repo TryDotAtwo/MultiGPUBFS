@@ -34,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `21822652f2f2f972c164fd0f98a9b9126c1d7a91`.
+The wheel pins Python revision `2182265071197ba43c4eb97627430f7420c32131`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
