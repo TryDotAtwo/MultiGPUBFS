@@ -166,13 +166,19 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused' || inputs.pytest_targets != ''
-      - run: python -m pip install '.[cayleypy,atlas]' pytest
+      - name: Build once and install the exact distribution under test
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/python-wheel" .
+          wheels=("$RUNNER_TEMP"/python-wheel/multigpubfs-*.whl)
+          test "${#wheels[@]}" = 1
+          python -m pip install "${wheels[0]}[cayleypy,atlas]" pytest
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused' || inputs.pytest_targets != ''
       - name: Check the installed wheel outside the checkout
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
         working-directory: ${{ runner.temp }}
         run: |
           python -m multigpubfs --help
+          python -c 'import json, os, importlib.resources as r; assert json.loads(r.files("multigpubfs").joinpath("_package_info.json").read_bytes())["source_commit"] == os.environ["GITHUB_SHA"]'
           python -c 'from multigpubfs import open_session; s = open_session(tune="off"); assert s.bfs == s.traverse'
           python - <<'PY'
           import json
@@ -195,6 +201,14 @@ jobs:
                   index["common"], manager._executable(selected), selected
               }, target
           PY
+      - name: Keep the installed Python wheel for release
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installed-python-wheel
+          path: ${{ runner.temp }}/python-wheel/multigpubfs-*.whl
+          if-no-files-found: error
+          retention-days: 7
       - name: Check public sessions, exact routes, Registry, Atlas, and segmented admission
         if: github.event_name != 'workflow_dispatch' || inputs.scope != 'focused'
         run: >-
