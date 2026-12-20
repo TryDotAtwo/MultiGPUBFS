@@ -607,14 +607,39 @@ def _measured_counts_trial(selection, key, index):
     return row
 
 
+def _verified_counts_trial(selection, key, index):
+    """Identify the retained full launch when the reference timed out."""
+    from .execution_selection import _seconds, completed_external_coordinates
+
+    if (selection.get('status') != 'VERIFIED_FULL_PILOT' or selection.get('scope') != 'FULL_BFS'
+            or selection.get('reused') or key != selection.get('selected')
+            or type(index) is not int or index != selection.get('selected_external_trial')
+            or not completed_external_coordinates(selection)):
+        return None
+    rows = [row for row in selection['attempts'] if row.get('external_trial') == index
+            and not row.get('reused_full_pilot')]
+    if (len(rows) != 1 or rows[0].get('candidate') != key
+            or rows[0].get('layer_sizes') != selection.get('matched_layer_sizes')
+            or not _seconds(rows[0].get('native_seconds'))):
+        return None
+    return rows[0]
+
+
 def _direct_counts_trial(selection, held):
-    """A first direct Push can own the answer without winning a timing comparison."""
+    """A completed Push can own the answer without winning a timing comparison."""
     from .execution_selection import _SHORT_EXTERNAL_DIRECT_COUNTS, _direct_counts_arm, _seconds
     from .preset_policy import _FULL_REASONS
 
     trials = selection.get('attempts') or ()
     trial = trials[0] if len(trials) == 1 else None
     report = held.get('report') or {}
+    if selection.get('status') == 'VERIFIED_FULL_PILOT':
+        trial = _verified_counts_trial(selection, held.get('candidate'), held.get('trial'))
+        if (trial and held.get('backend') == report.get('backend') == 'EXPERIMENTAL_PERMUTATION_BITMAP'
+                and report.get('status') == 'COMPLETE' and report.get('reason') == trial['reason']
+                and report.get('layer_sizes') == trial['layer_sizes']):
+            return trial
+        return None
     if (not trial or selection.get('status') != 'SMALL_NATIVE_COMPLETE'
             or selection.get('final_round_skipped') != _SHORT_EXTERNAL_DIRECT_COUNTS
             or selection.get('first_direct_probe') != trial.get('candidate')
@@ -1073,7 +1098,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                             or _direct_counts_trial(evidence, held) is None):
                         raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
             elif (fastest is not None and geometry and fastest[1:3] == (selected, selected_trial)
-                  and _measured_counts_trial(evidence, selected, selected_trial) is not None):
+                  and (_measured_counts_trial(evidence, selected, selected_trial) is not None
+                       or geometry.get('bitmap') and _verified_counts_trial(
+                           evidence, selected, selected_trial) is not None)):
                 # Merge only this exact successful trial, using the original
                 # native plan (including its prelaunch owner map).
                 completed_counts = _merge_external_counts(graph, trial_plans[selected_trial][0], fastest[3])

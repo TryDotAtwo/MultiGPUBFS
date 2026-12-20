@@ -13,6 +13,31 @@ from multigpubfs.launch import _receipt
 from multigpubfs.production_selection import NativeSelectionError
 
 
+def test_retained_coordinate_counts_require_exact_launch_after_control_timeout():
+    key = "ranked_dense_affine_cyclic_sparse"
+    sizes = [1, 2, 1]
+    geometry = dict(rank_geometry=[{"batch": 256}] * 2, admitted_batches=[256] * 2,
+                    admitted_queue_capacities=[8192] * 2, cyclic_phase_rank={"domain": 78125})
+    timeout = dict(candidate="balanced_default", reason="ProfileBudgetExpired",
+                   external_trial_failure={"reason": "NATIVE_DEADLINE"})
+    trial = dict(candidate=key, external_trial=0, scope="FULL_BFS", reason="FRONTIER_EXHAUSTED",
+                 layer_sizes=sizes, native_seconds=0.2, **geometry)
+    evidence = dict(status="VERIFIED_FULL_PILOT", scope="FULL_BFS", speed_status="UNVERIFIED",
+                    selected=key, completed_candidate=key, selected_external_trial=0,
+                    matched_layer_sizes=sizes, completed_candidate_layer_sizes=sizes,
+                    attempts=[timeout, trial], unmeasured_baseline=dict(candidate="balanced_default",
+                    reason="PILOT_DEADLINE"), **{"selected_" + k: v for k, v in geometry.items()})
+    backend = "EXPERIMENTAL_PERMUTATION_BITMAP"
+    report = dict(backend=backend, status="COMPLETE", reason=trial["reason"], layer_sizes=sizes)
+    held = dict(candidate=key, trial=0, backend=backend, report=report)
+    check = distributed_launch._direct_counts_trial
+    assert check(evidence, held) == trial
+    assert check(evidence, dict(held, trial=1)) is None
+    assert check(evidence, dict(held, report=dict(report, layer_sizes=[1, 2]))) is None
+    assert check(dict(evidence, selected_admitted_batches=[128, 256]), held) is None
+    assert check(dict(evidence, attempts=[timeout, trial, trial]), held) is None
+
+
 def _trial(n=131101):
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
     plan = dict(world=2, shards=1, batch=64, queue_capacity=128, capacity=n, state_bytes=16,
