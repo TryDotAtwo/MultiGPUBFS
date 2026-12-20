@@ -960,6 +960,15 @@ See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
 
+Within each reported `nearest` or `window` recovery, rank zero records
+`phase_wall_seconds` per attempt, including admission and collective waits.
+A timed refusal can have positive elapsed time even if no GPU kernel ran.
+An attempt skipped before its phase call has a null duration.
+`phase_wall_seconds_total` sums the measured attempts.
+`unselected_phase_wall_seconds` excludes the retained attempt, even when
+the first attempt retained the best prefix. These totals exclude replanning
+between attempts and final word export. Use `elapsed_seconds` for the whole request.
+
 In a [two-rank external nearest search](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8832bc4d28e01cbce24d90266a099d0d494489ac/docs/acceptance/2026-12-17-segmented-path-retirement-3060)
 on one dual RTX 3060 host, both ranks reported
 `SEGMENTED_BATCH_ROUTE_ADMISSION` before checking the seed. Once the
