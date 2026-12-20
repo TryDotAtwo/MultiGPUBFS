@@ -614,6 +614,12 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
         folder = Path(output) / directory
         history["replay_directory"] = directory
+    if not nearest:
+        previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
+        retained = plan.get("retained_lineage_bytes_by_rank", previous)
+        history["attempts"][0]["retained_lineage_bytes_by_rank"] = retained
+        history["lineage_peak_upper_bound_bytes"] = sum(previous)
+
     # A graph-plan refusal already tested minimum storage. A launched
     # generation can instead fail while allocating a larger packet.
     for trial in range(3):
@@ -626,19 +632,23 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         attempt.update(requested_limits)
         history["attempts"].append(attempt)
         code = replay.get("native_path_admission", {}).get("native_code")
-        # A completed nearest generation can exhaust its arena after admission.
-        # Its prefix is self-contained. A window would also need a disk budget
-        # for a third live CSR, so only retry those before any CSR was built.
+        if not nearest:
+            attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
+            history["lineage_peak_upper_bound_bytes"] = max(
+                history["lineage_peak_upper_bound_bytes"],
+                sum(retained) + sum(attempt["lineage_peak_bytes_by_rank"]))
+        # An admitted search can exhaust its arena after committing layers.
         search_stop = (
-            nearest and not replay.get("native_path_admission")
+            not replay.get("native_path_admission")
             and replay.get("status") == "INCOMPLETE" and replay.get("stop_reason") == "CUDA_MEMORY"
-            and replay.get("d_min") is None and "search_confirmed_through_depth" in replay
+            and (("search_confirmed_through_depth" in replay and replay.get("d_min") is None)
+                 if nearest else "graph_completed_through_depth" in replay)
             and replay.get("path_packet_plan") is not None
         )
         if trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count:
             break
         if search_stop:
-            if _prefer_replay(best, replay, None, target_count, generator_count):
+            if _prefer_replay(best, replay, window, target_count, generator_count):
                 best = replay
                 history["selected_attempt"] = len(history["attempts"]) - 1
                 if history["selected_attempt"] >= 2:
@@ -664,6 +674,42 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
+        if search_stop and not nearest:
+            depth = best.get("graph_completed_through_depth")
+            first_length = window.get("min_length", window_d_min)
+            if seconds is not None and depth is not None and (
+                    type(first_length) is not int or not depth < first_length <= window["max_length"]):
+                return blocked("PRESERVE_WINDOW_OUTPUT_DEADLINE")
+
+            # Keep both generations readable. Only the owner can inspect
+            # its retired files. Refresh free bytes after the second write.
+            def disk_vote(i):
+                charge = _retained_lineage(folder / f"rank-{i}", replay["ranks"][i])
+                disk = cold_history_inventory(folder)
+                return dict(charge=charge, free=disk["disk_bytes"] if disk else 0, seconds=remaining())
+
+            if store is None:
+                votes = [disk_vote(i) for i in range(world)]
+            else:
+                key = f"path-replan/lineage-{trial}"
+                store.put(f"{key}/{rank}", disk_vote(rank))
+                if rank == 0:
+                    store.put(f"{key}/all", [store.get(f"{key}/{i}") for i in range(world)])
+                votes = store.get(f"{key}/all")
+            charges = [v["charge"] for v in votes]
+            attempt["retained_lineage_bytes_by_rank"] = charges
+            retained = [a + b for a, b in zip(retained, charges, strict=True)]
+            free = min(v["free"] for v in votes)
+            if free <= 0:
+                return blocked("LINEAGE_VOLUME_UNVERIFIED")
+            quota = min(window["disk_budget"] - max(retained), free // (2 * world))
+            selected = history["attempts"][history["selected_attempt"]]
+            if quota <= 0 or quota < max(selected["retained_lineage_bytes_by_rank"]):
+                return blocked("LINEAGE_RESTART_BUDGET")
+            seconds = min((v["seconds"] for v in votes if v["seconds"] is not None), default=seconds)
+            if seconds is not None and seconds <= 0:
+                return blocked("WORK_DEADLINE")
+            plan = dict(plan, window=dict(window, disk_budget=quota))
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
@@ -675,13 +721,6 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
                     env={**plan["env"], _QUEUE_CAP: str(cap)})
-    if not nearest:
-        attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
-        previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
-        retained = plan.get("retained_lineage_bytes_by_rank", previous)
-        history["attempts"][0]["retained_lineage_bytes_by_rank"] = retained
-        history["lineage_peak_upper_bound_bytes"] = max(
-            sum(previous), sum(retained) + sum(attempt["lineage_peak_bytes_by_rank"]))
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:

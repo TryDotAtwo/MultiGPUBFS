@@ -533,6 +533,45 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
     assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
 
 
+@pytest.mark.parametrize("case", ["complete", "shorter", "disk"])
+def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypatch, resources, case):
+    pytest.importorskip("pyarrow")
+    resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
+    graph = GraphDefinition.permutation([[0], [0]], [7])
+    calls = []
+
+    def run(graph, output, **options):
+        config = options["_path_window"]
+        if config is None:
+            return dict(status="COMPLETE", stop_reason=None, d_min=0, target_index=0, generator_ids=[])
+        calls.append(output)
+        env = options["_native_env"]
+        if len(calls) == 3:
+            assert output == calls[0] / "packet-floor"
+            assert config["disk_budget"] == 4096 - 2 * 512
+            assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2"
+            return _window(output, 2 if case == "complete" else 0)
+        return path_capacity.with_path_packet_geometry(
+            _window(output, len(calls)-1), {"plan": _compact_plan(2, 512, 2)},
+            dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"), 2)
+
+    monkeypatch.setattr(launch, "run_graph", run)
+    result = path_search.solve(
+        graph, targets=[[7]], goal_mode="window", extra_steps=2, preset="maxmemory", output=tmp_path,
+        native=("mgbfs", resources, (0, 1), True), max_lineage_bytes=2048 if case == "disk" else 8192)
+    history = result.report["path_capacity_recovery"]["window"]
+    assert len(calls) == (2 if case == "disk" else 3)
+    assert history["lineage_peak_upper_bound_bytes"] == len(calls) * 1024
+    assert history["selected_attempt"] == (2 if case == "complete" else 1)
+    if case == "disk":
+        assert history["blocked"] == "LINEAGE_RESTART_BUDGET"
+    words = [(), (0,), (1,)]
+    if case == "complete":
+        words.extend([(0, 0), (0, 1), (1, 0), (1, 1)])
+    assert result.report["completed_through_length"] == (2 if case == "complete" else 1)
+    assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(words)
+
+
 @pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent",
                                   "mapped", "mapped-floor", "retired-spill"])
 def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):

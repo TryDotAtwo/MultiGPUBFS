@@ -955,7 +955,11 @@ and cannot replace the earlier result. All attempts share the work deadline.
 For nearest search, a retry that runs out of GPU memory during search can
 also go directly to the one-parent limit when its admitted packet is larger.
 The deepest confirmed prefix survives a shorter or refused final attempt.
-This extra restart does not apply to a window with a retained CSR.
+For a window, the same retry first charges each rank for both retained CSR
+generations and refreshes free disk space. It reserves half the free space
+and skips the restart if the remaining quota cannot hold the selected prefix.
+Under a deadline, a prefix already covering the first requested length
+takes priority for output. Enumeration reads a single selected generation.
 In a [two-rank test on one host](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40aca9b/docs/acceptance/2026-12-20-path-floor),
 both nearest and window completed after two transient allocation failures.
 The intermediate queue reduced nearest API time from 40.24 to 5.52 seconds.
