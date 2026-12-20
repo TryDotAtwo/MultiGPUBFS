@@ -1319,10 +1319,15 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                           or frontier_format!='dense' or not native_env.get(_PACKET_ADDR)):
     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
    exact_archive=archive_pilot and not direct_archive
+   exact_counts=getattr(_resident_owner_pilot,'exact_counts',False)
+   if exact_counts and (archive_pilot or memory_preset!='balanced' or depth is not None
+                        or _resident_owner_pilot.communicator_warm is not True):
+    raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
+   exact_hash=exact_archive or exact_counts
    if (_profile_isolated or _profile_layers is None or _path_targets is not None
        or _profile_deadline is None or save_all_states!=archive_pilot
-       or memory_backend!=('segmented24' if exact_archive else 'permutation_bitmap')
-       or exact_archive and ((_resident_owner_pilot.communicator_warm is not True and not bounded_cold)
+       or memory_backend!=('segmented24' if exact_hash else 'permutation_bitmap')
+       or exact_hash and ((_resident_owner_pilot.communicator_warm is not True and not bounded_cold)
                              or len(devices or ())<2 or native_env.get(_PACKET_ADDR)
                              or native_env.get('MGBFS_SEGMENT_EXACT_EXCHANGE')!='1')):
     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')

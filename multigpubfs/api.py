@@ -1667,6 +1667,21 @@ class BfsSession:
                             def resident_setup(key, end):
                                 nonlocal pilot_selection, resident_inventory
 
+                                # Reuse an idle, already calibrated exact-exchange group.
+                                # Keep the later coordinate cohort's selection independent.
+                                if (first_probe_pending and key == "current" and allow_selected_only
+                                        and retain_counts and len(devices) > 1 and resident_inventory
+                                        and configurations[key].memory.backend == "segmented24"
+                                        and end - time.monotonic() >= 10):
+                                    settings = prepare[key]()
+                                    if (not settings.get(_PACKET_ADDR)
+                                            and settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"):
+                                        group = generic_session.owner_pilot_selection(
+                                            native, devices, settings, resident_inventory, warmed=True)
+                                        if group:
+                                            pilot, fresh = resident_inventory_for(group, settings, end, require_warm=True)
+                                            return replace(pilot, exact_counts=True), fresh
+
                                 # A complete first archive may become the public result.
                                 # Use the session's idle ranks so the next request inherits
                                 # their communicator. A domain bound is not a depth proof.

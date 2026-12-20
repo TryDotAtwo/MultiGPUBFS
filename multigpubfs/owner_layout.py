@@ -449,6 +449,7 @@ class _ResidentOwnerPilot:
     enumerated_archive_depth: int | None = None
     direct_archive: bool = False
     archive_preflight: dict | None = None
+    exact_counts: bool = False
 
 
 def select_local_owner(graph, native, env, baseline, command, directory, preset, deadline, *, relative_order=False):

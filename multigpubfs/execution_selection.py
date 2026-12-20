@@ -1429,7 +1429,8 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return _SHORT_EXTERNAL_COUNTS
         if (not reason and candidate == "current" and external_trial is None
                 and contract == "LAYER_COUNTS" and native is not None and native <= 0.150
-                and _seconds(wall) and wall - native >= 2 * native):
+                and _seconds(wall) and (wall - native >= 2 * native
+                                        or _reused_direct_group(evidence) and native <= wall <= 0.5)):
             return _SHORT_LOCAL_COUNTS
         return reason
     # A complete, retained result has already met the capacity objective.
