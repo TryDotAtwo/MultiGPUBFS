@@ -169,8 +169,8 @@ def test_queue_must_beat_resident_index_on_every_rank_before_preferring_it(case,
         assert [row["estimated_queue_savings"] for row in geometry["estimates_by_rank"]] == [6 * 512 * 480] * 2
 
 
-@pytest.mark.parametrize("admitted", [True, False])
-def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitted):
+@pytest.mark.parametrize("admitted,reprice", [(True, False), (False, False), (True, True), (False, True)])
+def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitted, reprice):
     arms, report = _workspace_case()
     output = tmp_path / "out"
     output.mkdir()
@@ -182,9 +182,10 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
         checks.append(key)
         if key != combined:
             return True, None
-        assert recovery_geometry_options(key, arm) == {"geometry_by_arm": {key: (1, 64)}}
+        batch = 8 if reprice else 64
+        assert recovery_geometry_options(key, arm) == {"geometry_by_arm": {key: (1, batch)}}
         options, env = arm.memory.compile_launch(recovery_environment({}, registry, arm.memory))
-        assert options == {"shards": 1, "_batch": 64, "queue_capacity": 512}
+        assert options == {"shards": 1, "_batch": batch, "queue_capacity": 8 * batch}
         assert env == {"MGBFS_SEGMENT_HASH_HOST_BYTES": "1000000", "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0"}
         return admitted, "NO_HEADROOM"
 
@@ -197,6 +198,13 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
         if key == combined:
             return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 7, 9, 2])
         if key == "hash_index_mapped":
+            if reprice:
+                rows = [dict(rank=i, actual_queue_capacity=256, admitted_batch=32,
+                             queues_allocated_bytes=6 * (4 + 256 * 480)) for i in range(2)]
+                rows[0]["resource_detail"] = dict(reason="segment_budget", completed_depth=2,
+                    requested_bytes=1024, remaining_budget_bytes=1024, reserve_bytes=1 << 28,
+                    device_free_bytes=(1 << 28) + 1024 - 192 * 6 * 480)
+                return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=rows)
             return dict(report, layer_sizes=[1, 7, 9], segment_memory_by_rank=[
                 dict(rank=0, resource_detail=dict(reason="segment_budget", completed_depth=2)), dict(rank=1)])
         return report
@@ -207,6 +215,10 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     assert runs == (checks if admitted else checks[:-1])
     assert (output / "winner").read_text() == plan["selected"] == runs[-1]
     attempts = result["capacity_recovery"]["attempts"]
+    if reprice:
+        resize = result["capacity_recovery"]["workspace"]["mapped_resize"]
+        assert (resize["observed_on"], resize["candidate"], resize["queue_capacity"]) == (
+            "hash_index_mapped", combined, 64)
     assert [row.get("completed_depth") for row in attempts] == [1, 1, 2, 3 if admitted else None]
     assert attempts[-1]["status"] == ("COMPLETE" if admitted else "NOT_ADMITTED")
 

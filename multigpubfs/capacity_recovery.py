@@ -490,6 +490,18 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
                             and type(row.get("actual_queue_capacity")) is int
                             and 0 < row["actual_queue_capacity"] <= limits["queue_capacity"]
                             for i, (plan, row) in enumerate(zip(plans, rows)))):
+                # The original proposal cannot free any more memory. Reuse
+                # its untried slot only when this placement's own segment
+                # receipt prices a smaller feasible queue. Do not inherit
+                # admission or a speed measurement from the previous shape.
+                if (generators is not None and name not in admitted and admitted.get(key) is True
+                        and not any(a["candidate"] == name for a in attempts)):
+                    smaller, geometry = smaller_hash_geometry(report, configs[key], generators, env or {})
+                    if smaller is not None and geometry.get("segment_deficit_limits"):
+                        alternatives = {k: v for k, v in configs.items() if k != name}
+                        if _mapped_workspace([key], alternatives, admitted, smaller) == name:
+                            configs[name] = alternatives[name]
+                            return dict(workspace, mapped_resize=dict(geometry, observed_on=key, candidate=name))
                 pending.remove(name)
                 workspace = dict(workspace, mapped_skip_reason="NO_SMALLER_LIVE_WORKSPACE")
     if generators is None or (workspace or {}).get("candidate") is not None:

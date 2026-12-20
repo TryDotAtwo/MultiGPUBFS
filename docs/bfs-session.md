@@ -507,6 +507,12 @@ the remaining plan budget. These estimates describe one allocation only.
 The runtime still checks every subsequent segment and preserves the best
 committed prefix if none of the plans completes.
 
+If live admission of a RAM index has already reduced all queues to the
+proposed limits or below, the old proposal is redundant. A new segment
+shortfall can replace that pending proposal in place. The replacement
+uses the RAM index's observed sizes, requires fresh admission and appears
+as `capacity_recovery.workspace.mapped_resize`. It adds no retry slots.
+
 If the first run stops before reporting usable hash queue sizes, local
 and cluster maxmemory can derive smaller queues from a later attempt.
 An admitted RAM index can be paired with those queues even when its
