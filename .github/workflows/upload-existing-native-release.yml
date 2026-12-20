@@ -18,19 +18,20 @@ jobs:
       BUILD_RUN: ${{ inputs.build_run }}
       RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
-      - name: Download and verify the successful package-native artifact
+      - name: Verify a bundled or thin wheel against its successful build
         shell: bash
         run: |
           [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]]
           source="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
             jq -er --arg repo "$GITHUB_REPOSITORY" '
-              select(.path == ".github/workflows/package-native.yml" and .conclusion == "success"
+              select((.path == ".github/workflows/package-native.yml" or .path == ".github/workflows/package-lazy-native.yml") and .conclusion == "success"
                      and .head_repository.full_name == $repo)
-              | .head_sha | select(test("^[0-9a-f]{40}$"))
+              | select(.head_sha | test("^[0-9a-f]{40}$")) | [.head_sha, .path] | @tsv
             ')"
+          IFS=$'\t' read -r source workflow <<< "$source"
           directory="$RUNNER_TEMP/native-release"
           gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name native-pip-wheel --dir "$directory"
-          python3 - "$directory" "$source" <<'PY'
+          python3 - "$directory" "$source" "$workflow" <<'PY'
           import hashlib
           import json
           from pathlib import Path
@@ -42,8 +43,9 @@ jobs:
           name = receipt['wheel']
           assert receipt['schema'] == 1 and Path(name).name == name
           assert name.startswith('multigpubfs-') and name.endswith('.whl')
-          manifest = receipt['manifest']
-          assert manifest['package_source_commit'] == source, 'Artifact source differs from the package run'
+          thin = sys.argv[3] == '.github/workflows/package-lazy-native.yml'
+          commit = receipt['source_commit'] if thin else receipt['manifest']['package_source_commit']
+          assert commit == source, 'Artifact source differs from the package run'
           wheel = directory / name
           assert wheel.stat().st_size == receipt['size'], 'Wheel size differs from the build receipt'
           digest = hashlib.sha256()
@@ -58,8 +60,16 @@ jobs:
                   path, = (path for path in archive.namelist() if path == relative or path.endswith('/' + relative))
                   return json.loads(archive.read(path))
 
-              assert member('multigpubfs/_native/manifest.json') == manifest
+              if thin:
+                  assert name.endswith('-py3-none-any.whl')
+                  assert not any('/_native/' in path for path in archive.namelist())
+                  index = archive.read('multigpubfs/native_assets.json')
+                  assert hashlib.sha256(index).hexdigest() == receipt['native_index_sha256']
+                  assert json.loads(index)['id'] == receipt['native_components']
+              else:
+                  assert member('multigpubfs/_native/manifest.json') == receipt['manifest']
               assert member('multigpubfs/_package_info.json')['source_commit'] == source
+          (directory.parent / 'verified-source').write_text(source)
           print('VERIFIED_WHEEL_FOR_EXISTING_RELEASE', name, sha256, source)
           PY
       - name: Upload assets to existing draft without creating a tag
@@ -67,7 +77,7 @@ jobs:
         run: |
           directory="$RUNNER_TEMP/native-release"
           wheel="$(jq -er '.wheel' "$directory/manifest.json")"
-          source="$(jq -er '.manifest.package_source_commit' "$directory/manifest.json")"
+          source="$(cat "$RUNNER_TEMP/verified-source")"
           ref="refs/tags/$RELEASE_TAG"
           git check-ref-format "$ref"
           draft_target="$(gh release view --repo "$GITHUB_REPOSITORY" \
