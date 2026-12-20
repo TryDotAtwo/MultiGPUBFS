@@ -85,6 +85,16 @@ def test_radix_joint_projection_recovers_period_and_labelled_targets(tmp_path):
         ]
 
 
+def test_repeated_short_period_columns_do_not_starve_joint_projection():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    graph = GraphDefinition.matrix(3, 8, [
+        ([2,0,6*h, 0,2,10*h, 0,0,1], 30) for h in (1, 0)
+    ], [0]*16 + [1]*8)
+    plan = compile_radix_layers(graph, lambda: None)
+    assert plan.domain == 15 and plan.layer_sizes() == (1, 1, 2, 4, 7)
+
+
 def test_radix_projection_must_recover_hidden_state_at_wrap():
     from multigpubfs.radix_layers import compile_radix_layers
 

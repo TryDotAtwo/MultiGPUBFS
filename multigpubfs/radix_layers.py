@@ -167,6 +167,9 @@ def compile_radix_layers(graph, check):
     images = [tuple(graph.successor(list(origin), i)) for i in representatives]
     if origin not in images:
         return None
+    # Changing projection cannot change the decoder for a fixed digit order.
+    # Cache only the last order to keep the host workspace bounded.
+    last_labels = None
     tried = set()
     for projection in _projections(origin, images, q, check):
         base = _project(projection, origin, q)
@@ -180,27 +183,29 @@ def compile_radix_layers(graph, check):
             if period < b:
                 continue
             labels = tuple(offsets.get(step*j % q) for j in range(b))
-            if None in labels or (projection, labels, period) in tried:
+            if None in labels or (labels, period) in tried:
                 continue
-            if len(tried) >= 8:
-                return None
-            tried.add((projection, labels, period))
             # Interpolation proposes a decoder only. Prove the identities
             # below for the entire sequence before trusting a single count.
-            samples = [origin]
-            for j in range(1, 9):
-                parent, digit = divmod(j, b)
-                samples.append(tuple(graph.successor(list(samples[parent]), labels[digit])))
-            diff = []
-            while samples:
-                diff.append(samples[0])
-                samples = [tuple((y-x) % q for x, y in zip(left, right))
-                           for left, right in zip(samples, samples[1:])]
-            while len(diff) > 1 and not any(diff[-1]):
-                diff.pop()
+            if labels != last_labels:
+                samples = [origin]
+                for j in range(1, 9):
+                    parent, digit = divmod(j, b)
+                    samples.append(tuple(graph.successor(list(samples[parent]), labels[digit])))
+                diff = []
+                while samples:
+                    diff.append(samples[0])
+                    samples = [tuple((y-x) % q for x, y in zip(left, right))
+                               for left, right in zip(samples, samples[1:])]
+                while len(diff) > 1 and not any(diff[-1]):
+                    diff.pop()
+                last_labels = labels
             if (len(diff) < 2 or _project(projection, diff[1], q) != step
                     or any(_project(projection, v, q) for v in diff[2:])):
                 continue
+            # Only now is the candidate injective. The remaining identities
+            # depend solely on digit order and period. Use the shared deadline.
+            tried.add((labels, period))
             aliases = {ids[0]: tuple(ids) for ids in groups.values()}
             orbit = RadixLayers(q, period, labels, tuple(diff), projection, tuple(aliases[i] for i in labels))
             # Both sides are integer-valued polynomials of degree <= d.
