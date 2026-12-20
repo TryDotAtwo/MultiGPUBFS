@@ -31,6 +31,20 @@ def test_nearest_marker_bound_and_full_word(tmp_path, copies):
     assert proof.labels == (0, 1) and proof.extra_positions == (2,)
 
 
+def test_marker_distance_survives_suffix_table_limit():
+    from time import perf_counter
+    from multigpubfs.path_search import _select_analytic_path
+
+    start = list(range(128))
+    graph = GraphDefinition.permutation([start[1:] + [0], [1, 0] + start[2:]], start)
+    targets = [tuple(start[13:] + start[:13])]
+    _, analytic, proof = _select_analytic_path(
+        graph, "window", None, perf_counter(), tune="auto", native_requested=False,
+        target_count=1, targets=targets, extra_steps=116)
+    assert not analytic
+    assert proof.window_distance(graph, targets)["d_min"] == 13
+
+
 @pytest.mark.parametrize("direction", ["forward", "bidirectional"])
 def test_marker_window_public_labelled_output(tmp_path, direction):
     from itertools import product

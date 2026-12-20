@@ -2334,7 +2334,7 @@ class BfsSession:
                                  if key not in ("max_seconds", "lineage_dir")})
                 graph, targets = _graph_and_targets(graph, None, targets)
                 target_count = len(targets)
-            deadline, analytic = _select_analytic_path(
+            deadline, analytic, proof = _select_analytic_path(
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
                 extra_steps=extra_steps,
                 native_requested=native_requested, target_count=target_count,
@@ -2368,11 +2368,8 @@ class BfsSession:
                 self._path_ran = True
             else:
                 options["native"] = native
-                if goal_mode == "window" and target_count is not None and preset in ("maxmemory", "max_capacity"):
-                    from .marker_path import marker_path
-                    proof = marker_path(graph, targets, deadline)
-                    if proof is not None:
-                        options["_marker_distance"] = proof.window_distance(graph, targets)
+                if proof is not None and preset in ("maxmemory", "max_capacity"):
+                    options["_marker_distance"] = proof.window_distance(graph, targets)
                 self._release_path_memory()
                 if isinstance(native[2], tuple):
                     self._pool.release_nearest_memory()

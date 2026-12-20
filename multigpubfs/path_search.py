@@ -1024,10 +1024,11 @@ def _path_options(
 def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
                           targets=None, extra_steps=0):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
-        return None, {}
+        return None, {}, None
+    distance_proof = None
     deadline = _deadline(max_seconds, started)
     if deadline is not None and perf_counter() >= deadline:
-        return deadline, {"_selection_timed_out": True}
+        return deadline, {"_selection_timed_out": True}, None
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count)
     if not options and targets:
         from .path_invariants import outside_path_domain
@@ -1040,7 +1041,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
             exclusion = outside_path_domain(graph, targets, check)
             check()
         except _Stopped:
-            return deadline, {"_selection_timed_out": True}
+            return deadline, {"_selection_timed_out": True}, None
         if exclusion is not None:
             options = {"_domain_exclusion": exclusion}
     if not options and targets and (deadline is None or perf_counter() < deadline):
@@ -1051,12 +1052,14 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
             end = min(end, deadline)
         witness = marker_path(graph, targets, end)
         if witness is not None and mode == "window":
+            # A refused suffix table does not invalidate the exact distance.
+            distance_proof = witness
             witness = marker_window(graph, targets, witness, operator.index(extra_steps), end)
         if witness is not None:
             options = {"_analytic_product": witness}
     if not options and deadline is not None and perf_counter() >= deadline:
         options = {"_selection_timed_out": True}
-    return deadline, options
+    return deadline, options, None if options else distance_proof
 
 
 def analytic_path_options(graph, mode, *, deadline=None, target_count=None):

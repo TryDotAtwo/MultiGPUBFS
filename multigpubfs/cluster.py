@@ -2165,9 +2165,10 @@ class Cluster:
         setting = os.environ.get("MGBFS_NATIVE_DISTRIBUTED_NEAREST")
         path_setting = os.environ.get(_PATH_SEGMENTED_WINDOW if mode == "window" else _PATH_SEGMENTED_NEAREST)
         started = deadline = None
+        proof = None
         if self.placement.rank == 0:
             selection_started = time.perf_counter()
-            deadline, analytic = _select_analytic_path(
+            deadline, analytic, proof = _select_analytic_path(
                 graph, mode, options.get("max_seconds"), selection_started, tune=session._tune,
                 extra_steps=options.get("extra_steps", 0),
                 native_requested=setting == "1" or path_setting == "1" or os.environ.get(_PATH_COMPACT) == "1",
@@ -2257,11 +2258,8 @@ class Cluster:
                "native_nearest": use_native, "native_window": use_window,
                "window_output_reserved": use_window, "executable": executable}
         if (use_window and session._tune == "auto" and options.get("preset") in ("maxmemory", "max_capacity")
-                and path_setting is None and setting != "1" and not compact):
-            from .marker_path import marker_path
-            proof = marker_path(graph, targets, deadline)
-            if proof is not None:
-                job["marker_distance"] = proof.window_distance(graph, targets)
+                and path_setting is None and setting != "1" and not compact and proof is not None):
+            job["marker_distance"] = proof.window_distance(graph, targets)
         if started is not None:
             # Only rank 0's process can interpret its monotonic timestamp.
             job["path_started"] = started
