@@ -21,15 +21,20 @@ def _publish_directory(source, target):
     if os.name == "nt":
         source.rename(target)
         return
+    _rename_directory(source, target, exchange=False)
+
+
+def _rename_directory(source, target, *, exchange):
     import ctypes
 
     rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
     if rename is None:
-        raise OSError(errno.ENOTSUP, "ARCHIVE_ATOMIC_NOREPLACE_UNAVAILABLE", str(target))
+        operation = "EXCHANGE" if exchange else "NOREPLACE"
+        raise OSError(errno.ENOTSUP, f"ARCHIVE_ATOMIC_{operation}_UNAVAILABLE", str(target))
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    at_fdcwd, noreplace = -100, 1
-    if rename(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(target), noreplace):
+    at_fdcwd, noreplace, swap = -100, 1, 2
+    if rename(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(target), swap if exchange else noreplace):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
 

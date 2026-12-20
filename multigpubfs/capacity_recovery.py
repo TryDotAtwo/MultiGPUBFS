@@ -6,6 +6,25 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import time
+import sys
+
+
+def _exchange_generation(staged, published):
+    """Swap two existing directories. On Linux the public name never disappears."""
+    if sys.platform == "linux":
+        from .external_archive_pilot import _rename_directory
+
+        _rename_directory(staged, published, exchange=True)
+        return
+    # Preserve exception rollback on platforms without Linux renameat2.
+    backup = staged.with_name(staged.name + ".previous")
+    published.rename(backup)
+    try:
+        staged.rename(published)
+    except BaseException:
+        backup.rename(published)
+        raise
+    backup.rename(staged)
 
 
 _HASH_CAPACITY_STOPS = {
@@ -832,13 +851,8 @@ class ExternalArchiveRecovery:
         import shutil
 
         if self.rank == 0:
-            previous = staging / "previous"
-            self.output.rename(previous)
-            try:
-                (staging / "result").rename(self.output)
-            except BaseException:
-                previous.rename(self.output)
-                raise
+            previous = staging / "result"
+            _exchange_generation(previous, self.output)
             try:
                 if first_manifest is not None:
                     from hashlib import sha256
@@ -852,8 +866,7 @@ class ExternalArchiveRecovery:
                         raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH")
             except BaseException:
                 # No worker can have deleted its old files before /retire.
-                self.output.rename(staging / "result")
-                previous.rename(self.output)
+                _exchange_generation(previous, self.output)
                 raise
             # An ambiguous transport error here leaves the new generation
             # published and the old files intact on any unacknowledged host.
@@ -1071,20 +1084,17 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 workspace = extend_hash_workspace(
                     workspace, pending, attempts, result, candidate, configs, admitted, generators, env)
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
-                old = output.with_name(trial.parent.name + "-previous")
-                if output.exists():
-                    output.rename(old)
-                try:
+                if not output.exists():
                     trial.rename(output)
-                except BaseException:
-                    if old.exists():
-                        old.rename(output)
-                    raise
-                if old.exists():
-                    if report is None and any(old.iterdir()):
-                        attempts[0]["evidence_directory"] = old.name
-                    else:
-                        old.rename(trial)
+                elif report is None and any(output.iterdir()):
+                    # Stage outside TemporaryDirectory so a failed preseed's
+                    # evidence survives even if interrupted just after exchange.
+                    old = output.with_name(trial.parent.name + "-previous")
+                    trial.rename(old)
+                    _exchange_generation(old, output)
+                    attempts[0]["evidence_directory"] = old.name
+                else:
+                    _exchange_generation(trial, output)
                 key, report = candidate, result
                 archive_guard = None
                 plan = recovery_selection(execution, key, arm)

@@ -1005,14 +1005,15 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
 
         monkeypatch.setattr(stores[1], "put", stale_ack)
     if case == "archive-rollback":
-        rename = Path.rename
+        from multigpubfs import capacity_recovery
+        exchange = capacity_recovery._exchange_generation
 
         def fail_publish(path, destination):
             if path.name == "result" and destination == target:
                 raise OSError("injected archive publication failure")
-            return rename(path, destination)
+            return exchange(path, destination)
 
-        monkeypatch.setattr(Path, "rename", fail_publish)
+        monkeypatch.setattr(capacity_recovery, "_exchange_generation", fail_publish)
 
     def serve(peer):
         try:
