@@ -496,6 +496,10 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     assert not _small_action_screen(GraphDefinition.permutation([cycle, swap, swap], list(range(9))), archive=True)
     assert _completion_reason("balanced", "current", [1, 362879], .6, 4, "STATE_ARCHIVE") == "ARCHIVE_SETUP_DOMINATES"
     assert not _completion_reason("balanced", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
+    assert _completion_reason("maxmemory", "current", [1, 362879], .6, 1.3, "STATE_ARCHIVE")
+    assert not _completion_reason("maxmemory", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
+    assert _completion_reason("balanced", "current", [1, 2000000], .12, .5, "LAYER_COUNTS") == "LOCAL_COUNTS_SETUP_DOMINATES"
+    assert not _completion_reason("balanced", "current", [1, 2000000], .16, .5, "LAYER_COUNTS")
 
 
 def test_small_matrix_screen_counts_fixed_entries_and_external_seed():

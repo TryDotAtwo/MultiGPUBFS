@@ -175,7 +175,7 @@ class LocalPilotResult:
         """The local balanced probe already moved its first complete output."""
         from .execution_selection import _direct_counts_arm
 
-        if (not _direct_counts_arm(key) or self.retained is None or self.retained[0] != key
+        if ((key != "current" and not _direct_counts_arm(key)) or self.retained is None or self.retained[0] != key
                 or self.retained[2] is not report or "external_trial" in report
                 or report.get("state_archive") is not None):
             return False
@@ -321,7 +321,7 @@ class LocalPilotResult:
         elif selection is None or selection.get("reused"):
             return None
         from copy import deepcopy
-        from .execution_selection import _LOCAL_DIRECT_RESULTS, confirms_execution
+        from .execution_selection import _LOCAL_DIRECT_RESULTS, _SHORT_LOCAL_COUNTS, confirms_execution
 
         measured = selection.get("status") == "MEASURED"
         if measured:
@@ -335,7 +335,7 @@ class LocalPilotResult:
         if winner is None:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
         key, held, report = winner
-        if selection.get("final_round_skipped") in _LOCAL_DIRECT_RESULTS:
+        if selection.get("final_round_skipped") in (*_LOCAL_DIRECT_RESULTS, _SHORT_LOCAL_COUNTS):
             from hashlib import sha256
 
             if (self._direct_counts is None or "external_trial" in report

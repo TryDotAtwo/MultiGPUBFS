@@ -108,6 +108,7 @@ _COLD_PILOT_SLOT_SECONDS = 5.5
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
 _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
+_SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
@@ -1426,6 +1427,10 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
                 and contract == "LAYER_COUNTS" and native is not None and native <= 0.100
                 and _seconds(wall) and wall - native >= 4 * native):
             return _SHORT_EXTERNAL_COUNTS
+        if (not reason and candidate == "current" and external_trial is None
+                and contract == "LAYER_COUNTS" and native is not None and native <= 0.150
+                and _seconds(wall) and wall - native >= 2 * native):
+            return _SHORT_LOCAL_COUNTS
         return reason
     # A complete, retained result has already met the capacity objective.
     # Compare the cost of a new launch with the entire traversal it could
@@ -1441,7 +1446,10 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # The capture callback still verifies the archive or terminal states.
     small_local = (contract in _CAPACITY_COMPLETIONS and external_trial is None
                    and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
-    ratio = 1 if held_external_archive or small_local else _LAUNCH_OVERHEAD_RATIO
+    cheap_archive = (contract == "STATE_ARCHIVE" and external_trial is None
+                     and candidate == "current" and sum(sizes) <= 1 << 19
+                     and native is not None and native <= 1)
+    ratio = 1 if held_external_archive or small_local or cheap_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
@@ -2748,7 +2756,8 @@ def confirms_execution(selection, report):
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
-        short_result = short_direct or selection.get("final_round_skipped") in (_SHORT_EXTERNAL_COUNTS, _SHORT_ARCHIVE)
+        short_result = short_direct or selection.get("final_round_skipped") in (
+            _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE)
         retained_reference = capacity_result or short_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
@@ -3831,7 +3840,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop in _SHORT_DIRECT_RESULTS or small_stop in (_SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS):
+                if small_stop in _SHORT_DIRECT_RESULTS or small_stop in (
+                        _SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
