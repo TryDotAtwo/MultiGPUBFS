@@ -279,8 +279,8 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         return run(folder, request, retain_proof=True)
 
     return recover_path(
-        first_phase_seconds=first_phase_seconds,
-        first, native=options["executable"], env=options["_native_env"], output=output,
+        first, first_phase_seconds=first_phase_seconds,
+        native=options["executable"], env=options["_native_env"], output=output,
         window=options.get("_path_window"), world=world, bidirectional=options["_path_bidirectional"],
         target_count=len(options["_path_targets"]), generator_count=graph.generator_count,
         remaining=remaining, launch=replay, window_d_min=window_d_min, initial=initial,
