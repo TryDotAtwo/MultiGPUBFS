@@ -9,6 +9,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 _REPLAY = "mapped-index"
 _QUEUE_REPLAY = "queue-only"
 _FLOOR = "packet-floor"
+_SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
 _QUEUE_CAP = "MGBFS_SEGMENT_QUEUE_CAP"
@@ -35,8 +36,8 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") == 2:
-        return Path(root) / _FLOOR
+    if history.get("selected_attempt") in (2, 3):
+        return Path(root) / (_SHRUNK if history.get("selected_directory") == _SHRUNK else _FLOOR)
     if history.get("selected_attempt") == 1:
         directory = _QUEUE_REPLAY if history.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
         if history.get("mode") != _PRESEED or history.get("replay_directory") == directory:
@@ -587,7 +588,7 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         history["replay_directory"] = directory
     # A graph-plan refusal already tested minimum storage. A launched
     # generation can instead fail while allocating a larger packet.
-    for trial in range(2):
+    for trial in range(3):
         requested_limits = _requested_limits(plan)
         replay = launch(folder, plan)
         if replay is None:
@@ -597,17 +598,14 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         attempt.update(requested_limits)
         history["attempts"].append(attempt)
         code = replay.get("native_path_admission", {}).get("native_code")
-        if (trial or code not in DRAINED_PATH_CODES
+        if (trial == 2 or code not in DRAINED_PATH_CODES
                 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count
                 or replay != drained_path_refusal(code, world, plan["window"])):
             break
         rows = _admitted_packet_rows(folder, {**env, **plan["env"]}, world, generator_count, replay)
-        folder = Path(output) / _FLOOR
-        if folder.exists():
-            raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         seconds = remaining()
         if store is not None:
-            key = "path-replan/floor"
+            key = f"path-replan/packet-{trial}"
             store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
@@ -623,9 +621,17 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
-        history["floor_directory"] = _FLOOR
-        plan = dict(plan, seconds=seconds, packet_floor=True,
-                    env={**plan["env"], _QUEUE_CAP: str(generator_count)})
+        # One intermediate step avoids serializing long searches when a
+        # transient refusal clears. Keep it only for at least a warp of
+        # complete parent label sets. The last attempt always uses the floor.
+        reduced = trial == 0 and rows // 2 >= 32 * generator_count
+        cap = rows // 2 if reduced else generator_count
+        directory = _SHRUNK if reduced else _FLOOR
+        folder = Path(output) / directory
+        if folder.exists():
+            raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
+        plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
+                    env={**plan["env"], _QUEUE_CAP: str(cap)})
     if not nearest:
         attempt["lineage_rank_budget_bytes"] = plan["window"]["disk_budget"]
         previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
@@ -639,4 +645,6 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         return blocked("QUEUE_ONLY_RANK_MEMORY_REFUSAL" if queue_only else "MAPPED_INDEX_RANK_MEMORY_REFUSAL")
     use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
     history["selected_attempt"] = len(history["attempts"]) - 1 if use_replay else 0
+    if use_replay and history["selected_attempt"] >= 2:
+        history["selected_directory"] = directory
     return dict(replay if use_replay else first, path_capacity_recovery=history)

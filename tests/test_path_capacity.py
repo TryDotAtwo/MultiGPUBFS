@@ -430,7 +430,10 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
         calls.append((output, options))
         if len(calls) == 1:
             raise NativeGraphAdmissionError("admission", "GENERIC_DISTRIBUTED_NO_CAPACITY")
-        assert output == (calls[0][0] / "packet-floor" if len(calls) == 3 else calls[0][0])
+        expected_root = calls[0][0]
+        if len(calls) >= 3:
+            expected_root /= "packet-reduced" if len(calls) == 3 else "packet-floor"
+        assert output == expected_root
         assert 0 < options["max_seconds"] <= calls[0][1]["max_seconds"]
         if case == "queue-window":
             assert options["_native_env"] == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="2048")
@@ -439,7 +442,7 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
         if case == "both-refused":
             raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
         if case == "floor":
-            if len(calls) == 2:
+            if len(calls) in (2, 3):
                 output.mkdir()
                 (output / "launch.json").write_text(json.dumps(dict(plan=_compact_plan(2, 4096, 2))))
                 error = NativeGraphAdmissionError("route", "SEGMENTED_BATCH_ROUTE_ADMISSION")
@@ -464,9 +467,9 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
         return
     history = report["path_capacity_recovery"]["window" if window else "nearest"]
     if case == "floor":
-        assert len(calls) == len(history["attempts"]) == 3
-        assert history["selected_attempt"] == 2 and result.status == "COMPLETE"
-        assert [a.get("requested_queue_cap_rows") for a in history["attempts"]] == [None, 2048, 2]
+        assert len(calls) == len(history["attempts"]) == 4
+        assert history["selected_attempt"] == 3 and result.status == "COMPLETE"
+        assert [a.get("requested_queue_cap_rows") for a in history["attempts"]] == [None, 2048, 1024, 2]
         assert [tuple(row["generator_ids"]) for row in result.iter_paths()] == [(1,)]
         return
     assert history["mode"] == "REPLAN_BEFORE_SEED" and len(calls) == len(history["attempts"]) == 2
@@ -888,7 +891,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert config["max_seconds"] > 0
         jobs.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
         assert jobs[-1] == admissions[-1]
-        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1")[len(admissions)-1]
+        assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1024")[len(admissions)-1]
         root = Path(command[6])
         root.mkdir()
         if scenario == "floor_window" and len(jobs) == 1:
@@ -982,9 +985,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             assert history["mode"] == "REPLAN_BEFORE_SEED"
             if scenario == "floor_window":
                 assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[1:]
-                assert "path-replay/config" in records and "path-floor/config" in records
+                assert "path-replay/config" in records and "path-reduced/config" in records
                 assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
-                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / "packet-floor"
+                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / "packet-reduced"
                 return
             assert admissions == [None, str(16 << 20)] and jobs == admissions[1:]
             assert "production/config" not in records and "path-replay/config" in records
