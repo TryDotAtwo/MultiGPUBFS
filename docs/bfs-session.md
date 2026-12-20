@@ -736,8 +736,9 @@ the fresh rank plans and live free memory. If even perfect distribution
 cannot fit that prefix, the attempt records `RESIDENT_PREFIX_EXCEEDS_CAPACITY`.
 For modular matrix actions the planner can also certify a lower bound
 on the ball through the next depth. It checks for a projected coordinate
-whose generators append all digits in a common radix, with invariant
-offsets in arithmetic progression. If that bound exceeds both the retained
+where a subset of the generators appends all digits in a common radix,
+with offsets invariant under that subset and in arithmetic progression.
+Additional actions may reach more states. If that bound exceeds both the retained
 count and the optimistic device capacity, the retry records
 `RESIDENT_NEXT_BALL_EXCEEDS_CAPACITY`. This bound never advances the
 committed depth or replaces a traversal. Rolling history,
@@ -1056,18 +1057,26 @@ An analytical state archive has one rank on the coordinator. Its payload, index 
 
 For modular matrix actions, automatic traversal can return
 `analytic_matrix_radix`. The selector tries to reconstruct the state from
-the integer represented by a generator word. It checks periodicity, a
-one-to-one pivot coordinate within the period and every labelled transition
+the integer represented by a generator word. It checks periodicity, an
+injective projection within the period and every labelled transition
 using finite differences of degree at most eight. A successful proof gives
 the shortest length from the least nonnegative representative. This is a
 CPU calculation. With `save_all_states=True` the coordinator reconstructs
 the original vectors in bounded blocks. Use elapsed API time for this
 output. The reported zero native BFS time cannot be used for GPU throughput.
 
-For `nearest` and `window`, the same proof permits an exact inverse on
-the orbit. The solver checks every decoded target coordinate. At length
-L it enumerates integers below the radix raised to L in the target
-residue class, pads each representation with leading zeros and expands
+The decoder also accepts actions proved to leave every state unchanged
+or to set the accumulator to a single digit. Neither can shorten a path.
+An identity can be deleted and a prefix ending in a reset can be replaced
+by the corresponding digit from the start.
+
+For `nearest` and `window`, the solver checks every decoded target
+coordinate. It groups words by their last reset, including a separate
+group without resets. Before the last reset every label is possible.
+After it, a suffix with k appended digits in base b and initial digit a
+must encode the target residue minus a times b to the power k, modulo
+the period. The solver enumerates those codes with leading zeros,
+inserts identity labels at every admissible position and expands
 identical actions back to their original generator IDs. The Parquet
 writer confirms a length only after all its words have been flushed.
 
