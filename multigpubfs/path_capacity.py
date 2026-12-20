@@ -184,8 +184,18 @@ def _proposal(rows, window, first, bidirectional):
         if not budget:
             mapped_reason = "RAM_BUDGET"
     if mapped_reason:
-        fallback = rows[0].get("queue_only")
-        if any(row.get("queue_only") != fallback for row in rows):
+        offers = [row.get("queue_only") for row in rows]
+        fallback = offers[0]
+        if all(offer and "blocked" not in offer for offer in offers):
+            # The packet ABI and previous geometry must agree. Each new
+            # ceiling already allows every label of a complete parent.
+            caps = [offer.get("cap") for offer in offers]
+            if (any(type(cap) is not int or cap <= 0 for cap in caps)
+                    or any(offer.get("previous_queue_rows") != fallback.get("previous_queue_rows")
+                           for offer in offers)):
+                return {"blocked": "PACKET_PLAN_UNVERIFIED", "mapped_index_blocked": mapped_reason}
+            fallback = dict(fallback, cap=min(caps))
+        elif any(offer != fallback for offer in offers):
             return {"blocked": "PACKET_PLAN_UNVERIFIED", "mapped_index_blocked": mapped_reason}
         if not fallback:
             return {"blocked": mapped_reason}
@@ -207,12 +217,14 @@ def _proposal(rows, window, first, bidirectional):
     env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
-    cap = rows[0]["queue_cap"]
+    caps = [row["queue_cap"] for row in rows]
     previous = rows[0].get("previous_queue_rows")
     if any(row.get("previous_queue_rows") != previous for row in rows):
         return {"blocked": "PACKET_PLAN_UNVERIFIED"}
-    if cap is not None and all(row["queue_cap"] == cap for row in rows):
-        env[_QUEUE_CAP] = str(cap)
+    if any(cap is not None for cap in caps):
+        if any(type(cap) is not int or cap <= 0 for cap in caps):
+            return {"blocked": "PACKET_PLAN_UNVERIFIED"}
+        env[_QUEUE_CAP] = str(min(caps))
     plan = {"seconds": seconds, "window": window, "env": env}
     if previous is not None:
         plan["previous_queue_rows"] = previous

@@ -14,6 +14,21 @@ from multigpubfs import launch, path_capacity, path_search
 from multigpubfs.graph_definition import GraphDefinition
 
 
+@pytest.mark.parametrize("mapped", [True, False])
+def test_path_collective_uses_tightest_compatible_packet_limit(mapped, monkeypatch):
+    monkeypatch.setattr(path_capacity, "mapped_hash_index_budget", lambda hosts: 1 << 26)
+    rows = [dict(remaining=10, host=("node", 1 << 30), queue_cap=cap, previous_queue_rows=4096,
+                 queue_only=dict(cap=cap, previous_queue_rows=4096)) for cap in (2048, 512)]
+    if not mapped:
+        rows[1]["mapped_index_blocked"] = "RAM_UNVERIFIED"
+    plan = path_capacity._proposal(rows, None, None, False)
+    assert plan["env"]["MGBFS_SEGMENT_QUEUE_CAP"] == "512"
+    assert ("MGBFS_SEGMENT_HASH_HOST_BYTES" in plan["env"]) == mapped
+    assert plan["previous_queue_rows"] == 4096
+    rows[1]["previous_queue_rows"] = rows[1]["queue_only"]["previous_queue_rows"] = 1024
+    assert path_capacity._proposal(rows, None, None, False)["blocked"] == "PACKET_PLAN_UNVERIFIED"
+
+
 @pytest.mark.parametrize("case", [
     "nearest", "resident-window", "one-refusal", "mixed-votes", "secondary", "stale-phase",
     "path.json", "partial.csr", "survivor", "balanced", "pinned",
