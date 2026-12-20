@@ -19,7 +19,7 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev46-4a77463/multigpubfs-0.2.0.dev46-py3-none-any.whl#sha256=undefined"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev46-4a77463/multigpubfs-0.2.0.dev46-py3-none-any.whl#sha256=99a137aedd007e60ab537492240e5c2a5588236c129abbb0c8ed7285a8dc205c"
 python -m pip install "multigpubfs[cayleypy]==0.2.0.dev46"
 ```
 

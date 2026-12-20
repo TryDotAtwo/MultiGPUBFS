@@ -10,7 +10,7 @@ selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev46-4a77463/multigpubfs-0.2.0.dev46-py3-none-any.whl#sha256=undefined"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev46-4a77463/multigpubfs-0.2.0.dev46-py3-none-any.whl#sha256=99a137aedd007e60ab537492240e5c2a5588236c129abbb0c8ed7285a8dc205c"
 ```
 
 For an existing environment, follow the [update instructions](docs/install-native-package.md#update-an-existing-environment).
