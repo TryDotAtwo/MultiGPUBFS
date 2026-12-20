@@ -7,6 +7,36 @@ from multigpubfs.affine_coordinates import AffineBudgetExceeded
 from multigpubfs.matrix_residue import MatrixResidueCoordinates, compile_matrix_residue
 
 
+def test_public_radix_archive_exact_across_blocks(tmp_path):
+    from multigpubfs import open_session
+
+    q = 131104
+    graph = GraphDefinition.matrix(4, 1, [
+        ([2,0,0,h, 4*h,4,0,h*h, 6*h*h,12*h,8,h**3, 0,0,0,1], q) for h in (5, 0)
+    ], [0, 0, 0, 1])
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, preset="maxmemory", save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_radix"
+        assert result.bfs_completed and result.archived_through_depth == 18
+        assert list(result.layer_sizes) == [1] + [1 << d for d in range(17)] + [32]
+        for d, size in enumerate(result.layer_sizes):
+            lo = 0 if d == 0 else 1 << (d-1)
+            for j, row in zip(range(lo, lo+size), result.iter_states(d), strict=True):
+                x = 5*j % q
+                assert tuple(row) == (x, x*x % q, x**3 % q, 1)
+
+
+def test_radix_projection_must_recover_hidden_state_at_wrap():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    # The second digit remembers the last bit. The first wraps at 17,
+    # so the same first coordinate can occur with either parity.
+    graph = GraphDefinition.matrix(3, 1, [
+        ([2,0,h, 0,0,h, 0,0,1], 17) for h in (0, 1)
+    ], [0, 0, 1])
+    assert compile_radix_layers(graph, lambda: None) is None
+
+
 def fixture():
     # Only entry 2 changes at the seed. The shear fixes the seed and then
     # changes entry 0. Its dependency never propagates to the second column.

@@ -166,6 +166,7 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
     # directly. Keep one commit, deadline and disk-budget path for both.
     factory = getattr(orbit, "packed_archive_reader", None)
     packed = factory() if factory is not None else None
+    blocks = getattr(orbit, "archive_blocks", None)
     state_hash = hashlib.sha256()
     index_hash = hashlib.sha256()
     committed = rows = index_bytes = 0
@@ -213,21 +214,29 @@ def write_analytic_state_archive(output, graph, orbit, sizes, deadline, *,
                     chunk.clear()
 
             try:
-                source = packed(depth) if packed is not None else orbit.iter_layer_states(depth)
+                source = (blocks(depth) if blocks is not None else
+                          packed(depth) if packed is not None else orbit.iter_layer_states(depth))
                 for state in source:
                     if count == expected:
                         raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
                     if depth and deadline is not None and perf_counter() >= deadline:
                         break
-                    block = state if packed is not None else codec.pack(*state)
-                    if len(block) != codec.size:
+                    block = state if blocks is not None or packed is not None else codec.pack(*state)
+                    rows_in_block, tail = divmod(len(block), codec.size)
+                    if tail or not rows_in_block or (blocks is None and rows_in_block != 1):
                         raise RuntimeError("ANALYTIC_STATE_ARCHIVE_ROW_WIDTH")
+                    if count + rows_in_block > expected:
+                        raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
                     if count < sample_limit:
-                        sample.append(list(codec.unpack(block) if packed is not None else state))
+                        if blocks is None:
+                            sample.append(list(codec.unpack(block) if packed is not None else state))
+                        else:
+                            sample.extend(list(codec.unpack_from(block, i*codec.size))
+                                          for i in range(min(rows_in_block, sample_limit-count)))
                     chunk.extend(block)
                     if len(chunk) >= _CHUNK_BYTES:
                         flush_chunk()
-                    count += 1
+                    count += rows_in_block
                 else:
                     if count != expected:
                         raise RuntimeError("ANALYTIC_STATE_ARCHIVE_LAYER_COUNT")
