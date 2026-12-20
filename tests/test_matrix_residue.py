@@ -60,6 +60,31 @@ def test_public_radix_archive_exact_across_blocks(tmp_path):
                 assert tuple(row) == (x, x*x % q, x**3 % q, 1)
 
 
+def test_radix_joint_projection_recovers_period_and_labelled_targets(tmp_path):
+    from multigpubfs import open_session
+
+    # Periods 5 and 3 give 15 distinct rows. Neither column identifies a row.
+    graph = GraphDefinition.matrix(3, 1, [
+        ([2,0,6*h, 0,2,10*h, 0,0,1], 30) for h in (1, 0)
+    ], [0, 0, 1])
+    seen = set()
+    layer = {tuple(graph.start)}
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_radix"
+        for depth, size in enumerate(result.layer_sizes):
+            assert size == len(layer)
+            assert set(map(tuple, result.iter_states(depth))) == layer
+            seen.update(layer)
+            layer = {tuple(graph.successor(list(x), g)) for x in layer for g in range(2)} - seen
+        assert not layer and len(seen) == 15
+        paths = session.solve(graph, targets=[[24, 20, 0], [24, 20, 1]], goal_mode="nearest")
+        assert paths.report["backend"] == "analytic_matrix_radix"
+        assert list(paths.iter_paths()) == [
+            {"target_index": 1, "length": 4, "generator_ids": [0, 0, 0, 1]}
+        ]
+
+
 def test_radix_projection_must_recover_hidden_state_at_wrap():
     from multigpubfs.radix_layers import compile_radix_layers
 

@@ -13,18 +13,18 @@ class RadixLayers:
     domain: int
     labels: tuple
     differences: tuple
-    pivot: int
+    projection: tuple
     digit_labels: tuple
     backend = "analytic_matrix_radix"
 
     def path_targets(self, targets, check):
-        origin = self.differences[0][self.pivot]
-        step = self.differences[1][self.pivot]
+        origin = _project(self.projection, self.differences[0], self.modulus)
+        step = _project(self.projection, self.differences[1], self.modulus)
         divisor = gcd(step, self.modulus)
         inverse = pow(step // divisor, -1, self.domain)
         for index, target in targets:
             check()
-            offset = (target[self.pivot] - origin) % self.modulus
+            offset = (_project(self.projection, target, self.modulus) - origin) % self.modulus
             if offset % divisor:
                 continue
             value = (offset // divisor) * inverse % self.domain
@@ -105,6 +105,38 @@ class RadixLayers:
             yield rows.tobytes()
 
 
+def _project(projection, row, q):
+    return sum(row[i] * scale for i, scale in projection) % q
+
+
+def _projections(origin, images, q, check):
+    for i in range(len(origin)):
+        yield ((i, 1),)
+    # A putative digit-one displacement v has additive order q/gcd(q,v).
+    # Bezout coefficients recover this full order even when every single
+    # coordinate wraps earlier. The polynomial checks still certify the map.
+    seen = set()
+    for image in images:
+        check()
+        divisor, terms = q, []
+        for i, (x, y) in enumerate(zip(origin, image)):
+            step = (y - x) % q
+            smaller = gcd(divisor, step)
+            if smaller == divisor:
+                continue
+            scale = pow(step // smaller, -1, divisor // smaller)
+            factor = (smaller - scale * step) // divisor
+            terms = [(j, a * factor % q) for j, a in terms]
+            terms.append((i, scale))
+            divisor = smaller
+            if divisor == 1:
+                break
+        key = tuple((i, a) for i, a in terms if a)
+        if len(key) > 1 and key not in seen:
+            seen.add(key)
+            yield key
+
+
 def compile_radix_layers(graph, check):
     """Prove a periodic Newton decoder and all labelled transitions."""
     if graph.action_kind != "matrix":
@@ -136,8 +168,10 @@ def compile_radix_layers(graph, check):
     if origin not in images:
         return None
     tried = set()
-    for pivot in range(width):
-        offsets = {(x[pivot]-origin[pivot]) % q: label for label, x in zip(representatives, images)}
+    for projection in _projections(origin, images, q, check):
+        base = _project(projection, origin, q)
+        offsets = {(_project(projection, x, q)-base) % q: label
+                   for label, x in zip(representatives, images)}
         if len(offsets) != b:
             continue
         for step in offsets:
@@ -146,11 +180,11 @@ def compile_radix_layers(graph, check):
             if period < b:
                 continue
             labels = tuple(offsets.get(step*j % q) for j in range(b))
-            if None in labels or (pivot, labels, period) in tried:
+            if None in labels or (projection, labels, period) in tried:
                 continue
             if len(tried) >= 8:
                 return None
-            tried.add((pivot, labels, period))
+            tried.add((projection, labels, period))
             # Interpolation proposes a decoder only. Prove the identities
             # below for the entire sequence before trusting a single count.
             samples = [origin]
@@ -164,10 +198,11 @@ def compile_radix_layers(graph, check):
                            for left, right in zip(samples, samples[1:])]
             while len(diff) > 1 and not any(diff[-1]):
                 diff.pop()
-            if len(diff) < 2 or diff[1][pivot] != step or any(v[pivot] for v in diff[2:]):
+            if (len(diff) < 2 or _project(projection, diff[1], q) != step
+                    or any(_project(projection, v, q) for v in diff[2:])):
                 continue
             aliases = {ids[0]: tuple(ids) for ids in groups.values()}
-            orbit = RadixLayers(q, period, labels, tuple(diff), pivot, tuple(aliases[i] for i in labels))
+            orbit = RadixLayers(q, period, labels, tuple(diff), projection, tuple(aliases[i] for i in labels))
             # Both sides are integer-valued polynomials of degree <= d.
             # Equality mod q at d+1 consecutive integers implies equality
             # everywhere by forward differences, even over composite rings.
@@ -179,7 +214,7 @@ def compile_radix_layers(graph, check):
                         for digit, label in enumerate(labels)):
                     break
             else:
-                # The pivot is injective modulo period. Nonnegative word
+                # The projection is injective modulo period. Nonnegative word
                 # values below b**depth, padded by leading zeros, exhaust
                 # the ball. Least representatives give the shortest words.
                 return orbit
