@@ -3008,7 +3008,7 @@ def test_recovery_uses_geometry_from_shallower_hash_retry(tmp_path):
     assert result["capacity_recovery"]["workspace"]["observed_on"] == admissions[0]
 
 
-def test_hash_workspace_proposal_requires_smaller_live_queues_on_every_rank():
+def test_hash_workspace_proposal_reduces_constrained_queues_without_growing_peers():
     from multigpubfs.capacity_recovery import smaller_hash_geometry
     from multigpubfs.memory_admission import TraversalArm, TraversalMemory
 
@@ -3025,7 +3025,15 @@ def test_hash_workspace_proposal_requires_smaller_live_queues_on_every_rank():
     assert smaller.memory.launch_options == dict(shards=2, _batch=16, queue_capacity=128)
     assert arm.memory.launch_options["queue_capacity"] == 2048
     assert smaller_hash_geometry(report, arm, 4, {"MGBFS_SEGMENT_QUEUE_CAP": "256"})[0] is None
+    # Rank 1 has room but cannot shrink further. Rank 0 hit its segment
+    # budget and can still release half of its queue rows.
+    smaller, proof = smaller_hash_geometry(report, arm, 256, {})
+    assert proof["constrained_ranks"] == [0] and proof["previous_queue_rows_by_rank"] == [512, 256]
+    assert smaller.memory.launch_options == dict(shards=2, _batch=1, queue_capacity=256)
+    rows[1]["resource_detail"] = rows[0]["resource_detail"]
     assert smaller_hash_geometry(report, arm, 256, {})[0] is None
+    del rows[1]["resource_detail"]
+    assert smaller_hash_geometry(report, arm, 257, {})[0] is None
     assert smaller_hash_geometry(dict(report, rank_plans=[]), arm, 4, {})[0] is None
     assert smaller_hash_geometry(dict(report, reason="TIME_LIMIT"), arm, 4, {})[0] is None
     rows[0]["resource_detail"]["reason"] = "hash_lookup_series_limit"

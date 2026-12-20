@@ -480,6 +480,11 @@ capacity retry. An aborted communicator cannot be reused. Check
 `execution_selection.resident_hash_plan` for both queue sizes and the
 host budget. An admission decision alone provides no speed evidence.
 
+When a peer already has room for only one parent's transitions, its queue
+can stay at that floor if every rank reporting a memory stop can shrink.
+The retry records `constrained_ranks` and `previous_queue_rows_by_rank`
+in `capacity_recovery.workspace`. All ranks still undergo live admission.
+
 If the first run stops before reporting usable hash queue sizes, local
 and cluster maxmemory can derive smaller queues from a later attempt.
 An admitted RAM index can be paired with those queues even when its

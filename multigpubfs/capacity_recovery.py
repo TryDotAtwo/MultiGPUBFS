@@ -109,7 +109,8 @@ def smaller_hash_geometry(report, arm, generators, env):
     """Propose one smaller queue and producer tile from actual per-rank limits.
 
     A smaller requested batch alone need not resize the packet windows. Cap
-    queue rows below every rank's allocated capacity as well. Both the compact
+    queue rows below the constrained ranks' allocated capacity without
+    increasing the ceiling on any other rank. Both the compact
     and rectangular queue layouts are monotone in these bounds and shards.
     This does not certify the total VRAM peak or replace live plan admission.
     """
@@ -142,7 +143,25 @@ def smaller_hash_geometry(report, arm, generators, env):
                   queue_capacity=min(row["actual_queue_capacity"] for row in ranks))
     # Keep a whole parent even with all children going to a single peer.
     cap = max(generators, before["queue_capacity"] // 2)
-    if cap >= before["queue_capacity"]:
+    floor_evidence = {}
+    if cap == before["queue_capacity"] and report["reason"] == "RESOURCE_10":
+        # An unconstrained peer at the one-parent floor must not veto a
+        # smaller queue on the ranks that actually ran out of memory.
+        constrained = []
+        for row in ranks:
+            detail = row.get("resource_detail")
+            if detail is None:
+                continue
+            if (not isinstance(detail, dict) or type(detail.get("completed_depth")) is not int
+                    or detail["completed_depth"] != len(report["layer_sizes"]) - 1
+                    or detail.get("reason") not in ("segment_budget", *_ALLOCATION_STOPS)
+                    or row["actual_queue_capacity"] <= cap):
+                return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
+            constrained.append(row["rank"])
+        if constrained:
+            floor_evidence = dict(constrained_ranks=constrained,
+                                  previous_queue_rows_by_rank=[r["actual_queue_capacity"] for r in ranks])
+    if cap >= before["queue_capacity"] and not floor_evidence:
         return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
     lanes = memory.launch_options.get("owner_lanes") or 1
     shards = before["shards"]
@@ -153,7 +172,7 @@ def smaller_hash_geometry(report, arm, generators, env):
     proposed = replace(arm, memory=replace(memory, launch_options=options, reason="SMALLER_HASH_WORKSPACE"),
                        alternatives=())
     return proposed, {"minimum_observed": before, "shards": shards, "batch": batch,
-                      "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE"}
+                      "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE", **floor_evidence}
 
 
 def _queue_savings(report, geometry):
