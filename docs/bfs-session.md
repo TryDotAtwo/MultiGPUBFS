@@ -263,6 +263,8 @@ independently. The new plan needs `bitmap_dense_matrix_residue_span_v1`
 on every rank. Its `closed-free-submodule` certificate bounds the domain
 even when the reachable set is smaller.
 
+### Quadratic state export
+
 For a common modulus `3 <= q < 2^31`, the planner also checks whether one
 entry determines the others by quadratic polynomials. For example, the
 two moves indexed by `b = 0, 1` sending `(x,y,1)` to
@@ -309,6 +311,8 @@ both ranks selected the quadratic codec and completed the traversal in
 12.045 native seconds. The earlier build stopped at depth 24, so the
 comparison establishes a capacity gain only. The example leaves memory
 pressure to the environment and may select a different plan.
+
+### External pilot reuse
 
 Compatible segmented `balanced` count pilots in an external session use the
 same rank processes. Each launch has its own request, output and packet
