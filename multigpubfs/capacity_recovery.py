@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -670,6 +671,19 @@ def annotate_recovery(report, attempts, *, selected=None):
     receipt = dict(status="COMPLETE" if report["status"] == "COMPLETE" else "INCOMPLETE",
                    mode="RESTART_FROM_SEED", attempts=list(attempts), speed_status="UNVERIFIED",
                    completed_depth=len(report["layer_sizes"]) - 1)
+    # Each report already accounts for parallel ranks. Sum sequential
+    # traversals, including trials discarded after an earlier memory stop.
+    seconds = [row.get("native_seconds") for row in attempts
+               if row.get("status") != "NOT_ADMITTED" and row.get("stage") != "PRE_SEED"]
+    total = None
+    if seconds and all(type(s) in (int, float) and 0 <= s < math.inf for s in seconds):
+        elapsed = sum(seconds)
+        if elapsed < math.inf:
+            total = elapsed
+    receipt["native_attempts_seconds"] = total
+    receipt["new_states_per_native_second"] = (
+        (sum(report["layer_sizes"]) - 1) / total if total else None
+    )
     archive = report.get("state_archive")
     if isinstance(archive, dict) and "completed_through_depth" in archive:
         receipt["archive_completed_through_depth"] = archive["completed_through_depth"]

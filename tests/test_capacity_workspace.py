@@ -244,6 +244,8 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     assert checks == ["hash_capacity_geometry", "hash_index_mapped", combined]
     assert runs == (checks if admitted else checks[:-1])
     assert (output / "winner").read_text() == plan["selected"] == runs[-1]
+    assert result["capacity_recovery"]["native_attempts_seconds"] is None
+    assert result["capacity_recovery"]["new_states_per_native_second"] is None
     attempts = result["capacity_recovery"]["attempts"]
     if reprice:
         resize = result["capacity_recovery"]["workspace"]["mapped_resize"]
@@ -264,6 +266,7 @@ def test_committed_resource_stop_survives_retry_plan_refusal(tmp_path, monkeypat
     output.mkdir()
     (output / "generation").write_text("current")
     now = [100]
+    report["bfs_seconds"] = 1.5
     monkeypatch.setattr(capacity_recovery, "time", SimpleNamespace(perf_counter=lambda: now[0]))
     checks = []
 
@@ -287,7 +290,7 @@ def test_committed_resource_stop_survives_retry_plan_refusal(tmp_path, monkeypat
         target.mkdir()
         (target / "generation").write_text(checks[-1])
         return dict(world=2, graph_digest="g", status="COMPLETE", reason="FRONTIER_EXHAUSTED",
-                    layer_sizes=[1, 7, 9, 2])
+                    layer_sizes=[1, 7, 9, 2], bfs_seconds=3.0)
 
     def recover():
         return local_recovery(output, report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
@@ -309,6 +312,9 @@ def test_committed_resource_stop_survives_retry_plan_refusal(tmp_path, monkeypat
                                reason="GENERIC_DISTRIBUTED_HEADROOM")
     assert (output / "generation").read_text() == recovery["selected"] == selection["selected"]
     if case == "live_refusal":
+        assert result["bfs_seconds"] == 3.0
+        assert recovery["native_attempts_seconds"] == 4.5
+        assert recovery["new_states_per_native_second"] == 18 / 4.5
         assert checks == ["hash_capacity_geometry", "hash_index_mapped"]
         assert result["status"] == "COMPLETE" and result["layer_sizes"] == [1, 7, 9, 2]
         assert len(attempts) == 3 and attempts[2]["candidate"] == recovery["selected"] == "hash_index_mapped"

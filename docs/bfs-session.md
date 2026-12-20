@@ -719,7 +719,12 @@ Each traversal retry starts at the original seed and shares the remaining produc
 time. The engine keeps the deepest verified output until a replacement
 agrees on every shared layer size. See `result.report["capacity_recovery"]`
 for the storage stops, depths and native seconds of the attempts. The
-reported `bfs_seconds` belongs to the retained traversal. Measure the API
+reported `bfs_seconds` belongs to the retained traversal. Within
+`capacity_recovery`, `native_attempts_seconds` sums all production BFS
+attempts including discarded work. It excludes pilots and refusals before
+the seed. `new_states_per_native_second` counts the retained layers once,
+excluding the seed, divided by this sum. Missing timing makes both fields
+null. A zero total leaves the rate null. Measure the API
 call for total elapsed time including discarded work. A successful retry
 does not establish a speed ratio against an incomplete traversal.
 
