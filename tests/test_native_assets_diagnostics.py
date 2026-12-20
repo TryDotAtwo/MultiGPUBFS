@@ -276,6 +276,24 @@ class Assets(unittest.TestCase):
  def test_partial_download_resumes_and_final_hash_is_verified(self):
   component=self.index["components"]["cuda-sm75"];folder=self.cache/"downloads";folder.mkdir(parents=True);(folder/(component["sha256"]+".part")).write_bytes(self.payload["cuda-sm75.tar.gz"][:30])
   root=self.manager().prepare(hardware(75));self.assertTrue((root/"bin/mgbfs").is_file());self.assertIn(("cuda-sm75.tar.gz","bytes=30-"),self.calls)
+ def test_tls_disconnect_before_headers_keeps_range(self):
+  import ssl,urllib.error
+  manager=self.manager()
+  original=manager.opener
+  component=self.index["components"]["cuda-sm75"]
+  part=self.cache/"downloads"/(component["sha256"]+".part")
+  part.parent.mkdir(parents=True,exist_ok=True)
+  part.write_bytes(self.payload["cuda-sm75.tar.gz"][:30])
+  ranges=[]
+  def interrupted(request,timeout):
+   if request.get_header("Range"):
+    ranges.append(request.get_header("Range"))
+    if len(ranges)==1:raise urllib.error.URLError(ssl.SSLEOFError("connection lost"))
+   return original(request,timeout=timeout)
+  manager.opener=interrupted
+  root=manager.prepare(hardware(75))
+  self.assertTrue((root/"bin/mgbfs").is_file())
+  self.assertEqual(ranges,["bytes=30-","bytes=30-"])
  def test_nested_hardware_probe_stays_in_owned_diagnostic_group(self):
   import sys
   if os.name!="posix":self.skipTest("POSIX CUDA-host groups")

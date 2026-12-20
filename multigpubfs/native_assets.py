@@ -5,6 +5,7 @@ Only a native request prepares components; importing the library is offline.
 """
 import contextlib,hashlib,json,os,platform,re,shutil,subprocess,sys,tarfile,tempfile,time,urllib.error,urllib.request
 from http.client import IncompleteRead
+import ssl
 from pathlib import Path,PurePosixPath
 
 LAYOUT_SCHEMA=1
@@ -300,7 +301,19 @@ class AssetManager:
    headers={'User-Agent':'MultiGPUBFS/native-components','Accept-Encoding':'identity'}
    if offset:headers['Range']=f'bytes={offset}-'
    request=urllib.request.Request(c['url'],headers=headers)
-   with self.opener(request,timeout=min(30,self._remaining(deadline))) as response:
+   try:
+    opened=self.opener(request,timeout=min(30,self._remaining(deadline)))
+   except OSError as error:
+    # A dropped connection before headers leaves the previous prefix intact.
+    # Do not retry certificate failures, denied access or missing releases.
+    cause=getattr(error,'reason',error)
+    transient=(error.code in (408,502,503,504) if isinstance(error,urllib.error.HTTPError)
+               else isinstance(cause,(ConnectionError,TimeoutError,ssl.SSLEOFError)))
+    if not transient or attempt==2:raise
+    if isinstance(error,urllib.error.HTTPError):error.close()
+    time.sleep(min(.25*(2**attempt),self._remaining(deadline)))
+    continue
+   with opened as response:
     status=getattr(response,'status',200)
     headers=getattr(response,'headers',{})
     if status==206 and offset:
