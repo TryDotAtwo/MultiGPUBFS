@@ -272,3 +272,89 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False):
                                     tuple(linear), tuple(biases), domain)
     budget.charge()
     return plan
+
+@dataclass(frozen=True)
+class QuadraticProjection(MatrixResidueCoordinates):
+    """One residue digit with an exact polynomial decoder over Z/qZ."""
+
+    curvature: tuple
+    adapter_kind = "matrix-quadratic"
+    domain_kind = "closed-quadratic-curve"
+
+    def certificate(self):
+        return dict(super().certificate(), curvature=list(self.curvature))
+
+    def decode_digits(self, digits):
+        z, = _vector(digits, 1, self.modulus)
+        return tuple((o + a*z + b*z*(z-1)) % self.modulus
+                     for o, a, b in zip(self.origin, self.basis[0], self.curvature))
+
+
+def compile_quadratic_projection(graph, *, deadline=None, check=None):
+    """Probe for a digit, then certify closure for every residue and original label."""
+    budget = _Budget(2_000_000, deadline, check)
+    budget.charge()
+    if (not isinstance(graph, GraphDefinition) or graph.action_kind != "matrix"
+            or not 2 <= graph.state_elements <= 64 or 4 + 2*graph.generator_count > 8192):
+        return None
+    action = graph._data["action"]
+    moves, n = action["generators"], action["rows"]
+    q, origin = moves[0]["modulo"], tuple(graph.start)
+    if not 3 <= q < 1 << 31 or any(not 0 <= x < q for x in origin):
+        return None
+    width = len(origin)
+    for move in moves:
+        budget.charge(n*n)
+        matrix = move["matrix"]
+        if move["modulo"] != q or any(
+                sum(map(abs, matrix[i:i+n]))*(q-1) > I64_MAX for i in range(0, n*n, n)):
+            return None
+
+    def images(state):
+        for g in range(len(moves)):
+            budget.charge(width*(n+2))
+            yield tuple(graph.successor(state, g))
+
+    # Only search for witnesses. Missing samples never rule out reachability.
+    samples = {origin: None}
+    pending = deque([origin])
+    while pending and len(samples) < 32:
+        for child in images(pending.popleft()):
+            if child not in samples:
+                samples[child] = None
+                pending.append(child)
+                if len(samples) == 32:
+                    break
+    seed_images = tuple(images(origin))
+    for pivot in range(width):
+        budget.charge(len(samples)*width)
+        by_digit = {(x[pivot]-origin[pivot]) % q: x for x in samples}
+        if len(by_digit) != len(samples) or not {1, 2} <= by_digit.keys():
+            continue
+        first, second = by_digit[1], by_digit[2]
+        slope = tuple((x-o) % q for x, o in zip(first, origin))
+        diff = tuple((y-o-2*a) % q for y, o, a in zip(second, origin, slope))
+        # Solve 2b = diff mod q. For even q either lift gives the same
+        # function because z(z-1) is even. Never invert a nonunit.
+        if q % 2 == 0 and any(d % 2 for d in diff):
+            continue
+        curve = tuple((d + (d % 2)*q)//2 for d in diff)
+        offsets, maps = [], []
+        for x, y, t in zip(seed_images, images(first), images(second)):
+            bias = (x[pivot]-origin[pivot]) % q
+            factor = (y[pivot]-x[pivot]) % q
+            # G decode(z) and decode(factor*z + bias) are polynomials
+            # of degree <= 2. Matching 0,1,2 makes all finite differences
+            # vanish, including over rings with zero divisors.
+            budget.charge(3*width)
+            if any((o+a*z+b*z*(z-1)-v) % q
+                   for j, values in enumerate((x, y, t))
+                   for z in (bias+factor*j,)
+                   for o, a, b, v in zip(origin, slope, curve, values)):
+                break
+            maps.append(((factor,),))
+            offsets.append((bias,))
+        else:
+            return QuadraticProjection(q, origin, tuple(graph.generator_names), (pivot,),
+                                       (slope,), tuple(maps), tuple(offsets), q, curve)
+    return None

@@ -236,3 +236,23 @@ def test_budget_exception_never_returns_a_partial_box():
 
     with pytest.raises(AffineBudgetExceeded, match="interrupted"):
         compile_matrix_residue(fixture(), check=check)
+
+
+@pytest.mark.parametrize("q", [12, 17, (1 << 25) + 32])
+def test_quadratic_digit_preserves_each_original_label(q):
+    from multigpubfs.matrix_residue import compile_quadratic_projection
+
+    actions = [([2, 0, b, 4*b, 4, b, 0, 0, 1], q) for b in (0, 1, 1)]
+    graph = GraphDefinition.matrix(3, 1, actions, [0, 0, 1])
+    plan = compile_quadratic_projection(graph)
+    assert plan.domain == q and not plan.full_orbit
+    for x in (*range(min(q, 17)), q-1):
+        state = (x, x*x % q, 1)
+        assert plan.decode(x) == state and plan.encode(state) == x
+        for g in range(len(actions)):
+            assert list(plan.decode(plan.step(x, g))) == graph.successor(state, g)
+    with pytest.raises(ValueError):
+        plan.encode((0, 1, 1))
+    # Fixes the seed but destroys the curve.
+    bad = GraphDefinition.matrix(3, 1, actions + [([1,0,0, 1,1,0, 0,0,1], q)], [0,0,1])
+    assert compile_quadratic_projection(bad) is None
