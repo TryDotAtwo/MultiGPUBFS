@@ -205,8 +205,15 @@ def smaller_hash_geometry(report, arm, generators, env):
         shards //= 2
     limits = (list(_queue_deficit_limits(report, generators, shards))
               if report["reason"] == "RESOURCE_10" else [])
-    compact_reducible = {item["rank"] for item in limits if item["field"] == "batch"
-                         and ranks[item["rank"]]["packet_transport"]["producer_rows"] > generators}
+    # At the one-parent floor a rectangular queue can still shrink in
+    # the shard dimension. Only count ranks whose allocation arithmetic
+    # covers their observed deficit at the proposed shard count.
+    floor_reducible = {
+        item["rank"] for item in limits
+        if (item["field"] == "queue_capacity" and shards < before["shards"])
+        or (item["field"] == "batch"
+            and ranks[item["rank"]]["packet_transport"]["producer_rows"] > generators)
+    }
     floor_evidence = {}
     if cap == before["queue_capacity"] and report["reason"] == "RESOURCE_10":
         # An unconstrained peer at the one-parent floor must not veto a
@@ -219,7 +226,7 @@ def smaller_hash_geometry(report, arm, generators, env):
             if (not isinstance(detail, dict) or type(detail.get("completed_depth")) is not int
                     or detail["completed_depth"] != len(report["layer_sizes"]) - 1
                     or detail.get("reason") not in ("segment_budget", *_ALLOCATION_STOPS)
-                    or (row["actual_queue_capacity"] <= cap and row["rank"] not in compact_reducible)):
+                    or (row["actual_queue_capacity"] <= cap and row["rank"] not in floor_reducible)):
                 return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
             constrained.append(row["rank"])
         if constrained:

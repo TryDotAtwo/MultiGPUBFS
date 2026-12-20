@@ -86,6 +86,26 @@ def _workspace_case():
     return arms, report
 
 
+@pytest.mark.parametrize("extra_byte", [0, 1])
+def test_one_parent_queue_can_release_a_shard_on_every_constrained_rank(extra_byte):
+    from multigpubfs.capacity_recovery import smaller_hash_geometry
+
+    arms, report = _workspace_case()
+    report["rank_plans"] = [dict(shards=2, batch=1) for _ in range(2)]
+    released = 6 * (4 + 8 * 480)
+    for i, row in enumerate(report["segment_memory_by_rank"]):
+        row.update(admitted_batch=1, actual_queue_capacity=8, queues_allocated_bytes=2 * released,
+                   resource_detail=dict(reason="segment_budget", completed_depth=1,
+                                        requested_bytes=released + i * extra_byte,
+                                        remaining_budget_bytes=0, reserve_bytes=0, device_free_bytes=0))
+    arm, evidence = smaller_hash_geometry(report, arms["current"], 8, {})
+    if extra_byte:
+        assert arm is None and evidence["reason"] == "NO_SMALLER_QUEUE"
+    else:
+        assert arm.memory.launch_options == dict(shards=1, _batch=1, queue_capacity=8)
+        assert evidence["constrained_ranks"] == [0, 1]
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
     from multigpubfs.capacity_recovery import attempt_record
