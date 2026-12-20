@@ -2200,7 +2200,7 @@ class BfsSession:
 
                         accepted, refused = preflight_execution_candidates(
                             graph, native, {key: prepare_retry}, live, time.monotonic() + budget,
-                            **recovery_geometry_options(key, arm, retained),
+                            **recovery_geometry_options(key, arm, retained, graph),
                         )
                         if accepted.get(key) is True:
                             retry_pressure[key] = execution_pressure(live)

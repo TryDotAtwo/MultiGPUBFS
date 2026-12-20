@@ -546,7 +546,7 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
     return dict(geometry, candidate=name, observed_on=key)
 
 
-def recovery_geometry_options(key, arm, retained=None):
+def recovery_geometry_options(key, arm, retained=None, graph=None):
     options = arm.memory.launch_options
     shape = options.get("shards"), options.get("_batch")
     result = {} if shape == (None, None) else {"geometry_by_arm": {key: shape}}
@@ -554,10 +554,18 @@ def recovery_geometry_options(key, arm, retained=None):
     if (retained and arm.memory.backend == "segmented24" and workers.cold_history is None
             and not workers.affine_packed):
         result["resident_prefix_rows"] = sum(retained["layer_sizes"])
+        if graph is not None:
+            from .matrix_residue import radix_ball_floor
+
+            # A strictly larger ball also proves the retained frontier
+            # cannot terminate the BFS without committing another layer.
+            floor = radix_ball_floor(graph, len(retained["layer_sizes"]))
+            if floor > result["resident_prefix_rows"]:
+                result["resident_next_rows"] = floor
     return result
 
 
-def resident_prefix_refusal(plan, inventory, env, rows):
+def resident_prefix_refusal(plan, inventory, env, rows, next_rows=None):
     """Optimistic upper bound for v1 full-history device hash segments."""
     ranks = plan.get("rank_plans") or ()
     if (not rows or not inventory or len(ranks) != len(inventory)
@@ -585,6 +593,9 @@ def resident_prefix_refusal(plan, inventory, env, rows):
     if ceiling < rows:
         return dict(status="NATIVE_ADMISSION_REFUSED", reason="RESIDENT_PREFIX_EXCEEDS_CAPACITY",
                     minimum_rows=rows, optimistic_rows=ceiling)
+    if next_rows is not None and ceiling < next_rows:
+        return dict(status="NATIVE_ADMISSION_REFUSED", reason="RESIDENT_NEXT_BALL_EXCEEDS_CAPACITY",
+                    minimum_rows=next_rows, optimistic_rows=ceiling)
     return None
 
 

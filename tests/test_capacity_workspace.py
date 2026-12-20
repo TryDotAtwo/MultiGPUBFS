@@ -86,6 +86,25 @@ def _workspace_case():
     return arms, report
 
 
+def test_radix_floor_is_a_ball_bound_even_with_collisions_and_dependent_coordinates():
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.matrix_residue import radix_ball_floor
+
+    # Nonunit stride 2, shuffled labels, nonzero seed, invariant difference
+    # of two moving rows. The fourth row translates both by one.
+    moves = [([3, a, -a, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1], 18) for a in (5, 1, 3)]
+    graph = GraphDefinition.matrix(4, 1, moves, [4, 1, 0, 1])
+    reached = {tuple(graph.start)}
+    for depth, expected in enumerate([3, 9, 9], 1):
+        reached |= {tuple(graph.successor(list(x), g)) for x in reached for g in range(3)}
+        assert radix_ball_floor(graph, depth) == expected <= len(reached)
+    moves[0][0][7] = 2
+    assert radix_ball_floor(GraphDefinition.matrix(4, 1, moves, graph.start), 2) == 0
+    moves[0][0][7] = 1
+    moves[0][0][0] = (1 << 62) + 3
+    assert radix_ball_floor(GraphDefinition.matrix(4, 1, moves, graph.start), 2) == 0
+
+
 @pytest.mark.parametrize("external", [False, True])
 def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
     import time
@@ -118,8 +137,26 @@ def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
     assert admit() == (False, dict(status="NATIVE_ADMISSION_REFUSED",
                                    reason="RESIDENT_PREFIX_EXCEEDS_CAPACITY",
                                    minimum_rows=8, optimistic_rows=7))
+    from multigpubfs.graph_definition import GraphDefinition
+
+    # Same graph and initial headroom as the cubic archive measurement.
+    q = (1 << 25) + 32
+    graph = GraphDefinition.matrix(4, 1, [
+        ([2,0,0,h, 4*h,4,0,h*h, 6*h*h,12*h,8,h**3, 0,0,0,1], q) for h in (0, 5)
+    ], [0, 0, 0, 1])
+    report["layer_sizes"] = [1] + [1 << i for i in range(23)]
+    options = recovery_geometry_options(key, arms[key], report, graph)
+    for device in live:
+        device["free_bytes"] = 568000512
+    assert admit() == (False, dict(status="NATIVE_ADMISSION_REFUSED",
+                                   reason="RESIDENT_NEXT_BALL_EXCEEDS_CAPACITY",
+                                   minimum_rows=1 << 24, optimistic_rows=2*((568000512-reserve)//44)))
+    for device in live:
+        device["free_bytes"] = reserve + (1 << 23)*44
+    assert admit() == (True, None)
     for rank in ranks:
         rank["history_layers"] = 3
+    live[1]["free_bytes"] -= 1
     assert admit() == (True, None)
 
 

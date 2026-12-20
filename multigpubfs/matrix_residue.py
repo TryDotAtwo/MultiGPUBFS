@@ -8,6 +8,55 @@ from .affine_coordinates import _Budget, _vector
 from .graph_definition import GraphDefinition, I64_MAX
 
 
+def radix_ball_floor(graph, depth):
+    """Prove a lower bound on distinct states at distance at most depth.
+
+    For a row e, write eG = b*e + r_G. If r_G H = r_G for every
+    generator H, then r_G X is constant on the orbit. A column with
+    offsets a + h*{0,...,b-1} therefore projects length-d words to
+    C_d + h*{0,...,b**d-1} mod q, for a common C_d. This certifies
+    coverage even for a nonunit h. It does not certify injectivity of
+    the projection, or the number of vertices at exactly depth d.
+    """
+    if not isinstance(graph, GraphDefinition) or graph.action_kind != "matrix" or depth < 1:
+        return 0
+    action = graph._data["action"]
+    moves = action["generators"]
+    n, cols, b = action["rows"], action["cols"], len(moves)
+    if b < 2 or b*b*n*n*(n + cols) > 250_000 or n*cols*b**4 > 500_000:
+        return 0
+    q = moves[0]["modulo"]
+    if q < 2 or any(g["modulo"] != q for g in moves):
+        return 0
+    start = graph.start
+    if any(not 0 <= x < q for x in start):
+        return 0
+    matrices = [g["matrix"] for g in moves]
+    # The actual action wraps signed i64 before applying the modulus.
+    if any(sum(map(abs, m[i:i+n])) * (q-1) > I64_MAX
+           for m in matrices for i in range(0, n*n, n)):
+        return 0
+    words = min(q, b ** min(depth, q.bit_length()))
+    best = 0
+    for i in range(n):
+        residuals = [tuple((m[i*n+j] - b*(j == i)) % q for j in range(n)) for m in matrices]
+        if any(sum(r[k]*m[k*n+j] for k in range(n)) % q != r[j]
+               for r in residuals for m in matrices for j in range(n)):
+            continue
+        for col in range(cols):
+            offsets = {sum(r[k]*start[k*cols+col] for k in range(n)) % q for r in residuals}
+            if len(offsets) != b:
+                continue
+            for a in offsets:
+                for second in offsets:
+                    h = (second-a) % q
+                    if h and all((a+h*j) % q in offsets for j in range(2, b)):
+                        best = max(best, min(words, q // gcd(h, q)))
+                        if best == words:
+                            return best
+    return best
+
+
 @dataclass(frozen=True)
 class MatrixResidueCoordinates:
     """Free entries of X - X0, in row-major order and least significant first.

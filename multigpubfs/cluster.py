@@ -186,7 +186,7 @@ def _same_host_orbit_devices(peers):
 
 def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orbit, devices, scratch, deadline,
                                     *, dihedral_v2=False, memory_preset="balanced", dihedral_modes=0,
-                                    geometry_by_arm=None, resident_prefix_rows=None):
+                                    geometry_by_arm=None, resident_prefix_rows=None, resident_next_rows=None):
     from ._topspin import FrontierUnavailable, admit_frontier
     from .distributed_launch import preflight_execution_candidates
     from .process_control import ProfileBudgetExpired
@@ -210,6 +210,8 @@ def _preflight_execution_candidates(graph, native, env, arm_envs, inventory, orb
     geometry_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
     if resident_prefix_rows:
         geometry_options["resident_prefix_rows"] = resident_prefix_rows
+    if resident_next_rows:
+        geometry_options["resident_next_rows"] = resident_next_rows
     admitted, generic_exclusions = preflight_execution_candidates(
         graph, native, prepare, inventory, deadline, scratch=scratch, **geometry_options,
     )
@@ -1511,7 +1513,7 @@ class Cluster:
                         prepared[key] = dict(prepared[key], **{STATE_ARCHIVE_DISK_ENV: str(quotas[rank])})
                     result = _preflight_execution_candidates(
                         graph, native, env, prepared, live, None, (), self.scratch, end,
-                        memory_preset=configs[key].preset, **recovery_geometry_options(key, configs[key], retained),
+                        memory_preset=configs[key].preset, **recovery_geometry_options(key, configs[key], retained, graph),
                     )
                     reason = result["excluded"].get(key, {}).get("reason", "LIVE_ADMISSION_UNVERIFIED")
                     return result["generic"].get(key) is True, reason

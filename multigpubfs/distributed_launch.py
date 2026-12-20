@@ -399,7 +399,7 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
 
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
-                                   geometry_by_arm=None, resident_prefix_rows=None):
+                                   geometry_by_arm=None, resident_prefix_rows=None, resident_next_rows=None):
     """Check native launch plans before spending a pilot slot."""
     from .capacity_recovery import resident_prefix_refusal
     from .execution_selection import native_execution_admission
@@ -433,7 +433,7 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                         admitted[name] = None
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "REQUESTED_GEOMETRY_MISMATCH"}
                     elif resident_prefix_rows and (refusal := resident_prefix_refusal(
-                            plan, inventory, prepared, resident_prefix_rows)):
+                            plan, inventory, prepared, resident_prefix_rows, resident_next_rows)):
                         admitted[name] = False
                         excluded[name] = refusal
                     elif (name == DENSE_WEIGHTED_INTERVAL_ARM and "ranked_dense" in candidates

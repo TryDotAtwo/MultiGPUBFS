@@ -734,7 +734,13 @@ A full-history device hash retry must fit the already verified prefix.
 The local and cluster planners sum optimistic whole-row capacities from
 the fresh rank plans and live free memory. If even perfect distribution
 cannot fit that prefix, the attempt records `RESIDENT_PREFIX_EXCEEDS_CAPACITY`.
-Passing this check does not predict the next layer. Rolling history,
+For modular matrix actions the planner can also certify a lower bound
+on the ball through the next depth. It checks for a projected coordinate
+whose generators append all digits in a common radix, with invariant
+offsets in arithmetic progression. If that bound exceeds both the retained
+count and the optimistic device capacity, the retry records
+`RESIDENT_NEXT_BALL_EXCEEDS_CAPACITY`. This bound never advances the
+committed depth or replaces a traversal. Rolling history,
 offloaded history and packed affine keys have separate storage contracts.
 After a device allocation or segment budget stop it can also pair a certified
 packed affine key with a mapped index. Each retry needs a fresh admission
