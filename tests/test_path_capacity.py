@@ -211,7 +211,7 @@ def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, 
         output.mkdir()
         return dict(_nearest(), search_confirmed_through_depth=None if len(calls) == 1 else 0,
                     path_packet_plan=dict(world=2, generators=1,
-                                          admitted_queue_rows=2048 if len(calls) == 1 else 512))
+                                          admitted_queue_rows=2048 if len(calls) == 1 else 32))
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
@@ -552,7 +552,7 @@ def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypat
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2"
             return _window(output, 2 if case == "complete" else 0)
         return path_capacity.with_path_packet_geometry(
-            _window(output, len(calls)-1), {"plan": _compact_plan(2, 512, 2)},
+            _window(output, len(calls)-1), {"plan": _compact_plan(2, 64, 2)},
             dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"), 2)
 
     monkeypatch.setattr(launch, "run_graph", run)

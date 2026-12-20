@@ -952,10 +952,10 @@ the retry's index placement and CSR budget. Each external rank refreshes
 its inventory and agrees on the remaining time before launch. An explicit
 queue limit disables this step. A failed admission has no committed layer
 and cannot replace the earlier result. All attempts share the work deadline.
-For nearest search, a retry that runs out of GPU memory during search can
-also go directly to the one-parent limit when its admitted packet is larger.
+The same packet schedule applies after a retry runs out of GPU memory
+during search.
 The deepest confirmed prefix survives a shorter or refused final attempt.
-For a window, the same retry first charges each rank for both retained CSR
+For a window, the same retry first charges each rank for all retained CSR
 generations and refreshes free disk space. It reserves half the free space
 and skips the restart if the remaining quota cannot hold the selected prefix.
 Under a deadline, a prefix already covering the first requested length

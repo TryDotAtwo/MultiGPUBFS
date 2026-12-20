@@ -681,7 +681,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                     type(first_length) is not int or not depth < first_length <= window["max_length"]):
                 return blocked("PRESERVE_WINDOW_OUTPUT_DEADLINE")
 
-            # Keep both generations readable. Only the owner can inspect
+            # Keep all generations readable. Only the owner can inspect
             # its retired files. Refresh free bytes after the second write.
             def disk_vote(i):
                 charge = _retained_lineage(folder / f"rank-{i}", replay["ranks"][i])
@@ -713,7 +713,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
-        reduced = not search_stop and trial == 0 and rows // 2 >= 32 * generator_count
+        reduced = trial == 0 and rows // 2 >= 32 * generator_count
         cap = rows // 2 if reduced else generator_count
         directory = _SHRUNK if reduced else _FLOOR
         folder = Path(output) / directory
