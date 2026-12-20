@@ -1,7 +1,7 @@
 """Certified matrix orbits indexed by the value of a radix word."""
 
 from dataclasses import dataclass
-from itertools import product
+from itertools import combinations, product
 from math import comb, gcd
 
 from .graph_definition import I64_MAX
@@ -15,7 +15,8 @@ class RadixLayers:
     differences: tuple
     projection: tuple
     digit_labels: tuple
-    resets: tuple = ()
+    resets: tuple = ()  # (original label, destination digit)
+    idle: tuple = ()
     backend = "analytic_matrix_radix"
 
     def path_targets(self, targets, check):
@@ -38,35 +39,50 @@ class RadixLayers:
             yield distance, index, target, value
 
     def words(self, value, length, check):
-        yield from self._digit_words(value, length, check)
+        yield from self._suffixes(value, length, 0, check)
         if not self.resets:
             return
-        # Partition by the last reset. Earlier letters are unrestricted,
-        # including further resets. Only the suffix determines the target.
-        alphabet = self.resets + sum(self.digit_labels, ())
-        for suffix_length in range(length - 1, -1, -1):
+        # The last constant action discards an arbitrary prefix. It puts
+        # its own digit in the accumulator before the remaining letters.
+        alphabet = tuple(i for i, _ in self.resets) + self.idle + sum(self.digit_labels, ())
+        for size in range(length - 1, -1, -1):
             check()
-            if value >= len(self.labels) ** suffix_length:
+            if value >= len(self.labels) ** (size + 1):
                 break
-            for suffix in self._digit_words(value, suffix_length, check):
-                for prefix in product(alphabet, repeat=length - suffix_length - 1):
-                    for reset in self.resets:
+            for reset, digit in self.resets:
+                for suffix in self._suffixes(value, size, digit, check):
+                    for prefix in product(alphabet, repeat=length - size - 1):
                         check()
                         yield prefix + (reset,) + suffix
 
-    def _digit_words(self, value, length, check):
-        # Length fixes leading zeros. Distinct values and choices of
-        # original labels produce disjoint words, including after a wrap.
+    def _suffixes(self, value, size, start, check):
+        # With k actual digits the destination is start*b**k + code
+        # modulo the period. Insert identities only for matching codes.
         b = len(self.labels)
-        for code in range(value, b**length, self.domain):
+        span = b ** size
+        for k in range(size, -1, -1):
             check()
-            choices = []
-            for _ in range(length):
-                code, digit = divmod(code, b)
-                choices.append(self.digit_labels[digit])
-            for word in product(*reversed(choices)):
-                check()
-                yield word
+            for code in range((value - start*span) % self.domain, span, self.domain):
+                digits = []
+                for _ in range(k):
+                    code, digit = divmod(code, b)
+                    digits.append(self.digit_labels[digit])
+                digits.reverse()
+                if k == size:
+                    for word in product(*digits):
+                        check()
+                        yield word
+                    continue
+                for positions in combinations(range(size), k):
+                    choices = [self.idle] * size
+                    for pos, labels in zip(positions, digits):
+                        choices[pos] = labels
+                    for word in product(*choices):
+                        check()
+                        yield word
+            if not self.idle:
+                break
+            span //= b
 
     def nearest(self, targets, check):
         best = min(self.path_targets(targets, check), key=lambda x: x[:2], default=None)
@@ -208,19 +224,29 @@ def compile_radix_layers(graph, check):
             labels = tuple(offsets.get(step*j % q) for j in range(b))
             if None in labels or (labels, period) in tried:
                 continue
-            # At rank one a genuine zero digit maps to rank b. When
-            # period == b it already acts as a reset on the whole orbit.
-            # This probe only proposes a split; prove both classes below.
-            resets = ()
-            if period > b and len(groups[origin]) > 1:
-                one = graph.successor(list(origin), labels[1])
-                resets = tuple(label for label in groups[origin]
-                               if tuple(graph.successor(list(one), label)) == origin)
-                reset_ids = set(resets)
-                zeros = tuple(label for label in groups[origin] if label not in reset_ids)
-                if not zeros:
-                    continue
-                labels = (zeros[0],) + labels[1:]
+            # A probe at rank one separates a constant or an identity
+            # from an append. Certify the proposed split on the decoder
+            # below. For period == b all appends already act as constants.
+            one = tuple(graph.successor(list(origin), labels[1]))
+            resets, idle, aliases = [], [], []
+            for digit, representative in enumerate(labels):
+                image = tuple(graph.successor(list(origin), representative))
+                appends = []
+                for label in groups[image]:
+                    check()
+                    probe = tuple(graph.successor(list(one), label))
+                    if digit == 0 and probe == one:
+                        idle.append(label)
+                    elif period > b and probe == image:
+                        resets.append((label, digit))
+                    else:
+                        appends.append(label)
+                aliases.append(tuple(appends))
+            if not all(aliases):
+                continue
+            labels = tuple(ids[0] for ids in aliases)
+            if (labels, period) in tried:
+                continue
             # Interpolation proposes a decoder only. Prove the identities
             # below for the entire sequence before trusting a single count.
             if labels != last_labels:
@@ -242,10 +268,8 @@ def compile_radix_layers(graph, check):
             # Only now is the candidate injective. The remaining identities
             # depend solely on digit order and period. Use the shared deadline.
             tried.add((labels, period))
-            aliases = {ids[0]: tuple(ids) for ids in groups.values()}
-            if resets:
-                aliases[labels[0]] = zeros
-            orbit = RadixLayers(q, period, labels, tuple(diff), projection, tuple(aliases[i] for i in labels), resets)
+            orbit = RadixLayers(q, period, labels, tuple(diff), projection,
+                                tuple(aliases), tuple(resets), tuple(idle))
             # Both sides are integer-valued polynomials of degree <= d.
             # Equality mod q at d+1 consecutive integers implies equality
             # everywhere by forward differences, even over composite rings.
@@ -254,7 +278,10 @@ def compile_radix_layers(graph, check):
                 state = orbit.decode(z)
                 if orbit.decode(z+period) != state:
                     break
-                if any(tuple(graph.successor(list(state), label)) != origin for label in resets):
+                if any(tuple(graph.successor(list(state), label)) != state for label in idle):
+                    break
+                if any(tuple(graph.successor(list(state), label)) != orbit.decode(digit)
+                       for label, digit in resets):
                     break
                 expected = [orbit.decode(b*z+digit) for digit in range(b)]
                 if any(tuple(graph.successor(list(state), label)) != expected[digit]

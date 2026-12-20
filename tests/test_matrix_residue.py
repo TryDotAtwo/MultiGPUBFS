@@ -118,10 +118,13 @@ def test_radix_reset_first_and_repeated_labels_preserve_every_word():
 
     reset = ([0]*8 + [1], 7)
     digits = [([2,0,h, 4*h,4,h, 0,0,1], 7) for h in (0, 1)]
-    moves = [reset, *digits, reset, digits[1]]
+    idle = ([1,0,0, 0,1,0, 0,0,1], 7)
+    one = ([0,0,1, 0,0,1, 0,0,1], 7)
+    moves = [reset, *digits, reset, digits[1], idle, one, idle]
     graph = GraphDefinition.matrix(3, 1, moves, [0, 0, 1])
     plan = compile_radix_layers(graph, lambda: None)
-    assert plan.resets == (0, 3) and plan.layer_sizes() == (1, 1, 2, 3)
+    assert plan.resets == ((0, 0), (3, 0), (6, 1)) and plan.idle == (5, 7)
+    assert plan.layer_sizes() == (1, 1, 2, 3)
     for length in range(5):
         observed = []
         for value in range(7):
