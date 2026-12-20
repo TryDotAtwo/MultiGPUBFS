@@ -444,7 +444,33 @@ def _prefer_replay(first, second, window, target_count, generator_count):
                                   or second["status"] == "COMPLETE" and depth == confirmed)
 
 
-def recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
+def recover_path(first, *, first_phase_seconds, launch, rank=0, **options):
+    """Time whole phase calls without altering the receipts used as restart proofs."""
+    from time import perf_counter
+
+    durations = [first_phase_seconds]
+
+    def measured(folder, plan):
+        started = perf_counter()
+        receipt = launch(folder, plan)
+        durations.append(perf_counter() - started if receipt is not None else None)
+        return receipt
+
+    result = _recover_path(first, launch=measured, rank=rank, **options)
+    history = result.get("path_capacity_recovery")
+    if history is not None and rank == 0:
+        # Rank zero observes collective waits. Summing separate rank clocks
+        # would count concurrent work twice. Replanning is outside these calls.
+        for row, elapsed in zip(history["attempts"], durations, strict=True):
+            row["phase_wall_seconds"] = elapsed
+        selected = history["selected_attempt"]
+        history["phase_wall_seconds_total"] = sum(t for t in durations if t is not None)
+        history["unselected_phase_wall_seconds"] = sum(
+            t for i, t in enumerate(durations) if i != selected and t is not None)
+    return result
+
+
+def _recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
                  generator_count, remaining, launch, window_d_min=None, rank=0, store=None, initial=None):
     """Return a single complete generation of search evidence, never a splice."""
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW

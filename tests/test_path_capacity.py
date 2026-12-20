@@ -226,12 +226,16 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
         history = result.report["path_capacity_recovery"]["nearest"]
         assert [a["search_confirmed_through_depth"] for a in history["attempts"]] == [
             None if scenario == "unprobed" else 0, 1]
+        elapsed = [a["phase_wall_seconds"] for a in history["attempts"]]
+        assert min(elapsed) >= 0 and history["phase_wall_seconds_total"] == sum(elapsed)
+        assert history["unselected_phase_wall_seconds"] == elapsed[0]
     else:
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0
         if scenario == "admission":
             history = result.report["path_capacity_recovery"]["nearest"]
             assert history["selected_attempt"] == 0
             assert history["attempts"][1]["native_path_admission"]["launched"] is False
+            assert history["unselected_phase_wall_seconds"] == history["attempts"][1]["phase_wall_seconds"]
 
 
 @pytest.mark.parametrize("preset, pinned", [
@@ -969,6 +973,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         history = result["path_capacity_recovery"]
         assert history["selected_attempt"] == 1 and history["replay_directory"] == "mapped-index"
         first, second = history["attempts"]
+        assert history["phase_wall_seconds_total"] == first["phase_wall_seconds"] + second["phase_wall_seconds"]
+        assert history["unselected_phase_wall_seconds"] == first["phase_wall_seconds"]
         assert first["native_path_admission"] == dict(phase="window" if window else "nearest", launched=True,
                                                       retired_ranks=2, native_code=code,
                                                       native_phase="segmented-host-memory")

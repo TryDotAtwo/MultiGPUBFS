@@ -2422,8 +2422,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     # Native live tuning may toggle GEMM off whenever its context exists.
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
+   first_phase_started=time.perf_counter()
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)
    if path_targets is not None and capacity is None and native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY')=='1':
+    first_phase_seconds=time.perf_counter()-first_phase_started
     from .path_capacity import recover_path
 
     def replay_path(folder,plan):
@@ -2431,6 +2433,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      return phase(label,shards,capacity,1.0,plan['seconds'],path_replay=dict(plan,folder=folder))
 
     result=recover_path(result,native=native,env=native_env,output=output,window=path_window,
+                        first_phase_seconds=first_phase_seconds,
                         world=world,bidirectional=path_bidirectional,target_count=len(path_targets),
                         generator_count=graph.generator_count,remaining=path_remaining,launch=replay_path,
                         window_d_min=path_window_d_min,rank=rank,store=store,initial=initial_index)

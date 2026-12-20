@@ -263,8 +263,10 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
                 return _path_preflight_stop("WORK_DEADLINE", world, options.get("_path_window"), reason="TIME_LIMIT")
             options = dict(options, max_seconds=seconds)
     first_env = env if initial is None else dict(env, **initial["env"])
+    first_started = perf_counter()
     first = run(output, dict(options, _native_env=first_env, _path_deadline=deadline),
                 retain_proof=keep_nearest)
+    first_phase_seconds = perf_counter() - first_started
 
     def replay(folder, plan):
         seconds = remaining()
@@ -277,6 +279,7 @@ def _launch_native_path(graph, output, *, deadline, window_d_min=None, **options
         return run(folder, request, retain_proof=True)
 
     return recover_path(
+        first_phase_seconds=first_phase_seconds,
         first, native=options["executable"], env=options["_native_env"], output=output,
         window=options.get("_path_window"), world=world, bidirectional=options["_path_bidirectional"],
         target_count=len(options["_path_targets"]), generator_count=graph.generator_count,
