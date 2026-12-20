@@ -952,6 +952,10 @@ the retry's index placement and CSR budget. Each external rank refreshes
 its inventory and agrees on the remaining time before launch. An explicit
 queue limit disables this step. A failed admission has no committed layer
 and cannot replace the earlier result. All attempts share the work deadline.
+For nearest search, a retry that runs out of GPU memory during search can
+also go directly to the one-parent limit when its admitted packet is larger.
+The deepest confirmed prefix survives a shorter or refused final attempt.
+This extra restart does not apply to a window with a retained CSR.
 In a [two-rank test on one host](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40aca9b/docs/acceptance/2026-12-20-path-floor),
 both nearest and window completed after two transient allocation failures.
 The intermediate queue reduced nearest API time from 40.24 to 5.52 seconds.

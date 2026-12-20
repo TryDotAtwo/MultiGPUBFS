@@ -507,8 +507,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         previous_history = original["path_capacity_recovery"]
         history.update(previous_history, mode=history["mode"], initial_mode=previous_history["mode"])
 
+    best = first
+
     def blocked(reason):
-        return dict(first, path_capacity_recovery=dict(history, blocked=reason))
+        return dict(best, path_capacity_recovery=dict(history, blocked=reason))
 
     expected = "SEGMENTED_BATCH_HASH" if nearest else "SEGMENTED_LAYER_BATCH_HASH"
     if not before_seed and (first.get("native_storage") != expected
@@ -624,9 +626,24 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         attempt.update(requested_limits)
         history["attempts"].append(attempt)
         code = replay.get("native_path_admission", {}).get("native_code")
-        if (trial == 2 or code not in DRAINED_PATH_CODES
-                or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count
-                or replay != drained_path_refusal(code, world, plan["window"])):
+        # A completed nearest generation can exhaust its arena after admission.
+        # Its prefix is self-contained. A window would also need a disk budget
+        # for a third live CSR, so only retry those before any CSR was built.
+        search_stop = (
+            nearest and not replay.get("native_path_admission")
+            and replay.get("status") == "INCOMPLETE" and replay.get("stop_reason") == "CUDA_MEMORY"
+            and replay.get("d_min") is None and "search_confirmed_through_depth" in replay
+            and replay.get("path_packet_plan") is not None
+        )
+        if trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count:
+            break
+        if search_stop:
+            if _prefer_replay(best, replay, None, target_count, generator_count):
+                best = replay
+                history["selected_attempt"] = len(history["attempts"]) - 1
+                if history["selected_attempt"] >= 2:
+                    history["selected_directory"] = directory
+        elif code not in DRAINED_PATH_CODES or replay != drained_path_refusal(code, world, plan["window"]):
             break
         rows = _admitted_packet_rows(folder, {**env, **plan["env"]}, world, generator_count, replay)
         seconds = remaining()
@@ -650,7 +667,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
-        reduced = trial == 0 and rows // 2 >= 32 * generator_count
+        reduced = not search_stop and trial == 0 and rows // 2 >= 32 * generator_count
         cap = rows // 2 if reduced else generator_count
         directory = _SHRUNK if reduced else _FLOOR
         folder = Path(output) / directory
@@ -669,8 +686,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:
         return blocked("QUEUE_ONLY_RANK_MEMORY_REFUSAL" if queue_only else "MAPPED_INDEX_RANK_MEMORY_REFUSAL")
-    use_replay = _prefer_replay(first, replay, window, target_count, generator_count)
-    history["selected_attempt"] = len(history["attempts"]) - 1 if use_replay else 0
-    if use_replay and history["selected_attempt"] >= 2:
-        history["selected_directory"] = directory
-    return dict(replay if use_replay else first, path_capacity_recovery=history)
+    if _prefer_replay(best, replay, window, target_count, generator_count):
+        best = replay
+        history["selected_attempt"] = len(history["attempts"]) - 1
+        if history["selected_attempt"] >= 2:
+            history["selected_directory"] = directory
+    return dict(best, path_capacity_recovery=history)
