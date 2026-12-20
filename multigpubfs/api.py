@@ -1673,6 +1673,8 @@ class BfsSession:
                                         and (allow_selected_only or (preset == "maxmemory" and registry is None
                                                                      and not explicit_frontier_environment(env)))
                                         and retain_counts and len(devices) > 1 and resident_inventory
+                                        and len(resident_inventory) == len(devices)
+                                        and all(row.get("nccl_warmed") is True for row in resident_inventory)
                                         and configurations[key].memory.backend == "segmented24"
                                         and end - time.monotonic() >= 10):
                                     settings = prepare[key]()
