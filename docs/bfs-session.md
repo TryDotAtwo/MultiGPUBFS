@@ -279,6 +279,37 @@ difference is quadratic, so its first three values determine all its
 values by finite differences, including for even moduli. The certificate
 proves closure. Only the traversal establishes which ranks are reachable.
 
+To run the example with full state export, choose an unused output directory
+with space for 768 MiB of state data plus metadata and working files.
+
+```python
+from pathlib import Path
+from multigpubfs import GraphDefinition, open_session
+
+q = (1 << 25) + 32
+graph = GraphDefinition.matrix(
+    3, 1, [([2, 0, b, 4*b, 4, b, 0, 0, 1], q) for b in (0, 1)],
+    [0, 0, 1], generator_names=["double", "double + column"],
+)
+root = Path("quadratic-run")
+with open_session(gpus=2, output_root=root / "session") as session:
+    result = session.bfs(graph, preset="maxmemory", save_all_states=True,
+                         output=root / "target")
+    print(result.report["status"], result.layer_sizes)
+    for row in result.report.get("segment_memory_by_rank", []):
+        print(row.get("rank"), row.get("bitmap_coordinate_codec"))
+```
+
+Each word appends binary digits to zero modulo `q`. At depth `d > 0` the
+new values of `x` fill the interval `[2**(d-1), min(2**d, q))` until
+exhaustion. A complete traversal therefore ends at depth 26 with 32 new
+states. The [two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/58ae8e6/docs/acceptance/2026-12-20-quadratic)
+checked every exported state. With 510 MiB free per RTX 3060 at setup,
+both ranks selected the quadratic codec and completed the traversal in
+12.045 native seconds. The earlier build stopped at depth 24, so the
+comparison establishes a capacity gain only. The example leaves memory
+pressure to the environment and may select a different plan.
+
 Compatible segmented `balanced` count pilots in an external session use the
 same rank processes. Each launch has its own request, output and packet
 identity. Before another pilot, the coordinator collects live memory and
