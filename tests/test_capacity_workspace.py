@@ -86,6 +86,30 @@ def _workspace_case():
     return arms, report
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
+    arms, report = _workspace_case()
+    for i, row in enumerate(report["segment_memory_by_rank"]):
+        if compact:
+            size = 16 + 1024 * 480
+            row.update(packet_transport=dict(producer_layout="compact_tile", producer_slots=2,
+                                             producer_rows=1024, producer_queue_allocated_bytes=size),
+                       queues_allocated_bytes=2 * size + 8)
+        # Rank zero hits the plan budget. Rank one has only 100 bytes
+        # beyond the device reserve and must release 768 rows per slot.
+        gap = (2 if compact else 6) * 480 * (512 if not i else 767) + 1
+        row["resource_detail"] = dict(reason="segment_budget", completed_depth=1,
+                                      requested_bytes=gap + 100, remaining_budget_bytes=100 if not i else gap + 100,
+                                      device_free_bytes=200 if i else gap + 200, reserve_bytes=100)
+    _, geometry = recovery_portfolio(report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
+                                     save_all_states=False, generators=8)
+    assert geometry["queue_capacity"] == (512 if compact else 256)
+    assert geometry["batch"] == 32
+    assert geometry["segment_deficit_limits"][-1]["rank"] == 1
+    for name in (geometry["candidate"], geometry["mapped_candidate"]):
+        assert arms[name].memory.launch_options["_batch"] == 32
+
+
 @pytest.mark.parametrize("mapped_stopped", [False, True])
 def test_late_hash_observation_can_combine_ram_index_and_smaller_queues(mapped_stopped):
     from multigpubfs.capacity_recovery import extend_hash_workspace

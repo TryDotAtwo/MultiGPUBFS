@@ -499,6 +499,14 @@ can stay at that floor if every rank reporting a memory stop can shrink.
 The retry records `constrained_ranks` and `previous_queue_rows_by_rank`
 in `capacity_recovery.workspace`. All ranks still undergo live admission.
 
+For a segment budget stop, `segment_deficit_limits` records the shortfall
+on each rank with usable allocation data. The retry can shrink rectangular
+queues or compact producer batches beyond the usual halving when this
+would cover the failed allocation. It accounts for the device reserve and
+the remaining plan budget. These estimates describe one allocation only.
+The runtime still checks every subsequent segment and preserves the best
+committed prefix if none of the plans completes.
+
 If the first run stops before reporting usable hash queue sizes, local
 and cluster maxmemory can derive smaller queues from a later attempt.
 An admitted RAM index can be paired with those queues even when its

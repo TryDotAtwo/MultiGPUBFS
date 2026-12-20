@@ -105,6 +105,55 @@ def _storage(key, arm):
             worker.hash_index_vram_bytes, worker.hash_full_history)
 
 
+def _queue_deficit_limits(report, generators, shards):
+    """Price the last failed segment against Queue::new or Queue::compact."""
+    world = report["world"]
+    for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"]):
+        detail = row.get("resource_detail")
+        if (not isinstance(detail, dict) or detail.get("reason") != "segment_budget"
+                or type(detail.get("completed_depth")) is not int
+                or detail.get("completed_depth") != len(report["layer_sizes"]) - 1
+                or any(type(detail.get(k)) is not int or detail[k] < 0 for k in (
+                    "requested_bytes", "remaining_budget_bytes", "device_free_bytes", "reserve_bytes"))):
+            continue
+        available = min(detail["remaining_budget_bytes"],
+                        max(0, detail["device_free_bytes"] - detail["reserve_bytes"]))
+        gap = detail["requested_bytes"] - available
+        if gap <= 0:
+            continue
+        packet = row.get("packet_transport")
+        if packet is not None:
+            if not isinstance(packet, dict) or packet.get("producer_layout") != "compact_tile":
+                continue
+            slots, rows, size = (packet.get(k) for k in (
+                "producer_slots", "producer_rows", "producer_queue_allocated_bytes"))
+            if (any(type(v) is not int or v <= 0 for v in (slots, rows, size))
+                    or slots > 2 or rows % generators or slots * size > row["queues_allocated_bytes"]):
+                continue
+            # Per-slot counts include two status words. Do not credit smaller
+            # TX/RX pools or changes to the number of lookahead slots.
+            stride, remainder = divmod(size - 4 * (world * plan["shards"] + 2), rows)
+            if remainder or stride < 32:
+                continue
+            drop = (gap + slots * stride - 1) // (slots * stride)
+            field, limit = "batch", (rows - drop) // generators
+        else:
+            if plan.get("compact_transport"):
+                continue
+            banks = world * (2 if world == 1 else 3)
+            boxes = banks * plan["shards"]
+            size = row["queues_allocated_bytes"]
+            stride, remainder = divmod(size - 4 * boxes, boxes * row["actual_queue_capacity"])
+            if remainder or stride < 32:
+                continue
+            field = "queue_capacity"
+            limit = ((size - gap) // (banks * shards) - 4) // stride
+        # A queue alone cannot cover a larger gap. Keep throughput for
+        # combinations with host storage instead of forcing a one-row tile.
+        if limit >= (1 if field == "batch" else generators):
+            yield dict(rank=row["rank"], deficit_bytes=gap, field=field, limit=limit)
+
+
 def smaller_hash_geometry(report, arm, generators, env):
     """Propose one smaller queue and producer tile from actual per-rank limits.
 
@@ -131,7 +180,8 @@ def smaller_hash_geometry(report, arm, generators, env):
             or len(plans) != world or len(ranks) != world):
         return None, {"reason": "MISSING_RANK_GEOMETRY"}
     for i, (plan, row) in enumerate(zip(plans, ranks)):
-        if (not isinstance(plan, dict) or not isinstance(row, dict) or row.get("rank") != i
+        if (not isinstance(plan, dict) or not isinstance(row, dict)
+                or type(row.get("rank")) is not int or row["rank"] != i
                 or any(type(n) is not int or n <= 0 for n in (
                     plan.get("shards"), plan.get("batch"), row.get("admitted_batch"),
                     row.get("actual_queue_capacity"), row.get("queues_allocated_bytes")))
@@ -143,6 +193,14 @@ def smaller_hash_geometry(report, arm, generators, env):
                   queue_capacity=min(row["actual_queue_capacity"] for row in ranks))
     # Keep a whole parent even with all children going to a single peer.
     cap = max(generators, before["queue_capacity"] // 2)
+    lanes = memory.launch_options.get("owner_lanes") or 1
+    shards = before["shards"]
+    if shards % 2 == 0 and shards // 2 >= lanes:
+        shards //= 2
+    limits = (list(_queue_deficit_limits(report, generators, shards))
+              if report["reason"] == "RESOURCE_10" else [])
+    compact_reducible = {item["rank"] for item in limits if item["field"] == "batch"
+                         and ranks[item["rank"]]["packet_transport"]["producer_rows"] > generators}
     floor_evidence = {}
     if cap == before["queue_capacity"] and report["reason"] == "RESOURCE_10":
         # An unconstrained peer at the one-parent floor must not veto a
@@ -155,7 +213,7 @@ def smaller_hash_geometry(report, arm, generators, env):
             if (not isinstance(detail, dict) or type(detail.get("completed_depth")) is not int
                     or detail["completed_depth"] != len(report["layer_sizes"]) - 1
                     or detail.get("reason") not in ("segment_budget", *_ALLOCATION_STOPS)
-                    or row["actual_queue_capacity"] <= cap):
+                    or (row["actual_queue_capacity"] <= cap and row["rank"] not in compact_reducible)):
                 return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
             constrained.append(row["rank"])
         if constrained:
@@ -163,11 +221,15 @@ def smaller_hash_geometry(report, arm, generators, env):
                                   previous_queue_rows_by_rank=[r["actual_queue_capacity"] for r in ranks])
     if cap >= before["queue_capacity"] and not floor_evidence:
         return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
-    lanes = memory.launch_options.get("owner_lanes") or 1
-    shards = before["shards"]
-    if shards % 2 == 0 and shards // 2 >= lanes:
-        shards //= 2
     batch = max(1, min(before["batch"] // 2, cap // generators))
+    if limits:
+        for item in limits:
+            if item["field"] == "batch":
+                batch = min(batch, item["limit"])
+            else:
+                cap = min(cap, item["limit"])
+        batch = min(batch, cap // generators)
+        floor_evidence["segment_deficit_limits"] = limits
     options = dict(memory.launch_options, shards=shards, _batch=batch, queue_capacity=cap)
     proposed = replace(arm, memory=replace(memory, launch_options=options, reason="SMALLER_HASH_WORKSPACE"),
                        alternatives=())
