@@ -263,9 +263,10 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
   if bridge is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
   expected=bridge.certificate()
   codec='matrix-structural-affine-v1'
- elif adapter in ('matrix-residue','matrix-residue-span'):
-  from .matrix_residue import compile_matrix_residue
-  coordinates=compile_matrix_residue(graph,span=adapter=='matrix-residue-span')
+ elif adapter in ('matrix-residue','matrix-residue-span','matrix-quadratic'):
+  from .matrix_residue import compile_matrix_residue,compile_quadratic_projection
+  coordinates=(compile_quadratic_projection(graph) if adapter=='matrix-quadratic'
+               else compile_matrix_residue(graph,span=adapter=='matrix-residue-span'))
   if coordinates is None:raise RuntimeError('BITMAP_MATRIX_RESIDUE_CERTIFICATE_UNAVAILABLE')
   expected=coordinates.certificate()
   codec=adapter+'-v1'
@@ -776,7 +777,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    from .permutation_coordinates import BINARY_MATRIX_RANK_MAX_WIDTH
 
    adapter=strategy_source.get(DENSE_AFFINE_ENV,'0')
-   if adapter not in ('0','matrix','matrix-structural','matrix-residue','matrix-residue-span'):
+   if adapter not in ('0','matrix','matrix-structural','matrix-residue','matrix-residue-span','matrix-quadratic'):
     raise ValueError('BITMAP_AFFINE_MATRIX_ADAPTER_MISMATCH')
    if adapter!='0':
     affine_matrix_adapter=adapter
@@ -1004,6 +1005,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if (affine_matrix_adapter=='matrix-residue'
        and capabilities.get('bitmap_dense_matrix_residue_v1') is not True):
     raise RuntimeError('BITMAP_MATRIX_RESIDUE_NATIVE_ABI_MISSING')
+   if (affine_matrix_adapter=='matrix-quadratic'
+       and capabilities.get('bitmap_dense_matrix_quadratic_v1') is not True):
+    raise RuntimeError('BITMAP_MATRIX_QUADRATIC_NATIVE_ABI_MISSING')
    if (affine_matrix_adapter=='matrix-residue-span'
        and capabilities.get('bitmap_dense_matrix_residue_span_v1') is not True):
     raise RuntimeError('BITMAP_MATRIX_RESIDUE_SPAN_NATIVE_ABI_MISSING')

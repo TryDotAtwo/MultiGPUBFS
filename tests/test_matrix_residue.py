@@ -17,7 +17,8 @@ def fixture():
                                   [2, 1, 0, 0, 1, 0], generator_names=["add", "sub", "alias", "loop"])
 
 
-def test_authorize_only_direct_resident_archive_with_matching_native_capability(monkeypatch):
+@pytest.mark.parametrize("quadratic", [False, True])
+def test_authorize_only_direct_resident_archive_with_matching_native_capability(monkeypatch, quadratic):
     from time import monotonic
     from multigpubfs import generic_session, memory_admission as ma
     from multigpubfs.launch import _check_affine_matrix_receipt
@@ -25,9 +26,12 @@ def test_authorize_only_direct_resident_archive_with_matching_native_capability(
 
     q = (1 << 25) + 32
     graph = GraphDefinition.matrix(2, 1, [([2, bit, 0, 1], q) for bit in (0, 1)], [0, 1])
+    if quadratic:
+        graph = GraphDefinition.matrix(
+            3, 1, [([2, 0, b, 4*b, 4, b, 0, 0, 1], q) for b in (0, 1)], [0, 0, 1])
     ranks = [dict(device=i, free_bytes=640 << 20, additional_reserve_bytes=256 << 20,
                   cold_additional_reserve_bytes=2 << 30, nccl_warmed=True) for i in range(2)]
-    codec = ma.MATRIX_RESIDUE_COORDINATES
+    codec = ma.MATRIX_QUADRATIC if quadratic else ma.MATRIX_RESIDUE_COORDINATES
     caps = {k: True for k in (
         ma.BITMAP_AFFINE_ABI, ma.BITMAP_MIXED_WIDE_ABI, "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
         "permutation_bitmap_position_orbits_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
@@ -43,10 +47,17 @@ def test_authorize_only_direct_resident_archive_with_matching_native_capability(
     assert candidate({"MGBFS_DENSE_PRODUCT_RANK": "0"}) is None
     arm = candidate({})
     assert arm.rank_domain == q and arm.recipe.generation == "direct"
-    assert arm.memory.workers.affine_coordinates == "matrix-residue"
+    assert arm.memory.workers.affine_coordinates == codec.worker_value
+    if quadratic:
+        assert arm.recipe.certificate["curvature"] == [0, 1, 0]
     assert arm.recipe.certificate["pivot_columns"] == [0]
     assert arm.recipe.certificate["move_deltas"] == [[0], [1]]
     assert arm.recipe.certificate["move_linear"] == [[[2]], [[2]]]
+    catalog = ma.automatic_coordinate_arms(
+        graph, "maxmemory", dict(caps, bitmap_dense_matrix_quadratic_v1=True,
+                                 bitmap_dense_matrix_residue_v1=True),
+        {}, {}, lambda: ranks, compact_allowed=True, save_all_states=True)
+    assert [a.recipe.candidate for a in catalog] == [codec.candidate]
     key = arm.recipe.candidate
     opts = dict(native="native", devices=[0, 1], prepare={key: lambda: {}}, preset="maxmemory",
                 deadline=monotonic() + 60, save_all_states=True)
@@ -66,10 +77,10 @@ def test_authorize_only_direct_resident_archive_with_matching_native_capability(
     assert resident_coordinate_plan({key: direct}, {key: True}, enough, **opts) is None
     receipts = [dict(bitmap_coordinate_codec=codec.receipt_codec, bitmap_domain=q,
                      bitmap_affine_coordinates=arm.recipe.certificate) for _ in ranks]
-    _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)
-    receipts[1]["bitmap_affine_coordinates"] = dict(arm.recipe.certificate, modulus=7)
+    _check_affine_matrix_receipt(graph, receipts, codec.worker_value, {}, caps)
+    receipts[1]["bitmap_affine_coordinates"] = dict(arm.recipe.certificate, **({"curvature": [0, 0, 0]} if quadratic else {"modulus": 7}))
     with pytest.raises(RuntimeError, match="RECEIPT_MISMATCH"):
-        _check_affine_matrix_receipt(graph, receipts, "matrix-residue", {}, caps)
+        _check_affine_matrix_receipt(graph, receipts, codec.worker_value, {}, caps)
 
 
 def test_balanced_direct_probe_requires_the_live_certificate_and_respects_smaller_domains():

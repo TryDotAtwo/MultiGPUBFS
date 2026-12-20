@@ -377,7 +377,12 @@ MATRIX_RESIDUE_SPAN = DenseCoordinateCodec(
     "affine_coordinates", "matrix-residue-span-v1", "CERTIFIED_FREE_MODULAR_SUBMODULE",
     "bitmap_affine_coordinates", "matrix-residue-span",
 )
-RESIDUE_COORDINATES = (MATRIX_RESIDUE_COORDINATES, MATRIX_RESIDUE_SPAN)
+MATRIX_QUADRATIC = DenseCoordinateCodec(
+    "ranked_dense_matrix_quadratic", "bitmap_dense_matrix_quadratic_v1", DENSE_AFFINE_ENV,
+    "affine_coordinates", "matrix-quadratic-v1", "CERTIFIED_QUADRATIC_PROJECTION",
+    "bitmap_affine_coordinates", "matrix-quadratic",
+)
+RESIDUE_COORDINATES = (MATRIX_RESIDUE_COORDINATES, MATRIX_RESIDUE_SPAN, MATRIX_QUADRATIC)
 AFFINE_NATIVE_COORDINATES = (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES, *RESIDUE_COORDINATES)
 AFFINE_LAYOUT_COORDINATES = tuple(
     DenseCoordinateCodec(
@@ -1354,6 +1359,10 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
             coordinates = None if bridge is None else bridge.coordinates
         elif adapter == "matrix":
             coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
+        elif adapter == "matrix-quadratic":
+            from .matrix_residue import compile_quadratic_projection
+
+            coordinates = compile_quadratic_projection(graph, deadline=deadline)
         elif adapter in ("matrix-residue", "matrix-residue-span"):
             from .matrix_residue import compile_matrix_residue
 
@@ -1413,6 +1422,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         return reject("MATRIX_STRUCTURAL_CERTIFICATE_REFUSED", detail=str(error))
     if (coordinates is None or not 1 < coordinates.domain < 1 << 64
             or not 1 <= len(coordinates.basis) <= 63):
+        if codec is MATRIX_QUADRATIC:
+            return reject("NO_CERTIFIED_QUADRATIC_PROJECTION")
         if codec is MATRIX_RESIDUE_SPAN:
             return reject("NO_SMALLER_CERTIFIED_FREE_SUBMODULE")
         return reject("NO_CLOSED_MODULAR_BOX" if residue else "NO_NATIVE_AFFINE_HULL_CERTIFICATE")
@@ -1454,13 +1465,17 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         if not direct or any(env.get(key) == "1" for key in (DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)):
             return reject("MODULAR_BOX_DIRECT_ABI_REQUIRED")
         if diagnostics is not None:
-            diagnostics.update(reachability=("CLOSED_SUBMODULE_NOT_FULL_ORBIT_CERTIFICATE"
+            diagnostics.update(reachability=("CLOSED_CURVE_NOT_FULL_ORBIT_CERTIFICATE"
+                                             if codec is MATRIX_QUADRATIC else
+                                             "CLOSED_SUBMODULE_NOT_FULL_ORBIT_CERTIFICATE"
                                              if codec is MATRIX_RESIDUE_SPAN else "CLOSED_BOX_NOT_FULL_ORBIT_CERTIFICATE"),
                                native_coordinate_certificate=certificate)
         width, digits = len(coordinates.origin), len(coordinates.basis)
         # One canonical symbol, source metadata and the complete tagged
         # transition program. Native admission charges the remaining workspace.
         metadata = 8 + 4 * (6 + width + digits + width * digits)
+        if codec is MATRIX_QUADRATIC:
+            metadata += 4 * width
         return _coordinate_dense_catalog(
             graph, preset, codec, coordinates, capabilities, env, ranks, direct=True,
             save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
@@ -1623,6 +1638,16 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             arms.append(arm)
     for codec in AFFINE_NATIVE_COORDINATES:
         status = {}
+        # A quadratic projection needs q rows. An already available
+        # one-digit matrix box/span has no more rows and a cheaper decoder.
+        if (codec is MATRIX_QUADRATIC and graph.action_kind == "matrix"
+                and env.get(DENSE_AFFINE_ENV) is None
+                and any(a.rank_domain == graph._data["action"]["generators"][0]["modulo"]
+                        and a.memory.workers.affine_coordinates in ("matrix-residue", "matrix-residue-span")
+                        for a in arms)):
+            if diagnostics is not None:
+                diagnostics[codec.candidate] = dict(status="EXCLUDED", reason="NO_SMALLER_RESIDUE_DOMAIN")
+            continue
         arm = automatic_affine_coordinates(
             graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
             compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
@@ -2918,7 +2943,7 @@ class WorkerPlan:
     cyclic_phase: Literal["0", "1"] | None = None
     prime_phase_span: Literal["0", "1"] | None = None
     affine_coordinates: Literal["matrix", "cyclic", "permutation", "matrix-structural",
-                                "matrix-residue", "matrix-residue-span"] | None = None
+                                "matrix-residue", "matrix-residue-span", "matrix-quadratic"] | None = None
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None

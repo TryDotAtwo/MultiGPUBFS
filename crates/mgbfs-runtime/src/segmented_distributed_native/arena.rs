@@ -464,7 +464,11 @@ impl SegmentedDistributedBfs {
             let affine_binary = AffineRank::binary_requested()?;
             let affine_sparse = AffineRank::sparse_requested()?;
             let residue_span = affine_adapter == Some("matrix-residue-span");
-            let residue = affine_adapter == Some("matrix-residue") || residue_span;
+            let quadratic = affine_adapter == Some("matrix-quadratic");
+            if quadratic && !crate::segmented_strategy::bitmap_dense_matrix_quadratic_abi_ready() {
+                return Err("BITMAP_MATRIX_QUADRATIC_NATIVE_ABI_MISSING".into());
+            }
+            let residue = affine_adapter == Some("matrix-residue") || residue_span || quadratic;
             if residue {
                 if residue_span
                     && !crate::segmented_strategy::bitmap_dense_matrix_residue_span_abi_ready()
@@ -512,7 +516,7 @@ impl SegmentedDistributedBfs {
             let affine_code = match affine_adapter {
                 None => 0u64,
                 Some("matrix" | "matrix-residue" | "matrix-residue-span") => 1,
-                Some("matrix-structural") => 1,
+                Some("matrix-structural" | "matrix-quadratic") => 1,
                 Some("cyclic") => 2,
                 Some("permutation") => 3,
                 _ => unreachable!(),
@@ -532,7 +536,8 @@ impl SegmentedDistributedBfs {
                     << 23)
                 | (affine_code << 24)
                 | (u64::from(affine_layout.is_some()) << 26)
-                | (u64::from(affine_adapter == Some("matrix-structural")) << 27)
+                // Bits 27 and 30 together identify the quadratic residue decoder.
+                | (u64::from(affine_adapter == Some("matrix-structural") || quadratic) << 27)
                 | (u64::from(affine_binary) << 28)
                 | (u64::from(affine_sparse) << 29)
                 | (u64::from(residue) << 30)

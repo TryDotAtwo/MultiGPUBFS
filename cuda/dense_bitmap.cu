@@ -442,11 +442,11 @@ __device__ __noinline__ bool unrank_affine(BitmapDeviceDomain domain, uint64_t r
         uint32_t digits[64];
         if (!bitmap_affine_digits(domain, rank, digits)) return false;
         const uint32_t m=domain.counts[1],kind=domain.counts[3],k=domain.counts[4];
-        if(kind<2){
+        if(kind<2||kind==4){
             for(uint32_t j=0;j<m;++j){
                 uint32_t value=0;if(!bitmap_affine_coordinate(domain,digits,j,&value))return false;
                 if(kind==1&&value>=k)return false;
-                output.write(j,kind==0?int64_t(value):domain.symbols[value]);
+                output.write(j,kind==1?domain.symbols[value]:int64_t(value));
             }
         }else if(kind==3){
             for(uint32_t j=0;j<domain.elements;++j){uint32_t value=0;if(!bitmap_matrix_structural_physical_value(domain,digits,j,&value))return false;output.write(j,int64_t(value));}
@@ -1040,6 +1040,7 @@ extern "C" int mgbfs_dense_bitmap_xor_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_cyclic_phase_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_prime_phase_span_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_coordinates_abi_v1() { return 1; }
+extern "C" int mgbfs_dense_bitmap_matrix_quadratic_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_matrix_structural_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_layout_abi_v1() { return 1; }
 extern "C" int mgbfs_dense_bitmap_affine_binary_abi_v1() { return 1; }

@@ -282,8 +282,10 @@ __device__ inline bool bitmap_matrix_structural_shape(const BitmapDeviceDomain& 
 __device__ inline bool bitmap_affine_shape(const BitmapDeviceDomain& domain) {
  if(!domain.counts||!domain.symbols||!domain.elements||domain.elements>256||!domain.total)return false;
  const uint32_t p=domain.counts[0],m=domain.counts[1],r=domain.counts[2],kind=domain.counts[3];
- if(p<2||p>=(1u<<31)||(!m&&kind!=3)||m>256||r>=64||r>m||kind>3||domain.counts[5]!=6+m+r+r*m+(domain.distinct==bitmap_affine_layout_flag?r*r:0))return false;
+ if(p<2||p>=(1u<<31)||(!m&&kind!=3)||m>256||r>=64||r>m||kind>4||domain.counts[5]!=6+m+r+r*m+(domain.distinct==bitmap_affine_layout_flag?r*r:0))return false;
  if((kind<2&&m!=domain.elements)||(kind==1&&(!domain.counts[4]||domain.counts[4]>p))||(kind==2&&domain.counts[4]!=domain.elements))return false;
+ if(kind==4&&(m!=domain.elements||m>64||r!=1||domain.counts[4]!=0||
+             domain.distinct!=bitmap_affine_coordinates_flag))return false;
  if(kind==3&&!bitmap_matrix_structural_shape(domain))return false;
  uint64_t size=1;for(uint32_t i=0;i<r;++i){if(size>UINT64_MAX/p)return false;size*=p;}
  return size==domain.total;
@@ -300,6 +302,13 @@ __device__ inline bool bitmap_affine_coordinate(const BitmapDeviceDomain& domain
  const uint32_t* origin=domain.counts+6;const uint32_t* basis=origin+m+r;
  if(column>=m||origin[column]>=p)return false;*value=origin[column];
  for(uint32_t i=0;i<r;++i){const uint32_t coefficient=basis[i*m+column];if(coefficient>=p)return false;*value=bitmap_affine_addmul(*value,digits[i],coefficient,p);}
+ if(domain.counts[3]==4){
+  const uint32_t b=domain.counts[domain.counts[5]+column];
+  if(b>=p)return false;
+  // Reduce before multiplying by b. Each product is below 2^62.
+  const uint64_t z=digits[0];
+  *value=bitmap_affine_addmul(*value,b,uint32_t(z*(z+p-1)%p),p);
+ }
  return true;
 }
 #include "bitmap_matrix_structural.cuh"
@@ -307,7 +316,7 @@ template<class A>
 __device__ inline bool bitmap_affine_physical_coordinate(const BitmapDeviceDomain& domain,const A& a,uint32_t row,uint32_t column,uint32_t* value){
  const uint32_t p=domain.counts[0],kind=domain.counts[3],k=domain.counts[4];
  if(kind==3)return bitmap_matrix_structural_coordinate(domain,a,row,column,value);
- if(kind<2){const int64_t symbol=a.value(row,column);if(kind==0){if(symbol<0||uint64_t(symbol)>=p)return false;*value=uint32_t(symbol);return true;}uint32_t code=0;while(code<k&&domain.symbols[code]!=symbol)++code;if(code==k)return false;*value=code;return true;}
+ if(kind<2||kind==4){const int64_t symbol=a.value(row,column);if(kind!=1){if(symbol<0||uint64_t(symbol)>=p)return false;*value=uint32_t(symbol);return true;}uint32_t code=0;while(code<k&&domain.symbols[code]!=symbol)++code;if(code==k)return false;*value=code;return true;}
  const uint32_t* meta=domain.counts+domain.counts[5]+3*column;const uint32_t n=meta[0];
  for(uint32_t phase=0;phase<p;++phase){bool equal=true;for(uint32_t i=0;i<n;++i){const uint32_t position=domain.counts[meta[1]+i];if(position>=domain.elements)return false;if(a.value(row,position)!=domain.symbols[meta[2]+(i+phase)%n]){equal=false;break;}}if(equal){*value=phase;return true;}}
  return false;

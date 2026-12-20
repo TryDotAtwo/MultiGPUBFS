@@ -137,7 +137,7 @@ impl PackedAffine {
             }
             let (axis, table) = match &out.coordinates.physical {
                 Physical::Canonical => (Some(position), None),
-                Physical::Residue | Physical::ResidueSpan => {
+                Physical::Residue | Physical::ResidueSpan | Physical::Quadratic(_) => {
                     return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH")
                 }
                 Physical::Alphabet(symbols) => (Some(position), Some(symbols.clone())),

@@ -12,6 +12,8 @@ mod binary;
 mod layout;
 #[path = "affine_packed.rs"]
 mod packed;
+#[path = "matrix_quadratic.rs"]
+mod quadratic;
 #[path = "matrix_residue_span.rs"]
 mod residue_span;
 #[path = "affine_sparse.rs"]
@@ -30,6 +32,7 @@ enum Physical {
     // Same physical i64 layout, but no field or orbit certificate.
     Residue,
     ResidueSpan,
+    Quadratic(Vec<u32>),
     Structural(structural::MatrixStructure),
     Alphabet(Vec<i64>),
     Phases {
@@ -257,6 +260,7 @@ impl AffineRank {
         match std::env::var("MGBFS_DENSE_AFFINE_COORDINATES").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
             Ok("matrix") => Ok(Some("matrix")),
+            Ok("matrix-quadratic") => Ok(Some("matrix-quadratic")),
             Ok("matrix-residue") => Ok(Some("matrix-residue")),
             Ok("matrix-residue-span") => Ok(Some("matrix-residue-span")),
             Ok("matrix-structural") => Ok(Some("matrix-structural")),
@@ -270,6 +274,9 @@ impl AffineRank {
         // structural model's much smaller affine ambient / packed HASH key.
         if graph.start.len() > MAX_WIDTH {
             return Err("BITMAP_AFFINE_PHYSICAL_WIDTH_LIMIT");
+        }
+        if adapter == "matrix-quadratic" {
+            return Self::from_coordinates(quadratic::compile(graph)?);
         }
         if matches!(adapter, "matrix-residue" | "matrix-residue-span") {
             let coordinates =
@@ -765,7 +772,10 @@ impl AffineCoordinates {
         })
     }
     pub(crate) fn full_orbit(&self) -> bool {
-        if matches!(self.physical, Physical::Residue | Physical::ResidueSpan) {
+        if matches!(
+            self.physical,
+            Physical::Residue | Physical::ResidueSpan | Physical::Quadratic(_)
+        ) {
             return false;
         }
         self.move_linear.iter().all(|m| {
@@ -779,6 +789,7 @@ impl AffineCoordinates {
             Physical::Canonical => "matrix-left-gx",
             Physical::Residue => "matrix-residue",
             Physical::ResidueSpan => "matrix-residue-span",
+            Physical::Quadratic(_) => "matrix-quadratic",
             Physical::Structural(_) => "matrix-structural",
             Physical::Alphabet(_) => "permutation-symbols",
             Physical::Phases { .. } => "cyclic-complete-local-tables",
@@ -794,14 +805,22 @@ impl AffineCoordinates {
                 *value = addmul(*value, digit, coefficient, self.prime);
             }
         }
+        if let Physical::Quadratic(curvature) = &self.physical {
+            let z = digits[0];
+            let term = addmul(0, z, z + self.prime - 1, self.prime);
+            for (v, &b) in x.iter_mut().zip(curvature) {
+                *v = addmul(*v, b, term, self.prime);
+            }
+        }
         Ok(x)
     }
     pub(crate) fn decode_digits(&self, digits: &[u32]) -> Result<Vec<i64>, &'static str> {
         let x = self.ambient_digits(digits)?;
         match &self.physical {
-            Physical::Canonical | Physical::Residue | Physical::ResidueSpan => {
-                Ok(x.into_iter().map(i64::from).collect())
-            }
+            Physical::Canonical
+            | Physical::Residue
+            | Physical::ResidueSpan
+            | Physical::Quadratic(_) => Ok(x.into_iter().map(i64::from).collect()),
             Physical::Structural(model) => model.decode(&x, self.prime),
             Physical::Alphabet(symbols) => x
                 .into_iter()
@@ -827,7 +846,10 @@ impl AffineCoordinates {
     fn physical_coordinates(&self, state: &[i64]) -> Result<Vec<u32>, &'static str> {
         let x: Vec<u32> = match &self.physical {
             Physical::Structural(model) => model.encode(state, self.prime)?,
-            Physical::Canonical | Physical::Residue | Physical::ResidueSpan => state
+            Physical::Canonical
+            | Physical::Residue
+            | Physical::ResidueSpan
+            | Physical::Quadratic(_) => state
                 .iter()
                 .map(|&v| {
                     if v >= 0 && v < i64::from(self.prime) {
@@ -966,6 +988,7 @@ impl AffineCoordinates {
     fn source_device_layout(&self, layout: Option<&layout::Layout>) -> (Vec<i64>, Vec<u32>, u32) {
         let (kind, k, symbols) = match &self.physical {
             Physical::Canonical | Physical::Residue | Physical::ResidueSpan => (0, 0, vec![0]),
+            Physical::Quadratic(_) => (4, 0, vec![0]),
             Physical::Structural(model) => (3, model.physical_width() as u32, vec![0]),
             Physical::Alphabet(symbols) => (1, symbols.len() as u32, symbols.clone()),
             Physical::Phases { start, .. } => (2, start.len() as u32, start.clone()),
@@ -986,6 +1009,9 @@ impl AffineCoordinates {
         }
         metadata[5] = metadata.len() as u32;
         let mut symbols = symbols;
+        if let Physical::Quadratic(curvature) = &self.physical {
+            metadata.extend(curvature);
+        }
         if let Physical::Structural(model) = &self.physical {
             metadata.extend(model.metadata());
         }
@@ -1018,9 +1044,17 @@ impl AffineRank {
     }
     pub(crate) fn describe(&self) -> serde_json::Value {
         let mut value = serde_json::json!({"origin":self.origin,"pivot_columns":self.pivot_columns,"basis":self.basis,"move_linear":self.move_linear,"move_deltas":self.move_deltas,"domain":self.size,"adapter":self.adapter(),"full_reachable_orbit_certified":self.full_orbit()});
-        if matches!(self.physical, Physical::Residue | Physical::ResidueSpan) {
+        if matches!(
+            self.physical,
+            Physical::Residue | Physical::ResidueSpan | Physical::Quadratic(_)
+        ) {
             value["modulus"] = self.prime.into();
-            value["domain_kind"] = if matches!(self.physical, Physical::ResidueSpan) {
+            if let Physical::Quadratic(curvature) = &self.physical {
+                value["curvature"] = serde_json::json!(curvature);
+            }
+            value["domain_kind"] = if matches!(self.physical, Physical::Quadratic(_)) {
+                "closed-quadratic-curve".into()
+            } else if matches!(self.physical, Physical::ResidueSpan) {
                 "closed-free-submodule".into()
             } else {
                 "closed-modular-box".into()
@@ -1047,6 +1081,8 @@ impl AffineRank {
             "matrix-residue-v1"
         } else if matches!(self.physical, Physical::ResidueSpan) {
             "matrix-residue-span-v1"
+        } else if matches!(self.physical, Physical::Quadratic(_)) {
+            "matrix-quadratic-v1"
         } else {
             "affine-coordinates-v1"
         }
@@ -1124,6 +1160,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn quadratic_projection_matches_original_labels_and_device_metadata() {
+        for q in [12u32, 17, (1 << 25) + 32] {
+            let mut moves: Vec<_> = [0i64, 1, 1]
+                .into_iter()
+                .map(|b| MatrixGeneratorV2 {
+                    matrix: vec![2, 0, b, 4 * b, 4, b, 0, 0, 1],
+                    modulo: q,
+                })
+                .collect();
+            let graph = make_graph(
+                vec![0, 0, 1],
+                GraphAction::Matrix {
+                    rows: 3,
+                    cols: 1,
+                    generators: moves.clone(),
+                },
+            );
+            let plan = AffineRank::compile(&graph, "matrix-quadratic").unwrap();
+            assert_eq!(plan.size(), u64::from(q));
+            assert!(!plan.full_orbit());
+            let (_, meta, codec) = plan.device_layout();
+            assert_eq!(codec, DEVICE_CODEC);
+            assert_eq!(meta[3], 4);
+            assert_eq!(&meta[meta[5] as usize..], &[0, 1, 0]);
+            assert_eq!(plan.describe()["curvature"], serde_json::json!([0, 1, 0]));
+            assert!(plan.rank(&[0, 1, 1]).is_err());
+            let program = plan.transition_program().unwrap();
+            for x in (0..q.min(17)).chain([q - 1]) {
+                let id = u64::from(x);
+                let state = plan.unrank(id).unwrap();
+                assert_eq!(state, vec![id as i64, (id * id % u64::from(q)) as i64, 1]);
+                assert_eq!(plan.rank(&state).unwrap(), id);
+                for label in 0..moves.len() {
+                    assert_eq!(
+                        plan.unrank(step(&program, label, id)).unwrap(),
+                        graph.successor(&state, label).unwrap()
+                    );
+                }
+            }
+            moves.push(MatrixGeneratorV2 {
+                matrix: vec![1, 0, 0, 1, 1, 0, 0, 0, 1],
+                modulo: q,
+            });
+            let bad = make_graph(
+                vec![0, 0, 1],
+                GraphAction::Matrix {
+                    rows: 3,
+                    cols: 1,
+                    generators: moves,
+                },
+            );
+            assert!(AffineRank::compile(&bad, "matrix-quadratic").is_err());
+        }
+    }
     fn make_graph(start: Vec<i64>, action: GraphAction) -> GraphDefinitionV2 {
         let count = match &action {
             GraphAction::Permutation { generators, .. } => generators.len(),
