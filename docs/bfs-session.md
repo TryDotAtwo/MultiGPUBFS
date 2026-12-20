@@ -829,8 +829,15 @@ The result reports `analytic_marker_path`, `marker_start_position` and
 `marker_end_position`.
 This is a host-side certificate. It gives no GPU traversal rate.
 
-The selector tries at most 16 positions with a 100 ms planning allowance
-inside the query deadline. Failure to lift a word proves no impossibility.
+The selector tries up to 16 single positions. If a projected word misses
+the full target, the selector can trace a mismatched position backwards
+through the word and track that source occurrence alongside the first.
+Each refinement excludes that failed assignment while preserving every
+valid solution. The joint search keeps at most eight positions and inserts
+at most 8,192 new tuples across refinements. Both stages share a 100 ms
+planning allowance inside the query deadline. The lists
+`marker_start_positions` and `marker_end_positions` describe the complete
+projection. Failure to lift a word proves no impossibility.
 The ordinary search remains eligible. With automatic `maxmemory`, a
 `window` query can reuse this proof for its distance phase. In that case
 `distance_backend` identifies the proof. The native CSR phase still
