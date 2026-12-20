@@ -109,6 +109,7 @@ class LocalPilotResult:
         self.output = output
         self.started = False
         self.retained = None
+        self._first_counts_digest = None
         self._quota_graph = None
         self._direct_counts = None
         self.layouts = {}
@@ -123,6 +124,8 @@ class LocalPilotResult:
             return
         if (target / "states.json").is_file():
             self._retain(key, target, report)
+            if layout_graph is not None:
+                self._first_counts_digest = layout_graph.digest()
 
     def _capture_layout(self, graph, key, target, report):
         """Keep at most one pair of complete local coordinate outputs."""
@@ -246,18 +249,33 @@ class LocalPilotResult:
     def _winner(self, selection):
         from hashlib import sha256
 
-        from .execution_selection import _FULL_REASONS
+        from .execution_selection import _FULL_REASONS, _seconds
 
         key = selection.get("selected")
         pair = selection.get("completed_layout_screen") or {}
-        if (key not in self.layouts or key not in (pair.get("canonical"), pair.get("layout"))
-                or selection.get("scope") != "FULL_BFS"
-                or selection.get("final_round_skipped") != "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"
+        if (selection.get("scope") != "FULL_BFS"
                 or selection.get("requested_result_contract", "LAYER_COUNTS") != "LAYER_COUNTS"
                 or selection.get("pilot_result_contract") == "STATE_ARCHIVE"):
             return None
-        digest, held, report = self.layouts[key]
         trials = [r for r in selection.get("attempts", ()) if r["candidate"] == key]
+        if (key in self.layouts and key in (pair.get("canonical"), pair.get("layout"))
+                and selection.get("final_round_skipped") == "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"):
+            digest, held, report = self.layouts[key]
+        elif self.retained and self.retained[0] == key and self._first_counts_digest:
+            # A mean across rounds or a different invocation of this recipe
+            # cannot identify the generation still on disk.
+            _, held, report = self.retained
+            digest = self._first_counts_digest
+            times = selection.get("compared_seconds") or {}
+            elapsed = _seconds(report.get("bfs_seconds"))
+            if (selection.get("timing_basis") != "native_seconds" or "external_trial" in report
+                    or selection.get("balanced_reference") != key or len(times) < 2
+                    or not elapsed or times.get(key) != elapsed or len(trials) != 1
+                    or trials[0].get("native_seconds") != elapsed or "external_trial" in trials[0]
+                    or trials[0].get("reason") != report.get("reason")):
+                return None
+        else:
+            return None
         if (len(trials) != 1 or trials[0].get("reused_full_pilot") or trials[0].get("comparison_excluded")
                 or trials[0].get("scope") != "FULL_BFS" or report.get("reason") not in _FULL_REASONS
                 or trials[0].get("layer_sizes") != selection.get("matched_layer_sizes")

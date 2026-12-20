@@ -208,6 +208,31 @@ def test_small_selection_moves_one_complete_output_and_cannot_replay_old_states(
     assert json.loads((output / "states.json").read_text()) == {"current": [[2, 1]]}
 
 
+def test_local_measured_first_counts_identify_one_full_launch(tmp_path):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    graph = SimpleNamespace(digest=lambda: "same-graph")
+    report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 2],
+                  graph_digest=graph.digest(), states_sha256=sha256(b"{}").hexdigest(), bfs_seconds=0.3)
+    trial = dict(candidate="current", native_seconds=0.3, reason=report["reason"],
+                 scope="FULL_BFS", layer_sizes=[1, 2])
+    selected = dict(status="MEASURED", selected="current", balanced_reference="current",
+                    timing_basis="native_seconds", compared_seconds={"current": 0.3, "other": 0.5},
+                    scope="FULL_BFS", matched_layer_sizes=[1, 2], attempts=[trial])
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+        folder = tmp_path / "first"
+        folder.mkdir()
+        (folder / "states.json").write_bytes(b"{}")
+        pilot.capture("current", folder, report, layout_graph=graph)
+        assert pilot.publish(dict(selected, attempts=[trial, trial])) is None
+        assert pilot.publish(dict(selected, timing_basis="two_round_mean_native_seconds")) is None
+        assert pilot.publish(dict(selected, scope="MATCHED_PREFIX")) is None
+        assert pilot.publish(selected) == report
+        assert (pilot.output / "states.json").read_bytes() == b"{}"
+
+
 def test_measured_layout_can_only_publish_its_own_intact_current_counts(tmp_path):
     from hashlib import sha256
     from types import SimpleNamespace
