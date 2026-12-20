@@ -1052,7 +1052,7 @@ python -m scripts.benchmark_segmented_presets --n 13 --devices 0,1 \
   --registry-evidence --output /path/outside/checkout/s13
 ```
 
-`pair-1/profile/registry.json` and its `evidence/` directory are written after complete terminal verification, physical VRAM sampling on every rank and a slowdown at or below 4Г—. The exporter checks that the reduction in sampled peak exceeds the measured baseline drift. Read `pair-1/comparison.json` for the export status and SHA-256 pin. Use `--pressure-mib` for a held allocation. Profiles measured under that pressure are eligible only under the corresponding `MGBFS_PROFILE_PRESSURE_NAMESPACE=cuda_warmed_allocation:<bytes>`.
+`pair-1/profile/registry.json` and its `evidence/` directory are written after complete terminal verification, physical VRAM sampling on every rank and a full traversal within the applicable slowdown limit. The ordinary limit is 4x. Up to 10x is allowed only when the maximum candidate peak, including per-device baseline drift, is at most half the reference peak. A full-run peak cannot justify the higher limit for a shorter window. Read `pair-1/comparison.json` for the export status and SHA-256 pin. Use `--pressure-mib` for a held allocation. Profiles measured under that pressure are eligible only under the corresponding `MGBFS_PROFILE_PRESSURE_NAMESPACE=cuda_warmed_allocation:<bytes>`.
 
 Combine catalogs exported by independent runs with `multigpubfs profiles merge --registry registry.json --evidence-dir evidence --from run-profile/registry.json run-profile/evidence`. Repeat `--from` to add more bundles. The command checks the evidence for every resulting entry, and `profiles publish-github` publishes the combined catalog under a new SHA-256 pin.
 

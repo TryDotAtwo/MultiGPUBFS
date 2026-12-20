@@ -46,6 +46,23 @@ def test_exactly_four_is_allowed_and_full_and_window_independently_exclude():
     assert result["s13_depths_34_44"]["status"] == bench.EXCLUDED
 
 
+def test_half_peak_tier_is_scoped_to_full_verified_work_after_drift():
+    reference, candidate = _leg(), _leg(layer_seconds=5, bfs_seconds=1000)
+    for run, peak in ((reference, 1000), (candidate, 500)):
+        run["profile_vram_sampling"] = dict(scope=bench.NVML_SCOPE, samples=5,
+                                            baseline_bytes_by_rank=[100], peak_bytes_by_rank=[peak])
+    pair = bench.compare_pair(reference, candidate, 13, 0)
+    assert bench._aggregate_comparisons([pair], bench.WITHIN_BOUND) == {
+        "full": bench.HALF_WITHIN, "s13_depths_34_44": bench.EXCLUDED}
+    candidate["bfs_seconds"] = 1001
+    assert bench.compare_pair(reference, candidate, 13, 0)["full"]["status"] == bench.HALF_EXCLUDED
+    candidate["bfs_seconds"] = 500
+    candidate["profile_vram_sampling"]["baseline_bytes_by_rank"] = [101]
+    assert bench.compare_pair(reference, candidate, 13, 0)["full"]["status"] == bench.EXCLUDED
+    candidate["profile_vram_sampling"].pop("baseline_bytes_by_rank")
+    assert bench.compare_pair(reference, candidate, 13, 0)["full"]["status"] == bench.EXCLUDED
+
+
 def test_capacity_completion_is_independent_of_throughput_evidence():
     reference = _leg(depth=20)
     reference.update(status="INCOMPLETE", reason="RESOURCE_10",

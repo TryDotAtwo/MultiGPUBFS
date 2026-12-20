@@ -8,6 +8,7 @@ import threading
 
 
 MIB = 1 << 20
+NVML_SCOPE = "device-wide NVML used bytes, including the pressure holder and CUDA contexts"
 
 
 class _NvmlMemory(ct.Structure):
@@ -127,7 +128,7 @@ class BenchmarkGpus:
                 call("nvmlDeviceGetHandleByUUID", gpu["uuid"].encode("ascii"), ct.byref(handle))
             baseline = read()
             result = {
-                "scope": "device-wide NVML used bytes, including the pressure holder and CUDA contexts",
+                "scope": NVML_SCOPE,
                 "sample_interval_seconds": interval,
                 "samples": 0,
                 "baseline_bytes_by_rank": baseline,

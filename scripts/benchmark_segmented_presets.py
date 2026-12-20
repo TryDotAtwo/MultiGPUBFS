@@ -13,10 +13,10 @@ import time
 
 if __package__:
     from .segmented_acceptance_oracle import verify_output
-    from .segmented_benchmark_gpu import BenchmarkGpus, MIB, _nvidia_smi
+    from .segmented_benchmark_gpu import BenchmarkGpus, MIB, NVML_SCOPE, _nvidia_smi
 else:
     from segmented_acceptance_oracle import verify_output
-    from segmented_benchmark_gpu import BenchmarkGpus, MIB, _nvidia_smi
+    from segmented_benchmark_gpu import BenchmarkGpus, MIB, NVML_SCOPE, _nvidia_smi
 
 
 S13_WINDOW = (34, 44)
@@ -24,6 +24,8 @@ BUILD_KEYS = ("native_sha256", "cuda_library_sha256", "python_runtime_sha256")
 UNVERIFIED = "UNVERIFIED"
 WITHIN_BOUND = "VERIFIED_WITHIN_4X"
 EXCLUDED = "EXCLUDED_ABOVE_4X"
+HALF_WITHIN = "VERIFIED_WITHIN_10X_HALF_PEAK"
+HALF_EXCLUDED = "EXCLUDED_ABOVE_10X_HALF_PEAK"
 
 
 def _time(value):
@@ -154,6 +156,40 @@ def _capacity_bracket(completions, failures):
     return {"complete": completed, "vram_limited": failed}
 
 
+def _guarded_peaks(runs):
+    reference, candidate = (run["profile_vram_sampling"] for run in runs)
+    free = [[gpu["free_bytes"] for gpu in leg[boundary]["devices"]]
+            for leg in runs for boundary in ("before", "after")]
+    drift = [max(max(samples) - min(samples), abs(left - right))
+             for samples, left, right in zip(zip(*free, strict=True),
+                                             reference["baseline_bytes_by_rank"],
+                                             candidate["baseline_bytes_by_rank"], strict=True)]
+    guarded = max(peak + extra for peak, extra in zip(candidate["peak_bytes_by_rank"], drift, strict=True))
+    return max(reference["peak_bytes_by_rank"]), guarded, drift
+
+
+def _half_peak(runs):
+    from multigpubfs.preset_policy import maxmemory_slowdown_limit
+
+    devices = runs[0]["before"]["devices"]
+    if len({gpu["uuid"] for gpu in devices}) != len(devices):
+        return False
+    for run in runs:
+        row = run.get("profile_vram_sampling") or {}
+        if (row.get("scope") != NVML_SCOPE
+                or row.get("error") or type(row.get("samples")) is not int or row["samples"] <= 0):
+            return False
+        for field in ("baseline_bytes_by_rank", "peak_bytes_by_rank"):
+            values = row.get(field)
+            if (not isinstance(values, list) or len(values) != len(devices)
+                    or any(type(x) is not int or x < 0 for x in values)):
+                return False
+        if any(p <= b for p, b in zip(row["peak_bytes_by_rank"], row["baseline_bytes_by_rank"])):
+            return False
+    peak, guarded, _ = _guarded_peaks(runs)
+    return maxmemory_slowdown_limit(peak, guarded) == 10
+
+
 def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced", "maxmemory")):
     reason = _same_context(reference, candidate, tolerance_bytes)
     limit = 4.0 if labels == ("balanced", "maxmemory") else None
@@ -182,6 +218,8 @@ def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced"
         window_reason = "no timed lookups used a snapshot in depths 34-44"
 
     full = _ratio(*(run.get("bfs_seconds") for run in runs), full_reason, limit=limit)
+    if limit is not None and full["status"] == EXCLUDED and _half_peak(runs):
+        full["status"] = HALF_WITHIN if full["slowdown"] <= 10 else HALF_EXCLUDED
     # An unfinished run has no full-run timing. Its measured time can still
     # exclude a recipe which has already used more than the full 4× allowance.
     if (limit is not None and reason is None and full["status"] == UNVERIFIED
@@ -231,13 +269,18 @@ def _aggregate_comparisons(comparisons, verified):
     aggregate = {}
     for scope in ("full", "s13_depths_34_44"):
         evidence = [pair[scope] for pair in comparisons]
-        if any(
+        if any(item["status"] == HALF_EXCLUDED for item in evidence):
+            aggregate[scope] = HALF_EXCLUDED
+        elif any(
             item["status"] == EXCLUDED or item.get("exclusion", {}).get("status") == EXCLUDED
             for item in evidence
         ):
             aggregate[scope] = EXCLUDED
         elif evidence and all(item["status"] == verified for item in evidence):
             aggregate[scope] = verified
+        elif verified == WITHIN_BOUND and evidence and all(
+                item["status"] in (WITHIN_BOUND, HALF_WITHIN) for item in evidence):
+            aggregate[scope] = HALF_WITHIN
         else:
             aggregate[scope] = UNVERIFIED
     return aggregate
@@ -510,8 +553,8 @@ def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices
     from multigpubfs.profile_registry import export_profiles
 
     full = comparison["full"]
-    if full["status"] != WITHIN_BOUND:
-        return {"status": full["status"], "reason": full["reason"] or "paired full traversal exceeded 4×"}
+    if full["status"] not in (WITHIN_BOUND, HALF_WITHIN):
+        return {"status": full["status"], "reason": full["reason"] or "paired full traversal exceeded its limit"}
     if legs["balanced"].get("profile_network") != legs["maxmemory"].get("profile_network"):
         return {"status": UNVERIFIED, "reason": "effective NCCL overrides differ across preset runs"}
     nccl = legs["balanced"].get("profile_nccl_library_sha256")
@@ -560,18 +603,11 @@ def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices
         if nccl and isinstance(topology, dict):
             report["runtime_identity"]["nccl_library_sha256"] = nccl
         receipts[label] = report
-    reference, candidate = (legs[label]["profile_vram_sampling"] for label in ("balanced", "maxmemory"))
-    free_at_boundaries = [[gpu["free_bytes"] for gpu in leg[boundary]["devices"]]
-                          for leg in legs.values() for boundary in ("before", "after")]
-    drift = [max(max(samples) - min(samples), abs(left - right))
-             for samples, left, right in zip(zip(*free_at_boundaries, strict=True),
-                                             reference["baseline_bytes_by_rank"],
-                                             candidate["baseline_bytes_by_rank"], strict=True)]
-    reference_peak = max(reference["peak_bytes_by_rank"])
+    candidate = legs["maxmemory"]["profile_vram_sampling"]
+    reference_peak, guarded_peak, drift = _guarded_peaks((legs["balanced"], legs["maxmemory"]))
     candidate_peak = max(candidate["peak_bytes_by_rank"])
     # Device-wide peaks include unrelated resident bytes. Give the candidate
     # the largest measured boundary drift on each physical GPU before comparing maxima.
-    guarded_peak = max(peak + extra for peak, extra in zip(candidate["peak_bytes_by_rank"], drift, strict=True))
     drift_evidence = {"boundary_vram_drift_bytes_by_rank": drift,
                       "maxmemory_peak_gap_after_drift_bytes": reference_peak - guarded_peak}
     if reference_peak > candidate_peak and reference_peak <= guarded_peak:
