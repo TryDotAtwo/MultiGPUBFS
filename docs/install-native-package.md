@@ -19,7 +19,7 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@4a2d33cdfeb0ca1aa017932bb0f1696ebbbbe0af"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@ff5b0a8af0b8ad5a13950bb31b4bf0ab30f0cc3b"
 python -m pip install "multigpubfs[cayleypy]==0.2.0.dev45"
 ```
 
@@ -34,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The command above pins `4a2d33c`. For a different source revision,
+The command above pins `ff5b0a8`. For a different source revision,
 use its full commit ID in the Git URL or install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
@@ -131,7 +131,7 @@ to the universal build preserves separately pinned target pairs.
 The installed package metadata and resolved native manifest
 record the Python package, native CLI and CUDA source revisions separately.
 
-The dedicated SM86 pair supports the [quadratic state export example](bfs-session.md#quadratic-state-export).
+The dedicated SM86 pair and the [universal build](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/native-runtime-universal-20261220-r16) both include the codec for the [quadratic state export example](bfs-session.md#quadratic-state-export).
 The [two RTX 3060 measurements](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/58ae8e6/docs/acceptance/2026-12-20-quadratic)
 used Python revision `4ce2b63`. Later Python changes include archive publication
 and pilot reuse. Check the rank reports for the codec actually executed.
