@@ -3292,6 +3292,18 @@ def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_progr
         assert selection._completion_reason("balanced", push, (1, 9), native, wall, "LAYER_COUNTS", 0) is None
 
 
+def test_capacity_counts_shortcut_requires_all_resident_ranks():
+    import multigpubfs.execution_selection as module
+
+    def reason(flags):
+        return module._completion_reason(
+            "maxmemory", "current", (1, 1048604), .1, .15, "LAYER_COUNTS",
+            evidence={"pilot_launch_mode": "resident", "pilot_communicator_reused_by_rank": flags})
+
+    assert reason([True, True]) == module._CAPACITY_COMPLETIONS["LAYER_COUNTS"]
+    assert reason([True, False]) is None
+
+
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
 @pytest.mark.parametrize("fault", [None, "different-owner", "different-batch", "wrong-action"])
 def test_compiled_xor_pull_requires_the_same_push_geometry_and_committed_policy(preset, fault):

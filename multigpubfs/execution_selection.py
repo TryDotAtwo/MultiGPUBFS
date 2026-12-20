@@ -1450,6 +1450,10 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     cheap_archive = (contract == "STATE_ARCHIVE" and external_trial is None
                      and candidate == "current" and sum(sizes) <= 1 << 19
                      and native is not None and native <= 1)
+    if (preset == "maxmemory" and candidate == "current" and external_trial is None
+            and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
+            and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
+        return _CAPACITY_COMPLETIONS[contract]
     ratio = 1 if held_external_archive or small_local or cheap_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):

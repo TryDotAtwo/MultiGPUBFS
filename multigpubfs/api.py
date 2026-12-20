@@ -1669,7 +1669,9 @@ class BfsSession:
 
                                 # Reuse an idle, already calibrated exact-exchange group.
                                 # Keep the later coordinate cohort's selection independent.
-                                if (first_probe_pending and key == "current" and allow_selected_only
+                                if (first_probe_pending and key == "current"
+                                        and (allow_selected_only or (preset == "maxmemory" and registry is None
+                                                                     and not explicit_frontier_environment(env)))
                                         and retain_counts and len(devices) > 1 and resident_inventory
                                         and configurations[key].memory.backend == "segmented24"
                                         and end - time.monotonic() >= 10):
