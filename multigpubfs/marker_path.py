@@ -11,21 +11,24 @@ class MarkerWindow:
     roots: tuple
     edges: dict
     count: int
+    exact_count: int | None = None
+    terminal_ids: dict | None = None
     backend = "analytic_marker_window"
 
-    def words(self, length, check):
+    def candidates(self, length, check):
         # The same suffix may be reached by many distinctly labelled prefixes.
         word = []
         def visit(positions, left):
             check()
             if not left:
-                yield tuple(word)
+                yield tuple(word), None if self.terminal_ids is None else self.terminal_ids[positions]
                 return
             for label, child in self.edges[left, positions]:
                 word.append(label)
                 yield from visit(child, left - 1)
                 word.pop()
-        if length == 0 or self.edges[length, self.roots]:
+        if (length == 0 and (self.terminal_ids is None or self.roots in self.terminal_ids)) or (
+                length and self.edges[length, self.roots]):
             yield from visit(self.roots, length)
 
 
@@ -81,8 +84,6 @@ def marker_window(graph, targets, proof, extra, deadline):
                 if suffixes:
                     valid.append((label, child))
                     count += suffixes
-                    if count > limit:
-                        raise TooLarge
             edges[key] = valid
         counts[key] = count
         return count
@@ -91,9 +92,62 @@ def marker_window(graph, targets, proof, extra, deadline):
         total = sum(build(length, roots) for length in range(minimum, maximum + 1))
     except TooLarge:
         return None
-    if not total or total > limit or perf_counter() >= deadline:
+    if not total or perf_counter() >= deadline:
         return None
-    return MarkerWindow(proof, roots, edges, total)
+    if total <= limit:
+        return MarkerWindow(proof, roots, edges, total)
+
+    # Repeated words can share exact suffixes. Keep occurrence positions in
+    # the key because equal symbols can arrive via different permutations.
+    # Count label edges separately even if they lead to the same child.
+    goals = {tuple(target): index for index, target in enumerate(targets)}
+    exact, terminals, memo, nodes = {}, {}, {}, {}
+    gathers = graph.action["generators"]
+    start = (roots, tuple(graph.start))
+    remaining = 4_000_000
+    rows = min(16384, 524288 // graph.state_elements)
+    transitions = 65536
+
+    def refine(left, node):
+        nonlocal remaining, rows, transitions
+        if perf_counter() >= deadline:
+            raise TooLarge
+        key = left, node
+        if key in memo:
+            return memo[key]
+        rows -= 1
+        if rows < 0:
+            raise TooLarge
+        positions, state = node
+        if not left:
+            if state in goals:
+                terminals[node] = goals[state]
+            count = int(node in terminals)
+        else:
+            count = 0
+            valid = []
+            for label, child in edges[left, positions]:
+                transitions -= 1
+                remaining -= graph.state_elements
+                if transitions < 0 or remaining < 0:
+                    raise TooLarge
+                dest = child, tuple(state[i] for i in gathers[label])
+                dest = nodes.setdefault(dest, dest)
+                suffixes = refine(left - 1, dest)
+                if suffixes:
+                    valid.append((label, dest))
+                    count += suffixes
+            exact[key] = valid
+        memo[key] = count
+        return count
+
+    try:
+        accepted = sum(refine(length, start) for length in range(minimum, maximum + 1))
+    except TooLarge:
+        return None
+    if not accepted or perf_counter() >= deadline:
+        return None
+    return MarkerWindow(proof, start, exact, total, accepted, terminals)
 
 
 @dataclass(frozen=True)

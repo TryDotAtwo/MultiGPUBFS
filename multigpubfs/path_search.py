@@ -1242,11 +1242,16 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
         distance, _, _, _ = proof.nearest(targets, check)
         report.update(proof.evidence(), projected_word_count=product.count,
                       distance_backend=proof.backend)
+        if product.exact_count is not None:
+            report["exact_window_word_count"] = product.exact_count
         _prepare_analytic_path_output(distance, report, writer)
         ids = {target: index for index, target in targets}
         for length in range(distance, report["max_length"] + 1):
             check()
-            for word in product.words(length, check):
+            for word, terminal in product.candidates(length, check):
+                if terminal is not None:
+                    writer.add(terminal, word)
+                    continue
                 state = graph.start
                 for label in word:
                     check()

@@ -841,7 +841,12 @@ projection. Failure to lift a word proves no impossibility.
 For `window`, the selector can also build a bounded table of possible
 suffixes indexed by the tracked positions and the exact remaining length.
 `analytic_marker_window` keeps distinct generator IDs, including loops,
-and replays every surviving word on the full input before writing it.
+and checks the full input before writing. For small windows it replays
+each candidate. When replay would exceed the work limit, the selector
+can share continuations at equal full states, tracked positions and
+remaining lengths. Each labelled edge is retained. In this case
+`exact_window_word_count` counts all valid words even if an output limit
+stops the writer. It does not certify that the words were written.
 `projected_word_count` counts candidates before this final check.
 Only a successful flush advances `completed_through_length`.
 

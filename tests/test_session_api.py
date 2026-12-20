@@ -31,6 +31,25 @@ def test_nearest_marker_bound_and_full_word(tmp_path, copies):
     assert proof.labels == (0, 1) and proof.extra_positions == (2,)
 
 
+def test_marker_window_many_labels_shared_suffixes(tmp_path):
+    start = list(range(128))
+    shift = start[1:] + [0]
+    swap = [1, 0, *start[2:]]
+    graph = GraphDefinition.permutation([shift] * 8 + [swap, swap, start], start)
+    goal = start[9:] + start[:9]
+    goal[0], goal[1] = goal[1], goal[0]
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[goal], goal_mode="window", direction="forward",
+                               extra_steps=1, max_paths=5, preset="maxmemory")
+        assert result.report["backend"] == "analytic_marker_window"
+        assert result.report["exact_window_word_count"] == 8**9 * 2 * (1 + 11)
+        assert result.status == "INCOMPLETE" and result.report["d_min"] == 10
+        assert result.report["completed_through_length"] is None
+        words = {tuple(row["generator_ids"]) for row in result.iter_paths()}
+        assert len(words) == 5
+        assert all(len(w) == 10 and max(w[:-1]) < 8 and w[-1] in (8, 9) for w in words)
+
+
 def test_marker_distance_survives_suffix_table_limit():
     from time import perf_counter
     from multigpubfs.path_search import _select_analytic_path
