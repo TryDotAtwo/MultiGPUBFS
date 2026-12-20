@@ -161,17 +161,20 @@ def test_slow_verified_prefix_can_exclude_without_promising_a_full_timing():
     candidate.update(status="INCOMPLETE", reason="DEADLINE")
     full = bench.compare_pair(reference, candidate, 13, 0)["full"]
     assert full["status"] == bench.UNVERIFIED and full["slowdown"] is None
-    assert full["exclusion"]["status"] == bench.EXCLUDED
-    assert full["exclusion"]["slowdown_lower_bound"] == 4.01
+    assert full["slowdown_lower_bound"] == 4.01 and "exclusion" not in full
+    assert bench._aggregate_comparisons(
+        [bench.compare_pair(reference, candidate, 13, 0)], bench.WITHIN_BOUND)["full"] == bench.UNVERIFIED
+    candidate["bfs_seconds"] = 1001
     comparison = bench.compare_pair(reference, candidate, 13, 0)
+    assert comparison["full"]["exclusion"]["slowdown_lower_bound"] == 10.01
     aggregate = bench._aggregate_comparisons([comparison], bench.WITHIN_BOUND)
-    assert aggregate["full"] == bench.EXCLUDED
+    assert aggregate["full"] == bench.PREFIX_EXCLUDED
     assert aggregate["s13_depths_34_44"] == comparison["s13_depths_34_44"]["status"]
 
 
-    candidate["bfs_seconds"] = 400
+    candidate["bfs_seconds"] = 1000
     assert "exclusion" not in bench.compare_pair(reference, candidate, 13, 0)["full"]
-    candidate.update(bfs_seconds=401, reason="PROFILE_LAYER_LIMIT")
+    candidate.update(bfs_seconds=1001, reason="PROFILE_LAYER_LIMIT")
     assert "exclusion" not in bench.compare_pair(reference, candidate, 13, 0)["full"]
 
 

@@ -26,6 +26,7 @@ WITHIN_BOUND = "VERIFIED_WITHIN_4X"
 EXCLUDED = "EXCLUDED_ABOVE_4X"
 HALF_WITHIN = "VERIFIED_WITHIN_10X_HALF_PEAK"
 HALF_EXCLUDED = "EXCLUDED_ABOVE_10X_HALF_PEAK"
+PREFIX_EXCLUDED = "PREFIX_ALREADY_ABOVE_10X"
 
 
 def _time(value):
@@ -220,8 +221,8 @@ def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced"
     full = _ratio(*(run.get("bfs_seconds") for run in runs), full_reason, limit=limit)
     if limit is not None and full["status"] == EXCLUDED and _half_peak(runs):
         full["status"] = HALF_WITHIN if full["slowdown"] <= 10 else HALF_EXCLUDED
-    # An unfinished run has no full-run timing. Its measured time can still
-    # exclude a recipe which has already used more than the full 4× allowance.
+    # A prefix cannot certify the full-run peak tier. Only the absolute
+    # ceiling rules out both tiers without assuming anything about later VRAM.
     if (limit is not None and reason is None and full["status"] == UNVERIFIED
             and reference["checks"]["final_two_layers_full_exact_sets_no_duplicates"]
             and candidate.get("status") == "INCOMPLETE"
@@ -229,12 +230,15 @@ def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced"
             and reference["layer_sizes"][:len(candidate["layer_sizes"])] == candidate["layer_sizes"]
             and len(candidate["layer_sizes"]) < len(reference["layer_sizes"])
             and all(_time(run.get("bfs_seconds")) for run in runs)):
+        from multigpubfs.preset_policy import HALF_PEAK_MAXMEMORY_SLOWDOWN
+
         lower_bound = candidate["bfs_seconds"] / reference["bfs_seconds"]
-        if lower_bound > limit:
+        full["slowdown_lower_bound"] = lower_bound
+        if lower_bound > HALF_PEAK_MAXMEMORY_SLOWDOWN:
             full["exclusion"] = {
-                "status": EXCLUDED,
+                "status": PREFIX_EXCLUDED,
                 "slowdown_lower_bound": lower_bound,
-                "basis": "the verified candidate prefix already exceeded the full balanced time allowance",
+                "basis": "the verified prefix exceeded both full traversal time limits",
             }
     capacity = {"status": UNVERIFIED}
     if reason is None and limit is not None:
@@ -271,6 +275,8 @@ def _aggregate_comparisons(comparisons, verified):
         evidence = [pair[scope] for pair in comparisons]
         if any(item["status"] == HALF_EXCLUDED for item in evidence):
             aggregate[scope] = HALF_EXCLUDED
+        elif any(item.get("exclusion", {}).get("status") == PREFIX_EXCLUDED for item in evidence):
+            aggregate[scope] = PREFIX_EXCLUDED
         elif any(
             item["status"] == EXCLUDED or item.get("exclusion", {}).get("status") == EXCLUDED
             for item in evidence
