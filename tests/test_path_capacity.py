@@ -313,6 +313,7 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
 
 @pytest.mark.parametrize("case,world,generators,batch,expected", [
     ("preseed", 2, 2, None, 1024),
+    ("uncapped-preseed", 8, 1, None, 512),
     ("at-cap", 2, 2, 8192, 1024),
     ("device-only", 2, 2, 8192, 1024),
     ("host-recovers", 2, 2, 1, 2),
@@ -331,7 +332,7 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     inventory = [dict(free_bytes=640 << 20, nccl_warmed=True, additional_reserve_bytes=256 << 20,
                       cold_additional_reserve_bytes=2 << 30) for _ in range(world)]
     monkeypatch.setattr(generic_session, "resident_path_inventory", lambda *args: inventory)
-    start = list(range(512))
+    start = list(range(2 if case == "uncapped-preseed" else 512))
     shift = start[1:] + [0]
     graph = GraphDefinition.permutation([shift] + [[1, 0, *start[2:]]] * (generators - 1), start)
     jobs = []
@@ -346,11 +347,11 @@ def test_preselected_queue_retry_uses_real_packet_bound(
             assert not {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES"} & env.keys()
         else:
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
-        jobs.append(int(env["MGBFS_SEGMENT_QUEUE_CAP"]))
+        jobs.append(int(env.get("MGBFS_SEGMENT_QUEUE_CAP", 0)))
         if len(jobs) == 2:
             assert not folder.exists()
             return _nearest(found=True)
-        if case == "preseed":
+        if case in ("preseed", "uncapped-preseed"):
             raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
         folder.mkdir()
         if batch is not None:
@@ -370,14 +371,14 @@ def test_preselected_queue_retry_uses_real_packet_bound(
         assert history["blocked"] == ("PACKET_PLAN_UNVERIFIED" if case == "missing-plan"
                                       else "NO_DISTINCT_PACKET_PLAN")
         return
-    assert jobs == [2048, expected] and history["selected_attempt"] == 1
+    assert jobs == [0 if case == "uncapped-preseed" else 2048, expected] and history["selected_attempt"] == 1
     if device_first:
         assert history["initial_mode"] == "PRESELECT_QUEUE_ONLY"
         assert "requested_hash_host_bytes_per_arena" not in first
         assert ("requested_hash_host_bytes_per_arena" in history["attempts"][1]) == (case == "host-recovers")
         assert (history.get("replay_plan") == "QUEUE_ONLY") == (case == "device-only")
-    assert [a["requested_queue_cap_rows"] for a in history["attempts"]] == jobs
-    if case == "preseed":
+    assert [a.get("requested_queue_cap_rows", 0) for a in history["attempts"]] == jobs
+    if case in ("preseed", "uncapped-preseed"):
         assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
     else:
         assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2}.get(case, 2048)

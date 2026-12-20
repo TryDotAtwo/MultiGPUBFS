@@ -491,8 +491,11 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         if before_seed and not drained:
             # Graph admission failed before any worker ran. There is no
             # queue to measure or launch.json, only the requested bound.
-            requested = initial["env"].get(_QUEUE_CAP)
-            previous = int(requested) if requested is not None else None
+            # A preselected mapped index can have no explicit packet cap.
+            # Reusing the same index with a cap above the normal packet
+            # ceiling would repeat the refused admission unchanged.
+            normal = _normal_packet_rows(world, generator_count)
+            previous = min(normal, int(initial["env"].get(_QUEUE_CAP, normal)))
         else:
             previous = _admitted_packet_rows(output, initial["env"], world, generator_count, first)
             if previous is None:
