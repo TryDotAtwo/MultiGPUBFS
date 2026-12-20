@@ -313,7 +313,7 @@ def compile_quadratic_projection(graph, *, deadline=None, check=None):
     def images(state):
         for g in range(len(moves)):
             budget.charge(width*(n+2))
-            yield tuple(graph.successor(state, g))
+            yield tuple(graph.successor(list(state), g))
 
     # Only search for witnesses. Missing samples never rule out reachability.
     samples = {origin: None}

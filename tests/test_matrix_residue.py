@@ -261,7 +261,7 @@ def test_quadratic_digit_preserves_each_original_label(q):
         state = (x, x*x % q, 1)
         assert plan.decode(x) == state and plan.encode(state) == x
         for g in range(len(actions)):
-            assert list(plan.decode(plan.step(x, g))) == graph.successor(state, g)
+            assert list(plan.decode(plan.step(x, g))) == graph.successor(list(state), g)
     with pytest.raises(ValueError):
         plan.encode((0, 1, 1))
     # Fixes the seed but destroys the curve.
