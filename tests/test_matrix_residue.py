@@ -95,6 +95,23 @@ def test_repeated_short_period_columns_do_not_starve_joint_projection():
     assert plan.domain == 15 and plan.layer_sizes() == (1, 1, 2, 4, 7)
 
 
+def test_radix_aliases_require_agreement_beyond_the_seed():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    moves = [([2,0,h, 0,2,h, 0,0,1], 17) for h in (0, 1)]
+    # Both coordinates agree throughout the orbit. Copying the second
+    # instead of the first changes the matrix but preserves the action.
+    def compile_with(scale):
+        alias = ([0,scale,1, 0,2,1, 0,0,1], 17)
+        graph = GraphDefinition.matrix(3, 1, moves + [alias], [0, 0, 1])
+        return compile_radix_layers(graph, lambda: None)
+
+    plan = compile_with(2)
+    assert plan.domain == 17
+    assert set(plan.words(3, 2, lambda: None)) == {(1, 1), (1, 2), (2, 1), (2, 2)}
+    assert compile_with(3) is None
+
+
 def test_radix_projection_must_recover_hidden_state_at_wrap():
     from multigpubfs.radix_layers import compile_radix_layers
 

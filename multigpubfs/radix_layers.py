@@ -146,17 +146,11 @@ def compile_radix_layers(graph, check):
     width = graph.state_elements
     if width > 64 or len(moves)*n*width > 32768:
         return None
-    groups = {}
-    for label, move in enumerate(moves):
-        check()
-        groups.setdefault((move["modulo"], tuple(move["matrix"])), []).append(label)
-    representatives = tuple(ids[0] for ids in groups.values())
-    b = len(representatives)
-    if not 2 <= b <= 32:
+    if not moves:
         return None
     q = moves[0]["modulo"]
     origin = tuple(graph.start)
-    if q < b or any(not 0 <= x < q for x in origin):
+    if q < 2 or any(not 0 <= x < q for x in origin):
         return None
     for move in moves:
         check()
@@ -164,8 +158,19 @@ def compile_radix_layers(graph, check):
         if move["modulo"] != q or any(sum(map(abs, matrix[i:i+n]))*(q-1) > I64_MAX
                                      for i in range(0, n*n, n)):
             return None
-    images = [tuple(graph.successor(list(origin), i)) for i in representatives]
-    if origin not in images:
+    # Equal seed images only propose aliases. Certify every original label
+    # on the entire decoded orbit before reducing the branching factor.
+    groups = {}
+    for label in range(len(moves)):
+        check()
+        image = tuple(graph.successor(list(origin), label))
+        groups.setdefault(image, []).append(label)
+        if len(groups) > 32:
+            return None
+    images = tuple(groups)
+    representatives = tuple(ids[0] for ids in groups.values())
+    b = len(images)
+    if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.
     # Cache only the last order to keep the host workspace bounded.
@@ -214,9 +219,11 @@ def compile_radix_layers(graph, check):
             for z in range(len(diff)):
                 check()
                 state = orbit.decode(z)
-                if orbit.decode(z+period) != state or any(
-                        tuple(graph.successor(list(state), label)) != orbit.decode(b*z+digit)
-                        for digit, label in enumerate(labels)):
+                if orbit.decode(z+period) != state:
+                    break
+                expected = [orbit.decode(b*z+digit) for digit in range(b)]
+                if any(tuple(graph.successor(list(state), label)) != expected[digit]
+                       for digit, ids in enumerate(orbit.digit_labels) for label in ids):
                     break
             else:
                 # The projection is injective modulo period. Nonnegative word
