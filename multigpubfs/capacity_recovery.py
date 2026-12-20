@@ -105,23 +105,27 @@ def _storage(key, arm):
             worker.hash_index_vram_bytes, worker.hash_full_history)
 
 
+_SEGMENT_BYTES = ("requested_bytes", "remaining_budget_bytes", "device_free_bytes", "reserve_bytes")
+
+
+def _segment_deficit(row, depth):
+    detail = row.get("resource_detail")
+    if (not isinstance(detail, dict) or detail.get("reason") != "segment_budget"
+            or type(detail.get("completed_depth")) is not int or detail["completed_depth"] != depth
+            or ("rank" in detail and detail["rank"] != row.get("rank"))
+            or any(type(detail.get(k)) is not int or detail[k] < 0 for k in _SEGMENT_BYTES)):
+        return None
+    # A retry must restore the reserve before it can fit a new segment.
+    available = min(detail["remaining_budget_bytes"], detail["device_free_bytes"] - detail["reserve_bytes"])
+    return max(0, detail["requested_bytes"] - available)
+
+
 def _queue_deficit_limits(report, generators, shards):
     """Price the last failed segment against Queue::new or Queue::compact."""
     world = report["world"]
     for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"]):
-        detail = row.get("resource_detail")
-        if (not isinstance(detail, dict) or detail.get("reason") != "segment_budget"
-                or type(detail.get("completed_depth")) is not int
-                or detail.get("completed_depth") != len(report["layer_sizes"]) - 1
-                or any(type(detail.get(k)) is not int or detail[k] < 0 for k in (
-                    "requested_bytes", "remaining_budget_bytes", "device_free_bytes", "reserve_bytes"))):
-            continue
-        # Unlike the native allocation check, keep negative headroom here.
-        # A retry must restore the reserve before it can fit a new segment.
-        available = min(detail["remaining_budget_bytes"],
-                        detail["device_free_bytes"] - detail["reserve_bytes"])
-        gap = detail["requested_bytes"] - available
-        if gap <= 0:
+        gap = _segment_deficit(row, len(report["layer_sizes"]) - 1)
+        if not gap:
             continue
         packet = row.get("packet_transport")
         if packet is not None:
@@ -629,7 +633,28 @@ def attempt_record(key, report):
               "packet_capacity_drained")
     rows = report.get("segment_memory_by_rank") or ()
     if rows and all(isinstance(row, dict) and "queues_allocated_bytes" in row for row in rows):
-        attempt["workspace_by_rank"] = [{k: row[k] for k in fields if k in row} for row in rows]
+        snapshots = attempt["workspace_by_rank"] = []
+        plans = report.get("rank_plans")
+        for i, row in enumerate(rows):
+            snapshot = {k: row[k] for k in fields if k in row}
+            snapshots.append(snapshot)
+            if (isinstance(plans, list) and len(plans) == len(rows) and row.get("rank") == i
+                    and isinstance(plans[i], dict)):
+                snapshot["rank_plan"] = {k: plans[i][k] for k in ("shards", "batch", "compact_transport")
+                                         if k in plans[i]}
+            packet = row.get("packet_transport")
+            if isinstance(packet, dict):
+                snapshot["packet_transport"] = {k: packet[k] for k in (
+                    "producer_layout", "producer_slots", "producer_rows", "producer_queue_allocated_bytes")
+                    if k in packet}
+            if attempt["capacity_stop"] == "SEGMENT_MEMORY_BUDGET":
+                gap = _segment_deficit(row, attempt["completed_depth"])
+                if gap is not None:
+                    detail = row["resource_detail"]
+                    snapshot["segment_deficit_bytes"] = gap
+                    snapshot["resource_detail"] = {k: detail[k] for k in (
+                        "reason", "completed_depth", "target_depth", "shard", "descriptor_transient_bytes",
+                        *_SEGMENT_BYTES) if k in detail}
     return attempt
 
 

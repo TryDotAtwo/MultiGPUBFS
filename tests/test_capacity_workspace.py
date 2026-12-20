@@ -88,6 +88,8 @@ def _workspace_case():
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
+    from multigpubfs.capacity_recovery import attempt_record
+
     arms, report = _workspace_case()
     for i, row in enumerate(report["segment_memory_by_rank"]):
         if compact:
@@ -108,6 +110,14 @@ def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
     assert geometry["queue_capacity"] == (512 if compact else 256)
     assert geometry["batch"] == 32
     assert geometry["segment_deficit_limits"][-1]["rank"] == 1
+    saved = attempt_record("current", report)["workspace_by_rank"]
+    assert saved[1]["segment_deficit_bytes"] == gap
+    assert saved[1]["rank_plan"]["shards"] == 1
+    if compact:
+        assert saved[1]["packet_transport"]["producer_rows"] == 1024
+    row["resource_detail"]["completed_depth"] = 0
+    assert saved[1]["resource_detail"]["completed_depth"] == 1
+    assert "segment_deficit_bytes" not in attempt_record("current", report)["workspace_by_rank"][1]
     for name in (geometry["candidate"], geometry["mapped_candidate"]):
         assert arms[name].memory.launch_options["_batch"] == 32
 
@@ -217,6 +227,7 @@ def test_mapped_smaller_queues_require_their_own_live_admission(tmp_path, admitt
     attempts = result["capacity_recovery"]["attempts"]
     if reprice:
         resize = result["capacity_recovery"]["workspace"]["mapped_resize"]
+        assert attempts[2]["workspace_by_rank"][0]["segment_deficit_bytes"] == 192 * 6 * 480
         assert (resize["observed_on"], resize["candidate"], resize["queue_capacity"]) == (
             "hash_index_mapped", combined, 64)
     assert [row.get("completed_depth") for row in attempts] == [1, 1, 2, 3 if admitted else None]

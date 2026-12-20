@@ -513,6 +513,13 @@ shortfall can replace that pending proposal in place. The replacement
 uses the RAM index's observed sizes, requires fresh admission and appears
 as `capacity_recovery.workspace.mapped_resize`. It adds no retry slots.
 
+To inspect a superseded attempt, read `capacity_recovery.attempts[].workspace_by_rank`.
+Each rank retains its queue sizes, available plan and producer fields, and
+the allocation inputs for a matching segment budget stop. The reported
+`segment_deficit_bytes` includes any device reserve shortfall. Missing
+or stale inputs leave the deficit unspecified. This is the gap for the
+failed segment, not a prediction of the remaining traversal size.
+
 If the first run stops before reporting usable hash queue sizes, local
 and cluster maxmemory can derive smaller queues from a later attempt.
 An admitted RAM index can be paired with those queues even when its
