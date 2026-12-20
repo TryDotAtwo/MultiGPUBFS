@@ -1162,7 +1162,13 @@ mod tests {
 
     #[test]
     fn quadratic_projection_matches_original_labels_and_device_metadata() {
-        for (q, stride) in [(12u32, 1), (17, 1), ((1 << 25) + 32, 1), (1024, 5), (1009, 7)] {
+        for (q, stride) in [
+            (12u32, 1),
+            (17, 1),
+            ((1 << 25) + 32, 1),
+            (1024, 5),
+            (1009, 7),
+        ] {
             let mut moves: Vec<_> = [0i64, stride, stride]
                 .into_iter()
                 .map(|b| MatrixGeneratorV2 {

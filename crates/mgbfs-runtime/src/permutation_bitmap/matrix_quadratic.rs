@@ -96,7 +96,8 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
             };
             pair
         };
-        let (Some(&first), Some(&second)) = (values.get(&step), values.get(&((2 * step) % q))) else {
+        let (Some(&first), Some(&second)) = (values.get(&step), values.get(&((2 * step) % q)))
+        else {
             continue;
         };
         let mut slope = Vec::with_capacity(width);

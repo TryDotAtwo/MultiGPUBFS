@@ -15,6 +15,8 @@ class RepackInputs(unittest.TestCase):
 
     def test_delivery_paths_and_native_boundaries(self):
         cases = (
+            ("scripts/segmented_benchmark_gpu.py", True, True),
+            ("scripts/build_count_trace_cli.py", True, True),
             (".github/workflows/check-native-runtime-pairs.yml", False, True),
             ("scripts/validation/installed_affine_packed_consumer.py", False, True),
             ("crates/mgbfs-runtime/src/permutation_bitmap/affine_packed.rs", False, False),

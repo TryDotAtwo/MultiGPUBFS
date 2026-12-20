@@ -71,6 +71,8 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         } or path.as_posix() in {
             "README.md",
             "scripts/benchmark_segmented_presets.py",
+            "scripts/segmented_benchmark_gpu.py",
+            "scripts/build_count_trace_cli.py",
             "scripts/package_runtime_pair.py",
             "scripts/reuse_portable_native.py",
         }:
