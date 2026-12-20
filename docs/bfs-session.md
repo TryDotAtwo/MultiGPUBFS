@@ -838,11 +838,18 @@ at most 8,192 new tuples across refinements. Both stages share a 100 ms
 planning allowance inside the query deadline. The lists
 `marker_start_positions` and `marker_end_positions` describe the complete
 projection. Failure to lift a word proves no impossibility.
-The ordinary search remains eligible. With automatic `maxmemory`, a
-`window` query can reuse this proof for its distance phase. In that case
-`distance_backend` identifies the proof. The native CSR phase still
-processes every original label, and only the writer can mark a length
-complete. Explicit native requests retain both native phases.
+For `window`, the selector can also build a bounded table of possible
+suffixes indexed by the tracked positions and the exact remaining length.
+`analytic_marker_window` keeps distinct generator IDs, including loops,
+and replays every surviving word on the full input before writing it.
+`projected_word_count` counts candidates before this final check.
+Only a successful flush advances `completed_through_length`.
+
+If the table exceeds the time or space limit, ordinary search remains
+eligible. Automatic `maxmemory` can reuse the proof for distance alone.
+In that case `distance_backend` identifies the proof and native CSR
+processes every original label. Explicit native requests retain both
+native phases.
 
 For permutation paths wider than 24 positions, `maxmemory` can number the
 symbols in the start and ordered targets and split each number into bytes.
