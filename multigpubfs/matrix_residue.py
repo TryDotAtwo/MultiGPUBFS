@@ -12,7 +12,7 @@ def radix_ball_floor(graph, depth):
     """Prove a lower bound on distinct states at distance at most depth.
 
     For a row e, write eG = b*e + r_G. If r_G H = r_G for every
-    generator H, then r_G X is constant on the orbit. A column with
+    generator H in the chosen subset, then r_G X is constant on its orbit. A column with
     offsets a + h*{0,...,b-1} therefore projects length-d words to
     C_d + h*{0,...,b**d-1} mod q, for a common C_d. This certifies
     coverage even for a nonunit h. It does not certify injectivity of
@@ -36,24 +36,49 @@ def radix_ball_floor(graph, depth):
     if any(sum(map(abs, m[i:i+n])) * (q-1) > I64_MAX
            for m in matrices for i in range(0, n*n, n)):
         return 0
-    words = min(q, b ** min(depth, q.bit_length()))
+    # A subset of labels already gives a lower bound for the full graph.
+    # Keep the all-label proof first, including projections whose multiplier
+    # is not the visible diagonal entry. Then try disjoint diagonal groups.
+    # Within a group allow duplicate offsets and extra digits. No BFS edge
+    # is dropped by the executor.
+    maximum = min(q, b ** min(depth, q.bit_length()))
     best = 0
     for i in range(n):
-        residuals = [tuple((m[i*n+j] - b*(j == i)) % q for j in range(n)) for m in matrices]
-        if any(sum(r[k]*m[k*n+j] for k in range(n)) % q != r[j]
-               for r in residuals for m in matrices for j in range(n)):
-            continue
-        for col in range(cols):
-            offsets = {sum(r[k]*start[k*cols+col] for k in range(n)) % q for r in residuals}
-            if len(offsets) != b:
+        groups = {}
+        for m in matrices:
+            base = m[i*n+i] % q
+            if 2 <= base <= b:
+                groups.setdefault(base, []).append(m)
+        candidates = [(b, matrices)]
+        candidates.extend((base, group) for base, group in groups.items()
+                          if len(group) >= base and (base != b or len(group) != b))
+        for base, group in candidates:
+            words = min(q, base ** min(depth, q.bit_length()))
+            if words <= best:
                 continue
-            for a in offsets:
-                for second in offsets:
-                    h = (second-a) % q
-                    if h and all((a+h*j) % q in offsets for j in range(2, b)):
-                        best = max(best, min(words, q // gcd(h, q)))
-                        if best == words:
-                            return best
+            residuals = [tuple((m[i*n+j] - base*(j == i)) % q for j in range(n)) for m in group]
+            if any(sum(r[k]*m[k*n+j] for k in range(n)) % q != r[j]
+                   for r in residuals for m in group for j in range(n)):
+                continue
+            for col in range(cols):
+                offsets = {sum(r[k]*start[k*cols+col] for k in range(n)) % q for r in residuals}
+                if len(offsets) < base:
+                    continue
+                for a in offsets:
+                    for second in offsets:
+                        h = (second-a) % q
+                        period = q // gcd(h, q)
+                        if period >= base and period > best and all(
+                                (a+h*j) % q in offsets for j in range(2, base)):
+                            best = min(words, period)
+                            if best == maximum:
+                                return best
+                            if best == words:
+                                break
+                    if best == words:
+                        break
+                if best == words:
+                    break
     return best
 
 

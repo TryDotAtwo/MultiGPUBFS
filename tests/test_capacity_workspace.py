@@ -105,6 +105,27 @@ def test_radix_floor_is_a_ball_bound_even_with_collisions_and_dependent_coordina
     assert radix_ball_floor(GraphDefinition.matrix(4, 1, moves, graph.start), 2) == 0
 
 
+def test_subset_ball_bound_with_reset_and_repeated_digits():
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.matrix_residue import radix_ball_floor
+
+    # The reset breaks the full alphabet recurrence. The two binary digits
+    # alone still witness all residues up to saturation.
+    moves = [([a, b, 0, 1], 17) for a, b in [(2, 1), (0, 0), (2, 0), (2, 1)]]
+    graph = GraphDefinition.matrix(2, 1, moves, [0, 1])
+    reached = {tuple(graph.start)}
+    arms, _ = _workspace_case()
+    for depth in range(1, 6):
+        reached |= {tuple(graph.successor(list(x), g)) for x in reached for g in range(len(moves))}
+        assert radix_ball_floor(graph, depth) == len(reached) == min(17, 2 ** depth)
+    key = "hash_index_mapped"
+    assert recovery_geometry_options(key, arms[key], {"layer_sizes": [1, 1, 2, 4]}, graph) == {
+        "resident_prefix_rows": 8, "resident_next_rows": 16}
+    # Two equal offsets cannot witness both digits.
+    moves[2] = moves[0]
+    assert radix_ball_floor(GraphDefinition.matrix(2, 1, moves, [0, 1]), 4) == 0
+
+
 @pytest.mark.parametrize("external", [False, True])
 def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
     import time
