@@ -430,7 +430,7 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
         calls.append((output, options))
         if len(calls) == 1:
             raise NativeGraphAdmissionError("admission", "GENERIC_DISTRIBUTED_NO_CAPACITY")
-        assert output == calls[0][0]
+        assert output == (calls[0][0] / "packet-floor" if len(calls) == 3 else calls[0][0])
         assert 0 < options["max_seconds"] <= calls[0][1]["max_seconds"]
         if case == "queue-window":
             assert options["_native_env"] == dict(resources, MGBFS_SEGMENT_QUEUE_CAP="2048")
@@ -440,7 +440,12 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
             raise NativeGraphAdmissionError("headroom", "GENERIC_DISTRIBUTED_HEADROOM")
         if case == "floor":
             if len(calls) == 2:
-                raise NativeGraphAdmissionError("capacity", "GENERIC_DISTRIBUTED_NO_CAPACITY")
+                output.mkdir()
+                (output / "launch.json").write_text(json.dumps(dict(plan=_compact_plan(2, 4096, 2))))
+                error = NativeGraphAdmissionError("route", "SEGMENTED_BATCH_ROUTE_ADMISSION")
+                error.drained_rank_output = output.absolute()
+                error.drained_path_devices = (0, 1)
+                raise error
             assert options["_native_env"]["MGBFS_SEGMENT_QUEUE_CAP"] == "2"
         if window:
             assert options["_path_window"] == calls[0][1]["_path_window"] == dict(max_length=2, disk_budget=4096)
@@ -848,9 +853,10 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if scenario == "no_ram" and len(admissions) == 2:
             assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
-        reserve = (2 << 30) if rank_refusal and len(admissions) > 1 else (256 << 20)
+        cold = (rank_refusal and len(admissions) > 1) or (scenario == "floor_window" and len(admissions) == 3)
+        reserve = (2 << 30) if cold else (256 << 20)
         assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(reserve)
-        if before_seed and (len(admissions) == 1 or scenario == "floor_window" and len(admissions) == 2):
+        if before_seed and len(admissions) == 1:
             return subprocess.CompletedProcess(command, 1, "", json.dumps(
                 dict(status="ERROR", error="GENERIC_DISTRIBUTED_NO_CAPACITY")))
         config = dict(graph_digest=graph.digest(), additional_reserve_bytes=reserve,
@@ -885,6 +891,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1")[len(admissions)-1]
         root = Path(command[6])
         root.mkdir()
+        if scenario == "floor_window" and len(jobs) == 1:
+            return failed_worker(command, root)
         if rank_refusal:
             if len(jobs) == 1:
                 return failed_worker(command, root)
@@ -893,7 +901,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if window:
             assert env["MGBFS_SEGMENT_WINDOW_V1"] == "1"
             depth = 1 if before_seed else len(jobs) - 1
-            retained = 0 if rank_refusal else (len(jobs) - 1) * 512
+            retained = 0 if rank_refusal or before_seed else (len(jobs) - 1) * 512
             assert config["path_window"] == dict(max_length=1, disk_budget=4096 - retained)
             receipt = dict(native_storage="SEGMENTED_LAYER_BATCH_HASH", native_exchange="COMPACT_PACKET",
                            native_state_bytes=8, graph_completed_through_depth=depth, layer_rows=[1] * (depth + 1),
@@ -906,14 +914,15 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
 
     def inventory(*args):
-        if rank_refusal and jobs:
+        if (rank_refusal or scenario == "floor_window") and jobs:
             assert resident.worker is None
             resident.worker = "replacement"
             return dict(warm, nccl_warmed=False, additional_reserve_bytes=2 << 30)
         return warm
 
     def exchange(key, vote, *, ranks, deadline):
-        assert key == "production/path-preseed-proof/" and deadline and resident.worker is None
+        label = "path-replay" if scenario == "floor_window" else "production"
+        assert key == label + "/path-preseed-proof/" and deadline and resident.worker is None
         assert (tmp_path / "query" / "failure-evidence" / "summary.json").is_file()
         return [vote, code]
 
@@ -972,10 +981,10 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if before_seed:
             assert history["mode"] == "REPLAN_BEFORE_SEED"
             if scenario == "floor_window":
-                assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[2:]
-                assert "path-replay/config" not in records and "path-floor/config" in records
+                assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[1:]
+                assert "path-replay/config" in records and "path-floor/config" in records
                 assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
-                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query"
+                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / "packet-floor"
                 return
             assert admissions == [None, str(16 << 20)] and jobs == admissions[1:]
             assert "production/config" not in records and "path-replay/config" in records

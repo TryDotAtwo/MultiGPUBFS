@@ -8,6 +8,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 
 _REPLAY = "mapped-index"
 _QUEUE_REPLAY = "queue-only"
+_FLOOR = "packet-floor"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
 _QUEUE_CAP = "MGBFS_SEGMENT_QUEUE_CAP"
@@ -34,7 +35,9 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") in (1, 2):
+    if history.get("selected_attempt") == 2:
+        return Path(root) / _FLOOR
+    if history.get("selected_attempt") == 1:
         directory = _QUEUE_REPLAY if history.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
         if history.get("mode") != _PRESEED or history.get("replay_directory") == directory:
             return Path(root) / directory
@@ -582,8 +585,8 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
     if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
         folder = Path(output) / directory
         history["replay_directory"] = directory
-    # A graph-plan refusal leaves no worker or CSR in this folder. Only
-    # then can we reuse it for one final admission at the full-parent floor.
+    # A graph-plan refusal already tested minimum storage. A launched
+    # generation can instead fail while allocating a larger packet.
     for trial in range(2):
         requested_limits = _requested_limits(plan)
         replay = launch(folder, plan)
@@ -594,20 +597,33 @@ def recover_path(first, *, native, env, output, window, world, bidirectional, ta
         attempt.update(requested_limits)
         history["attempts"].append(attempt)
         code = replay.get("native_path_admission", {}).get("native_code")
-        if (trial or code not in ("GENERIC_DISTRIBUTED_NO_CAPACITY", "GENERIC_VRAM_CAPACITY")
+        if (trial or code not in DRAINED_PATH_CODES
                 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count
-                or replay != _path_preflight_stop(code, world, plan["window"])):
+                or replay != drained_path_refusal(code, world, plan["window"])):
             break
+        rows = _admitted_packet_rows(folder, {**env, **plan["env"]}, world, generator_count, replay)
+        folder = Path(output) / _FLOOR
+        if folder.exists():
+            raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         seconds = remaining()
         if store is not None:
             key = "path-replan/floor"
-            store.put(f"{key}/{rank}", {"seconds": seconds})
+            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows})
             if rank == 0:
-                limits = [store.get(f"{key}/{i}")["seconds"] for i in range(world)]
-                store.put(f"{key}/budget", {"seconds": min((s for s in limits if s is not None), default=None)})
-            seconds = store.get(f"{key}/budget")["seconds"]
+                votes = [store.get(f"{key}/{i}") for i in range(world)]
+                limits = [v["seconds"] for v in votes if v["seconds"] is not None]
+                store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
+                          rows=rows if all(v["rows"] == rows for v in votes) else None))
+            agreed = store.get(f"{key}/budget")
+            seconds, rows = agreed["seconds"], agreed["rows"]
+        if rows is None:
+            return blocked("PACKET_PLAN_UNVERIFIED")
+        attempt["admitted_queue_rows"] = rows
+        if rows <= generator_count:
+            return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
+        history["floor_directory"] = _FLOOR
         plan = dict(plan, seconds=seconds, packet_floor=True,
                     env={**plan["env"], _QUEUE_CAP: str(generator_count)})
     if not nearest:

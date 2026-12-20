@@ -881,7 +881,14 @@ error from one rank is insufficient. Check `native_path_admission.launched`
 and `retired_ranks` in the first attempt. The new attempt uses a separate
 `mapped-index` directory. A worker result with explicit null coverage
 can also qualify. These cases preserve an unconfirmed depth zero.
-Admission and the retry share the remaining work deadline.
+If all retry workers retire before the seed with a confirmed memory
+refusal and their admitted queue exceeded one parent, automatic selection
+can make one final admission request in a separate directory with
+space for exactly one parent's generator labels in the queue. This keeps
+the retry's index placement and CSR budget. Each external rank refreshes
+its inventory and agrees on the remaining time before launch. An explicit
+queue limit disables this step. A failed admission has no committed layer
+and cannot replace the earlier result. All attempts share the work deadline.
 See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
