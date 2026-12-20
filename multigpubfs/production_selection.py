@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 
 class NativeSelectionError(RuntimeError):
     """Keep the original per-candidate diagnostics when no launch is legal."""
@@ -110,6 +112,8 @@ class LocalPilotResult:
         self.started = False
         self.retained = None
         self._first_counts_digest = None
+        self._challenger = None
+        self._challenger_stack = stack.enter_context(ExitStack())
         self._quota_graph = None
         self._direct_counts = None
         self.layouts = {}
@@ -118,6 +122,7 @@ class LocalPilotResult:
         if self.started:
             if layout_graph is not None:
                 self._capture_layout(layout_graph, key, target, report)
+                self._capture_challenger(layout_graph, key, target, report)
             return
         self.started = True
         if report.get("status") != "COMPLETE" or report.get("state_archive") is not None:
@@ -126,6 +131,22 @@ class LocalPilotResult:
             self._retain(key, target, report)
             if layout_graph is not None and report.get("states_sha256"):
                 self._first_counts_digest = layout_graph.digest()
+
+    def _capture_challenger(self, graph, key, target, report):
+        """Keep one additional timed result, independent of the number of pilots."""
+        from .execution_selection import _seconds, _FULL_REASONS
+
+        elapsed = _seconds(report.get("bfs_seconds"))
+        if (not elapsed or report.get("status") != "COMPLETE" or report.get("reason") not in _FULL_REASONS
+                or report.get("state_archive") is not None or not report.get("states_sha256")
+                or "external_trial" in report or key in self.layouts
+                or self.retained and key == self.retained[0]
+                or self._challenger and elapsed >= self._challenger[3]["bfs_seconds"]
+                or not (target / "states.json").is_file()):
+            return
+        self._challenger_stack.close()
+        self._challenger = None
+        self._challenger = (key, graph.digest(), self._hold(target, self._challenger_stack), report)
 
     def _capture_layout(self, graph, key, target, report):
         """Keep at most one pair of complete local coordinate outputs."""
@@ -237,11 +258,12 @@ class LocalPilotResult:
     def _retain(self, key, target, report):
         self.retained = (key, self._hold(target), report)
 
-    def _hold(self, target):
+    def _hold(self, target, stack=None):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        parent = self.stack.enter_context(TemporaryDirectory(prefix=".bfs-first-", dir=self.output.parent))
+        parent = (self.stack if stack is None else stack).enter_context(
+            TemporaryDirectory(prefix=".bfs-first-", dir=self.output.parent))
         held = Path(parent) / "result"
         target.rename(held)
         return held
@@ -261,11 +283,18 @@ class LocalPilotResult:
         if (key in self.layouts and key in (pair.get("canonical"), pair.get("layout"))
                 and selection.get("final_round_skipped") == "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"):
             digest, held, report = self.layouts[key]
-        elif self.retained and self.retained[0] == key and self._first_counts_digest:
+        else:
             # A mean across rounds or a different invocation of this recipe
             # cannot identify the generation still on disk.
-            _, held, report = self.retained
-            digest = self._first_counts_digest
+            if self.retained and self.retained[0] == key and self._first_counts_digest:
+                _, held, report = self.retained
+                digest = self._first_counts_digest
+            elif self._challenger and self._challenger[0] == key:
+                _, digest, held, report = self._challenger
+            elif key in self.layouts:
+                digest, held, report = self.layouts[key]
+            else:
+                return None
             times = selection.get("compared_seconds") or {}
             elapsed = _seconds(report.get("bfs_seconds"))
             if (selection.get("timing_basis") != "native_seconds" or "external_trial" in report
@@ -274,8 +303,6 @@ class LocalPilotResult:
                     or trials[0].get("native_seconds") != elapsed or "external_trial" in trials[0]
                     or trials[0].get("reason") != report.get("reason")):
                 return None
-        else:
-            return None
         if (len(trials) != 1 or trials[0].get("reused_full_pilot") or trials[0].get("comparison_excluded")
                 or trials[0].get("scope") != "FULL_BFS" or report.get("reason") not in _FULL_REASONS
                 or trials[0].get("layer_sizes") != selection.get("matched_layer_sizes")
@@ -329,6 +356,7 @@ class LocalPilotResult:
             raise FileExistsError(self.output)
         held.rename(self.output)
         self.retained = None
+        self._challenger = None
         self._quota_graph = None
         self.layouts.clear()
         selection["production_result_source"] = (

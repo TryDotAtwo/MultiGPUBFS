@@ -233,6 +233,35 @@ def test_local_measured_first_counts_identify_one_full_launch(tmp_path):
         assert (pilot.output / "states.json").read_bytes() == b"{}"
 
 
+def test_local_retains_only_fastest_complete_challenger(tmp_path):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    graph = SimpleNamespace(digest=lambda: "same-graph")
+    times = {"current": 0.5, "second": 0.3, "third": 0.2, "fourth": 0.4}
+    trials = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+        for key, elapsed in times.items():
+            folder = tmp_path / key
+            folder.mkdir()
+            data = json.dumps({"candidate": key}).encode()
+            (folder / "states.json").write_bytes(data)
+            report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 2],
+                          graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest(), bfs_seconds=elapsed)
+            trials.append(dict(candidate=key, scope="FULL_BFS", native_seconds=elapsed,
+                               layer_sizes=[1, 2], reason=report["reason"]))
+            pilot.capture(key, folder, report, layout_graph=graph)
+            if key == "second":
+                retired = pilot._challenger[2]
+        assert not retired.exists()
+        selection = dict(status="MEASURED", selected="third", balanced_reference="third",
+                         timing_basis="native_seconds", compared_seconds=times, scope="FULL_BFS",
+                         matched_layer_sizes=[1, 2], attempts=trials)
+        assert pilot.publish(selection)["bfs_seconds"] == 0.2
+    assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": "third"}
+
+
 def test_measured_layout_can_only_publish_its_own_intact_current_counts(tmp_path):
     from hashlib import sha256
     from types import SimpleNamespace
