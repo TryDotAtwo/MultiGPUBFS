@@ -604,6 +604,8 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
 
 
 def test_hash_alternate_cache_replays_live_capacity_but_refuses_queue_change(tmp_path, monkeypatch):
+    # Exercise the mocked native catalog even on a radix-certifiable fixture.
+    monkeypatch.setattr("multigpubfs.radix_layers.compile_radix_layers", lambda *_: None)
     from contextlib import nullcontext
     from subprocess import CompletedProcess
 
@@ -718,6 +720,8 @@ def test_hash_alternate_cache_replays_live_capacity_but_refuses_queue_change(tmp
 def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     tmp_path, monkeypatch, basis_times_out, archive_without_pilots, owner_cuts_drift,
 ):
+    # Isolate the native geometry competition from analytical shortcuts.
+    monkeypatch.setattr("multigpubfs.radix_layers.compile_radix_layers", lambda *_: None)
     from contextlib import nullcontext
     from subprocess import CompletedProcess
 
@@ -1000,6 +1004,8 @@ def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monke
 def test_archive_profile_reuses_after_output_growth_but_readmits_live_capacity(
     tmp_path, monkeypatch, changed_scope, backend,
 ):
+    # This case measures native archive admission, including its index budget.
+    monkeypatch.setattr("multigpubfs.radix_layers.compile_radix_layers", lambda *_: None)
     from contextlib import nullcontext
     from subprocess import CompletedProcess
     from types import SimpleNamespace

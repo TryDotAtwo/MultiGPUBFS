@@ -43,6 +43,8 @@ def _write_archive(graph, output, report, quota):
     "archive-volume", "archive-free", "archive-quota", "archive-cuts", "archive-legacy",
 ])
 def test_warm_complete_rechecks_only_selected_geometry_before_catalog(tmp_path, monkeypatch, change):
+    # Drive the native cache path even though this fixture also has a closed form.
+    monkeypatch.setattr("multigpubfs.radix_layers.compile_radix_layers", lambda *_: None)
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 8192), ([2, 1, 0, 1], 8192)], [0, 1])
     sizes = [1, *(1 << n for n in range(13))]
     base = memory_admission.TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})

@@ -1037,6 +1037,16 @@ including conditional moves that fix the start.
 
 An analytical state archive has one rank on the coordinator. Its payload, index and finalization reserve also count toward `MGBFS_STATE_ARCHIVE_DISK_BYTES`. If the next layer exceeds the quota, the result reports `INCOMPLETE` with the fully written prefix.
 
+For modular matrix actions, automatic traversal can return
+`analytic_matrix_radix`. The selector tries to reconstruct the state from
+the integer represented by a generator word. It checks periodicity, a
+one-to-one pivot coordinate within the period and every labelled transition
+using finite differences of degree at most eight. A successful proof gives
+the shortest length from the least nonnegative representative. This is a
+CPU calculation. With `save_all_states=True` the coordinator reconstructs
+the original vectors in bounded blocks. Use elapsed API time for this
+output. The reported zero native BFS time cannot be used for GPU throughput.
+
 On a supported compact direct-rank backend, the selector can compare adaptive sender deduplication with the same rank plan. Each rank samples two tiles of real work and changes its policy after committing a layer. The receipt reports whether filtering activated, its first committed source depth, and the number of omitted remote rows.
 
 With compact hash or supported direct-ranked Dense Push, measured generation imbalance can trigger bounded parent transfers between disjoint rank pairs at a layer boundary. The exact visited owners stay fixed. Each rank can stage at most one transfer per layer, and the model charges link delay to both participants. For Dense, the helper receives 64-bit local IDs and expands them in the donor's coordinates. The Dense runtime supports this path with fixed ownership, sender filtering off, and no full state archive. Receipts expose `generation_max_pairs_per_layer` and count parent payload bytes separately from child packets.

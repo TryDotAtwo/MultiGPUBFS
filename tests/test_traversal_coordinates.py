@@ -152,6 +152,8 @@ def test_decode_space_must_fit_original_width(monkeypatch, tmp_path, fault):
 
 
 def test_cluster_publishes_original_cohort_only_after_decode(monkeypatch, tmp_path):
+    # Exercise delegated traversal and publication, not local analytic output.
+    monkeypatch.setattr("multigpubfs.radix_layers.compile_radix_layers", lambda *_: None)
     from types import SimpleNamespace
     from multigpubfs import cluster, open_session
     from multigpubfs.execution_cache import coordinate_scope
