@@ -263,6 +263,22 @@ independently. The new plan needs `bitmap_dense_matrix_residue_span_v1`
 on every rank. Its `closed-free-submodule` certificate bounds the domain
 even when the reachable set is smaller.
 
+For a common modulus `3 <= q < 2^31`, the planner also checks whether one
+entry determines the others by quadratic polynomials. For example, the
+two moves indexed by `b = 0, 1` sending `(x,y,1)` to
+`(2x+b,4y+4bx+b,1) mod q` preserve `y = x² mod q` from `(0,0,1)`.
+The `matrix-quadratic-v1` plan stores a rank in a domain of size `q`.
+Direct Push computes the new rank and the archive decoder restores all
+original entries. Each rank needs `bitmap_dense_matrix_quadratic_v1`.
+
+The compiler probes up to 32 states for a pivot with offsets 0, 1 and 2.
+For each entry it proposes `origin + a*z + b*z*(z-1)`. It checks the
+original arithmetic for overflow and verifies every labelled action
+against the decoded affine rank update at those three offsets. Each
+difference is quadratic, so its first three values determine all its
+values by finite differences, including for even moduli. The certificate
+proves closure. Only the traversal establishes which ranks are reachable.
+
 Compatible segmented `balanced` count pilots in an external session use the
 same rank processes. Each launch has its own request, output and packet
 identity. Before another pilot, the coordinator collects live memory and
