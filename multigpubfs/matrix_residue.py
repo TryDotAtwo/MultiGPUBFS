@@ -290,7 +290,7 @@ class QuadraticProjection(MatrixResidueCoordinates):
                      for o, a, b in zip(self.origin, self.basis[0], self.curvature))
 
 
-def compile_quadratic_projection(graph, *, deadline=None, check=None):
+def compile_quadratic_projection(graph, *, deadline=None, check=None, unit_steps=True):
     """Probe for a digit, then certify closure for every residue and original label."""
     budget = _Budget(2_000_000, deadline, check)
     budget.charge()
@@ -326,12 +326,22 @@ def compile_quadratic_projection(graph, *, deadline=None, check=None):
                 if len(samples) == 32:
                     break
     seed_images = tuple(images(origin))
-    for pivot in range(width):
+    # Preserve the original pivot choice on every previously admitted graph.
+    for trial in range(width * (2 if unit_steps else 1)):
+        pivot = trial % width
         budget.charge(len(samples)*width)
         by_digit = {(x[pivot]-origin[pivot]) % q: x for x in samples}
-        if len(by_digit) != len(samples) or not {1, 2} <= by_digit.keys():
+        if len(by_digit) != len(samples):
             continue
-        first, second = by_digit[1], by_digit[2]
+        step = 1
+        if trial >= width:
+            budget.charge(64 * len(samples))
+            step = next((h for h in sorted(by_digit) if h > 1 and (2*h) % q in by_digit
+                         and gcd(h, q) == 1), None)
+        if step not in by_digit or (2*step) % q not in by_digit:
+            continue
+        inv = pow(step, -1, q)
+        first, second = by_digit[step], by_digit[(2*step) % q]
         slope = tuple((x-o) % q for x, o in zip(first, origin))
         diff = tuple((y-o-2*a) % q for y, o, a in zip(second, origin, slope))
         # Solve 2b = diff mod q. For even q either lift gives the same
@@ -339,17 +349,21 @@ def compile_quadratic_projection(graph, *, deadline=None, check=None):
         if q % 2 == 0 and any(d % 2 for d in diff):
             continue
         curve = tuple((d + (d % 2)*q)//2 for d in diff)
+        # Samples determine a*t+b*t*(t-1) in t=z/step. Convert back
+        # to the raw pivot digit z so the existing rank and GPU ABI apply.
+        slope = tuple((a + b*(inv-1))*inv % q for a, b in zip(slope, curve))
+        curve = tuple(b*inv*inv % q for b in curve)
         offsets, maps = [], []
         for x, y, t in zip(seed_images, images(first), images(second)):
             bias = (x[pivot]-origin[pivot]) % q
-            factor = (y[pivot]-x[pivot]) % q
+            factor = (y[pivot]-x[pivot])*inv % q
             # G decode(z) and decode(factor*z + bias) are polynomials
             # of degree <= 2. Matching 0,1,2 makes all finite differences
             # vanish, including over rings with zero divisors.
             budget.charge(3*width)
             if any((o+a*z+b*z*(z-1)-v) % q
                    for j, values in enumerate((x, y, t))
-                   for z in (bias+factor*j,)
+                   for z in (bias+factor*step*j,)
                    for o, a, b, v in zip(origin, slope, curve, values)):
                 break
             maps.append(((factor,),))

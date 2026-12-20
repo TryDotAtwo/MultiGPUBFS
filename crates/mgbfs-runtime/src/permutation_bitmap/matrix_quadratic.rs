@@ -71,7 +71,9 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
         .map(|label| image(&graph.start, label, &mut budget))
         .collect::<Result<Vec<_>, _>>()?;
     let reduce = |x: i64| x.rem_euclid(i64::from(q)) as u32;
-    'pivot: for pivot in 0..width {
+    // Try all original pivots before proposing a different sampling stride.
+    'pivot: for trial in 0..2 * width {
+        let pivot = trial % width;
         budget.charge(samples.len() * width)?;
         let digit = |x: &[i64]| reduce(x[pivot] - graph.start[pivot]);
         let mut values = std::collections::BTreeMap::new();
@@ -80,7 +82,21 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
                 continue 'pivot;
             }
         }
-        let (Some(&first), Some(&second)) = (values.get(&1), values.get(&2)) else {
+        let (step, inv) = if trial < width {
+            (1, 1)
+        } else {
+            budget.charge(64 * samples.len())?;
+            let Some(pair) = values.keys().copied().find_map(|h| {
+                if h <= 1 || !values.contains_key(&((2 * h) % q)) {
+                    return None;
+                }
+                residue_span::unit_inverse(h, q).map(|inverse| (h, inverse))
+            }) else {
+                continue;
+            };
+            pair
+        };
+        let (Some(&first), Some(&second)) = (values.get(&step), values.get(&((2 * step) % q))) else {
             continue;
         };
         let mut slope = Vec::with_capacity(width);
@@ -91,9 +107,10 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
             if q % 2 == 0 && d % 2 == 1 {
                 continue 'pivot;
             }
-            slope.push(a);
             // Both lifts for even q agree on every z(z-1).
-            curvature.push((d + (d % 2) * q) / 2);
+            let b = (d + (d % 2) * q) / 2;
+            slope.push(addmul(0, addmul(a, b, inv - 1, q), inv, q));
+            curvature.push(addmul(0, addmul(0, b, inv, q), inv, q));
         }
         let mut plan = AffineCoordinates {
             prime: q,
@@ -108,13 +125,13 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
             let y = image(first, label, &mut budget)?;
             let t = image(second, label, &mut budget)?;
             let bias = digit(seed);
-            let factor = reduce(y[pivot] - seed[pivot]);
+            let factor = addmul(0, reduce(y[pivot] - seed[pivot]), inv, q);
             budget.charge(3 * width)?;
-            // Two quadratic polynomials agreeing at 0,1,2 agree at every
-            // nonnegative integer by finite differences, even over a ring.
+            // Check 0,1,2 in t where z = step*t. Finite differences
+            // prove equality for every t, and the unit step covers all z.
             for (j, target) in [seed, &y, &t].into_iter().enumerate() {
                 if plan
-                    .decode_digits(&[addmul(bias, factor, j as u32, q)])?
+                    .decode_digits(&[addmul(bias, factor, step * j as u32, q)])?
                     .as_slice()
                     != target.as_slice()
                 {

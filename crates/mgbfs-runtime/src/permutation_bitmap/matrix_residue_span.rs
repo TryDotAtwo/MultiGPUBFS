@@ -5,7 +5,7 @@ use mgbfs_core::graph_definition::MatrixGeneratorV2;
 
 // Extended Euclid on canonical coordinates. With q < 2^31, the coefficient
 // products and signed differences fit in i64. A zero divisor is never a pivot.
-fn unit_inverse(value: u32, q: u32) -> Option<u32> {
+pub(super) fn unit_inverse(value: u32, q: u32) -> Option<u32> {
     let (mut a, mut b) = (i64::from(q), i64::from(value));
     let (mut x, mut y) = (0i64, 1i64);
     while b != 0 {

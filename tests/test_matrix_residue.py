@@ -249,12 +249,14 @@ def test_budget_exception_never_returns_a_partial_box():
         compile_matrix_residue(fixture(), check=check)
 
 
-@pytest.mark.parametrize("q", [12, 17, (1 << 25) + 32])
-def test_quadratic_digit_preserves_each_original_label(q):
+@pytest.mark.parametrize("q,stride", [(12, 1), (17, 1), ((1 << 25) + 32, 1), (1024, 5), (1009, 7)])
+def test_quadratic_digit_preserves_each_original_label(q, stride):
     from multigpubfs.matrix_residue import compile_quadratic_projection
 
-    actions = [([2, 0, b, 4*b, 4, b, 0, 0, 1], q) for b in (0, 1, 1)]
+    actions = [([2, 0, b, 4*b, 4, b*b, 0, 0, 1], q) for b in (0, stride, stride)]
     graph = GraphDefinition.matrix(3, 1, actions, [0, 0, 1])
+    if stride != 1:
+        assert compile_quadratic_projection(graph, unit_steps=False) is None
     plan = compile_quadratic_projection(graph)
     assert plan.domain == q and not plan.full_orbit
     for x in (*range(min(q, 17)), q-1):

@@ -1362,7 +1362,8 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
         elif adapter == "matrix-quadratic":
             from .matrix_residue import compile_quadratic_projection
 
-            coordinates = compile_quadratic_projection(graph, deadline=deadline)
+            coordinates = compile_quadratic_projection(
+                graph, deadline=deadline, unit_steps=capabilities.get("bitmap_quadratic_unit_steps_v1") is True)
         elif adapter in ("matrix-residue", "matrix-residue-span"):
             from .matrix_residue import compile_matrix_residue
 

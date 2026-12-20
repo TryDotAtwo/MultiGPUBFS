@@ -288,6 +288,10 @@ Direct Push computes the new rank and the archive decoder restores all
 original entries. Each rank needs `bitmap_dense_matrix_quadratic_v1`.
 
 The compiler probes up to 32 states for a pivot with offsets 0, 1 and 2.
+If these fail and all ranks support `bitmap_quadratic_unit_steps_v1`,
+it also tries offsets 0, h and 2h for a step invertible modulo q.
+The variable change z = h*t then covers all residues. The compiler
+converts the decoder back to the original pivot so GPU ranks stay unchanged.
 For each entry it proposes `origin + a*z + b*z*(z-1)`. It checks the
 original arithmetic for overflow and verifies every labelled action
 against the decoded affine rank update at those three offsets. Each
