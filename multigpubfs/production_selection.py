@@ -124,7 +124,7 @@ class LocalPilotResult:
             return
         if (target / "states.json").is_file():
             self._retain(key, target, report)
-            if layout_graph is not None:
+            if layout_graph is not None and report.get("states_sha256"):
                 self._first_counts_digest = layout_graph.digest()
 
     def _capture_layout(self, graph, key, target, report):
